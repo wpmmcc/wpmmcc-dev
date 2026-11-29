@@ -224,46 +224,28 @@ fn read_and_validate_archive(bytes: &[u8]) -> Result<Vec<ValidatedArchiveEntry>,
 }
 
 fn clear_non_excluded_workspace(canonical_root: &Path) -> Result<(), PmError> {
-    let mut to_remove_files = Vec::new();
-    let mut to_remove_dirs = Vec::new();
+    clear_dir_recursive(canonical_root, canonical_root)
+}
 
-    let walker = WalkDir::new(canonical_root)
-        .follow_links(false)
-        .contents_first(true);
-    for entry in walker.into_iter().filter_entry(|e| {
-        if e.depth() == 0 {
-            return true;
-        }
-        let Ok(rel) = e.path().strip_prefix(canonical_root) else {
-            return false;
-        };
-        let rel_posix = rel.to_string_lossy().replace('\\', "/");
-        !is_workspace_excluded(&rel_posix)
-    }) {
-        let entry = entry.map_err(|e| PmError::ArchiveError(e.to_string()))?;
-        if entry.depth() == 0 {
-            continue;
-        }
-        let rel = entry
-            .path()
+fn clear_dir_recursive(canonical_root: &Path, current_dir: &Path) -> Result<(), PmError> {
+    for entry_res in fs::read_dir(current_dir)? {
+        let entry = entry_res?;
+        let path = entry.path();
+        let rel = path
             .strip_prefix(canonical_root)
             .map_err(|e| PmError::ArchiveError(e.to_string()))?;
         let rel_posix = rel.to_string_lossy().replace('\\', "/");
         if is_workspace_excluded(&rel_posix) {
             continue;
         }
-        if entry.file_type().is_dir() {
-            to_remove_dirs.push(entry.path().to_path_buf());
+        let ft = entry.file_type()?;
+        if ft.is_symlink() || !ft.is_dir() {
+            fs::remove_file(&path)?;
         } else {
-            to_remove_files.push(entry.path().to_path_buf());
+            clear_dir_recursive(canonical_root, &path)?;
+            // Preserve subdirs if they happen to contain excluded files (e.g. `.env`).
+            let _ = fs::remove_dir(&path);
         }
-    }
-
-    for f in to_remove_files {
-        let _ = fs::remove_file(f);
-    }
-    for d in to_remove_dirs {
-        let _ = fs::remove_dir(d);
     }
     Ok(())
 }
