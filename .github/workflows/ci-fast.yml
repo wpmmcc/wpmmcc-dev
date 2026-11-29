@@ -27,9 +27,8 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev
 
       - name: Install cargo-deny & verify commercial license firewall
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          arguments: check licenses bans sources
+        uses: taiki-e/install-action@cargo-deny
+      - run: cargo deny check licenses bans sources
 
       - name: Setup Node & pnpm
         uses: pnpm/action-setup@v4

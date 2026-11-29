@@ -12,6 +12,8 @@ jobs:
       matrix:
         os: [ubuntu-22.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -56,9 +58,9 @@ jobs:
           try:
               proj = os.path.join(tmp, "demo-web")
               subprocess.run([cli, "--profile", "nightly-l6", "--json", "init", "--dir", proj, "--name", "demo-web", "--project-type", "web"], check=True)
-              r_pre = subprocess.run([cli, "--profile", "nightly-l6", "--project-dir", proj, "--json", "release", "preflight"], check=True, capture_output=True, text=True)
+              r_pre = subprocess.run([cli, "--profile", "nightly-l6", "--project-dir", proj, "--json", "release", "preflight"], check=True, capture_output=True, encoding="utf-8")
               assert json.loads(r_pre.stdout)["ok"]
-              r_env = subprocess.run([cli, "--profile", "nightly-l6", "--project-dir", proj, "--json", "env", "status"], check=True, capture_output=True, text=True)
+              r_env = subprocess.run([cli, "--profile", "nightly-l6", "--project-dir", proj, "--json", "env", "status"], check=True, capture_output=True, encoding="utf-8")
               assert json.loads(r_env.stdout)["ok"]
               print("L4_E2E_PASSED")
           finally:
@@ -85,11 +87,11 @@ jobs:
               mcp = str(pathlib.Path("target/debug/wpmmcc-dev-mcp" + ext))
               desktop = str(pathlib.Path("target/debug/wpmmcc-desktop" + ext))
 
-              r_mcp = subprocess.run([mcp, "--profile", "nightly-l6", "--self-check"], check=True, capture_output=True, text=True)
+              r_mcp = subprocess.run([mcp, "--profile", "nightly-l6", "--self-check"], check=True, capture_output=True, encoding="utf-8")
               mcp_info = json.loads(r_mcp.stdout)
               assert mcp_info["tool_count"] == 10 and mcp_info["l3_exposed"] is False, mcp_info
 
-              r_desk = subprocess.run([desktop, "--profile", "nightly-l6", "--smoke-test"], check=True, capture_output=True, text=True)
+              r_desk = subprocess.run([desktop, "--profile", "nightly-l6", "--smoke-test"], check=True, capture_output=True, encoding="utf-8")
               assert json.loads(r_desk.stdout)["ok"] is True
 
               assert keep.read_text(encoding="utf-8") == "must-survive-lifecycle"
