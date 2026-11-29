@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "wpmmcc-dev",
+  "version": "0.1.0",
+  "identifier": "dev.wpmmcc.app",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "wpmmcc-dev · 标准化本地开发环境与协同工作台",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true,
+        "fullscreen": false,
+        "devtools": true
+      }
+    ],
+    "security": {
+      "csp": null,
+      "capabilities": ["default"]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": "all",
+    "category": "DeveloperTool",
+    "shortDescription": "wpmmcc-dev - Local Environment, Human-Agent Co-Creation & Collaboration Workbench",
+    "longDescription": "wpmmcc-dev provides cross-platform hardware diagnostics, multi-engine environment orchestration, human-agent spec co-creation, P2P encrypted collaboration, and standardized delivery packaging.",
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "frameworks": []
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IHdwbW1jYy1kZXYgdXBkYXRlciBwdWJsaWMga2V5ClJXUUFBUUlEQkFVR0J3QUJBZ01FQlFZSENBa0tDd3dORGc4UUVSSVRGQlVXRnhnWkdoc2NIUjRm",
+      "endpoints": [
+        "https://releases.wpmmcc.dev/desktop/{{target}}/{{arch}}/{{current_version}}"
+      ]
+    }
+  }
+}

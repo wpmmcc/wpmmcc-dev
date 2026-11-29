@@ -1,0 +1,97 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/hw-advisor",
+    "crates/runtime-mgr",
+    "crates/env-providers",
+    "crates/preview-proxy",
+    "crates/agent-adapters",
+    "crates/delivery",
+    "crates/core-bus",
+    "crates/pm-engine",
+    "crates/p2p-sync",
+    "crates/app-cli",
+    "crates/app-mcp",
+    "apps/desktop/src-tauri",
+    "apps/relay-server",
+    "apps/cloud-api",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["wpmmcc-dev Team"]
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+# Internal crates
+wpmmcc-protocol = { path = "crates/protocol" }
+wpmmcc-hw-advisor = { path = "crates/hw-advisor" }
+wpmmcc-runtime-mgr = { path = "crates/runtime-mgr" }
+wpmmcc-env-providers = { path = "crates/env-providers" }
+wpmmcc-preview-proxy = { path = "crates/preview-proxy" }
+wpmmcc-agent-adapters = { path = "crates/agent-adapters" }
+wpmmcc-delivery = { path = "crates/delivery" }
+wpmmcc-pm-engine = { path = "crates/pm-engine" }
+wpmmcc-p2p-sync = { path = "crates/p2p-sync" }
+wpmmcc-core-bus = { path = "crates/core-bus" }
+
+# Serialization & Schema
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+toml_edit = "0.22"
+schemars = "1.2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Error handling & Logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Async, HTTP, Archive, Security & System
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+futures = "0.3"
+sha2 = "0.10"
+ring = "0.17"
+blake3 = "1.8"
+base64 = "0.22"
+tower-http = { version = "0.6", features = ["cors"] }
+regex = "1"
+flate2 = "1"
+tar = "0.4"
+zstd = "0.14"
+walkdir = "2.5"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres"] }
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native"] }
+notify = "8.2"
+fs2 = "0.4"
+russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "6"
+sysinfo = "0.40"
+
+# Official MCP SDK (Apache-2.0)
+rmcp = { version = "3.8", features = ["server", "macros", "schemars", "transport-io"] }
+
+# Tauri 2 & Single-Source TypeScript Bindings (MIT / Apache-2.0)
+specta = { version = "=2.0.0-rc.28", features = ["derive", "function", "serde_json", "chrono", "uuid"] }
+specta-typescript = { version = "=0.0.15", features = ["serde"] }
+tauri-specta = { version = "=2.0.0-rc.29", features = ["derive", "typescript"] }
+tauri = { version = "2", features = [] }
+tauri-build = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"

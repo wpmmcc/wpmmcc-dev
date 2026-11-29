@@ -1,0 +1,616 @@
+//! Reconstructible SQLite WAL + FTS5 local index and port lease manager.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use wpmmcc_protocol::{
+    BoardCard, ChangeDeltaCard, DecisionCard, IndexedProject, IssueRecord, PortLease, ProjectMode,
+    ProjectProfile, SearchHit, SpecDocument, WpmmccProject,
+};
+
+use crate::PmError;
+
+const PORT_RANGE_START: u16 = 18100;
+const PORT_RANGE_END: u16 = 18999;
+
+/// Thread-safe handle to the profile-scoped SQLite index (`index.sqlite`).
+#[derive(Clone)]
+pub struct LocalIndex {
+    conn: Arc<Mutex<Connection>>,
+}
+
+struct FtsItem {
+    kind: &'static str,
+    item_id: String,
+    title: String,
+    body: String,
+}
+
+impl LocalIndex {
+    /// Open (or initialize) a WAL+FTS5 SQLite database at `db_path`.
+    pub fn open(db_path: &Path) -> Result<Self, PmError> {
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path)?;
+        init_schema(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Open an isolated in-memory WAL/FTS5 SQLite database (fallback for restricted environments).
+    pub fn open_in_memory() -> Result<Self, PmError> {
+        let conn = Connection::open_in_memory()?;
+        init_schema(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Insert or update a project's metadata row without wiping FTS rows.
+    pub fn upsert_project(&self, project: &WpmmccProject, root: &Path) -> Result<(), PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let root_str = canonical_or_raw(root);
+        let now = Utc::now().to_rfc3339();
+        let mode_str = mode_to_str(project.mode);
+        conn.execute(
+            "INSERT INTO projects (project_id, slug, name, profile, mode, root_path, spec_frozen, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(project_id) DO UPDATE SET
+               slug = excluded.slug,
+               name = excluded.name,
+               profile = excluded.profile,
+               mode = excluded.mode,
+               root_path = excluded.root_path,
+               spec_frozen = excluded.spec_frozen,
+               updated_at = excluded.updated_at",
+            params![
+                project.project_id,
+                project.slug,
+                project.name,
+                project.profile.as_str(),
+                mode_str,
+                root_str,
+                i32::from(project.spec_frozen),
+                project.created_at,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a project and its leases / FTS entries from the local index.
+    pub fn remove_project(&self, project_id: &str) -> Result<(), PmError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM assets_fts WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM port_leases WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM projects WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// List all indexed projects ordered by recent update timestamp.
+    pub fn list_projects(&self) -> Result<Vec<IndexedProject>, PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT project_id, slug, name, profile, mode, root_path, spec_frozen, updated_at
+             FROM projects
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let root_path: String = row.get(5)?;
+            let profile_raw: String = row.get(3)?;
+            let mode_raw: String = row.get(4)?;
+            let frozen_int: i32 = row.get(6)?;
+            Ok(IndexedProject {
+                project_id: row.get(0)?,
+                slug: row.get(1)?,
+                name: row.get(2)?,
+                profile: parse_profile(&profile_raw),
+                mode: parse_mode(&mode_raw),
+                exists_on_disk: Path::new(&root_path).join("wpmmcc.json").is_file(),
+                root_path,
+                spec_frozen: frozen_int != 0,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Rebuild a project's index and FTS5 documents completely from filesystem truth.
+    pub fn reindex_project_from_fs(&self, root: &Path) -> Result<IndexedProject, PmError> {
+        let proj_path = root.join("wpmmcc.json");
+        let raw = fs::read_to_string(&proj_path).map_err(|e| {
+            PmError::NotFound(format!("无法读取项目文件 {}: {e}", proj_path.display()))
+        })?;
+        let project: WpmmccProject = serde_json::from_str(&raw)?;
+        let items = collect_fts_items(root);
+        let root_str = canonical_or_raw(root);
+        let now = Utc::now().to_rfc3339();
+        let mode_str = mode_to_str(project.mode);
+
+        {
+            let mut conn = self
+                .conn
+                .lock()
+                .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO projects (project_id, slug, name, profile, mode, root_path, spec_frozen, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(project_id) DO UPDATE SET
+                   slug = excluded.slug,
+                   name = excluded.name,
+                   profile = excluded.profile,
+                   mode = excluded.mode,
+                   root_path = excluded.root_path,
+                   spec_frozen = excluded.spec_frozen,
+                   updated_at = excluded.updated_at",
+                params![
+                    project.project_id,
+                    project.slug,
+                    project.name,
+                    project.profile.as_str(),
+                    mode_str,
+                    root_str,
+                    i32::from(project.spec_frozen),
+                    project.created_at,
+                    now
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM assets_fts WHERE project_id = ?1",
+                params![project.project_id],
+            )?;
+            for item in items {
+                tx.execute(
+                    "INSERT INTO assets_fts (project_id, kind, item_id, title, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![project.project_id, item.kind, item.item_id, item.title, item.body],
+                )?;
+            }
+            tx.commit()?;
+        }
+
+        Ok(IndexedProject {
+            project_id: project.project_id,
+            slug: project.slug,
+            name: project.name,
+            profile: project.profile,
+            mode: project.mode,
+            root_path: root_str,
+            spec_frozen: project.spec_frozen,
+            exists_on_disk: true,
+            updated_at: now,
+        })
+    }
+
+    /// Execute a punctuation- and CJK-safe FTS5 search across one or all indexed projects.
+    pub fn search(
+        &self,
+        project_id: Option<&str>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, PmError> {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|part| part.replace('"', "").trim().to_string())
+            .filter(|part| !part.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let cap = limit.clamp(1, 100) as i64;
+        let all_trigram_ready = tokens.iter().all(|t| t.chars().count() >= 3);
+
+        if all_trigram_ready {
+            let fts_query = tokens
+                .iter()
+                .map(|part| format!("\"{part}\""))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut out = Vec::new();
+            if let Some(pid) = project_id {
+                let mut stmt = conn.prepare(
+                    "SELECT project_id, kind, item_id, title, snippet(assets_fts, 4, '[', ']', '...', 16)
+                     FROM assets_fts
+                     WHERE assets_fts MATCH ?1 AND project_id = ?2
+                     ORDER BY bm25(assets_fts)
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![fts_query, pid, cap], map_search_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT project_id, kind, item_id, title, snippet(assets_fts, 4, '[', ']', '...', 16)
+                     FROM assets_fts
+                     WHERE assets_fts MATCH ?1
+                     ORDER BY bm25(assets_fts)
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![fts_query, cap], map_search_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            if !out.is_empty() {
+                return Ok(out);
+            }
+        }
+
+        // Fallback LIKE search supports 1-2 character CJK/ASCII terms cleanly.
+        let escaped = query
+            .trim()
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let mut out = Vec::new();
+        if let Some(pid) = project_id {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, kind, item_id, title, body
+                 FROM assets_fts
+                 WHERE project_id = ?1
+                   AND (title LIKE ?2 ESCAPE '\\' OR body LIKE ?2 ESCAPE '\\' OR item_id LIKE ?2 ESCAPE '\\')
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![pid, pattern, cap], map_fallback_search_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT project_id, kind, item_id, title, body
+                 FROM assets_fts
+                 WHERE title LIKE ?1 ESCAPE '\\' OR body LIKE ?1 ESCAPE '\\' OR item_id LIKE ?1 ESCAPE '\\'
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pattern, cap], map_fallback_search_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Allocate (or return an existing) collision-free loopback port in `18100..=18999`.
+    pub fn allocate_port(&self, project_id: &str, service_id: &str) -> Result<u32, PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+
+        let existing: Option<u32> = conn
+            .query_row(
+                "SELECT port FROM port_leases WHERE project_id = ?1 AND service_id = ?2",
+                params![project_id, service_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(port) = existing {
+            return Ok(port);
+        }
+
+        let mut stmt = conn.prepare("SELECT port FROM port_leases")?;
+        let used: BTreeSet<u16> = stmt
+            .query_map([], |r| r.get::<_, u32>(0))?
+            .filter_map(Result::ok)
+            .filter_map(|p| u16::try_from(p).ok())
+            .collect();
+
+        for candidate in PORT_RANGE_START..=PORT_RANGE_END {
+            if used.contains(&candidate) {
+                continue;
+            }
+            if TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+                let now = Utc::now().to_rfc3339();
+                conn.execute(
+                    "INSERT INTO port_leases (project_id, service_id, port, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![project_id, service_id, u32::from(candidate), now],
+                )?;
+                return Ok(u32::from(candidate));
+            }
+        }
+
+        Err(PmError::LockBusy(format!(
+            "本地端口池 {PORT_RANGE_START}-{PORT_RANGE_END} 已耗尽"
+        )))
+    }
+
+    /// List all port leases recorded for a project.
+    pub fn list_port_leases(&self, project_id: &str) -> Result<Vec<PortLease>, PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT project_id, service_id, port, updated_at
+             FROM port_leases
+             WHERE project_id = ?1
+             ORDER BY service_id ASC",
+        )?;
+        let rows = stmt.query_map(params![project_id], |r| {
+            Ok(PortLease {
+                project_id: r.get(0)?,
+                service_id: r.get(1)?,
+                port: r.get(2)?,
+                updated_at: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+}
+
+fn init_schema(conn: &Connection) -> Result<(), PmError> {
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA foreign_keys = ON;
+
+        CREATE TABLE IF NOT EXISTS projects (
+            project_id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            profile TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            root_path TEXT NOT NULL UNIQUE,
+            spec_frozen INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS port_leases (
+            project_id TEXT NOT NULL,
+            service_id TEXT NOT NULL,
+            port INTEGER NOT NULL UNIQUE,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, service_id)
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
+            project_id UNINDEXED,
+            kind,
+            item_id,
+            title,
+            body,
+            tokenize='trigram'
+        );
+        ",
+    )?;
+    Ok(())
+}
+
+fn map_search_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
+    Ok(SearchHit {
+        project_id: row.get(0)?,
+        kind: row.get(1)?,
+        item_id: row.get(2)?,
+        title: row.get(3)?,
+        snippet: row.get(4)?,
+    })
+}
+
+fn map_fallback_search_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
+    let body: String = row.get(4)?;
+    let snippet: String = body.chars().take(100).collect();
+    Ok(SearchHit {
+        project_id: row.get(0)?,
+        kind: row.get(1)?,
+        item_id: row.get(2)?,
+        title: row.get(3)?,
+        snippet,
+    })
+}
+
+fn collect_fts_items(root: &Path) -> Vec<FtsItem> {
+    let mut items = Vec::new();
+
+    if let Some(spec) = read_json_opt::<SpecDocument>(&root.join("specs/baseline.json")) {
+        let body = format!(
+            "{}\n{}",
+            spec.summary_plain,
+            spec.acceptance_criteria.join("\n")
+        );
+        items.push(FtsItem {
+            kind: "spec",
+            item_id: "baseline".to_string(),
+            title: spec.title,
+            body,
+        });
+    }
+
+    for card in read_dir_json::<BoardCard>(&root.join("board")) {
+        let steps = card
+            .checklist
+            .iter()
+            .map(|c| format!("{} {}", c.action, c.expected))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = format!("{}\n{}", card.note.unwrap_or_default(), steps);
+        items.push(FtsItem {
+            kind: "board",
+            item_id: card.card_id,
+            title: card.title,
+            body,
+        });
+    }
+
+    for iss in read_dir_json::<IssueRecord>(&root.join("issues")) {
+        let body = format!(
+            "{}\n{}",
+            iss.description,
+            iss.fix_summary_plain.unwrap_or_default()
+        );
+        items.push(FtsItem {
+            kind: "issue",
+            item_id: iss.issue_id,
+            title: iss.title,
+            body,
+        });
+    }
+
+    for dec in read_dir_json::<DecisionCard>(&root.join("decisions")) {
+        let opts = dec
+            .options
+            .iter()
+            .map(|o| format!("{} {}", o.label, o.tradeoff.as_deref().unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        items.push(FtsItem {
+            kind: "decision",
+            item_id: dec.decision_id,
+            title: dec.question_plain,
+            body: format!("{}\n{opts}", dec.context_plain),
+        });
+    }
+
+    if let Ok(entries) = fs::read_dir(root.join("changes")) {
+        for entry in entries.flatten() {
+            let delta_path = entry.path().join("delta.json");
+            if let Some(delta) = read_json_opt::<ChangeDeltaCard>(&delta_path) {
+                items.push(FtsItem {
+                    kind: "change",
+                    item_id: delta.change_id,
+                    title: delta.title,
+                    body: format!(
+                        "{}\n{}",
+                        delta.summary_plain,
+                        delta.impacted_specs.join(", ")
+                    ),
+                });
+            }
+        }
+    }
+
+    collect_markdown_items(&root.join("knowledge"), "knowledge", &mut items);
+    collect_markdown_items(&root.join("docs"), "doc", &mut items);
+    collect_markdown_items(&root.join("specs"), "spec_doc", &mut items);
+
+    items
+}
+
+fn collect_markdown_items(dir: &Path, kind: &'static str, out: &mut Vec<FtsItem>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("md")
+            && let Ok(body) = fs::read_to_string(&p)
+        {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("doc")
+                .to_string();
+            let title = body
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim().trim_start_matches('#').trim().to_string())
+                .unwrap_or_else(|| stem.clone());
+            out.push(FtsItem {
+                kind,
+                item_id: stem,
+                title,
+                body,
+            });
+        }
+    }
+}
+
+fn read_json_opt<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn read_dir_json<T: for<'de> Deserialize<'de>>(dir: &Path) -> Vec<T> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("json")
+            && let Some(item) = read_json_opt::<T>(&p)
+        {
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn canonical_or_raw(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+fn parse_profile(s: &str) -> ProjectProfile {
+    match s {
+        "script" => ProjectProfile::Script,
+        "ai-llm" => ProjectProfile::AiLlm,
+        "app" => ProjectProfile::App,
+        "hardware" => ProjectProfile::Hardware,
+        "monorepo" => ProjectProfile::Monorepo,
+        _ => ProjectProfile::Web,
+    }
+}
+
+fn mode_to_str(mode: ProjectMode) -> &'static str {
+    match mode {
+        ProjectMode::DevLocal => "DEV_LOCAL",
+        ProjectMode::ContentLocal => "CONTENT_LOCAL",
+        ProjectMode::DeployProd => "DEPLOY_PROD",
+    }
+}
+
+fn parse_mode(s: &str) -> ProjectMode {
+    match s {
+        "CONTENT_LOCAL" => ProjectMode::ContentLocal,
+        "DEPLOY_PROD" => ProjectMode::DeployProd,
+        _ => ProjectMode::DevLocal,
+    }
+}

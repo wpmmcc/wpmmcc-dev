@@ -1,0 +1,37 @@
+[package]
+name = "wpmmcc-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Tauri 2 desktop thin shell for wpmmcc-dev"
+
+[lints]
+workspace = true
+
+[lib]
+name = "wpmmcc_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { workspace = true }
+
+[dependencies]
+tauri = { workspace = true }
+tauri-plugin-dialog = { workspace = true }
+tauri-plugin-opener = { workspace = true }
+tauri-plugin-single-instance = { workspace = true }
+tauri-plugin-updater = { workspace = true }
+specta = { workspace = true }
+specta-typescript = { workspace = true }
+tauri-specta = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wpmmcc-protocol = { workspace = true }
+wpmmcc-hw-advisor = { workspace = true }
+wpmmcc-env-providers = { workspace = true }
+wpmmcc-preview-proxy = { workspace = true }
+wpmmcc-pm-engine = { workspace = true }
+wpmmcc-core-bus = { workspace = true }

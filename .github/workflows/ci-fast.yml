@@ -1,0 +1,104 @@
+name: CI Fast Gates
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  license-and-rust-tests:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (with clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux Tauri & keyring deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev
+
+      - name: Install cargo-deny & verify commercial license firewall
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: check licenses bans sources
+
+      - name: Setup Node & pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install frontend dependencies & build
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal build
+
+      - name: Verify ZH/EN i18n dictionary parity
+        shell: bash
+        run: |
+          python - <<'PY'
+          import re
+          text = open("apps/desktop/src/i18n.tsx", encoding="utf-8").read()
+          zh_m = re.search(r"zh:\s*\{(.*?)\n  \},", text, re.S)
+          en_m = re.search(r"en:\s*\{(.*?)\n  \},", text, re.S)
+          assert zh_m and en_m, "Missing zh/en dictionary blocks"
+          zh_k = set(re.findall(r"^\s*([A-Za-z0-9_]+)\s*:", zh_m.group(1), re.M))
+          en_k = set(re.findall(r"^\s*([A-Za-z0-9_]+)\s*:", en_m.group(1), re.M))
+          assert zh_k == en_k and len(zh_k) >= 50, f"i18n key mismatch: zh-en={zh_k - en_k}, en-zh={en_k - zh_k}"
+          print(f"I18N_PARITY_OK keys={len(zh_k)}")
+          PY
+
+      - name: Export bindings and verify zero TypeScript schema drift
+        run: |
+          cargo test -p wpmmcc-desktop export_ts_bindings
+          git diff --exit-code apps/desktop/src/bindings.ts
+
+      - name: Run Clippy strict lints (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run full Rust workspace tests (L3 firewall, sandbox, MCP tool audit)
+        run: cargo test --workspace
+
+  docs-cross-ref-check:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify bidirectional documentation symmetry & zero broken links
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, re, sys
+          docs_dir = "docs"
+          expected = sorted(f for f in os.listdir(docs_dir) if re.match(r"^\d{2}-.*\.md$", f))
+          assert len(expected) == 11, f"Expected 11 numbered docs, got {len(expected)}"
+          up_map, down_map = {}, {}
+          for name in expected:
+              num = name[:2]
+              text = open(os.path.join(docs_dir, name), encoding="utf-8").read()
+              up = re.search(r"^\|\s*\*\*上游依赖文档\*\*\s*\|\s*(.+?)\s*\|$", text, re.M).group(1)
+              down = re.search(r"^\|\s*\*\*下游关联文档\*\*\s*\|\s*(.+?)\s*\|$", text, re.M).group(1)
+              up_map[num] = set(t[:2] for t in re.findall(r"\(\./(\d{2}-[^)]+\.md)\)", up))
+              down_map[num] = set(t[:2] for t in re.findall(r"\(\./(\d{2}-[^)]+\.md)\)", down))
+          for a in up_map:
+              for b in down_map[a]:
+                  assert a in up_map[b], f"Asymmetry {a} -> {b}"
+              for u in up_map[a]:
+                  assert a in down_map[u], f"Asymmetry {u} <- {a}"
+          print("Docs symmetry check passed for", len(expected), "documents.")
+          PY

@@ -1,0 +1,28 @@
+[package]
+name = "wpmmcc-app-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Official rmcp-backed stdio MCP Server (`wpmmcc-dev-mcp`) exposing strictly L0-L2 tools"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "wpmmcc-dev-mcp"
+path = "src/main.rs"
+
+[dependencies]
+wpmmcc-protocol = { workspace = true }
+wpmmcc-core-bus = { workspace = true }
+rmcp = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

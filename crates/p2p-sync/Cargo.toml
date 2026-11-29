@@ -1,0 +1,29 @@
+[package]
+name = "wpmmcc-p2p-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Ed25519 identity, ChaCha20-Poly1305 E2EE, .syncignore+LF incremental bundles, Live Assist L3 & direct/relay transport"
+
+[lints]
+workspace = true
+
+[dependencies]
+wpmmcc-protocol = { workspace = true }
+wpmmcc-pm-engine = { workspace = true }
+wpmmcc-env-providers = { workspace = true }
+ring = { workspace = true }
+blake3 = { workspace = true }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+tar = { workspace = true }
+zstd = { workspace = true }
+walkdir = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }

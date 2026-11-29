@@ -1,0 +1,21 @@
+[package]
+name = "wpmmcc-agent-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Declarative agent scanner and non-destructive JSON/TOML MCP injector"
+
+[lints]
+workspace = true
+
+[dependencies]
+wpmmcc-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml_edit = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+uuid = { workspace = true }

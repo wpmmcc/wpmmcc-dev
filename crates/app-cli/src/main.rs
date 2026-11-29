@@ -1,0 +1,1081 @@
+//! Thin async CLI adapter (`wpmmcc-dev`) delegating 100% of logic to `wpmmcc_core_bus::CommandBus`.
+
+use std::collections::BTreeMap;
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use wpmmcc_core_bus::{CallerContext, CommandBus, ProfileConfig};
+use wpmmcc_protocol::{
+    AssetType, AssistPermissionTier, BoardColumn, ChecklistItem, CommandEnvelope, CommandRequest,
+    DecisionOption, EnvAction, IssueStatus, ProjectProfile,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "wpmmcc-dev",
+    version,
+    about = "wpmmcc-dev unified CLI (thin adapter over core-bus)"
+)]
+struct Cli {
+    /// Output strict single-line JSON (auto-enabled on non-TTY stdout).
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Isolate daemon, data directory, and locks (`~/.wpmmcc-dev-<profile>/`).
+    #[arg(long, global = true)]
+    profile: Option<String>,
+
+    /// Explicit project directory (defaults to current working directory).
+    #[arg(long, global = true)]
+    project_dir: Option<PathBuf>,
+
+    /// Optional short-lived human confirmation nonce issued by desktop UI.
+    #[arg(long, global = true)]
+    ui_nonce: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Run host hardware, disk, proxy, and runtime readiness probe.
+    Doctor,
+    /// Race candidate download/package mirrors concurrently.
+    MirrorTest {
+        #[arg(long, default_value = "auto")]
+        preset: String,
+    },
+    /// Scan or configure external AI Agent MCP integrations.
+    Agents {
+        #[command(subcommand)]
+        action: AgentSub,
+    },
+    /// Initialize a standardized wpmmcc-dev project skeleton.
+    Init(InitArgs),
+    /// Get comprehensive project brief for human or Agent session start.
+    Brief {
+        #[arg(long, default_value_t = true)]
+        include_standards: bool,
+        #[arg(long, default_value_t = true)]
+        include_open_issues: bool,
+    },
+    /// View, propose, or freeze project specifications.
+    Spec {
+        #[command(subcommand)]
+        action: SpecSub,
+    },
+    /// Manage Kanban board cards.
+    Board {
+        #[command(subcommand)]
+        action: BoardSub,
+    },
+    /// Create or resolve human-in-the-loop clarification/decision cards.
+    Decision {
+        #[command(subcommand)]
+        action: DecisionSub,
+    },
+    /// List, create, resolve, or verify project issues.
+    Issue {
+        #[command(subcommand)]
+        action: IssueSub,
+    },
+    /// Submit testing checklists or execute declarative run.json targets.
+    Test {
+        #[command(subcommand)]
+        action: TestSub,
+    },
+    /// Upsert docs, requirements, knowledge notes, or run.json manifest.
+    Asset {
+        #[command(subcommand)]
+        action: AssetSub,
+    },
+    /// View, create, or restore shadow VCS checkpoints.
+    Checkpoint {
+        #[command(subcommand)]
+        action: CheckpointSub,
+    },
+    /// Control multi-engine environment services.
+    Env {
+        #[command(subcommand)]
+        action: EnvSub,
+    },
+    /// Run release preflight, prepare standard packages, export, or trigger external panels.
+    Release {
+        #[command(subcommand)]
+        action: ReleaseSub,
+    },
+    /// List, reindex, or full-text search indexed local projects (SQLite FTS5).
+    Projects {
+        #[command(subcommand)]
+        action: ProjectsSub,
+    },
+    /// List or propose OpenSpec change deltas.
+    Change {
+        #[command(subcommand)]
+        action: ChangeSub,
+    },
+    /// List secret key metadata or store environment secrets in OS Keyring / vault (L3 set).
+    Secret {
+        #[command(subcommand)]
+        action: SecretSub,
+    },
+    /// Pack, preview, import, living-upgrade `.tplpkg`, or instantiate official free templates.
+    Template {
+        #[command(subcommand)]
+        action: TemplateSub,
+    },
+    /// Inspect managed runtime catalog or install isolated runtimes into the profile directory.
+    Runtime {
+        #[command(subcommand)]
+        action: RuntimeSub,
+    },
+    /// Hardware & WSL2 / storage migration assistance (`L3` for mutations).
+    Hw {
+        #[command(subcommand)]
+        action: HwSub,
+    },
+    /// Export redacted host & service diagnostic archives.
+    Diagnostics {
+        #[command(subcommand)]
+        action: DiagnosticsSub,
+    },
+    /// Refresh signed Track-B registry assets (`mirrors.json`, `agent-adapters.json`).
+    Registry {
+        #[command(subcommand)]
+        action: RegistrySub,
+    },
+    /// Manage multi-agent isolated Git worktrees (`.wpmmcc-dev/worktrees/<card_id>`).
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeSub,
+    },
+    /// Optional commercial cloud membership status, login, and logout (`$15/yr`).
+    Cloud {
+        #[command(subcommand)]
+        action: CloudSub,
+    },
+    /// P2P E2EE identity, `.syncignore` + LF incremental bundles, and Live Assist L3 queue.
+    P2p {
+        #[command(subcommand)]
+        action: P2pSub,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentSub {
+    Scan,
+    Install {
+        #[arg(long = "agent-id")]
+        agent_id: String,
+        #[arg(long, default_value = "global")]
+        scope: String,
+    },
+    Uninstall {
+        #[arg(long = "agent-id")]
+        agent_id: String,
+        #[arg(long, default_value = "global")]
+        scope: String,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ProfileArg {
+    Web,
+    Script,
+    AiLlm,
+    App,
+    Hardware,
+    Monorepo,
+}
+
+impl From<ProfileArg> for ProjectProfile {
+    fn from(value: ProfileArg) -> Self {
+        match value {
+            ProfileArg::Web => Self::Web,
+            ProfileArg::Script => Self::Script,
+            ProfileArg::AiLlm => Self::AiLlm,
+            ProfileArg::App => Self::App,
+            ProfileArg::Hardware => Self::Hardware,
+            ProfileArg::Monorepo => Self::Monorepo,
+        }
+    }
+}
+
+#[derive(Args)]
+struct InitArgs {
+    #[arg(long)]
+    dir: String,
+    #[arg(long)]
+    name: String,
+    #[arg(long = "project-type", value_enum, default_value_t = ProfileArg::Web)]
+    project_type: ProfileArg,
+}
+
+#[derive(Subcommand)]
+enum SpecSub {
+    Get,
+    Propose {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long = "criteria")]
+        criteria: Vec<String>,
+    },
+    Freeze,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ColumnArg {
+    Todo,
+    Doing,
+    Testing,
+    Done,
+}
+
+impl From<ColumnArg> for BoardColumn {
+    fn from(value: ColumnArg) -> Self {
+        match value {
+            ColumnArg::Todo => Self::Todo,
+            ColumnArg::Doing => Self::Doing,
+            ColumnArg::Testing => Self::Testing,
+            ColumnArg::Done => Self::Done,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum BoardSub {
+    List,
+    Upsert {
+        #[arg(long)]
+        card_id: Option<String>,
+        #[arg(long)]
+        title: String,
+        #[arg(long, value_enum, default_value_t = ColumnArg::Todo)]
+        column: ColumnArg,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Complete {
+        #[arg(long)]
+        card_id: String,
+    },
+    Sync {
+        #[arg(long)]
+        provider: String,
+        #[arg(long = "api-base", default_value = "https://api.github.com")]
+        api_base: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long, default_value = "")]
+        token: String,
+        #[arg(long, default_value = "both")]
+        direction: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DecisionSub {
+    Create {
+        #[arg(long)]
+        question: String,
+        #[arg(long, default_value = "")]
+        context: String,
+        #[arg(long = "option", required = true)]
+        options: Vec<String>,
+    },
+    Resolve {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        option_id: String,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum IssueStatusArg {
+    Open,
+    InProgress,
+    ReadyForRetest,
+    Closed,
+    Reopened,
+}
+
+impl From<IssueStatusArg> for IssueStatus {
+    fn from(value: IssueStatusArg) -> Self {
+        match value {
+            IssueStatusArg::Open => Self::Open,
+            IssueStatusArg::InProgress => Self::InProgress,
+            IssueStatusArg::ReadyForRetest => Self::ReadyForRetest,
+            IssueStatusArg::Closed => Self::Closed,
+            IssueStatusArg::Reopened => Self::Reopened,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum IssueSub {
+    List {
+        #[arg(long, value_enum)]
+        status: Option<IssueStatusArg>,
+    },
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        description: String,
+    },
+    Resolve {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long)]
+        knowledge: Option<String>,
+    },
+    Verify {
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value_t = true)]
+        approved: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TestSub {
+    Submit {
+        #[arg(long)]
+        card_id: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long = "step")]
+        steps: Vec<String>,
+    },
+    Run {
+        #[arg(long)]
+        target: String,
+        #[arg(long = "param")]
+        params: Vec<String>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AssetTypeArg {
+    Requirement,
+    Doc,
+    Knowledge,
+    RunManifest,
+}
+
+impl From<AssetTypeArg> for AssetType {
+    fn from(value: AssetTypeArg) -> Self {
+        match value {
+            AssetTypeArg::Requirement => Self::Requirement,
+            AssetTypeArg::Doc => Self::Doc,
+            AssetTypeArg::Knowledge => Self::Knowledge,
+            AssetTypeArg::RunManifest => Self::RunManifest,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum AssetSub {
+    Upsert {
+        #[arg(long, value_enum)]
+        asset_type: AssetTypeArg,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        content: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CheckpointSub {
+    Status,
+    Create {
+        #[arg(long)]
+        note: String,
+    },
+    Restore {
+        #[arg(long)]
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum EnvSub {
+    Status {
+        #[arg(long)]
+        service: Option<String>,
+    },
+    Up {
+        #[arg(long)]
+        service: Option<String>,
+    },
+    Down {
+        #[arg(long)]
+        service: Option<String>,
+    },
+    Exec {
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long)]
+        cmd: String,
+    },
+    Logs {
+        #[arg(long)]
+        service: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReleaseSub {
+    Preflight,
+    Prepare {
+        #[arg(long)]
+        version: String,
+    },
+    Export {
+        #[arg(long)]
+        version: String,
+    },
+    Trigger {
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProjectsSub {
+    List,
+    Reindex,
+    Search {
+        #[arg(long)]
+        query: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChangeSub {
+    List,
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        summary: String,
+        #[arg(long = "impacted")]
+        impacted: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretSub {
+    List {
+        #[arg(long = "env-profile")]
+        env_profile: Option<String>,
+    },
+    Set {
+        #[arg(long)]
+        key: String,
+        #[arg(long)]
+        value: String,
+        #[arg(long = "env-profile", default_value = "dev")]
+        env_profile: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum TemplateSub {
+    Pack {
+        #[arg(long)]
+        output: String,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "1.0.0")]
+        version: String,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    Preview {
+        #[arg(long)]
+        file: String,
+    },
+    Import {
+        #[arg(long)]
+        file: String,
+        #[arg(long)]
+        dir: String,
+        #[arg(long)]
+        name: String,
+    },
+    Upgrade {
+        #[arg(long)]
+        file: String,
+    },
+    OfficialList,
+    OfficialUse {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        dir: String,
+        #[arg(long)]
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum RuntimeSub {
+    List,
+    Install {
+        #[arg(long)]
+        tool: String,
+        #[arg(long, default_value = "auto")]
+        preset: String,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        sha256: Option<String>,
+        #[arg(long = "offline-file")]
+        offline_file: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum HwSub {
+    MigrateStorage {
+        #[arg(long = "target-dir")]
+        target_dir: String,
+    },
+    WslAssist {
+        #[arg(long, default_value_t = false)]
+        execute: bool,
+    },
+    SerialList,
+    SerialRead {
+        #[arg(long)]
+        port: String,
+        #[arg(long, default_value_t = 50)]
+        max_lines: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum DiagnosticsSub {
+    Export {
+        #[arg(long)]
+        output: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum RegistrySub {
+    Refresh {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        pubkey: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorktreeSub {
+    List,
+    Create {
+        #[arg(long = "card-id")]
+        card_id: String,
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    Remove {
+        #[arg(long = "card-id")]
+        card_id: String,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CloudSub {
+    Status,
+    Login {
+        #[arg(long = "api-url", default_value = "http://127.0.0.1:8787")]
+        api_url: String,
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        token: String,
+    },
+    Logout,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AssistTierArg {
+    ReadOnlyDiag,
+    ConfigAssist,
+    ControlledAssist,
+}
+
+impl From<AssistTierArg> for AssistPermissionTier {
+    fn from(value: AssistTierArg) -> Self {
+        match value {
+            AssistTierArg::ReadOnlyDiag => Self::ReadOnlyDiag,
+            AssistTierArg::ConfigAssist => Self::ConfigAssist,
+            AssistTierArg::ControlledAssist => Self::ControlledAssist,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum P2pSub {
+    Identity,
+    Pack {
+        #[arg(long)]
+        output: String,
+        #[arg(long = "base-manifest")]
+        base_manifest: Option<String>,
+    },
+    Apply {
+        #[arg(long)]
+        bundle: String,
+    },
+    Diff {
+        #[arg(long)]
+        bundle: String,
+    },
+    AssistPropose {
+        #[arg(long)]
+        peer: String,
+        #[arg(long, value_enum, default_value_t = AssistTierArg::ConfigAssist)]
+        tier: AssistTierArg,
+        #[arg(long)]
+        summary: String,
+        #[arg(long)]
+        cmd: Option<String>,
+    },
+    AssistApprove {
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value_t = true)]
+        approved: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let emit_json = cli.json || !std::io::stdout().is_terminal();
+
+    let profile_cfg = ProfileConfig::resolve(cli.profile.as_deref());
+    let bus = CommandBus::new(profile_cfg);
+
+    let caller = CallerContext::LocalCli {
+        interactive_tty: is_tty,
+        ui_nonce: cli.ui_nonce,
+    };
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_dir = cli.project_dir.as_deref().unwrap_or(&cwd);
+
+    let req = match cli.command {
+        Commands::Doctor => CommandRequest::HwDoctor,
+        Commands::MirrorTest { preset } => CommandRequest::MirrorRace { preset },
+        Commands::Agents { action } => match action {
+            AgentSub::Scan => CommandRequest::AgentScan,
+            AgentSub::Install { agent_id, scope } => {
+                CommandRequest::AgentInstall { agent_id, scope }
+            }
+            AgentSub::Uninstall { agent_id, scope } => {
+                CommandRequest::AgentUninstall { agent_id, scope }
+            }
+        },
+        Commands::Init(args) => CommandRequest::ProjectInit {
+            dir: args.dir,
+            name: args.name,
+            profile: args.project_type.into(),
+        },
+        Commands::Brief {
+            include_standards,
+            include_open_issues,
+        } => CommandRequest::BriefGet {
+            include_standards,
+            include_open_issues,
+        },
+        Commands::Spec { action } => match action {
+            SpecSub::Get => CommandRequest::SpecGet,
+            SpecSub::Propose {
+                title,
+                summary,
+                criteria,
+            } => CommandRequest::SpecPropose {
+                title,
+                summary_plain: summary,
+                acceptance_criteria: criteria,
+            },
+            SpecSub::Freeze => CommandRequest::SpecFreeze,
+        },
+        Commands::Board { action } => match action {
+            BoardSub::List => CommandRequest::BoardList,
+            BoardSub::Upsert {
+                card_id,
+                title,
+                column,
+                note,
+            } => CommandRequest::BoardUpsert {
+                card_id,
+                title,
+                column: column.into(),
+                note,
+            },
+            BoardSub::Complete { card_id } => CommandRequest::BoardComplete { card_id },
+            BoardSub::Sync {
+                provider,
+                api_base,
+                repo,
+                token,
+                direction,
+            } => CommandRequest::BoardSyncExternal {
+                provider,
+                api_base,
+                repo_or_workspace: repo,
+                token,
+                direction,
+            },
+        },
+        Commands::Decision { action } => match action {
+            DecisionSub::Create {
+                question,
+                context,
+                options,
+            } => CommandRequest::DecisionCreate {
+                question_plain: question,
+                context_plain: context,
+                options: options
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, label)| DecisionOption {
+                        id: format!("opt_{}", i + 1),
+                        label,
+                        tradeoff: None,
+                    })
+                    .collect(),
+            },
+            DecisionSub::Resolve { id, option_id } => CommandRequest::DecisionResolve {
+                decision_id: id,
+                option_id,
+            },
+        },
+        Commands::Issue { action } => match action {
+            IssueSub::List { status } => CommandRequest::IssueList {
+                status: status.map(Into::into),
+            },
+            IssueSub::Create { title, description } => {
+                CommandRequest::IssueCreate { title, description }
+            }
+            IssueSub::Resolve {
+                id,
+                summary,
+                knowledge,
+            } => CommandRequest::IssueResolve {
+                issue_id: id,
+                fix_summary_plain: summary,
+                knowledge_note: knowledge,
+            },
+            IssueSub::Verify { id, approved } => CommandRequest::IssueVerify {
+                issue_id: id,
+                approved,
+            },
+        },
+        Commands::Test { action } => match action {
+            TestSub::Submit {
+                card_id,
+                summary,
+                steps,
+            } => CommandRequest::TestSubmit {
+                card_id,
+                summary_plain: summary,
+                checklist: steps
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, action)| ChecklistItem {
+                        step: (i + 1) as u32,
+                        action,
+                        expected: "确认符合预期".to_string(),
+                        passed: false,
+                    })
+                    .collect(),
+            },
+            TestSub::Run { target, params } => CommandRequest::TestRun {
+                target_id: target,
+                inputs: parse_kv_params(&params),
+            },
+        },
+        Commands::Asset { action } => match action {
+            AssetSub::Upsert {
+                asset_type,
+                id,
+                title,
+                content,
+            } => CommandRequest::AssetUpsert {
+                asset_type: asset_type.into(),
+                id,
+                title,
+                content,
+            },
+        },
+        Commands::Checkpoint { action } => match action {
+            CheckpointSub::Status => CommandRequest::VcsCheckpointStatus,
+            CheckpointSub::Create { note } => CommandRequest::VcsCheckpointCreate { note },
+            CheckpointSub::Restore { id } => {
+                CommandRequest::VcsCheckpointRestore { checkpoint_id: id }
+            }
+        },
+        Commands::Env { action } => match action {
+            EnvSub::Status { service } => CommandRequest::EnvControl {
+                target_service: service,
+                action: EnvAction::Status,
+                command: None,
+            },
+            EnvSub::Up { service } => CommandRequest::EnvControl {
+                target_service: service,
+                action: EnvAction::Up,
+                command: None,
+            },
+            EnvSub::Down { service } => CommandRequest::EnvControl {
+                target_service: service,
+                action: EnvAction::Down,
+                command: None,
+            },
+            EnvSub::Exec { service, cmd } => CommandRequest::EnvControl {
+                target_service: service,
+                action: EnvAction::Exec,
+                command: Some(cmd),
+            },
+            EnvSub::Logs { service } => CommandRequest::EnvControl {
+                target_service: service,
+                action: EnvAction::Logs,
+                command: None,
+            },
+        },
+        Commands::Release { action } => match action {
+            ReleaseSub::Preflight => CommandRequest::ReleasePreflight,
+            ReleaseSub::Prepare { version } => CommandRequest::ReleasePrepare { version },
+            ReleaseSub::Export { version } => CommandRequest::ReleaseExport { version },
+            ReleaseSub::Trigger {
+                target,
+                version,
+                endpoint,
+                token,
+                dry_run,
+            } => CommandRequest::ReleaseTrigger {
+                target,
+                version,
+                endpoint,
+                token,
+                dry_run,
+            },
+        },
+        Commands::Projects { action } => match action {
+            ProjectsSub::List => CommandRequest::ProjectList,
+            ProjectsSub::Reindex => CommandRequest::ProjectReindex,
+            ProjectsSub::Search { query } => CommandRequest::ProjectSearch { query },
+        },
+        Commands::Change { action } => match action {
+            ChangeSub::List => CommandRequest::ChangeDeltaList,
+            ChangeSub::Create {
+                title,
+                summary,
+                impacted,
+            } => CommandRequest::ChangeDeltaCreate {
+                title,
+                summary_plain: summary,
+                impacted_specs: impacted,
+            },
+        },
+        Commands::Secret { action } => match action {
+            SecretSub::List { env_profile } => CommandRequest::SecretListKeys { env_profile },
+            SecretSub::Set {
+                key,
+                value,
+                env_profile,
+            } => CommandRequest::SecretSet {
+                key,
+                value,
+                env_profile,
+            },
+        },
+        Commands::Template { action } => match action {
+            TemplateSub::Pack {
+                output,
+                id,
+                name,
+                version,
+                description,
+            } => CommandRequest::TemplatePack {
+                output_path: output,
+                template_id: id,
+                name,
+                version,
+                description,
+            },
+            TemplateSub::Preview { file } => CommandRequest::TemplatePreview { template_path: file },
+            TemplateSub::Import { file, dir, name } => CommandRequest::TemplateImport {
+                template_path: file,
+                dest_dir: dir,
+                project_name: name,
+            },
+            TemplateSub::Upgrade { file } => CommandRequest::TemplateUpgrade { template_path: file },
+            TemplateSub::OfficialList => CommandRequest::TemplateCatalogOfficial,
+            TemplateSub::OfficialUse { id, dir, name } => {
+                CommandRequest::TemplateInstantiateOfficial {
+                    template_id: id,
+                    dest_dir: dir,
+                    project_name: name,
+                }
+            }
+        },
+        Commands::Runtime { action } => match action {
+            RuntimeSub::List => CommandRequest::RuntimeCatalogList,
+            RuntimeSub::Install {
+                tool,
+                preset,
+                url,
+                sha256,
+                offline_file,
+            } => CommandRequest::RuntimeInstall {
+                tool_id: tool,
+                preset,
+                source_url: url,
+                expected_sha256: sha256,
+                offline_archive: offline_file,
+            },
+        },
+        Commands::Hw { action } => match action {
+            HwSub::MigrateStorage { target_dir } => CommandRequest::HwMigrateStorage { target_dir },
+            HwSub::WslAssist { execute } => CommandRequest::HwWslAssist { execute },
+            HwSub::SerialList => CommandRequest::HardwareSerialList,
+            HwSub::SerialRead { port, max_lines } => CommandRequest::HardwareSerialRead {
+                port,
+                max_lines: Some(max_lines),
+            },
+        },
+        Commands::Diagnostics { action } => match action {
+            DiagnosticsSub::Export { output } => {
+                CommandRequest::DiagnosticsExport { output_path: output }
+            }
+        },
+        Commands::Registry { action } => match action {
+            RegistrySub::Refresh { url, pubkey } => CommandRequest::RegistryRefresh {
+                url,
+                public_key_b64: pubkey,
+            },
+        },
+        Commands::Worktree { action } => match action {
+            WorktreeSub::List => CommandRequest::WorktreeList,
+            WorktreeSub::Create { card_id, branch } => CommandRequest::WorktreeCreate {
+                card_id,
+                branch_name: branch,
+            },
+            WorktreeSub::Remove { card_id, force } => {
+                CommandRequest::WorktreeRemove { card_id, force }
+            }
+        },
+        Commands::Cloud { action } => match action {
+            CloudSub::Status => CommandRequest::CloudSessionStatus,
+            CloudSub::Login {
+                api_url,
+                email,
+                token,
+            } => CommandRequest::CloudLogin {
+                api_base_url: api_url,
+                email,
+                access_token: token,
+            },
+            CloudSub::Logout => CommandRequest::CloudLogout,
+        },
+        Commands::P2p { action } => match action {
+            P2pSub::Identity => CommandRequest::P2pIdentity,
+            P2pSub::Pack {
+                output,
+                base_manifest,
+            } => CommandRequest::P2pSyncPack {
+                output_path: output,
+                base_manifest_path: base_manifest,
+            },
+            P2pSub::Apply { bundle } => CommandRequest::P2pSyncApply {
+                bundle_path: bundle,
+            },
+            P2pSub::Diff { bundle } => CommandRequest::P2pSyncDiff {
+                bundle_path: bundle,
+            },
+            P2pSub::AssistPropose {
+                peer,
+                tier,
+                summary,
+                cmd,
+            } => CommandRequest::P2pAssistPropose {
+                peer_node_id: peer,
+                tier: tier.into(),
+                summary_plain: summary,
+                proposed_command: cmd,
+            },
+            P2pSub::AssistApprove { id, approved } => CommandRequest::P2pAssistApprove {
+                request_id: id,
+                approved,
+            },
+        },
+    };
+
+    let envelope = bus.dispatch(&caller, Some(project_dir), req).await;
+    bus.notify_daemon_for_envelope(&envelope).await;
+    let exit_code = i32::from(!envelope.ok);
+    print_envelope(&envelope, emit_json);
+    process::exit(exit_code);
+}
+
+fn parse_kv_params(items: &[String]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for item in items {
+        if let Some((k, v)) = item.split_once('=') {
+            map.insert(k.trim().to_string(), v.to_string());
+        }
+    }
+    map
+}
+
+fn print_envelope(env: &CommandEnvelope<serde_json::Value>, emit_json: bool) {
+    if emit_json {
+        println!("{}", serde_json::to_string(env).unwrap_or_default());
+        return;
+    }
+
+    if env.ok {
+        println!("[OK] {} ({} ms)", env.command_id, env.meta.duration_ms);
+        for w in &env.advisory_warnings {
+            println!("  [提示 {}] {}", w.code, w.message);
+        }
+        if let Some(data) = &env.data {
+            println!("{}", serde_json::to_string_pretty(data).unwrap_or_default());
+        }
+    } else if let Some(err) = &env.error {
+        eprintln!("[ERR {:?}] {}", err.code, err.message);
+        eprintln!("  建议: {}", err.hint);
+    }
+}

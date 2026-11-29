@@ -1,0 +1,17 @@
+[package]
+name = "wpmmcc-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Single-source data contracts, error codes, and L0-L3 command descriptors for wpmmcc-dev"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }
+specta = { workspace = true }

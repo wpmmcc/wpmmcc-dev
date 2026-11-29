@@ -1,0 +1,44 @@
+# Commercial Open-Source Compliance Firewall for wpmmcc-dev (DOC-02)
+# Core client, kernel, PM, template, and P2P crates MUST remain strictly permissive
+# (zero GPL/AGPL/LGPL/SSPL/BUSL source embedding).
+
+[graph]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "0BSD",
+    "Unlicense",
+    "CDLA-Permissive-2.0",
+    # File-level weak copyleft permitted solely for transitive platform/UI crates
+    # (`option-ext`, `cssparser`, `selectors`, `dtoa-short`) and isolated Phase 3 `serialport`.
+    "MPL-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+deny = [
+    { name = "openssl" },
+    { name = "openssl-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

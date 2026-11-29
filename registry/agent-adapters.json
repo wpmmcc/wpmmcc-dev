@@ -1,0 +1,184 @@
+{
+  "schema_version": "1.0",
+  "updated_at": "2026-11-28T06:00:00Z",
+  "mcp_server_binary": "wpmmcc-dev-mcp",
+  "adapters": [
+    {
+      "id": "codebuddy",
+      "name": "CodeBuddy / WorkBuddy",
+      "region": "cn",
+      "cli_names": ["codebuddy", "workbuddy"],
+      "config_dirs": ["~/.codebuddy"],
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.codebuddy/.mcp.json",
+        "project_path": ".mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "skills_dir": "~/.codebuddy/skills/wpmmcc-dev"
+    },
+    {
+      "id": "trae",
+      "name": "TRAE (国内版 / 国际版)",
+      "region": "cn",
+      "cli_names": ["trae"],
+      "config_dirs": ["~/.trae"],
+      "desktop_paths": {
+        "macos": ["/Applications/TRAE.app"],
+        "windows": ["%LOCALAPPDATA%\\Programs\\TRAE\\TRAE.exe"]
+      },
+      "mcp": {
+        "scope": "project_auto_global_guided",
+        "project_path": ".trae/mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "guided_manual_global"
+      },
+      "skills_dir": ".agents/skills/wpmmcc-dev"
+    },
+    {
+      "id": "qoder",
+      "name": "阿里 Qoder",
+      "region": "cn",
+      "cli_names": ["qoder"],
+      "config_dirs": ["~/.qoder"],
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.qoder/settings.json",
+        "project_path": ".qoder/settings.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "cli_or_merge"
+      },
+      "skills_dir": ".agents/skills/wpmmcc-dev"
+    },
+    {
+      "id": "kimi-code",
+      "name": "Kimi Code",
+      "region": "cn",
+      "cli_names": ["kimi", "kimi-code"],
+      "config_dirs": ["~/.kimi-code"],
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.kimi-code/mcp.json",
+        "project_path": ".kimi-code/mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "skills_dir": ".agents/skills/wpmmcc-dev"
+    },
+    {
+      "id": "claude-code",
+      "name": "Claude Code",
+      "region": "global",
+      "cli_names": ["claude"],
+      "config_dirs": ["~/.claude"],
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.claude.json",
+        "project_path": ".mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "cli_or_merge"
+      },
+      "skills_dir": "~/.claude/skills/wpmmcc-dev"
+    },
+    {
+      "id": "codex",
+      "name": "OpenAI Codex CLI",
+      "region": "global",
+      "cli_names": ["codex"],
+      "config_dirs": ["~/.codex"],
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.codex/config.toml",
+        "project_path": ".codex/config.toml",
+        "format": "toml",
+        "root_key": "mcp_servers",
+        "install_mode": "toml_edit_merge"
+      },
+      "skills_dir": "~/.codex/skills/wpmmcc-dev"
+    },
+    {
+      "id": "factory-droid",
+      "name": "Factory Droid",
+      "region": "global",
+      "cli_names": ["droid"],
+      "config_dirs": ["~/.factory"],
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.factory/mcp.json",
+        "project_path": ".factory/mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "skills_dir": ".agents/skills/wpmmcc-dev"
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "region": "global",
+      "cli_names": ["opencode"],
+      "config_dirs": ["~/.config/opencode"],
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.config/opencode/opencode.jsonc",
+        "project_path": "opencode.jsonc",
+        "format": "jsonc",
+        "root_key": "mcp",
+        "install_mode": "jsonc_merge"
+      },
+      "skills_dir": ".agents/skills/wpmmcc-dev"
+    },
+    {
+      "id": "cursor",
+      "name": "Cursor",
+      "region": "global",
+      "cli_names": ["cursor"],
+      "config_dirs": ["~/.cursor"],
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.cursor/mcp.json",
+        "project_path": ".cursor/mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "skills_dir": ".agents/skills/wpmmcc-dev"
+    },
+    {
+      "id": "vscode",
+      "name": "VS Code",
+      "region": "global",
+      "cli_names": ["code"],
+      "config_dirs": ["~/.vscode"],
+      "mcp": {
+        "scope": "project",
+        "project_path": ".vscode/mcp.json",
+        "format": "json",
+        "root_key": "servers",
+        "install_mode": "surgical_merge"
+      },
+      "skills_dir": ".agents/skills/wpmmcc-dev"
+    },
+    {
+      "id": "windsurf",
+      "name": "Windsurf",
+      "region": "global",
+      "cli_names": ["windsurf"],
+      "config_dirs": ["~/.codeium/windsurf"],
+      "mcp": {
+        "scope": "global_only",
+        "global_path": "~/.codeium/windsurf/mcp_config.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "skills_dir": ".agents/skills/wpmmcc-dev"
+    }
+  ]
+}

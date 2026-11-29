@@ -1,0 +1,34 @@
+[package]
+name = "wpmmcc-pm-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Local SQLite WAL+FTS5 index, shadow .tar.zst checkpoints, .tplpkg living templates, OS keyring secrets, and file watcher"
+
+[lints]
+workspace = true
+
+[dependencies]
+wpmmcc-protocol = { workspace = true }
+wpmmcc-env-providers = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+regex = { workspace = true }
+tar = { workspace = true }
+zstd = { workspace = true }
+walkdir = { workspace = true }
+rusqlite = { workspace = true }
+keyring = { workspace = true }
+notify = { workspace = true }
+fs2 = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }

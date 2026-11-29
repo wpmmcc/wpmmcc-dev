@@ -1,0 +1,99 @@
+name: Nightly E2E (L4 / L5 / L6 Cross-OS)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *"
+
+jobs:
+  nightly-e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node & pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux Tauri & keyring dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev
+
+      - name: Build frontend bundles & binaries
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal build
+          cargo build --bins
+
+      - name: L4 — Project init, preflight, release dry-run & provider lifecycle E2E
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, shutil, subprocess, tempfile
+
+          cli = str(pathlib.Path("target/debug/wpmmcc-dev" + (".exe" if os.name == "nt" else "")))
+          tmp = tempfile.mkdtemp(prefix="wpmmcc_l4_")
+          try:
+              proj = os.path.join(tmp, "demo-web")
+              subprocess.run([cli, "--profile", "nightly-l6", "--json", "init", "--dir", proj, "--name", "demo-web", "--project-type", "web"], check=True)
+              r_pre = subprocess.run([cli, "--profile", "nightly-l6", "--project-dir", proj, "--json", "release", "preflight"], check=True, capture_output=True, text=True)
+              assert json.loads(r_pre.stdout)["ok"]
+              r_env = subprocess.run([cli, "--profile", "nightly-l6", "--project-dir", proj, "--json", "env", "status"], check=True, capture_output=True, text=True)
+              assert json.loads(r_env.stdout)["ok"]
+              print("L4_E2E_PASSED")
+          finally:
+              shutil.rmtree(tmp, ignore_errors=True)
+          PY
+
+      - name: L5 — Cross-OS Hardware, Providers, Worktree, P2P, Relay & Cloud Suite
+        run: |
+          cargo test -p wpmmcc-hw-advisor -p wpmmcc-env-providers -p wpmmcc-pm-engine -p wpmmcc-p2p-sync -p wpmmcc-relay-server -p wpmmcc-cloud-api -- --nocapture
+
+      - name: L6 — Isolated Profile CLI, MCP 10-Tool Guard & Desktop Smoke with User File Preservation
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, shutil, subprocess
+
+          ext = ".exe" if os.name == "nt" else ""
+          prof = pathlib.Path.home() / ".wpmmcc-dev-nightly-l6"
+          keep = prof / "user-projects" / "critical.txt"
+          keep.parent.mkdir(parents=True, exist_ok=True)
+          keep.write_text("must-survive-lifecycle", encoding="utf-8")
+
+          try:
+              mcp = str(pathlib.Path("target/debug/wpmmcc-dev-mcp" + ext))
+              desktop = str(pathlib.Path("target/debug/wpmmcc-desktop" + ext))
+
+              r_mcp = subprocess.run([mcp, "--profile", "nightly-l6", "--self-check"], check=True, capture_output=True, text=True)
+              mcp_info = json.loads(r_mcp.stdout)
+              assert mcp_info["tool_count"] == 10 and mcp_info["l3_exposed"] is False, mcp_info
+
+              r_desk = subprocess.run([desktop, "--profile", "nightly-l6", "--smoke-test"], check=True, capture_output=True, text=True)
+              assert json.loads(r_desk.stdout)["ok"] is True
+
+              assert keep.read_text(encoding="utf-8") == "must-survive-lifecycle"
+              print("L6_E2E_PASSED")
+          finally:
+              shutil.rmtree(prof, ignore_errors=True)
+          PY

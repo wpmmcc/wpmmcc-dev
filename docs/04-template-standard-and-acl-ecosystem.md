@@ -1,0 +1,176 @@
+# 文档 04：项目模板标准化协议、活模板升级与万级授权生态
+
+| 文档属性 | 内容 |
+|---|---|
+| **文档编号** | `DOC-04`（对应文件名 `04-template-standard-and-acl-ecosystem.md`） |
+| **版本状态** | `v1.0.0` · 正式立项基线 |
+| **上游依赖文档** | [01-business-architecture-and-commercialization.md](./01-business-architecture-and-commercialization.md), [02-technical-architecture-and-oss-compliance.md](./02-technical-architecture-and-oss-compliance.md), [03-hardware-advisor-and-multi-engine-env.md](./03-hardware-advisor-and-multi-engine-env.md) |
+| **下游关联文档** | [05-unified-control-plane-cli-mcp-protocol.md](./05-unified-control-plane-cli-mcp-protocol.md), [07-ui-ux-and-domain-adaptive-interaction.md](./07-ui-ux-and-domain-adaptive-interaction.md), [08-p2p-collaboration-cloud-and-billing.md](./08-p2p-collaboration-cloud-and-billing.md), [09-delivery-packaging-and-external-triggers.md](./09-delivery-packaging-and-external-triggers.md), [10-qa-sre-dogfooding-and-roadmap.md](./10-qa-sre-dogfooding-and-roadmap.md) |
+| **对应工程模块** | `crates/pm-engine`, `apps/cloud-api`, `apps/web-portal`, `registry/templates/` |
+
+---
+
+## 一、标准模板包（`.tplpkg`）的 6 段统一结构
+
+为实现“一套模板同时交付环境、AI 规范、测试表单与上线配置”并保持极小传输体积，每个项目模板统一打包为带 Ed25519 签名的 `.tplpkg`（`.tar.zst` 归档，常规 50KB–10MB，**严禁打入运行时二进制、依赖缓存与模型权重**）：
+
+```text
+my-template.tplpkg/
+├── template.json          # ① 身份元数据、profile、硬件最低要求、可见性与签名
+├── wizard.schema.json     # ② 建项向导白话表单定义 (JSON Schema)
+├── workspace.toml.tmpl    # ③ 多引擎环境组合配方 (支持 Jinja/Handlebars 变量插值)
+├── governance/            # ④ 给 AI 的规范与渐进式技能包
+│   ├── constitution.md    #    领域项目宪法与红线 (Agent 只读)
+│   ├── charter.md.tmpl    #    初始项目启动卡模板
+│   └── skills/            #    领域专精 SKILL.md (如 Web 排障 / AI 评测 / 硬件烧录)
+├── testing/               # ⑤ 领域验收契约
+│   ├── run.json.tmpl      #    可视化表单测试目标定义
+│   └── smoke.checks.json  #    自动软冒烟检查列表
+├── delivery/              # ⑥ 标准化生产交付配置模板 (Compose / DEPLOY.md / 面板配方)
+└── scaffold/              # ⑦ 纯净业务骨架源码 (借鉴 Copier _subdirectory 与元文件物理隔离)
+```
+
+### 1. `template.json` 核心契约示例
+
+```json
+{
+  "schema_version": "1.0",
+  "template_id": "tpl_ai_rag_starter",
+  "slug": "local-rag-kb",
+  "version": "1.2.0",
+  "name": "本地私有 AI 知识库工作台",
+  "profile": "ai-llm",
+  "visibility": "designated_paid",
+  "author": { "user_id": "usr_9821", "badge": "verified_creator" },
+  "supported_targets": ["win-x64", "win-arm64", "darwin-x64", "darwin-arm64", "linux-x64", "linux-arm64"],
+  "hardware_requirements": {
+    "min_ram_gb": 16,
+    "min_disk_gb": 15,
+    "min_vram_gb": 6,
+    "gpu_backends": ["cuda", "metal", "cpu-fallback"]
+  },
+  "managed_paths": [
+    "workspace.toml",
+    "standards/constitution.md",
+    ".agents/skills/**",
+    "delivery/**"
+  ],
+  "package_sha256": "e3b0c44298fc1c14..."
+}
+```
+
+### 2. `wizard.schema.json` 向导动态表单示例
+
+```json
+{
+  "schema_version": "1.0",
+  "steps": [
+    {
+      "id": "basic",
+      "title_zh": "给你的知识库起个名字",
+      "fields": [
+        { "key": "project_name", "type": "string", "label_zh": "项目名称", "required": true },
+        { "key": "llm_mode", "type": "select", "label_zh": "模型运行方式", "options": ["local_ollama", "cloud_api"], "default": "local_ollama" },
+        { "key": "enable_web_ui", "type": "boolean", "label_zh": "附带网页问答界面", "default": true }
+      ]
+    }
+  ]
+}
+```
+
+---
+
+## 二、6 大项目类型的模板差异化规范矩阵
+
+| 项目类型 (`profile`) | 环境配方 (`workspace.toml`) | 领域宪法核心规范 (`constitution.md`) | 验收与冒烟契约 (`testing/`) | 同步忽略清单 (`.syncignore`) | 标准交付导出 (`delivery/`) |
+|---|---|---|---|---|---|
+| **`web`** (Web 全栈/CMS) | `Mise/Podman` + DB/Redis + `Caddy(HTTPS)` | 禁止硬编码 `localhost`；必须提供 `/health`；密钥走 `.env` | Axum 反代预览 + HTTP 200 & 无 Console Error | `node_modules/`, `vendor/`, `.next/`, DB 卷 | `Dockerfile` + `compose.prod.yml` + 1Panel/Coolify 配方 + `DEPLOY.md` |
+| **`script`** (后端脚本/自动化) | `uv`/`Mise` 或隔离 `Podman` | 每写新脚本须同步维护 `run.json`；严禁写死宿主机绝对路径 | `run.json` 表单跑测 + `--self-check` 退出码 0 | `.venv/`, `__pycache__/`, 大型输出数据 | 可移植运行包 / `cron` / `systemd` / 容器定时任务 |
+| **`ai-llm`** (AI/LLM 应用) | `uv`/`Pixi` + `Ollama` + 向量库容器 | 声明最低内存/显存；评测集与提示词解耦；严禁日志打印 Key | 批量评测样本表单 + 模型延迟与连通探针 | `*.gguf`, `*.safetensors`, `.pixi/`, 模型缓存 | API 编排包 + `models.lock` + 硬件需求卡 |
+| **`app`** *(二期)* (桌面/移动 App) | `Mise` + `FVM` / Tauri / Android SDK | 明确目标平台 ABI；跨端路径与权限声明规范 | 一键构建唤起模拟器/客户端 + 崩溃日志采集 | `target/`, `build/`, `.gradle/`, `Pods/` | 多端安装包构建流水线 + GitHub/Gitee Releases 配置 |
+| **`hardware`** *(三期)* (智能硬件/IoT) | `PlatformIO Core` / `Arduino CLI` | 锁死板卡 FQBN、引脚映射表与波特率；禁用高危熔丝命令 | 固件编译（检查 Flash/RAM 占用）+ 串口报文监视 | `.pio/build/`, 交叉编译缓存 | 烧录固件包 (`.bin/.hex`) + 接线/烧录白话指南 |
+| **`monorepo`** (多服务复合) | `[[services]]` 自由组合以上任意引擎 | 定义跨服务接口契约与端口段防冲突规则 | 按子服务分组的多 Tab 预览与联合健康灯 | 各子服务忽略规则并集 | 多服务联合编排生产交付包 |
+
+---
+
+## 三、Copier 启发式「活模板升级机制」（`.template-lock.json`）
+
+传统模板在项目初始化后即失去联系，作者修复了环境坑或升级了 AI 规范后，老用户无法受益。`wpmmcc-dev` 在项目根目录生成 `.template-lock.json` 维护模板血缘：
+
+```json
+{
+  "schema_version": "1.0",
+  "template_id": "tpl_ai_rag_starter",
+  "installed_version": "1.2.0",
+  "answers": { "project_name": "公司法务助手", "llm_mode": "local_ollama", "enable_web_ui": true },
+  "managed_files": {
+    "workspace.toml": "sha256:9a81...",
+    "standards/constitution.md": "sha256:44cd..."
+  }
+}
+```
+
+### 安全受控升级流程
+1. 检测到云端存在 `v1.3.0` 时，项目顶部显示温和提示「模板有更新（修复了容器启动兼容并增强 AI 规范）」。
+2. 用户点确认升级 → 内核首先利用 `gitoxide` 创建**自动时光机影子快照**。
+3. **三方比对（3-Way Merge）**：严格只针对 `managed_files` 范围内的环境、宪法、Skills 与交付模板执行更新；**对用户自己修改过的业务代码（`scaffold/` 衍生文件）绝不强行覆盖**，若 `managed_files` 曾被用户手工微调则弹出直观差异合并确认。
+
+---
+
+## 四、万级指定付费用户 ACL 授权与商业流转架构
+
+依据商业规范：付费会员（`$15/年`）最多发布 **100 个**模板；可见性支持 **公开免费**（免费用户免登录即可无限导入）或 **指定付费用户可用**（单模板支持 **10,000+** 指定用户，且被授权人必须是有效付费会员）。
+
+### 1. PostgreSQL 高性能数据模型
+
+```sql
+CREATE TABLE templates (
+    id              TEXT PRIMARY KEY,
+    owner_user_id   TEXT NOT NULL,
+    slug            TEXT NOT NULL,
+    visibility      TEXT NOT NULL CHECK (visibility IN ('free_public', 'designated_paid')),
+    latest_version  TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('active', 'suspended', 'deleted')),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (owner_user_id, slug)
+);
+
+-- 核心万级授权表：联合主键支持 10 万+ 授权记录下 1ms 级点查
+CREATE TABLE template_grants (
+    template_id     TEXT NOT NULL REFERENCES templates(id),
+    grantee_user_id TEXT NOT NULL,
+    grant_source    TEXT NOT NULL CHECK (grant_source IN ('manual', 'csv_batch', 'invite_code', 'webhook')),
+    granted_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    revoked_at      TIMESTAMPTZ,
+    PRIMARY KEY (template_id, grantee_user_id)
+);
+CREATE INDEX idx_grants_user ON template_grants (grantee_user_id) WHERE revoked_at IS NULL;
+
+-- 批量兑换码与邀请链接表（无需作者手动录入 1 万个邮箱）
+CREATE TABLE template_invite_codes (
+    code_hash       TEXT PRIMARY KEY,
+    template_id     TEXT NOT NULL REFERENCES templates(id),
+    max_uses        INT NOT NULL,
+    used_count      INT NOT NULL DEFAULT 0,
+    expires_at      TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+### 2. 作者端 3 种万级批量授权方式
+1. **CSV / 账号列表批量导入**：官网创作者后台或 `wpmmcc-dev template grant-csv` 一次性上传 1 万行用户 ID/邮箱，异步批处理入库并返回未注册/未付费明细。
+2. **限次兑换码 / 专属邀请链接**：作者生成 1 条最多可被 10,000 人领取的链接；未付费学员点开链接时，引导先完成 `$15/年` 会员开通，支付成功自动绑定授权并拉起桌面端一键建项。
+3. **外部平台 Webhook 自动发权**：提供签名 Webhook API，方便知识星球、小鹅通、Stripe、Gumroad 等课程/社群平台在成交后自动调用接口为用户开通指定模板权限。
+
+### 3. 动态双重鉴权下载与宽容过期策略
+1. 客户端导入 `designated_paid` 模板 → 请求 `POST /v1/templates/{id}/acquire`。
+2. 云端原子校验：① 申请者是**有效付费会员**；② `template_grants` 存在未撤销记录；③ 模板 `status = 'active'`。
+3. 通过后签发 **5 分钟短时效 CDN 签名 URL（Cloudflare R2 / OSS）**，客户端直接从边缘 CDN 高速拉取（不消耗应用服务器和 `app-relay` 带宽）。
+4. **到期/撤销不锁本地代码**：会员到期或作者撤销授权后，用户本机**已经创建好并正在开发的项目 100% 保留完整运行能力**，仅禁止新建基于该模板的项目或拉取该模板后续新版本。
+
+---
+
+## 五、模板安全防投毒与三级信任治理
+
+* **零静默钩子铁律**：严禁模板在导入或升级阶段静默执行任意宿主机 Shell 脚本！所有环境初始化必须通过受审声明式 `workspace.toml` 由 `env-providers` 解释执行；用户在点击创建前必须看到「模板安全预览单」（列出将拉取哪些托管引擎、需要哪些系统权限、暴露哪些本地端口）。
+* **三级徽章与云端安检**：区分 `官方模板`、`认证创作者`、`普通社区模板`；发布 `.tplpkg` 时云端静态扫描危险命令、硬编码密钥与可疑外链，配合用户举报与云端**全网一键紧急下架熔断机制**。

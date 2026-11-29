@@ -1,0 +1,124 @@
+{
+  "schema_version": "1.0",
+  "updated_at": "2026-11-28T06:00:00Z",
+  "presets": {
+    "auto": { "strategy": "concurrent_head_race", "timeout_ms": 2000 },
+    "china_mainland": { "priority": ["cn_mirror", "official"] },
+    "global": { "priority": ["official", "cn_mirror"] }
+  },
+  "layers": {
+    "binaries": {
+      "mise": {
+        "official": "https://github.com/jdx/mise/releases/download",
+        "cn_mirror": "https://mirrors.wpmmcc.dev/github/jdx/mise/releases/download"
+      },
+      "uv": {
+        "official": "https://github.com/astral-sh/uv/releases/download",
+        "cn_mirror": "https://mirrors.wpmmcc.dev/github/astral-sh/uv/releases/download"
+      },
+      "pixi": {
+        "official": "https://github.com/prefix-dev/pixi/releases/download",
+        "cn_mirror": "https://mirrors.wpmmcc.dev/github/prefix-dev/pixi/releases/download"
+      },
+      "caddy": {
+        "official": "https://github.com/caddyserver/caddy/releases/download",
+        "cn_mirror": "https://mirrors.wpmmcc.dev/github/caddyserver/caddy/releases/download"
+      }
+    },
+    "containers": {
+      "registries_cn": [
+        "docker.m.daocloud.io",
+        "mirror.ccs.tencentyun.com"
+      ],
+      "registries_official": [
+        "docker.io",
+        "ghcr.io"
+      ]
+    },
+    "package_managers": {
+      "cn": {
+        "NPM_CONFIG_REGISTRY": "https://registry.npmmirror.com",
+        "UV_INDEX_URL": "https://pypi.tuna.tsinghua.edu.cn/simple",
+        "PIP_INDEX_URL": "https://pypi.tuna.tsinghua.edu.cn/simple",
+        "GOPROXY": "https://goproxy.cn,direct"
+      },
+      "official": {
+        "NPM_CONFIG_REGISTRY": "https://registry.npmjs.org",
+        "UV_INDEX_URL": "https://pypi.org/simple",
+        "PIP_INDEX_URL": "https://pypi.org/simple",
+        "GOPROXY": "https://proxy.golang.org,direct"
+      }
+    },
+    "models": {
+      "cn": {
+        "HF_ENDPOINT": "https://hf-mirror.com",
+        "MODELSCOPE_MIRROR": "https://www.modelscope.cn"
+      },
+      "official": {
+        "HF_ENDPOINT": "https://huggingface.co"
+      }
+    }
+  },
+  "catalog": [
+    {
+      "tool_id": "mise",
+      "display_name": "Mise (Node/Go/Rust/Python 多版本)",
+      "version": "v2026.2.0",
+      "binary_name": "mise",
+      "archive_format": "tar.gz",
+      "install_strategy": "managed_archive",
+      "official": "https://github.com/jdx/mise/releases/download/v2026.2.0/mise-v2026.2.0-{os}-{arch}.tar.gz",
+      "cn_mirror": "https://mirrors.wpmmcc.dev/github/jdx/mise/releases/download/v2026.2.0/mise-v2026.2.0-{os}-{arch}.tar.gz"
+    },
+    {
+      "tool_id": "uv",
+      "display_name": "uv (极速 Python 环境与包管理)",
+      "version": "0.6.3",
+      "binary_name": "uv",
+      "archive_format": "tar.gz",
+      "install_strategy": "managed_archive",
+      "official": "https://github.com/astral-sh/uv/releases/download/0.6.3/uv-{arch_triple}.tar.gz",
+      "cn_mirror": "https://mirrors.wpmmcc.dev/github/astral-sh/uv/releases/download/0.6.3/uv-{arch_triple}.tar.gz"
+    },
+    {
+      "tool_id": "pixi",
+      "display_name": "Pixi (AI/CUDA Conda 环境隔离)",
+      "version": "v0.41.4",
+      "binary_name": "pixi",
+      "archive_format": "tar.gz",
+      "install_strategy": "managed_archive",
+      "official": "https://github.com/prefix-dev/pixi/releases/download/v0.41.4/pixi-{arch_triple}.tar.gz",
+      "cn_mirror": "https://mirrors.wpmmcc.dev/github/prefix-dev/pixi/releases/download/v0.41.4/pixi-{arch_triple}.tar.gz"
+    },
+    {
+      "tool_id": "caddy",
+      "display_name": "Caddy (本地统一反代与 TLS 网关)",
+      "version": "2.9.1",
+      "binary_name": "caddy",
+      "archive_format": "tar.gz",
+      "install_strategy": "managed_archive",
+      "official": "https://github.com/caddyserver/caddy/releases/download/v2.9.1/caddy_2.9.1_{os}_{arch}.tar.gz",
+      "cn_mirror": "https://mirrors.wpmmcc.dev/github/caddyserver/caddy/releases/download/v2.9.1/caddy_2.9.1_{os}_{arch}.tar.gz"
+    },
+    {
+      "tool_id": "podman",
+      "display_name": "Podman (免 Root 开源 OCI 容器引擎)",
+      "version": "5.4.0",
+      "binary_name": "podman",
+      "archive_format": "tar.gz",
+      "install_strategy": "guided_system_pkg",
+      "official": "https://github.com/containers/podman/releases/download/v5.4.0/podman-remote-release-{os}_{arch}.tar.gz",
+      "cn_mirror": "https://mirrors.wpmmcc.dev/github/containers/podman/releases/download/v5.4.0/podman-remote-release-{os}_{arch}.tar.gz"
+    },
+    {
+      "tool_id": "ollama",
+      "display_name": "Ollama (本地开源大模型推理)",
+      "version": "0.5.12",
+      "binary_name": "ollama",
+      "archive_format": "tgz",
+      "install_strategy": "guided_system_pkg",
+      "official": "https://github.com/ollama/ollama/releases/download/v0.5.12/ollama-{os}-{arch}.tgz",
+      "cn_mirror": "https://mirrors.wpmmcc.dev/github/ollama/ollama/releases/download/v0.5.12/ollama-{os}-{arch}.tgz"
+    }
+  ]
+}

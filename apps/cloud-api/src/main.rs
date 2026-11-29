@@ -1,0 +1,76 @@
+//! Executable entrypoint for the `wpmmcc-cloud-api` lightweight commercial control plane.
+
+use std::path::PathBuf;
+
+use clap::Parser;
+use tokio::net::TcpListener;
+use wpmmcc_cloud_api::{CloudState, build_router, db::CloudDb, pg_store::PgMirrorStore};
+
+#[derive(Parser)]
+#[command(name = "wpmmcc-cloud-api", version)]
+struct CloudCli {
+    #[arg(long, env = "WPMMCC_CLOUD_LISTEN", default_value = "127.0.0.1:8787")]
+    listen: String,
+    #[arg(long, env = "WPMMCC_CLOUD_DATA_DIR", default_value = "./.cloud-data")]
+    data_dir: PathBuf,
+    #[arg(long, env = "WPMMCC_DATABASE_URL")]
+    database_url: Option<String>,
+    #[arg(
+        long,
+        env = "WPMMCC_BILLING_HMAC_SECRET",
+        default_value = "dev-billing-hmac-secret"
+    )]
+    billing_hmac_secret: String,
+    #[arg(
+        long,
+        env = "WPMMCC_INTERNAL_HMAC_SECRET",
+        default_value = "dev-internal-hmac-secret"
+    )]
+    internal_hmac_secret: String,
+    #[arg(
+        long,
+        env = "WPMMCC_CDN_HMAC_SECRET",
+        default_value = "dev-cdn-hmac-secret"
+    )]
+    cdn_hmac_secret: String,
+    #[arg(long, env = "WPMMCC_ADMIN_SECRET", default_value = "dev-admin-secret")]
+    admin_secret: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt().with_env_filter("info").init();
+    let cli = CloudCli::parse();
+
+    let db = CloudDb::open(&cli.data_dir.join("cloud.sqlite"))?;
+    let mut state = CloudState::new(
+        db,
+        cli.data_dir.join("storage"),
+        cli.billing_hmac_secret,
+        cli.internal_hmac_secret,
+        cli.cdn_hmac_secret,
+        cli.admin_secret,
+    )?;
+
+    if let Some(ref db_url) = cli.database_url
+        && !db_url.trim().is_empty()
+    {
+        let pg = PgMirrorStore::connect(db_url).await?;
+        pg.init_schema().await?;
+        pg.health_check().await?;
+        tracing::info!(
+            "PostgreSQL dual-backend connected and migrated: {}",
+            pg.masked_url()
+        );
+        state = state.with_pg_store(pg);
+    }
+
+    let listener = TcpListener::bind(&cli.listen).await?;
+    tracing::info!(
+        "wpmmcc-cloud-api listening on {} (relay pubkey: {})",
+        cli.listen,
+        state.relay_public_key_b64()
+    );
+    axum::serve(listener, build_router(state)).await?;
+    Ok(())
+}

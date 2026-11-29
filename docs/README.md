@@ -1,0 +1,117 @@
+# wpmmcc-dev 立项文档中心与双向追溯矩阵
+
+本目录为 **`wpmmcc-dev`** 项目的官方立项架构文档集（基线版本 `v1.0.0`）。所有文档在**命名规范、商业常量、开源许可边界、架构模块与上下游依赖关系**上保持 100% 单源一致。
+
+---
+
+## 一、文档依赖拓扑图
+
+```mermaid
+flowchart LR
+    D00["DOC-00\n立项总纲与定位"]
+    D01["DOC-01\n业务架构与商业化"]
+    D02["DOC-02\n技术架构与合规"]
+    D03["DOC-03\n硬件与多引擎环境"]
+    D04["DOC-04\n项目模板与万级ACL"]
+    D05["DOC-05\n统一总线 CLI 与 MCP"]
+    D06["DOC-06\nAgent 三层对接"]
+    D07["DOC-07\n桌面 UI/UX 适配"]
+    D08["DOC-08\nP2P 协同与计量中转"]
+    D09["DOC-09\n交付打包与触发器"]
+    D10["DOC-10\nQA/SRE 自举与路线"]
+
+    D00 --> D01
+    D00 --> D02
+
+    D01 --> D04
+    D01 --> D05
+    D01 --> D07
+    D01 --> D08
+    D01 --> D09
+    D01 --> D10
+
+    D02 --> D03
+    D02 --> D04
+    D02 --> D05
+    D02 --> D06
+    D02 --> D07
+    D02 --> D08
+    D02 --> D09
+    D02 --> D10
+
+    D03 --> D04
+    D03 --> D05
+    D03 --> D07
+    D03 --> D09
+    D03 --> D10
+
+    D04 --> D05
+    D04 --> D07
+    D04 --> D08
+    D04 --> D09
+    D04 --> D10
+
+    D05 --> D06
+    D05 --> D07
+    D05 --> D08
+    D05 --> D09
+    D05 --> D10
+
+    D06 --> D07
+    D06 --> D10
+
+    D07 --> D08
+    D07 --> D09
+    D07 --> D10
+
+    D08 --> D10
+    D09 --> D10
+```
+
+---
+
+## 二、文档双向依赖与工程模块追溯矩阵
+
+每一份编号文档头部的「上游依赖文档」与「下游关联文档」均严格遵守下表定义的双向对称关系：
+
+| 文档编号 | 文档文件与标题 | 上游依赖文档 | 下游关联文档 | 对应工程模块 |
+|---|---|---|---|---|
+| **DOC-00** | [00-project-charter-and-positioning.md](./00-project-charter-and-positioning.md)<br/>立项总纲、双边平台定位与边界铁律 | 无（顶层纲领文档） | `01`, `02` | 全仓总纲（`README.md`, `Cargo.toml`, `pnpm-workspace.yaml`） |
+| **DOC-01** | [01-business-architecture-and-commercialization.md](./01-business-architecture-and-commercialization.md)<br/>完整业务架构、双维项目管理与商业化体系 | `00` | `04`, `05`, `07`, `08`, `09`, `10` | `crates/pm-engine`, `apps/web-portal`, `apps/cloud-api` |
+| **DOC-02** | [02-technical-architecture-and-oss-compliance.md](./02-technical-architecture-and-oss-compliance.md)<br/>总体技术架构、开源合规防火墙与 Monorepo 规划 | `00` | `03`, `04`, `05`, `06`, `07`, `08`, `09`, `10` | 全仓 `Cargo.toml`, `crates/*`, `apps/*`, `registry/*` |
+| **DOC-03** | [03-hardware-advisor-and-multi-engine-env.md](./03-hardware-advisor-and-multi-engine-env.md)<br/>本机硬件系统协助与多引擎环境组合编排规范 | `02` | `04`, `05`, `07`, `09`, `10` | `crates/hw-advisor`, `crates/runtime-mgr`, `crates/env-providers`, `registry/mirrors.json` |
+| **DOC-04** | [04-template-standard-and-acl-ecosystem.md](./04-template-standard-and-acl-ecosystem.md)<br/>项目模板标准化协议、活模板升级与万级授权生态 | `01`, `02`, `03` | `05`, `07`, `08`, `09`, `10` | `crates/pm-engine`, `apps/cloud-api`, `apps/web-portal`, `registry/templates/` |
+| **DOC-05** | [05-unified-control-plane-cli-mcp-protocol.md](./05-unified-control-plane-cli-mcp-protocol.md)<br/>统一指令总线、CLI 与 MCP 核心协议规范 | `01`, `02`, `03`, `04` | `06`, `07`, `08`, `09`, `10` | `crates/protocol`, `crates/core-bus`, `crates/app-cli`, `crates/app-mcp` |
+| **DOC-06** | [06-agent-integration-skills-and-plugins.md](./06-agent-integration-skills-and-plugins.md)<br/>外部 Agent 三层对接规范（`AGENTS.md` / `Skills` / MCP 插件） | `02`, `05` | `07`, `10` | `crates/agent-adapters`, `crates/app-mcp`, `registry/agent-adapters.json` |
+| **DOC-07** | [07-ui-ux-and-domain-adaptive-interaction.md](./07-ui-ux-and-domain-adaptive-interaction.md)<br/>桌面端 UI/UX 交互规范与分类型动态适配设计 | `01`, `02`, `03`, `04`, `05`, `06` | `08`, `09`, `10` | `apps/desktop`, `crates/preview-proxy` |
+| **DOC-08** | [08-p2p-collaboration-cloud-and-billing.md](./08-p2p-collaboration-cloud-and-billing.md)<br/>P2P 共享协同、轻云端控制面与计量中转架构 | `01`, `02`, `04`, `05`, `07` | `10` | `crates/p2p-sync`, `apps/cloud-api`, `apps/relay-server`, `apps/web-portal` |
+| **DOC-09** | [09-delivery-packaging-and-external-triggers.md](./09-delivery-packaging-and-external-triggers.md)<br/>标准化交付打包、密钥安全与外部部署触发器规范 | `01`, `02`, `03`, `04`, `05`, `07` | `10` | `crates/delivery`, `registry/deploy-triggers/` |
+| **DOC-10** | [10-qa-sre-dogfooding-and-roadmap.md](./10-qa-sre-dogfooding-and-roadmap.md)<br/>六平台测试体系、发布运维、自举验证与实施路线图 | `01`, `02`, `03`, `04`, `05`, `06`, `07`, `08`, `09` | 无（验证闭环终点） | `.github/workflows/`, `tests/`, 全仓发布与自举体系 |
+
+---
+
+## 三、按角色快速导读
+
+* **架构师 / 核心研发**：按顺序精读 `DOC-00` → `DOC-02` → `DOC-03` → `DOC-05` → `DOC-08` → `DOC-10`。
+* **产品经理 / UI 设计师**：重点阅读 `DOC-00` → `DOC-01` → `DOC-04` → `DOC-06` → `DOC-07`。
+* **运营官 / 商业化负责人**：重点阅读 `DOC-01` → `DOC-04` → `DOC-08` → `DOC-09`。
+* **QA 测试 / SRE 发布运维**：重点阅读 `DOC-02` → `DOC-03` → `DOC-05` → `DOC-09` → `DOC-10`。
+
+---
+
+## 四、全局权威基准常量与术语注册表
+
+所有代码模块与后续设计文档必须严格复用以下唯一命名，禁止私自变体：
+
+| 类别 | 权威标识符 / 数值 | 说明与约束 |
+|---|---|---|
+| **项目与仓库** | `wpmmcc-dev` · `/Users/macos/wpmmcc-dev` | 本项目唯一规范名称与立项仓库根目录 |
+| **CLI 二进制** | `wpmmcc-dev` | 支持 `--json`（非 TTY 自动净输出）与 `--profile <name>` 隔离参数 |
+| **MCP Server** | `wpmmcc-dev-mcp` | 稳定安装路径：`~/.wpmmcc-dev/bin/wpmmcc-dev-mcp`，支持 `stdio` 与 `Streamable HTTP` |
+| **应用数据目录** | `~/.wpmmcc-dev/` | 带 `--profile <name>` 时隔离为 `~/.wpmmcc-dev-<profile>/` |
+| **项目核心文件** | `wpmmcc.json`, `workspace.toml`, `.template-lock.json`, `run.json`, `AGENTS.md`, `.agents/skills/` | `wpmmcc.json` 为项目元数据；`workspace.toml` 为多引擎环境配方；`run.json` 为测试目标声明 |
+| **6 大项目类型** | `web`, `script`, `ai-llm`, `app`, `hardware`, `monorepo` | 一期聚焦 `web` / `script` / `ai-llm` 与基础 `monorepo`，二期 `app`，三期 `hardware` |
+| **6 大目标平台** | `win-x64`, `win-arm64`, `darwin-x64`, `darwin-arm64`, `linux-x64`, `linux-arm64` | 全平台统一由 `rustls` 纯 Rust TLS 构建，避免系统 OpenSSL 交叉编译问题 |
+| **核心许可边界** | 可闭源商用 / Open-Core（核心仅限 MIT / Apache-2.0 / BSD-3；可选 MPL-2.0 文件级隔离） | **零 GPL/AGPL 源码嵌入**；外部 GPLv3/AGPLv3 平台（1Panel/Komodo/Forgejo/Plane）仅走 HTTP API/Webhook |
+| **商业定价与配额** | 免费免登录；会员 **$15/年**；最多 **100** 个发布模板；单模板支持 **10,000+** 指定付费用户；最多 **100** 个共享项目；每共享项目最多 **5** 人；中转赠送 **1 TB**（限速 **10 Mbps**），叠加 **$3 / 1 TB** | P2P 直连（mDNS / IPv6 / QUIC 打洞）永久免费不限速 |
+| **治理原则** | **流程软引导 + 安全 L3 硬红线** | Spec/看板/冒烟不死锁开发；L3（密钥、远程 Push、生产触发、Live Assist 宿主机命令执行、删库）人类独占 |
