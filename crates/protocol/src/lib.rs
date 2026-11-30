@@ -552,6 +552,12 @@ pub struct TemplateManifest {
     pub author: String,
     pub managed_paths: Vec<String>,
     pub created_at: String,
+    #[serde(default)]
+    pub content_blake3: Option<String>,
+    #[serde(default)]
+    pub signer_public_key_b64: Option<String>,
+    #[serde(default)]
+    pub signature_b64: Option<String>,
 }
 
 /// Dry-run security and contents inspection of a `.tplpkg` archive.
@@ -563,6 +569,25 @@ pub struct TemplatePreviewReport {
     pub managed_paths: Vec<String>,
     pub safety_warnings: Vec<String>,
     pub safe_to_import: bool,
+    #[serde(default)]
+    pub signature_verified: bool,
+    #[serde(default)]
+    pub signer_public_key_b64: Option<String>,
+}
+
+/// Persistent local command execution audit trail record (`command_audit_logs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct AuditLogEntry {
+    pub id: i64,
+    pub timestamp_ms: i64,
+    pub caller_kind: String,
+    pub caller_id: String,
+    pub command_id: String,
+    pub permission_level: String,
+    pub project_scope: String,
+    pub ok: bool,
+    pub error_code: Option<String>,
+    pub detail_summary: String,
 }
 
 /// Result of importing a `.tplpkg` into a new local project directory (L3).
@@ -1211,6 +1236,20 @@ pub enum CommandRequest {
         #[serde(default)]
         relay_url: String,
     },
+    BoardChecklistToggle {
+        card_id: String,
+        step: u32,
+        passed: bool,
+    },
+    AuditLogList {
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    IssueClaim {
+        issue_id: String,
+        #[serde(default)]
+        agent_id: Option<String>,
+    },
 }
 
 /// Static descriptor for exhaustive L0-L3 security and contract audits.
@@ -1295,6 +1334,9 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     CommandDescriptor { command_id: "p2p.net.push", permission: PermissionLevel::L2ControlledEnv, mcp_tool_name: None },
     CommandDescriptor { command_id: "p2p.net.pull", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
     CommandDescriptor { command_id: "p2p.sync.inbox", permission: PermissionLevel::L0Read, mcp_tool_name: None },
+    CommandDescriptor { command_id: "board.checklist.toggle", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: None },
+    CommandDescriptor { command_id: "audit.log.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
+    CommandDescriptor { command_id: "issue.claim", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("manage_issues") },
 ];
 
 impl CommandRequest {
@@ -1373,6 +1415,9 @@ impl CommandRequest {
             Self::P2pNetPush { .. } => "p2p.net.push",
             Self::P2pNetPull { .. } => "p2p.net.pull",
             Self::P2pSyncInbox { .. } => "p2p.sync.inbox",
+            Self::BoardChecklistToggle { .. } => "board.checklist.toggle",
+            Self::AuditLogList { .. } => "audit.log.list",
+            Self::IssueClaim { .. } => "issue.claim",
         }
     }
 
@@ -1404,7 +1449,8 @@ impl CommandRequest {
             | Self::HardwareSerialList
             | Self::HardwareSerialRead { .. }
             | Self::DecisionList
-            | Self::WorktreeList => PermissionLevel::L0Read,
+            | Self::WorktreeList
+            | Self::AuditLogList { .. } => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
@@ -1412,8 +1458,10 @@ impl CommandRequest {
             Self::SpecPropose { .. }
             | Self::DecisionCreate { .. }
             | Self::BoardUpsert { .. }
+            | Self::BoardChecklistToggle { .. }
             | Self::TestSubmit { .. }
             | Self::IssueCreate { .. }
+            | Self::IssueClaim { .. }
             | Self::IssueResolve { .. }
             | Self::AssetUpsert { .. }
             | Self::VcsCheckpointCreate { .. }
@@ -1490,6 +1538,8 @@ impl CommandRequest {
                     | Self::HardwareSerialRead { .. }
                     | Self::DecisionList
                     | Self::WorktreeList
+                    | Self::BoardChecklistToggle { .. }
+                    | Self::AuditLogList { .. }
             )
     }
 }
@@ -1608,5 +1658,51 @@ mod tests {
         assert_eq!(item.tags, vec!["wp".to_string()]);
         assert_eq!(item.license, "MIT");
         assert_eq!(item.upstream_url, None);
+    }
+
+    #[test]
+    fn template_signature_fields_and_new_governance_commands_preserve_wire_compat() {
+        let legacy_manifest: TemplateManifest = serde_json::from_str(
+            r#"{"schema_version":"1.0","template_id":"t1","name":"T","version":"1.0.0","profile":"web","description":"d","author":"a","managed_paths":[],"created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_manifest.content_blake3, None);
+        assert_eq!(legacy_manifest.signer_public_key_b64, None);
+        assert_eq!(legacy_manifest.signature_b64, None);
+
+        let legacy_preview: TemplatePreviewReport = serde_json::from_str(
+            r#"{"manifest":{"schema_version":"1.0","template_id":"t1","name":"T","version":"1.0.0","profile":"web","description":"d","author":"a","managed_paths":[],"created_at":"2026-01-01T00:00:00Z"},"file_count":0,"files":[],"managed_paths":[],"safety_warnings":[],"safe_to_import":true}"#,
+        )
+        .unwrap();
+        assert!(!legacy_preview.signature_verified);
+        assert_eq!(legacy_preview.signer_public_key_b64, None);
+
+        let toggle = CommandRequest::BoardChecklistToggle {
+            card_id: "TASK-1".into(),
+            step: 1,
+            passed: true,
+        };
+        assert_eq!(toggle.command_id(), "board.checklist.toggle");
+        assert_eq!(toggle.permission_level(), PermissionLevel::L1LocalSoftWrite);
+        assert!(!toggle.is_mcp_exposed());
+
+        let audit = CommandRequest::AuditLogList { limit: Some(25) };
+        assert_eq!(audit.command_id(), "audit.log.list");
+        assert_eq!(audit.permission_level(), PermissionLevel::L0Read);
+        assert!(!audit.is_mcp_exposed());
+
+        let claim = CommandRequest::IssueClaim {
+            issue_id: "ISS-1".into(),
+            agent_id: Some("claude-code".into()),
+        };
+        assert_eq!(claim.command_id(), "issue.claim");
+        assert_eq!(claim.permission_level(), PermissionLevel::L1LocalSoftWrite);
+        assert!(claim.is_mcp_exposed());
+
+        let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter_map(|d| d.mcp_tool_name)
+            .collect();
+        assert_eq!(mcp_tools.len(), 10);
     }
 }

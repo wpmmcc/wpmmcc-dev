@@ -147,7 +147,13 @@ impl ProfileConfig {
                 continue;
             };
             let needs_copy = match fs::metadata(&dest_path) {
-                Ok(dst_meta) => dst_meta.len() != src_meta.len(),
+                Ok(dst_meta) => {
+                    dst_meta.len() != src_meta.len()
+                        || match (blake3_file(&dest_path), blake3_file(src)) {
+                            (Ok(dst_hash), Ok(src_hash)) => dst_hash != src_hash,
+                            _ => true,
+                        }
+                }
                 Err(_) => true,
             };
             if !needs_copy {
@@ -298,6 +304,22 @@ fn copy_dir_recursive(
     Ok(())
 }
 
+fn blake3_file(path: &Path) -> std::io::Result<blake3::Hash> {
+    use std::io::Read;
+
+    let mut file = fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
 fn sanitize_profile(profile: Option<&str>) -> Option<String> {
     let raw = profile?.trim();
     if raw.is_empty() {
@@ -378,8 +400,16 @@ mod tests {
             b"mcp-payload-bytes-longer"
         );
 
-        // Second run is idempotent when sizes match
+        // Second run is idempotent when content BLAKE3 matches
         assert!(cfg.stage_binaries_from_dir(&src).is_empty());
+
+        // Same-length content mutation MUST be detected by BLAKE3 and re-staged
+        let replacement = b"cli-payload-V2000";
+        assert_eq!(replacement.len(), b"cli-payload-bytes".len());
+        fs::write(&cli_sidecar, replacement).unwrap();
+        let restaged = cfg.stage_binaries_from_dir(&src);
+        assert_eq!(restaged.len(), 1);
+        assert_eq!(fs::read(cfg.cli_binary_path()).unwrap(), replacement);
 
         let _ = fs::remove_dir_all(&root);
     }

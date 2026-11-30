@@ -11,6 +11,10 @@ use wpmmcc_protocol::AgentAdapterStatus;
 
 const EMBEDDED_ADAPTERS_JSON: &str = include_str!("../../../registry/agent-adapters.json");
 const MAX_BACKUPS_PER_AGENT: usize = 5;
+const RULE_BRIDGE_BEGIN: &str = "<!-- wpmmcc-dev:begin -->";
+const RULE_BRIDGE_END: &str = "<!-- wpmmcc-dev:end -->";
+const CURSOR_MDC_FRONTMATTER: &str =
+    "---\ndescription: wpmmcc-dev governance and MCP workflow\nalwaysApply: true\n---";
 
 #[derive(Debug, Clone, Deserialize)]
 struct AdapterRegistry {
@@ -182,6 +186,8 @@ pub fn install_adapter_scoped(
         let project_skill_path = pdir.join(".agents/skills/wpmmcc-dev/SKILL.md");
         atomic_write(&project_skill_path, render_wpmmcc_skill_md())?;
 
+        sync_agent_rule_bridge(pdir, &entry.id)?;
+
         if entry.id == "antigravity" {
             let plugin_root = pdir.join(".agents/plugins/wpmmcc-dev");
             let write_mcp = target_path != plugin_root.join("mcp_config.json");
@@ -198,6 +204,9 @@ pub fn install_adapter_scoped(
 
     if entry.mcp.install_mode == "guided_manual_global" {
         let _ = sync_skill_file(&entry, home_dir);
+        if let Some(pdir) = project_dir {
+            sync_agent_rule_bridge(pdir, &entry.id)?;
+        }
         return Ok(inspect_entry_scoped(
             &entry,
             home_dir,
@@ -206,13 +215,8 @@ pub fn install_adapter_scoped(
         ));
     }
 
-    let target_rel = entry
-        .mcp
-        .global_path
-        .as_deref()
-        .or(entry.mcp.project_path.as_deref())
+    let target_path = resolve_global_mcp_path(&entry, home_dir)
         .ok_or_else(|| format!("`{agent_id}` 未声明配置文件路径"))?;
-    let target_path = expand_path_vars(target_rel, home_dir);
 
     backup_if_exists(&target_path, backups_dir, agent_id)?;
 
@@ -230,6 +234,9 @@ pub fn install_adapter_scoped(
 
     atomic_write(&target_path, &updated)?;
     sync_skill_file(&entry, home_dir)?;
+    if let Some(pdir) = project_dir {
+        sync_agent_rule_bridge(pdir, &entry.id)?;
+    }
 
     if entry.id == "antigravity" {
         let plugin_root = home_dir.join(".gemini/config/plugins/wpmmcc-dev");
@@ -292,7 +299,11 @@ pub fn uninstall_adapter_scoped(
                 let existing = fs::read_to_string(&target_path).map_err(|e| e.to_string())?;
                 let updated = match entry.mcp.format.as_str() {
                     "toml" => remove_toml_mcp(&existing, &entry.mcp.root_key)?,
-                    _ => remove_json_mcp(&existing, &entry.mcp.root_key)?,
+                    _ => remove_json_mcp(
+                        &existing,
+                        &entry.mcp.root_key,
+                        entry.id == "opencode",
+                    )?,
                 };
                 atomic_write(&target_path, &updated)?;
             }
@@ -305,6 +316,8 @@ pub fn uninstall_adapter_scoped(
                 let _ = fs::remove_dir(parent);
             }
         }
+
+        remove_agent_rule_bridge(pdir, &entry.id)?;
 
         if entry.id == "antigravity" {
             let plugin_root = pdir.join(".agents/plugins/wpmmcc-dev");
@@ -319,25 +332,23 @@ pub fn uninstall_adapter_scoped(
         ));
     }
 
-    let target_rel = entry
-        .mcp
-        .global_path
-        .as_deref()
-        .or(entry.mcp.project_path.as_deref())
+    let target_path = resolve_global_mcp_path(&entry, home_dir)
         .ok_or_else(|| format!("`{agent_id}` 未声明配置文件路径"))?;
-    let target_path = expand_path_vars(target_rel, home_dir);
 
     if target_path.is_file() {
         backup_if_exists(&target_path, backups_dir, agent_id)?;
         let existing = fs::read_to_string(&target_path).map_err(|e| e.to_string())?;
         let updated = match entry.mcp.format.as_str() {
             "toml" => remove_toml_mcp(&existing, &entry.mcp.root_key)?,
-            _ => remove_json_mcp(&existing, &entry.mcp.root_key)?,
+            _ => remove_json_mcp(&existing, &entry.mcp.root_key, entry.id == "opencode")?,
         };
         atomic_write(&target_path, &updated)?;
     }
 
     remove_skill_file(&entry, home_dir);
+    if let Some(pdir) = project_dir {
+        remove_agent_rule_bridge(pdir, &entry.id)?;
+    }
     if entry.id == "antigravity" {
         let plugin_root = home_dir.join(".gemini/config/plugins/wpmmcc-dev");
         remove_antigravity_plugin_bundle(&plugin_root);
@@ -409,12 +420,14 @@ fn inspect_entry_scoped(
         }
     }
 
-    let cfg_path = entry
-        .mcp
-        .global_path
-        .as_deref()
-        .or(entry.mcp.project_path.as_deref())
-        .map(|p| expand_path_vars(p, home_dir));
+    let cfg_path = resolve_global_mcp_path(entry, home_dir);
+    let installed_dir = installed_dir
+        || (entry.id == "claude-desktop"
+            && cfg!(target_os = "windows")
+            && cfg_path
+                .as_ref()
+                .and_then(|p| p.parent())
+                .is_some_and(|d| d.exists()));
 
     let skill_md_path = resolve_skills_md_path(entry, home_dir);
     let global_plugin_skill = (entry.id == "antigravity")
@@ -613,16 +626,35 @@ fn upsert_json_mcp(
         })
     };
 
+    if opencode_style
+        && (existing.contains("//") || existing.contains("/*"))
+        && let Some(spliced) = try_surgical_jsonc_upsert(existing, root_key, &entry_val)
+    {
+        return Ok(spliced);
+    }
+
     servers_map.insert("wpmmcc-dev".to_string(), entry_val);
     serde_json::to_string_pretty(&root)
         .map(|s| format!("{s}\n"))
         .map_err(|e| e.to_string())
 }
 
-fn remove_json_mcp(existing: &str, root_key: &str) -> Result<String, String> {
+fn remove_json_mcp(
+    existing: &str,
+    root_key: &str,
+    opencode_style: bool,
+) -> Result<String, String> {
     let clean = strip_json_comments(existing);
     let mut root: serde_json::Value =
         serde_json::from_str(&clean).map_err(|e| format!("解析 JSON 配置失败: {e}"))?;
+
+    if opencode_style
+        && (existing.contains("//") || existing.contains("/*"))
+        && let Some(spliced) = try_surgical_jsonc_remove(existing, root_key)
+    {
+        return Ok(spliced);
+    }
+
     if let Some(servers) = root
         .as_object_mut()
         .and_then(|o| o.get_mut(root_key))
@@ -633,6 +665,401 @@ fn remove_json_mcp(existing: &str, root_key: &str) -> Result<String, String> {
     serde_json::to_string_pretty(&root)
         .map(|s| format!("{s}\n"))
         .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone)]
+struct JsoncPropSpan {
+    key: String,
+    key_start: usize,
+    value_start: usize,
+    value_end: usize,
+    comma_after: Option<usize>,
+}
+
+fn skip_ws_and_comments(src: &str, mut i: usize) -> usize {
+    let bytes = src.as_bytes();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn scan_json_string(src: &str, start: usize) -> Option<(usize, String)> {
+    let bytes = src.as_bytes();
+    if *bytes.get(start)? != b'"' {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            let decoded: String = serde_json::from_str(&src[start..=i]).ok()?;
+            return Some((i + 1, decoded));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_balanced_container(src: &str, start: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if *bytes.get(start)? != open {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            let (next, _) = scan_json_string(src, i)?;
+            i = next;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_json_value(src: &str, start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let i = skip_ws_and_comments(src, start);
+    let b = *bytes.get(i)?;
+    match b {
+        b'"' => scan_json_string(src, i).map(|(end, _)| end),
+        b'{' => scan_balanced_container(src, i, b'{', b'}'),
+        b'[' => scan_balanced_container(src, i, b'[', b']'),
+        _ => {
+            let mut end = i;
+            while end < bytes.len() {
+                let cur = bytes[end];
+                if matches!(cur, b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']') {
+                    break;
+                }
+                if cur == b'/'
+                    && matches!(bytes.get(end + 1), Some(&b'/') | Some(&b'*'))
+                {
+                    break;
+                }
+                end += 1;
+            }
+            (end > i).then_some(end)
+        }
+    }
+}
+
+fn find_object_entries(src: &str, obj_open: usize) -> Option<(usize, Vec<JsoncPropSpan>)> {
+    let bytes = src.as_bytes();
+    if *bytes.get(obj_open)? != b'{' {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut i = skip_ws_and_comments(src, obj_open + 1);
+    if bytes.get(i) == Some(&b'}') {
+        return Some((i, entries));
+    }
+    loop {
+        let key_start = i;
+        let (after_key, key) = scan_json_string(src, i)?;
+        i = skip_ws_and_comments(src, after_key);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        let value_start = skip_ws_and_comments(src, i + 1);
+        let value_end = scan_json_value(src, value_start)?;
+        i = skip_ws_and_comments(src, value_end);
+        if bytes.get(i) == Some(&b',') {
+            let comma_pos = i;
+            entries.push(JsoncPropSpan {
+                key,
+                key_start,
+                value_start,
+                value_end,
+                comma_after: Some(comma_pos),
+            });
+            i = skip_ws_and_comments(src, comma_pos + 1);
+            if bytes.get(i) == Some(&b'}') {
+                return Some((i, entries));
+            }
+        } else if bytes.get(i) == Some(&b'}') {
+            entries.push(JsoncPropSpan {
+                key,
+                key_start,
+                value_start,
+                value_end,
+                comma_after: None,
+            });
+            return Some((i, entries));
+        } else {
+            return None;
+        }
+    }
+}
+
+fn line_indent_at(src: &str, pos: usize) -> &str {
+    let line_start = src[..pos].rfind('\n').map(|idx| idx + 1).unwrap_or(0);
+    let prefix = &src[line_start..pos];
+    let ws_len = prefix
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    &prefix[..ws_len]
+}
+
+fn format_indented_json_value(val: &serde_json::Value, entry_indent: &str) -> Option<String> {
+    let pretty = serde_json::to_string_pretty(val).ok()?;
+    let mut lines = pretty.lines();
+    let first = lines.next()?;
+    let mut out = String::from(first);
+    for line in lines {
+        out.push('\n');
+        out.push_str(entry_indent);
+        out.push_str(line);
+    }
+    Some(out)
+}
+
+fn splice_jsonc_object_property(
+    src: &str,
+    obj_open: usize,
+    prop_key: &str,
+    prop_val: &serde_json::Value,
+) -> Option<String> {
+    let (obj_close, entries) = find_object_entries(src, obj_open)?;
+    let obj_indent = line_indent_at(src, obj_open);
+    let entry_indent = entries
+        .first()
+        .map(|e| line_indent_at(src, e.key_start).to_string())
+        .filter(|ind| !ind.is_empty() || obj_indent.is_empty())
+        .unwrap_or_else(|| format!("{obj_indent}  "));
+    let indented_val = format_indented_json_value(prop_val, &entry_indent)?;
+
+    if let Some(existing_entry) = entries.iter().find(|e| e.key == prop_key) {
+        let mut out = String::with_capacity(src.len() + indented_val.len());
+        out.push_str(&src[..existing_entry.value_start]);
+        out.push_str(&indented_val);
+        out.push_str(&src[existing_entry.value_end..]);
+        return Some(out);
+    }
+
+    let key_json = serde_json::to_string(prop_key).ok()?;
+    let Some(last) = entries.last() else {
+        // Empty object `{ ... }`
+        if let Some(rel_nl) = src[obj_open + 1..obj_close].rfind('\n') {
+            let line_start = obj_open + 1 + rel_nl + 1;
+            if src[line_start..obj_close]
+                .bytes()
+                .all(|b| b == b' ' || b == b'\t')
+            {
+                let mut out = String::with_capacity(src.len() + indented_val.len() + 32);
+                out.push_str(&src[..line_start]);
+                out.push_str(&entry_indent);
+                out.push_str(&key_json);
+                out.push_str(": ");
+                out.push_str(&indented_val);
+                out.push('\n');
+                out.push_str(&src[line_start..]);
+                return Some(out);
+            }
+        }
+        let mut out = String::with_capacity(src.len() + indented_val.len() + 32);
+        out.push_str(&src[..obj_close]);
+        out.push('\n');
+        out.push_str(&entry_indent);
+        out.push_str(&key_json);
+        out.push_str(": ");
+        out.push_str(&indented_val);
+        out.push('\n');
+        out.push_str(obj_indent);
+        out.push_str(&src[obj_close..]);
+        return Some(out);
+    };
+
+    let insert_anchor = last.comma_after.map(|c| c + 1).unwrap_or(last.value_end);
+    if let Some(rel_nl) = src[insert_anchor..obj_close].rfind('\n') {
+        let line_start = insert_anchor + rel_nl + 1;
+        if src[line_start..obj_close]
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t')
+        {
+            let mut out = String::with_capacity(src.len() + indented_val.len() + 32);
+            out.push_str(&src[..last.value_end]);
+            if last.comma_after.is_none() {
+                out.push(',');
+            }
+            out.push_str(&src[last.value_end..line_start]);
+            out.push_str(&entry_indent);
+            out.push_str(&key_json);
+            out.push_str(": ");
+            out.push_str(&indented_val);
+            out.push('\n');
+            out.push_str(&src[line_start..]);
+            return Some(out);
+        }
+    }
+
+    // Single-line object fallback
+    let mut out = String::with_capacity(src.len() + indented_val.len() + 32);
+    out.push_str(&src[..insert_anchor]);
+    if last.comma_after.is_none() {
+        out.push_str(", ");
+    } else {
+        out.push(' ');
+    }
+    out.push_str(&key_json);
+    out.push_str(": ");
+    out.push_str(&indented_val);
+    out.push_str(&src[insert_anchor..]);
+    Some(out)
+}
+
+fn remove_jsonc_object_property(src: &str, obj_open: usize, prop_key: &str) -> Option<String> {
+    let (_obj_close, entries) = find_object_entries(src, obj_open)?;
+    let Some(idx) = entries.iter().position(|e| e.key == prop_key) else {
+        return Some(src.to_string());
+    };
+    let target = &entries[idx];
+    let bytes = src.as_bytes();
+
+    let key_line_start = src[..target.key_start]
+        .rfind('\n')
+        .map(|nl| nl + 1)
+        .unwrap_or(0);
+    let owns_line_start = key_line_start > obj_open
+        && src[key_line_start..target.key_start]
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t');
+    let del_start = if owns_line_start {
+        key_line_start
+    } else {
+        target.key_start
+    };
+
+    let base_end = target.comma_after.map(|c| c + 1).unwrap_or(target.value_end);
+    let mut ws_end = base_end;
+    while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
+        ws_end += 1;
+    }
+    let del_end = if owns_line_start
+        && bytes.get(ws_end) == Some(&b'\r')
+        && bytes.get(ws_end + 1) == Some(&b'\n')
+    {
+        ws_end + 2
+    } else if owns_line_start && bytes.get(ws_end) == Some(&b'\n') {
+        ws_end + 1
+    } else {
+        base_end
+    };
+
+    if idx > 0 && target.comma_after.is_none() {
+        let prev_comma = entries[idx - 1].comma_after?;
+        if prev_comma >= del_start {
+            return None;
+        }
+        let mut out = String::with_capacity(src.len());
+        out.push_str(&src[..prev_comma]);
+        out.push_str(&src[prev_comma + 1..del_start]);
+        out.push_str(&src[del_end..]);
+        return Some(out);
+    }
+
+    let mut out = String::with_capacity(src.len());
+    out.push_str(&src[..del_start]);
+    out.push_str(&src[del_end..]);
+    Some(out)
+}
+
+fn try_surgical_jsonc_upsert(
+    existing: &str,
+    root_key: &str,
+    entry_val: &serde_json::Value,
+) -> Option<String> {
+    let root_open = skip_ws_and_comments(existing, 0);
+    let (_, root_entries) = find_object_entries(existing, root_open)?;
+    let candidate = if let Some(mcp_prop) = root_entries.iter().find(|e| e.key == root_key) {
+        if *existing.as_bytes().get(mcp_prop.value_start)? != b'{' {
+            return None;
+        }
+        splice_jsonc_object_property(existing, mcp_prop.value_start, "wpmmcc-dev", entry_val)?
+    } else {
+        let mcp_obj = serde_json::json!({ "wpmmcc-dev": entry_val });
+        splice_jsonc_object_property(existing, root_open, root_key, &mcp_obj)?
+    };
+
+    let stripped = strip_json_comments(&candidate);
+    let parsed: serde_json::Value = serde_json::from_str(&stripped).ok()?;
+    parsed.get(root_key)?.get("wpmmcc-dev")?;
+    Some(candidate)
+}
+
+fn try_surgical_jsonc_remove(existing: &str, root_key: &str) -> Option<String> {
+    let root_open = skip_ws_and_comments(existing, 0);
+    let (_, root_entries) = find_object_entries(existing, root_open)?;
+    let mcp_prop = root_entries.iter().find(|e| e.key == root_key)?;
+    if *existing.as_bytes().get(mcp_prop.value_start)? != b'{' {
+        return None;
+    }
+    let candidate = remove_jsonc_object_property(existing, mcp_prop.value_start, "wpmmcc-dev")?;
+    let stripped = strip_json_comments(&candidate);
+    let parsed: serde_json::Value = serde_json::from_str(&stripped).ok()?;
+    if parsed
+        .get(root_key)
+        .and_then(|v| v.get("wpmmcc-dev"))
+        .is_some()
+    {
+        return None;
+    }
+    Some(candidate)
 }
 
 fn upsert_toml_mcp(
@@ -718,6 +1145,176 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     let tmp = path.with_extension("wpmmcc.tmp");
     fs::write(&tmp, content).map_err(|e| e.to_string())?;
     fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn resolve_global_mcp_path(entry: &AdapterEntry, home_dir: &Path) -> Option<PathBuf> {
+    resolve_global_mcp_path_for_os(entry, home_dir, std::env::consts::OS)
+}
+
+fn resolve_global_mcp_path_for_os(
+    entry: &AdapterEntry,
+    home_dir: &Path,
+    os: &str,
+) -> Option<PathBuf> {
+    if entry.id == "claude-desktop" {
+        let os_path = match os {
+            "windows" => "%APPDATA%\\Claude\\claude_desktop_config.json",
+            "linux" => "~/.config/Claude/claude_desktop_config.json",
+            _ => entry
+                .mcp
+                .global_path
+                .as_deref()
+                .unwrap_or("~/Library/Application Support/Claude/claude_desktop_config.json"),
+        };
+        return Some(expand_path_vars(os_path, home_dir));
+    }
+    entry
+        .mcp
+        .global_path
+        .as_deref()
+        .or(entry.mcp.project_path.as_deref())
+        .map(|p| expand_path_vars(p, home_dir))
+}
+
+fn rule_bridge_rel_path(agent_id: &str) -> Option<&'static str> {
+    match agent_id {
+        "claude-code" => Some("CLAUDE.md"),
+        "cursor" => Some(".cursor/rules/wpmmcc-dev.mdc"),
+        "windsurf" => Some(".windsurfrules"),
+        "cline" => Some(".clinerules"),
+        "github-copilot" | "vscode" => Some(".github/copilot-instructions.md"),
+        "gemini-cli" => Some("GEMINI.md"),
+        _ => None,
+    }
+}
+
+fn render_rule_bridge_block() -> String {
+    format!(
+        "{RULE_BRIDGE_BEGIN}\n\
+## wpmmcc-dev Governance & MCP Workflow\n\
+\n\
+Before making changes or running project commands, follow:\n\
+- `AGENTS.md` (project operating instructions and MCP workflow)\n\
+- `standards/constitution.md` (read-only engineering constitution and hard boundaries)\n\
+- `.agents/skills/wpmmcc-dev/SKILL.md` (standard `wpmmcc-dev` MCP tool loop)\n\
+\n\
+Core rules:\n\
+1. Call `get_project_brief` at session start to inspect specs, Kanban cards, open issues, and port leases.\n\
+2. Never read, print, or commit plaintext `.env` secrets and never modify `standards/constitution.md`.\n\
+3. Never move a Kanban card directly to `done`; use `submit_for_testing` with 3-5 acceptance steps for human verification.\n\
+{RULE_BRIDGE_END}"
+    )
+}
+
+fn splice_marker_block(existing: &str, block: &str) -> String {
+    if let Some(begin_idx) = existing.find(RULE_BRIDGE_BEGIN)
+        && let Some(rel_end) = existing[begin_idx..].find(RULE_BRIDGE_END)
+    {
+        let end_after = begin_idx + rel_end + RULE_BRIDGE_END.len();
+        let mut out = String::with_capacity(existing.len() + block.len());
+        out.push_str(&existing[..begin_idx]);
+        out.push_str(block);
+        out.push_str(&existing[end_after..]);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return out;
+    }
+
+    if existing.trim().is_empty() {
+        format!("{block}\n")
+    } else {
+        let trimmed = existing.trim_end_matches(['\r', '\n']);
+        format!("{trimmed}\n\n{block}\n")
+    }
+}
+
+fn strip_marker_block(existing: &str) -> Option<String> {
+    let begin_idx = existing.find(RULE_BRIDGE_BEGIN)?;
+    let rel_end = existing[begin_idx..].find(RULE_BRIDGE_END)?;
+    let end_after = begin_idx + rel_end + RULE_BRIDGE_END.len();
+
+    let before = existing[..begin_idx].trim_end_matches(['\r', '\n']);
+    let after = existing[end_after..].trim_start_matches(['\r', '\n']);
+
+    if before.trim().is_empty() && after.trim().is_empty() {
+        Some(String::new())
+    } else if before.trim().is_empty() {
+        Some(format!("{}\n", after.trim_end_matches(['\r', '\n'])))
+    } else if after.trim().is_empty() {
+        Some(format!("{before}\n"))
+    } else {
+        Some(format!(
+            "{before}\n\n{}\n",
+            after.trim_end_matches(['\r', '\n'])
+        ))
+    }
+}
+
+/// Write or update a non-destructive marker-wrapped governance rule bridge file
+/// (`CLAUDE.md`, `.cursor/rules/wpmmcc-dev.mdc`, `.windsurfrules`, `.clinerules`,
+/// `.github/copilot-instructions.md`, `GEMINI.md`) inside `project_dir`.
+pub fn sync_agent_rule_bridge(project_dir: &Path, agent_id: &str) -> Result<Option<PathBuf>, String> {
+    let Some(rel) = rule_bridge_rel_path(agent_id) else {
+        return Ok(None);
+    };
+    let target = project_dir.join(rel);
+    let existing = fs::read_to_string(&target).unwrap_or_default();
+    let block = render_rule_bridge_block();
+
+    let updated = if agent_id == "cursor" {
+        if existing.trim().is_empty() {
+            format!("{CURSOR_MDC_FRONTMATTER}\n\n{block}\n")
+        } else {
+            let spliced = splice_marker_block(&existing, &block);
+            if spliced.starts_with("---\n") || spliced.starts_with("---\r\n") {
+                spliced
+            } else {
+                format!("{CURSOR_MDC_FRONTMATTER}\n\n{spliced}")
+            }
+        }
+    } else {
+        splice_marker_block(&existing, &block)
+    };
+
+    atomic_write(&target, &updated)?;
+    Ok(Some(target))
+}
+
+/// Remove only the marker-wrapped managed block from the agent's project rule bridge file,
+/// deleting the file (and empty intermediate rule directories) ONLY if no user content remains.
+pub fn remove_agent_rule_bridge(project_dir: &Path, agent_id: &str) -> Result<bool, String> {
+    let Some(rel) = rule_bridge_rel_path(agent_id) else {
+        return Ok(false);
+    };
+    let target = project_dir.join(rel);
+    if !target.is_file() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(&target).map_err(|e| e.to_string())?;
+    let Some(remaining) = strip_marker_block(&existing) else {
+        return Ok(false);
+    };
+
+    let only_managed_remains = remaining.trim().is_empty()
+        || (agent_id == "cursor" && remaining.trim() == CURSOR_MDC_FRONTMATTER);
+
+    if only_managed_remains {
+        let _ = fs::remove_file(&target);
+        let mut cur = target.parent();
+        while let Some(dir) = cur {
+            if dir == project_dir {
+                break;
+            }
+            if fs::remove_dir(dir).is_err() {
+                break;
+            }
+            cur = dir.parent();
+        }
+    } else {
+        atomic_write(&target, &remaining)?;
+    }
+    Ok(true)
 }
 
 fn expand_path_vars(raw: &str, home_dir: &Path) -> PathBuf {
@@ -1084,11 +1681,15 @@ mod tests {
         // Corrupt override cleanly falls back to embedded adapters list
         fs::write(&override_path, "{broken json").unwrap();
         let fallback = scan_agents_with_override(&home, &mcp_bin, Some(&override_path));
-        assert_eq!(fallback.len(), 12);
+        assert_eq!(fallback.len(), 16);
         assert!(fallback.iter().any(|a| a.id == "antigravity"));
         assert!(fallback.iter().any(|a| a.id == "claude-code"));
         assert!(fallback.iter().any(|a| a.id == "codex"));
         assert!(fallback.iter().any(|a| a.id == "trae"));
+        assert!(fallback.iter().any(|a| a.id == "cline"));
+        assert!(fallback.iter().any(|a| a.id == "claude-desktop"));
+        assert!(fallback.iter().any(|a| a.id == "gemini-cli"));
+        assert!(fallback.iter().any(|a| a.id == "github-copilot"));
 
         let _ = fs::remove_dir_all(home);
     }
@@ -1470,5 +2071,327 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn p0_9_all_16_adapters_load_and_claude_desktop_resolves_os_specific_paths() {
+        let home = temp_dir("all-16");
+        let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+        let adapters = scan_agents(&home, &mcp_bin);
+        assert_eq!(adapters.len(), 16);
+
+        for expected_id in [
+            "codebuddy",
+            "trae",
+            "qoder",
+            "kimi-code",
+            "antigravity",
+            "claude-code",
+            "codex",
+            "factory-droid",
+            "opencode",
+            "cursor",
+            "vscode",
+            "windsurf",
+            "cline",
+            "claude-desktop",
+            "gemini-cli",
+            "github-copilot",
+        ] {
+            assert!(
+                adapters.iter().any(|a| a.id == expected_id),
+                "missing adapter `{expected_id}`"
+            );
+        }
+
+        let registry = load_registry(None);
+        let cd = registry
+            .iter()
+            .find(|e| e.id == "claude-desktop")
+            .expect("claude-desktop entry");
+
+        let mac_path = resolve_global_mcp_path_for_os(cd, &home, "macos").unwrap();
+        assert_eq!(
+            mac_path,
+            home.join("Library/Application Support/Claude/claude_desktop_config.json")
+        );
+
+        let linux_path = resolve_global_mcp_path_for_os(cd, &home, "linux").unwrap();
+        assert_eq!(
+            linux_path,
+            home.join(".config/Claude/claude_desktop_config.json")
+        );
+
+        let win_path = resolve_global_mcp_path_for_os(cd, &home, "windows").unwrap();
+        assert!(
+            win_path
+                .to_string_lossy()
+                .ends_with("Claude\\claude_desktop_config.json"),
+            "unexpected Windows claude-desktop path: {}",
+            win_path.display()
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn p0_9_native_rule_bridges_preserve_user_content_and_strip_only_markers_on_uninstall() {
+        let home = temp_dir("rule-bridges-home");
+        let project = temp_dir("rule-bridges-proj");
+        let backups = home.join("backups");
+        let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+
+        // 1. claude-code: existing CLAUDE.md with custom lines before and after
+        let claude_md = project.join("CLAUDE.md");
+        let custom_header = "# My Team Rules\nAlways run `cargo test`.\n";
+        fs::write(&claude_md, custom_header).unwrap();
+
+        install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin,
+            &[],
+            "claude-code",
+            "project",
+            None,
+        )
+        .unwrap();
+
+        let after_install = fs::read_to_string(&claude_md).unwrap();
+        assert!(after_install.contains("# My Team Rules"));
+        assert!(after_install.contains("Always run `cargo test`."));
+        assert!(after_install.contains(RULE_BRIDGE_BEGIN));
+        assert!(after_install.contains(RULE_BRIDGE_END));
+        assert!(after_install.contains("AGENTS.md"));
+        assert!(after_install.contains("standards/constitution.md"));
+        assert!(after_install.contains(".agents/skills/wpmmcc-dev/SKILL.md"));
+
+        // Re-running install updates idempotently without duplicating markers
+        let custom_with_footer = format!("{after_install}\n# Custom Footer\nKeep this line.\n");
+        fs::write(&claude_md, &custom_with_footer).unwrap();
+        install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin,
+            &[],
+            "claude-code",
+            "project",
+            None,
+        )
+        .unwrap();
+        let after_reinstall = fs::read_to_string(&claude_md).unwrap();
+        assert_eq!(after_reinstall.matches(RULE_BRIDGE_BEGIN).count(), 1);
+        assert!(after_reinstall.contains("# My Team Rules"));
+        assert!(after_reinstall.contains("# Custom Footer"));
+
+        // Uninstall strips ONLY the marker block and preserves both custom header and footer!
+        uninstall_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            "claude-code",
+            "project",
+            None,
+        )
+        .unwrap();
+        assert!(claude_md.is_file(), "CLAUDE.md with user lines must remain");
+        let after_uninstall = fs::read_to_string(&claude_md).unwrap();
+        assert!(!after_uninstall.contains(RULE_BRIDGE_BEGIN));
+        assert!(!after_uninstall.contains(RULE_BRIDGE_END));
+        assert!(after_uninstall.contains("# My Team Rules"));
+        assert!(after_uninstall.contains("# Custom Footer"));
+        assert!(after_uninstall.contains("Keep this line."));
+
+        // 2. cursor: creates .cursor/rules/wpmmcc-dev.mdc with Cursor YAML frontmatter,
+        //    and uninstall deletes the file when no user content exists outside markers.
+        install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin,
+            &[],
+            "cursor",
+            "project",
+            None,
+        )
+        .unwrap();
+        let cursor_mdc = project.join(".cursor/rules/wpmmcc-dev.mdc");
+        assert!(cursor_mdc.is_file());
+        let cursor_text = fs::read_to_string(&cursor_mdc).unwrap();
+        assert!(cursor_text.starts_with(CURSOR_MDC_FRONTMATTER));
+        assert!(cursor_text.contains(RULE_BRIDGE_BEGIN));
+        assert!(cursor_text.contains("AGENTS.md"));
+        assert!(cursor_text.contains("standards/constitution.md"));
+        assert!(cursor_text.contains(".agents/skills/wpmmcc-dev/SKILL.md"));
+
+        uninstall_adapter_scoped(&home, Some(&project), &backups, "cursor", "project", None)
+            .unwrap();
+        assert!(
+            !cursor_mdc.exists(),
+            "cursor .mdc with no extra user content should be deleted on uninstall"
+        );
+
+        // 3. github-copilot: creates .github/copilot-instructions.md and cleans up on uninstall
+        install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin,
+            &[],
+            "github-copilot",
+            "project",
+            None,
+        )
+        .unwrap();
+        let copilot_md = project.join(".github/copilot-instructions.md");
+        assert!(copilot_md.is_file());
+        let copilot_text = fs::read_to_string(&copilot_md).unwrap();
+        assert!(copilot_text.contains(RULE_BRIDGE_BEGIN));
+        assert!(copilot_text.contains("AGENTS.md"));
+        assert!(copilot_text.contains("standards/constitution.md"));
+        assert!(copilot_text.contains(".agents/skills/wpmmcc-dev/SKILL.md"));
+
+        uninstall_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            "github-copilot",
+            "project",
+            None,
+        )
+        .unwrap();
+        assert!(
+            !copilot_md.exists(),
+            "copilot-instructions.md with only managed block should be deleted on uninstall"
+        );
+
+        // 4. windsurf, cline, gemini-cli via sync_agent_rule_bridge / remove_agent_rule_bridge
+        for (agent_id, rel) in [
+            ("windsurf", ".windsurfrules"),
+            ("cline", ".clinerules"),
+            ("gemini-cli", "GEMINI.md"),
+        ] {
+            let p = sync_agent_rule_bridge(&project, agent_id)
+                .unwrap()
+                .expect("expected bridge file path");
+            assert_eq!(p, project.join(rel));
+            let text = fs::read_to_string(&p).unwrap();
+            assert!(text.contains(RULE_BRIDGE_BEGIN));
+            assert!(text.contains("AGENTS.md"));
+            assert!(remove_agent_rule_bridge(&project, agent_id).unwrap());
+            assert!(!p.exists());
+        }
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn p0_9_opencode_jsonc_install_update_and_uninstall_preserve_comments() {
+        let home = temp_dir("opencode-jsonc-home");
+        let project = temp_dir("opencode-jsonc-proj");
+        let backups = home.join("backups");
+        let mcp_bin_v1 = home.join("bin/wpmmcc-dev-mcp");
+        let mcp_bin_v2 = home.join("bin/v2/wpmmcc-dev-mcp");
+
+        let cfg_path = project.join("opencode.jsonc");
+        let original = r#"// user comment: top-level header
+{
+  /* block comment: model setting */
+  "model": "anthropic/claude-sonnet-4",
+  "mcp": {
+    // user comment: existing local MCP server
+    "existing-tool": {
+      "type": "local",
+      "command": ["npx", "existing-mcp"]
+    } // inline trailing comment
+  }
+}
+"#;
+        fs::write(&cfg_path, original).unwrap();
+
+        // 1. Install into existing JSONC with comments
+        let installed = install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin_v1,
+            &["--profile".to_string(), "dev".to_string()],
+            "opencode",
+            "project",
+            None,
+        )
+        .unwrap();
+        assert_eq!(installed.status, "connected_healthy");
+
+        let after_install = fs::read_to_string(&cfg_path).unwrap();
+        assert!(after_install.contains("// user comment: top-level header"));
+        assert!(after_install.contains("/* block comment: model setting */"));
+        assert!(after_install.contains("// user comment: existing local MCP server"));
+        assert!(after_install.contains("// inline trailing comment"));
+
+        let parsed_after: serde_json::Value =
+            serde_json::from_str(&strip_json_comments(&after_install))
+                .expect("spliced opencode.jsonc must remain valid JSONC");
+        assert_eq!(parsed_after["model"], "anthropic/claude-sonnet-4");
+        assert!(parsed_after["mcp"]["existing-tool"].is_object());
+        assert_eq!(
+            parsed_after["mcp"]["wpmmcc-dev"]["command"],
+            serde_json::json!([mcp_bin_v1.to_string_lossy().as_ref(), "--profile", "dev"])
+        );
+
+        // 2. Re-install (update existing wpmmcc-dev entry in-place) preserves all comments
+        let updated = install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin_v2,
+            &[],
+            "opencode",
+            "project",
+            None,
+        )
+        .unwrap();
+        assert_eq!(updated.status, "connected_healthy");
+
+        let after_update = fs::read_to_string(&cfg_path).unwrap();
+        assert!(after_update.contains("// user comment: top-level header"));
+        assert!(after_update.contains("/* block comment: model setting */"));
+        assert!(after_update.contains("// user comment: existing local MCP server"));
+        assert!(after_update.contains("// inline trailing comment"));
+        let parsed_updated: serde_json::Value =
+            serde_json::from_str(&strip_json_comments(&after_update)).unwrap();
+        assert_eq!(
+            parsed_updated["mcp"]["wpmmcc-dev"]["command"],
+            serde_json::json!([mcp_bin_v2.to_string_lossy().as_ref()])
+        );
+
+        // 3. Uninstall removes only wpmmcc-dev and preserves every user comment + existing-tool!
+        let removed = uninstall_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            "opencode",
+            "project",
+            None,
+        )
+        .unwrap();
+        assert_ne!(removed.status, "connected_healthy");
+
+        let after_uninstall = fs::read_to_string(&cfg_path).unwrap();
+        assert!(after_uninstall.contains("// user comment: top-level header"));
+        assert!(after_uninstall.contains("/* block comment: model setting */"));
+        assert!(after_uninstall.contains("// user comment: existing local MCP server"));
+        assert!(after_uninstall.contains("// inline trailing comment"));
+        let parsed_removed: serde_json::Value =
+            serde_json::from_str(&strip_json_comments(&after_uninstall))
+                .expect("post-uninstall opencode.jsonc must remain valid JSONC");
+        assert!(parsed_removed["mcp"]["existing-tool"].is_object());
+        assert!(parsed_removed["mcp"].get("wpmmcc-dev").is_none());
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(project);
     }
 }

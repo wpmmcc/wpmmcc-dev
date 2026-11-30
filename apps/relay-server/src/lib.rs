@@ -133,6 +133,61 @@ impl RelayState {
     }
 }
 
+pub fn is_loopback_listen_addr(listen_addr: &str) -> bool {
+    let addr = listen_addr.trim().to_ascii_lowercase();
+    addr.starts_with("127.0.0.1:")
+        || addr.starts_with("localhost:")
+        || addr.starts_with("[::1]:")
+}
+
+pub fn validate_relay_production_readiness_with_flags(
+    listen_addr: &str,
+    internal_hmac_secret: &str,
+    env_mode: Option<&str>,
+    allow_dev_defaults: bool,
+) -> Result<(), String> {
+    let is_prod_env = env_mode.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "prod" | "production"
+        )
+    });
+    let is_prod_mode = is_prod_env || (!is_loopback_listen_addr(listen_addr) && !allow_dev_defaults);
+    if !is_prod_mode {
+        return Ok(());
+    }
+
+    let trimmed = internal_hmac_secret.trim();
+    if trimmed.is_empty()
+        || trimmed.len() < 16
+        || trimmed.eq_ignore_ascii_case("dev-internal-hmac-secret")
+        || trimmed.eq_ignore_ascii_case("replace_me_in_env_prod")
+        || trimmed.starts_with("REPLACE_WITH_")
+    {
+        return Err(
+            "生产模式拒绝使用为空、过短(<16字符)或默认占位的 WPMMCC_INTERNAL_HMAC_SECRET"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_relay_production_readiness(
+    listen_addr: &str,
+    internal_hmac_secret: &str,
+) -> Result<(), String> {
+    let env_mode = std::env::var("WPMMCC_ENV").ok();
+    let allow_dev_defaults = std::env::var("WPMMCC_ALLOW_DEV_DEFAULTS")
+        .ok()
+        .is_some_and(|v| v.trim() == "1");
+    validate_relay_production_readiness_with_flags(
+        listen_addr,
+        internal_hmac_secret,
+        env_mode.as_deref(),
+        allow_dev_defaults,
+    )
+}
+
 /// Construct the Axum router for `app-relay`.
 pub fn build_router(state: RelayState) -> Router {
     Router::new()
@@ -1838,5 +1893,16 @@ mod tests {
         );
 
         srv_task.abort();
+    }
+
+    #[test]
+    fn p0_2_relay_production_readiness_rejects_empty_short_or_dev_secret() {
+        assert!(validate_relay_production_readiness_with_flags("127.0.0.1:8788", "dev-internal-hmac-secret", None, false).is_ok());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "dev-internal-hmac-secret", None, true).is_ok());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "dev-internal-hmac-secret", None, false).is_err());
+        assert!(validate_relay_production_readiness_with_flags("127.0.0.1:8788", "dev-internal-hmac-secret", Some("production"), false).is_err());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "", Some("prod"), false).is_err());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "short_15_chars!", Some("prod"), false).is_err());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "a_strong_32byte_relay_hmac_secret!", Some("production"), false).is_ok());
     }
 }

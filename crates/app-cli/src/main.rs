@@ -162,6 +162,11 @@ enum Commands {
         #[command(subcommand)]
         action: P2pSub,
     },
+    /// View persisted local command execution audit trail.
+    Audit {
+        #[command(subcommand)]
+        action: AuditSub,
+    },
 }
 
 #[derive(Subcommand)]
@@ -264,6 +269,20 @@ enum BoardSub {
         #[arg(long)]
         card_id: String,
     },
+    Checklist {
+        #[arg(long)]
+        card_id: String,
+        #[arg(long)]
+        step: u32,
+        #[arg(
+            long,
+            default_value_t = true,
+            default_missing_value = "true",
+            num_args = 0..=1,
+            action = clap::ArgAction::Set
+        )]
+        passed: bool,
+    },
     Sync {
         #[arg(long)]
         provider: String,
@@ -329,6 +348,12 @@ enum IssueSub {
         title: String,
         #[arg(long)]
         description: String,
+    },
+    Claim {
+        #[arg(long, visible_alias = "issue-id")]
+        id: String,
+        #[arg(long = "agent-id")]
+        agent_id: Option<String>,
     },
     Resolve {
         #[arg(long)]
@@ -752,6 +777,14 @@ enum P2pSub {
     },
 }
 
+#[derive(Subcommand)]
+enum AuditSub {
+    List {
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -820,6 +853,15 @@ async fn main() {
                 note,
             },
             BoardSub::Complete { card_id } => CommandRequest::BoardComplete { card_id },
+            BoardSub::Checklist {
+                card_id,
+                step,
+                passed,
+            } => CommandRequest::BoardChecklistToggle {
+                card_id,
+                step,
+                passed,
+            },
             BoardSub::Sync {
                 provider,
                 api_base,
@@ -865,6 +907,10 @@ async fn main() {
             IssueSub::Create { title, description } => {
                 CommandRequest::IssueCreate { title, description }
             }
+            IssueSub::Claim { id, agent_id } => CommandRequest::IssueClaim {
+                issue_id: id,
+                agent_id,
+            },
             IssueSub::Resolve {
                 id,
                 summary,
@@ -1191,6 +1237,9 @@ async fn main() {
                 relay_url,
             },
         },
+        Commands::Audit { action } => match action {
+            AuditSub::List { limit } => CommandRequest::AuditLogList { limit },
+        },
     };
 
     let envelope = bus.dispatch(&caller, Some(project_dir), req).await;
@@ -1392,6 +1441,57 @@ mod tests {
             c7.command,
             Commands::P2p {
                 action: P2pSub::Push { full: true, .. }
+            }
+        ));
+
+        let c8 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "board",
+            "checklist",
+            "--card-id",
+            "TASK-1",
+            "--step",
+            "2",
+            "--passed",
+            "true",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c8.command,
+            Commands::Board {
+                action: BoardSub::Checklist {
+                    step: 2,
+                    passed: true,
+                    ..
+                }
+            }
+        ));
+
+        let c9 = Cli::try_parse_from(["wpmmcc-dev", "audit", "list", "--limit", "25"]).unwrap();
+        assert!(matches!(
+            c9.command,
+            Commands::Audit {
+                action: AuditSub::List { limit: Some(25) }
+            }
+        ));
+
+        let c10 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "issue",
+            "claim",
+            "--id",
+            "ISS-42",
+            "--agent-id",
+            "claude-code",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c10.command,
+            Commands::Issue {
+                action: IssueSub::Claim {
+                    agent_id: Some(_),
+                    ..
+                }
             }
         ));
     }

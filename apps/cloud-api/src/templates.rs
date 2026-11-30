@@ -166,6 +166,16 @@ pub struct NewTemplateVersionRecord<'a> {
     pub admin_actor: Option<&'a str>,
 }
 
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    digest
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
 struct NormalizedTemplateMeta {
     category: String,
     tags: Vec<String>,
@@ -433,7 +443,7 @@ pub async fn admin_publish_official_version(
     }
     let scan_json = serde_json::to_string(&scan_report)?;
 
-    let pkg_sha = blake3::hash(&pkg_bytes).to_hex().to_string();
+    let pkg_sha = sha256_hex_bytes(&pkg_bytes);
     let obj_key = build_immutable_template_object_key(&tpl_id, &pkg_sha);
     let stored_ref = state.object_store.put_object(&obj_key, &pkg_bytes).await?;
     let version_id = format!("ver_{}", &Uuid::new_v4().simple().to_string()[..12]);
@@ -459,6 +469,13 @@ pub async fn admin_publish_official_version(
     }
 
     state.metrics.inc_templates_uploaded();
+    tracing::info!(
+        template_id = %tpl_id,
+        version = %version,
+        actor = %actor,
+        is_official = true,
+        "template.version.published"
+    );
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -527,7 +544,7 @@ pub async fn publish_template_version(
         ("active", "approved")
     };
 
-    let pkg_sha = blake3::hash(&pkg_bytes).to_hex().to_string();
+    let pkg_sha = sha256_hex_bytes(&pkg_bytes);
     let obj_key = build_immutable_template_object_key(&tpl_id, &pkg_sha);
     let stored_ref = state.object_store.put_object(&obj_key, &pkg_bytes).await?;
     let version_id = format!("ver_{}", &Uuid::new_v4().simple().to_string()[..12]);
@@ -556,6 +573,14 @@ pub async fn publish_template_version(
     if scan_report.flagged_for_review {
         state.metrics.inc_templates_quarantined();
     }
+    tracing::info!(
+        template_id = %tpl_id,
+        user_id = %authed.user_id,
+        version = %version,
+        status = %status,
+        flagged_for_review = scan_report.flagged_for_review,
+        "template.version.published"
+    );
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -631,7 +656,7 @@ async fn publish_template_bytes(
 
     let tpl_id = format!("tpl_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let version_id = format!("ver_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let pkg_sha = blake3::hash(pkg_bytes).to_hex().to_string();
+    let pkg_sha = sha256_hex_bytes(pkg_bytes);
     let obj_key = build_immutable_template_object_key(&tpl_id, &pkg_sha);
     let stored_ref = state.object_store.put_object(&obj_key, pkg_bytes).await?;
     let now = Utc::now().to_rfc3339();
@@ -669,6 +694,15 @@ async fn publish_template_bytes(
     if scan_report.flagged_for_review {
         state.metrics.inc_templates_quarantined();
     }
+    tracing::info!(
+        template_id = %tpl_id,
+        user_id = %authed.user_id,
+        slug = %slug,
+        version = %version,
+        status = %status,
+        flagged_for_review = scan_report.flagged_for_review,
+        "template.published"
+    );
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -725,7 +759,7 @@ async fn publish_official_template_bytes(
 
     let tpl_id = format!("tpl_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let version_id = format!("ver_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let pkg_sha = blake3::hash(pkg_bytes).to_hex().to_string();
+    let pkg_sha = sha256_hex_bytes(pkg_bytes);
     let obj_key = build_immutable_template_object_key(&tpl_id, &pkg_sha);
     let stored_ref = state.object_store.put_object(&obj_key, pkg_bytes).await?;
     let now = Utc::now().to_rfc3339();
@@ -760,6 +794,14 @@ async fn publish_official_template_bytes(
     }
 
     state.metrics.inc_templates_uploaded();
+    tracing::info!(
+        template_id = %tpl_id,
+        slug = %slug,
+        version = %version,
+        actor = %actor,
+        is_official = true,
+        "template.official.published"
+    );
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -1362,6 +1404,9 @@ pub async fn acquire_template(
         .object_store
         .presign_get_url(&object_key, 300, local_url);
 
+    let pkg_signature_b64 = state.sign_template_package(&tpl_id, &version, &pkg_sha);
+    let registry_public_key_b64 = state.relay_public_key_b64();
+
     state.metrics.inc_templates_acquired();
 
     Ok(Json(serde_json::json!({
@@ -1369,6 +1414,8 @@ pub async fn acquire_template(
         "template_id": tpl_id,
         "version": version,
         "package_sha256": pkg_sha,
+        "package_signature_b64": pkg_signature_b64,
+        "registry_public_key_b64": registry_public_key_b64,
         "expires_at": exp,
         "download_url": download_url
     })))
@@ -1391,27 +1438,27 @@ pub async fn cdn_download(
         return Err(CloudError::Unauthorized("CDN 签名校验失败".to_string()));
     }
 
-    let (status, file_path) = if let Some(pg) = &state.pg_store {
+    let (status, file_path, pkg_sha) = if let Some(pg) = &state.pg_store {
         pg.get_template_download_info(&tpl_id, &version).await?
     } else {
         let conn = state.db.conn.lock().expect("db lock");
-        let versioned: Option<(String, String)> = conn
+        let versioned: Option<(String, String, String)> = conn
             .query_row(
-                "SELECT t.status, tv.file_path
+                "SELECT t.status, tv.file_path, tv.package_sha256
                  FROM template_versions tv
                  JOIN templates t ON t.id = tv.template_id
                  WHERE tv.template_id = ?1 AND tv.version = ?2",
                 params![tpl_id, version],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         let row = match versioned {
             Some(found) => Some(found),
             None => conn
                 .query_row(
-                    "SELECT status, file_path FROM templates WHERE id = ?1 AND latest_version = ?2",
+                    "SELECT status, file_path, package_sha256 FROM templates WHERE id = ?1 AND latest_version = ?2",
                     params![tpl_id, version],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?,
         };
@@ -1435,9 +1482,29 @@ pub async fn cdn_download(
         }
     })?;
 
+    let pkg_sig_b64 = state.sign_template_package(&tpl_id, &version, &pkg_sha);
+    let pub_key_b64 = state.relay_public_key_b64();
+
     Ok((
         StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "application/zstd")],
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                "application/zstd".to_string(),
+            ),
+            (
+                axum::http::header::HeaderName::from_static("x-template-sha256"),
+                pkg_sha,
+            ),
+            (
+                axum::http::header::HeaderName::from_static("x-template-signature"),
+                pkg_sig_b64,
+            ),
+            (
+                axum::http::header::HeaderName::from_static("x-template-public-key"),
+                pub_key_b64,
+            ),
+        ],
         bytes,
     )
         .into_response())
@@ -1478,6 +1545,12 @@ pub async fn admin_suspend_template(
         )?;
         tx.commit()?;
     }
+
+    tracing::warn!(
+        actor = %actor,
+        template_id = %tpl_id,
+        "template.suspended"
+    );
 
     Ok(Json(serde_json::json!({
         "ok": true,

@@ -90,6 +90,7 @@ impl ProcessManager {
         {
             interpolated = interpolated.replace("{{port}}", &port.to_string());
         }
+        validate_declared_runtimes_satisfiable(&interpolated, &effective_env, &spec.runtimes)?;
         let effective_cmd =
             rewrite_command_for_managed_runtimes(&interpolated, &effective_env, &spec.runtimes);
 
@@ -101,6 +102,8 @@ impl ProcessManager {
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
             let normalized = normalize_cross_os_command(&effective_cmd);
+            let launcher_path = build_windows_service_launcher(&logs_dir, &spec.id, &normalized)?;
+            let launcher_p = launcher_path.to_string_lossy();
             let log_p = log_path.to_string_lossy();
             // Do NOT customize stdin/stdout/stderr on Windows so Rust sets `bInheritHandles=FALSE`
             // in `CreateProcessW`: background daemons will never inherit parent CLI stdout/stderr
@@ -108,7 +111,7 @@ impl ProcessManager {
             let mut std_cmd = std::process::Command::new("cmd");
             std_cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
             std_cmd.arg("/C");
-            std_cmd.raw_arg(format!("\"({normalized}) > \"{log_p}\" 2>&1 < NUL\""));
+            std_cmd.raw_arg(format!("\"\"{launcher_p}\" > \"{log_p}\" 2>&1 < NUL\""));
             let mut tc = tokio::process::Command::from(std_cmd);
             tc.current_dir(&workdir).kill_on_drop(false);
             tc
@@ -479,13 +482,7 @@ pub fn rewrite_command_for_managed_runtimes(
     )
 }
 
-pub(crate) fn rewrite_command_for_managed_runtimes_os(
-    command: &str,
-    scoped_env: &BTreeMap<String, String>,
-    runtimes: &BTreeMap<String, String>,
-    is_windows: bool,
-) -> String {
-    let mut out = String::with_capacity(command.len() + 32);
+fn visit_command_position_tokens(command: &str, mut on_token: impl FnMut(&str, usize, usize)) {
     let bytes = command.as_bytes();
     let mut i = 0usize;
     let mut at_cmd_start = true;
@@ -495,11 +492,9 @@ pub(crate) fn rewrite_command_for_managed_runtimes_os(
     while i < bytes.len() {
         if !in_single && !in_double && at_cmd_start {
             // Consume leading whitespace
-            let ws_start = i;
             while i < bytes.len() && command[i..].chars().next().is_some_and(char::is_whitespace) {
                 i += command[i..].chars().next().unwrap().len_utf8();
             }
-            out.push_str(&command[ws_start..i]);
             if i >= bytes.len() {
                 break;
             }
@@ -524,19 +519,16 @@ pub(crate) fn rewrite_command_for_managed_runtimes_os(
 
             // Keep `at_cmd_start = true` after leading `ENV_VAR=value` assignments.
             if is_env_assignment_token(token) {
-                out.push_str(token);
                 continue;
             }
 
-            let rewritten = rewrite_single_command_token(token, scoped_env, runtimes, is_windows);
-            out.push_str(&rewritten);
+            on_token(token, tok_start, i);
             at_cmd_start = false;
             continue;
         }
 
         let ch = command[i..].chars().next().unwrap();
         if in_single {
-            out.push(ch);
             i += ch.len_utf8();
             if ch == '\'' {
                 in_single = false;
@@ -544,11 +536,9 @@ pub(crate) fn rewrite_command_for_managed_runtimes_os(
             continue;
         }
         if in_double {
-            out.push(ch);
             i += ch.len_utf8();
             if ch == '\\' && i < bytes.len() {
                 let next = command[i..].chars().next().unwrap();
-                out.push(next);
                 i += next.len_utf8();
             } else if ch == '"' {
                 in_double = false;
@@ -558,39 +548,109 @@ pub(crate) fn rewrite_command_for_managed_runtimes_os(
 
         if ch == '\'' {
             in_single = true;
-            out.push(ch);
             i += 1;
             continue;
         }
         if ch == '"' {
             in_double = true;
-            out.push(ch);
             i += 1;
             continue;
         }
         if command[i..].starts_with("&&") {
-            out.push_str("&&");
             i += 2;
             at_cmd_start = true;
             continue;
         }
         if command[i..].starts_with("||") {
-            out.push_str("||");
             i += 2;
             at_cmd_start = true;
             continue;
         }
         if matches!(ch, ';' | '|' | '&') {
-            out.push(ch);
             i += 1;
             at_cmd_start = true;
             continue;
         }
 
-        out.push(ch);
         i += ch.len_utf8();
     }
+}
 
+/// Fail explicitly when a service declares a specific Python version in `runtimes`,
+/// the command invokes bare `python`/`python3`, neither `uv` nor `mise` is available,
+/// and no host Python binary matches the declared version.
+pub fn validate_declared_runtimes_satisfiable(
+    command: &str,
+    scoped_env: &BTreeMap<String, String>,
+    runtimes: &BTreeMap<String, String>,
+) -> Result<(), EnvError> {
+    validate_declared_runtimes_satisfiable_os(
+        command,
+        scoped_env,
+        runtimes,
+        cfg!(target_os = "windows"),
+    )
+}
+
+pub(crate) fn validate_declared_runtimes_satisfiable_os(
+    command: &str,
+    scoped_env: &BTreeMap<String, String>,
+    runtimes: &BTreeMap<String, String>,
+    is_windows: bool,
+) -> Result<(), EnvError> {
+    let Some(ver) = runtimes
+        .get("python")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+
+    let mut invokes_bare_python = false;
+    visit_command_position_tokens(command, |token, _, _| {
+        if token == "python" || token == "python3" {
+            invokes_bare_python = true;
+        }
+    });
+    if !invokes_bare_python {
+        return Ok(());
+    }
+
+    if detect_binary_in_path_os("uv", scoped_env, is_windows).is_some()
+        || detect_binary_in_path_os("mise", scoped_env, is_windows).is_some()
+    {
+        return Ok(());
+    }
+
+    let host_matches = detect_binary_in_path_os("python3", scoped_env, is_windows)
+        .is_some_and(|p| host_python_matches_version(&p, ver))
+        || detect_binary_in_path_os("python", scoped_env, is_windows)
+            .is_some_and(|p| host_python_matches_version(&p, ver));
+    if host_matches {
+        return Ok(());
+    }
+
+    Err(EnvError::RuntimeMissing(format!(
+        "项目声明需要 Python {ver}，但本机未安装托管工具 uv/mise，且宿主 Python 版本与 {ver} 不匹配；请安装 uv 或 mise 后重试"
+    )))
+}
+
+pub(crate) fn rewrite_command_for_managed_runtimes_os(
+    command: &str,
+    scoped_env: &BTreeMap<String, String>,
+    runtimes: &BTreeMap<String, String>,
+    is_windows: bool,
+) -> String {
+    let mut out = String::with_capacity(command.len() + 32);
+    let mut last = 0usize;
+    visit_command_position_tokens(command, |token, tok_start, tok_end| {
+        out.push_str(&command[last..tok_start]);
+        let rewritten = rewrite_single_command_token(token, scoped_env, runtimes, is_windows);
+        out.push_str(&rewritten);
+        last = tok_end;
+    });
+    out.push_str(&command[last..]);
     out
 }
 
@@ -606,19 +666,57 @@ fn is_env_assignment_token(token: &str) -> bool {
         && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+const PYTHON_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const PYTHON_PROBE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
 fn probe_host_python_version(bin_path: &Path) -> Option<String> {
-    let out = std::process::Command::new(bin_path)
+    use std::io::Read;
+
+    let mut child = std::process::Command::new(bin_path)
         .arg("--version")
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .ok()?;
-    if !out.status.success() {
+
+    let deadline = std::time::Instant::now() + PYTHON_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(PYTHON_PROBE_POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+
+    if !status.success() {
         return None;
     }
+
+    let mut stdout_buf = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut stdout_buf);
+    }
+    let mut stderr_buf = Vec::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_end(&mut stderr_buf);
+    }
+
     let combined = format!(
         "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&stdout_buf),
+        String::from_utf8_lossy(&stderr_buf)
     );
     for line in combined.lines() {
         let trimmed = line.trim();
@@ -867,6 +965,34 @@ fn has_real_binary_on_path(exe_name: &str) -> bool {
     false
 }
 
+#[cfg(any(windows, test))]
+fn build_windows_service_launcher(
+    logs_dir: &Path,
+    service_id: &str,
+    normalized_cmd: &str,
+) -> Result<PathBuf, std::io::Error> {
+    fs::create_dir_all(logs_dir)?;
+    let safe_id: String = service_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let safe_id = if safe_id.is_empty() {
+        "service".to_string()
+    } else {
+        safe_id
+    };
+    let launcher_path = logs_dir.join(format!("svc-{safe_id}-launch.cmd"));
+    let content = format!("@echo off\r\n{normalized_cmd}\r\n");
+    fs::write(&launcher_path, content)?;
+    Ok(launcher_path)
+}
+
 /// Build a cross-OS shell `Command` without Windows CRT backslash-escaping inner quotes.
 pub fn shell_command(command: &str) -> tokio::process::Command {
     let normalized = normalize_cross_os_command(command);
@@ -1029,6 +1155,7 @@ mod tests {
             optional: false,
             port: Some(18999),
             runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
         };
         let cmd = if cfg!(target_os = "windows") {
             "echo arg={{port}} env=%PORT%"
@@ -1047,6 +1174,162 @@ mod tests {
         );
 
         let _ = pm.stop_service(&dir, "svc").await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn r17_unmatched_declared_python_returns_runtime_missing_in_validate_spawn_and_exec() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-r17-py-mismatch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let host_bin = dir.join("host-bin");
+        fs::create_dir_all(&host_bin).unwrap();
+
+        let fake_py3 = host_bin.join("python3");
+        fs::write(&fake_py3, "#!/bin/sh\necho \"Python 3.9.6\"\n").unwrap();
+        fs::set_permissions(&fake_py3, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert("PATH".to_string(), host_bin.to_string_lossy().to_string());
+
+        let mut runtimes = BTreeMap::new();
+        runtimes.insert("python".to_string(), "3.12".to_string());
+
+        // Direct validation check
+        let err = validate_declared_runtimes_satisfiable_os(
+            "python3 app.py",
+            &scoped_env,
+            &runtimes,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, EnvError::RuntimeMissing(ref msg) if msg.contains("3.12") && msg.contains("uv/mise")),
+            "expected RuntimeMissing for mismatched host Python, got: {err:?}"
+        );
+
+        // Chained env assignment + python invocation is also caught
+        assert!(matches!(
+            validate_declared_runtimes_satisfiable_os(
+                "FOO=1 python -m pytest",
+                &scoped_env,
+                &runtimes,
+                false,
+            ),
+            Err(EnvError::RuntimeMissing(_))
+        ));
+
+        // Non-python commands still succeed even when python 3.12 is declared
+        validate_declared_runtimes_satisfiable_os("echo ok", &scoped_env, &runtimes, false)
+            .unwrap();
+
+        // Both ProcessManager::spawn_service and run_shell_in_service fail explicitly
+        let ctx = EnvContext {
+            project_id: "proj_py_mismatch".into(),
+            project_root: dir.clone(),
+            scoped_env: scoped_env.clone(),
+            allocated_ports: BTreeMap::new(),
+        };
+        let spec = ServiceSpec {
+            id: "api".into(),
+            label: "API".into(),
+            provider: "uv".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: Some("python3 app.py".into()),
+            health_url: None,
+            compose_file: None,
+            models: vec![],
+            optional: false,
+            port: None,
+            runtimes: runtimes.clone(),
+            exec_allowlist: Vec::new(),
+        };
+
+        let pm = ProcessManager::new();
+        let spawn_err = pm
+            .spawn_service(&ctx, &spec, "python3 app.py", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(spawn_err, EnvError::RuntimeMissing(_)),
+            "expected RuntimeMissing from spawn_service, got: {spawn_err:?}"
+        );
+
+        let exec_err = crate::run_shell_in_service(&ctx, &spec, "python3 --version")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(exec_err, EnvError::RuntimeMissing(_)),
+            "expected RuntimeMissing from run_shell_in_service, got: {exec_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn r17_hanging_host_python_probe_times_out_within_two_and_half_seconds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-r17-py-hang-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let host_bin = dir.join("host-bin");
+        fs::create_dir_all(&host_bin).unwrap();
+
+        let hanging_py3 = host_bin.join("python3");
+        fs::write(&hanging_py3, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        fs::set_permissions(&hanging_py3, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let started = std::time::Instant::now();
+        let ver = probe_host_python_version(&hanging_py3);
+        let elapsed = started.elapsed();
+
+        assert!(ver.is_none(), "hanging python3 must return None, got: {ver:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(3000),
+            "timed probe should finish near 2s (under 3s), took {:?}",
+            elapsed
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1900),
+            "timed probe should wait up to ~2s before killing, took {:?}",
+            elapsed
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_windows_service_launcher_handles_unbalanced_parentheses_verbatim() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-win-launcher-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let logs_dir = dir.join(".wpmmcc-dev/logs");
+
+        let cmd1 = "echo ready)";
+        let p1 = build_windows_service_launcher(&logs_dir, "api-1", cmd1).unwrap();
+        assert_eq!(p1, logs_dir.join("svc-api-1-launch.cmd"));
+        assert_eq!(
+            fs::read_to_string(&p1).unwrap(),
+            "@echo off\r\necho ready)\r\n"
+        );
+
+        let cmd2 = "python -c \"print('ready)')\"";
+        let p2 = build_windows_service_launcher(&logs_dir, "py_svc", cmd2).unwrap();
+        assert_eq!(p2, logs_dir.join("svc-py_svc-launch.cmd"));
+        assert_eq!(
+            fs::read_to_string(&p2).unwrap(),
+            "@echo off\r\npython -c \"print('ready)')\"\r\n"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

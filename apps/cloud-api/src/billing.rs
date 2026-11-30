@@ -118,12 +118,24 @@ pub struct OrderReceipt {
     pub refund_provider_id: Option<String>,
 }
 
-pub fn sku_description(sku: &str) -> &'static str {
-    match sku {
-        "membership_annual_15usd" => "wpmmcc-dev Annual Pro Membership ($15/year + 1TB Relay)",
-        "relay_topup_1tb_3usd" => "wpmmcc-dev Official Relay 1TB Data Pack ($3 / 1TB)",
-        _ => "wpmmcc-dev Commercial Order",
+pub fn sku_description_for_currency(sku: &str, currency: &str) -> &'static str {
+    if currency.eq_ignore_ascii_case("CNY") {
+        match sku {
+            "membership_annual_15usd" => "wpmmcc-dev 年度专业会员 (¥108/年 + 1TB 官方中转)",
+            "relay_topup_1tb_3usd" => "wpmmcc-dev 官方中转 1TB 流量包 (¥22 / 1TB)",
+            _ => "wpmmcc-dev 商业订单",
+        }
+    } else {
+        match sku {
+            "membership_annual_15usd" => "wpmmcc-dev Annual Pro Membership ($15/year + 1TB Relay)",
+            "relay_topup_1tb_3usd" => "wpmmcc-dev Official Relay 1TB Data Pack ($3 / 1TB)",
+            _ => "wpmmcc-dev Commercial Order",
+        }
     }
+}
+
+pub fn sku_description(sku: &str) -> &'static str {
+    sku_description_for_currency(sku, "USD")
 }
 
 fn normalize_provider(raw: Option<&str>) -> Result<String, CloudError> {
@@ -256,6 +268,15 @@ pub async fn checkout(
     }
 
     state.metrics.inc_billing_checkouts();
+    tracing::info!(
+        order_id = %order_id,
+        user_id = %authed.user_id,
+        sku = %req.sku,
+        provider = %provider,
+        amount_cents = amount_cents,
+        currency = %currency,
+        "billing.checkout.created"
+    );
 
     Ok(Json(CheckoutResp {
         ok: true,
@@ -300,7 +321,7 @@ async fn resolve_checkout_urls(
             .unwrap_or_else(|| format!("https://wpmmcc.dev/billing/cancel?order_id={order_id}"));
         let unit_amount = amount_cents.to_string();
         let stripe_currency = currency.to_ascii_lowercase();
-        let prod_name = sku_description(sku);
+        let prod_name = sku_description_for_currency(sku, currency);
 
         let form_params = [
             ("mode", "payment"),
@@ -369,7 +390,7 @@ async fn resolve_checkout_urls(
         let biz_content = serde_json::json!({
             "out_trade_no": order_id,
             "total_amount": format!("{:.2}", amount_cents as f64 / 100.0),
-            "subject": sku_description(sku),
+            "subject": sku_description_for_currency(sku, currency),
             "product_code": "FACE_TO_FACE_PAYMENT"
         })
         .to_string();
@@ -494,7 +515,7 @@ async fn resolve_checkout_urls(
         let body_str = serde_json::json!({
             "appid": state.wechat_app_id,
             "mchid": state.wechat_mch_id,
-            "description": sku_description(sku),
+            "description": sku_description_for_currency(sku, currency),
             "out_trade_no": order_id,
             "notify_url": notify_url,
             "amount": {
@@ -545,6 +566,20 @@ async fn resolve_checkout_urls(
             .map(str::to_string)
             .ok_or_else(|| CloudError::Internal("WeChat Pay v3 响应缺少 code_url".to_string()))?;
         return Ok((Some(code_url.clone()), Some(code_url)));
+    }
+
+    if matches!(provider, "stripe" | "alipay" | "wechat_pay")
+        && !state.allow_mock_checkout_fallback
+    {
+        tracing::warn!(
+            order_id = %order_id,
+            provider = %provider,
+            has_outbound_gateway = payment_providers::has_outbound_checkout_gateway(state, provider),
+            "billing.checkout.rejected_unconfigured_live_provider"
+        );
+        return Err(CloudError::BadGateway(format!(
+            "正式支付渠道 `{provider}` 尚未配置上游商户网关密钥，拒绝生成模拟支付链接"
+        )));
     }
 
     let checkout_url = format!(
@@ -673,7 +708,7 @@ pub async fn get_order_receipt(
         user_id: ord.user_id.clone(),
         email: ord.user_email.clone().unwrap_or(authed.email),
         sku: ord.sku.clone(),
-        description: sku_description(&ord.sku).to_string(),
+        description: sku_description_for_currency(&ord.sku, &ord.currency).to_string(),
         amount_cents: ord.amount_cents,
         currency: ord.currency.clone(),
         refunded_amount_cents: ord.refunded_amount_cents,
@@ -744,6 +779,11 @@ pub async fn billing_webhook(
         s
     };
     state.metrics.inc_billing_webhooks();
+    tracing::info!(
+        order_id = %payload.order_id,
+        settled = settled,
+        "billing.webhook.settled"
+    );
     Ok(Json(serde_json::json!({ "ok": true, "idempotent": !settled })))
 }
 
@@ -1118,14 +1158,14 @@ pub(crate) fn record_partial_or_full_refund(
     let clean_req_id = refund_request_id.map(str::trim).filter(|s| !s.is_empty());
     let clean_prov_id = refund_provider_id.map(str::trim).filter(|s| !s.is_empty());
 
-    let order: Option<(i64, i64, String)> = tx
+    let order: Option<(i64, String)> = tx
         .query_row(
-            "SELECT amount_cents, refunded_amount_cents, status FROM billing_orders WHERE order_id = ?1",
+            "SELECT amount_cents, status FROM billing_orders WHERE order_id = ?1",
             params![order_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((amount_cents, refunded_amount_cents, status)) = order else {
+    let Some((amount_cents, status)) = order else {
         return Err(CloudError::NotFound("订单不存在".to_string()));
     };
     if status == "refunded" {
@@ -1151,20 +1191,33 @@ pub(crate) fn record_partial_or_full_refund(
         return Err(CloudError::BadRequest("退款金额必须大于 0".to_string()));
     }
 
+    let stored_key = if is_cumulative && !refund_event_key.starts_with("stripe_cum:") {
+        format!("stripe_cum:{refund_event_key}")
+    } else {
+        refund_event_key.to_string()
+    };
+
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO billing_refund_events (refund_key, order_id, amount_cents, created_at)
          VALUES (?1, ?2, ?3, ?4)",
-        params![refund_event_key, order_id, amt, now_str],
+        params![stored_key, order_id, amt, now_str],
     )?;
     if inserted == 0 {
         return Ok("duplicate_partial_refund");
     }
 
-    let new_refunded = if is_cumulative {
-        refunded_amount_cents.max(amt)
-    } else {
-        refunded_amount_cents.saturating_add(amt)
-    };
+    // R-11: Recompute itemized refunds vs cumulative charge snapshots separately so mixed
+    // `charge.refunded` + `refund.updated` events NEVER double-count the same refund.
+    let (itemized_sum, cumulative_floor): (i64, i64) = tx.query_row(
+        "SELECT
+             COALESCE(SUM(CASE WHEN refund_key NOT LIKE 'stripe_cum:%' THEN amount_cents ELSE 0 END), 0),
+             COALESCE(MAX(CASE WHEN refund_key LIKE 'stripe_cum:%' THEN amount_cents ELSE 0 END), 0)
+         FROM billing_refund_events
+         WHERE order_id = ?1",
+        params![order_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let new_refunded = itemized_sum.max(cumulative_floor);
 
     if new_refunded < amount_cents {
         tx.execute(
@@ -1243,12 +1296,48 @@ pub(crate) fn apply_order_refund_with_channel(
 
     if status == "paid" || status == "refund_pending" {
         if sku == "membership_annual_15usd" {
-            tx.execute(
+            let affected = tx.execute(
                 "UPDATE membership_grants
                  SET status = 'revoked', included_remaining_bytes = 0, revoked_at = ?2
                  WHERE order_id = ?1 AND status = 'active'",
                 params![order_id, now_str],
             )?;
+            if affected == 0 {
+                // R-10 fallback: revoke or decrement backfilled legacy `mgr_legacy_*` grant with `order_id IS NULL`.
+                let legacy: Option<(String, i64, i64)> = tx
+                    .query_row(
+                        "SELECT grant_id, days, included_remaining_bytes
+                         FROM membership_grants
+                         WHERE user_id = ?1
+                           AND order_id IS NULL
+                           AND grant_id LIKE 'mgr_legacy_%'
+                           AND status = 'active'
+                         ORDER BY granted_at DESC, grant_id DESC
+                         LIMIT 1",
+                        params![user_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                if let Some((gid, days, inc_rem)) = legacy {
+                    if days <= 365 {
+                        tx.execute(
+                            "UPDATE membership_grants
+                             SET status = 'revoked', included_remaining_bytes = 0, revoked_at = ?2
+                             WHERE grant_id = ?1",
+                            params![gid, now_str],
+                        )?;
+                    } else {
+                        let new_days = days - 365;
+                        let new_inc = (inc_rem - ONE_TB_BYTES).max(0);
+                        tx.execute(
+                            "UPDATE membership_grants
+                             SET days = ?2, included_remaining_bytes = ?3
+                             WHERE grant_id = ?1",
+                            params![gid, new_days, new_inc],
+                        )?;
+                    }
+                }
+            }
             let ledger_count: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM membership_grants WHERE user_id = ?1",
                 params![user_id],
@@ -1267,12 +1356,55 @@ pub(crate) fn apply_order_refund_with_channel(
                 )?;
             }
         } else if sku == "relay_topup_1tb_3usd" {
-            tx.execute(
+            let affected = tx.execute(
                 "UPDATE quota_topup_batches
                  SET status = 'revoked', remaining_bytes = 0, revoked_at = ?2
                  WHERE order_id = ?1 AND status = 'active'",
                 params![order_id, now_str],
             )?;
+            if affected == 0 {
+                // R-10 fallback: deduct up to 1TB across active legacy `bat_legacy_*` batches with `order_id IS NULL`.
+                let mut stmt = tx.prepare(
+                    "SELECT batch_id, remaining_bytes
+                     FROM quota_topup_batches
+                     WHERE user_id = ?1
+                       AND order_id IS NULL
+                       AND batch_id LIKE 'bat_legacy_%'
+                       AND status = 'active'
+                     ORDER BY created_at DESC, batch_id DESC",
+                )?;
+                let legacy_batches = stmt
+                    .query_map(params![user_id], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+
+                let mut to_deduct = ONE_TB_BYTES;
+                for (bid, rem) in legacy_batches {
+                    if to_deduct <= 0 {
+                        break;
+                    }
+                    let take = to_deduct.min(rem.max(0));
+                    let new_rem = (rem - take).max(0);
+                    if new_rem == 0 {
+                        tx.execute(
+                            "UPDATE quota_topup_batches
+                             SET remaining_bytes = 0, status = 'revoked', revoked_at = ?2
+                             WHERE batch_id = ?1",
+                            params![bid, now_str],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE quota_topup_batches
+                             SET remaining_bytes = ?2
+                             WHERE batch_id = ?1",
+                            params![bid, new_rem],
+                        )?;
+                    }
+                    to_deduct -= take;
+                }
+            }
             let batch_count: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM quota_topup_batches WHERE user_id = ?1",
                 params![user_id],

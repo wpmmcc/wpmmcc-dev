@@ -2,7 +2,7 @@ export const DEFAULT_CLOUD_API =
   (typeof import.meta !== "undefined" && import.meta.env?.VITE_CLOUD_API_URL) ||
   "http://127.0.0.1:8787";
 
-export type PaymentProvider = "stripe" | "alipay" | "wechat_pay";
+export type PaymentProvider = "stripe" | "alipay" | "wechat_pay" | "sandbox";
 export type BillingSku = "membership_annual_15usd" | "relay_topup_1tb_3usd";
 export type BillingCurrency = "USD" | "CNY" | (string & {});
 export type BillingOrderStatus =
@@ -100,6 +100,95 @@ export interface PortalSessionItem {
   expires_at: string;
   last_seen_at?: string | null;
   is_current?: boolean;
+}
+
+export interface AccountExportProfile {
+  id: string;
+  email: string;
+  email_verified: boolean;
+  status: string;
+  role: string;
+  created_at: string;
+}
+
+export interface AccountExportData {
+  ok: boolean;
+  exported_at: string;
+  profile: AccountExportProfile;
+  sessions: Array<{
+    device_id: string;
+    created_at: string;
+    expires_at: string;
+  }>;
+  membership: {
+    status: string;
+    expires_at: string;
+    updated_at: string;
+  } | null;
+  membership_grants: Array<{
+    grant_id: string;
+    order_id: string | null;
+    days: number;
+    included_bytes: number;
+    included_remaining_bytes: number;
+    status: string;
+    granted_at: string;
+    revoked_at: string | null;
+  }>;
+  relay_quota: {
+    included_remaining_bytes: number;
+    topup_remaining_bytes: number;
+    total_used_bytes: number;
+    updated_at: string;
+  } | null;
+  topup_batches: Array<{
+    batch_id: string;
+    order_id: string | null;
+    initial_bytes: number;
+    remaining_bytes: number;
+    consumed_bytes: number;
+    status: string;
+    created_at: string;
+    revoked_at: string | null;
+  }>;
+  billing_orders: Array<{
+    order_id: string;
+    sku: string;
+    amount_cents: number;
+    currency: string;
+    refunded_amount_cents: number;
+    status: string;
+    provider: string;
+    created_at: string;
+    paid_at: string | null;
+    refunded_at: string | null;
+    provider_trade_no: string | null;
+    refund_channel_status: string | null;
+  }>;
+  owned_templates: Array<{
+    id: string;
+    slug: string;
+    name: string;
+    profile: string;
+    visibility: string;
+    latest_version: string;
+    status: string;
+    created_at: string;
+  }>;
+  shared_projects: Array<{
+    shared_project_id: string;
+    name: string;
+    owner_user_id: string;
+    role: string;
+    node_id: string;
+    last_seen_at: string | null;
+  }>;
+}
+
+export interface AccountDeleteResponse {
+  ok: boolean;
+  deleted: boolean;
+  user_id: string;
 }
 
 export interface AuthResponse {
@@ -1008,5 +1097,43 @@ export async function adminUnsuspendTemplate(
       }),
     },
     buildAdminHeaders(creds)
+  );
+}
+
+export async function exportAccountData(
+  apiBase: string,
+  token: string
+): Promise<AccountExportData> {
+  if (!token || !token.trim()) {
+    throw new Error("请先登录账号后再导出个人数据");
+  }
+  return apiRequest<AccountExportData>(apiBase, "/v1/account/export", token, {
+    method: "GET",
+  });
+}
+
+export async function deleteUserAccount(
+  apiBase: string,
+  token: string,
+  password: string,
+  confirm = "DELETE"
+): Promise<AccountDeleteResponse> {
+  if (!token || !token.trim()) {
+    throw new Error("请先登录账号后再执行账号注销");
+  }
+  if (!password) {
+    throw new Error("请输入当前账号密码以确认注销");
+  }
+  return apiRequest<AccountDeleteResponse>(
+    apiBase,
+    "/v1/account/delete",
+    token,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        password,
+        confirm,
+      }),
+    }
   );
 }

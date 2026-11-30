@@ -462,6 +462,37 @@ pub fn parse_form_urlencoded(body: &[u8]) -> Result<BTreeMap<String, String>, Cl
 // Upstream Channel Refund Execution (ISS-13)
 // =============================================================================
 
+pub fn has_outbound_checkout_gateway(state: &CloudState, provider: &str) -> bool {
+    match provider {
+        "stripe" => state
+            .stripe_secret_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "alipay" => {
+            state
+                .alipay_gateway_url
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && state
+                    .alipay_private_key_pem
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+        }
+        "wechat_pay" | "wechat" => {
+            state
+                .wechat_pay_api_base
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && state
+                    .wechat_private_key_pem
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+        }
+        "sandbox" | "custom_hmac_proxy" => true,
+        _ => false,
+    }
+}
+
 pub fn has_live_gateway(state: &CloudState, provider: &str) -> bool {
     match provider {
         "stripe" => state
@@ -570,35 +601,94 @@ async fn resolve_stripe_refund_target(
         }
     }
 
-    // Legacy pre-0004 Stripe order (provider_trade_no = None) or non-standard trade ref:
-    // look up Checkout Session by client_reference_id to recover payment_intent.
-    let list_url = format!("{api_base}/v1/checkout/sessions");
-    let resp = client
-        .get(&list_url)
+    // R-15: Legacy pre-0004 Stripe order (provider_trade_no = None) or non-standard trade ref:
+    // 1. Query Stripe PaymentIntents Search API strictly by `metadata['order_id']`.
+    let search_url = format!("{api_base}/v1/payment_intents/search");
+    let search_query = format!("metadata['order_id']:'{}'", order.order_id);
+    if let Ok(resp) = client
+        .get(&search_url)
         .bearer_auth(sk)
-        .query(&[
-            ("client_reference_id", order.order_id.as_str()),
-            ("limit", "1"),
-        ])
+        .query(&[("query", search_query.as_str()), ("limit", "5")])
         .send()
         .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+        && resp.status().is_success()
+        && let Ok(val) = resp.json::<serde_json::Value>().await
+        && let Some(pis) = val.get("data").and_then(|d| d.as_array())
+        && let Some(matched_pi) = pis.iter().find(|pi| {
+            pi.get("metadata")
+                .and_then(|m| m.get("order_id"))
+                .and_then(|v| v.as_str())
+                == Some(order.order_id.as_str())
+        })
+        && let Some(pi_id) = matched_pi
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(("payment_intent", pi_id.to_string()));
     }
-    let val: serde_json::Value = resp.json().await.ok()?;
-    let sessions = val.get("data")?.as_array()?;
-    let matched = sessions
-        .iter()
-        .find(|s| {
+
+    // 2. Fallback: paginate `GET /v1/checkout/sessions` with valid Stripe params (`limit=100`,
+    // `starting_after`) up to 3 pages — NEVER send unsupported `client_reference_id` query param
+    // and NEVER fall back to an unrelated session (`sessions.first()`).
+    let list_url = format!("{api_base}/v1/checkout/sessions");
+    let mut starting_after: Option<String> = None;
+    for _page in 0..3 {
+        let mut query_params: Vec<(&str, String)> = vec![("limit", "100".to_string())];
+        if let Some(ref cursor) = starting_after {
+            query_params.push(("starting_after", cursor.clone()));
+        }
+        let Ok(resp) = client
+            .get(&list_url)
+            .bearer_auth(sk)
+            .query(&query_params)
+            .send()
+            .await
+        else {
+            break;
+        };
+        if !resp.status().is_success() {
+            break;
+        }
+        let Ok(val) = resp.json::<serde_json::Value>().await else {
+            break;
+        };
+        let Some(sessions) = val.get("data").and_then(|d| d.as_array()) else {
+            break;
+        };
+        if sessions.is_empty() {
+            break;
+        }
+        if let Some(matched) = sessions.iter().find(|s| {
             s.get("client_reference_id").and_then(|v| v.as_str()) == Some(order.order_id.as_str())
                 || s.get("metadata")
                     .and_then(|m| m.get("order_id"))
                     .and_then(|v| v.as_str())
                     == Some(order.order_id.as_str())
-        })
-        .or_else(|| sessions.first())?;
-    extract_stripe_session_refund_target(matched)
+        }) {
+            return extract_stripe_session_refund_target(matched);
+        }
+
+        let has_more = val
+            .get("has_more")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let last_id = sessions
+            .last()
+            .and_then(|s| s.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if has_more && let Some(cursor) = last_id {
+            starting_after = Some(cursor);
+        } else {
+            break;
+        }
+    }
+
+    None
 }
 
 async fn execute_stripe_refund(
@@ -1023,7 +1113,13 @@ async fn settle_order_by_provider(
         tx.commit()?;
         s
     };
-    Ok(if settled { "paid" } else { "idempotent_paid" })
+    let action = if settled { "paid" } else { "idempotent_paid" };
+    tracing::info!(
+        order_id = %order_id,
+        action = action,
+        "billing.provider.settled"
+    );
+    Ok(action)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1036,7 +1132,7 @@ async fn record_refund_by_provider(
     refund_request_id: Option<&str>,
     refund_provider_id: Option<&str>,
 ) -> Result<&'static str, CloudError> {
-    if let Some(pg) = &state.pg_store {
+    let action = if let Some(pg) = &state.pg_store {
         pg.record_partial_or_full_refund(
             order_id,
             refund_event_key,
@@ -1045,7 +1141,7 @@ async fn record_refund_by_provider(
             refund_request_id,
             refund_provider_id,
         )
-        .await
+        .await?
     } else {
         let mut conn = state.db.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
@@ -1059,8 +1155,15 @@ async fn record_refund_by_provider(
             refund_provider_id,
         )?;
         tx.commit()?;
-        Ok(action)
-    }
+        action
+    };
+    tracing::info!(
+        order_id = %order_id,
+        action = action,
+        is_cumulative = is_cumulative,
+        "billing.provider.refund_recorded"
+    );
+    Ok(action)
 }
 
 async fn finalize_refund_by_provider(
@@ -1091,11 +1194,17 @@ async fn finalize_refund_by_provider(
         tx.commit()?;
         r
     };
-    Ok(if refunded {
+    let action = if refunded {
         "refunded"
     } else {
         "already_refunded"
-    })
+    };
+    tracing::info!(
+        order_id = %order_id,
+        action = action,
+        "billing.provider.refund_finalized"
+    );
+    Ok(action)
 }
 
 async fn lookup_order_id_by_ref(
@@ -1290,7 +1399,52 @@ async fn handle_stripe_webhook(
                     )
                 })?,
             };
-            let event_key = if let Some(ref eid) = event_id {
+            // R-11: Record any itemized succeeded refunds included in `charge.refunds.data`
+            // under canonical `stripe_ref:{rid}` keys first so subsequent `refund.updated`
+            // events deduplicate cleanly and never double-count.
+            let mut itemized_action: Option<&'static str> = None;
+            if let Some(items) = obj
+                .get("refunds")
+                .and_then(|r| r.get("data"))
+                .and_then(|d| d.as_array())
+            {
+                for item in items {
+                    let rid = item
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let r_amt = item
+                        .get("amount")
+                        .and_then(|v| v.as_i64())
+                        .filter(|a| *a > 0);
+                    let r_status = item
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim);
+                    if let (Some(rid), Some(r_amt)) = (rid, r_amt)
+                        && (r_status.is_none() || r_status == Some("succeeded"))
+                    {
+                        let act = record_refund_by_provider(
+                            state,
+                            &order_id,
+                            &format!("stripe_ref:{rid}"),
+                            Some(r_amt),
+                            false,
+                            None,
+                            Some(rid),
+                        )
+                        .await?;
+                        if act == "refunded" {
+                            itemized_action = Some("refunded");
+                        } else if itemized_action.is_none() {
+                            itemized_action = Some(act);
+                        }
+                    }
+                }
+            }
+
+            let base_key = if let Some(ref eid) = event_id {
                 format!("stripe_evt:{eid}")
             } else {
                 format!(
@@ -1299,7 +1453,8 @@ async fn handle_stripe_webhook(
                     amount_refunded.unwrap_or(-1)
                 )
             };
-            let action = record_refund_by_provider(
+            let event_key = format!("stripe_cum:{base_key}");
+            let cum_action = record_refund_by_provider(
                 state,
                 &order_id,
                 &event_key,
@@ -1309,6 +1464,16 @@ async fn handle_stripe_webhook(
                 refund_id.as_deref(),
             )
             .await?;
+            let action = if cum_action == "already_refunded" && itemized_action == Some("refunded")
+            {
+                "refunded"
+            } else if cum_action == "duplicate_partial_refund"
+                && itemized_action == Some("partially_refunded")
+            {
+                "partially_refunded"
+            } else {
+                cum_action
+            };
             Ok(serde_json::json!({
                 "ok": true,
                 "provider": "stripe",
@@ -1633,16 +1798,43 @@ async fn handle_wechat_v3_webhook(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| CloudError::Unauthorized("缺少 Wechatpay-Signature 头".to_string()))?;
+    let serial = headers
+        .get("Wechatpay-Serial")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CloudError::Unauthorized("缺少 Wechatpay-Serial 头".to_string()))?;
 
-    let platform_pub_pem = state
-        .wechat_platform_public_key_pem
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            CloudError::Unauthorized(
-                "服务端未配置 WPMMCC_WECHAT_PLATFORM_PUBLIC_KEY_PEM，拒绝微信支付回调".to_string(),
-            )
-        })?;
+    let platform_pub_pem: &str = if !state.wechat_platform_certs.is_empty() {
+        state
+            .wechat_platform_certs
+            .get(serial)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                CloudError::Unauthorized(format!(
+                    "未知的微信支付平台证书序列号 Wechatpay-Serial: {serial}"
+                ))
+            })?
+    } else {
+        if let Some(ref expected_serial) = state.wechat_platform_serial_no
+            && serial != expected_serial.trim()
+        {
+            return Err(CloudError::Unauthorized(format!(
+                "微信支付平台证书序列号 Wechatpay-Serial 不匹配: {serial}"
+            )));
+        }
+        state
+            .wechat_platform_public_key_pem
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                CloudError::Unauthorized(
+                    "服务端未配置 WPMMCC_WECHAT_PLATFORM_PUBLIC_KEY_PEM，拒绝微信支付回调"
+                        .to_string(),
+                )
+            })?
+    };
 
     let mut message = format!("{ts_str}\n{nonce}\n").into_bytes();
     message.extend_from_slice(body);
@@ -1841,6 +2033,11 @@ async fn handle_custom_hmac_proxy_webhook(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<serde_json::Value, CloudError> {
+    if state.billing_hmac_secret.trim().is_empty() {
+        return Err(CloudError::Unauthorized(
+            "服务端未配置有效的支付回调密钥".to_string(),
+        ));
+    }
     let sig = headers
         .get("X-Proxy-Signature")
         .or_else(|| headers.get("X-Billing-Signature"))
@@ -1902,6 +2099,11 @@ fn verify_stripe_header(
     body: &[u8],
     now: i64,
 ) -> Result<(), CloudError> {
+    if secret.trim().is_empty() {
+        return Err(CloudError::Unauthorized(
+            "服务端未配置有效的 Stripe Webhook 密钥".to_string(),
+        ));
+    }
     let raw = headers
         .get("Stripe-Signature")
         .and_then(|v| v.to_str().ok())

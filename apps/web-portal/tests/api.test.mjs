@@ -7,8 +7,10 @@ import {
   apiRequest,
   buildAdminHeaders,
   buildEffectiveDeeplink,
+  deleteUserAccount,
   describeAdminRefundOutcome,
   encodeHeaderValue,
+  exportAccountData,
   extractRevenueByCurrency,
   fetchSharedProjectMembers,
   formatBytes,
@@ -708,6 +710,121 @@ test("adminUnsuspendTemplate posts to /v1/admin/templates/{id}/unsuspend with ad
           "tpl_susp_01"
         ),
       /X-Admin-Secret/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("exportAccountData calls GET /v1/account/export with bearer auth", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured = null;
+  globalThis.fetch = async (url, init) => {
+    captured = { url, init };
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        exported_at: "2026-11-30T11:00:00Z",
+        profile: {
+          id: "usr_gdpr_01",
+          email: "gdpr@wpmmcc.dev",
+          email_verified: true,
+          status: "active",
+          role: "user",
+          created_at: "2026-10-01T00:00:00Z",
+        },
+        sessions: [
+          {
+            device_id: "web-portal",
+            created_at: "2026-11-30T10:00:00Z",
+            expires_at: "2026-12-30T10:00:00Z",
+          },
+        ],
+        membership: null,
+        membership_grants: [],
+        relay_quota: {
+          included_remaining_bytes: 0,
+          topup_remaining_bytes: 0,
+          total_used_bytes: 0,
+          updated_at: "2026-11-30T10:00:00Z",
+        },
+        topup_batches: [],
+        billing_orders: [],
+        owned_templates: [],
+        shared_projects: [],
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const resp = await exportAccountData("https://api.wpmmcc.dev/", "wpt_gdpr_tok");
+    assert.equal(resp.ok, true);
+    assert.equal(resp.profile.id, "usr_gdpr_01");
+    assert.equal(resp.profile.email, "gdpr@wpmmcc.dev");
+    assert.equal(resp.sessions.length, 1);
+    assert.equal(captured.url, "https://api.wpmmcc.dev/v1/account/export");
+    assert.equal(captured.init.method, "GET");
+    assert.equal(captured.init.headers.Authorization, "Bearer wpt_gdpr_tok");
+
+    await assert.rejects(
+      () => exportAccountData("https://api.wpmmcc.dev", ""),
+      /请先登录/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("deleteUserAccount posts password and DELETE confirm to /v1/account/delete", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured = null;
+  globalThis.fetch = async (url, init) => {
+    captured = { url, init };
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        deleted: true,
+        user_id: "usr_gdpr_01",
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const resp = await deleteUserAccount(
+      "https://api.wpmmcc.dev/",
+      "wpt_gdpr_tok",
+      "SecretPass!123",
+      "DELETE"
+    );
+    assert.equal(resp.ok, true);
+    assert.equal(resp.deleted, true);
+    assert.equal(resp.user_id, "usr_gdpr_01");
+    assert.equal(captured.url, "https://api.wpmmcc.dev/v1/account/delete");
+    assert.equal(captured.init.method, "POST");
+    assert.equal(captured.init.headers.Authorization, "Bearer wpt_gdpr_tok");
+    assert.deepEqual(JSON.parse(captured.init.body), {
+      password: "SecretPass!123",
+      confirm: "DELETE",
+    });
+
+    await assert.rejects(
+      () => deleteUserAccount("https://api.wpmmcc.dev", "", "SecretPass!123"),
+      /请先登录/
+    );
+    await assert.rejects(
+      () => deleteUserAccount("https://api.wpmmcc.dev", "wpt_gdpr_tok", ""),
+      /密码/
+    );
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ ok: false, error: "当前密码验证失败" }), {
+        status: 401,
+      });
+    await assert.rejects(
+      () => deleteUserAccount("https://api.wpmmcc.dev", "wpt_gdpr_tok", "wrong"),
+      /当前密码验证失败/
     );
   } finally {
     globalThis.fetch = originalFetch;

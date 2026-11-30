@@ -4,6 +4,7 @@ import {
   Check,
   Clock,
   Copy,
+  Download,
   FolderOpen,
   History,
   KeyRound,
@@ -21,6 +22,7 @@ import {
   approvePendingL3CliRequest,
   checkDesktopUpdate,
   dispatch,
+  installDesktopUpdate,
   listPendingL3CliRequests,
   pickDirectory,
   type CheckpointDto,
@@ -31,6 +33,7 @@ import {
   type TemplatePreviewDto,
   type TemplateUpgradeDto,
   type UpdateCheckDto,
+  type UpdateInstallDto,
 } from "../services/bridge";
 import { defaultBaseDir, joinOsPath } from "../utils/paths";
 import ConfirmL3Modal from "./ConfirmL3Modal";
@@ -112,6 +115,8 @@ export default function WorkspaceSafetyTab({
   const [tplUpgrade, setTplUpgrade] = useState<TemplateUpgradeDto | null>(null);
   const [tplFeedback, setTplFeedback] = useState<string | null>(null);
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckDto | null>(null);
+  const [updateInstall, setUpdateInstall] = useState<UpdateInstallDto | null>(null);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [pendingL3, setPendingL3] = useState<PendingL3Action | null>(null);
   const [l3Busy, setL3Busy] = useState(false);
 
@@ -1055,19 +1060,66 @@ export default function WorkspaceSafetyTab({
             </p>
           </div>
           <button
-            onClick={() => void checkDesktopUpdate().then(setUpdateCheck)}
+            onClick={() => {
+              setUpdateInstall(null);
+              void checkDesktopUpdate().then(setUpdateCheck);
+            }}
             className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50"
           >
             <RefreshCw className="h-3.5 w-3.5" /> 检查桌面端更新
           </button>
         </div>
         {updateCheck && (
-          <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-800">
-            当前版本：<code>v{updateCheck.current_version}</code> ·{" "}
-            {updateCheck.update_available
-              ? `可用新版本：v${updateCheck.latest_version ?? ""}`
-              : "未检测到强制更新"}{" "}
-            · {updateCheck.detail}
+          <div className="space-y-2 rounded-xl bg-slate-50 p-3 text-xs text-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                当前版本：<code>v{updateCheck.current_version}</code> ·{" "}
+                {updateCheck.update_available
+                  ? `可用新版本：v${updateCheck.latest_version ?? ""}`
+                  : "未检测到强制更新"}{" "}
+                · {updateCheck.detail}
+              </div>
+              {updateCheck.update_available && (
+                <button
+                  type="button"
+                  data-testid="install-desktop-update-btn"
+                  disabled={installingUpdate}
+                  onClick={() => {
+                    setInstallingUpdate(true);
+                    setUpdateInstall(null);
+                    void installDesktopUpdate()
+                      .then((res) => setUpdateInstall(res))
+                      .catch((err) =>
+                        setUpdateInstall({
+                          installed: false,
+                          version: updateCheck.latest_version ?? null,
+                          detail: err instanceof Error ? err.message : String(err),
+                        })
+                      )
+                      .finally(() => setInstallingUpdate(false));
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {installingUpdate ? "正在下载并验签安装..." : "下载并安装更新"}
+                </button>
+              )}
+            </div>
+            {updateInstall && (
+              <div
+                data-testid="install-desktop-update-result"
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  updateInstall.installed
+                    ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                    : "border-rose-200 bg-rose-50 text-rose-900"
+                }`}
+              >
+                {updateInstall.installed
+                  ? `更新已安装${updateInstall.version ? `（v${updateInstall.version}）` : ""}：`
+                  : "更新安装未完成："}
+                {updateInstall.detail}
+              </div>
+            )}
           </div>
         )}
       </section>

@@ -41,7 +41,9 @@ pub struct AppState {
     pub preview: Mutex<BTreeMap<String, PreviewProxyServer>>,
     pub watcher: StdMutex<Option<ProjectWatcher>>,
     pub daemon: StdMutex<Option<DaemonHandle>>,
+    #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
     pub ui_e2e_report_path: Option<PathBuf>,
+    #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
     pub native_window_meta: StdMutex<Option<serde_json::Value>>,
 }
 
@@ -67,6 +69,13 @@ pub struct UpdateCheckDto {
     pub update_available: bool,
     pub latest_version: Option<String>,
     pub endpoint_configured: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct UpdateInstallDto {
+    pub installed: bool,
+    pub version: Option<String>,
     pub detail: String,
 }
 
@@ -189,20 +198,38 @@ async fn dispatch_command_inner(
     }
 }
 
-fn list_run_targets_inner(project_dir: &str) -> Vec<RunTargetDef> {
+fn validate_registered_or_valid_project_dir(project_dir: &str) -> Option<PathBuf> {
     let trimmed = project_dir.trim();
     if trimmed.is_empty() {
-        return vec![];
+        return None;
     }
-    wpmmcc_preview_proxy::load_run_targets(Path::new(trimmed)).unwrap_or_default()
+    let canon = std::fs::canonicalize(Path::new(trimmed)).ok()?;
+    if !canon.is_dir() {
+        return None;
+    }
+    let manifest = canon.join("wpmmcc.json");
+    if !manifest.is_file() {
+        return None;
+    }
+    let canon_manifest = std::fs::canonicalize(&manifest).ok()?;
+    if !canon_manifest.starts_with(&canon) || !canon_manifest.is_file() {
+        return None;
+    }
+    Some(canon)
+}
+
+fn list_run_targets_inner(project_dir: &str) -> Vec<RunTargetDef> {
+    let Some(root) = validate_registered_or_valid_project_dir(project_dir) else {
+        return vec![];
+    };
+    wpmmcc_preview_proxy::load_run_targets(&root).unwrap_or_default()
 }
 
 fn list_workspace_services_inner(project_dir: &str) -> Vec<WorkspaceServiceBrief> {
-    let trimmed = project_dir.trim();
-    if trimmed.is_empty() {
+    let Some(root) = validate_registered_or_valid_project_dir(project_dir) else {
         return vec![];
-    }
-    let Ok(recipe) = load_workspace_recipe(Path::new(trimmed)) else {
+    };
+    let Ok(recipe) = load_workspace_recipe(&root) else {
         return vec![];
     };
     recipe
@@ -458,25 +485,18 @@ async fn watch_project(
     state: tauri::State<'_, AppState>,
     project_dir: String,
 ) -> Result<bool, String> {
-    let trimmed = project_dir.trim().to_string();
     let mut guard = state
         .watcher
         .lock()
         .map_err(|_| "文件监听锁状态异常".to_string())?;
-    if trimmed.is_empty() {
+    let Some(root) = validate_registered_or_valid_project_dir(&project_dir) else {
         *guard = None;
         return Ok(false);
-    }
-
-    let root = Path::new(&trimmed);
-    if !root.join("wpmmcc.json").is_file() {
-        *guard = None;
-        return Ok(false);
-    }
+    };
 
     let suppressor = state.bus.echo_suppressor();
     let app_for_cb = app.clone();
-    match ProjectWatcher::start(root, suppressor, move |rel_path| {
+    match ProjectWatcher::start(&root, suppressor, move |rel_path| {
         let _ = app_for_cb.emit(
             "wpmmcc://bus-event",
             BusEvent {
@@ -497,6 +517,7 @@ async fn watch_project(
     }
 }
 
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
 fn write_ui_e2e_report(
     path: &Path,
     mut payload: serde_json::Value,
@@ -521,6 +542,7 @@ fn write_ui_e2e_report(
     Ok(ok)
 }
 
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
 #[tauri::command]
 #[specta::specta]
 fn finish_ui_e2e(
@@ -577,6 +599,7 @@ fn approve_pending_l3_cli_request(
     })
 }
 
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
 #[tauri::command]
 #[specta::specta]
 async fn emit_e2e_native_probes(
@@ -608,6 +631,7 @@ async fn emit_e2e_native_probes(
     Ok(true)
 }
 
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
 fn create_specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
         get_profile_info,
@@ -625,8 +649,33 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         get_service_preview_telemetry,
         watch_project,
         check_desktop_update,
+        install_desktop_update,
         finish_ui_e2e,
         emit_e2e_native_probes,
+        list_pending_l3_cli_requests,
+        approve_pending_l3_cli_request
+    ])
+}
+
+#[cfg(not(any(test, debug_assertions, feature = "ui-e2e")))]
+fn create_specta_builder() -> Builder<tauri::Wry> {
+    Builder::<tauri::Wry>::new().commands(collect_commands![
+        get_profile_info,
+        run_hardware_doctor,
+        dispatch_command,
+        list_run_targets,
+        list_workspace_services,
+        pick_directory,
+        parse_deeplink_auth,
+        start_preview_proxy,
+        stop_preview_proxy,
+        get_preview_telemetry,
+        start_service_preview_proxy,
+        stop_service_preview_proxy,
+        get_service_preview_telemetry,
+        watch_project,
+        check_desktop_update,
+        install_desktop_update,
         list_pending_l3_cli_requests,
         approve_pending_l3_cli_request
     ])
@@ -646,46 +695,22 @@ fn is_loopback_updater_url(url: &tauri::Url) -> bool {
     )
 }
 
-#[tauri::command]
-#[specta::specta]
-async fn check_desktop_update(app: tauri::AppHandle) -> UpdateCheckDto {
-    let current_version = app.package_info().version.to_string();
+fn build_desktop_updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
     let custom_endpoint = read_nonempty_env("WPMMCC_UPDATER_ENDPOINT");
     let custom_pubkey = read_nonempty_env("WPMMCC_UPDATER_PUBKEY");
 
     let updater_res = if custom_endpoint.is_some() || custom_pubkey.is_some() {
         let mut builder = app.updater_builder();
         if let Some(ref endpoint_raw) = custom_endpoint {
-            match endpoint_raw.parse::<tauri::Url>() {
-                Ok(parsed_url) => {
-                    if is_loopback_updater_url(&parsed_url) {
-                        builder = builder.no_proxy();
-                    }
-                    match builder.endpoints(vec![parsed_url]) {
-                        Ok(next) => builder = next,
-                        Err(err) => {
-                            return UpdateCheckDto {
-                                current_version,
-                                update_available: false,
-                                latest_version: None,
-                                endpoint_configured: false,
-                                detail: format!(
-                                    "自定义更新源配置被拒绝（{endpoint_raw}）：{err}"
-                                ),
-                            };
-                        }
-                    }
-                }
-                Err(err) => {
-                    return UpdateCheckDto {
-                        current_version,
-                        update_available: false,
-                        latest_version: None,
-                        endpoint_configured: false,
-                        detail: format!("自定义更新源 URL 无效（{endpoint_raw}）：{err}"),
-                    };
-                }
+            let parsed_url = endpoint_raw
+                .parse::<tauri::Url>()
+                .map_err(|err| format!("自定义更新源 URL 无效（{endpoint_raw}）：{err}"))?;
+            if is_loopback_updater_url(&parsed_url) {
+                builder = builder.no_proxy();
             }
+            builder = builder
+                .endpoints(vec![parsed_url])
+                .map_err(|err| format!("自定义更新源配置被拒绝（{endpoint_raw}）：{err}"))?;
         }
         if let Some(pubkey) = custom_pubkey {
             builder = builder.pubkey(pubkey);
@@ -695,15 +720,22 @@ async fn check_desktop_update(app: tauri::AppHandle) -> UpdateCheckDto {
         app.updater()
     };
 
-    let updater = match updater_res {
+    updater_res.map_err(|err| format!("桌面端自动更新器未启用或签名公钥配置缺失：{err}"))
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn check_desktop_update(app: tauri::AppHandle) -> UpdateCheckDto {
+    let current_version = app.package_info().version.to_string();
+    let updater = match build_desktop_updater(&app) {
         Ok(u) => u,
-        Err(err) => {
+        Err(detail) => {
             return UpdateCheckDto {
                 current_version,
                 update_available: false,
                 latest_version: None,
                 endpoint_configured: false,
-                detail: format!("桌面端自动更新器未启用或签名公钥配置缺失：{err}"),
+                detail,
             };
         }
     };
@@ -736,6 +768,51 @@ async fn check_desktop_update(app: tauri::AppHandle) -> UpdateCheckDto {
             latest_version: None,
             endpoint_configured: true,
             detail: "更新检查超时（4s），已安全保留当前版本。".to_string(),
+        },
+    }
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn install_desktop_update(app: tauri::AppHandle) -> UpdateInstallDto {
+    let updater = match build_desktop_updater(&app) {
+        Ok(u) => u,
+        Err(detail) => {
+            return UpdateInstallDto {
+                installed: false,
+                version: None,
+                detail,
+            };
+        }
+    };
+
+    match updater.check().await {
+        Ok(Some(update)) => {
+            let version = update.version.clone();
+            match update.download_and_install(|_chunk, _total| {}, || {}).await {
+                Ok(()) => UpdateInstallDto {
+                    installed: true,
+                    version: Some(version.clone()),
+                    detail: format!(
+                        "已通过 Minisign 验签并安装 v{version}，重启应用后生效。"
+                    ),
+                },
+                Err(err) => UpdateInstallDto {
+                    installed: false,
+                    version: Some(version),
+                    detail: format!("更新下载、签名验证或安装失败，已安全保留当前版本：{err}"),
+                },
+            }
+        }
+        Ok(None) => UpdateInstallDto {
+            installed: false,
+            version: None,
+            detail: "当前已是最新版本，无需下载安装更新。".to_string(),
+        },
+        Err(err) => UpdateInstallDto {
+            installed: false,
+            version: None,
+            detail: format!("更新检查失败（网络或签名源不可用），已安全保留当前版本：{err}"),
         },
     }
 }
@@ -1400,6 +1477,7 @@ pub fn run_smoke_test(profile: Option<&str>) -> i32 {
     i32::from(!env.ok)
 }
 
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
 fn build_native_ui_e2e_script_with_config(
     helper_url: Option<&str>,
     registry_pubkey: Option<&str>,
@@ -1412,12 +1490,14 @@ fn build_native_ui_e2e_script_with_config(
     format!("window.__WPMMCC_E2E_CONFIG__ = {cfg_json};\n{NATIVE_UI_E2E_JS}")
 }
 
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
 fn build_native_ui_e2e_script() -> String {
     let helper_url = read_nonempty_env("WPMMCC_E2E_HELPER_URL");
     let registry_pubkey = read_nonempty_env("WPMMCC_E2E_REGISTRY_PUBKEY");
     build_native_ui_e2e_script_with_config(helper_url.as_deref(), registry_pubkey.as_deref())
 }
 
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
 const NATIVE_UI_E2E_JS: &str = r#"(async () => {
   const jsErrors = [];
   window.addEventListener("error", (ev) => {
@@ -1482,6 +1562,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     created_project_dir: null,
     tabs_verified: 0,
     tabs: [],
+    board_audit_rendered: false,
     preview_proxy_url: null,
     preview_telemetry_count: 0,
     issue_created_from_preview: false,
@@ -1704,6 +1785,18 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       const contentEl = document.querySelector("main > div");
       const textLen = contentEl ? contentEl.innerText.trim().length : 0;
       const tabOk = textLen > 20;
+      if (tabLabel === "任务看板") {
+        const auditSection = await waitUntil(
+          () =>
+            document.querySelector('[data-testid="board-audit-feed"]') ||
+            ((contentEl?.innerText || "").includes("本地 Agent 与控制面操作审计流")
+              ? contentEl
+              : null),
+          3000,
+          100
+        );
+        report.board_audit_rendered = Boolean(auditSection);
+      }
       report.tabs.push({ label: tabLabel, tab_text_length: textLen, ok: tabOk });
     }
     report.tabs_verified = report.tabs.filter((t) => t.ok).length;
@@ -2040,6 +2133,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         report.bus_event_received &&
         report.wizard_project_created &&
         report.tabs_verified >= 7 &&
+        report.board_audit_rendered &&
         report.issue_created_from_preview &&
         report.l3_cancel_worked &&
         report.checkpoint_restored &&
@@ -2063,6 +2157,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
   }
 })();"#;
 
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
 fn capture_native_window_meta(window: &tauri::WebviewWindow) -> serde_json::Value {
     let title = window.title().unwrap_or_default();
     let is_visible = window.is_visible().unwrap_or(false);
@@ -2093,10 +2188,15 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
     let profile_info = profile_cfg.to_runtime_info();
     let bus = CommandBus::new(profile_cfg);
 
+    #[cfg(not(any(test, debug_assertions, feature = "ui-e2e")))]
+    let _ = ui_e2e_report;
+
+    #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
     let ui_e2e_path = ui_e2e_report
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
     if let Some(ref report_path) = ui_e2e_path {
         let _ = std::fs::remove_file(report_path);
     }
@@ -2114,7 +2214,12 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build());
 
-    if ui_e2e_path.is_none() {
+    #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+    let enable_single_instance = ui_e2e_path.is_none();
+    #[cfg(not(any(test, debug_assertions, feature = "ui-e2e")))]
+    let enable_single_instance = true;
+
+    if enable_single_instance {
         tauri_builder = tauri_builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             for arg in args {
                 if let Some((api_url, email, token)) = parse_deeplink_auth_url(&arg) {
@@ -2135,6 +2240,7 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
         }));
     }
 
+    #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
     let ui_e2e_path_for_setup = ui_e2e_path.clone();
 
     let app = tauri_builder
@@ -2144,7 +2250,9 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
             preview: Mutex::new(BTreeMap::new()),
             watcher: StdMutex::new(None),
             daemon: StdMutex::new(None),
+            #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
             ui_e2e_report_path: ui_e2e_path,
+            #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
             native_window_meta: StdMutex::new(None),
         })
         .invoke_handler(builder.invoke_handler())
@@ -2164,6 +2272,7 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                 }
             });
 
+            #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
             if let Some(report_path) = ui_e2e_path_for_setup {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.show();
@@ -2925,6 +3034,7 @@ mod tests {
             "安全与模板",
             "会员与协同",
             "交付与镜像",
+            "board_audit_rendered",
             "issue_created_from_preview",
             "l3_cancel_worked",
             "checkpoint_restored",
@@ -2947,5 +3057,54 @@ mod tests {
         assert!(injected.contains("http://127.0.0.1:19999"));
         assert!(injected.contains("BASE64_PUBKEY"));
         assert!(injected.contains("finish_ui_e2e"));
+    }
+
+    #[test]
+    fn project_dir_validator_blocks_non_project_dirs_and_allows_valid_workspaces() {
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-desktop-sandbox-val-{}",
+            Uuid::new_v4().simple()
+        ));
+        let non_project = base.join("arbitrary-dir");
+        let valid_project = base.join("valid-proj");
+        std::fs::create_dir_all(&non_project).unwrap();
+        std::fs::create_dir_all(&valid_project).unwrap();
+
+        // Populate valid run.json and workspace.toml in a directory WITHOUT wpmmcc.json
+        let sample_run_json = r#"{"targets":[{"id":"t1","label":"Test","command":"echo hi","inputs":[]}]}"#;
+        let sample_workspace_toml = "schema_version = \"1.0\"\nprofile = \"web\"\n\n[[services]]\nid = \"api\"\nlabel = \"API\"\nprovider = \"native\"\nport = 8080\n";
+        std::fs::write(non_project.join("run.json"), sample_run_json).unwrap();
+        std::fs::write(non_project.join("workspace.toml"), sample_workspace_toml).unwrap();
+
+        assert!(validate_registered_or_valid_project_dir("").is_none());
+        assert!(validate_registered_or_valid_project_dir("   ").is_none());
+        assert!(
+            validate_registered_or_valid_project_dir(
+                &base.join("does-not-exist").to_string_lossy()
+            )
+            .is_none()
+        );
+        assert!(
+            validate_registered_or_valid_project_dir(&non_project.to_string_lossy()).is_none()
+        );
+        assert!(list_run_targets_inner(&non_project.to_string_lossy()).is_empty());
+        assert!(list_workspace_services_inner(&non_project.to_string_lossy()).is_empty());
+
+        // Valid project with wpmmcc.json + workspace.toml + run.json is accepted
+        std::fs::write(valid_project.join("wpmmcc.json"), r#"{"name":"ok"}"#).unwrap();
+        std::fs::write(valid_project.join("run.json"), sample_run_json).unwrap();
+        std::fs::write(valid_project.join("workspace.toml"), sample_workspace_toml).unwrap();
+
+        let validated =
+            validate_registered_or_valid_project_dir(&valid_project.to_string_lossy()).unwrap();
+        assert_eq!(validated, std::fs::canonicalize(&valid_project).unwrap());
+        let services = list_workspace_services_inner(&valid_project.to_string_lossy());
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].id, "api");
+        let targets = list_run_targets_inner(&valid_project.to_string_lossy());
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, "t1");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

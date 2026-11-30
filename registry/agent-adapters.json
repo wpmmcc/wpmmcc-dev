@@ -199,6 +199,75 @@
         "install_mode": "surgical_merge"
       },
       "skills_dir": ".agents/skills/wpmmcc-dev"
+    },
+    {
+      "id": "cline",
+      "name": "Cline (VS Code Extension)",
+      "region": "global",
+      "cli_names": ["cline"],
+      "config_dirs": ["~/.cline"],
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.cline/mcp_settings.json",
+        "project_path": ".cline/mcp.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "skills_dir": ".agents/skills/wpmmcc-dev"
+    },
+    {
+      "id": "claude-desktop",
+      "name": "Claude Desktop",
+      "region": "global",
+      "cli_names": [],
+      "config_dirs": [
+        "~/Library/Application Support/Claude",
+        "~/.config/Claude"
+      ],
+      "desktop_paths": {
+        "macos": ["/Applications/Claude.app"],
+        "windows": ["%LOCALAPPDATA%\\AnthropicClaude\\Claude.exe"]
+      },
+      "mcp": {
+        "scope": "global_only",
+        "global_path": "~/Library/Application Support/Claude/claude_desktop_config.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "skills_dir": "~/.claude/skills/wpmmcc-dev"
+    },
+    {
+      "id": "gemini-cli",
+      "name": "Google Gemini CLI",
+      "region": "global",
+      "cli_names": ["gemini"],
+      "config_dirs": ["~/.gemini"],
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.gemini/settings.json",
+        "project_path": ".gemini/settings.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "skills_dir": ".agents/skills/wpmmcc-dev"
+    },
+    {
+      "id": "github-copilot",
+      "name": "GitHub Copilot",
+      "region": "global",
+      "cli_names": ["code"],
+      "config_dirs": ["~/.vscode"],
+      "mcp": {
+        "scope": "project",
+        "project_path": ".vscode/mcp.json",
+        "format": "json",
+        "root_key": "servers",
+        "install_mode": "surgical_merge"
+      },
+      "skills_dir": ".agents/skills/wpmmcc-dev"
     }
   ]
 }

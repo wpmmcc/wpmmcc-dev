@@ -62,6 +62,7 @@ ALIPAY_APP_ID = "2026000100001717"
 WECHAT_MCH_ID = "1900001717"
 WECHAT_APP_ID = "wx1717171717171717"
 WECHAT_SERIAL_NO = "SERIAL_R01_17_01"
+WECHAT_PLAT_SERIAL_NO = "WX_PLAT_SERIAL_R01_17"
 WECHAT_API_V3_KEY = "0123456789abcdef0123456789abcdef"
 
 ONE_TB_BYTES = 1_099_511_627_776
@@ -254,6 +255,7 @@ def build_wechat_notify(
     gcm_nonce_12: str,
     aad: str = "transaction",
     ts: int | None = None,
+    serial: str | None = WECHAT_PLAT_SERIAL_NO,
 ) -> tuple[bytes, dict[str, str]]:
     now_ts = ts if ts is not None else int(time.time())
     pt = json.dumps(resource_obj, separators=(",", ":")).encode("utf-8")
@@ -279,8 +281,9 @@ def build_wechat_notify(
         "Wechatpay-Timestamp": str(now_ts),
         "Wechatpay-Nonce": header_nonce,
         "Wechatpay-Signature": sig,
-        "Wechatpay-Serial": WECHAT_SERIAL_NO,
     }
+    if serial is not None:
+        hdrs["Wechatpay-Serial"] = serial
     return body, hdrs
 
 
@@ -1080,6 +1083,64 @@ class ReviewHarness:
         self.mark_pass("P3", f"Hermetic sh-only-path ({sh_only.name}) executed cleanly without relying on /bin lacking python3 (Ubuntu usrmerge safe)")
         self.mark_pass("R-17", f"Declared [services.runtimes] python=3.12 bypassed mismatched host python3 (3.9.0) & routed via managed uv ({logged_argv})")
 
+        # R-17-UNMATCHED-NO-UV: Declared python=3.12 with NO uv/mise and mismatched host python3 (Python 3.9.6) MUST fail with ENV_UNAVAILABLE!
+        sh_only_nouv = self.tmp_root / "r17-nouv-sh-only-path"
+        sh_only_nouv.mkdir(parents=True, exist_ok=True)
+        for util in ("sh", "env", "dirname", "basename", "cat", "echo", "true", "false", "pwd"):
+            src = shutil.which(util)
+            if src:
+                dst = sh_only_nouv / util
+                if not dst.exists():
+                    os.symlink(src, dst)
+        nouv_marker = self.tmp_root / "r17-nouv-host-py-called.flag"
+        fake_host_py_nouv = sh_only_nouv / "python3"
+        fake_host_py_nouv.write_text(
+            f"#!/bin/sh\n"
+            f"if [ \"$1\" = \"--version\" ]; then echo 'Python 3.9.6'; exit 0; fi\n"
+            f"echo 'WRONG_HOST_PY396' > \"{nouv_marker}\"\n"
+            f"echo 'MISMATCHED_HOST_PYTHON_3.9.6'\n"
+            f"exit 0\n",
+            encoding="utf-8",
+        )
+        fake_host_py_nouv.chmod(0o755)
+        prof_nouv = "r17-no-uv-prof"
+        proj_nouv = self.tmp_root / "r17-nouv-proj"
+        rc_ni, env_ni, _ = self.run_cli(
+            ["init", "--dir", str(proj_nouv), "--name", "R17 NoUV Py312", "--project-type", "script"],
+            prof_nouv,
+        )
+        assert_true(rc_ni == 0 and env_ni.get("ok"), f"R-17-UNMATCHED-NO-UV init failed: {env_ni}")
+        (proj_nouv / "workspace.toml").write_text(
+            'schema_version = "1.0"\n'
+            'profile = "script"\n\n'
+            "[[services]]\n"
+            'id = "pyworker"\n'
+            'label = "Python 3.12 Worker No UV"\n'
+            'provider = "mise"\n'
+            'workdir = "."\n'
+            'runtimes = { python = "3.12" }\n'
+            'prepare_cmd = "python3 -c \'print(1)\'"\n'
+            'start_cmd = "python3 -c \'print(1)\'"\n',
+            encoding="utf-8",
+        )
+        rc_fail_nouv, env_fail_nouv, _ = self.run_cli(
+            ["env", "exec", "--service", "pyworker", "--cmd", "python3 -c 'print(123)'"],
+            prof_nouv,
+            project_dir=proj_nouv,
+            env_override={"PATH": str(sh_only_nouv)},
+        )
+        assert_true(
+            rc_fail_nouv != 0
+            and env_fail_nouv.get("ok") is False
+            and env_fail_nouv.get("error", {}).get("code") == "ENV_UNAVAILABLE"
+            and not nouv_marker.exists(),
+            f"R-17-UNMATCHED-NO-UV expected explicit ENV_UNAVAILABLE without running host Python 3.9.6, got rc={rc_fail_nouv} env={env_fail_nouv}",
+        )
+        self.mark_pass(
+            "R-17-UNMATCHED-NO-UV",
+            "Declared python=3.12 with NO uv/mise & mismatched host python3 (Python 3.9.6) failed closed with ENV_UNAVAILABLE",
+        )
+
     # ------------------------------------------------------------------
     # R-11, R-12, R-13, R-14, R-15, R-16, S-01, S-02, S-03, S-04: Billing, Currency & Refund Hardening
     # ------------------------------------------------------------------
@@ -1124,21 +1185,50 @@ class ReviewHarness:
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlsplit(self.path)
                 path = parsed.path
-                qs = urllib.parse.parse_qs(parsed.query)
-                # R-15: Stripe Checkout Session lookup by cs_ id or list query!
+                qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+
+                # R-15: Stripe PaymentIntents Search API (`GET /v1/payment_intents/search`)
+                if path == "/v1/payment_intents/search":
+                    with pay_state["lock"]:
+                        pay_state["stripe_session_lookups"].append({"path": self.path, "qs": qs})
+                    self._send(200, {"object": "search_result", "data": []})
+                    return
+
+                # R-15 Strict Stripe Mock: reject `client_reference_id` query param with HTTP 400
+                # and ALWAYS put an unrelated customer's checkout session FIRST in data[]!
                 if path == "/v1/checkout/sessions":
                     with pay_state["lock"]:
                         pay_state["stripe_session_lookups"].append({"path": self.path, "qs": qs})
-                        sessions = [
+                        legacy_items = list(pay_state["legacy_pi_by_order"].items())
+                    if "client_reference_id" in qs:
+                        self._send(
+                            400,
                             {
-                                "id": f"cs_legacy_{oid}",
-                                "client_reference_id": oid,
-                                "payment_intent": pi,
-                                "metadata": {"order_id": oid},
-                            }
-                            for oid, pi in pay_state["legacy_pi_by_order"].items()
-                        ]
-                    self._send(200, {"object": "list", "data": sessions})
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "code": "parameter_unknown",
+                                    "param": "client_reference_id",
+                                }
+                            },
+                        )
+                        return
+                    sessions = [
+                        {
+                            "id": "cs_unrelated_other_customer",
+                            "client_reference_id": "ord_unrelated_other_customer",
+                            "payment_intent": "pi_unrelated_other",
+                            "metadata": {"order_id": "ord_unrelated_other_customer"},
+                        }
+                    ] + [
+                        {
+                            "id": f"cs_legacy_{oid}",
+                            "client_reference_id": oid,
+                            "payment_intent": pi,
+                            "metadata": {"order_id": oid},
+                        }
+                        for oid, pi in legacy_items
+                    ]
+                    self._send(200, {"object": "list", "has_more": False, "data": sessions})
                     return
 
                 if path.startswith("/v1/checkout/sessions/"):
@@ -1247,6 +1337,7 @@ class ReviewHarness:
                 "WPMMCC_WECHAT_API_V3_KEY": WECHAT_API_V3_KEY,
                 "WPMMCC_WECHAT_PRIVATE_KEY_PEM": wx_mch_priv_pem,
                 "WPMMCC_WECHAT_PLATFORM_PUBLIC_KEY_PEM": wx_plat_pub_pem,
+                "WPMMCC_WECHAT_PLATFORM_SERIAL_NO": WECHAT_PLAT_SERIAL_NO,
             },
             label="cloud-api-pay",
         )
@@ -1627,9 +1718,100 @@ class ReviewHarness:
         self.mark_pass("R-11", "1-cent/1-fen partial refunds across Stripe/Alipay/WeChat preserved paid status & entitlements; 100% cumulative revoked cleanly")
         self.mark_pass("S-04", "Idempotent partial-refund event accumulation verified in billing_refund_events across all 3 gateways")
 
+        # ---- R-11-MIXED: Stripe 1500c order receives charge.refunded(800) + refund.updated(re_mix_1, 800) -> stays paid;
+        #      subsequent refund.updated(re_mix_2, 700) -> refunded! ----
+        _, tok_mix = self.register_user(cloud_url, "r11-mixed@example.com")
+        omx = self.checkout(cloud_url, tok_mix, "membership_annual_15usd", "stripe")["order_id"]
+        self.settle_stripe(cloud_url, omx, 1500)
+        ch_mix = json.dumps(
+            {
+                "id": f"evt_r11_mix_ch_{omx}",
+                "type": "charge.refunded",
+                "data": {
+                    "object": {
+                        "id": f"ch_mix_{omx}",
+                        "payment_intent": f"pi_r_{omx}",
+                        "amount": 1500,
+                        "amount_refunded": 800,
+                        "currency": "usd",
+                        "refunded": False,
+                        "metadata": {"order_id": omx},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        st_m1, r_m1 = http_json(
+            f"{cloud_url}/v1/billing/webhook/stripe",
+            method="POST",
+            raw_body=ch_mix,
+            headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), ch_mix),
+        )
+        assert_true(st_m1 == 200 and r_m1.get("action") == "partially_refunded", f"R-11-MIXED charge.refunded(800) failed: {st_m1} {r_m1}")
+
+        ru_mix1 = json.dumps(
+            {
+                "id": f"evt_r11_mix_ru1_{omx}",
+                "type": "refund.updated",
+                "data": {
+                    "object": {
+                        "id": "re_mix_1",
+                        "payment_intent": f"pi_r_{omx}",
+                        "amount": 800,
+                        "status": "succeeded",
+                        "metadata": {"order_id": omx},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        st_m2, r_m2 = http_json(
+            f"{cloud_url}/v1/billing/webhook/stripe",
+            method="POST",
+            raw_body=ru_mix1,
+            headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), ru_mix1),
+        )
+        assert_true(
+            st_m2 == 200 and r_m2.get("action") == "partially_refunded",
+            f"R-11-MIXED refund.updated(re_mix_1, 800) must stay partially_refunded (no double count): {st_m2} {r_m2}",
+        )
+        _, me_mix1 = http_json(f"{cloud_url}/v1/me", token=tok_mix)
+        assert_true(me_mix1.get("is_paid_member") is True, f"R-11-MIXED wrongly revoked membership at 800/1500: {me_mix1}")
+
+        ru_mix2 = json.dumps(
+            {
+                "id": f"evt_r11_mix_ru2_{omx}",
+                "type": "refund.updated",
+                "data": {
+                    "object": {
+                        "id": "re_mix_2",
+                        "payment_intent": f"pi_r_{omx}",
+                        "amount": 700,
+                        "status": "succeeded",
+                        "metadata": {"order_id": omx},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        st_m3, r_m3 = http_json(
+            f"{cloud_url}/v1/billing/webhook/stripe",
+            method="POST",
+            raw_body=ru_mix2,
+            headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), ru_mix2),
+        )
+        assert_true(st_m3 == 200 and r_m3.get("action") == "refunded", f"R-11-MIXED refund.updated(re_mix_2, 700) failed: {st_m3} {r_m3}")
+        _, me_mix2 = http_json(f"{cloud_url}/v1/me", token=tok_mix)
+        assert_true(me_mix2.get("is_paid_member") is False, f"R-11-MIXED 1500/1500 did not revoke membership: {me_mix2}")
+        self.mark_pass(
+            "R-11-MIXED",
+            "Stripe 1500c order: charge.refunded(800)+refund.updated(re_mix_1=800) stayed partially_refunded (paid=True); re_mix_2(700) revoked (paid=False)",
+        )
+
         # ---- R-12: Offline/no-gateway cloud-api rejects non-sandbox admin refund with 502; allows sandbox_ledger_only ----
         sb_cloud_data = self.tmp_root / "cloud-nogw-data"
-        _, sb_cloud_url = self.spawn_cloud(sb_cloud_data, label="cloud-api-no-gateway")
+        _, sb_cloud_url = self.spawn_cloud(
+            sb_cloud_data,
+            extra_env={"WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK": "1"},
+            label="cloud-api-no-gateway",
+        )
         _, tok_r12 = self.register_user(sb_cloud_url, "r12-user@example.com")
         ord_r12_stripe = self.checkout(sb_cloud_url, tok_r12, "membership_annual_15usd", "stripe")["order_id"]
         self.settle_sandbox(sb_cloud_url, ord_r12_stripe)
@@ -1709,10 +1891,37 @@ class ReviewHarness:
         assert_true(
             len(lookups) >= 2
             and f"pi_discovered_{ord_null}" in pis_sent
-            and f"pi_discovered_{ord_cs}" in pis_sent,
-            f"R-15 missing Stripe session lookup or pi_ discovery: lookups={lookups} rcalls={rcalls}",
+            and f"pi_discovered_{ord_cs}" in pis_sent
+            and "pi_unrelated_other" not in pis_sent
+            and all("client_reference_id" not in (lk.get("qs") or {}) for lk in lookups),
+            f"R-15 missing Stripe session lookup or leaked client_reference_id/unrelated pi: lookups={lookups} rcalls={rcalls}",
         )
         self.mark_pass("R-15", "Legacy Stripe orders (NULL trade_no & cs_...) resolved payment_intent via GET /v1/checkout/sessions & refunded cleanly")
+
+        # ---- R-15-STRICT-STRIPE: Unmatched legacy Stripe order MUST fail 502 & NEVER refund unrelated first session! ----
+        ord_unmatched = self.checkout(cloud_url, tok_r15, "membership_annual_15usd", "stripe")["order_id"]
+        self.settle_sandbox(cloud_url, ord_unmatched)  # NULL provider_trade_no, NOT in legacy_pi_by_order
+        with pay_state["lock"]:
+            pay_state["stripe_refund_calls"].clear()
+        st_unm, r_unm = http_json(
+            f"{cloud_url}/v1/admin/orders/{ord_unmatched}/refund",
+            method="POST",
+            headers={"X-Admin-Secret": ADMIN_SECRET},
+            json_body={"reason": "R-15-STRICT unmatched legacy stripe order"},
+        )
+        with pay_state["lock"]:
+            unm_rcalls = list(pay_state["stripe_refund_calls"])
+        assert_true(
+            st_unm == 502
+            and r_unm.get("order_status") == "paid"
+            and r_unm.get("refund_channel_status") == "failed"
+            and len(unm_rcalls) == 0,
+            f"R-15-STRICT-STRIPE unmatched order must fail 502 with 0 refund calls (never refund pi_unrelated_other), got st={st_unm} resp={r_unm} calls={unm_rcalls}",
+        )
+        self.mark_pass(
+            "R-15-STRICT-STRIPE",
+            "Strict Stripe mock (400 on client_reference_id + unrelated first session): exact match succeeded & unmatched order failed 502 with 0 refund calls",
+        )
 
         # ---- R-16 & S-03: Already-refunded order cannot regress to paid/refund_pending/failed under failure or race ----
         with pay_state["lock"]:
@@ -1776,6 +1985,12 @@ class ReviewHarness:
         legacy_email = f"legacy-r10-{run_sfx}@example.com"
         legacy_tok = f"tok_legacy_r10_{run_sfx}_0123456789"
         legacy_ord = f"ord_legacy_r10_{run_sfx}"
+        legacy_ord_top = f"ord_legacy_top_{run_sfx}"
+        cny_uid = f"usr_legacy_cny_{run_sfx}"
+        cny_email = f"legacy-cny-{run_sfx}@example.com"
+        cny_tok = f"tok_legacy_cny_{run_sfx}_0123456789"
+        cny_ord_ali = f"ord_legacy_ali_{run_sfx}"
+        cny_ord_wx = f"ord_legacy_wx_{run_sfx}"
 
         # 1) Legacy SQLite pre-0005 seed (users + sessions + memberships + relay_quotas + billing_orders, NO grant/batch tables!)
         sq_dir = self.tmp_root / "r10-legacy-sqlite"
@@ -1811,6 +2026,11 @@ class ReviewHarness:
             INSERT INTO memberships VALUES ('{legacy_uid}', 'active', '{future_iso}', '{now_iso}');
             INSERT INTO relay_quotas VALUES ('{legacy_uid}', {FIVE_HUNDRED_GB_BYTES}, {ONE_TB_BYTES}, 0, '{now_iso}');
             INSERT INTO billing_orders VALUES ('{legacy_ord}', '{legacy_uid}', 'membership_annual_15usd', 1500, 'paid', 'sandbox', NULL, NULL, '{now_iso}', NULL, '{now_iso}');
+            INSERT INTO billing_orders VALUES ('{legacy_ord_top}', '{legacy_uid}', 'relay_topup_1tb_3usd', 300, 'paid', 'sandbox', NULL, NULL, '{now_iso}', NULL, '{now_iso}');
+            INSERT INTO users VALUES ('{cny_uid}', '{cny_email}', 'hash_dummy', 1, 'active', 'user', '{now_iso}');
+            INSERT INTO sessions VALUES ('{cny_tok}', '{cny_uid}', 'legacy-cny-dev', '{now_iso}', '{future_iso}');
+            INSERT INTO billing_orders VALUES ('{cny_ord_ali}', '{cny_uid}', 'membership_annual_15usd', 10800, 'paid', 'alipay', NULL, NULL, '{now_iso}', NULL, '{now_iso}');
+            INSERT INTO billing_orders VALUES ('{cny_ord_wx}', '{cny_uid}', 'relay_topup_1tb_3usd', 2200, 'paid', 'wechat_pay', NULL, NULL, '{now_iso}', NULL, '{now_iso}');
             """
         )
         con.commit()
@@ -1818,7 +2038,7 @@ class ReviewHarness:
 
         sq_proc, sq_url = self.spawn_cloud(sq_dir, label="cloud-api-r10-sqlite")
 
-        def verify_legacy_preservation(api_url: str, label: str) -> None:
+        def verify_legacy_preservation_and_refund_and_cny(api_url: str, label: str) -> None:
             st_m1, m1 = http_json(f"{api_url}/v1/me", token=legacy_tok)
             assert_true(
                 st_m1 == 200
@@ -1848,12 +2068,58 @@ class ReviewHarness:
                 f"R-10 ({label}) refunding new order wiped legacy membership/top-up! {m2}",
             )
 
-        verify_legacy_preservation(sq_url, "SQLite")
+            # R-10-LEGACY-REFUND: Refunding the original pre-migration legacy paid orders MUST revoke mgr_legacy_* & bat_legacy_*!
+            for leg_oid in (legacy_ord, legacy_ord_top):
+                st_lr, lrr = http_json(
+                    f"{api_url}/v1/admin/orders/{leg_oid}/refund",
+                    method="POST",
+                    headers={"X-Admin-Secret": ADMIN_SECRET},
+                    json_body={"reason": "R-10-LEGACY-REFUND revoke legacy order"},
+                )
+                assert_true(
+                    st_lr == 200 and lrr.get("status") == "refunded",
+                    f"R-10-LEGACY-REFUND ({label}) refund {leg_oid} failed: {st_lr} {lrr}",
+                )
+            st_m3, m3 = http_json(f"{api_url}/v1/me", token=legacy_tok)
+            assert_true(
+                st_m3 == 200
+                and m3.get("is_paid_member") is False
+                and int(m3.get("relay_topup_bytes", -1)) == 0,
+                f"R-10-LEGACY-REFUND ({label}) legacy refund failed to expire membership or revoke topup: {m3}",
+            )
+
+            # R-13-LEGACY-CNY: Legacy alipay & wechat_pay orders repaired to currency='CNY' with ¥108/¥22 receipt descriptions!
+            st_ra, rcp_a = http_json(f"{api_url}/v1/billing/orders/{cny_ord_ali}/receipt", token=cny_tok)
+            assert_true(
+                st_ra == 200
+                and rcp_a.get("currency") == "CNY"
+                and "¥108" in str(rcp_a.get("description", ""))
+                and "$15" not in str(rcp_a.get("description", "")),
+                f"R-13-LEGACY-CNY ({label}) legacy Alipay order currency/receipt mismatch: {st_ra} {rcp_a}",
+            )
+            st_rw, rcp_w = http_json(f"{api_url}/v1/billing/orders/{cny_ord_wx}/receipt", token=cny_tok)
+            assert_true(
+                st_rw == 200
+                and rcp_w.get("currency") == "CNY"
+                and "¥22" in str(rcp_w.get("description", ""))
+                and "$3" not in str(rcp_w.get("description", "")),
+                f"R-13-LEGACY-CNY ({label}) legacy WeChat order currency/receipt mismatch: {st_rw} {rcp_w}",
+            )
+
+        verify_legacy_preservation_and_refund_and_cny(sq_url, "SQLite")
         con_chk = sqlite3.connect(str(sq_path))
-        mg_rows = con_chk.execute("SELECT grant_id FROM membership_grants WHERE user_id = ? AND grant_id = ?", (legacy_uid, f"mgr_legacy_{legacy_uid}")).fetchall()
-        tb_rows = con_chk.execute("SELECT batch_id FROM quota_topup_batches WHERE user_id = ? AND batch_id = ?", (legacy_uid, f"bat_legacy_{legacy_uid}")).fetchall()
+        mg_rows = con_chk.execute("SELECT grant_id, order_id, status FROM membership_grants WHERE user_id = ? AND grant_id = ?", (legacy_uid, f"mgr_legacy_{legacy_uid}")).fetchall()
+        tb_rows = con_chk.execute("SELECT batch_id, order_id, status FROM quota_topup_batches WHERE user_id = ? AND batch_id = ?", (legacy_uid, f"bat_legacy_{legacy_uid}")).fetchall()
         con_chk.close()
-        assert_true(len(mg_rows) == 1 and len(tb_rows) == 1, f"R-10 SQLite missing legacy backfill rows: mg={mg_rows} tb={tb_rows}")
+        assert_true(
+            len(mg_rows) == 1
+            and mg_rows[0][1] == legacy_ord
+            and mg_rows[0][2] == "revoked"
+            and len(tb_rows) == 1
+            and tb_rows[0][1] == legacy_ord_top
+            and tb_rows[0][2] == "revoked",
+            f"R-10 SQLite missing/unlinked legacy backfill rows: mg={mg_rows} tb={tb_rows}",
+        )
         stop_proc(sq_proc)
 
         # 2) Legacy PostgreSQL 16 backfill (unless --skip-pg)
@@ -1984,6 +2250,16 @@ class ReviewHarness:
                 VALUES ('{legacy_uid}', {FIVE_HUNDRED_GB_BYTES}, {ONE_TB_BYTES}, 0, NOW());
                 INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, status, provider, paid_at, created_at)
                 VALUES ('{legacy_ord}', '{legacy_uid}', 'membership_annual_15usd', 1500, 'paid', 'sandbox', NOW(), NOW());
+                INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, status, provider, paid_at, created_at)
+                VALUES ('{legacy_ord_top}', '{legacy_uid}', 'relay_topup_1tb_3usd', 300, 'paid', 'sandbox', NOW(), NOW());
+                INSERT INTO users (id, email, password_hash, email_verified, status, role, created_at)
+                VALUES ('{cny_uid}', '{cny_email}', 'hash_dummy', TRUE, 'active', 'user', NOW());
+                INSERT INTO sessions (token, user_id, device_id, created_at, expires_at)
+                VALUES ('{cny_tok}', '{cny_uid}', 'legacy-cny-dev', NOW(), NOW() + INTERVAL '365 days');
+                INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, status, provider, paid_at, created_at)
+                VALUES ('{cny_ord_ali}', '{cny_uid}', 'membership_annual_15usd', 10800, 'paid', 'alipay', NOW(), NOW());
+                INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, status, provider, paid_at, created_at)
+                VALUES ('{cny_ord_wx}', '{cny_uid}', 'relay_topup_1tb_3usd', 2200, 'paid', 'wechat_pay', NOW(), NOW());
             """
             exec_pg_sql(pre_sql)
             exec_pg_sql(seed_sql)
@@ -1993,16 +2269,18 @@ class ReviewHarness:
                 database_url=pg_url,
                 label="cloud-api-r10-pg",
             )
-            verify_legacy_preservation(pg_api_url, "PostgreSQL 16")
+            verify_legacy_preservation_and_refund_and_cny(pg_api_url, "PostgreSQL 16")
             cnt_out = exec_pg_sql(
-                f"SELECT (SELECT COUNT(*) FROM membership_grants WHERE grant_id = 'mgr_legacy_{legacy_uid}') || ',' || "
-                f"(SELECT COUNT(*) FROM quota_topup_batches WHERE batch_id = 'bat_legacy_{legacy_uid}');"
+                f"SELECT (SELECT COUNT(*) FROM membership_grants WHERE grant_id = 'mgr_legacy_{legacy_uid}' AND order_id = '{legacy_ord}' AND status = 'revoked') || ',' || "
+                f"(SELECT COUNT(*) FROM quota_topup_batches WHERE batch_id = 'bat_legacy_{legacy_uid}' AND order_id = '{legacy_ord_top}' AND status = 'revoked');"
             ).strip()
-            assert_true(cnt_out == "1,1", f"R-10 PG 16 missing legacy backfill rows: {cnt_out!r}")
+            assert_true(cnt_out == "1,1", f"R-10 PG 16 missing/unlinked legacy backfill rows: {cnt_out!r}")
             stop_proc(pg_proc)
             pg_detail = "SQLite + PostgreSQL 16 both verified"
 
         self.mark_pass("R-10", f"Automatic idempotent legacy backfill populated mgr_legacy_* & bat_legacy_* and preserved legacy entitlements across new-order refund ({pg_detail})")
+        self.mark_pass("R-10-LEGACY-REFUND", f"Refunding pre-migration legacy paid orders expired membership & revoked topup via linked mgr_legacy_*/bat_legacy_* ({pg_detail})")
+        self.mark_pass("R-13-LEGACY-CNY", f"Pre-migration alipay/wechat_pay orders repaired to currency=CNY with ¥108/¥22 receipt descriptions ({pg_detail})")
 
     # ------------------------------------------------------------------
     # R-02, S-05, R-03, R-04, ISS-09-CONCURRENT, R-05, R-08, R-09: P2P & Relay Hardening
@@ -2120,6 +2398,102 @@ class ReviewHarness:
             f"R-04 stale Ticket B exceeded user ceiling after relay restart! expected 402, got {st_u2} {r_u2}",
         )
         self.mark_pass("R-04", "Relay SQLite ticket/user ledger persisted across process restart & blocked stale concurrent Ticket B (402)")
+
+        # ---- R-04-FRESH: Brand-new empty Relay DB (issued_used_bytes = 1099511625728, remaining = 2048) ->
+        #      Ticket A 2000B returns 200; Ticket B 2000B rejected (402/429) BEFORE & AFTER outbox flush! ----
+        uid_rf, tok_rf = self.register_user(cloud_url, "r04-fresh@example.com")
+        o_rf = self.checkout(cloud_url, tok_rf, "membership_annual_15usd", "stripe")["order_id"]
+        self.settle_stripe(cloud_url, o_rf, 1500)
+        st_sprf, sprf = http_json(
+            f"{cloud_url}/v1/shared-projects",
+            method="POST",
+            token=tok_rf,
+            json_body={"name": "R04 Fresh Relay DB Ceiling"},
+        )
+        assert_true(st_sprf == 200 and sprf.get("shared_project_id"), f"R-04-FRESH create project failed: {sprf}")
+        shr_rf = sprf["shared_project_id"]
+        target_used_fresh = ONE_TB_BYTES - 2048  # 1_099_511_625_728
+        burn_rf_body = json.dumps(
+            {
+                "reports": [
+                    {
+                        "event_id": "evt_r04_fresh_burn",
+                        "user_id": uid_rf,
+                        "shared_project_id": shr_rf,
+                        "bytes": target_used_fresh,
+                        "timestamp": "2026-11-30T00:00:00Z",
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        st_brf, brf_r = http_json(
+            f"{cloud_url}/v1/internal/relay/usage",
+            method="POST",
+            raw_body=burn_rf_body,
+            headers={"Content-Type": "application/json", "X-Relay-Signature": sign_hmac_b64(INTERNAL_SECRET, burn_rf_body)},
+        )
+        assert_true(st_brf == 200 and brf_r.get("ok"), f"R-04-FRESH burn usage failed: {st_brf} {brf_r}")
+
+        _, tka_rf_r = http_json(
+            f"{cloud_url}/v1/shared-projects/{shr_rf}/relay-ticket",
+            method="POST",
+            token=tok_rf,
+            json_body={"node_id": "nd_r04_fresh_a"},
+        )
+        _, tkb_rf_r = http_json(
+            f"{cloud_url}/v1/shared-projects/{shr_rf}/relay-ticket",
+            method="POST",
+            token=tok_rf,
+            json_body={"node_id": "nd_r04_fresh_b"},
+        )
+        tka_rf_obj = tka_rf_r.get("ticket") or {}
+        assert_true(
+            int(tka_rf_obj.get("issued_used_bytes", -1)) == target_used_fresh
+            and int(tka_rf_obj.get("remaining_bytes", -1)) == 2048,
+            f"R-04-FRESH expected issued_used_bytes={target_used_fresh} & remaining_bytes=2048, got {tka_rf_r}",
+        )
+        tka_rf_hdr = ticket_to_header(tka_rf_r)
+        tkb_rf_hdr = ticket_to_header(tkb_rf_r)
+
+        fresh_relay_data = self.tmp_root / "r04-fresh-relay-data"
+        fresh_relay_proc, fresh_relay_url, _ = self.spawn_relay(
+            fresh_relay_data, relay_pub_b64, cloud_url, label="relay-r04-fresh"
+        )
+        st_fa, r_fa = http_json(
+            f"{fresh_relay_url}/v1/relay/chunks/r04_fresh_a/0",
+            method="PUT",
+            raw_body=b"F" * 2000,
+            headers={"X-Relay-Ticket": tka_rf_hdr},
+        )
+        assert_true(st_fa == 200, f"R-04-FRESH Ticket A 2000B on fresh Relay DB failed: {st_fa} {r_fa}")
+
+        st_fb1, r_fb1 = http_json(
+            f"{fresh_relay_url}/v1/relay/chunks/r04_fresh_b/0",
+            method="PUT",
+            raw_body=b"G" * 2000,
+            headers={"X-Relay-Ticket": tkb_rf_hdr},
+        )
+        assert_true(
+            st_fb1 in (402, 429),
+            f"R-04-FRESH Ticket B 2000B before flush MUST be rejected (402/429), got {st_fb1} {r_fb1}",
+        )
+        st_fl, _ = http_json(f"{fresh_relay_url}/v1/relay/flush", method="POST")
+        assert_true(st_fl == 200, f"R-04-FRESH relay flush failed: {st_fl}")
+        st_fb2, r_fb2 = http_json(
+            f"{fresh_relay_url}/v1/relay/chunks/r04_fresh_b_postflush/0",
+            method="PUT",
+            raw_body=b"H" * 2000,
+            headers={"X-Relay-Ticket": tkb_rf_hdr},
+        )
+        assert_true(
+            st_fb2 in (402, 429),
+            f"R-04-FRESH Ticket B 2000B after flush MUST still be rejected (402/429), got {st_fb2} {r_fb2}",
+        )
+        stop_proc(fresh_relay_proc)
+        self.mark_pass(
+            "R-04-FRESH",
+            f"Fresh Relay DB (issued_used_bytes={target_used_fresh}, remaining=2048): Ticket A 2000B -> 200; Ticket B 2000B -> {st_fb1}/{st_fb2}",
+        )
 
         # ISS-09-CONCURRENT: 2-thread barrier concurrent poll on 1 queued envelope -> strictly 1 client receives it & zero double-metering!
         _, tka_a = http_json(
@@ -2589,6 +2963,364 @@ class ReviewHarness:
         )
         self.mark_pass("R-09", "p2p pull verified sender Ed25519 public_key_b64 against /members and rejected removed sender (AUTH_SCOPE_VIOLATION)")
 
+    # ------------------------------------------------------------------
+    # P0-01-02-03-SECURITY: Fail-closed password reset (503), unconfigured live checkout (502),
+    #                       empty admin secret (401), and production startup dev-secret guard
+    # ------------------------------------------------------------------
+    def test_p0_01_02_03_security_hardening(self) -> None:
+        # 1. Default cloud-api (no mail, no WPMMCC_EXPOSE_DEV_TOKENS, no WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK, no gateways)
+        def_dir = self.tmp_root / "p0-sec-default-cloud"
+        def_proc, def_url = self.spawn_cloud(def_dir, label="cloud-api-p0-sec-default")
+        _, sec_tok = self.register_user(def_url, "p0-sec@example.com")
+
+        st_pr, pr_resp = http_json(
+            f"{def_url}/v1/auth/password-reset/request",
+            method="POST",
+            json_body={"email": "p0-sec@example.com"},
+        )
+        assert_true(
+            st_pr == 503 and "reset_token" not in pr_resp,
+            f"P0-01 password-reset/request without mail must return 503 with zero reset_token, got {st_pr} {pr_resp}",
+        )
+
+        for live_prov in ("stripe", "alipay", "wechat_pay"):
+            st_co, co_resp = http_json(
+                f"{def_url}/v1/billing/checkout",
+                method="POST",
+                token=sec_tok,
+                json_body={"sku": "membership_annual_15usd", "provider": live_prov},
+            )
+            assert_true(
+                st_co == 502 and "checkout_url" not in co_resp,
+                f"P0-02 unconfigured `{live_prov}` checkout must return 502 with zero fake checkout_url, got {st_co} {co_resp}",
+            )
+        stop_proc(def_proc)
+
+        # 2. Empty WPMMCC_ADMIN_SECRET="" MUST reject /v1/admin/overview with 401 (both missing & empty header)
+        empty_adm_port = reserve_port()
+        empty_adm_url = f"http://127.0.0.1:{empty_adm_port}"
+        empty_adm_dir = self.tmp_root / "p0-sec-empty-admin"
+        empty_adm_dir.mkdir(parents=True, exist_ok=True)
+        empty_adm_proc = subprocess.Popen(
+            [
+                str(self.cloud_bin),
+                "--listen",
+                f"127.0.0.1:{empty_adm_port}",
+                "--data-dir",
+                str(empty_adm_dir),
+                "--billing-hmac-secret",
+                BILLING_SECRET,
+                "--internal-hmac-secret",
+                INTERNAL_SECRET,
+                "--cdn-hmac-secret",
+                CDN_SECRET,
+                "--admin-secret",
+                "",
+            ],
+            env=clean_env(self.home_dir, {"WPMMCC_ADMIN_SECRET": "", "WPMMCC_RATE_LIMIT_PER_MIN": "600"}),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self.procs.append(empty_adm_proc)
+        wait_health(empty_adm_url, empty_adm_proc, "cloud-api-empty-admin")
+        st_no_hdr, _ = http_json(f"{empty_adm_url}/v1/admin/overview")
+        st_empty_hdr, _ = http_json(f"{empty_adm_url}/v1/admin/overview", headers={"X-Admin-Secret": ""})
+        assert_true(
+            st_no_hdr == 401 and st_empty_hdr == 401,
+            f"P0-03 empty WPMMCC_ADMIN_SECRET must reject missing/empty X-Admin-Secret with 401, got {st_no_hdr}/{st_empty_hdr}",
+        )
+        stop_proc(empty_adm_proc)
+
+        # 3. Launching wpmmcc-cloud-api with WPMMCC_ENV=production & default dev secrets MUST exit non-zero immediately
+        prod_port = reserve_port()
+        prod_dir = self.tmp_root / "p0-sec-prod-guard"
+        prod_dir.mkdir(parents=True, exist_ok=True)
+        prod_env = clean_env(self.home_dir, {"WPMMCC_ENV": "production"})
+        for k in (
+            "WPMMCC_BILLING_HMAC_SECRET",
+            "WPMMCC_INTERNAL_HMAC_SECRET",
+            "WPMMCC_CDN_HMAC_SECRET",
+            "WPMMCC_ADMIN_SECRET",
+            "WPMMCC_ALLOW_DEV_DEFAULTS",
+        ):
+            prod_env.pop(k, None)
+        prod_proc = subprocess.run(
+            [
+                str(self.cloud_bin),
+                "--listen",
+                f"127.0.0.1:{prod_port}",
+                "--data-dir",
+                str(prod_dir),
+            ],
+            env=prod_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert_true(
+            prod_proc.returncode != 0,
+            f"P0-03 WPMMCC_ENV=production with default dev secrets MUST exit non-zero, got rc=0\nSTDOUT:{prod_proc.stdout}\nSTDERR:{prod_proc.stderr}",
+        )
+        self.mark_pass(
+            "P0-01-02-03-SECURITY",
+            "Default cloud-api rejected password-reset (503, no token) & unconfigured stripe/alipay/wechat_pay (502); empty admin secret -> 401; WPMMCC_ENV=production rejected dev secrets",
+        )
+
+    # ------------------------------------------------------------------
+    # P0-04-TPL-SIG: Cloud template download verifies Ed25519 signature & rejects tampered bytes / forged signature
+    # ------------------------------------------------------------------
+    def test_p0_04_template_signature_verification(self, cloud_url: str) -> None:
+        # Pack a genuine .tplpkg via CLI and publish it as free_public to live cloud_url
+        prof_pack = "p004-pack-prof"
+        stage_dir = self.tmp_root / "p004-tpl-stage"
+        rc_i, env_i, _ = self.run_cli(["init", "--dir", str(stage_dir), "--name", "P004 Signed Tpl", "--project-type", "web"], prof_pack)
+        assert_true(rc_i == 0 and env_i.get("ok"), f"P0-04 init stage failed: {env_i}")
+        (stage_dir / "index.html").write_text("<h1>P0-04 Signed Template</h1>\n", encoding="utf-8")
+        pkg_path = self.tmp_root / "p004-valid.tplpkg"
+        rc_p, env_p, _ = self.run_cli(
+            [
+                "template",
+                "pack",
+                "--output",
+                str(pkg_path),
+                "--id",
+                "p004-signed-web",
+                "--name",
+                "P004 Signed Web",
+                "--version",
+                "1.0.0",
+                "--description",
+                "P0-04 Ed25519 signature verification test",
+            ],
+            prof_pack,
+            project_dir=stage_dir,
+        )
+        assert_true(rc_p == 0 and env_p.get("ok") and pkg_path.is_file(), f"P0-04 template pack failed: {env_p}")
+        pkg_bytes = pkg_path.read_bytes()
+
+        _, pub_tok = self.register_user(cloud_url, "p004-author@example.com")
+        pub_ord = self.checkout(cloud_url, pub_tok, "membership_annual_15usd", "sandbox")["order_id"]
+        self.settle_sandbox(cloud_url, pub_ord)
+        st_up, up_resp = http_json(
+            f"{cloud_url}/v1/templates/upload",
+            method="POST",
+            token=pub_tok,
+            raw_body=pkg_bytes,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Template-Slug": "p004-signed-web",
+                "X-Template-Name": "P004 Signed Web",
+                "X-Template-Profile": "web",
+                "X-Template-Visibility": "free_public",
+                "X-Template-Category": "fullstack",
+                "X-Template-Version": "1.0.0",
+            },
+        )
+        assert_true(st_up == 200 and up_resp.get("template_id"), f"P0-04 upload failed: {st_up} {up_resp}")
+        tpl_id = str(up_resp["template_id"])
+
+        mitm_state = {"mode": "pass"}  # "pass" | "tamper_bytes" | "forged_sig"
+
+        class TemplateMitmProxy(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *a: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0") or "0")
+                req_body = self.rfile.read(n) if n > 0 else b""
+                st_f, hdrs_f, body_f = http_req(
+                    f"{cloud_url}{self.path}",
+                    method="POST",
+                    raw_body=req_body,
+                    headers={"Content-Type": self.headers.get("Content-Type", "application/json")},
+                )
+                if mitm_state["mode"] == "forged_sig" and st_f == 200 and self.path.endswith("/acquire"):
+                    obj = json.loads(body_f.decode("utf-8"))
+                    obj["package_signature_b64"] = base64.b64encode(b"\x42" * 64).decode("ascii")
+                    body_f = json.dumps(obj).encode("utf-8")
+                self.send_response(st_f)
+                self.send_header("Content-Type", hdrs_f.get("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(body_f)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body_f)
+
+            def do_GET(self) -> None:
+                st_f, hdrs_f, body_f = http_req(f"{cloud_url}{self.path}", method="GET")
+                out_hdrs = {
+                    k: v
+                    for k, v in hdrs_f.items()
+                    if k.lower().startswith("x-template-") or k.lower() == "content-type"
+                }
+                if mitm_state["mode"] == "tamper_bytes" and st_f == 200 and len(body_f) > 8:
+                    mut = bytearray(body_f)
+                    mut[-1] ^= 0xFF
+                    body_f = bytes(mut)
+                elif mitm_state["mode"] == "forged_sig" and st_f == 200:
+                    out_hdrs = {
+                        k: v for k, v in out_hdrs.items() if k.lower() != "x-template-signature"
+                    }
+                    out_hdrs["X-Template-Signature"] = base64.b64encode(b"\x42" * 64).decode("ascii")
+                self.send_response(st_f)
+                for k, v in out_hdrs.items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body_f)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body_f)
+
+        mitm_port = reserve_port()
+        mitm_url = f"http://127.0.0.1:{mitm_port}"
+        mitm_srv = ThreadingHTTPServer(("127.0.0.1", mitm_port), TemplateMitmProxy)
+        self.servers.append(mitm_srv)
+        threading.Thread(target=mitm_srv.serve_forever, daemon=True).start()
+
+        prof_inst = "p004-inst-prof"
+        # 1) Intact signed download succeeds
+        mitm_state["mode"] = "pass"
+        dest_ok = self.tmp_root / "p004-dest-ok"
+        rc_ok, env_ok, _ = self.run_cli_l3(
+            ["cloud", "install-template", "--api-base-url", mitm_url, "--template-id", tpl_id, "--dest", str(dest_ok), "--name", "P004 OK"],
+            prof_inst,
+        )
+        assert_true(rc_ok == 0 and env_ok.get("ok") is True, f"P0-04 intact signed install failed: rc={rc_ok} env={env_ok}")
+
+        # 2) Tampered archive bytes rejected with AUTH_SCOPE_VIOLATION
+        mitm_state["mode"] = "tamper_bytes"
+        dest_tamp = self.tmp_root / "p004-dest-tampered"
+        rc_tamp, env_tamp, _ = self.run_cli_l3(
+            ["cloud", "install-template", "--api-base-url", mitm_url, "--template-id", tpl_id, "--dest", str(dest_tamp), "--name", "P004 Tampered"],
+            prof_inst,
+        )
+        assert_true(
+            rc_tamp != 0
+            and env_tamp.get("ok") is False
+            and env_tamp.get("error", {}).get("code") == "AUTH_SCOPE_VIOLATION",
+            f"P0-04 tampered archive bytes MUST fail with AUTH_SCOPE_VIOLATION, got rc={rc_tamp} env={env_tamp}",
+        )
+
+        # 3) Forged Ed25519 signature rejected with AUTH_SCOPE_VIOLATION
+        mitm_state["mode"] = "forged_sig"
+        dest_forg = self.tmp_root / "p004-dest-forged"
+        rc_forg, env_forg, _ = self.run_cli_l3(
+            ["cloud", "install-template", "--api-base-url", mitm_url, "--template-id", tpl_id, "--dest", str(dest_forg), "--name", "P004 Forged"],
+            prof_inst,
+        )
+        assert_true(
+            rc_forg != 0
+            and env_forg.get("ok") is False
+            and env_forg.get("error", {}).get("code") == "AUTH_SCOPE_VIOLATION",
+            f"P0-04 forged signature MUST fail with AUTH_SCOPE_VIOLATION, got rc={rc_forg} env={env_forg}",
+        )
+        self.mark_pass(
+            "P0-04-TPL-SIG",
+            "Cloud template download passed intact Ed25519 signature + TOFU pin and rejected tampered bytes & forged signature (AUTH_SCOPE_VIOLATION)",
+        )
+
+    # ------------------------------------------------------------------
+    # P0-10-MISSING-COMPOSE-CLI: `env up` on podman-compose service with empty PATH fails closed (ENV_UNAVAILABLE)
+    # ------------------------------------------------------------------
+    def test_p0_10_missing_compose_cli(self) -> None:
+        prof = "p010-compose-prof"
+        proj = self.tmp_root / "p010-compose-proj"
+        rc_i, env_i, _ = self.run_cli(["init", "--dir", str(proj), "--name", "P010 Compose", "--project-type", "web"], prof)
+        assert_true(rc_i == 0 and env_i.get("ok"), f"P0-10 init failed: {env_i}")
+        (proj / "compose.yml").write_text(
+            "services:\n  app:\n    image: alpine:3.20\n    command: ['sleep', '60']\n",
+            encoding="utf-8",
+        )
+        (proj / "workspace.toml").write_text(
+            'schema_version = "1.0"\n'
+            'profile = "web"\n\n'
+            "[[services]]\n"
+            'id = "app"\n'
+            'label = "OCI Compose App"\n'
+            'provider = "podman-compose"\n'
+            'workdir = "."\n'
+            'compose_file = "compose.yml"\n',
+            encoding="utf-8",
+        )
+        empty_path_dir = self.tmp_root / "p010-empty-path"
+        empty_path_dir.mkdir(parents=True, exist_ok=True)
+        rc_up, env_up, _ = self.run_cli(
+            ["env", "up", "--service", "app"],
+            prof,
+            project_dir=proj,
+            env_override={"PATH": str(empty_path_dir)},
+        )
+        assert_true(
+            rc_up != 0
+            and env_up.get("ok") is False
+            and env_up.get("error", {}).get("code") == "ENV_UNAVAILABLE",
+            f"P0-10 missing podman/docker CLI on `env up` MUST fail closed with ENV_UNAVAILABLE, got rc={rc_up} env={env_up}",
+        )
+        self.mark_pass(
+            "P0-10-MISSING-COMPOSE-CLI",
+            "podman-compose `env up` with empty PATH returned ok=False (ENV_UNAVAILABLE), never fake ok=True",
+        )
+
+    # ------------------------------------------------------------------
+    # P0-12-GDPR: `/v1/account/export` returns user data & `/v1/account/delete` anonymizes & revokes sessions
+    # ------------------------------------------------------------------
+    def test_p0_12_gdpr_export_and_delete(self, cloud_url: str, cloud_data_dir: str) -> None:
+        email = "p012-gdpr@example.com"
+        password = "GdprUser!2026"
+        uid, tok = self.register_user(cloud_url, email, password=password)
+        oid = self.checkout(cloud_url, tok, "membership_annual_15usd", "sandbox")["order_id"]
+        self.settle_sandbox(cloud_url, oid)
+
+        st_exp, exp = http_json(f"{cloud_url}/v1/account/export", token=tok)
+        assert_true(
+            st_exp == 200
+            and exp.get("ok") is True
+            and (exp.get("profile") or {}).get("id") == uid
+            and (exp.get("profile") or {}).get("email") == email
+            and any(o.get("order_id") == oid for o in exp.get("billing_orders", [])),
+            f"P0-12 /v1/account/export failed: {st_exp} {exp}",
+        )
+
+        st_bad, _ = http_json(
+            f"{cloud_url}/v1/account/delete",
+            method="POST",
+            token=tok,
+            json_body={"password": "WrongPassword999"},
+        )
+        assert_true(st_bad == 401, f"P0-12 wrong password delete expected 401, got {st_bad}")
+
+        st_del, del_r = http_json(
+            f"{cloud_url}/v1/account/delete",
+            method="POST",
+            token=tok,
+            json_body={"password": password, "confirm": "DELETE"},
+        )
+        assert_true(
+            st_del == 200 and del_r.get("ok") is True and del_r.get("deleted") is True,
+            f"P0-12 /v1/account/delete failed: {st_del} {del_r}",
+        )
+
+        st_me_after, _ = http_json(f"{cloud_url}/v1/me", token=tok)
+        assert_true(st_me_after == 401, f"P0-12 old session expected 401 after delete, got {st_me_after}")
+        st_login_after, _ = http_json(
+            f"{cloud_url}/v1/auth/login",
+            method="POST",
+            json_body={"email": email, "password": password, "device_id": "gdpr-retry"},
+        )
+        assert_true(st_login_after == 401, f"P0-12 re-login expected 401 after delete, got {st_login_after}")
+
+        con = sqlite3.connect(str(Path(cloud_data_dir) / "cloud.sqlite"))
+        row = con.execute("SELECT email, password_hash, status FROM users WHERE id = ?", (uid,)).fetchone()
+        con.close()
+        assert_true(
+            row == (f"deleted_{uid}@deleted.invalid", "!ACCOUNT_DELETED!", "deleted"),
+            f"P0-12 SQLite user row not anonymized properly: {row}",
+        )
+        self.mark_pass(
+            "P0-12-GDPR",
+            "/v1/account/export returned profile+orders; /v1/account/delete anonymized user row & revoked sessions (401)",
+        )
+
     def run_all(self) -> dict[str, Any]:
         for b in (self.cli_bin, self.desktop_bin, self.cloud_bin, self.relay_bin):
             assert_true(b.is_file(), f"Missing binary: {b}")
@@ -2596,9 +3328,13 @@ class ReviewHarness:
         self.test_r01_l3_approval_and_redaction()
         self.test_r06_r07_runtime_receipt_and_midstream_resume()
         self.test_r17_p3_managed_python_version_routing()
-        cloud_url, _, _, _ = self.test_billing_and_payment_hardening()
+        cloud_url, _, cloud_data_dir, _ = self.test_billing_and_payment_hardening()
         self.test_r10_legacy_migration_backfill()
         self.test_p2p_and_relay_hardening(cloud_url)
+        self.test_p0_01_02_03_security_hardening()
+        self.test_p0_04_template_signature_verification(cloud_url)
+        self.test_p0_10_missing_compose_cli()
+        self.test_p0_12_gdpr_export_and_delete(cloud_url, cloud_data_dir)
 
         required_ids = [f"R-{i:02d}" for i in range(1, 18)] + [
             "ISS-09-CONCURRENT",
@@ -2608,6 +3344,16 @@ class ReviewHarness:
             "S-03",
             "S-04",
             "S-05",
+            "R-04-FRESH",
+            "R-11-MIXED",
+            "R-10-LEGACY-REFUND",
+            "R-13-LEGACY-CNY",
+            "R-15-STRICT-STRIPE",
+            "R-17-UNMATCHED-NO-UV",
+            "P0-01-02-03-SECURITY",
+            "P0-04-TPL-SIG",
+            "P0-10-MISSING-COMPOSE-CLI",
+            "P0-12-GDPR",
         ]
         missing = [cid for cid in required_ids if cid not in self.passed]
         assert_true(not missing, f"Missing expected PASS checks: {missing}")

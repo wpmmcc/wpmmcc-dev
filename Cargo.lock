@@ -7871,12 +7871,15 @@ name = "wpmmcc-pm-engine"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
+ "blake3",
  "chrono",
  "fs2",
  "keyring",
  "notify",
  "regex",
  "reqwest 0.12.28",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

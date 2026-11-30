@@ -60,6 +60,7 @@ ALIPAY_APP_ID = "2026000100000099"
 WECHAT_MCH_ID = "1900000199"
 WECHAT_APP_ID = "wx9999999999999999"
 WECHAT_SERIAL_NO = "SERIAL_ISS_VERIFY_01"
+WECHAT_PLAT_SERIAL_NO = "WX_PLAT_SERIAL_ISS11"
 WECHAT_API_V3_KEY = "0123456789abcdef0123456789abcdef"
 
 ONE_TB_BYTES = 1_099_511_627_776
@@ -646,6 +647,7 @@ def main() -> int:
                 "WPMMCC_WECHAT_API_V3_KEY": WECHAT_API_V3_KEY,
                 "WPMMCC_WECHAT_PRIVATE_KEY_PEM": wx_mch_priv_pem,
                 "WPMMCC_WECHAT_PLATFORM_PUBLIC_KEY_PEM": wx_plat_pub_pem,
+                "WPMMCC_WECHAT_PLATFORM_SERIAL_NO": WECHAT_PLAT_SERIAL_NO,
             },
         )
         cloud_proc = subprocess.Popen(
@@ -1506,7 +1508,7 @@ def main() -> int:
                 "Wechatpay-Timestamp": wx_ts,
                 "Wechatpay-Nonce": wx_hdr_nonce,
                 "Wechatpay-Signature": wx_sig,
-                "Wechatpay-Serial": WECHAT_SERIAL_NO,
+                "Wechatpay-Serial": WECHAT_PLAT_SERIAL_NO,
             },
         )
         assert_true(st_wx_ok == 200 and wx_ok.get("ok") is True, f"ISS-12 WeChat v3 notify failed: {st_wx_ok} {wx_ok}")
@@ -1885,7 +1887,13 @@ def main() -> int:
                 "--admin-secret",
                 ADMIN_SECRET,
             ],
-            env=clean_env(home_dir, {"WPMMCC_RATE_LIMIT_PER_MIN": "1200"}),
+            env=clean_env(
+                home_dir,
+                {
+                    "WPMMCC_RATE_LIMIT_PER_MIN": "1200",
+                    "WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK": "1",
+                },
+            ),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -2084,6 +2092,15 @@ def main() -> int:
                 "iss21-prof",
             )
             assert_true(rc == 0 and env.get("ok"), f"ISS-21 instantiate {nm} failed: {env}")
+            # Align declared runtime version to active host Python so ISS-21 tests port isolation
+            # cleanly on hosts without uv/mise (R-17 strictly enforces declared python versions).
+            wt_toml = d / "workspace.toml"
+            if wt_toml.is_file():
+                host_py_mm = f"{sys.version_info.major}.{sys.version_info.minor}"
+                wt_toml.write_text(
+                    wt_toml.read_text(encoding="utf-8").replace('python = "3.12"', f'python = "{host_py_mm}"'),
+                    encoding="utf-8",
+                )
             (d / "dist" / "index.html").write_text(f"<!doctype html><h1>{body_tag}</h1>\n", encoding="utf-8")
 
         # Initialize git in proj_a and create card worktree TASK-21

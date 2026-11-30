@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   CheckCircle2,
   Copy,
+  Download,
   ExternalLink,
   KeyRound,
   Laptop,
@@ -9,12 +10,16 @@ import {
   MailCheck,
   RefreshCw,
   RotateCcw,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
 } from "lucide-react";
 import {
   apiRequest,
   buildEffectiveDeeplink,
+  deleteUserAccount,
+  exportAccountData,
+  type AccountExportData,
   type AuthResponse,
   type EmailVerifyRequestResp,
   type PasswordResetRequestResp,
@@ -68,6 +73,13 @@ export default function AccountPanel({
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
 
+  // Compliance: Data export & permanent account deletion (PIPL / GDPR)
+  const [exportingAccount, setExportingAccount] = useState(false);
+  const [exportedData, setExportedData] = useState<AccountExportData | null>(null);
+  const [deletePassword, setDeletePassword] = useState("");
+  const [deleteConfirmed, setDeleteConfirmed] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+
   const effectiveDeeplink = buildEffectiveDeeplink(
     deeplinkUrl,
     apiBase,
@@ -103,6 +115,9 @@ export default function AccountPanel({
       void loadSessions(token);
     } else {
       setSessions([]);
+      setExportedData(null);
+      setDeletePassword("");
+      setDeleteConfirmed(false);
     }
   }, [apiBase, token]);
 
@@ -295,6 +310,74 @@ export default function AccountPanel({
       setTimeout(() => setCopiedLink(false), 2000);
     } catch {
       onNotify("剪贴板写入受限，请手动复制 DeepLink。", "info");
+    }
+  };
+
+  const triggerExportDownload = (data: AccountExportData) => {
+    if (typeof window === "undefined" || typeof document === "undefined") return;
+    const json = JSON.stringify(data, null, 2);
+    const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `wpmmcc-account-export-${data.profile.id || "me"}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleExportAccountData = async () => {
+    if (!token) {
+      onNotify("请先登录账号后再导出个人数据。", "error");
+      return;
+    }
+    setExportingAccount(true);
+    try {
+      const data = await exportAccountData(apiBase, token);
+      setExportedData(data);
+      onNotify("个人全部数据导出完成，可查看摘要或下载 JSON 文件。", "success");
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? `导出个人数据失败：${err.message}` : "导出个人数据失败",
+        "error"
+      );
+    } finally {
+      setExportingAccount(false);
+    }
+  };
+
+  const handleDeleteAccount = async () => {
+    if (!token) {
+      onNotify("请先登录账号后再执行注销。", "error");
+      return;
+    }
+    if (!deletePassword) {
+      onNotify("请输入当前账号密码以确认永久注销。", "error");
+      return;
+    }
+    if (!deleteConfirmed) {
+      onNotify("请先勾选永久注销风险确认项。", "error");
+      return;
+    }
+    setDeletingAccount(true);
+    try {
+      const resp = await deleteUserAccount(apiBase, token, deletePassword, "DELETE");
+      setDeletePassword("");
+      setDeleteConfirmed(false);
+      setExportedData(null);
+      onNotify(
+        `账号 ${resp.user_id} 已永久注销并匿名化（所有设备会话与云端权益已即时吊销）。`,
+        "info"
+      );
+      onLogout();
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? `账号注销失败：${err.message}` : "账号注销失败",
+        "error"
+      );
+    } finally {
+      setDeletingAccount(false);
     }
   };
 
@@ -684,6 +767,128 @@ export default function AccountPanel({
           </div>
         )}
       </div>
+
+      {/* PIPL / GDPR Data Export & Permanent Account Deletion */}
+      {token && (
+        <div
+          data-testid="account-compliance-card"
+          className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+              <ShieldAlert className="h-4 w-4 text-rose-600" />
+              <span>数据合规与账号注销（个保法 / GDPR）</span>
+            </div>
+            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
+              可携权导出 · 被遗忘权注销
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {/* Personal Data Export */}
+            <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+              <div>
+                <div className="font-semibold text-slate-900">个人数据副本导出（JSON）</div>
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-600">
+                  依据《个人信息保护法》与 GDPR 数据可携权，您可随时导出云端存储的全部账号档案、设备会话、订单账单、模板及共享项目元数据。本地代码与私钥始终保存在您的设备中，从不上传云端。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="account-export-btn"
+                  disabled={exportingAccount}
+                  onClick={() => void handleExportAccountData()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {exportingAccount ? "正在打包导出..." : "导出我的全部数据 (JSON)"}
+                </button>
+                {exportedData && (
+                  <button
+                    type="button"
+                    data-testid="account-export-download-btn"
+                    onClick={() => triggerExportDownload(exportedData)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 font-medium text-emerald-800 hover:bg-emerald-100"
+                  >
+                    <Download className="h-3.5 w-3.5" /> 下载 JSON 文件
+                  </button>
+                )}
+              </div>
+
+              {exportedData && (
+                <div
+                  data-testid="account-export-summary"
+                  className="space-y-2 rounded-lg border border-emerald-200 bg-white p-3 text-[11px]"
+                >
+                  <div className="font-semibold text-emerald-800">
+                    导出摘要 · {new Date(exportedData.exported_at).toLocaleString()}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 text-slate-700">
+                    <div>账号邮箱：{exportedData.profile.email}</div>
+                    <div className="font-mono">ID：{exportedData.profile.id}</div>
+                    <div>活跃会话：{exportedData.sessions.length} 台</div>
+                    <div>账单订单：{exportedData.billing_orders.length} 笔</div>
+                    <div>发布模板：{exportedData.owned_templates.length} 个</div>
+                    <div>共享项目：{exportedData.shared_projects.length} 个</div>
+                  </div>
+                  <details className="pt-1">
+                    <summary className="cursor-pointer font-medium text-slate-600 hover:text-slate-900">
+                      展开 JSON 原始预览
+                    </summary>
+                    <pre className="mt-2 max-h-48 overflow-auto rounded-lg bg-slate-900 p-2.5 font-mono text-[10px] text-emerald-300">
+                      {JSON.stringify(exportedData, null, 2)}
+                    </pre>
+                  </details>
+                </div>
+              )}
+            </div>
+
+            {/* Permanent Account Deletion */}
+            <div className="space-y-3 rounded-xl border border-rose-200 bg-rose-50/50 p-4">
+              <div>
+                <div className="font-semibold text-rose-900">永久注销并删除账号（不可恢复）</div>
+                <p className="mt-1 text-[11px] leading-relaxed text-rose-800/90">
+                  执行注销后，系统将立即匿名化您的个人邮箱与密码哈希、吊销全部在线设备会话与未消费云端配额、暂停名下模板上架，并退出已加入的共享项目（同时递增共享项目 E2EE 密钥纪元）。
+                </p>
+              </div>
+              <div className="space-y-2.5">
+                <input
+                  type="password"
+                  data-testid="account-delete-password"
+                  value={deletePassword}
+                  onChange={(e) => setDeletePassword(e.target.value)}
+                  placeholder="输入当前账号密码以确认注销"
+                  className="w-full rounded-lg border border-rose-200 bg-white px-3 py-2 focus:border-rose-500 focus:outline-none"
+                />
+                <label className="flex cursor-pointer items-start gap-2 text-[11px] text-rose-900">
+                  <input
+                    type="checkbox"
+                    data-testid="account-delete-confirm-checkbox"
+                    checked={deleteConfirmed}
+                    onChange={(e) => setDeleteConfirmed(e.target.checked)}
+                    disabled={deletingAccount}
+                    className="mt-0.5 rounded border-rose-300 text-rose-600 focus:ring-rose-500"
+                  />
+                  <span>
+                    我已确认永久注销此账号，知晓此操作不可逆且将立即退出当前会话（发送 DELETE 确认指令）。
+                  </span>
+                </label>
+                <button
+                  type="button"
+                  data-testid="account-delete-submit-btn"
+                  disabled={deletingAccount || !deletePassword || !deleteConfirmed}
+                  onClick={() => void handleDeleteAccount()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-2 font-semibold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {deletingAccount ? "正在注销账号..." : "永久注销并删除账号"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

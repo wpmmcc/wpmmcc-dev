@@ -912,6 +912,35 @@ class McpFullE2eRunner:
             f"env_control(exec) failed: {env_exec}",
         )
 
+        # P0 #5 adversarial checks: shell injection & dangerous inline interpreter eval MUST be blocked
+        env_exec_rm = self.mcp.call_tool(
+            "env_control",
+            {
+                "target_service": "web",
+                "action": "exec",
+                "command": "rm -rf /tmp/wpmmcc_pwn ; echo hi",
+            },
+        )
+        self.assert_true(
+            env_exec_rm.get("ok") is False
+            and env_exec_rm.get("error", {}).get("code") == "AUTH_HUMAN_APPROVAL_REQUIRED",
+            f"P0 #5 shell injection `rm -rf` MUST be blocked with AUTH_HUMAN_APPROVAL_REQUIRED, got: {env_exec_rm}",
+        )
+
+        env_exec_py_env = self.mcp.call_tool(
+            "env_control",
+            {
+                "target_service": "web",
+                "action": "exec",
+                "command": 'python3 -c "import os; print(os.environ)"',
+            },
+        )
+        self.assert_true(
+            env_exec_py_env.get("ok") is False
+            and env_exec_py_env.get("error", {}).get("code") == "AUTH_HUMAN_APPROVAL_REQUIRED",
+            f"P0 #5 dangerous python inline os.environ MUST be blocked with AUTH_HUMAN_APPROVAL_REQUIRED, got: {env_exec_py_env}",
+        )
+
         env_logs = self.mcp.call_tool("env_control", {"target_service": "web", "action": "logs"})
         self.assert_true(env_logs.get("ok") is True, f"env_control(logs) failed: {env_logs}")
         log_excerpt = env_logs["data"]["logs"]["excerpt"]
@@ -1028,7 +1057,7 @@ class McpFullE2eRunner:
             f"MCP manage_issues(list) missing created issue {issue_id}: {iss_list}",
         )
 
-        # Also exercise MCP `manage_issues(create)` (all 3 supported MCP actions: list, create, resolve)
+        # Also exercise MCP `manage_issues(create)` & P0 #8 `manage_issues(claim)` multi-agent lock
         iss_mcp_create = self.mcp.call_tool(
             "manage_issues",
             {
@@ -1038,6 +1067,35 @@ class McpFullE2eRunner:
             },
         )
         self.assert_true(iss_mcp_create.get("ok") is True, f"MCP manage_issues(create) failed: {iss_mcp_create}")
+        claim_issue_id = iss_mcp_create["data"]["issue_id"]
+
+        iss_claim_alpha = self.mcp.call_tool(
+            "manage_issues",
+            {
+                "action": "claim",
+                "issue_id": claim_issue_id,
+                "agent_id": "agent-alpha",
+            },
+        )
+        self.assert_true(
+            iss_claim_alpha.get("ok") is True
+            and iss_claim_alpha["data"].get("claimed_by") == "agent-alpha"
+            and iss_claim_alpha["data"].get("status") == "in_progress",
+            f"P0 #8 manage_issues(claim) by agent-alpha failed: {iss_claim_alpha}",
+        )
+
+        iss_claim_beta = self.mcp.call_tool(
+            "manage_issues",
+            {
+                "action": "claim",
+                "issue_id": claim_issue_id,
+                "agent_id": "agent-beta",
+            },
+        )
+        self.assert_true(
+            iss_claim_beta.get("ok") is False,
+            f"P0 #8 manage_issues(claim) lock conflict by agent-beta MUST fail, got: {iss_claim_beta}",
+        )
 
         iss_res_1 = self.mcp.call_tool(
             "manage_issues",
@@ -1133,6 +1191,33 @@ class McpFullE2eRunner:
             f"MCP submit_for_testing failed: {sub_env}",
         )
 
+        # P0 #7: Human acceptance guard blocks completing card while checklist has unchecked steps
+        rc_blk, blk_env, _ = self.run_cli(
+            ["board", "complete", "--card-id", "TASK-1"],
+            project_dir=self.project_dir,
+            use_pty=True,
+        )
+        self.assert_true(
+            rc_blk != 0
+            and blk_env is not None
+            and blk_env.get("ok") is False
+            and blk_env.get("error", {}).get("code") == "INVALID_PARAMS",
+            f"P0 #7 expected board complete to fail while checklist step 1 unchecked, got rc={rc_blk} env={blk_env}",
+        )
+
+        # Toggle checklist step 1 passed=true via CLI, then complete card
+        rc_chk, chk_env, _ = self.run_cli(
+            ["board", "checklist", "--card-id", "TASK-1", "--step", "1", "--passed", "true"],
+            project_dir=self.project_dir,
+        )
+        self.assert_true(
+            rc_chk == 0
+            and chk_env is not None
+            and chk_env.get("ok") is True
+            and chk_env["data"]["checklist"][0]["passed"] is True,
+            f"CLI board checklist toggle failed: rc={rc_chk} env={chk_env}",
+        )
+
         rc, complete_env, _ = self.run_cli(
             ["board", "complete", "--card-id", "TASK-1"],
             project_dir=self.project_dir,
@@ -1145,7 +1230,23 @@ class McpFullE2eRunner:
             and complete_env["data"]["column"] == "done",
             f"L3 CLI board complete failed: {complete_env}",
         )
-        self.pass_check("MCP `submit_for_testing` + L3 CLI `board complete` (`done`)")
+
+        # P0 #8: Persistent SQLite audit log records MCP and L1-L3 actions
+        rc_aud, aud_env, _ = self.run_cli(
+            ["audit", "list", "--limit", "25"],
+            project_dir=self.project_dir,
+        )
+        self.assert_true(
+            rc_aud == 0
+            and aud_env is not None
+            and aud_env.get("ok") is True
+            and any(
+                e.get("caller_kind") == "agent_mcp"
+                for e in (aud_env.get("data") or {}).get("logs", [])
+            ),
+            f"P0 #8 audit list missing persisted agent_mcp entries: rc={rc_aud} env={aud_env}",
+        )
+        self.pass_check("MCP `submit_for_testing` + P0 #7 checklist gate + L3 CLI `board complete` (`done`) + P0 #8 SQLite audit log")
 
         # 13. Tool #10: prepare_release_artifacts + L3 CLI release export + diagnostics export + hw migrate-storage
         rel_prep = self.mcp.call_tool("prepare_release_artifacts", {"version": "1.0.0"})

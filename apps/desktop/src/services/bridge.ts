@@ -15,6 +15,7 @@ import {
   type ProfileRuntimeInfo,
   type RunTargetDef_Serialize,
   type UpdateCheckDto,
+  type UpdateInstallDto_Serialize,
   type WorkspaceServiceBrief_Serialize,
 } from "../bindings";
 
@@ -25,6 +26,7 @@ export type {
   L3ApprovalTicketDto_Serialize as L3ApprovalTicketDto,
   L3PendingRequestDto_Serialize as L3PendingRequestDto,
   UpdateCheckDto,
+  UpdateInstallDto_Serialize as UpdateInstallDto,
   WorkspaceServiceBrief_Serialize,
 };
 
@@ -36,6 +38,19 @@ export interface BoardCardDto {
   updated_by: string;
   updated_at: string;
   checklist: Array<{ step: number; action: string; expected: string; passed: boolean }>;
+}
+
+export interface AuditLogEntryDto {
+  id: number;
+  timestamp_ms: number;
+  caller_kind: string;
+  caller_id: string;
+  command_id: string;
+  permission_level: string;
+  project_scope: string;
+  ok: boolean;
+  error_code: string | null;
+  detail_summary: string;
 }
 
 export interface IssueRecordDto {
@@ -854,6 +869,17 @@ export async function checkDesktopUpdate(): Promise<UpdateCheckDto> {
     };
   }
   return commands.checkDesktopUpdate();
+}
+
+export async function installDesktopUpdate(): Promise<UpdateInstallDto_Serialize> {
+  if (!isTauriRuntime()) {
+    return {
+      installed: false,
+      version: null,
+      detail: "浏览器预览模式：请在 Tauri 桌面端内下载并安装 Minisign 签名更新。",
+    };
+  }
+  return commands.installDesktopUpdate();
 }
 
 export async function subscribeBusEvents(

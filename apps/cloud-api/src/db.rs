@@ -1,4 +1,4 @@
-//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` + `0002_beta1_beta2_admin_audit.sql` + `0003_official_templates_and_versions.sql` + `0004_order_entitlement_batches.sql` + `0005_currency_partial_refund_and_backfill.sql`.
+//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` + `0002_beta1_beta2_admin_audit.sql` + `0003_official_templates_and_versions.sql` + `0004_order_entitlement_batches.sql` + `0005_currency_partial_refund_and_backfill.sql` + `0006_legacy_order_links_currency_and_gdpr.sql`.
 
 use std::fs;
 use std::path::Path;
@@ -381,6 +381,61 @@ fn init_schema(conn: &Connection) -> Result<(), CloudError> {
     // R-10: Idempotently backfill legacy active memberships & top-up balances into order-level ledgers.
     backfill_legacy_entitlements_sqlite(conn, now)?;
 
+    // 0006 parity: Idempotently repair legacy Alipay/WeChat order currency and link legacy grants/batches to paid orders.
+    repair_legacy_currency_and_order_links_sqlite(conn)?;
+
+    Ok(())
+}
+
+/// 0006 parity: Idempotently repair legacy `alipay`/`wechat_pay` currency (`USD` -> `CNY`)
+/// and link `mgr_legacy_*` / `bat_legacy_*` rows with `order_id IS NULL` to latest unlinked paid orders.
+fn repair_legacy_currency_and_order_links_sqlite(conn: &Connection) -> Result<(), CloudError> {
+    conn.execute(
+        "UPDATE billing_orders
+         SET currency = 'CNY'
+         WHERE provider IN ('alipay', 'wechat_pay', 'wechat')
+           AND currency = 'USD'",
+        [],
+    )?;
+
+    conn.execute(
+        "UPDATE membership_grants
+         SET order_id = (
+             SELECT o.order_id
+             FROM billing_orders o
+             WHERE o.user_id = membership_grants.user_id
+               AND o.sku = 'membership_annual_15usd'
+               AND o.status IN ('paid', 'refund_pending')
+               AND NOT EXISTS (
+                   SELECT 1 FROM membership_grants g2 WHERE g2.order_id = o.order_id
+               )
+             ORDER BY COALESCE(o.paid_at, o.created_at) DESC, o.order_id DESC
+             LIMIT 1
+         )
+         WHERE grant_id LIKE 'mgr_legacy_%'
+           AND order_id IS NULL",
+        [],
+    )?;
+
+    conn.execute(
+        "UPDATE quota_topup_batches
+         SET order_id = (
+             SELECT o.order_id
+             FROM billing_orders o
+             WHERE o.user_id = quota_topup_batches.user_id
+               AND o.sku = 'relay_topup_1tb_3usd'
+               AND o.status IN ('paid', 'refund_pending')
+               AND NOT EXISTS (
+                   SELECT 1 FROM quota_topup_batches b2 WHERE b2.order_id = o.order_id
+               )
+             ORDER BY COALESCE(o.paid_at, o.created_at) DESC, o.order_id DESC
+             LIMIT 1
+         )
+         WHERE batch_id LIKE 'bat_legacy_%'
+           AND order_id IS NULL",
+        [],
+    )?;
+
     Ok(())
 }
 
@@ -425,11 +480,27 @@ fn backfill_legacy_entitlements_sqlite(
         let rem_days = ((secs + 86_399) / 86_400).max(1);
         let inc = inc_rem.max(0);
         let grant_id = format!("mgr_legacy_{user_id}");
+        let linked_order_id: Option<String> = conn
+            .query_row(
+                "SELECT o.order_id
+                 FROM billing_orders o
+                 WHERE o.user_id = ?1
+                   AND o.sku = 'membership_annual_15usd'
+                   AND o.status IN ('paid', 'refund_pending')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM membership_grants g2 WHERE g2.order_id = o.order_id
+                   )
+                 ORDER BY COALESCE(o.paid_at, o.created_at) DESC, o.order_id DESC
+                 LIMIT 1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
         conn.execute(
             "INSERT OR IGNORE INTO membership_grants
              (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at)
-             VALUES (?1, ?2, NULL, ?3, ?4, ?4, 'active', ?5, NULL)",
-            params![grant_id, user_id, rem_days, inc, now_str],
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'active', ?6, NULL)",
+            params![grant_id, user_id, linked_order_id, rem_days, inc, now_str],
         )?;
     }
 
@@ -450,11 +521,27 @@ fn backfill_legacy_entitlements_sqlite(
 
     for (user_id, topup_rem) in legacy_topups {
         let batch_id = format!("bat_legacy_{user_id}");
+        let linked_order_id: Option<String> = conn
+            .query_row(
+                "SELECT o.order_id
+                 FROM billing_orders o
+                 WHERE o.user_id = ?1
+                   AND o.sku = 'relay_topup_1tb_3usd'
+                   AND o.status IN ('paid', 'refund_pending')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM quota_topup_batches b2 WHERE b2.order_id = o.order_id
+                   )
+                 ORDER BY COALESCE(o.paid_at, o.created_at) DESC, o.order_id DESC
+                 LIMIT 1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
         conn.execute(
             "INSERT OR IGNORE INTO quota_topup_batches
              (batch_id, user_id, order_id, initial_bytes, remaining_bytes, consumed_bytes, status, created_at, revoked_at)
-             VALUES (?1, ?2, NULL, ?3, ?3, 0, 'active', ?4, NULL)",
-            params![batch_id, user_id, topup_rem, now_str],
+             VALUES (?1, ?2, ?3, ?4, ?4, 0, 'active', ?5, NULL)",
+            params![batch_id, user_id, linked_order_id, topup_rem, now_str],
         )?;
     }
 

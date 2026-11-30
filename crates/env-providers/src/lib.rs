@@ -15,6 +15,7 @@ use async_trait::async_trait;
 pub use process_mgr::{
     detect_binary_in_path, is_pid_alive, quote_executable_for_shell, quote_shell_arg,
     resolve_binary_in_dirs, rewrite_command_for_managed_runtimes, shell_command,
+    validate_declared_runtimes_satisfiable,
 };
 use process_mgr::{ProcessManager, read_pid_record, read_service_logs, resolve_workdir_in_project};
 use regex::Regex;
@@ -33,6 +34,8 @@ pub enum EnvError {
     Recipe(String),
     #[error("Execution error: {0}")]
     Exec(String),
+    #[error("Runtime missing: {0}")]
+    RuntimeMissing(String),
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -66,6 +69,8 @@ pub struct ServiceSpec {
     pub port: Option<u32>,
     #[serde(default)]
     pub runtimes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub exec_allowlist: Vec<String>,
 }
 
 fn default_workdir() -> String {
@@ -807,6 +812,7 @@ impl EnvOrchestrator {
                 optional: false,
                 port: None,
                 runtimes: BTreeMap::new(),
+                exec_allowlist: Vec::new(),
             }),
         };
         self.resolve(&spec.provider).exec(ctx, &spec, command).await
@@ -1405,10 +1411,16 @@ async fn run_compose_subcommand(
     }
 
     let Some((engine_name, bin_path)) = resolve_compose_engine(ctx) else {
-        return Ok(format!(
-            "OCI Compose `{}` 配置已就绪，但本机尚未检测到 podman 或 docker CLI",
+        if up {
+            return Err(EnvError::RuntimeMissing(format!(
+                "OCI Compose `{}` 无法启动：本机尚未检测到 podman 或 docker CLI。请先安装 Podman Desktop (https://podman-desktop.io) 或 Docker Desktop (https://www.docker.com/products/docker-desktop) 后重试。",
+                spec.id
+            )));
+        }
+        return Err(EnvError::RuntimeMissing(format!(
+            "OCI Compose `{}` 无法停止：本机尚未检测到 podman 或 docker CLI。",
             spec.id
-        ));
+        )));
     };
 
     let mut cmd = tokio::process::Command::new(&bin_path);
@@ -1598,6 +1610,7 @@ pub(crate) async fn run_shell_in_service(
     }
 
     let interpolated = interpolate_service_placeholders(command, ctx, spec);
+    validate_declared_runtimes_satisfiable(&interpolated, &effective_env, &spec.runtimes)?;
     let effective_cmd =
         rewrite_command_for_managed_runtimes(&interpolated, &effective_env, &spec.runtimes);
     let mut cmd = shell_command(&effective_cmd);
@@ -1728,6 +1741,7 @@ provider = "podman-compose"
             optional: true,
             port: None,
             runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
         };
         let health = provider.health(&ctx, &spec).await;
         assert!(health.healthy);
@@ -1785,6 +1799,7 @@ provider = "podman-compose"
             optional: false,
             port: None,
             runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
         };
         let recipe = WorkspaceRecipe {
             schema_version: "1.0".into(),
@@ -1872,6 +1887,7 @@ provider = "podman-compose"
             optional: false,
             port: None,
             runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
         };
         let ctx = EnvContext {
             project_id: "proj_caddy".into(),
@@ -1949,6 +1965,7 @@ provider = "podman-compose"
             optional: false,
             port: None,
             runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
         };
 
         let msg = provider.up(&ctx, &spec).await.unwrap();
@@ -2020,6 +2037,7 @@ prepare_cmd = "echo deps-installed"
             optional: false,
             port: None,
             runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
         };
 
         // Without a live PID record, managed local service MUST report unhealthy even if port responds!
@@ -2182,6 +2200,7 @@ echo "compose-ok"
             optional: true,
             port: Some(18332),
             runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
         };
         let recipe = WorkspaceRecipe {
             schema_version: "1.0".into(),
@@ -2298,6 +2317,7 @@ echo "compose-ok"
             optional: false,
             port: Some(8080),
             runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
         };
 
         let mut ports_a = BTreeMap::new();
@@ -2385,6 +2405,7 @@ echo "compose-ok"
             optional: false,
             port: Some(occupied_port),
             runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
         };
         let ctx = EnvContext {
             project_id: "proj_pid".into(),
@@ -2470,6 +2491,7 @@ echo "compose-ok"
             optional: false,
             port: None,
             runtimes,
+            exec_allowlist: Vec::new(),
         };
         let recipe = WorkspaceRecipe {
             schema_version: "1.0".into(),
@@ -2680,6 +2702,7 @@ echo "compose-ok"
             optional: false,
             port: None,
             runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
         };
 
         let inferred = infer_prepare_command(&ctx, &spec).unwrap().unwrap();
@@ -2687,5 +2710,85 @@ echo "compose-ok"
         assert_eq!(inferred, format!("'{}' install", expected_bin.display()));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn podman_compose_up_and_down_return_runtime_missing_when_cli_absent() {
+        let dir = temp_dir("compose-missing-cli");
+        fs::write(
+            dir.join("docker-compose.yml"),
+            "services:\n  db:\n    image: postgres:16-alpine\n",
+        )
+        .unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert("PATH".to_string(), String::new());
+        let ctx = EnvContext {
+            project_id: "proj_no_oci".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports: BTreeMap::new(),
+        };
+        let spec = ServiceSpec {
+            id: "db".into(),
+            label: "Postgres".into(),
+            provider: "podman-compose".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: Some("docker-compose.yml".into()),
+            models: vec![],
+            optional: false,
+            port: None,
+            runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
+        };
+
+        let provider = PodmanComposeProvider;
+        let up_err = provider.up(&ctx, &spec).await.unwrap_err();
+        assert!(
+            matches!(up_err, EnvError::RuntimeMissing(ref msg) if msg.contains("podman") && msg.contains("docker")),
+            "expected RuntimeMissing on up, got: {up_err:?}"
+        );
+
+        let down_err = provider.down(&ctx, &spec).await.unwrap_err();
+        assert!(
+            matches!(down_err, EnvError::RuntimeMissing(ref msg) if msg.contains("无法停止")),
+            "expected RuntimeMissing on down, got: {down_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn podman_registries_conf_parses_as_valid_toml_with_docker_and_ghcr_mirrors() {
+        let manifest = wpmmcc_runtime_mgr::load_mirrors_manifest(None).unwrap();
+        let conf = wpmmcc_runtime_mgr::render_podman_registries_conf(&manifest);
+        let parsed: toml::Value = toml::from_str(&conf).expect("registries.conf must be valid TOML");
+        let search = parsed
+            .get("unqualified-search-registries")
+            .and_then(|v| v.as_array())
+            .expect("unqualified-search-registries array");
+        assert_eq!(search.len(), 2);
+        let registries = parsed
+            .get("registry")
+            .and_then(|v| v.as_array())
+            .expect("[[registry]] entries");
+        assert_eq!(registries.len(), 2);
+        assert_eq!(registries[0]["prefix"].as_str(), Some("docker.io"));
+        assert_eq!(registries[1]["prefix"].as_str(), Some("ghcr.io"));
+        for reg in registries {
+            let mirrors = reg
+                .get("mirror")
+                .and_then(|v| v.as_array())
+                .expect("[[registry.mirror]] entries");
+            let locs: Vec<&str> = mirrors
+                .iter()
+                .filter_map(|m| m.get("location").and_then(|v| v.as_str()))
+                .collect();
+            assert!(locs.contains(&"docker.m.daocloud.io"));
+            assert!(locs.contains(&"mirror.ccs.tencentyun.com"));
+        }
     }
 }

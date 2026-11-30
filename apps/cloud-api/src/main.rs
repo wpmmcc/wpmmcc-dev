@@ -43,7 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = CloudCli::parse();
 
     let db = CloudDb::open(&cli.data_dir.join("cloud.sqlite"))?;
-    let mut state = CloudState::new(
+    let state = CloudState::new(
         db,
         cli.data_dir.join("storage"),
         cli.billing_hmac_secret,
@@ -51,6 +51,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.cdn_hmac_secret,
         cli.admin_secret,
     )?;
+
+    state
+        .validate_production_readiness(&cli.listen)
+        .map_err(|e| format!("cloud-api production readiness check failed: {e}"))?;
+
+    let mut state = state;
 
     if let Some(ref db_url) = cli.database_url
         && !db_url.trim().is_empty()

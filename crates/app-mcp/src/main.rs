@@ -86,10 +86,11 @@ pub struct SubmitTestingParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ManageIssuesParams {
-    /// Allowed actions: "list", "create", or "resolve" (verify/close is L3 human-only).
+    /// Allowed actions: "list", "create", "claim", or "resolve" (verify/close is L3 human-only).
     pub action: String,
     pub status: Option<IssueStatus>,
     pub issue_id: Option<String>,
+    pub agent_id: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
     pub fix_summary_plain: Option<String>,
@@ -232,7 +233,7 @@ impl WpmmccMcpServer {
         .await
     }
 
-    #[tool(description = "7. List, create, or resolve issues (human retest verification remains L3 UI-only).")]
+    #[tool(description = "7. List, create, claim, or resolve issues (human retest verification remains L3 UI-only).")]
     async fn manage_issues(&self, Parameters(p): Parameters<ManageIssuesParams>) -> String {
         match p.action.as_str() {
             "list" => self.dispatch_json(CommandRequest::IssueList { status: p.status }).await,
@@ -240,6 +241,13 @@ impl WpmmccMcpServer {
                 self.dispatch_json(CommandRequest::IssueCreate {
                     title: p.title.unwrap_or_else(|| "未命名问题".to_string()),
                     description: p.description.unwrap_or_default(),
+                })
+                .await
+            }
+            "claim" => {
+                self.dispatch_json(CommandRequest::IssueClaim {
+                    issue_id: p.issue_id.unwrap_or_default(),
+                    agent_id: p.agent_id,
                 })
                 .await
             }
@@ -253,7 +261,7 @@ impl WpmmccMcpServer {
             }
             other => serde_json::json!({
                 "ok": false,
-                "error": format!("Unsupported manage_issues action '{other}'. Allowed: list, create, resolve.")
+                "error": format!("Unsupported manage_issues action '{other}'. Allowed: list, create, claim, resolve.")
             })
             .to_string(),
         }
@@ -409,5 +417,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_manage_issues_supports_claim_action_and_enforces_lock() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-mcp-claim-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        fs::create_dir_all(&home).unwrap();
+        let profile = ProfileConfig::resolve_with_home(&home, Some("mcp-claim"));
+        let bus = CommandBus::new(profile);
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "MCP Claim Demo".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                },
+            )
+            .await;
+        assert!(init.ok);
+
+        let server = WpmmccMcpServer::new(bus, proj);
+        let created_raw = server
+            .manage_issues(Parameters(ManageIssuesParams {
+                action: "create".into(),
+                status: None,
+                issue_id: None,
+                agent_id: None,
+                title: Some("Broken build".into()),
+                description: Some("Fix cargo build".into()),
+                fix_summary_plain: None,
+                knowledge_note: None,
+            }))
+            .await;
+        let created: serde_json::Value = serde_json::from_str(&created_raw).unwrap();
+        assert_eq!(created["ok"], true);
+        let issue_id = created["data"]["issue_id"].as_str().unwrap().to_string();
+
+        let claim1_raw = server
+            .manage_issues(Parameters(ManageIssuesParams {
+                action: "claim".into(),
+                status: None,
+                issue_id: Some(issue_id.clone()),
+                agent_id: Some("agent-alpha".into()),
+                title: None,
+                description: None,
+                fix_summary_plain: None,
+                knowledge_note: None,
+            }))
+            .await;
+        let claim1: serde_json::Value = serde_json::from_str(&claim1_raw).unwrap();
+        assert_eq!(claim1["ok"], true);
+        assert_eq!(claim1["data"]["status"], "in_progress");
+        assert_eq!(claim1["data"]["claimed_by"], "agent-alpha");
+
+        let claim2_raw = server
+            .manage_issues(Parameters(ManageIssuesParams {
+                action: "claim".into(),
+                status: None,
+                issue_id: Some(issue_id),
+                agent_id: Some("agent-beta".into()),
+                title: None,
+                description: None,
+                fix_summary_plain: None,
+                knowledge_note: None,
+            }))
+            .await;
+        let claim2: serde_json::Value = serde_json::from_str(&claim2_raw).unwrap();
+        assert_eq!(claim2["ok"], false);
+        assert_eq!(claim2["error"]["code"], "INVALID_PARAMS");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

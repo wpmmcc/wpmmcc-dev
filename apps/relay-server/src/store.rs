@@ -524,14 +524,42 @@ impl RelayStore {
             .map_err(|e| RelayError::Internal(e.to_string()))?
             .max(0) as u64;
 
-        let effective_used = settled_bytes
+        let baseline_used = settled_bytes
             .max(cloud_synced_used_bytes)
-            .saturating_add(unsettled);
+            .max(issued_used_bytes);
+        let effective_used = baseline_used.saturating_add(unsettled);
         let ticket_ceiling = issued_used_bytes.saturating_add(ticket_remaining);
         if effective_used.saturating_add(bytes) > ticket_ceiling {
             return Err(RelayError::QuotaExhausted(
                 "本次中转流量超出当前账号可用中转配额上限（含已结算与待结算用量）".to_string(),
             ));
+        }
+
+        // R-04: Seed/advance durable user ledger from signed `issued_used_bytes` inside the same
+        // transaction so a fresh Relay DB cannot allow multi-ticket over-quota before OR after outbox flush.
+        // Only advance `settled_bytes` when `unsettled == 0` so in-flight outbox rows are never double-folded.
+        let initial_settled = if unsettled == 0 {
+            settled_bytes.max(issued_used_bytes)
+        } else {
+            settled_bytes
+        };
+        let next_cloud_synced = cloud_synced_used_bytes.max(issued_used_bytes);
+        if initial_settled > 0 || next_cloud_synced > 0 {
+            tx.execute(
+                "INSERT INTO relay_user_ledger (user_id, settled_bytes, cloud_synced_used_bytes, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(user_id) DO UPDATE SET
+                   settled_bytes = MAX(relay_user_ledger.settled_bytes, excluded.settled_bytes),
+                   cloud_synced_used_bytes = MAX(relay_user_ledger.cloud_synced_used_bytes, excluded.cloud_synced_used_bytes),
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    user_id,
+                    initial_settled as i64,
+                    next_cloud_synced as i64,
+                    now_ms
+                ],
+            )
+            .map_err(|e| RelayError::Internal(e.to_string()))?;
         }
 
         if bytes > 0 {
@@ -890,4 +918,101 @@ fn init_schema(conn: &Connection) -> Result<(), RelayError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r04_fresh_relay_blocks_multi_ticket_over_quota_before_and_after_outbox_flush() {
+        let store = RelayStore::open_in_memory().unwrap();
+        let issued_used_bytes: u64 = 1_099_511_625_728;
+        let remaining: u64 = 2048;
+        let exp: i64 = 2_000_000_000;
+        let now_ms: i64 = 1_700_000_000_000;
+
+        // Ticket A uploads 2000B on a brand-new Relay DB -> OK
+        store
+            .charge_ticket_and_insert_outbox(
+                "ev_a_1",
+                "tkt_a",
+                "usr_fresh_r04",
+                "shr_1",
+                2000,
+                remaining,
+                issued_used_bytes,
+                exp,
+                now_ms,
+            )
+            .expect("Ticket A 2000B within 2048B remaining must succeed");
+
+        // Ticket B (same issued_used_bytes + remaining) attempts 2000B BEFORE outbox flush -> QuotaExhausted!
+        let err_before = store.charge_ticket_and_insert_outbox(
+            "ev_b_before",
+            "tkt_b",
+            "usr_fresh_r04",
+            "shr_1",
+            2000,
+            remaining,
+            issued_used_bytes,
+            exp,
+            now_ms + 1,
+        );
+        assert!(
+            matches!(err_before, Err(RelayError::QuotaExhausted(_))),
+            "Ticket B 2000B before outbox flush must be rejected, got: {err_before:?}"
+        );
+
+        // Flush outbox (without cloud balance map, simulating delete_usage_outbox_events)
+        let deleted = store
+            .delete_usage_outbox_events(&["ev_a_1".to_string()])
+            .unwrap();
+        assert_eq!(deleted, 1);
+
+        // Ticket B attempts 2000B AFTER outbox flush -> STILL QuotaExhausted!
+        let err_after = store.charge_ticket_and_insert_outbox(
+            "ev_b_after",
+            "tkt_b",
+            "usr_fresh_r04",
+            "shr_1",
+            2000,
+            remaining,
+            issued_used_bytes,
+            exp,
+            now_ms + 2,
+        );
+        assert!(
+            matches!(err_after, Err(RelayError::QuotaExhausted(_))),
+            "Ticket B 2000B after outbox flush must be rejected, got: {err_after:?}"
+        );
+
+        // Exact remaining 48B on Ticket B succeeds, and next 1B fails!
+        store
+            .charge_ticket_and_insert_outbox(
+                "ev_b_exact",
+                "tkt_b",
+                "usr_fresh_r04",
+                "shr_1",
+                48,
+                remaining,
+                issued_used_bytes,
+                exp,
+                now_ms + 3,
+            )
+            .expect("exact remaining 48B must succeed");
+
+        let err_extra = store.charge_ticket_and_insert_outbox(
+            "ev_b_over1",
+            "tkt_b",
+            "usr_fresh_r04",
+            "shr_1",
+            1,
+            remaining,
+            issued_used_bytes,
+            exp,
+            now_ms + 4,
+        );
+        assert!(matches!(err_extra, Err(RelayError::QuotaExhausted(_))));
+    }
 }

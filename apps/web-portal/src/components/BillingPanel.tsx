@@ -32,6 +32,7 @@ const PROVIDERS: Array<{ id: PaymentProvider; label: string; desc: string }> = [
   { id: "stripe", label: "Stripe", desc: "国际信用卡 / Apple Pay" },
   { id: "alipay", label: "支付宝 Alipay", desc: "扫码 / 网页收银台" },
   { id: "wechat_pay", label: "微信支付 WeChat Pay", desc: "Native 二维码支付" },
+  { id: "sandbox", label: "本地沙箱 / 演示通道", desc: "本地开发与 E2E 联调（不走真实收银台）" },
 ];
 
 function skuTitle(sku: string): string {
@@ -49,6 +50,8 @@ function providerLabel(provider?: string | null): string {
     case "wechat_pay":
     case "wechat":
       return "微信支付";
+    case "sandbox":
+      return "本地沙箱 / 演示通道";
     default:
       return provider || "多通道网关";
   }
@@ -160,7 +163,15 @@ export default function BillingPanel({
       );
       await loadOrders(token);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "创建订单失败", "error");
+      const msg = err instanceof Error ? err.message : "创建订单失败";
+      if (msg.includes("尚未配置") || msg.includes("BAD_GATEWAY") || msg.includes("HTTP 502")) {
+        onNotify(
+          `${msg}（如需本地开发联调，可切换至「本地沙箱 / 演示通道」）`,
+          "error"
+        );
+      } else {
+        onNotify(msg, "error");
+      }
     } finally {
       setBusySku(null);
     }

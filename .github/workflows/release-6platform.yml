@@ -78,7 +78,7 @@ jobs:
 
       - name: Install frontend deps & build bundle
         run: |
-          pnpm install --frozen-lockfile || pnpm install
+          pnpm install --frozen-lockfile
           pnpm build
 
       - name: Build CLI, MCP, Desktop & Cloud API release binaries

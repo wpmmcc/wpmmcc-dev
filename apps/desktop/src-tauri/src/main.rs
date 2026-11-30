@@ -12,7 +12,10 @@ fn main() {
     let profile = parse_arg_value(&args, "--profile");
     let smoke_test = args.iter().any(|a| a == "--smoke-test");
     let ui_bridge = parse_arg_value(&args, "--ui-bridge");
+    #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
     let ui_e2e = parse_arg_value(&args, "--ui-e2e");
+    #[cfg(not(any(test, debug_assertions, feature = "ui-e2e")))]
+    let ui_e2e: Option<String> = None;
 
     if smoke_test {
         let code = wpmmcc_desktop_lib::run_smoke_test(profile.as_deref());

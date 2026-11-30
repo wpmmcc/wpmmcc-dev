@@ -32,6 +32,7 @@ Environment variables:
                   If omitted, an ephemeral Docker postgres:16-alpine container is used.
   POSTGRES_IMAGE  Docker image when DATABASE_URL is omitted (default: postgres:16-alpine)
   KEEP_DRILL_DB   Set to 1 to skip dropping DRILL_DB_NAME when using DATABASE_URL
+  MIN_USERS       Minimum expected row count in 'users' table (default: 0)
 EOF
 }
 
@@ -46,6 +47,7 @@ DRILL_DB_NAME="${DRILL_DB_NAME:-wpmmcc_restore_drill}"
 DATABASE_URL="${DATABASE_URL:-}"
 POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:16-alpine}"
 KEEP_DRILL_DB="${KEEP_DRILL_DB:-0}"
+MIN_USERS="${MIN_USERS:-0}"
 
 if [[ -z "$BACKUP_FILE" ]]; then
   echo "ERROR: BACKUP_FILE (.sql.gz) is required." >&2
@@ -69,6 +71,11 @@ fi
 
 if ! [[ "$DRILL_DB_NAME" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
   echo "ERROR: invalid DRILL_DB_NAME '$DRILL_DB_NAME' (must be a valid SQL identifier)." >&2
+  exit 1
+fi
+
+if ! [[ "$MIN_USERS" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: invalid MIN_USERS '$MIN_USERS' (must be a non-negative integer)." >&2
   exit 1
 fi
 
@@ -164,6 +171,64 @@ assert_tables_exist() {
   fi
 }
 
+assert_row_and_fk_integrity() {
+  local query_runner="$1"
+
+  # 1. If schema_migrations table exists, assert at least 6 migrations (0001..0006) are recorded
+  local has_mig_tbl
+  has_mig_tbl="$("$query_runner" "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'schema_migrations';" | tr -d '[:space:]')"
+  if [[ "$has_mig_tbl" == "1" ]]; then
+    local mig_count
+    mig_count="$("$query_runner" "SELECT COUNT(*) FROM schema_migrations;" | tr -d '[:space:]')"
+    if ! [[ "$mig_count" =~ ^[0-9]+$ ]] || (( mig_count < 6 )); then
+      echo "ERROR: schema_migrations has ${mig_count} applied migrations in '$DRILL_DB_NAME' (expected >= 6 for 0001..0006)" >&2
+      exit 1
+    fi
+    echo "  [OK] schema_migrations count=${mig_count} (>= 6)"
+  fi
+
+  # 2. Row counts across core business & audit tables + optional MIN_USERS guard
+  local count_tables=(
+    users
+    billing_orders
+    membership_grants
+    quota_topup_batches
+    templates
+    shared_projects
+    admin_audit_logs
+  )
+  local users_count=0
+  for tbl in "${count_tables[@]}"; do
+    local cnt
+    cnt="$("$query_runner" "SELECT COUNT(*) FROM ${tbl};" | tr -d '[:space:]')"
+    if ! [[ "$cnt" =~ ^[0-9]+$ ]]; then
+      echo "ERROR: failed to read row count for table '${tbl}' in '$DRILL_DB_NAME' (got '${cnt}')" >&2
+      exit 1
+    fi
+    echo "  [ROW_COUNT] ${tbl}=${cnt}"
+    if [[ "$tbl" == "users" ]]; then
+      users_count="$cnt"
+    fi
+  done
+
+  if (( users_count < MIN_USERS )); then
+    echo "ERROR: restored 'users' row count (${users_count}) is below MIN_USERS (${MIN_USERS})" >&2
+    exit 1
+  fi
+
+  # 3. Referential integrity (zero orphaned billing/entitlement rows referencing missing users)
+  local orphan_orders orphan_grants orphan_batches
+  orphan_orders="$("$query_runner" "SELECT COUNT(*) FROM billing_orders o LEFT JOIN users u ON o.user_id = u.id WHERE u.id IS NULL;" | tr -d '[:space:]')"
+  orphan_grants="$("$query_runner" "SELECT COUNT(*) FROM membership_grants g LEFT JOIN users u ON g.user_id = u.id WHERE u.id IS NULL;" | tr -d '[:space:]')"
+  orphan_batches="$("$query_runner" "SELECT COUNT(*) FROM quota_topup_batches b LEFT JOIN users u ON b.user_id = u.id WHERE u.id IS NULL;" | tr -d '[:space:]')"
+
+  if [[ "$orphan_orders" != "0" || "$orphan_grants" != "0" || "$orphan_batches" != "0" ]]; then
+    echo "ERROR: orphaned rows detected in '$DRILL_DB_NAME' (billing_orders=${orphan_orders}, membership_grants=${orphan_grants}, quota_topup_batches=${orphan_batches})" >&2
+    exit 1
+  fi
+  echo "  [OK] FK integrity verified (orphaned billing_orders=0, membership_grants=0, quota_topup_batches=0, users=${users_count} >= MIN_USERS=${MIN_USERS})"
+}
+
 if [[ -n "$DATABASE_URL" ]]; then
   if ! command -v python3 >/dev/null 2>&1; then
     echo "ERROR: 'python3' is required to rewrite DATABASE_URL for DRILL_DB_NAME." >&2
@@ -213,6 +278,7 @@ if [[ -n "$DATABASE_URL" ]]; then
     run_psql "$drill_url" -t -A -v ON_ERROR_STOP=1 -c "$1" </dev/null
   }
   assert_tables_exist run_drill_sql
+  assert_row_and_fk_integrity run_drill_sql
 else
   if ! command -v docker >/dev/null 2>&1; then
     echo "ERROR: neither DATABASE_URL (with psql) nor docker is available for restore drill." >&2
@@ -253,6 +319,7 @@ else
     docker exec "$container_id" psql -U postgres -d "$DRILL_DB_NAME" -t -A -v ON_ERROR_STOP=1 -c "$1"
   }
   assert_tables_exist run_docker_sql
+  assert_row_and_fk_integrity run_docker_sql
 fi
 
 echo "RESTORE_DRILL_OK"

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use tokio::net::TcpListener;
-use wpmmcc_relay_server::{RelayState, build_router};
+use wpmmcc_relay_server::{RelayState, build_router, validate_relay_production_readiness};
 
 #[derive(Parser)]
 #[command(name = "wpmmcc-relay-server", version)]
@@ -53,6 +53,9 @@ async fn shutdown_signal() {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_env_filter("info").init();
     let cli = RelayCli::parse();
+
+    validate_relay_production_readiness(&cli.listen, &cli.internal_hmac_secret)
+        .map_err(|e| format!("relay production readiness check failed: {e}"))?;
 
     let state = RelayState::new_with_data_dir(
         cli.cloud_pub_b64,

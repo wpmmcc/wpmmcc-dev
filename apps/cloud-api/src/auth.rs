@@ -70,6 +70,13 @@ pub struct PasswordResetConfirmReq {
     pub new_password: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DeleteAccountReq {
+    pub password: String,
+    #[serde(default)]
+    pub confirm: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionInfo {
     pub device_id: String,
@@ -149,6 +156,12 @@ pub async fn register(
         tx.commit()?;
     }
 
+    tracing::info!(
+        user_id = %user_id,
+        device_id = %device_id,
+        "auth.register.succeeded"
+    );
+
     Ok(Json(AuthTokenResp {
         ok: true,
         user_id,
@@ -176,15 +189,23 @@ pub async fn login(
 
     let user_id = if let Some(pg) = &state.pg_store {
         let Some((uid, stored_hash, status)) = pg.get_user_for_login(&email).await? else {
+            tracing::warn!("auth.login.failed_unknown_email");
             return Err(CloudError::Unauthorized("邮箱或密码错误".to_string()));
         };
         if status == "system" {
+            tracing::warn!(user_id = %uid, "auth.login.rejected_system_account");
             return Err(CloudError::Unauthorized("系统保留账号禁止登录".to_string()));
         }
+        if status == "deleted" {
+            tracing::warn!(user_id = %uid, "auth.login.rejected_deleted_account");
+            return Err(CloudError::Unauthorized("账号已注销".to_string()));
+        }
         if !verify_password(&req.password, &stored_hash) {
+            tracing::warn!(user_id = %uid, "auth.login.failed_bad_password");
             return Err(CloudError::Unauthorized("邮箱或密码错误".to_string()));
         }
         if status == "banned" {
+            tracing::warn!(user_id = %uid, "auth.login.rejected_banned_account");
             return Err(CloudError::ForbiddenQuota(
                 "账号已被管理员封禁".to_string(),
             ));
@@ -201,16 +222,26 @@ pub async fn login(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
-            .ok_or_else(|| CloudError::Unauthorized("邮箱或密码错误".to_string()))?
+            .ok_or_else(|| {
+                tracing::warn!("auth.login.failed_unknown_email");
+                CloudError::Unauthorized("邮箱或密码错误".to_string())
+            })?
         };
 
         if status == "system" {
+            tracing::warn!(user_id = %user_id, "auth.login.rejected_system_account");
             return Err(CloudError::Unauthorized("系统保留账号禁止登录".to_string()));
         }
+        if status == "deleted" {
+            tracing::warn!(user_id = %user_id, "auth.login.rejected_deleted_account");
+            return Err(CloudError::Unauthorized("账号已注销".to_string()));
+        }
         if !verify_password(&req.password, &stored_hash) {
+            tracing::warn!(user_id = %user_id, "auth.login.failed_bad_password");
             return Err(CloudError::Unauthorized("邮箱或密码错误".to_string()));
         }
         if status == "banned" {
+            tracing::warn!(user_id = %user_id, "auth.login.rejected_banned_account");
             return Err(CloudError::ForbiddenQuota(
                 "账号已被管理员封禁".to_string(),
             ));
@@ -245,6 +276,12 @@ pub async fn login(
         tx.commit()?;
         user_id
     };
+
+    tracing::info!(
+        user_id = %user_id,
+        device_id = %device_id,
+        "auth.login.succeeded"
+    );
 
     Ok(Json(AuthTokenResp {
         ok: true,
@@ -328,6 +365,15 @@ pub async fn request_email_verify(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, CloudError> {
     let authed = authenticate_required(&state, &headers).await?;
+    if !state.should_expose_dev_tokens() && !state.has_mail_delivery() {
+        tracing::warn!(
+            user_id = %authed.user_id,
+            "auth.email_verify.rejected_no_mail_delivery"
+        );
+        return Err(CloudError::ServiceUnavailable(
+            "邮件投递服务尚未配置，当前无法发送验证或重置邮件".to_string(),
+        ));
+    }
     let verify_token = format!("emv_{}", Uuid::new_v4().simple());
     let now = Utc::now();
     let now_str = now.to_rfc3339();
@@ -432,6 +478,12 @@ pub async fn password_reset_request(
     Json(req): Json<PasswordResetRequestReq>,
 ) -> Result<impl IntoResponse, CloudError> {
     let email = normalize_email(&req.email)?;
+    if !state.should_expose_dev_tokens() && !state.has_mail_delivery() {
+        tracing::warn!("auth.password_reset.rejected_no_mail_delivery");
+        return Err(CloudError::ServiceUnavailable(
+            "邮件投递服务尚未配置，当前无法发送验证或重置邮件".to_string(),
+        ));
+    }
     let now = Utc::now();
     let now_str = now.to_rfc3339();
     let exp_str = (now + Duration::hours(1)).to_rfc3339();
@@ -458,6 +510,9 @@ pub async fn password_reset_request(
     };
     if status == "system" {
         return Err(CloudError::Unauthorized("系统保留账号禁止登录".to_string()));
+    }
+    if status == "deleted" {
+        return Err(CloudError::Unauthorized("账号已注销".to_string()));
     }
     if status == "banned" {
         return Err(CloudError::ForbiddenQuota(
@@ -488,6 +543,12 @@ pub async fn password_reset_request(
         "password_reset",
     )
     .await?;
+
+    tracing::info!(
+        user_id = %user_id,
+        mail_configured = state.has_mail_delivery(),
+        "auth.password_reset.requested"
+    );
 
     let exposed_token = if state.should_expose_dev_tokens() {
         Some(reset_token)
@@ -603,6 +664,8 @@ pub async fn password_reset_confirm(
         tx.commit()?;
     }
 
+    tracing::info!("auth.password_reset.confirmed");
+
     Ok(Json(serde_json::json!({
         "ok": true,
         "message": "密码已重置，请使用新密码重新登录"
@@ -682,6 +745,330 @@ pub async fn revoke_session(
     })))
 }
 
+/// P0 #12 GDPR/PIPL: Export all personal account data belonging to the authenticated user.
+pub async fn export_account(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = authenticate_required(&state, &headers).await?;
+    let exported_at = Utc::now().to_rfc3339();
+
+    let payload = if let Some(pg) = &state.pg_store {
+        pg.export_user_account(&authed.user_id, &exported_at).await?
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+
+        let profile: serde_json::Value = conn.query_row(
+            "SELECT id, email, email_verified, status, role, created_at FROM users WHERE id = ?1",
+            params![authed.user_id],
+            |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "email": r.get::<_, String>(1)?,
+                    "email_verified": r.get::<_, i64>(2)? != 0,
+                    "status": r.get::<_, String>(3)?,
+                    "role": r.get::<_, String>(4)?,
+                    "created_at": r.get::<_, String>(5)?,
+                }))
+            },
+        )?;
+
+        let mut sess_stmt = conn.prepare(
+            "SELECT device_id, created_at, expires_at
+             FROM sessions
+             WHERE user_id = ?1
+             ORDER BY created_at DESC",
+        )?;
+        let sessions: Vec<serde_json::Value> = sess_stmt
+            .query_map(params![authed.user_id], |r| {
+                Ok(serde_json::json!({
+                    "device_id": r.get::<_, String>(0)?,
+                    "created_at": r.get::<_, String>(1)?,
+                    "expires_at": r.get::<_, String>(2)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let membership: Option<serde_json::Value> = conn
+            .query_row(
+                "SELECT status, expires_at, updated_at FROM memberships WHERE user_id = ?1",
+                params![authed.user_id],
+                |r| {
+                    Ok(serde_json::json!({
+                        "status": r.get::<_, String>(0)?,
+                        "expires_at": r.get::<_, String>(1)?,
+                        "updated_at": r.get::<_, String>(2)?,
+                    }))
+                },
+            )
+            .optional()?;
+
+        let mut grant_stmt = conn.prepare(
+            "SELECT grant_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at
+             FROM membership_grants
+             WHERE user_id = ?1
+             ORDER BY granted_at DESC",
+        )?;
+        let membership_grants: Vec<serde_json::Value> = grant_stmt
+            .query_map(params![authed.user_id], |r| {
+                Ok(serde_json::json!({
+                    "grant_id": r.get::<_, String>(0)?,
+                    "order_id": r.get::<_, Option<String>>(1)?,
+                    "days": r.get::<_, i64>(2)?,
+                    "included_bytes": r.get::<_, i64>(3)?,
+                    "included_remaining_bytes": r.get::<_, i64>(4)?,
+                    "status": r.get::<_, String>(5)?,
+                    "granted_at": r.get::<_, String>(6)?,
+                    "revoked_at": r.get::<_, Option<String>>(7)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let relay_quota: Option<serde_json::Value> = conn
+            .query_row(
+                "SELECT included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at
+                 FROM relay_quotas WHERE user_id = ?1",
+                params![authed.user_id],
+                |r| {
+                    Ok(serde_json::json!({
+                        "included_remaining_bytes": r.get::<_, i64>(0)?,
+                        "topup_remaining_bytes": r.get::<_, i64>(1)?,
+                        "total_used_bytes": r.get::<_, i64>(2)?,
+                        "updated_at": r.get::<_, String>(3)?,
+                    }))
+                },
+            )
+            .optional()?;
+
+        let mut batch_stmt = conn.prepare(
+            "SELECT batch_id, order_id, initial_bytes, remaining_bytes, consumed_bytes, status, created_at, revoked_at
+             FROM quota_topup_batches
+             WHERE user_id = ?1
+             ORDER BY created_at DESC",
+        )?;
+        let topup_batches: Vec<serde_json::Value> = batch_stmt
+            .query_map(params![authed.user_id], |r| {
+                Ok(serde_json::json!({
+                    "batch_id": r.get::<_, String>(0)?,
+                    "order_id": r.get::<_, Option<String>>(1)?,
+                    "initial_bytes": r.get::<_, i64>(2)?,
+                    "remaining_bytes": r.get::<_, i64>(3)?,
+                    "consumed_bytes": r.get::<_, i64>(4)?,
+                    "status": r.get::<_, String>(5)?,
+                    "created_at": r.get::<_, String>(6)?,
+                    "revoked_at": r.get::<_, Option<String>>(7)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut ord_stmt = conn.prepare(
+            "SELECT order_id, sku, amount_cents, currency, refunded_amount_cents, status, provider,
+                    created_at, paid_at, refunded_at, provider_trade_no, refund_channel_status
+             FROM billing_orders
+             WHERE user_id = ?1
+             ORDER BY created_at DESC",
+        )?;
+        let billing_orders: Vec<serde_json::Value> = ord_stmt
+            .query_map(params![authed.user_id], |r| {
+                Ok(serde_json::json!({
+                    "order_id": r.get::<_, String>(0)?,
+                    "sku": r.get::<_, String>(1)?,
+                    "amount_cents": r.get::<_, i64>(2)?,
+                    "currency": r.get::<_, String>(3)?,
+                    "refunded_amount_cents": r.get::<_, i64>(4)?,
+                    "status": r.get::<_, String>(5)?,
+                    "provider": r.get::<_, String>(6)?,
+                    "created_at": r.get::<_, String>(7)?,
+                    "paid_at": r.get::<_, Option<String>>(8)?,
+                    "refunded_at": r.get::<_, Option<String>>(9)?,
+                    "provider_trade_no": r.get::<_, Option<String>>(10)?,
+                    "refund_channel_status": r.get::<_, Option<String>>(11)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut tpl_stmt = conn.prepare(
+            "SELECT id, slug, name, profile, visibility, latest_version, status, created_at
+             FROM templates
+             WHERE owner_user_id = ?1
+             ORDER BY created_at DESC",
+        )?;
+        let owned_templates: Vec<serde_json::Value> = tpl_stmt
+            .query_map(params![authed.user_id], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "slug": r.get::<_, String>(1)?,
+                    "name": r.get::<_, String>(2)?,
+                    "profile": r.get::<_, String>(3)?,
+                    "visibility": r.get::<_, String>(4)?,
+                    "latest_version": r.get::<_, String>(5)?,
+                    "status": r.get::<_, String>(6)?,
+                    "created_at": r.get::<_, String>(7)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut proj_stmt = conn.prepare(
+            "SELECT sp.id, sp.name, sp.owner_user_id, spm.role, spm.node_id, spm.last_seen_at
+             FROM shared_project_members spm
+             JOIN shared_projects sp ON sp.id = spm.shared_project_id
+             WHERE spm.user_id = ?1
+             ORDER BY sp.created_at DESC",
+        )?;
+        let shared_projects: Vec<serde_json::Value> = proj_stmt
+            .query_map(params![authed.user_id], |r| {
+                Ok(serde_json::json!({
+                    "shared_project_id": r.get::<_, String>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "owner_user_id": r.get::<_, String>(2)?,
+                    "role": r.get::<_, String>(3)?,
+                    "node_id": r.get::<_, String>(4)?,
+                    "last_seen_at": r.get::<_, Option<String>>(5)?,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        serde_json::json!({
+            "ok": true,
+            "exported_at": exported_at,
+            "profile": profile,
+            "sessions": sessions,
+            "membership": membership,
+            "membership_grants": membership_grants,
+            "relay_quota": relay_quota,
+            "topup_batches": topup_batches,
+            "billing_orders": billing_orders,
+            "owned_templates": owned_templates,
+            "shared_projects": shared_projects
+        })
+    };
+
+    tracing::info!(user_id = %authed.user_id, "account.exported");
+    Ok(Json(payload))
+}
+
+/// P0 #12 GDPR/PIPL: Verify password, revoke sessions, anonymize user record & revoke entitlements.
+pub async fn delete_account(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<DeleteAccountReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = authenticate_required(&state, &headers).await?;
+    let anon_email = format!("deleted_{}@deleted.invalid", authed.user_id);
+    let now_str = Utc::now().to_rfc3339();
+    let confirm_note = req.confirm.clone();
+
+    if let Some(pg) = &state.pg_store {
+        let stored_hash = pg
+            .get_user_password_hash(&authed.user_id)
+            .await?
+            .ok_or_else(|| CloudError::NotFound("用户不存在".to_string()))?;
+        if !verify_password(&req.password, &stored_hash) {
+            tracing::warn!(user_id = %authed.user_id, "account.delete.rejected_bad_password");
+            return Err(CloudError::Unauthorized("当前密码验证失败".to_string()));
+        }
+        pg.delete_user_account(&authed.user_id, &anon_email, confirm_note.as_deref())
+            .await?;
+    } else {
+        let stored_hash: String = {
+            let conn = state.db.conn.lock().expect("db lock");
+            conn.query_row(
+                "SELECT password_hash FROM users WHERE id = ?1",
+                params![authed.user_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| CloudError::NotFound("用户不存在".to_string()))?
+        };
+        if !verify_password(&req.password, &stored_hash) {
+            tracing::warn!(user_id = %authed.user_id, "account.delete.rejected_bad_password");
+            return Err(CloudError::Unauthorized("当前密码验证失败".to_string()));
+        }
+
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM sessions WHERE user_id = ?1", params![authed.user_id])?;
+        tx.execute(
+            "DELETE FROM email_verifications WHERE user_id = ?1",
+            params![authed.user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM password_resets WHERE user_id = ?1",
+            params![authed.user_id],
+        )?;
+        tx.execute(
+            "UPDATE users
+             SET email = ?2,
+                 password_hash = '!ACCOUNT_DELETED!',
+                 email_verified = 0,
+                 status = 'deleted'
+             WHERE id = ?1",
+            params![authed.user_id, anon_email],
+        )?;
+        tx.execute(
+            "UPDATE memberships
+             SET status = 'expired', expires_at = ?2, updated_at = ?2
+             WHERE user_id = ?1",
+            params![authed.user_id, now_str],
+        )?;
+        tx.execute(
+            "UPDATE membership_grants
+             SET status = 'revoked', included_remaining_bytes = 0, revoked_at = ?2
+             WHERE user_id = ?1 AND status = 'active'",
+            params![authed.user_id, now_str],
+        )?;
+        tx.execute(
+            "UPDATE quota_topup_batches
+             SET status = 'revoked', remaining_bytes = 0, revoked_at = ?2
+             WHERE user_id = ?1 AND status = 'active'",
+            params![authed.user_id, now_str],
+        )?;
+        tx.execute(
+            "UPDATE relay_quotas
+             SET included_remaining_bytes = 0, topup_remaining_bytes = 0, updated_at = ?2
+             WHERE user_id = ?1",
+            params![authed.user_id, now_str],
+        )?;
+        tx.execute(
+            "UPDATE shared_projects
+             SET key_epoch = key_epoch + 1
+             WHERE id IN (
+                 SELECT shared_project_id FROM shared_project_members
+                 WHERE user_id = ?1 AND role != 'owner'
+             )",
+            params![authed.user_id],
+        )?;
+        tx.execute(
+            "DELETE FROM shared_project_members WHERE user_id = ?1 AND role != 'owner'",
+            params![authed.user_id],
+        )?;
+        tx.execute(
+            "UPDATE templates
+             SET status = 'suspended', review_status = 'suspended'
+             WHERE owner_user_id = ?1 AND status != 'deleted'",
+            params![authed.user_id],
+        )?;
+        crate::admin::insert_sqlite_audit_log(
+            &tx,
+            &authed.user_id,
+            "account.delete",
+            &authed.user_id,
+            &serde_json::json!({
+                "anonymized_email": anon_email,
+                "confirm": confirm_note
+            }),
+        )?;
+        tx.commit()?;
+    }
+
+    tracing::info!(user_id = %authed.user_id, "account.deleted");
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "deleted": true,
+        "user_id": authed.user_id
+    })))
+}
+
 pub async fn authenticate_optional(
     state: &CloudState,
     headers: &HeaderMap,
@@ -717,6 +1104,9 @@ pub async fn authenticate_optional(
     if let Some(ref user) = found {
         if user.status == "system" {
             return Err(CloudError::Unauthorized("系统保留账号禁止登录".to_string()));
+        }
+        if user.status == "deleted" {
+            return Err(CloudError::Unauthorized("账号已注销".to_string()));
         }
         if user.status == "banned" {
             return Err(CloudError::ForbiddenQuota(

@@ -20,6 +20,7 @@ export const commands = {
 	getServicePreviewTelemetry: (serviceId: string, options?: InvokeOptions) => __TAURI_INVOKE<PreviewTelemetryEvent_Serialize[]>("get_service_preview_telemetry", { serviceId }, options),
 	watchProject: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("watch_project", { projectDir }, options),
 	checkDesktopUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckDto_Serialize>("check_desktop_update", undefined, options),
+	installDesktopUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateInstallDto_Serialize>("install_desktop_update", undefined, options),
 	finishUiE2e: (report: JsonPayload, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("finish_ui_e2e", { report }, options),
 	emitE2eNativeProbes: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("emit_e2e_native_probes", undefined, options),
 	listPendingL3CliRequests: (options?: InvokeOptions) => __TAURI_INVOKE<L3PendingRequestDto_Serialize[]>("list_pending_l3_cli_requests", undefined, options),
@@ -247,6 +248,15 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "p2p_sync_inbox"; params: {
 	shared_project_id: string,
 	relay_url?: string,
+} } | { command: "board_checklist_toggle"; params: {
+	card_id: string,
+	step: number,
+	passed: boolean,
+} } | { command: "audit_log_list"; params: {
+	limit?: number | null,
+} } | { command: "issue_claim"; params: {
+	issue_id: string,
+	agent_id?: string | null,
 } };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
@@ -435,6 +445,15 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "p2p_sync_inbox"; params: {
 	shared_project_id: string,
 	relay_url: string,
+} } | { command: "board_checklist_toggle"; params: {
+	card_id: string,
+	step: number,
+	passed: boolean,
+} } | { command: "audit_log_list"; params: {
+	limit: number | null,
+} } | { command: "issue_claim"; params: {
+	issue_id: string,
+	agent_id: string | null,
 } };
 
 /**  Human-in-the-loop clarification or architecture choice option. */
@@ -811,6 +830,20 @@ export type UpdateCheckDto_Serialize = {
 	update_available: boolean,
 	latest_version: string | null,
 	endpoint_configured: boolean,
+	detail: string,
+};
+
+export type UpdateInstallDto = UpdateInstallDto_Serialize | UpdateInstallDto_Deserialize;
+
+export type UpdateInstallDto_Deserialize = {
+	installed: boolean,
+	version?: string | null,
+	detail: string,
+};
+
+export type UpdateInstallDto_Serialize = {
+	installed: boolean,
+	version: string | null,
 	detail: string,
 };
 

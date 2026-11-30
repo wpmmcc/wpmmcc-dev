@@ -316,7 +316,7 @@ def run_phase2_governance_and_security(cloud_url: str) -> int:
             f"{cloud_url}/v1/billing/checkout",
             method="POST",
             token=token,
-            json_body={"sku": sku, "provider": "stripe"},
+            json_body={"sku": sku, "provider": "sandbox"},
         )
         assert_true(st == 200 and co.get("ok"), f"checkout failed: {st} {co}")
         order_id = co["order_id"]
@@ -390,8 +390,19 @@ def run_phase2_governance_and_security(cloud_url: str) -> int:
     creator_tok = dev_tokens["dev-6"]
 
     # -------------------------------------------------------------------------
-    # 2.2: Billing Orders & Electronic Receipt
+    # 2.2: Billing Orders, Unconfigured Live Provider 502 Guard & Electronic Receipt
     # -------------------------------------------------------------------------
+    st_unconf, unconf_resp = http_json(
+        f"{cloud_url}/v1/billing/checkout",
+        method="POST",
+        token=creator_tok,
+        json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+    )
+    assert_true(
+        st_unconf == 502 and "checkout_url" not in unconf_resp,
+        f"Expected unconfigured stripe checkout to fail closed with HTTP 502 (no fake URL), got {st_unconf} {unconf_resp}",
+    )
+
     order_id = checkout_and_pay(creator_tok, "membership_annual_15usd")
     st, orders_resp = http_json(f"{cloud_url}/v1/billing/orders", token=creator_tok)
     assert_true(st == 200 and orders_resp.get("ok"), f"list orders failed: {st} {orders_resp}")
@@ -801,6 +812,55 @@ def run_phase2_governance_and_security(cloud_url: str) -> int:
     )
     pass_check("Remaining PG paths verified: ILIKE search, $3/1TB topup+Stripe refund, admin/orders+templates, shared-projects+rendezvous")
 
+    # -------------------------------------------------------------------------
+    # 2.7: P0 #12 GDPR/PIPL Self-Service Data Export & Account Deletion on PostgreSQL 16
+    # -------------------------------------------------------------------------
+    gdpr_email = "gdpr_throwaway@pg-e2e.local"
+    gdpr_pass = "GdprPass2026!"
+    gdpr_uid, gdpr_tok = register_user(gdpr_email, gdpr_pass, device_id="gdpr-dev-1")
+    gdpr_order_id = checkout_and_pay(gdpr_tok, "membership_annual_15usd")
+
+    st_exp, exp_resp = http_json(f"{cloud_url}/v1/account/export", token=gdpr_tok)
+    assert_true(
+        st_exp == 200
+        and exp_resp.get("ok") is True
+        and isinstance(exp_resp.get("profile"), dict)
+        and exp_resp["profile"].get("id") == gdpr_uid
+        and exp_resp["profile"].get("email") == gdpr_email
+        and any(o.get("order_id") == gdpr_order_id for o in exp_resp.get("billing_orders", [])),
+        f"P0 #12 PG16 /v1/account/export failed or missing profile/orders: {st_exp} {exp_resp}",
+    )
+
+    st_del_bad, _ = http_json(
+        f"{cloud_url}/v1/account/delete",
+        method="POST",
+        token=gdpr_tok,
+        json_body={"password": "WrongPassword!999"},
+    )
+    assert_true(st_del_bad == 401, f"Expected 401 for wrong password on /v1/account/delete, got {st_del_bad}")
+
+    st_del, del_resp = http_json(
+        f"{cloud_url}/v1/account/delete",
+        method="POST",
+        token=gdpr_tok,
+        json_body={"password": gdpr_pass, "confirm": "DELETE"},
+    )
+    assert_true(
+        st_del == 200 and del_resp.get("ok") is True and del_resp.get("deleted") is True,
+        f"P0 #12 PG16 /v1/account/delete failed: {st_del} {del_resp}",
+    )
+
+    st_gdpr_me, _ = http_json(f"{cloud_url}/v1/me", token=gdpr_tok)
+    assert_true(st_gdpr_me == 401, f"Expected old session to return 401 after GDPR deletion, got {st_gdpr_me}")
+
+    st_gdpr_login, _ = http_json(
+        f"{cloud_url}/v1/auth/login",
+        method="POST",
+        json_body={"email": gdpr_email, "password": gdpr_pass, "device_id": "gdpr-dev-2"},
+    )
+    assert_true(st_gdpr_login == 401, f"Expected re-login to return 401 after GDPR deletion, got {st_gdpr_login}")
+    pass_check("P0 #12 GDPR export (/v1/account/export) & delete (/v1/account/delete -> 401 session & login) verified on PostgreSQL 16")
+
     return passed
 
 
@@ -891,11 +951,12 @@ def run_phase3_backup_and_restore_drill(
     )
     log("  [PASS P3-#02] restore-drill.sh rejected tampered .sha256 checksum (non-zero exit)")
 
-    # 3.3: Full restore drill into wpmmcc_restore_drill (KEEP_DRILL_DB=1)
+    # 3.3: Full restore drill into wpmmcc_restore_drill (KEEP_DRILL_DB=1, MIN_USERS=1)
     drill_env = env.copy()
     drill_env["DATABASE_URL"] = database_url
     drill_env["KEEP_DRILL_DB"] = "1"
     drill_env["DRILL_DB_NAME"] = DRILL_DB
+    drill_env["MIN_USERS"] = "1"
     drill_proc = subprocess.run(
         ["bash", str(ROOT / "scripts" / "restore-drill.sh"), backup_file, checksum_file],
         cwd=ROOT,

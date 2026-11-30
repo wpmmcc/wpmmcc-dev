@@ -132,6 +132,11 @@ pub fn verify_admin_auth(state: &CloudState, headers: &HeaderMap) -> Result<Stri
         .get("X-Admin-Secret")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    if state.admin_secret.trim().is_empty() || secret.trim().is_empty() {
+        return Err(CloudError::Unauthorized(
+            "服务端未配置有效的管理员密钥".to_string(),
+        ));
+    }
     if !constant_time_eq(secret.as_bytes(), state.admin_secret.as_bytes()) {
         return Err(CloudError::Unauthorized("管理员密钥无效".to_string()));
     }
@@ -556,6 +561,15 @@ pub async fn review_template(
         tx.commit()?;
         item
     };
+
+    tracing::info!(
+        actor = %actor,
+        template_id = %item.id,
+        action = %action,
+        status = %item.status,
+        review_status = %item.review_status,
+        "admin.template.reviewed"
+    );
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -1039,6 +1053,13 @@ pub async fn refund_order(
         .await
         {
             UpstreamRefundOutcome::Failed { error } => {
+                tracing::warn!(
+                    actor = %actor,
+                    order_id = %order_id,
+                    provider = %order.provider,
+                    refund_request_id = %refund_request_id,
+                    "admin.refund.failed"
+                );
                 let updated = record_admin_refund_failure(
                     &state,
                     &order_id,
@@ -1072,6 +1093,13 @@ pub async fn refund_order(
                     .into_response());
             }
             UpstreamRefundOutcome::Pending { provider_refund_id } => {
+                tracing::info!(
+                    actor = %actor,
+                    order_id = %order_id,
+                    provider = %order.provider,
+                    refund_request_id = %refund_request_id,
+                    "admin.refund.pending"
+                );
                 let updated = mark_admin_refund_pending(
                     &state,
                     &order_id,
@@ -1139,6 +1167,14 @@ pub async fn refund_order(
                     tx.commit()?;
                     refunded
                 };
+                tracing::info!(
+                    actor = %actor,
+                    order_id = %order_id,
+                    provider = %order.provider,
+                    refund_request_id = %refund_request_id,
+                    newly_refunded = newly_refunded,
+                    "admin.refund.succeeded"
+                );
                 return Ok((
                     StatusCode::OK,
                     Json(serde_json::json!({
@@ -1193,6 +1229,15 @@ pub async fn refund_order(
         tx.commit()?;
         refunded
     };
+
+    tracing::info!(
+        actor = %actor,
+        order_id = %order_id,
+        provider = "sandbox",
+        refund_request_id = %refund_request_id,
+        newly_refunded = newly_refunded,
+        "admin.refund.sandbox_succeeded"
+    );
 
     Ok((
         StatusCode::OK,

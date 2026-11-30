@@ -266,6 +266,15 @@ def instantiate_template(template_id: str, folder_name: str, project_name: str) 
     pid = env.get("project_id")
     if isinstance(pid, str) and pid:
         CREATED_PROJECT_IDS.append(pid)
+    # When testing container orchestration on hosts without uv/mise, align declared Python minor
+    # version to host python3 so R-17 strict version enforcement does not block container E2E.
+    wt_toml = dest / "workspace.toml"
+    if wt_toml.is_file() and not shutil.which("uv") and not shutil.which("mise"):
+        host_py_mm = f"{sys.version_info.major}.{sys.version_info.minor}"
+        wt_toml.write_text(
+            wt_toml.read_text(encoding="utf-8").replace('python = "3.12"', f'python = "{host_py_mm}"'),
+            encoding="utf-8",
+        )
     return dest
 
 

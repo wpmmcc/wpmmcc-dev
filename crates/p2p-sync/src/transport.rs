@@ -328,7 +328,7 @@ pub type ProjectKeyResolver = Arc<dyn Fn(&str) -> Option<[u8; 32]> + Send + Sync
 /// 1. Explicit `WPMMCC_P2P_ADVERTISE_ADDR` env override (comma-separated) if non-empty.
 /// 2. Active non-loopback LAN IPv4 discovered via pure-Rust connected UDP socket routing probe
 ///    (zero packets transmitted on the wire, zero unsafe code).
-/// 3. `127.0.0.1:<bound_port>` same-machine fallback last.
+/// 3. `127.0.0.1:<bound_port>` fallback ONLY when no explicit or non-loopback LAN IP exists.
 fn is_routable_lan_candidate(ip: std::net::IpAddr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return false;
@@ -376,9 +376,8 @@ pub fn discover_candidate_direct_addrs(bound_port: u16) -> Vec<String> {
                 }
             }
         }
-        let loopback = format!("127.0.0.1:{bound_port}");
-        if !addrs.iter().any(|a| a == &loopback) {
-            addrs.push(loopback);
+        if addrs.is_empty() {
+            addrs.push(format!("127.0.0.1:{bound_port}"));
         }
     }
     addrs

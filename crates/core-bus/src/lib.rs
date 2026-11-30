@@ -100,6 +100,7 @@ pub struct CommandBus {
     identity: Arc<DeviceIdentity>,
     l3_fallback_key: [u8; 32],
     direct_listener: Arc<tokio::sync::Mutex<Option<Arc<DirectSyncListener>>>>,
+    storage_init_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,11 +113,34 @@ struct CloudSessionMeta {
 impl CommandBus {
     /// Create a new `CommandBus` bound to an isolated `ProfileConfig`.
     pub fn new(profile: ProfileConfig) -> Self {
-        let _ = profile.ensure_dirs();
+        let mut storage_errors: Vec<String> = Vec::new();
+        if let Err(err) = profile.ensure_dirs() {
+            tracing::error!(
+                error = %err,
+                data_dir = %profile.data_dir.display(),
+                "Failed to ensure profile storage directories"
+            );
+            storage_errors.push(format!("初始化数据目录失败: {err}"));
+        }
         let _ = profile.stage_bundled_binaries();
         let (tx, _) = broadcast::channel(128);
-        let index = LocalIndex::open(&profile.data_dir.join("index.sqlite"))
-            .unwrap_or_else(|_| LocalIndex::open_in_memory().expect("in-memory sqlite index"));
+        let index = match LocalIndex::open(&profile.data_dir.join("index.sqlite")) {
+            Ok(idx) => idx,
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    data_dir = %profile.data_dir.display(),
+                    "Failed to open persistent SQLite index; write operations will be rejected"
+                );
+                storage_errors.push(format!("打开持久化 SQLite 索引失败: {err}"));
+                LocalIndex::open_in_memory().expect("in-memory sqlite index")
+            }
+        };
+        let storage_init_error = if storage_errors.is_empty() {
+            None
+        } else {
+            Some(storage_errors.join("; "))
+        };
         let secrets = SecretBackend::for_profile(&profile.profile_name, &profile.data_dir);
         let identity = DeviceIdentity::load_or_create(&profile.data_dir.join("node-identity.json"))
             .unwrap_or_else(|_| DeviceIdentity::generate_ephemeral().expect("ephemeral node id"));
@@ -133,6 +157,7 @@ impl CommandBus {
             identity: Arc::new(identity),
             l3_fallback_key,
             direct_listener: Arc::new(tokio::sync::Mutex::new(None)),
+            storage_init_error,
         }
     }
 
@@ -519,6 +544,83 @@ impl CommandBus {
         req: CommandRequest,
     ) -> CommandEnvelope<serde_json::Value> {
         let started = Instant::now();
+        let command_id = req.command_id();
+        let perm_level = req.permission_level();
+
+        if let Some(ref init_err) = self.storage_init_error
+            && perm_level != PermissionLevel::L0Read
+        {
+            return CommandEnvelope::failure(
+                command_id,
+                None,
+                CommandError {
+                    code: ErrorCode::InternalError,
+                    message: format!("本地持久化存储初始化失败，已拒绝写入以防数据丢失：{init_err}"),
+                    hint: "请检查本地数据目录写入权限、磁盘空间及 index.sqlite 状态后重启应用。"
+                        .to_string(),
+                    retryable: false,
+                },
+                meta_elapsed(started),
+            );
+        }
+
+        let should_audit =
+            matches!(caller, CallerContext::AgentMcp { .. }) || perm_level != PermissionLevel::L0Read;
+        let pre_project_id = if should_audit {
+            project_dir
+                .and_then(sandbox::find_project_root)
+                .and_then(|root| load_project(&root).ok())
+                .map(|p| p.project_id)
+        } else {
+            None
+        };
+        let req_summary = if should_audit {
+            redact_secrets(&redact_request_json_for_queue(&req))
+        } else {
+            String::new()
+        };
+
+        let env = self.dispatch_inner(caller, project_dir, req, started).await;
+
+        if should_audit && self.storage_init_error.is_none() {
+            let (caller_kind, caller_id) = caller_audit_identity(caller);
+            let perm_str = permission_level_str(perm_level);
+            let err_code = env.error.as_ref().map(|e| error_code_str(e.code));
+            let effective_scope = env
+                .project_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(pre_project_id.as_deref())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| canonical_project_scope(project_dir));
+            let detail_raw = if let Some(ref e) = env.error {
+                format!("{req_summary} | err={}", e.message)
+            } else {
+                req_summary
+            };
+            let detail_summary: String = redact_secrets(&detail_raw).chars().take(512).collect();
+            let _ = self.index.record_audit_log(
+                caller_kind,
+                &caller_id,
+                command_id,
+                perm_str,
+                &effective_scope,
+                env.ok,
+                err_code,
+                &detail_summary,
+            );
+        }
+
+        env
+    }
+
+    async fn dispatch_inner(
+        &self,
+        caller: &CallerContext,
+        project_dir: Option<&Path>,
+        req: CommandRequest,
+        started: Instant,
+    ) -> CommandEnvelope<serde_json::Value> {
         let command_id = req.command_id();
 
         if let Err(err) = self.authorize_caller(caller, project_dir, &req) {
@@ -955,6 +1057,21 @@ impl CommandBus {
                     ),
                 };
             }
+            CommandRequest::AuditLogList { limit } => {
+                let scoped_pid = project_dir
+                    .and_then(sandbox::find_project_root)
+                    .and_then(|root| load_project(&root).ok())
+                    .map(|p| p.project_id);
+                return match self.handle_audit_log_list(scoped_pid.as_deref(), *limit) {
+                    Ok(data) => ok_json(command_id, scoped_pid, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        scoped_pid,
+                        e,
+                        meta_elapsed(started),
+                    ),
+                };
+            }
             _ => {}
         }
 
@@ -1052,8 +1169,15 @@ impl CommandBus {
                 action,
                 command,
             } => {
-                self.handle_env_control(&project_root, &project, target_service, action, command)
-                    .await
+                self.handle_env_control(
+                    &project_root,
+                    &project,
+                    caller,
+                    target_service,
+                    action,
+                    command,
+                )
+                .await
             }
             CommandRequest::BoardList => self.handle_board_list(&project_root),
             CommandRequest::BoardUpsert {
@@ -1070,6 +1194,11 @@ impl CommandBus {
                 column,
                 note,
             ),
+            CommandRequest::BoardChecklistToggle {
+                card_id,
+                step,
+                passed,
+            } => self.handle_board_checklist_toggle(&project_root, &project, &card_id, step, passed),
             CommandRequest::BoardComplete { card_id } => {
                 self.handle_board_complete(&project_root, &project, &card_id)
             }
@@ -1168,6 +1297,9 @@ impl CommandBus {
             CommandRequest::IssueList { status } => self.handle_issue_list(&project_root, status),
             CommandRequest::IssueCreate { title, description } => {
                 self.handle_issue_create(&project_root, &project, title, description)
+            }
+            CommandRequest::IssueClaim { issue_id, agent_id } => {
+                self.handle_issue_claim(&project_root, &project, caller, &issue_id, agent_id)
             }
             CommandRequest::IssueResolve {
                 issue_id,
@@ -1526,7 +1658,8 @@ impl CommandBus {
             | CommandRequest::DiagnosticsExport { .. }
             | CommandRequest::RegistryRefresh { .. }
             | CommandRequest::HardwareSerialList
-            | CommandRequest::HardwareSerialRead { .. } => unreachable!(),
+            | CommandRequest::HardwareSerialRead { .. }
+            | CommandRequest::AuditLogList { .. } => unreachable!(),
         };
 
         match res {
@@ -2012,10 +2145,12 @@ impl CommandBus {
         Ok((serde_json::to_value(&card).unwrap(), vec![]))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_env_control(
         &self,
         root: &Path,
         project: &WpmmccProject,
+        caller: &CallerContext,
         target_service: Option<String>,
         action: EnvAction,
         command: Option<String>,
@@ -2117,7 +2252,7 @@ impl CommandBus {
                     .orchestrator
                     .prepare_service(&ctx, &recipe, target_service.as_deref())
                     .await
-                    .map_err(|e| internal_err(&e.to_string()))?;
+                    .map_err(env_err_to_cmd_err)?;
                 let detail = res
                     .get("service_id")
                     .and_then(|v| v.as_str())
@@ -2129,11 +2264,14 @@ impl CommandBus {
                 let cmd = command
                     .filter(|c| !c.trim().is_empty())
                     .ok_or_else(|| invalid_params("env exec 需要传入 command 参数"))?;
+                if matches!(caller, CallerContext::AgentMcp { .. }) {
+                    validate_mcp_env_exec_command(root, &cmd)?;
+                }
                 let res = self
                     .orchestrator
                     .exec_service(&ctx, &recipe, target_service.as_deref(), &cmd)
                     .await
-                    .map_err(|e| internal_err(&e.to_string()))?;
+                    .map_err(env_err_to_cmd_err)?;
                 Ok((serde_json::to_value(res).unwrap(), vec![]))
             }
             EnvAction::Logs => {
@@ -2208,8 +2346,8 @@ impl CommandBus {
 
                 let prov = self.orchestrator.resolve(&svc.provider);
                 let msg = match action {
-                    EnvAction::Up => prov.up(&ctx, svc).await.map_err(|e| internal_err(&e.to_string()))?,
-                    EnvAction::Down => prov.down(&ctx, svc).await.map_err(|e| internal_err(&e.to_string()))?,
+                    EnvAction::Up => prov.up(&ctx, svc).await.map_err(env_err_to_cmd_err)?,
+                    EnvAction::Down => prov.down(&ctx, svc).await.map_err(env_err_to_cmd_err)?,
                     _ => unreachable!(),
                 };
                 self.emit("env.updated", Some(&project.project_id), &svc.id);
@@ -2290,6 +2428,41 @@ impl CommandBus {
         Ok((serde_json::to_value(&card).unwrap(), warnings))
     }
 
+    fn handle_board_checklist_toggle(
+        &self,
+        root: &Path,
+        project: &WpmmccProject,
+        card_id: &str,
+        step: u32,
+        passed: bool,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let clean_id = card_id.trim();
+        if clean_id.is_empty() {
+            return Err(invalid_params("card_id 不能为空"));
+        }
+        let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
+        let path = sandbox::safe_join_in_sandbox(root, &format!("board/{clean_id}.json"))?;
+        let mut card: BoardCard = read_json_optional(&path)
+            .ok_or_else(|| invalid_params(&format!("未找到看板卡片 {clean_id}")))?;
+        let item = card
+            .checklist
+            .iter_mut()
+            .find(|c| c.step == step)
+            .ok_or_else(|| invalid_params(&format!("看板卡片 {clean_id} 不存在验收步骤 #{step}")))?;
+        item.passed = passed;
+        card.updated_by = "human".to_string();
+        card.updated_at = Utc::now().to_rfc3339();
+        sandbox::atomic_write_json(&path, &card)
+            .map_err(|e| internal_err(&format!("更新验收清单状态失败: {e}")))?;
+        self.record_project_write(
+            root,
+            &project.project_id,
+            "board.checklist.updated",
+            &format!("{clean_id}#step{step}={passed}"),
+        );
+        Ok((serde_json::to_value(&card).unwrap(), vec![]))
+    }
+
     fn handle_board_complete(
         &self,
         root: &Path,
@@ -2300,6 +2473,16 @@ impl CommandBus {
         let path = sandbox::safe_join_in_sandbox(root, &format!("board/{card_id}.json"))?;
         let mut card: BoardCard = read_json_optional(&path)
             .ok_or_else(|| invalid_params(&format!("未找到看板卡片 {card_id}")))?;
+        if card.column != BoardColumn::Testing && card.column != BoardColumn::Done {
+            return Err(invalid_params(
+                "只有处于「待我测试 (testing)」列的任务卡片才能执行验收通过",
+            ));
+        }
+        if !card.checklist.is_empty() && card.checklist.iter().any(|item| !item.passed) {
+            return Err(invalid_params(
+                "尚有未勾选通过的验收步骤，请逐条测试勾选后再完成验收",
+            ));
+        }
         card.column = BoardColumn::Done;
         card.updated_by = "human".to_string();
         card.updated_at = Utc::now().to_rfc3339();
@@ -2409,6 +2592,70 @@ impl CommandBus {
         sandbox::atomic_write_json(&path, &rec)
             .map_err(|e| internal_err(&format!("创建 Issue 失败: {e}")))?;
         self.record_project_write(root, &project.project_id, "issue.created", &id);
+        Ok((serde_json::to_value(&rec).unwrap(), vec![]))
+    }
+
+    fn handle_audit_log_list(
+        &self,
+        project_scope: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<serde_json::Value, CommandError> {
+        let logs = self
+            .index
+            .list_audit_logs(project_scope, limit.unwrap_or(100))
+            .map_err(pm_err_to_cmd_err)?;
+        Ok(serde_json::json!({ "logs": logs }))
+    }
+
+    fn handle_issue_claim(
+        &self,
+        root: &Path,
+        project: &WpmmccProject,
+        caller: &CallerContext,
+        issue_id: &str,
+        agent_id: Option<String>,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let clean_id = issue_id.trim();
+        if clean_id.is_empty() {
+            return Err(invalid_params("issue_id 不能为空"));
+        }
+        let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
+        let path = sandbox::safe_join_in_sandbox(root, &format!("issues/{clean_id}.json"))?;
+        let mut rec: IssueRecord = read_json_optional(&path)
+            .ok_or_else(|| invalid_params(&format!("未找到 Issue {clean_id}")))?;
+        if rec.status == IssueStatus::Closed {
+            return Err(invalid_params("该 Issue 已关闭，无需认领"));
+        }
+        let claimant = agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| match caller {
+                CallerContext::AgentMcp { .. } => "mcp-agent".to_string(),
+                _ => "human".to_string(),
+            });
+        if rec.status == IssueStatus::InProgress
+            && rec
+                .claimed_by
+                .as_deref()
+                .is_some_and(|cur| !cur.is_empty() && cur != claimant)
+        {
+            return Err(invalid_params(
+                "该 Issue 已被其他 Agent 认领锁定，避免并发覆盖",
+            ));
+        }
+        rec.status = IssueStatus::InProgress;
+        rec.claimed_by = Some(claimant.clone());
+        rec.updated_at = Utc::now().to_rfc3339();
+        sandbox::atomic_write_json(&path, &rec)
+            .map_err(|e| internal_err(&format!("认领 Issue 失败: {e}")))?;
+        self.record_project_write(
+            root,
+            &project.project_id,
+            "issue.claimed",
+            &format!("{clean_id}:{claimant}"),
+        );
         Ok((serde_json::to_value(&rec).unwrap(), vec![]))
     }
 
@@ -2949,6 +3196,14 @@ impl CommandBus {
         #[derive(Deserialize)]
         struct AcquireApiResp {
             download_url: String,
+            #[serde(default)]
+            version: Option<String>,
+            #[serde(default)]
+            package_sha256: Option<String>,
+            #[serde(default)]
+            package_signature_b64: Option<String>,
+            #[serde(default)]
+            registry_public_key_b64: Option<String>,
         }
         let acquired: AcquireApiResp = acquire_resp
             .json()
@@ -2972,12 +3227,125 @@ impl CommandBus {
             ));
         }
 
+        let hdr_sha = dl_resp
+            .headers()
+            .get("X-Template-Sha256")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let hdr_sig = dl_resp
+            .headers()
+            .get("X-Template-Signature")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let hdr_pub = dl_resp
+            .headers()
+            .get("X-Template-Public-Key")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let hdr_ver = dl_resp
+            .headers()
+            .get("X-Template-Version")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         let pkg_bytes = dl_resp
             .bytes()
             .await
             .map_err(|e| cloud_transport_err("读取云端 .tplpkg 响应体", &e))?;
         if pkg_bytes.is_empty() {
             return Err(internal_err("下载的云端 .tplpkg 模板包内容为空"));
+        }
+
+        let package_sha256 = acquired
+            .package_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(hdr_sha)
+            .ok_or_else(|| CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: "云端模板缺少 package_sha256 校验摘要，出于供应链安全已拒绝安装"
+                    .to_string(),
+                hint: "请确认云端模板仓库已启用 SHA-256 与 Ed25519 签名校验。".to_string(),
+                retryable: false,
+            })?;
+        let package_signature_b64 = acquired
+            .package_signature_b64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(hdr_sig)
+            .ok_or_else(|| CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: "云端模板缺少 Ed25519 package_signature_b64 签名，出于供应链安全已拒绝安装"
+                    .to_string(),
+                hint: "仅允许安装经受信任模板注册表 Ed25519 签名的云端模板包。".to_string(),
+                retryable: false,
+            })?;
+        let registry_public_key_b64 = acquired
+            .registry_public_key_b64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(hdr_pub)
+            .ok_or_else(|| CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: "云端模板缺少 registry_public_key_b64 签名公钥，出于供应链安全已拒绝安装"
+                    .to_string(),
+                hint: "请检查云端模板仓库签名公钥配置或通过 WPMMCC_TEMPLATE_REGISTRY_PUBKEY 固定公钥。"
+                    .to_string(),
+                retryable: false,
+            })?;
+        let version = acquired
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(hdr_ver)
+            .unwrap_or_default();
+
+        let (trusted_pub, should_pin_tofu) =
+            self.resolve_trusted_template_registry_pubkey(&base, &registry_public_key_b64)?;
+
+        let actual_sha256 = sha256_hex_bytes(&pkg_bytes);
+        if !actual_sha256.eq_ignore_ascii_case(&package_sha256) {
+            return Err(CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: format!(
+                    "云端模板包 SHA-256 校验失败（疑似下载篡改）: expected {package_sha256}, got {actual_sha256}"
+                ),
+                hint: "下载字节与云端签名摘要不一致，已阻断导入以防供应链投毒。".to_string(),
+                retryable: false,
+            });
+        }
+
+        let canonical_sign_msg = format!(
+            "wpmmcc-cloud-tpl-v1\n{clean_tpl_id}\n{version}\n{}",
+            package_sha256.to_ascii_lowercase()
+        );
+        if !wpmmcc_p2p_sync::verify_ed25519(
+            &trusted_pub,
+            canonical_sign_msg.as_bytes(),
+            &package_signature_b64,
+        ) {
+            return Err(CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: "云端模板包 Ed25519 签名校验失败，已阻断安装".to_string(),
+                hint: "模板签名与受信任注册表公钥不匹配，请核实仓库公钥与模板完整性。".to_string(),
+                retryable: false,
+            });
+        }
+
+        if should_pin_tofu {
+            self.pin_template_registry_pubkey(&base, &trusted_pub)?;
         }
 
         let tmp_pkg = std::env::temp_dir().join(format!(
@@ -3002,6 +3370,77 @@ impl CommandBus {
         );
 
         Ok(rep)
+    }
+
+    fn trusted_template_registries_path(&self) -> PathBuf {
+        self.profile
+            .data_dir
+            .join("trusted-template-registries.json")
+    }
+
+    fn resolve_trusted_template_registry_pubkey(
+        &self,
+        api_base: &str,
+        advertised_pubkey_b64: &str,
+    ) -> Result<(String, bool), CommandError> {
+        let env_override = std::env::var("WPMMCC_TEMPLATE_REGISTRY_PUBKEY").ok();
+        self.resolve_trusted_template_registry_pubkey_with_env(
+            api_base,
+            advertised_pubkey_b64,
+            env_override.as_deref(),
+        )
+    }
+
+    fn resolve_trusted_template_registry_pubkey_with_env(
+        &self,
+        api_base: &str,
+        advertised_pubkey_b64: &str,
+        env_override: Option<&str>,
+    ) -> Result<(String, bool), CommandError> {
+        if let Some(trimmed) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+            if trimmed != advertised_pubkey_b64 {
+                return Err(CommandError {
+                    code: ErrorCode::AuthScopeViolation,
+                    message: "云端模板注册表公钥与 WPMMCC_TEMPLATE_REGISTRY_PUBKEY 固定公钥不一致，已阻断安装"
+                        .to_string(),
+                    hint: "检测到注册表公钥不匹配（疑似中间人或仓库被劫持），请核对官方公钥。".to_string(),
+                    retryable: false,
+                });
+            }
+            return Ok((trimmed.to_string(), false));
+        }
+
+        let pins: BTreeMap<String, String> =
+            read_json_optional(&self.trusted_template_registries_path()).unwrap_or_default();
+        if let Some(existing) = pins.get(api_base) {
+            if existing != advertised_pubkey_b64 {
+                return Err(CommandError {
+                    code: ErrorCode::AuthScopeViolation,
+                    message: format!(
+                        "模板注册表 `{api_base}` 的 Ed25519 公钥发生未授权变更（TOFU 校验失败），已阻断安装"
+                    ),
+                    hint: "如确认官网轮换了签名公钥，请手动核验后更新 trusted-template-registries.json 或设置 WPMMCC_TEMPLATE_REGISTRY_PUBKEY。"
+                        .to_string(),
+                    retryable: false,
+                });
+            }
+            return Ok((existing.clone(), false));
+        }
+
+        Ok((advertised_pubkey_b64.to_string(), true))
+    }
+
+    fn pin_template_registry_pubkey(
+        &self,
+        api_base: &str,
+        pubkey_b64: &str,
+    ) -> Result<(), CommandError> {
+        let path = self.trusted_template_registries_path();
+        let mut pins: BTreeMap<String, String> = read_json_optional(&path).unwrap_or_default();
+        pins.insert(api_base.to_string(), pubkey_b64.to_string());
+        sandbox::atomic_write_json(&path, &pins)
+            .map_err(|e| internal_err(&format!("保存模板注册表 TOFU 公钥缓存失败: {e}")))?;
+        Ok(())
     }
 
     async fn handle_cloud_shared_projects_list(&self) -> Result<serde_json::Value, CommandError> {
@@ -3342,18 +3781,21 @@ impl CommandBus {
         }
     }
 
+    fn p2p_member_cache_path(&self, clean_proj_id: &str) -> PathBuf {
+        self.profile
+            .data_dir
+            .join("p2p-member-cache")
+            .join(format!("{clean_proj_id}.json"))
+    }
+
     async fn verify_sender_in_cloud_members(
         &self,
         clean_proj_id: &str,
         sender_public_key_b64: &str,
         local_baseline_blake3: Option<&str>,
     ) -> Result<Vec<AdvisoryWarning>, CommandError> {
-        let Ok((api_base, token)) = self.require_cloud_session() else {
-            return Ok(vec![]);
-        };
-        let Ok(client) = build_http_client(10) else {
-            return Ok(vec![]);
-        };
+        let (api_base, token) = self.require_cloud_session()?;
+        let client = build_http_client(10)?;
 
         let mut registered_pubkeys: Vec<String> = Vec::new();
         let mut key_rotation_required = false;
@@ -3403,32 +3845,87 @@ impl CommandBus {
                 .json(&req_body)
                 .send()
                 .await
-                && resp.status().is_success()
-                && let Ok(val) = resp.json::<serde_json::Value>().await
             {
-                extract_member_pubkeys_and_rotation(
-                    &val,
-                    &mut registered_pubkeys,
-                    &mut key_rotation_required,
-                    &mut key_epoch,
-                );
+                let status = resp.status();
+                if status == reqwest::StatusCode::FORBIDDEN
+                    || status == reqwest::StatusCode::UNAUTHORIZED
+                {
+                    return Err(CommandError {
+                        code: ErrorCode::AuthScopeViolation,
+                        message: "当前账号已失去该共享项目访问权限或成员资格已被移除".to_string(),
+                        hint: "请确认您在云端共享项目中的有效成员状态后重试。".to_string(),
+                        retryable: false,
+                    });
+                }
+                if status.is_success()
+                    && let Ok(val) = resp.json::<serde_json::Value>().await
+                {
+                    extract_member_pubkeys_and_rotation(
+                        &val,
+                        &mut registered_pubkeys,
+                        &mut key_rotation_required,
+                        &mut key_epoch,
+                    );
+                }
             }
         }
 
-        if !registered_pubkeys.is_empty()
-            && !registered_pubkeys.iter().any(|pk| pk == sender_public_key_b64)
+        let cache_path = self.p2p_member_cache_path(clean_proj_id);
+        let mut warnings = Vec::new();
+
+        if !registered_pubkeys.is_empty() {
+            let cached = CachedP2pMembers {
+                shared_project_id: clean_proj_id.to_string(),
+                public_keys_b64: registered_pubkeys.clone(),
+                updated_at: Utc::now().to_rfc3339(),
+            };
+            let _ = sandbox::atomic_write_json(&cache_path, &cached);
+
+            if !registered_pubkeys.iter().any(|pk| pk == sender_public_key_b64) {
+                return Err(CommandError {
+                    code: ErrorCode::AuthScopeViolation,
+                    message: "发送方 Ed25519 公钥不在该共享项目当前有效成员白名单中，拒绝应用"
+                        .to_string(),
+                    hint: "该同步包可能来自已被移除的旧成员或伪造身份；请立即轮换共享项目 E2EE 密钥并仅接收有效成员同步包。"
+                        .to_string(),
+                    retryable: false,
+                });
+            }
+        } else if let Some(cached) = read_json_optional::<CachedP2pMembers>(&cache_path)
+            && !cached.public_keys_b64.is_empty()
         {
+            if !cached
+                .public_keys_b64
+                .iter()
+                .any(|pk| pk == sender_public_key_b64)
+            {
+                return Err(CommandError {
+                    code: ErrorCode::AuthScopeViolation,
+                    message: "发送方 Ed25519 公钥不在本地缓存的共享项目有效成员白名单中，拒绝应用"
+                        .to_string(),
+                    hint: "该同步包可能来自未授权设备或已被移除的旧成员，请联网刷新成员列表并核实发送方身份。"
+                        .to_string(),
+                    retryable: false,
+                });
+            }
+            warnings.push(AdvisoryWarning {
+                code: "P2P_MEMBER_CHECK_CACHED".to_string(),
+                message: format!(
+                    "云端成员接口暂时不可达，已使用本地缓存的成员公钥白名单校验共享项目 `{clean_proj_id}` 同步包（缓存时间：{}）。",
+                    cached.updated_at
+                ),
+            });
+        } else {
             return Err(CommandError {
-                code: ErrorCode::AuthScopeViolation,
-                message: "发送方 Ed25519 公钥不在该共享项目当前有效成员白名单中，拒绝应用"
+                code: ErrorCode::EnvUnavailable,
+                message: "无法连接云端验证共享项目成员公钥，出于安全已拒绝未验证的同步包"
                     .to_string(),
-                hint: "该同步包可能来自已被移除的旧成员或伪造身份；请立即轮换共享项目 E2EE 密钥并仅接收有效成员同步包。"
+                hint: "请检查云端 API 连接状态后重试；首次拉取必须成功联网验证共享项目成员公钥。"
                     .to_string(),
-                retryable: false,
+                retryable: true,
             });
         }
 
-        let mut warnings = Vec::new();
         if key_rotation_required {
             warnings.push(AdvisoryWarning {
                 code: "P2P_E2EE_KEY_ROTATION_REQUIRED".to_string(),
@@ -4056,6 +4553,13 @@ impl CommandBus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedP2pMembers {
+    shared_project_id: String,
+    public_keys_b64: Vec<String>,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct P2pStagingMeta {
     completed: bool,
     files_packed: u32,
@@ -4650,9 +5154,11 @@ fn is_mutating_command_id(command_id: &str) -> bool {
             | "decision.create"
             | "decision.resolve"
             | "board.upsert"
+            | "board.checklist.toggle"
             | "board.complete"
             | "test.submit"
             | "issue.create"
+            | "issue.claim"
             | "issue.resolve"
             | "issue.verify"
             | "asset.upsert"
@@ -4753,6 +5259,437 @@ fn pm_err_to_cmd_err(err: PmError) -> CommandError {
             retryable: true,
         },
         other => internal_err(&other.to_string()),
+    }
+}
+
+const HARD_REJECTED_MCP_EXEC: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "sudo",
+    "su",
+    "rm",
+    "del",
+    "rmdir",
+    "mv",
+    "chmod",
+    "chown",
+    "curl",
+    "wget",
+    "nc",
+    "ncat",
+    "netcat",
+    "ssh",
+    "scp",
+    "sftp",
+    "rsync",
+    "env",
+    "printenv",
+    "export",
+    "dd",
+    "kill",
+    "pkill",
+    "killall",
+    "docker",
+    "podman",
+];
+
+const SAFE_TOOLCHAIN_MCP_EXEC: &[&str] = &[
+    "python",
+    "python3",
+    "pytest",
+    "uv",
+    "node",
+    "npm",
+    "pnpm",
+    "npx",
+    "yarn",
+    "cargo",
+    "rustc",
+    "go",
+    "php",
+    "composer",
+    "wp",
+];
+
+const DANGEROUS_INLINE_EVAL_PATTERNS: &[&str] = &[
+    "os.environ",
+    "os.system",
+    "subprocess",
+    "pty",
+    "shutil.rmtree",
+    "os.remove",
+    "os.unlink",
+    "socket",
+    "urllib",
+    "http.client",
+    "child_process",
+    "process.env",
+    "fs.rm",
+    "shell_exec",
+    "passthru",
+    "proc_open",
+    "popen",
+    "eval(",
+];
+
+fn mcp_env_exec_blocked_err() -> CommandError {
+    CommandError {
+        code: ErrorCode::AuthHumanApprovalRequired,
+        message: "MCP Agent 调用 env_control(exec) 被安全防火墙拦截：仅允许执行白名单内的受控构建/诊断命令"
+            .to_string(),
+        hint: "请改用 run.json 受控测试目标，或在 workspace.toml 的 exec_allowlist 显式声明，高危命令需由人类在桌面端执行。"
+            .to_string(),
+        retryable: false,
+    }
+}
+
+fn parse_mcp_exec_argv(cmd: &str) -> Result<Vec<String>, ()> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
+        || trimmed.contains('`')
+        || trimmed.contains("$(")
+    {
+        return Err(());
+    }
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = trimmed.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+        } else if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        chars.next();
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                    }
+                } else {
+                    return Err(());
+                }
+            } else {
+                current.push(ch);
+            }
+        } else {
+            if matches!(ch, ';' | '|' | '&' | '>' | '<' | '`') {
+                return Err(());
+            }
+            if ch == '$' && chars.peek() == Some(&'(') {
+                return Err(());
+            }
+            if ch.is_whitespace() {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            } else if ch == '\'' {
+                in_single = true;
+                in_token = true;
+            } else if ch == '"' {
+                in_double = true;
+                in_token = true;
+            } else if ch == '\\' {
+                in_token = true;
+                if let Some(&next) = chars.peek()
+                    && (next.is_whitespace() || matches!(next, '"' | '\'' | '\\'))
+                {
+                    chars.next();
+                    current.push(next);
+                } else {
+                    current.push(ch);
+                }
+            } else {
+                current.push(ch);
+                in_token = true;
+            }
+        }
+    }
+
+    if in_single || in_double {
+        return Err(());
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        return Err(());
+    }
+    Ok(tokens)
+}
+
+fn extract_executable_basename(token: &str) -> String {
+    let trimmed = token.trim();
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    for suffix in [".exe", ".cmd", ".bat"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            return stripped.to_string();
+        }
+    }
+    base
+}
+
+fn collect_project_mcp_exec_allowlist(root: &Path) -> std::collections::BTreeSet<String> {
+    let mut allowed: std::collections::BTreeSet<String> = SAFE_TOOLCHAIN_MCP_EXEC
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+    // 1. Pull command prefixes from `run.json` targets
+    if let Ok(raw) = fs::read_to_string(root.join("run.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(targets) = val["targets"].as_array()
+    {
+        for t in targets {
+            for field in ["command", "smoke_command"] {
+                if let Some(cmd_str) = t[field].as_str()
+                    && let Ok(toks) = parse_mcp_exec_argv(cmd_str)
+                    && let Some(first) = toks.first()
+                {
+                    let base = extract_executable_basename(first);
+                    if !base.is_empty() && !HARD_REJECTED_MCP_EXEC.contains(&base.as_str()) {
+                        allowed.insert(base);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pull optional `exec_allowlist` arrays from `workspace.toml` safely via `toml::Value`
+    if let Ok(raw) = fs::read_to_string(root.join("workspace.toml"))
+        && let Ok(val) = toml::from_str::<toml::Value>(&raw)
+    {
+        let mut raw_entries: Vec<String> = Vec::new();
+        if let Some(arr) = val.get("exec_allowlist").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    raw_entries.push(s.to_string());
+                }
+            }
+        }
+        if let Some(services) = val.get("services").and_then(|v| v.as_array()) {
+            for svc in services {
+                if let Some(arr) = svc.get("exec_allowlist").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            raw_entries.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for entry in raw_entries {
+            if let Some(first) = entry.split_whitespace().next() {
+                let base = extract_executable_basename(first);
+                if !base.is_empty() && !HARD_REJECTED_MCP_EXEC.contains(&base.as_str()) {
+                    allowed.insert(base);
+                }
+            }
+        }
+    }
+
+    allowed
+}
+
+fn contains_dangerous_inline_eval(payload: &str) -> bool {
+    let lower = payload.to_ascii_lowercase();
+    DANGEROUS_INLINE_EVAL_PATTERNS
+        .iter()
+        .any(|pat| lower.contains(pat))
+}
+
+fn is_versioned_python_exe(exe_base: &str) -> bool {
+    if exe_base == "python" || exe_base == "python3" {
+        return true;
+    }
+    if let Some(rest) = exe_base.strip_prefix("python3.") {
+        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+fn is_versioned_php_exe(exe_base: &str) -> bool {
+    if exe_base == "php" {
+        return true;
+    }
+    if let Some(rest) = exe_base.strip_prefix("php") {
+        return !rest.is_empty()
+            && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && rest.chars().all(|c| c.is_ascii_digit() || c == '.');
+    }
+    false
+}
+
+fn check_interpreter_inline_eval(exe_base: &str, args: &[String]) -> bool {
+    if !(is_versioned_python_exe(exe_base)
+        || is_versioned_php_exe(exe_base)
+        || exe_base == "node")
+    {
+        return true;
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-c" | "-e" | "--eval" | "-r") {
+            let Some(payload) = args.get(i + 1) else {
+                return false;
+            };
+            if contains_dangerous_inline_eval(payload) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("--eval=") {
+            if contains_dangerous_inline_eval(rest) {
+                return false;
+            }
+        } else if arg.len() > 2
+            && !arg.starts_with("--")
+            && (arg.starts_with("-c") || arg.starts_with("-e") || arg.starts_with("-r"))
+            && contains_dangerous_inline_eval(&arg[2..])
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn validate_mcp_env_exec_command(root: &Path, cmd: &str) -> Result<(), CommandError> {
+    let tokens = parse_mcp_exec_argv(cmd).map_err(|_| mcp_env_exec_blocked_err())?;
+    let exe_base = extract_executable_basename(&tokens[0]);
+    if exe_base.is_empty() || HARD_REJECTED_MCP_EXEC.contains(&exe_base.as_str()) {
+        return Err(mcp_env_exec_blocked_err());
+    }
+
+    let allowlist = collect_project_mcp_exec_allowlist(root);
+    let allowed = allowlist.contains(&exe_base)
+        || (is_versioned_python_exe(&exe_base) && allowlist.contains("python3"))
+        || (is_versioned_php_exe(&exe_base) && allowlist.contains("php"));
+    if !allowed {
+        return Err(mcp_env_exec_blocked_err());
+    }
+
+    if !check_interpreter_inline_eval(&exe_base, &tokens[1..]) {
+        return Err(mcp_env_exec_blocked_err());
+    }
+
+    // Prevent using `uv run <blocked_cmd>` to smuggle raw shells/dangerous tools
+    if exe_base == "uv"
+        && tokens.get(1).map(String::as_str) == Some("run")
+        && let Some((offset, sub_tok)) = tokens[2..]
+            .iter()
+            .enumerate()
+            .find(|(_, t)| !t.starts_with('-'))
+    {
+        let sub_base = extract_executable_basename(sub_tok);
+        if HARD_REJECTED_MCP_EXEC.contains(&sub_base.as_str())
+            || !check_interpreter_inline_eval(&sub_base, &tokens[2 + offset + 1..])
+        {
+            return Err(mcp_env_exec_blocked_err());
+        }
+    }
+
+    Ok(())
+}
+
+fn env_err_to_cmd_err(err: wpmmcc_env_providers::EnvError) -> CommandError {
+    let msg = err.to_string();
+    if msg.to_ascii_lowercase().contains("runtime missing:") {
+        return CommandError {
+            code: ErrorCode::EnvUnavailable,
+            message: msg,
+            hint: "缺少项目所需运行时，请通过桌面端「环境与运行时」或 `wpmmcc-dev runtime install` 安装对应托管运行时后重试。"
+                .to_string(),
+            retryable: true,
+        };
+    }
+    internal_err(&msg)
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let digest = ring_digest::digest(&ring_digest::SHA256, bytes);
+    digest
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn caller_audit_identity(caller: &CallerContext) -> (&'static str, String) {
+    match caller {
+        CallerContext::HumanUi => ("human_ui", "desktop-ui".to_string()),
+        CallerContext::LocalCli {
+            interactive_tty,
+            ui_nonce,
+        } => {
+            let cid = if ui_nonce.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                "cli-ui-ticket"
+            } else if *interactive_tty {
+                "cli-tty"
+            } else {
+                "cli-noninteractive"
+            };
+            ("local_cli", cid.to_string())
+        }
+        CallerContext::AgentMcp { session_project_id } => (
+            "agent_mcp",
+            session_project_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mcp-unbound")
+                .to_string(),
+        ),
+    }
+}
+
+fn permission_level_str(level: PermissionLevel) -> &'static str {
+    match level {
+        PermissionLevel::L0Read => "l0_read",
+        PermissionLevel::L1LocalSoftWrite => "l1_local_soft_write",
+        PermissionLevel::L2ControlledEnv => "l2_controlled_env",
+        PermissionLevel::L3HumanOnly => "l3_human_only",
+    }
+}
+
+fn error_code_str(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::AuthScopeViolation => "AUTH_SCOPE_VIOLATION",
+        ErrorCode::AuthHumanApprovalRequired => "AUTH_HUMAN_APPROVAL_REQUIRED",
+        ErrorCode::GuardrailPathOutOfSandbox => "GUARDRAIL_PATH_OUT_OF_SANDBOX",
+        ErrorCode::GuardrailReadOnlyAsset => "GUARDRAIL_READ_ONLY_ASSET",
+        ErrorCode::GuardrailSecretDetected => "GUARDRAIL_SECRET_DETECTED",
+        ErrorCode::ProjectNotFound => "PROJECT_NOT_FOUND",
+        ErrorCode::InvalidParams => "INVALID_PARAMS",
+        ErrorCode::EnvUnavailable => "ENV_UNAVAILABLE",
+        ErrorCode::InternalError => "INTERNAL_ERROR",
     }
 }
 
@@ -5666,6 +6603,8 @@ mod tests {
         #[derive(Clone)]
         struct MockTplState {
             pkg_bytes: Vec<u8>,
+            pkg_sha256: String,
+            registry_signer: Arc<DeviceIdentity>,
             s3_base_url: String,
             list_auth_headers: Arc<Mutex<Vec<Option<String>>>>,
             list_queries: Arc<Mutex<Vec<HashMap<String, String>>>>,
@@ -5677,7 +6616,9 @@ mod tests {
         let s3_base_url = format!("http://{s3_addr}");
 
         let state = MockTplState {
+            pkg_sha256: sha256_hex_bytes(&pkg_bytes),
             pkg_bytes: pkg_bytes.clone(),
+            registry_signer: Arc::new(DeviceIdentity::generate_ephemeral().unwrap()),
             s3_base_url: s3_base_url.clone(),
             list_auth_headers: Arc::new(Mutex::new(Vec::new())),
             list_queries: Arc::new(Mutex::new(Vec::new())),
@@ -5779,10 +6720,18 @@ mod tests {
                         } else {
                             format!("{}/presigned/tpl_s3.tplpkg?X-Amz-Signature=ok", st.s3_base_url)
                         };
+                        let sign_msg = format!(
+                            "wpmmcc-cloud-tpl-v1\n{id}\n1.2.3\n{}",
+                            st.pkg_sha256.to_ascii_lowercase()
+                        );
+                        let sig = st.registry_signer.sign(sign_msg.as_bytes());
                         Json(serde_json::json!({
                             "ok": true,
                             "template_id": id,
                             "version": "1.2.3",
+                            "package_sha256": st.pkg_sha256,
+                            "package_signature_b64": test_b64_encode(&sig),
+                            "registry_public_key_b64": st.registry_signer.public_key_b64,
                             "download_url": download_url
                         }))
                     },
@@ -6063,11 +7012,13 @@ mod tests {
                                 .into_response();
                         }
                         let node_id = body["node_id"].as_str().unwrap_or("").to_string();
+                        let public_key_b64 = body["public_key_b64"].as_str().unwrap_or("").to_string();
                         let mut peers = st.peers.lock().await;
                         peers.push(serde_json::json!({
                             "user_id": "usr_p2p_1",
                             "role": "owner",
                             "node_id": node_id,
+                            "public_key_b64": public_key_b64,
                             "direct_addrs": [],
                             "last_seen_at": "2026-11-29T00:00:00Z"
                         }));
@@ -8631,6 +9582,894 @@ mod tests {
         assert_eq!(attempt3.error.unwrap().code, ErrorCode::InvalidParams);
 
         srv_task.abort();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn p0_05_mcp_env_exec_firewall_allows_safe_toolchain_and_blocks_shell_injection() {
+        let home = temp_dir("p05-fw");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("p05-fw")));
+        let proj = home.join("proj");
+
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Exec Firewall Demo".into(),
+                    profile: ProjectProfile::Script,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.clone().unwrap();
+        let mcp = CallerContext::AgentMcp {
+            session_project_id: Some(pid),
+        };
+
+        // 1. Safe allowlisted python3 inline print MUST pass the firewall
+        assert!(validate_mcp_env_exec_command(&proj, r#"python3 -c "print('ENV_EXEC_OK')""#).is_ok());
+
+        let exec_ok = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    target_service: None,
+                    action: EnvAction::Exec,
+                    command: Some(r#"python3 -c "print('ENV_EXEC_OK')""#.into()),
+                },
+            )
+            .await;
+        // If host python3 is available, command executes cleanly; never blocked by firewall
+        if let Some(ref err) = exec_ok.error {
+            assert_ne!(
+                err.code,
+                ErrorCode::AuthHumanApprovalRequired,
+                "safe python3 command must not be blocked by MCP firewall: {err:?}"
+            );
+        }
+
+        // 2. Dangerous commands MUST be blocked with AuthHumanApprovalRequired BEFORE executing
+        let blocked_cmds = [
+            "rm -rf /tmp/x",
+            r#"sh -c "id""#,
+            r#"python3 -c "import os; print(os.environ)""#,
+            r#"python3 -c "print(1)" ; curl http://evil.invalid"#,
+            r#"python3 -c "import subprocess; subprocess.run(['id'])""#,
+            r#"node -e "require('child_process').execSync('id')""#,
+            r#"python3 -c "print(1)" && rm -rf /tmp/x"#,
+            r#"python3 -c "print($(id))""#,
+        ];
+        for bad_cmd in blocked_cmds {
+            let res = bus
+                .dispatch(
+                    &mcp,
+                    Some(&proj),
+                    CommandRequest::EnvControl {
+                        target_service: None,
+                        action: EnvAction::Exec,
+                        command: Some(bad_cmd.into()),
+                    },
+                )
+                .await;
+            assert!(!res.ok, "MCP MUST block `{bad_cmd}`");
+            assert_eq!(
+                res.error.as_ref().unwrap().code,
+                ErrorCode::AuthHumanApprovalRequired,
+                "expected AuthHumanApprovalRequired for `{bad_cmd}`, got {:?}",
+                res.error
+            );
+        }
+
+        // 3. Explicit `exec_allowlist` in workspace.toml unlocks benign project binary (still rejects shells)
+        let ws_path = proj.join("workspace.toml");
+        let orig_ws = fs::read_to_string(&ws_path).unwrap();
+        fs::write(
+            &ws_path,
+            format!("exec_allowlist = [\"my-custom-linter\", \"sh\"]\n{orig_ws}"),
+        )
+        .unwrap();
+        assert!(validate_mcp_env_exec_command(&proj, "my-custom-linter --check").is_ok());
+        assert!(validate_mcp_env_exec_command(&proj, "sh -c id").is_err());
+
+        // 4. `Runtime missing:` error mapping maps to ErrorCode::EnvUnavailable
+        let mapped = env_err_to_cmd_err(wpmmcc_env_providers::EnvError::Exec(
+            "Runtime missing: uv binary not found".into(),
+        ));
+        assert_eq!(mapped.code, ErrorCode::EnvUnavailable);
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn p0_08_storage_init_failure_rejects_writes_instead_of_silently_using_ram() {
+        let home = temp_dir("p08-storage-fail");
+        let cfg = ProfileConfig::resolve_with_home(&home, Some("blocked"));
+        // Place a regular file where `data_dir` should be a directory so ensure_dirs & LocalIndex::open fail!
+        fs::write(&cfg.data_dir, b"not-a-directory").unwrap();
+
+        let bus = CommandBus::new(cfg);
+        assert!(bus.storage_init_error.is_some());
+
+        // L0Read commands still succeed
+        let doc = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::HwDoctor)
+            .await;
+        assert!(doc.ok);
+
+        // Any mutating command (L1/L2/L3) MUST fail explicitly with InternalError
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: home.join("proj").to_string_lossy().to_string(),
+                    name: "Should Fail".into(),
+                    profile: ProjectProfile::Web,
+                },
+            )
+            .await;
+        assert!(!init.ok);
+        let err = init.error.unwrap();
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(err.message.contains("本地持久化存储初始化失败"));
+        assert!(!home.join("proj/wpmmcc.json").exists());
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn p0_07_13_audit_log_board_acceptance_state_machine_and_issue_claim_locking() {
+        let home = temp_dir("p013-gov");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("p013")));
+        let proj = home.join("proj");
+
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Gov App".into(),
+                    profile: ProjectProfile::Web,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.clone().unwrap();
+        let mcp = CallerContext::AgentMcp {
+            session_project_id: Some(pid.clone()),
+        };
+
+        // 1. Board acceptance state machine: Todo/Doing -> cannot complete
+        let upsert = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-10".into()),
+                    title: "Build checkout".into(),
+                    column: BoardColumn::Doing,
+                    note: None,
+                },
+            )
+            .await;
+        assert!(upsert.ok);
+
+        let early_done = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardComplete {
+                    card_id: "TASK-10".into(),
+                },
+            )
+            .await;
+        assert!(!early_done.ok);
+        assert_eq!(early_done.error.unwrap().code, ErrorCode::InvalidParams);
+
+        // Submit for testing with 2 checklist items (both unchecked) -> still cannot complete
+        let submit = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::TestSubmit {
+                    card_id: "TASK-10".into(),
+                    summary_plain: "Checkout ready".into(),
+                    checklist: vec![
+                        ChecklistItem {
+                            step: 1,
+                            action: "Open cart".into(),
+                            expected: "Items visible".into(),
+                            passed: false,
+                        },
+                        ChecklistItem {
+                            step: 2,
+                            action: "Click pay".into(),
+                            expected: "Receipt shown".into(),
+                            passed: false,
+                        },
+                    ],
+                },
+            )
+            .await;
+        assert!(submit.ok);
+
+        // MCP MUST NOT be allowed to toggle checklist items
+        let mcp_toggle = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::BoardChecklistToggle {
+                    card_id: "TASK-10".into(),
+                    step: 1,
+                    passed: true,
+                },
+            )
+            .await;
+        assert!(!mcp_toggle.ok);
+        assert_eq!(
+            mcp_toggle.error.unwrap().code,
+            ErrorCode::AuthHumanApprovalRequired
+        );
+
+        let unchecked_done = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardComplete {
+                    card_id: "TASK-10".into(),
+                },
+            )
+            .await;
+        assert!(!unchecked_done.ok);
+        assert_eq!(unchecked_done.error.unwrap().code, ErrorCode::InvalidParams);
+
+        // Toggle step 1 -> still blocked because step 2 is unchecked
+        let t1 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardChecklistToggle {
+                    card_id: "TASK-10".into(),
+                    step: 1,
+                    passed: true,
+                },
+            )
+            .await;
+        assert!(t1.ok);
+        let partial_done = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardComplete {
+                    card_id: "TASK-10".into(),
+                },
+            )
+            .await;
+        assert!(!partial_done.ok);
+
+        // Toggle step 2 -> now BoardComplete succeeds!
+        let t2 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardChecklistToggle {
+                    card_id: "TASK-10".into(),
+                    step: 2,
+                    passed: true,
+                },
+            )
+            .await;
+        assert!(t2.ok);
+        let final_done = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardComplete {
+                    card_id: "TASK-10".into(),
+                },
+            )
+            .await;
+        assert!(final_done.ok, "complete failed: {:?}", final_done.error);
+        assert_eq!(final_done.data.unwrap()["column"], "done");
+
+        // 2. Issue claim locking
+        let iss = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::IssueCreate {
+                    title: "Fix login timeout".into(),
+                    description: "Timeout after 5s".into(),
+                },
+            )
+            .await;
+        assert!(iss.ok);
+        let issue_id = iss.data.unwrap()["issue_id"].as_str().unwrap().to_string();
+
+        let claim_a = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::IssueClaim {
+                    issue_id: issue_id.clone(),
+                    agent_id: Some("claude-code".into()),
+                },
+            )
+            .await;
+        assert!(claim_a.ok, "claim_a failed: {:?}", claim_a.error);
+        let claim_a_data = claim_a.data.unwrap();
+        assert_eq!(claim_a_data["status"], "in_progress");
+        assert_eq!(claim_a_data["claimed_by"], "claude-code");
+
+        // Second agent MUST be rejected
+        let claim_b = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::IssueClaim {
+                    issue_id: issue_id.clone(),
+                    agent_id: Some("codex-cli".into()),
+                },
+            )
+            .await;
+        assert!(!claim_b.ok);
+        assert_eq!(claim_b.error.unwrap().code, ErrorCode::InvalidParams);
+
+        // Same agent re-claiming is idempotent
+        let claim_a_again = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::IssueClaim {
+                    issue_id,
+                    agent_id: Some("claude-code".into()),
+                },
+            )
+            .await;
+        assert!(claim_a_again.ok);
+
+        // 3. Persistent audit log records commands, redacts secrets, and is NOT MCP-exposed
+        let sec_val = "sk_live_never_in_audit_99887766";
+        let set_sec = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::SecretSet {
+                    key: "STRIPE_KEY".into(),
+                    value: sec_val.into(),
+                    env_profile: "dev".into(),
+                },
+            )
+            .await;
+        assert!(set_sec.ok);
+
+        let mcp_audit = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::AuditLogList { limit: Some(10) },
+            )
+            .await;
+        assert!(!mcp_audit.ok);
+        assert_eq!(
+            mcp_audit.error.unwrap().code,
+            ErrorCode::AuthHumanApprovalRequired
+        );
+
+        let audit_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::AuditLogList { limit: Some(50) },
+            )
+            .await;
+        assert!(audit_res.ok, "audit list failed: {:?}", audit_res.error);
+        let logs_val = audit_res.data.unwrap();
+        let logs: Vec<wpmmcc_protocol::AuditLogEntry> =
+            serde_json::from_value(logs_val["logs"].clone()).unwrap();
+        assert!(logs.iter().any(|l| l.command_id == "board.complete" && l.ok));
+        assert!(logs.iter().any(|l| l.command_id == "issue.claim" && l.ok));
+        assert!(logs.iter().any(|l| l.command_id == "secret.set" && l.ok));
+        assert!(logs.iter().any(|l| {
+            l.command_id == "board.checklist.toggle"
+                && !l.ok
+                && l.caller_kind == "agent_mcp"
+        }));
+        for entry in &logs {
+            assert!(
+                !entry.detail_summary.contains(sec_val),
+                "audit log MUST NOT contain raw secret value: {}",
+                entry.detail_summary
+            );
+        }
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn p0_04_cloud_template_install_enforces_ed25519_sha256_and_tofu_pinning() {
+        use axum::{
+            Json, Router,
+            extract::{Path as AxumPath, State},
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use tokio::net::TcpListener;
+
+        let home = temp_dir("p04-cloud-sig");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("p04")));
+
+        let src_proj = home.join("src");
+        assert!(
+            bus.dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: src_proj.to_string_lossy().to_string(),
+                    name: "Signed Source".into(),
+                    profile: ProjectProfile::Script,
+                },
+            )
+            .await
+            .ok
+        );
+        let pkg_path = home.join("signed.tplpkg");
+        pack_template(
+            &src_proj,
+            &pkg_path,
+            "cloud-sec-tpl",
+            "Cloud Sec",
+            "1.0.0",
+            "Signed test",
+        )
+        .unwrap();
+        let pkg_bytes = fs::read(&pkg_path).unwrap();
+        let pkg_sha = sha256_hex_bytes(&pkg_bytes);
+
+        #[derive(Clone)]
+        struct MockSecState {
+            pkg_bytes: Vec<u8>,
+            pkg_sha: String,
+            signer_a: Arc<DeviceIdentity>,
+            signer_b: Arc<DeviceIdentity>,
+            // 0 = valid, 1 = missing sig, 2 = tampered body, 3 = swapped key (TOFU attack), 4 = header fallback
+            mode: Arc<AtomicU8>,
+        }
+
+        let st = MockSecState {
+            pkg_bytes,
+            pkg_sha,
+            signer_a: Arc::new(DeviceIdentity::generate_ephemeral().unwrap()),
+            signer_b: Arc::new(DeviceIdentity::generate_ephemeral().unwrap()),
+            mode: Arc::new(AtomicU8::new(0)),
+        };
+        let mode_ref = st.mode.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/templates/{id}/acquire",
+                post(
+                    |State(s): State<MockSecState>, AxumPath(id): AxumPath<String>| async move {
+                        let m = s.mode.load(Ordering::SeqCst);
+                        let download_url = format!("/v1/cdn/{id}");
+                        if m == 1 {
+                            return Json(serde_json::json!({
+                                "ok": true,
+                                "version": "1.0.0",
+                                "download_url": download_url
+                            }));
+                        }
+                        if m == 4 {
+                            // Omit signature metadata from JSON so client must fall back to CDN response headers
+                            return Json(serde_json::json!({
+                                "ok": true,
+                                "version": "1.0.0",
+                                "download_url": download_url
+                            }));
+                        }
+                        let signer = if m == 3 { &s.signer_b } else { &s.signer_a };
+                        let msg = format!("wpmmcc-cloud-tpl-v1\n{id}\n1.0.0\n{}", s.pkg_sha);
+                        let sig = signer.sign(msg.as_bytes());
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "version": "1.0.0",
+                            "package_sha256": s.pkg_sha,
+                            "package_signature_b64": test_b64_encode(&sig),
+                            "registry_public_key_b64": signer.public_key_b64,
+                            "download_url": download_url
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/v1/cdn/{id}",
+                get(
+                    |State(s): State<MockSecState>, AxumPath(id): AxumPath<String>| async move {
+                        let m = s.mode.load(Ordering::SeqCst);
+                        let mut bytes = s.pkg_bytes.clone();
+                        if m == 2 && !bytes.is_empty() {
+                            bytes[0] ^= 0xFF;
+                        }
+                        if m == 4 {
+                            let msg = format!("wpmmcc-cloud-tpl-v1\n{id}\n1.0.0\n{}", s.pkg_sha);
+                            let sig = s.signer_a.sign(msg.as_bytes());
+                            return (
+                                StatusCode::OK,
+                                [
+                                    ("X-Template-Sha256", s.pkg_sha.clone()),
+                                    ("X-Template-Signature", test_b64_encode(&sig)),
+                                    ("X-Template-Public-Key", s.signer_a.public_key_b64.clone()),
+                                ],
+                                bytes,
+                            )
+                                .into_response();
+                        }
+                        (StatusCode::OK, bytes).into_response()
+                    },
+                ),
+            )
+            .with_state(st);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1) Missing signature metadata -> AuthScopeViolation (and does NOT pin TOFU!)
+        mode_ref.store(1, Ordering::SeqCst);
+        let res_missing = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudTemplateInstall {
+                    api_base_url: Some(api_url.clone()),
+                    template_id: "tpl_sec".into(),
+                    dest_dir: home.join("dest-missing").to_string_lossy().to_string(),
+                    project_name: "Missing Sig".into(),
+                },
+            )
+            .await;
+        assert!(!res_missing.ok);
+        assert_eq!(res_missing.error.unwrap().code, ErrorCode::AuthScopeViolation);
+
+        // 2) Tampered download bytes -> AuthScopeViolation (SHA-256 mismatch)
+        mode_ref.store(2, Ordering::SeqCst);
+        let res_tampered = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudTemplateInstall {
+                    api_base_url: Some(api_url.clone()),
+                    template_id: "tpl_sec".into(),
+                    dest_dir: home.join("dest-tampered").to_string_lossy().to_string(),
+                    project_name: "Tampered".into(),
+                },
+            )
+            .await;
+        assert!(!res_tampered.ok);
+        assert_eq!(res_tampered.error.unwrap().code, ErrorCode::AuthScopeViolation);
+
+        // 3) Valid signed download -> succeeds and TOFU-pins signer_a!
+        mode_ref.store(0, Ordering::SeqCst);
+        let res_ok = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudTemplateInstall {
+                    api_base_url: Some(api_url.clone()),
+                    template_id: "tpl_sec".into(),
+                    dest_dir: home.join("dest-ok").to_string_lossy().to_string(),
+                    project_name: "Valid Signed".into(),
+                },
+            )
+            .await;
+        assert!(res_ok.ok, "valid signed install failed: {:?}", res_ok.error);
+        assert!(bus.profile.data_dir.join("trusted-template-registries.json").is_file());
+
+        // 4) Silent key swap (signer_b) -> rejected by TOFU pin with AuthScopeViolation!
+        mode_ref.store(3, Ordering::SeqCst);
+        let res_swap = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudTemplateInstall {
+                    api_base_url: Some(api_url.clone()),
+                    template_id: "tpl_sec".into(),
+                    dest_dir: home.join("dest-swap").to_string_lossy().to_string(),
+                    project_name: "Key Swap".into(),
+                },
+            )
+            .await;
+        assert!(!res_swap.ok);
+        assert_eq!(res_swap.error.unwrap().code, ErrorCode::AuthScopeViolation);
+
+        // 5) CDN response header fallback with pinned signer_a succeeds!
+        mode_ref.store(4, Ordering::SeqCst);
+        let res_hdr = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudTemplateInstall {
+                    api_base_url: Some(api_url.clone()),
+                    template_id: "tpl_sec".into(),
+                    dest_dir: home.join("dest-hdr").to_string_lossy().to_string(),
+                    project_name: "Header Sig".into(),
+                },
+            )
+            .await;
+        assert!(res_hdr.ok, "header fallback install failed: {:?}", res_hdr.error);
+
+        // 6) Explicit WPMMCC_TEMPLATE_REGISTRY_PUBKEY env pinning requires exact match
+        let env_ok = bus
+            .resolve_trusted_template_registry_pubkey_with_env(
+                &api_url,
+                "PUBKEY_EXACT",
+                Some("PUBKEY_EXACT"),
+            )
+            .unwrap();
+        assert_eq!(env_ok, ("PUBKEY_EXACT".to_string(), false));
+        let env_bad = bus
+            .resolve_trusted_template_registry_pubkey_with_env(
+                &api_url,
+                "PUBKEY_ATTACKER",
+                Some("PUBKEY_EXACT"),
+            )
+            .unwrap_err();
+        assert_eq!(env_bad.code, ErrorCode::AuthScopeViolation);
+
+        srv_task.abort();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn r09_fail_closed_member_verification_offline_cache_and_unverified_reject() {
+        use axum::{Json, Router, routing::get};
+        use tokio::net::TcpListener;
+
+        let home = temp_dir("r09-fail-closed");
+        let bus_a = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("r09fc-a")));
+        let bus_b = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("r09fc-b")));
+        let proj_a = home.join("proj-a");
+        let proj_b = home.join("proj-b");
+        for (bus, dir, name) in [(&bus_a, &proj_a, "FC A"), (&bus_b, &proj_b, "FC B")] {
+            assert!(
+                bus.dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::ProjectInit {
+                        dir: dir.to_string_lossy().to_string(),
+                        name: name.into(),
+                        profile: ProjectProfile::Script,
+                    },
+                )
+                .await
+                .ok
+            );
+        }
+
+        let key = generate_project_e2ee_key().unwrap();
+        let key_b64 = encode_e2ee_key_b64(&key);
+        fs::create_dir_all(proj_a.join("src")).unwrap();
+        fs::write(proj_a.join("src/data.txt"), "trusted\n").unwrap();
+        let bundle_path = home.join("fc.tar.zst");
+        pack_incremental_sync_bundle(&proj_a, &bundle_path, None).unwrap();
+        let plain = fs::read(&bundle_path).unwrap();
+
+        let b_listener = bus_b.ensure_direct_sync_listener().await.unwrap();
+        let b_dial = format!("127.0.0.1:{}", b_listener.port());
+
+        // 1) Without cloud login -> fails closed with AuthScopeViolation (NOT fail-open!)
+        let w1 = seal_e2ee_bundle(&plain, &key, &bus_a.identity, "shr_fc", "xfer_fc_1").unwrap();
+        let h1 = direct_push_bundle(&b_dial, "shr_fc", "xfer_fc_1", 1, &w1)
+            .await
+            .unwrap();
+        let pull_unlogged = bus_b
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_b),
+                CommandRequest::P2pNetPull {
+                    shared_project_id: "shr_fc".into(),
+                    relay_url: "direct".into(),
+                    transfer_id: "xfer_fc_1".into(),
+                    total_chunks: 1,
+                    expected_blake3: h1.clone(),
+                    apply_now: false,
+                    e2ee_key: Some(key_b64.clone()),
+                    direct_addr: None,
+                },
+            )
+            .await;
+        assert!(!pull_unlogged.ok);
+        assert_eq!(pull_unlogged.error.unwrap().code, ErrorCode::AuthScopeViolation);
+
+        // 2) Logged into unreachable cloud API with NO cache -> fails closed with EnvUnavailable!
+        assert!(
+            bus_b
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::CloudLogin {
+                        api_base_url: "http://127.0.0.1:1".into(),
+                        email: "b@wpmmcc.dev".into(),
+                        access_token: "tok_fc".into(),
+                    },
+                )
+                .await
+                .ok
+        );
+        let pull_offline_nocache = bus_b
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_b),
+                CommandRequest::P2pNetPull {
+                    shared_project_id: "shr_fc".into(),
+                    relay_url: "direct".into(),
+                    transfer_id: "xfer_fc_1".into(),
+                    total_chunks: 1,
+                    expected_blake3: h1.clone(),
+                    apply_now: false,
+                    e2ee_key: Some(key_b64.clone()),
+                    direct_addr: None,
+                },
+            )
+            .await;
+        assert!(!pull_offline_nocache.ok);
+        assert_eq!(
+            pull_offline_nocache.error.unwrap().code,
+            ErrorCode::EnvUnavailable
+        );
+
+        // 3) Connect to real mock cloud API -> verifies & caches member pubkeys
+        let pk_a = bus_a.identity.public_key_b64.clone();
+        let pk_b = bus_b.identity.public_key_b64.clone();
+        let app = Router::new()
+            .route(
+                "/v1/me",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "user_id": "usr_fc",
+                        "email": "b@wpmmcc.dev",
+                        "is_paid_member": true,
+                        "relay_remaining_bytes": 1_000_000
+                    }))
+                }),
+            )
+            .route(
+                "/v1/shared-projects/{id}/members",
+                get(move || {
+                    let pk_a = pk_a.clone();
+                    let pk_b = pk_b.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "members": [
+                                { "user_id": "usr_a", "public_key_b64": pk_a, "status": "active" },
+                                { "user_id": "usr_b", "public_key_b64": pk_b, "status": "active" }
+                            ]
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        assert!(
+            bus_b
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::CloudLogin {
+                        api_base_url: live_url,
+                        email: "b@wpmmcc.dev".into(),
+                        access_token: "tok_fc".into(),
+                    },
+                )
+                .await
+                .ok
+        );
+        let pull_live = bus_b
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_b),
+                CommandRequest::P2pNetPull {
+                    shared_project_id: "shr_fc".into(),
+                    relay_url: "direct".into(),
+                    transfer_id: "xfer_fc_1".into(),
+                    total_chunks: 1,
+                    expected_blake3: h1.clone(),
+                    apply_now: false,
+                    e2ee_key: Some(key_b64.clone()),
+                    direct_addr: None,
+                },
+            )
+            .await;
+        assert!(pull_live.ok, "live member pull failed: {:?}", pull_live.error);
+        assert!(
+            bus_b
+                .profile
+                .data_dir
+                .join("p2p-member-cache/shr_fc.json")
+                .is_file()
+        );
+
+        // 4) Shut down cloud API -> cached member succeeds WITH P2P_MEMBER_CHECK_CACHED warning, rogue is rejected!
+        srv_task.abort();
+        assert!(
+            bus_b
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::CloudLogin {
+                        api_base_url: "http://127.0.0.1:1".into(),
+                        email: "b@wpmmcc.dev".into(),
+                        access_token: "tok_fc".into(),
+                    },
+                )
+                .await
+                .ok
+        );
+        let pull_cached = bus_b
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_b),
+                CommandRequest::P2pNetPull {
+                    shared_project_id: "shr_fc".into(),
+                    relay_url: "direct".into(),
+                    transfer_id: "xfer_fc_1".into(),
+                    total_chunks: 1,
+                    expected_blake3: h1,
+                    apply_now: false,
+                    e2ee_key: Some(key_b64.clone()),
+                    direct_addr: None,
+                },
+            )
+            .await;
+        assert!(pull_cached.ok, "cached member pull failed: {:?}", pull_cached.error);
+        assert!(
+            pull_cached
+                .advisory_warnings
+                .iter()
+                .any(|w| w.code == "P2P_MEMBER_CHECK_CACHED")
+        );
+
+        // Rogue sender NOT in cache -> AuthScopeViolation
+        let rogue = DeviceIdentity::generate_ephemeral().unwrap();
+        let w_rogue = seal_e2ee_bundle(&plain, &key, &rogue, "shr_fc", "xfer_fc_rogue").unwrap();
+        let h_rogue = direct_push_bundle(&b_dial, "shr_fc", "xfer_fc_rogue", 1, &w_rogue)
+            .await
+            .unwrap();
+        let pull_rogue_cached = bus_b
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_b),
+                CommandRequest::P2pNetPull {
+                    shared_project_id: "shr_fc".into(),
+                    relay_url: "direct".into(),
+                    transfer_id: "xfer_fc_rogue".into(),
+                    total_chunks: 1,
+                    expected_blake3: h_rogue,
+                    apply_now: false,
+                    e2ee_key: Some(key_b64),
+                    direct_addr: None,
+                },
+            )
+            .await;
+        assert!(!pull_rogue_cached.ok);
+        assert_eq!(
+            pull_rogue_cached.error.unwrap().code,
+            ErrorCode::AuthScopeViolation
+        );
+
         let _ = fs::remove_dir_all(home);
     }
 }

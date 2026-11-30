@@ -891,7 +891,7 @@ class PortalBrowserE2E:
         self.spa_server.start()
         log(f"Static SPA server listening at {self.spa_server.base_url}")
 
-        # 2. Start live wpmmcc-cloud-api
+        # 2. Start live wpmmcc-cloud-api (fail-closed live providers; BillingPanel uses explicit sandbox provider)
         cloud_env = clean_no_proxy_env()
         cloud_env["WPMMCC_EXPOSE_DEV_TOKENS"] = "1"
         cloud_env["WPMMCC_ADMIN_TOTP_SECRET"] = ADMIN_TOTP_SECRET
@@ -1002,7 +1002,7 @@ class PortalBrowserE2E:
             f"{self.cloud_url}/v1/billing/checkout",
             method="POST",
             token=token,
-            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+            json_body={"sku": "membership_annual_15usd", "provider": "sandbox"},
         )
         self.assert_true(
             co_st == 200 and co.get("ok") is True,
@@ -1133,6 +1133,25 @@ class PortalBrowserE2E:
         )
         self.pass_check(f"Completed email verification ({verify_tok[:12]}...) and verified active device session `{CREATOR_DEVICE}`")
 
+        # Verify P0 #12 GDPR data export button & rendered summary in AccountPanel
+        cdp.click_button_text("导出我的全部数据 (JSON)", exact=True)
+        cdp.wait_for(
+            f"""(() => {{
+                const box = document.querySelector('[data-testid="account-export-summary"]');
+                if (!box) return false;
+                const txt = box.innerText || "";
+                return txt.includes("导出摘要") && txt.includes({json.dumps(CREATOR_EMAIL)});
+            }})()""",
+            desc="GDPR AccountPanel '导出我的全部数据 (JSON)' summary rendered",
+        )
+        has_delete_controls = cdp.eval_js(
+            'Boolean(document.querySelector(\'[data-testid="account-delete-password"]\') && '
+            'document.querySelector(\'[data-testid="account-delete-confirm-checkbox"]\') && '
+            'document.querySelector(\'[data-testid="account-delete-submit-btn"]\'))'
+        )
+        self.assert_true(bool(has_delete_controls), "Missing GDPR permanent account deletion controls in AccountPanel")
+        self.pass_check("Verified GDPR AccountPanel '导出我的全部数据 (JSON)' summary & deletion controls")
+
         # =====================================================================
         # Panel 3: BillingPanel ($15/year USD & ¥108/year CNY toggle, webhook settle, 1TB quota, receipt)
         # =====================================================================
@@ -1147,6 +1166,11 @@ class PortalBrowserE2E:
         cdp.wait_for(
             'document.body.innerText.includes("$15.00") && document.body.innerText.includes("USD 计价")',
             desc="Stripe currency toggle renders $15.00 USD pricing",
+        )
+        cdp.click_button_text("本地沙箱 / 演示通道", exact=False)
+        cdp.wait_for(
+            'document.body.innerText.includes("$15.00") && document.body.innerText.includes("USD 计价")',
+            desc="Sandbox provider selected for local E2E checkout",
         )
         cdp.click_button_text("订阅 $15", exact=False)
         checkout_dialog = '[role="dialog"][aria-label="收银台支付确认"]'

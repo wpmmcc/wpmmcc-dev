@@ -59,6 +59,7 @@ ALIPAY_APP_ID = "2026000100000001"
 WECHAT_MCH_ID = "1900000109"
 WECHAT_APP_ID = "wx8888888888888888"
 WECHAT_SERIAL_NO = "SERIAL_E2E_202601"
+WECHAT_PLAT_SERIAL_NO = "WX_PLAT_SERIAL_EXT_01"
 WECHAT_API_V3_KEY = "0123456789abcdef0123456789abcdef"
 MAIL_API_KEY = "re_mock_key"
 MAIL_FROM = "noreply@wpmmcc.dev"
@@ -485,6 +486,10 @@ def build_mock_runtime_tar_gz(binary_name: str, version: str) -> bytes:
 class MockProvidersState:
     lock: threading.Lock = field(default_factory=threading.Lock)
     stripe_sessions: list[dict[str, str]] = field(default_factory=list)
+    stripe_session_get_calls: list[dict[str, Any]] = field(default_factory=list)
+    stripe_pi_search_calls: list[dict[str, Any]] = field(default_factory=list)
+    stripe_legacy_pi_by_order: dict[str, str] = field(default_factory=dict)
+    stripe_pi_search_mode: str = "empty"  # "match" | "empty"
     stripe_refunds: list[dict[str, Any]] = field(default_factory=list)
     alipay_calls: list[dict[str, Any]] = field(default_factory=list)
     alipay_refund_calls: list[dict[str, Any]] = field(default_factory=list)
@@ -699,6 +704,102 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
         def do_GET(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+
+            # 1a. Strict Stripe PaymentIntents Search API (`GET /v1/payment_intents/search`)
+            if path == "/v1/payment_intents/search":
+                auth = self.headers.get("Authorization", "")
+                if auth != f"Bearer {STRIPE_SECRET_KEY}":
+                    self._record_error(f"Stripe PI search bad Authorization: {auth!r}")
+                    self._send_json(401, {"error": {"message": "Invalid API Key"}})
+                    return
+                query_str = (qs.get("query") or [""])[0]
+                with state.lock:
+                    state.stripe_pi_search_calls.append({"path": self.path, "query": query_str})
+                    mode = state.stripe_pi_search_mode
+                    legacy_map = dict(state.stripe_legacy_pi_by_order)
+                data: list[dict[str, Any]] = []
+                if mode == "match":
+                    m_oid = re.search(r"metadata\['order_id'\]:'([^']+)'", query_str)
+                    if m_oid and m_oid.group(1) in legacy_map:
+                        oid = m_oid.group(1)
+                        data.append({"id": legacy_map[oid], "metadata": {"order_id": oid}})
+                self._send_json(200, {"object": "search_result", "data": data})
+                return
+
+            # 1b. R-15 Strict Stripe Checkout Sessions List (`GET /v1/checkout/sessions`)
+            if path == "/v1/checkout/sessions":
+                auth = self.headers.get("Authorization", "")
+                if auth != f"Bearer {STRIPE_SECRET_KEY}":
+                    self._record_error(f"Stripe sessions list bad Authorization: {auth!r}")
+                    self._send_json(401, {"error": {"message": "Invalid API Key"}})
+                    return
+                with state.lock:
+                    state.stripe_session_get_calls.append({"path": self.path, "qs": qs})
+                    legacy_map = dict(state.stripe_legacy_pi_by_order)
+                if "client_reference_id" in qs:
+                    self._record_error(
+                        f"Stripe GET /v1/checkout/sessions received unsupported param client_reference_id: {self.path}"
+                    )
+                    self._send_json(
+                        400,
+                        {
+                            "error": {
+                                "type": "invalid_request_error",
+                                "code": "parameter_unknown",
+                                "param": "client_reference_id",
+                            }
+                        },
+                    )
+                    return
+                # Always put an unrelated customer's checkout session FIRST in data[]
+                sessions: list[dict[str, Any]] = [
+                    {
+                        "id": "cs_unrelated_other_customer",
+                        "object": "checkout.session",
+                        "client_reference_id": "ord_unrelated_other_customer",
+                        "payment_intent": "pi_unrelated_other",
+                        "metadata": {"order_id": "ord_unrelated_other_customer"},
+                    }
+                ]
+                for oid, pi in legacy_map.items():
+                    sessions.append(
+                        {
+                            "id": f"cs_test_{oid}",
+                            "object": "checkout.session",
+                            "client_reference_id": oid,
+                            "payment_intent": pi,
+                            "metadata": {"order_id": oid},
+                        }
+                    )
+                self._send_json(200, {"object": "list", "has_more": False, "data": sessions})
+                return
+
+            # 1c. Stripe Checkout Session Retrieve (`GET /v1/checkout/sessions/<id>`)
+            if path.startswith("/v1/checkout/sessions/"):
+                auth = self.headers.get("Authorization", "")
+                if auth != f"Bearer {STRIPE_SECRET_KEY}":
+                    self._send_json(401, {"error": {"message": "Invalid API Key"}})
+                    return
+                cs_id = path.rsplit("/", 1)[-1]
+                with state.lock:
+                    state.stripe_session_get_calls.append({"path": self.path, "cs_id": cs_id})
+                    legacy_map = dict(state.stripe_legacy_pi_by_order)
+                for oid, pi in legacy_map.items():
+                    if cs_id == f"cs_test_{oid}":
+                        self._send_json(
+                            200,
+                            {
+                                "id": cs_id,
+                                "object": "checkout.session",
+                                "client_reference_id": oid,
+                                "payment_intent": pi,
+                                "metadata": {"order_id": oid},
+                            },
+                        )
+                        return
+                self._send_json(404, {"error": {"message": "No such checkout.session"}})
+                return
 
             # 5. S3 Presigned GET
             if path.startswith(f"/{S3_BUCKET}/"):
@@ -1410,6 +1511,7 @@ class ExternalMockE2EHarness:
                 "WPMMCC_WECHAT_API_V3_KEY": WECHAT_API_V3_KEY,
                 "WPMMCC_WECHAT_PRIVATE_KEY_PEM": wx_mch_priv_pem,
                 "WPMMCC_WECHAT_PLATFORM_PUBLIC_KEY_PEM": wx_plat_pub_pem,
+                "WPMMCC_WECHAT_PLATFORM_SERIAL_NO": WECHAT_PLAT_SERIAL_NO,
                 "WPMMCC_WECHAT_NOTIFY_URL": f"{self.cloud_url}/v1/billing/webhook/wechat",
                 "WPMMCC_MAIL_API_URL": f"{self.mock_base}/mail",
                 "WPMMCC_MAIL_API_KEY": MAIL_API_KEY,
@@ -1695,6 +1797,219 @@ class ExternalMockE2EHarness:
         )
         self.pass_check("Admin refund triggered outbound Stripe POST /v1/refunds (succeeded), downgraded membership & nested charge.refunded idempotent")
 
+        # 1i. R-11 Mixed Stripe Refund Events: charge.refunded(800) + refund.updated(re_mix_ext_1, 800) -> still paid (800c),
+        #     then refund.updated(re_mix_ext_2, 700) -> refunded (is_paid_member == False)!
+        st, chk_mix = http_json(
+            f"{self.cloud_url}/v1/billing/checkout",
+            method="POST",
+            token=token,
+            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+        )
+        self.assert_true(st == 200 and chk_mix.get("ok"), f"Stripe mixed-refund checkout failed: {st} {chk_mix}")
+        ord_mix = chk_mix["order_id"]
+        pi_mix = f"pi_mix_{ord_mix}"
+        mix_paid_body = json.dumps(
+            {
+                "id": f"evt_paid_{ord_mix}",
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "id": f"cs_test_{ord_mix}",
+                        "payment_intent": pi_mix,
+                        "payment_status": "paid",
+                        "amount_total": 1500,
+                        "currency": "usd",
+                        "client_reference_id": ord_mix,
+                        "metadata": {"order_id": ord_mix},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        st, wh_mix_paid = http_json(
+            f"{self.cloud_url}/v1/billing/webhook/stripe",
+            method="POST",
+            raw_body=mix_paid_body,
+            headers=sign_stripe(int(time.time()), mix_paid_body),
+        )
+        self.assert_true(st == 200 and wh_mix_paid.get("activated") is True, f"Mixed-refund settle failed: {st} {wh_mix_paid}")
+
+        ch_mix_body = json.dumps(
+            {
+                "id": f"evt_ch_mix_{ord_mix}",
+                "type": "charge.refunded",
+                "data": {
+                    "object": {
+                        "id": f"ch_mix_{ord_mix}",
+                        "payment_intent": pi_mix,
+                        "amount": 1500,
+                        "amount_refunded": 800,
+                        "currency": "usd",
+                        "refunded": False,
+                        "metadata": {"order_id": ord_mix},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        st, wh_ch_mix = http_json(
+            f"{self.cloud_url}/v1/billing/webhook/stripe",
+            method="POST",
+            raw_body=ch_mix_body,
+            headers=sign_stripe(int(time.time()), ch_mix_body),
+        )
+        self.assert_true(
+            st == 200 and wh_ch_mix.get("action") == "partially_refunded",
+            f"R-11 charge.refunded(800) failed: {st} {wh_ch_mix}",
+        )
+
+        ru1_body = json.dumps(
+            {
+                "id": f"evt_ru1_{ord_mix}",
+                "type": "refund.updated",
+                "data": {
+                    "object": {
+                        "id": "re_mix_ext_1",
+                        "payment_intent": pi_mix,
+                        "amount": 800,
+                        "status": "succeeded",
+                        "metadata": {"order_id": ord_mix},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        st, wh_ru1 = http_json(
+            f"{self.cloud_url}/v1/billing/webhook/stripe",
+            method="POST",
+            raw_body=ru1_body,
+            headers=sign_stripe(int(time.time()), ru1_body),
+        )
+        self.assert_true(
+            st == 200 and wh_ru1.get("action") == "partially_refunded",
+            f"R-11 refund.updated(re_mix_ext_1, 800) must stay partially_refunded (no double-count): {st} {wh_ru1}",
+        )
+        st, me_mix1 = http_json(f"{self.cloud_url}/v1/me", token=token)
+        self.assert_true(
+            st == 200 and me_mix1.get("is_paid_member") is True,
+            f"R-11 mixed partial refund wrongly revoked membership: {me_mix1}",
+        )
+        st, ords_mix = http_json(f"{self.cloud_url}/v1/billing/orders", token=token)
+        mix_ord_row = next((o for o in ords_mix.get("orders", []) if o.get("order_id") == ord_mix), None)
+        self.assert_true(
+            mix_ord_row is not None
+            and mix_ord_row.get("refunded_amount_cents") == 800
+            and mix_ord_row.get("status") != "refunded",
+            f"R-11 expected refunded_amount_cents==800 & non-refunded status, got: {mix_ord_row}",
+        )
+
+        ru2_body = json.dumps(
+            {
+                "id": f"evt_ru2_{ord_mix}",
+                "type": "refund.updated",
+                "data": {
+                    "object": {
+                        "id": "re_mix_ext_2",
+                        "payment_intent": pi_mix,
+                        "amount": 700,
+                        "status": "succeeded",
+                        "metadata": {"order_id": ord_mix},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        st, wh_ru2 = http_json(
+            f"{self.cloud_url}/v1/billing/webhook/stripe",
+            method="POST",
+            raw_body=ru2_body,
+            headers=sign_stripe(int(time.time()), ru2_body),
+        )
+        self.assert_true(
+            st == 200 and wh_ru2.get("action") == "refunded",
+            f"R-11 refund.updated(re_mix_ext_2, 700) should reach full refund: {st} {wh_ru2}",
+        )
+        st, me_mix2 = http_json(f"{self.cloud_url}/v1/me", token=token)
+        self.assert_true(
+            st == 200 and me_mix2.get("is_paid_member") is False,
+            f"R-11 full cumulative refund did not revoke membership: {me_mix2}",
+        )
+        self.pass_check("R-11 mixed Stripe charge.refunded(800) + refund.updated(re_mix_ext_1=800, re_mix_ext_2=700) avoided double-count & revoked cleanly at 1500c")
+
+        # 1j. R-15 Strict Stripe Legacy Refund (both GET /v1/payment_intents/search & GET /v1/checkout/sessions pagination)
+        # First: session pagination (search returns empty; cs_unrelated_other_customer is FIRST; client_reference_id param returns 400)
+        st, chk_r15_a = http_json(
+            f"{self.cloud_url}/v1/billing/checkout",
+            method="POST",
+            token=token,
+            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+        )
+        self.assert_true(st == 200 and chk_r15_a.get("ok"), f"R-15a checkout failed: {st} {chk_r15_a}")
+        ord_r15_a = chk_r15_a["order_id"]
+        sb_body_a = json.dumps({"order_id": ord_r15_a, "status": "paid"}).encode("utf-8")
+        sb_sig_a = base64.b64encode(hmac.new(BILLING_HMAC_SECRET.encode("utf-8"), sb_body_a, hashlib.sha256).digest()).decode("ascii")
+        st, _ = http_json(
+            f"{self.cloud_url}/v1/billing/webhook",
+            method="POST",
+            raw_body=sb_body_a,
+            headers={"Content-Type": "application/json", "X-Billing-Signature": sb_sig_a},
+        )
+        self.assert_true(st == 200, f"R-15a legacy settle failed: {st}")
+        with self.mock_state.lock:
+            self.mock_state.stripe_pi_search_mode = "empty"
+            self.mock_state.stripe_legacy_pi_by_order[ord_r15_a] = f"pi_r15_page_{ord_r15_a}"
+        st, ref_r15_a = http_json(
+            f"{self.cloud_url}/v1/admin/orders/{ord_r15_a}/refund",
+            method="POST",
+            headers={"X-Admin-Secret": ADMIN_SECRET, "X-Admin-Actor": "ext-e2e-admin"},
+            json_body={"reason": "r15_strict_session_pagination"},
+        )
+        self.assert_true(
+            st == 200 and ref_r15_a.get("status") == "refunded" and ref_r15_a.get("refund_channel_status") == "succeeded",
+            f"R-15a strict Stripe session pagination refund failed: {st} {ref_r15_a}",
+        )
+
+        # Second: GET /v1/payment_intents/search match mode
+        st, chk_r15_b = http_json(
+            f"{self.cloud_url}/v1/billing/checkout",
+            method="POST",
+            token=token,
+            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+        )
+        self.assert_true(st == 200 and chk_r15_b.get("ok"), f"R-15b checkout failed: {st} {chk_r15_b}")
+        ord_r15_b = chk_r15_b["order_id"]
+        sb_body_b = json.dumps({"order_id": ord_r15_b, "status": "paid"}).encode("utf-8")
+        sb_sig_b = base64.b64encode(hmac.new(BILLING_HMAC_SECRET.encode("utf-8"), sb_body_b, hashlib.sha256).digest()).decode("ascii")
+        st, _ = http_json(
+            f"{self.cloud_url}/v1/billing/webhook",
+            method="POST",
+            raw_body=sb_body_b,
+            headers={"Content-Type": "application/json", "X-Billing-Signature": sb_sig_b},
+        )
+        self.assert_true(st == 200, f"R-15b legacy settle failed: {st}")
+        with self.mock_state.lock:
+            self.mock_state.stripe_pi_search_mode = "match"
+            self.mock_state.stripe_legacy_pi_by_order[ord_r15_b] = f"pi_r15_search_{ord_r15_b}"
+        st, ref_r15_b = http_json(
+            f"{self.cloud_url}/v1/admin/orders/{ord_r15_b}/refund",
+            method="POST",
+            headers={"X-Admin-Secret": ADMIN_SECRET, "X-Admin-Actor": "ext-e2e-admin"},
+            json_body={"reason": "r15_strict_pi_search"},
+        )
+        self.assert_true(
+            st == 200 and ref_r15_b.get("status") == "refunded" and ref_r15_b.get("refund_channel_status") == "succeeded",
+            f"R-15b strict Stripe PI search refund failed: {st} {ref_r15_b}",
+        )
+        with self.mock_state.lock:
+            refund_pis = [c["payment_intent"] for c in self.mock_state.stripe_refunds]
+            pi_search_cnt = len(self.mock_state.stripe_pi_search_calls)
+            sess_get_cnt = len(self.mock_state.stripe_session_get_calls)
+        self.assert_true(
+            f"pi_r15_page_{ord_r15_a}" in refund_pis
+            and f"pi_r15_search_{ord_r15_b}" in refund_pis
+            and "pi_unrelated_other" not in refund_pis
+            and pi_search_cnt >= 2
+            and sess_get_cnt >= 1,
+            f"R-15 strict mock verification failed: pis={refund_pis} search={pi_search_cnt} sess={sess_get_cnt}",
+        )
+        self.pass_check("R-15 strict Stripe mock verified GET /v1/payment_intents/search & GET /v1/checkout/sessions pagination (zero client_reference_id param, skipped unrelated first session)")
+
     # ------------------------------------------------------------------
     # Integration 2: Alipay OpenAPI (Official RSA2 precreate/refund + form-urlencoded notify)
     # ------------------------------------------------------------------
@@ -1868,6 +2183,7 @@ class ExternalMockE2EHarness:
             header_nonce: str,
             gcm_nonce_12: str,
             aad: str = "transaction",
+            serial: str | None = WECHAT_PLAT_SERIAL_NO,
         ) -> tuple[bytes, dict[str, str]]:
             pt = json.dumps(resource_obj, separators=(",", ":")).encode("utf-8")
             ct_b64 = aes_256_gcm_encrypt_b64(WECHAT_API_V3_KEY, gcm_nonce_12, aad, pt)
@@ -1893,6 +2209,8 @@ class ExternalMockE2EHarness:
                 "Wechatpay-Nonce": header_nonce,
                 "Wechatpay-Signature": sig,
             }
+            if serial is not None:
+                hdrs["Wechatpay-Serial"] = serial
             return body, hdrs
 
         st, chk = http_json(
@@ -1963,6 +2281,30 @@ class ExternalMockE2EHarness:
             headers=bad_hdrs,
         )
         self.assert_true(st == 401, f"Tampered WeChat webhook should return 401, got {st}")
+
+        # Negative 3d: missing Wechatpay-Serial -> 401
+        no_ser_body, no_ser_hdrs = build_wechat_v3_notify(
+            "TRANSACTION.SUCCESS", paid_resource, now_ts, "nonce-noser", "noncegcm0031", serial=None
+        )
+        st, _ = http_json(
+            f"{self.cloud_url}/v1/billing/webhook/wechat",
+            method="POST",
+            raw_body=no_ser_body,
+            headers=no_ser_hdrs,
+        )
+        self.assert_true(st == 401, f"WeChat webhook missing Wechatpay-Serial must return 401, got {st}")
+
+        # Negative 3e: mismatched Wechatpay-Serial -> 401
+        bad_ser_body, bad_ser_hdrs = build_wechat_v3_notify(
+            "TRANSACTION.SUCCESS", paid_resource, now_ts, "nonce-badser", "noncegcm0032", serial="WX_PLAT_SERIAL_WRONG"
+        )
+        st, _ = http_json(
+            f"{self.cloud_url}/v1/billing/webhook/wechat",
+            method="POST",
+            raw_body=bad_ser_body,
+            headers=bad_ser_hdrs,
+        )
+        self.assert_true(st == 401, f"WeChat webhook mismatched Wechatpay-Serial must return 401, got {st}")
 
         # Positive: official RSA2048 + AEAD_AES_256_GCM TRANSACTION.SUCCESS -> 200 paid + topup +1TB
         good_body, good_hdrs = build_wechat_v3_notify(

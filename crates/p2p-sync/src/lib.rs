@@ -8,6 +8,8 @@ pub mod stun_punch;
 pub mod sync_bundle;
 pub mod transport;
 
+pub use identity::verify_ed25519;
+
 use thiserror::Error;
 use wpmmcc_pm_engine::PmError;
 
@@ -704,12 +706,22 @@ mod tests {
     }
 
     #[test]
-    fn r03_discover_candidate_direct_addrs_returns_loopback_last() {
+    fn r03_discover_candidate_direct_addrs_omits_loopback_when_lan_exists() {
         let addrs = transport::discover_candidate_direct_addrs(45123);
         assert!(!addrs.is_empty());
-        assert_eq!(addrs.last().map(String::as_str), Some("127.0.0.1:45123"));
         for addr in &addrs {
             assert!(!addr.starts_with("0.0.0.0:"), "must never advertise 0.0.0.0: {addr}");
+        }
+        let has_non_loopback = addrs
+            .iter()
+            .any(|a| !a.starts_with("127.") && !a.starts_with("localhost:"));
+        if has_non_loopback {
+            assert!(
+                !addrs.iter().any(|a| a == "127.0.0.1:45123"),
+                "must not advertise loopback when a routable LAN IP exists: {addrs:?}"
+            );
+        } else {
+            assert_eq!(addrs, vec!["127.0.0.1:45123".to_string()]);
         }
     }
 }

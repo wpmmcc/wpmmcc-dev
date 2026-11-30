@@ -1,7 +1,18 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, CloudCog, GitBranch, Plus, RefreshCw, Trash2 } from "lucide-react";
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  CloudCog,
+  GitBranch,
+  History,
+  Plus,
+  RefreshCw,
+  Trash2,
+} from "lucide-react";
 import {
   dispatch,
+  type AuditLogEntryDto,
   type BoardCardDto,
   type IssueSyncReportDto,
   type WorktreeInfoDto,
@@ -20,10 +31,28 @@ const COLUMNS: Array<{ key: BoardCardDto["column"]; label: string }> = [
   { key: "done", label: "已完成" },
 ];
 
+function permissionBadgeClass(level: string): string {
+  const upper = level.toUpperCase();
+  if (upper.startsWith("L3")) return "bg-rose-100 text-rose-800 border-rose-200";
+  if (upper.startsWith("L2")) return "bg-amber-100 text-amber-800 border-amber-200";
+  if (upper.startsWith("L1")) return "bg-sky-100 text-sky-800 border-sky-200";
+  return "bg-slate-100 text-slate-700 border-slate-200";
+}
+
 export default function BoardTab({ projectDir, refreshToken }: Props) {
   const [cards, setCards] = useState<BoardCardDto[]>([]);
   const [newTitle, setNewTitle] = useState("");
   const [advisory, setAdvisory] = useState<string | null>(null);
+  const [boardError, setBoardError] = useState<string | null>(null);
+  const [togglingKey, setTogglingKey] = useState<string | null>(null);
+  const [pendingCompleteCard, setPendingCompleteCard] = useState<BoardCardDto | null>(null);
+  const [completeBusy, setCompleteBusy] = useState(false);
+
+  // Local persistent SQLite audit feed
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntryDto[]>([]);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditOpen, setAuditOpen] = useState(true);
+
   const [syncProvider, setSyncProvider] = useState("github");
   const [syncApiBase, setSyncApiBase] = useState("https://api.github.com");
   const [syncRepo, setSyncRepo] = useState("");
@@ -42,11 +71,32 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
   } | null>(null);
   const [wtBusy, setWtBusy] = useState(false);
 
+  const loadAuditLogs = async () => {
+    setAuditLoading(true);
+    try {
+      const res = await dispatch(projectDir.trim() || null, {
+        command: "audit_log_list",
+        params: { limit: 20 },
+      });
+      if (res.ok && res.data && typeof res.data === "object" && "logs" in res.data) {
+        const logs = (res.data as { logs?: AuditLogEntryDto[] }).logs;
+        setAuditLogs(Array.isArray(logs) ? logs : []);
+      }
+    } finally {
+      setAuditLoading(false);
+    }
+  };
+
   const loadCards = async () => {
-    if (!projectDir.trim()) return;
+    const auditPromise = loadAuditLogs();
+    if (!projectDir.trim()) {
+      await auditPromise;
+      return;
+    }
     const [cardsRes, wtRes] = await Promise.all([
       dispatch(projectDir, { command: "board_list" }),
       dispatch(projectDir, { command: "worktree_list" }),
+      auditPromise,
     ]);
     if (cardsRes.ok && cardsRes.data && typeof cardsRes.data === "object" && "cards" in cardsRes.data) {
       setCards((cardsRes.data as { cards: BoardCardDto[] }).cards);
@@ -62,20 +112,70 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
 
   const handleAddCard = async () => {
     if (!newTitle.trim()) return;
+    setBoardError(null);
     const res = await dispatch(projectDir, {
       command: "board_upsert",
       params: { card_id: null, title: newTitle.trim(), column: "todo", note: null },
     });
-    if (res.advisory_warnings.length > 0) {
+    if (!res.ok) {
+      setBoardError(res.error?.message ?? "新建卡片失败");
+    } else if (res.advisory_warnings.length > 0) {
       setAdvisory(res.advisory_warnings.map((w) => w.message).join("；"));
     }
     setNewTitle("");
     await loadCards();
   };
 
-  const handleComplete = async (cardId: string) => {
-    await dispatch(projectDir, { command: "board_complete", params: { card_id: cardId } });
-    await loadCards();
+  const handleToggleChecklistStep = async (
+    cardId: string,
+    step: number,
+    nextPassed: boolean
+  ) => {
+    const key = `${cardId}:${step}`;
+    setTogglingKey(key);
+    setBoardError(null);
+    try {
+      const res = await dispatch(projectDir, {
+        command: "board_checklist_toggle",
+        params: { card_id: cardId, step, passed: nextPassed },
+      });
+      if (!res.ok) {
+        setBoardError(res.error?.message ?? `更新验收步骤 #${step} 失败`);
+      }
+      await loadCards();
+    } finally {
+      setTogglingKey(null);
+    }
+  };
+
+  const handleRequestComplete = (card: BoardCardDto) => {
+    const checklist = Array.isArray(card.checklist) ? card.checklist : [];
+    const remaining = checklist.filter((i) => !i.passed).length;
+    if (remaining > 0) {
+      setBoardError(`尚有 ${remaining} 条验收步骤未勾选，请逐条勾选通过后再执行 L3 验收。`);
+      return;
+    }
+    setBoardError(null);
+    setPendingCompleteCard(card);
+  };
+
+  const confirmCompleteCard = async () => {
+    if (!pendingCompleteCard) return;
+    setCompleteBusy(true);
+    setBoardError(null);
+    try {
+      const res = await dispatch(projectDir, {
+        command: "board_complete",
+        params: { card_id: pendingCompleteCard.card_id },
+      });
+      if (!res.ok) {
+        setBoardError(res.error?.message ?? "验收通过操作失败");
+      }
+      await loadCards();
+    } finally {
+      setCompleteBusy(false);
+      setPendingCompleteCard(null);
+    }
   };
 
   const handleSyncExternal = async () => {
@@ -171,6 +271,12 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
         </div>
       )}
 
+      {boardError && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-800">
+          {boardError}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
         {COLUMNS.map((col) => {
           const items = cards.filter((c) => c.column === col.key);
@@ -183,24 +289,98 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                 </span>
               </div>
               <div className="space-y-2.5">
-                {items.map((card) => (
-                  <div
-                    key={card.card_id}
-                    className="rounded-xl border border-slate-100 bg-slate-50 p-3 text-xs"
-                  >
-                    <div className="font-mono text-[10px] text-slate-400">{card.card_id}</div>
-                    <div className="mt-1 font-medium text-slate-800">{card.title}</div>
-                    {card.note && <p className="mt-1 text-[11px] text-slate-500">{card.note}</p>}
-                    {col.key === "testing" && (
-                      <button
-                        onClick={() => void handleComplete(card.card_id)}
-                        className="mt-2 flex w-full items-center justify-center gap-1 rounded-md bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
-                      >
-                        <CheckCircle2 className="h-3 w-3" /> 验收通过 (L3)
-                      </button>
-                    )}
-                  </div>
-                ))}
+                {items.map((card) => {
+                  const checklist = Array.isArray(card.checklist) ? card.checklist : [];
+                  const passedCount = checklist.filter((i) => i.passed).length;
+                  const unpassedCount = checklist.length - passedCount;
+                  const hasUnpassed = unpassedCount > 0;
+                  return (
+                    <div
+                      key={card.card_id}
+                      className="rounded-xl border border-slate-100 bg-slate-50 p-3 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-mono text-[10px] text-slate-400">
+                          {card.card_id}
+                        </span>
+                        {checklist.length > 0 && (
+                          <span
+                            className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                              hasUnpassed
+                                ? "bg-amber-100 text-amber-800"
+                                : "bg-emerald-100 text-emerald-800"
+                            }`}
+                          >
+                            验收 {passedCount}/{checklist.length}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1 font-medium text-slate-800">{card.title}</div>
+                      {card.note && <p className="mt-1 text-[11px] text-slate-500">{card.note}</p>}
+
+                      {checklist.length > 0 && (
+                        <div className="mt-2 space-y-1.5 rounded-lg border border-slate-200/80 bg-white p-2">
+                          <div className="text-[10px] font-semibold text-slate-500">
+                            验收步骤清单
+                          </div>
+                          {checklist.map((item) => {
+                            const key = `${card.card_id}:${item.step}`;
+                            const busy = togglingKey === key;
+                            return (
+                              <label
+                                key={item.step}
+                                className="flex cursor-pointer items-start gap-1.5 text-[11px] leading-snug text-slate-700"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(item.passed)}
+                                  disabled={busy}
+                                  onChange={() =>
+                                    void handleToggleChecklistStep(
+                                      card.card_id,
+                                      item.step,
+                                      !item.passed
+                                    )
+                                  }
+                                  className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                                />
+                                <span className={item.passed ? "text-slate-400 line-through" : ""}>
+                                  <span className="font-mono text-[10px] text-slate-400">
+                                    #{item.step}
+                                  </span>{" "}
+                                  {item.action}
+                                  {item.expected && (
+                                    <span className="block text-[10px] text-slate-500">
+                                      预期：{item.expected}
+                                    </span>
+                                  )}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {col.key === "testing" && (
+                        <div className="mt-2 space-y-1.5">
+                          {hasUnpassed && (
+                            <div className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800">
+                              尚有 {unpassedCount} 条验收步骤未勾选
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            disabled={hasUnpassed}
+                            onClick={() => handleRequestComplete(card)}
+                            className="flex w-full items-center justify-center gap-1 rounded-md bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
+                          >
+                            <CheckCircle2 className="h-3 w-3" /> 验收通过 (L3)
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           );
@@ -342,6 +522,150 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
           </div>
         )}
       </section>
+
+      {/* Local Persistent SQLite Audit Feed */}
+      <section
+        data-testid="board-audit-feed"
+        className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 text-xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setAuditOpen((prev) => !prev)}
+            className="flex items-center gap-2 font-semibold text-slate-800 hover:text-slate-950"
+          >
+            <History className="h-4 w-4 text-slate-600" />
+            <span>本地 Agent 与控制面操作审计流 (SQLite 持久化)</span>
+            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-normal text-slate-600">
+              {auditLogs.length} 条
+            </span>
+            {auditOpen ? (
+              <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+            )}
+          </button>
+          <button
+            type="button"
+            data-testid="board-audit-refresh-btn"
+            disabled={auditLoading}
+            onClick={() => void loadAuditLogs()}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${auditLoading ? "animate-spin" : ""}`} />
+            刷新审计流
+          </button>
+        </div>
+
+        {auditOpen && (
+          <>
+            {auditLogs.length === 0 ? (
+              <p className="text-[11px] text-slate-500">
+                {auditLoading
+                  ? "正在加载本地操作审计记录..."
+                  : "暂无本地操作审计记录；执行看板操作、MCP 工具调用或 L1–L3 控制面命令后将自动持久化记录在此。"}
+              </p>
+            ) : (
+              <div className="max-h-64 overflow-auto rounded-xl border border-slate-100">
+                <table className="w-full border-collapse text-left text-[11px]">
+                  <thead className="sticky top-0 bg-slate-50 text-[10px] text-slate-500">
+                    <tr className="border-b border-slate-200">
+                      <th className="px-2.5 py-1.5 font-medium">时间</th>
+                      <th className="px-2.5 py-1.5 font-medium">调用方</th>
+                      <th className="px-2.5 py-1.5 font-medium">命令</th>
+                      <th className="px-2.5 py-1.5 font-medium">分级</th>
+                      <th className="px-2.5 py-1.5 font-medium">状态</th>
+                      <th className="px-2.5 py-1.5 font-medium">摘要</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {auditLogs.map((entry) => (
+                      <tr key={entry.id} className="hover:bg-slate-50/70">
+                        <td className="whitespace-nowrap px-2.5 py-1.5 font-mono text-[10px] text-slate-500">
+                          {new Date(entry.timestamp_ms).toLocaleTimeString()}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-1.5 text-slate-700">
+                          <span className="font-medium">{entry.caller_kind}</span>
+                          {entry.caller_id && (
+                            <span className="ml-1 font-mono text-[10px] text-slate-400">
+                              ({entry.caller_id})
+                            </span>
+                          )}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-1.5 font-mono text-slate-800">
+                          {entry.command_id}
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-1.5">
+                          <span
+                            className={`inline-block rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${permissionBadgeClass(
+                              entry.permission_level
+                            )}`}
+                          >
+                            {entry.permission_level}
+                          </span>
+                        </td>
+                        <td className="whitespace-nowrap px-2.5 py-1.5">
+                          {entry.ok ? (
+                            <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700">
+                              OK
+                            </span>
+                          ) : (
+                            <span className="rounded bg-rose-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-rose-700">
+                              {entry.error_code ?? "ERR"}
+                            </span>
+                          )}
+                        </td>
+                        <td
+                          className="max-w-xs truncate px-2.5 py-1.5 text-slate-600"
+                          title={entry.detail_summary}
+                        >
+                          {entry.detail_summary}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )}
+      </section>
+
+      <ConfirmL3Modal
+        open={pendingCompleteCard !== null}
+        title="确认验收通过并完成任务卡片 (L3)"
+        description={
+          pendingCompleteCard
+            ? (() => {
+                const cl = Array.isArray(pendingCompleteCard.checklist)
+                  ? pendingCompleteCard.checklist
+                  : [];
+                const passed = cl.filter((i) => i.passed).length;
+                const notePart = pendingCompleteCard.note
+                  ? `提测摘要：${pendingCompleteCard.note}。`
+                  : "";
+                return `确认将任务「${pendingCompleteCard.title}」移入「已完成」列？${notePart}验收步骤已通过 ${passed}/${cl.length} 项（L3 人类独占验收）。`;
+              })()
+            : ""
+        }
+        targetSummary={
+          pendingCompleteCard
+            ? (() => {
+                const cl = Array.isArray(pendingCompleteCard.checklist)
+                  ? pendingCompleteCard.checklist
+                  : [];
+                const passed = cl.filter((i) => i.passed).length;
+                return `${pendingCompleteCard.card_id} · ${pendingCompleteCard.title} | 验收通过 ${passed}/${cl.length}${
+                  pendingCompleteCard.note ? ` | ${pendingCompleteCard.note}` : ""
+                }`;
+              })()
+            : undefined
+        }
+        confirmLabel="确认验收通过 (L3)"
+        busy={completeBusy}
+        onCancel={() => setPendingCompleteCard(null)}
+        onConfirm={() => void confirmCompleteCard()}
+      />
 
       <ConfirmL3Modal
         open={pendingWtRemove !== null}

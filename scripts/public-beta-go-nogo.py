@@ -525,6 +525,33 @@ def check_gate_04_postgres_s3_and_dr(root: pathlib.Path) -> GateResult:
             )
         )
 
+    mig_06 = (
+        root / "apps" / "cloud-api" / "migrations" / "0006_legacy_order_links_currency_and_gdpr.sql"
+    )
+    if mig_06.is_file():
+        sql6 = _read_text(mig_06)
+        has_06 = (
+            "SET currency = 'CNY'" in sql6
+            and "mgr_legacy_" in sql6
+            and "bat_legacy_" in sql6
+            and "PRAGMA " not in sql6.upper()
+        )
+        checks.append(
+            CheckItem(
+                "0006_legacy_order_links_currency_and_gdpr.sql repairs legacy CNY currency & order_id links",
+                has_06,
+                str(mig_06.relative_to(root)),
+            )
+        )
+    else:
+        checks.append(
+            CheckItem(
+                "0006_legacy_order_links_currency_and_gdpr.sql exists",
+                False,
+                f"Missing {mig_06}",
+            )
+        )
+
     pg_store = root / "apps" / "cloud-api" / "src" / "pg_store.rs"
     storage_rs = root / "apps" / "cloud-api" / "src" / "storage.rs"
     pg_txt = _read_text(pg_store) if pg_store.is_file() else ""
@@ -1020,7 +1047,12 @@ def check_gate_10_diagnostics_and_deploy_hygiene(root: pathlib.Path) -> GateResu
     secret_patterns = (
         ("Stripe live key", re.compile(r"sk_live_[0-9A-Za-z]{16,}")),
         ("AWS access key", re.compile(r"AKIA[0-9A-Z]{16}")),
-        ("PEM private key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
+        (
+            "PEM private key",
+            re.compile(
+                r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----(?:\\n|\s+)(?!REPLACE_WITH_)[A-Za-z0-9+/=]{16,}"
+            ),
+        ),
     )
     leaks: list[str] = []
     if deploy_dir.is_dir():
@@ -1107,7 +1139,7 @@ REPORT_TITLE = "Engineering Asset & Static Compliance Audit (NOT a Production Pu
 DYNAMIC_LOCAL_SUITES: tuple[tuple[str, str], ...] = (
     (
         "scripts/verify-fix-review-r01-17.py",
-        "Adversarial verification suite for R-01..R-17, S-01..S-05, ISS-09-CONCURRENT & P3 (SQLite + PostgreSQL 16)",
+        "Adversarial verification suite for R-01..R-17, Round 2 & P0 hardening (R-04-FRESH, R-10-LEGACY-REFUND, R-11-MIXED, R-13-LEGACY-CNY, R-15-STRICT-STRIPE, R-17-UNMATCHED-NO-UV, P0-01-02-03-SECURITY, P0-04-TPL-SIG, P0-10-MISSING-COMPOSE-CLI, P0-12-GDPR), S-01..S-05, ISS-09-CONCURRENT & P3 (SQLite + PostgreSQL 16)",
     ),
     (
         "scripts/verify-6platform-runner.py",

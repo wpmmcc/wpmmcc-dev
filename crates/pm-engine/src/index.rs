@@ -10,8 +10,8 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use wpmmcc_protocol::{
-    BoardCard, ChangeDeltaCard, DecisionCard, IndexedProject, IssueRecord, PortLease, ProjectMode,
-    ProjectProfile, SearchHit, SpecDocument, WpmmccProject,
+    AuditLogEntry, BoardCard, ChangeDeltaCard, DecisionCard, IndexedProject, IssueRecord,
+    PortLease, ProjectMode, ProjectProfile, SearchHit, SpecDocument, WpmmccProject,
 };
 
 use crate::PmError;
@@ -650,6 +650,106 @@ impl LocalIndex {
         }
         Ok(out)
     }
+
+    /// Return the current SQLite `PRAGMA user_version` schema revision.
+    pub fn schema_version(&self) -> Result<i32, PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        Ok(ver)
+    }
+
+    /// Persist a command execution audit log row while retaining at most the latest 5,000 rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audit_log(
+        &self,
+        caller_kind: &str,
+        caller_id: &str,
+        command_id: &str,
+        permission_level: &str,
+        project_scope: &str,
+        ok: bool,
+        error_code: Option<&str>,
+        detail_summary: &str,
+    ) -> Result<(), PmError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let tx = conn.transaction()?;
+        let timestamp_ms = Utc::now().timestamp_millis();
+        tx.execute(
+            "INSERT INTO command_audit_logs (
+                 timestamp_ms, caller_kind, caller_id, command_id, permission_level,
+                 project_scope, ok, error_code, detail_summary
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                timestamp_ms,
+                caller_kind,
+                caller_id,
+                command_id,
+                permission_level,
+                project_scope,
+                i32::from(ok),
+                error_code,
+                detail_summary,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM command_audit_logs
+             WHERE id <= (
+                 SELECT id FROM command_audit_logs
+                 ORDER BY id DESC
+                 LIMIT 1 OFFSET 5000
+             )",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Query persisted command execution audit logs ordered newest-first.
+    pub fn list_audit_logs(
+        &self,
+        project_scope: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<AuditLogEntry>, PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let cap = i64::from(limit.clamp(1, 500));
+        let mut out = Vec::new();
+        if let Some(scope) = project_scope.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, timestamp_ms, caller_kind, caller_id, command_id, permission_level,
+                        project_scope, ok, error_code, detail_summary
+                 FROM command_audit_logs
+                 WHERE project_scope = ?1
+                 ORDER BY timestamp_ms DESC, id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![scope, cap], map_audit_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, timestamp_ms, caller_kind, caller_id, command_id, permission_level,
+                        project_scope, ok, error_code, detail_summary
+                 FROM command_audit_logs
+                 ORDER BY timestamp_ms DESC, id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![cap], map_audit_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn init_schema(conn: &Connection) -> Result<(), PmError> {
@@ -659,60 +759,118 @@ fn init_schema(conn: &Connection) -> Result<(), PmError> {
         PRAGMA synchronous = NORMAL;
         PRAGMA busy_timeout = 5000;
         PRAGMA foreign_keys = ON;
-
-        CREATE TABLE IF NOT EXISTS projects (
-            project_id TEXT PRIMARY KEY,
-            slug TEXT NOT NULL,
-            name TEXT NOT NULL,
-            profile TEXT NOT NULL,
-            mode TEXT NOT NULL,
-            root_path TEXT NOT NULL UNIQUE,
-            spec_frozen INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS port_leases (
-            project_id TEXT NOT NULL,
-            service_id TEXT NOT NULL,
-            port INTEGER NOT NULL UNIQUE,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY (project_id, service_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS l3_ui_tickets (
-            ticket_id TEXT PRIMARY KEY,
-            command_id TEXT NOT NULL,
-            project_scope TEXT NOT NULL,
-            params_sha256 TEXT NOT NULL,
-            issued_at_ms INTEGER NOT NULL,
-            expires_at_ms INTEGER NOT NULL,
-            consumed_at_ms INTEGER
-        );
-
-        CREATE TABLE IF NOT EXISTS l3_pending_requests (
-            request_id TEXT PRIMARY KEY,
-            command_id TEXT NOT NULL,
-            project_dir TEXT,
-            project_scope TEXT NOT NULL,
-            params_sha256 TEXT NOT NULL,
-            request_json TEXT NOT NULL,
-            created_at_ms INTEGER NOT NULL,
-            expires_at_ms INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending'
-        );
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
-            project_id UNINDEXED,
-            kind,
-            item_id,
-            title,
-            body,
-            tokenize='trigram'
-        );
         ",
     )?;
+
+    let mut version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+
+    if version < 1 {
+        conn.execute_batch(
+            "
+            BEGIN;
+            CREATE TABLE IF NOT EXISTS projects (
+                project_id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL,
+                name TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                root_path TEXT NOT NULL UNIQUE,
+                spec_frozen INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS port_leases (
+                project_id TEXT NOT NULL,
+                service_id TEXT NOT NULL,
+                port INTEGER NOT NULL UNIQUE,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (project_id, service_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS l3_ui_tickets (
+                ticket_id TEXT PRIMARY KEY,
+                command_id TEXT NOT NULL,
+                project_scope TEXT NOT NULL,
+                params_sha256 TEXT NOT NULL,
+                issued_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                consumed_at_ms INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS l3_pending_requests (
+                request_id TEXT PRIMARY KEY,
+                command_id TEXT NOT NULL,
+                project_dir TEXT,
+                project_scope TEXT NOT NULL,
+                params_sha256 TEXT NOT NULL,
+                request_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(
+                project_id UNINDEXED,
+                kind,
+                item_id,
+                title,
+                body,
+                tokenize='trigram'
+            );
+
+            PRAGMA user_version = 1;
+            COMMIT;
+            ",
+        )?;
+        version = 1;
+    }
+
+    if version < 2 {
+        conn.execute_batch(
+            "
+            BEGIN;
+            CREATE TABLE IF NOT EXISTS command_audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_ms INTEGER NOT NULL,
+                caller_kind TEXT NOT NULL,
+                caller_id TEXT NOT NULL,
+                command_id TEXT NOT NULL,
+                permission_level TEXT NOT NULL,
+                project_scope TEXT NOT NULL,
+                ok INTEGER NOT NULL,
+                error_code TEXT,
+                detail_summary TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_cmd_audit_ts
+                ON command_audit_logs (timestamp_ms DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_cmd_audit_proj
+                ON command_audit_logs (project_scope, timestamp_ms DESC, id DESC);
+
+            PRAGMA user_version = 2;
+            COMMIT;
+            ",
+        )?;
+    }
+
     Ok(())
+}
+
+fn map_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogEntry> {
+    let ok_int: i32 = row.get(7)?;
+    Ok(AuditLogEntry {
+        id: row.get(0)?,
+        timestamp_ms: row.get(1)?,
+        caller_kind: row.get(2)?,
+        caller_id: row.get(3)?,
+        command_id: row.get(4)?,
+        permission_level: row.get(5)?,
+        project_scope: row.get(6)?,
+        ok: ok_int != 0,
+        error_code: row.get(8)?,
+        detail_summary: row.get(9)?,
+    })
 }
 
 fn map_search_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
@@ -905,5 +1063,124 @@ fn parse_mode(s: &str) -> ProjectMode {
         "CONTENT_LOCAL" => ProjectMode::ContentLocal,
         "DEPLOY_PROD" => ProjectMode::DeployProd,
         _ => ProjectMode::DevLocal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    struct Guard(PathBuf);
+    impl Guard {
+        fn new(label: &str) -> Self {
+            let p = std::env::temp_dir()
+                .join(format!("wpmmcc-idx-{label}-{}", Uuid::new_v4().simple()));
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn v0_sqlite_migrates_to_v2_without_data_loss_and_persists_audit_logs() {
+        let g = Guard::new("mig-v0-v2");
+        let db_path = g.0.join("legacy-index.sqlite");
+
+        // Simulate a legacy v0 SQLite database (user_version == 0) with existing projects & port_leases rows
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE projects (
+                    project_id TEXT PRIMARY KEY,
+                    slug TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    profile TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    root_path TEXT NOT NULL UNIQUE,
+                    spec_frozen INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE port_leases (
+                    project_id TEXT NOT NULL,
+                    service_id TEXT NOT NULL,
+                    port INTEGER NOT NULL UNIQUE,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (project_id, service_id)
+                );
+                INSERT INTO projects (project_id, slug, name, profile, mode, root_path, spec_frozen, created_at, updated_at)
+                VALUES ('proj_legacy', 'legacy-shop', 'Legacy Shop', 'web', 'DEV_LOCAL', '/tmp/legacy-shop', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO port_leases (project_id, service_id, port, updated_at)
+                VALUES ('proj_legacy', 'web', 18345, '2026-01-01T00:00:00Z');
+                ",
+            )
+            .unwrap();
+            let v0: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(v0, 0);
+        }
+
+        // Opening via LocalIndex::open must cleanly run forward migrations 0 -> 1 -> 2 preserving all rows
+        let idx = LocalIndex::open(&db_path).unwrap();
+        assert_eq!(idx.schema_version().unwrap(), 2);
+
+        let projects = idx.list_projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].project_id, "proj_legacy");
+        assert_eq!(projects[0].name, "Legacy Shop");
+        assert!(projects[0].spec_frozen);
+
+        let leases = idx.list_port_leases("proj_legacy").unwrap();
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].port, 18345);
+
+        // Persist & list audit logs (both scoped and global)
+        idx.record_audit_log(
+            "agent_mcp",
+            "proj_legacy",
+            "env.control",
+            "l2_controlled_env",
+            "proj_legacy",
+            false,
+            Some("AUTH_HUMAN_APPROVAL_REQUIRED"),
+            "blocked rm -rf",
+        )
+        .unwrap();
+        idx.record_audit_log(
+            "human_ui",
+            "desktop-ui",
+            "board.complete",
+            "l3_human_only",
+            "proj_other",
+            true,
+            None,
+            "card_id=TASK-1",
+        )
+        .unwrap();
+
+        let scoped = idx.list_audit_logs(Some("proj_legacy"), 10).unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].command_id, "env.control");
+        assert!(!scoped[0].ok);
+        assert_eq!(
+            scoped[0].error_code.as_deref(),
+            Some("AUTH_HUMAN_APPROVAL_REQUIRED")
+        );
+
+        let all = idx.list_audit_logs(None, 10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].command_id, "board.complete");
+        assert!(all[0].ok);
+
+        // Re-opening is idempotent at schema_version == 2
+        let reopened = LocalIndex::open(&db_path).unwrap();
+        assert_eq!(reopened.schema_version().unwrap(), 2);
+        assert_eq!(reopened.list_audit_logs(None, 10).unwrap().len(), 2);
     }
 }
