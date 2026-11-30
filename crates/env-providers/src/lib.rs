@@ -154,18 +154,46 @@ pub fn extract_required_compose_vars(compose_text: &str) -> Vec<String> {
     vars
 }
 
-/// Scrub API keys, tokens, and password pairs before logs leave local storage.
+/// Scrub API keys, tokens, DB/broker credentials, env vars, and JSON secrets before logs leave local storage.
 pub fn redact_secrets(input: &str) -> String {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let regexes = PATTERNS.get_or_init(|| {
         vec![
             (Regex::new(r"sk-[A-Za-z0-9_-]{12,}").unwrap(), "***REDACTED***"),
+            (
+                Regex::new(r"(sk|rk)_(live|test)_[A-Za-z0-9]{10,}").unwrap(),
+                "***REDACTED***",
+            ),
+            (
+                Regex::new(r"whsec_[A-Za-z0-9]{10,}").unwrap(),
+                "***REDACTED***",
+            ),
             (Regex::new(r"ghp_[A-Za-z0-9]{12,}").unwrap(), "***REDACTED***"),
             (Regex::new(r"AKIA[0-9A-Z]{16}").unwrap(), "***REDACTED***"),
-            (Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._\-]{8,}").unwrap(), "Bearer ***REDACTED***"),
             (
-                Regex::new(r"(?i)(password|passwd|secret|api_key|token)\s*=\s*[^\s,;]+").unwrap(),
+                Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._\-]{8,}").unwrap(),
+                "Bearer ***REDACTED***",
+            ),
+            (
+                Regex::new(
+                    r"(?i)\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://([^:\s/@]+):([^@\s/]+)@",
+                )
+                .unwrap(),
+                "$1://$2:***REDACTED***@",
+            ),
+            (
+                Regex::new(
+                    r#"(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|PASS|SECRET|API_KEY|TOKEN|PRIVATE_KEY)[A-Z0-9_]*|DATABASE_URL|REDIS_URL)[ \t]*=[ \t]*[^\s,;'"]+"#,
+                )
+                .unwrap(),
                 "$1=***REDACTED***",
+            ),
+            (
+                Regex::new(
+                    r#"(?i)"(password|passwd|secret|api_key|access_token|refresh_token|client_secret|private_key)"\s*:\s*"[^"]+""#,
+                )
+                .unwrap(),
+                "\"$1\":\"***REDACTED***\"",
             ),
         ]
     });
@@ -976,17 +1004,22 @@ fn infer_prepare_command(ctx: &EnvContext, spec: &ServiceSpec) -> Result<Option<
     let is_windows = cfg!(target_os = "windows");
     let cmd = match spec.provider.as_str() {
         "uv" | "pixi" | "conda" => {
-            let uv = detect_binary("uv", ctx);
-            if !uv.available {
+            let has_pyproject = workdir.join("pyproject.toml").is_file();
+            let has_requirements = workdir.join("requirements.txt").is_file();
+            if !has_pyproject && !has_requirements {
                 None
             } else {
+                let uv = detect_binary("uv", ctx);
+                if !uv.available {
+                    return Err(EnvError::Exec(
+                        "runtime missing: uv（检测到 Python 依赖清单，请先安装托管运行时 uv）".into(),
+                    ));
+                }
                 let uv_bin = quote_executable_for_shell(Path::new(&uv.detail), is_windows);
-                if workdir.join("pyproject.toml").is_file() {
+                if has_pyproject {
                     Some(format!("{uv_bin} sync"))
-                } else if workdir.join("requirements.txt").is_file() {
-                    Some(format!("{uv_bin} pip install -r requirements.txt"))
                 } else {
-                    None
+                    Some(format!("{uv_bin} pip install -r requirements.txt"))
                 }
             }
         }
@@ -1004,7 +1037,10 @@ fn infer_prepare_command(ctx: &EnvContext, spec: &ServiceSpec) -> Result<Option<
                         let npm_bin = quote_executable_for_shell(Path::new(&npm.detail), is_windows);
                         Some(format!("{npm_bin} install"))
                     } else {
-                        None
+                        return Err(EnvError::Exec(
+                            "runtime missing: node/npm（检测到 package.json，请先安装 Node/pnpm 运行时）"
+                                .into(),
+                        ));
                     }
                 }
             }
@@ -1592,6 +1628,15 @@ pub(crate) async fn run_shell_in_service(
     spec: &ServiceSpec,
     command: &str,
 ) -> Result<ExecResult, EnvError> {
+    run_shell_in_service_with_timeout(ctx, spec, command, Duration::from_secs(60)).await
+}
+
+pub(crate) async fn run_shell_in_service_with_timeout(
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+    command: &str,
+    timeout_dur: Duration,
+) -> Result<ExecResult, EnvError> {
     let workdir = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)?;
     let mut effective_env = ctx.scoped_env.clone();
     if !effective_env.contains_key("UV_PYTHON_INSTALL_DIR")
@@ -1614,18 +1659,58 @@ pub(crate) async fn run_shell_in_service(
     let effective_cmd =
         rewrite_command_for_managed_runtimes(&interpolated, &effective_env, &spec.runtimes);
     let mut cmd = shell_command(&effective_cmd);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
-    cmd.current_dir(&workdir);
+    cmd.current_dir(&workdir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     for (k, v) in &effective_env {
         cmd.env(k, v);
     }
 
-    let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
-        .await
-        .map_err(|_| EnvError::Exec("命令执行超时 (60s)".to_string()))??;
+    let mut child = cmd.spawn()?;
+    let child_pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
-    let stdout_raw = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr_raw = String::from_utf8_lossy(&output.stderr).into_owned();
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
+        }
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
+        }
+        buf
+    });
+
+    let status = match tokio::time::timeout(timeout_dur, child.wait()).await {
+        Ok(res) => res?,
+        Err(_) => {
+            if let Some(pid) = child_pid {
+                process_mgr::kill_process_group_force(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
+            return Err(EnvError::Exec(format!(
+                "命令执行超时 ({}s)",
+                timeout_dur.as_secs().max(1)
+            )));
+        }
+    };
+
+    let stdout_bytes = out_task.await.unwrap_or_default();
+    let stderr_bytes = err_task.await.unwrap_or_default();
+    let stdout_raw = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr_raw = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
     let log_dir = ctx.project_root.join(".wpmmcc-dev/logs");
     let stdout = compress_build_log(&stdout_raw, None);
@@ -1637,7 +1722,7 @@ pub(crate) async fn run_shell_in_service(
     );
 
     Ok(ExecResult {
-        exit_code: output.status.code().unwrap_or(-1),
+        exit_code: status.code().unwrap_or(-1),
         stdout,
         stderr,
     })
@@ -2053,6 +2138,7 @@ prepare_cmd = "echo deps-installed"
             port: Some(port),
             started_at: chrono::Utc::now().to_rfc3339(),
             log_path: String::new(),
+            command_fingerprint: None,
         };
         fs::write(
             pids_dir.join("theme-dev.json"),
@@ -2074,6 +2160,7 @@ prepare_cmd = "echo deps-installed"
             port: Some(port),
             started_at: chrono::Utc::now().to_rfc3339(),
             log_path: String::new(),
+            command_fingerprint: None,
         };
         fs::write(
             pids_dir.join("other.json"),
@@ -2280,7 +2367,11 @@ echo "compose-ok"
 
         // 7. Logs uses compose logs, injects dummy PG_PASS, redacts secrets, and writes .wpmmcc-dev/logs/db.log
         let logs = orch.logs(&ctx, &recipe, Some("db"));
-        assert!(logs.excerpt.contains("PG_PASS=__wpmmcc_logs__"));
+        assert!(
+            logs.excerpt.contains("PG_PASS=***REDACTED***"),
+            "expected PG_PASS redaction in logs: {}",
+            logs.excerpt
+        );
         assert!(!logs.excerpt.contains("sk-secretlog1234567890"));
         assert!(logs.excerpt.contains("***REDACTED***"));
         assert!(dir.join(".wpmmcc-dev/logs/db.log").is_file());
@@ -2289,6 +2380,7 @@ echo "compose-ok"
         let down_msg = prov.down(&ctx, &spec).await.unwrap();
         assert!(down_msg.contains("down"));
         let captured = fs::read_to_string(&env_capture).unwrap();
+        assert!(captured.contains("PORT=18332 APP_PORT=18332 PG_PASS=__wpmmcc_logs__"));
         assert!(captured.contains("PORT=18332 APP_PORT=18332 PG_PASS=__wpmmcc_down__"));
         assert!(captured.contains("PORT=18332 APP_PORT=18332 PG_PASS=__wpmmcc_ps__"));
 
@@ -2790,5 +2882,155 @@ echo "compose-ok"
             assert!(locs.contains(&"docker.m.daocloud.io"));
             assert!(locs.contains(&"mirror.ccs.tencentyun.com"));
         }
+    }
+
+    #[test]
+    fn f9_redact_secrets_scrubs_stripe_db_uris_env_vars_and_json_fields() {
+        let sample = concat!(
+            "stripe=sk_live_AbCdEf1234567890 rk_test_9876543210ZyXw whsec_WebhookSecret12345 ",
+            "uri1=postgres://admin:SuperPass123@db.internal:5432/prod ",
+            "uri2=mongodb+srv://root:MongoSecret99@cluster.example.com/db ",
+            "uri3=rediss://default:RedisPw88@cache.internal:6379/0 ",
+            "uri4=amqps://mq:BrokerPass77@mq.internal:5671/vhost ",
+            "WP_DB_PASS=wpSecretPass DATABASE_URL=postgres://u:p@h/d REDIS_URL=redis://:pw@h:6379 ",
+            "JWT_SECRET=myJwtSecret MY_PRIVATE_KEY=priv12345 ",
+            r#"{"password":"jsonPw123","access_token":"tok_abc123","client_secret":"cs_98765","private_key":"pk_xyz","safe":"ok"}"#
+        );
+        let redacted = redact_secrets(sample);
+        for leaked in [
+            "sk_live_AbCdEf1234567890",
+            "rk_test_9876543210ZyXw",
+            "whsec_WebhookSecret12345",
+            "SuperPass123",
+            "MongoSecret99",
+            "RedisPw88",
+            "BrokerPass77",
+            "wpSecretPass",
+            "myJwtSecret",
+            "priv12345",
+            "jsonPw123",
+            "tok_abc123",
+            "cs_98765",
+            "pk_xyz",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "secret `{leaked}` leaked in: {redacted}"
+            );
+        }
+        assert!(redacted.contains("postgres://admin:***REDACTED***@db.internal:5432/prod"));
+        assert!(redacted.contains("mongodb+srv://root:***REDACTED***@cluster.example.com/db"));
+        assert!(redacted.contains("WP_DB_PASS=***REDACTED***"));
+        assert!(redacted.contains("DATABASE_URL=***REDACTED***"));
+        assert!(redacted.contains("REDIS_URL=***REDACTED***"));
+        assert!(redacted.contains(r#""password":"***REDACTED***""#));
+        assert!(redacted.contains(r#""access_token":"***REDACTED***""#));
+        assert!(redacted.contains(r#""safe":"ok""#));
+    }
+
+    #[test]
+    fn infer_prepare_command_errors_when_manifest_exists_but_runtime_missing() {
+        let dir = temp_dir("prep-missing-rt");
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert("PATH".to_string(), String::new());
+        let ctx = EnvContext {
+            project_id: "proj_prep_missing".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports: BTreeMap::new(),
+        };
+
+        // 1. No manifest -> Ok(None)
+        let uv_spec = ServiceSpec {
+            id: "api".into(),
+            label: "API".into(),
+            provider: "uv".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: None,
+            models: vec![],
+            optional: false,
+            port: None,
+            runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
+        };
+        assert_eq!(infer_prepare_command(&ctx, &uv_spec).unwrap(), None);
+
+        // 2. requirements.txt exists + uv missing -> Err("runtime missing: uv...")
+        fs::write(dir.join("requirements.txt"), "fastapi\n").unwrap();
+        let uv_err = infer_prepare_command(&ctx, &uv_spec).unwrap_err();
+        assert!(
+            matches!(uv_err, EnvError::Exec(ref m) if m.contains("runtime missing: uv")),
+            "expected uv missing error, got: {uv_err:?}"
+        );
+
+        // 3. package.json exists + node/npm/pnpm missing -> Err("runtime missing: node/npm...")
+        let node_spec = ServiceSpec {
+            provider: "mise".into(),
+            ..uv_spec
+        };
+        assert_eq!(infer_prepare_command(&ctx, &node_spec).unwrap(), None);
+        fs::write(dir.join("package.json"), r#"{"name":"demo"}"#).unwrap();
+        let node_err = infer_prepare_command(&ctx, &node_spec).unwrap_err();
+        assert!(
+            matches!(node_err, EnvError::Exec(ref m) if m.contains("runtime missing: node/npm")),
+            "expected node/npm missing error, got: {node_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn e2_run_shell_timeout_kills_entire_subprocess_group() {
+        let dir = temp_dir("e2-timeout-pg");
+        let child_pid_file = dir.join("grandchild.pid");
+        let ctx = EnvContext {
+            project_id: "proj_timeout".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: BTreeMap::new(),
+        };
+        let spec = ServiceSpec {
+            id: "worker".into(),
+            label: "Worker".into(),
+            provider: "mise".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: None,
+            models: vec![],
+            optional: false,
+            port: None,
+            runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
+        };
+
+        let cmd = format!(
+            "sleep 30 & echo $! > '{}' ; wait",
+            child_pid_file.display()
+        );
+        let err = run_shell_in_service_with_timeout(&ctx, &spec, &cmd, Duration::from_millis(350))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EnvError::Exec(ref m) if m.contains("超时")),
+            "expected timeout error, got: {err:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Ok(pid_str) = fs::read_to_string(&child_pid_file)
+            && let Ok(gpid) = pid_str.trim().parse::<u32>()
+        {
+            assert!(
+                !is_pid_alive(gpid),
+                "grandchild process {gpid} MUST be killed when shell times out"
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

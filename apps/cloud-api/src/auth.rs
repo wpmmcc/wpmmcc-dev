@@ -1034,8 +1034,17 @@ pub async fn delete_account(
              SET key_epoch = key_epoch + 1
              WHERE id IN (
                  SELECT shared_project_id FROM shared_project_members
-                 WHERE user_id = ?1 AND role != 'owner'
+                 WHERE user_id = ?1
              )",
+            params![authed.user_id],
+        )?;
+        tx.execute(
+            "UPDATE shared_project_members
+             SET public_key_b64 = NULL,
+                 node_id = '',
+                 direct_addrs_json = '[]',
+                 workspace_manifest_blake3 = NULL
+             WHERE user_id = ?1 AND role = 'owner'",
             params![authed.user_id],
         )?;
         tx.execute(

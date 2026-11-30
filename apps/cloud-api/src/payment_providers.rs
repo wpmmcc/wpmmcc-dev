@@ -1207,6 +1207,36 @@ async fn finalize_refund_by_provider(
     Ok(action)
 }
 
+async fn revert_failed_refund_pending(
+    state: &CloudState,
+    order_id: &str,
+    channel_status: &str,
+    refund_provider_id: Option<&str>,
+) -> Result<bool, CloudError> {
+    let reverted = if let Some(pg) = &state.pg_store {
+        pg.revert_failed_refund_pending(order_id, channel_status, refund_provider_id)
+            .await?
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let r = billing::revert_failed_refund_pending(
+            &tx,
+            order_id,
+            channel_status,
+            refund_provider_id,
+        )?;
+        tx.commit()?;
+        r
+    };
+    tracing::info!(
+        order_id = %order_id,
+        channel_status = %channel_status,
+        reverted = reverted,
+        "billing.provider.refund_failed_reverted"
+    );
+    Ok(reverted)
+}
+
 async fn lookup_order_id_by_ref(
     state: &CloudState,
     trade_no: Option<&str>,
@@ -1331,7 +1361,7 @@ async fn handle_stripe_webhook(
                 "order_id": order_id,
                 "provider_trade_no": trade_no,
                 "action": action,
-                "activated": true
+                "activated": action == "paid"
             }))
         }
         "checkout.session.async_payment_succeeded" => {
@@ -1359,7 +1389,7 @@ async fn handle_stripe_webhook(
                 "order_id": order_id,
                 "provider_trade_no": trade_no,
                 "action": action,
-                "activated": true
+                "activated": action == "paid"
             }))
         }
         "charge.refunded" => {
@@ -1485,6 +1515,42 @@ async fn handle_stripe_webhook(
         }
         "refund.updated" => {
             let ref_status = extract_str(obj, "status").unwrap_or_default();
+            let refund_id = extract_str(obj, "id");
+            let payment_intent = extract_str(obj, "payment_intent");
+            if matches!(ref_status.as_str(), "failed" | "canceled") {
+                let order_id = match metadata_order_id {
+                    Some(id) => id,
+                    None => lookup_order_id_by_ref(
+                        state,
+                        payment_intent.as_deref(),
+                        None,
+                        refund_id.as_deref(),
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        CloudError::BadRequest(
+                            "Stripe refund.updated 无法定位关联订单".to_string(),
+                        )
+                    })?,
+                };
+                let reverted = revert_failed_refund_pending(
+                    state,
+                    &order_id,
+                    &ref_status,
+                    refund_id.as_deref(),
+                )
+                .await?;
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "provider": "stripe",
+                    "event_type": event_type,
+                    "order_id": order_id,
+                    "refund_provider_id": refund_id,
+                    "refund_status": ref_status,
+                    "reverted": reverted,
+                    "action": "refund_failed_reverted"
+                }));
+            }
             if ref_status != "succeeded" {
                 return Ok(serde_json::json!({
                     "ok": true,
@@ -1494,8 +1560,6 @@ async fn handle_stripe_webhook(
                     "action": "ignored_refund_status"
                 }));
             }
-            let refund_id = extract_str(obj, "id");
-            let payment_intent = extract_str(obj, "payment_intent");
             let refund_amount = extract_optional_i64(obj, "amount")?;
             let order_id = match metadata_order_id {
                 Some(id) => id,
@@ -1515,7 +1579,7 @@ async fn handle_stripe_webhook(
             let event_key = if let Some(ref rid) = refund_id {
                 format!("stripe_ref:{rid}")
             } else if let Some(ref eid) = event_id {
-                format!("stripe_evt:{eid}")
+                format!("stripe_ref_evt:{eid}")
             } else {
                 format!("stripe_ref:{order_id}:{}", refund_amount.unwrap_or(-1))
             };
@@ -2015,6 +2079,50 @@ async fn handle_wechat_v3_webhook(
                 "order_id": order_id,
                 "refund_provider_id": refund_id,
                 "action": action
+            }))
+        }
+        "REFUND.ABNORMAL" | "REFUND.CLOSED" => {
+            let out_refund_no = resource_val["out_refund_no"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let transaction_id = resource_val["transaction_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let refund_id = resource_val["refund_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let order_id = match resource_val["out_trade_no"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(id) => id.to_string(),
+                None => lookup_order_id_by_ref(state, transaction_id, out_refund_no, refund_id)
+                    .await?
+                    .ok_or_else(|| {
+                        CloudError::BadRequest("微信解密退款异常通知无法定位关联订单".to_string())
+                    })?,
+            };
+            let chan_status = if envelope.event_type == "REFUND.CLOSED" {
+                "canceled"
+            } else {
+                "failed"
+            };
+            let reverted =
+                revert_failed_refund_pending(state, &order_id, chan_status, refund_id).await?;
+            Ok(serde_json::json!({
+                "ok": true,
+                "code": "SUCCESS",
+                "message": "成功",
+                "provider": "wechat_pay",
+                "event_type": envelope.event_type,
+                "order_id": order_id,
+                "refund_provider_id": refund_id,
+                "reverted": reverted,
+                "action": "refund_failed_reverted"
             }))
         }
         other => Ok(serde_json::json!({

@@ -217,6 +217,8 @@ struct InitArgs {
     name: String,
     #[arg(long = "project-type", value_enum, default_value_t = ProfileArg::Web)]
     project_type: ProfileArg,
+    #[arg(long, default_value_t = false)]
+    overwrite: bool,
 }
 
 #[derive(Subcommand)]
@@ -264,10 +266,16 @@ enum BoardSub {
         column: ColumnArg,
         #[arg(long)]
         note: Option<String>,
+        #[arg(long = "expected-revision")]
+        expected_revision: Option<u32>,
+        #[arg(long = "claimed-by")]
+        claimed_by: Option<String>,
     },
     Complete {
         #[arg(long)]
         card_id: String,
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     Checklist {
         #[arg(long)]
@@ -348,6 +356,14 @@ enum IssueSub {
         title: String,
         #[arg(long)]
         description: String,
+        #[arg(long = "target-id")]
+        target_id: Option<String>,
+        #[arg(long = "page-url")]
+        page_url: Option<String>,
+        #[arg(long = "expected-behavior")]
+        expected_behavior: Option<String>,
+        #[arg(long = "repro-steps")]
+        repro_steps: Option<String>,
     },
     Claim {
         #[arg(long, visible_alias = "issue-id")]
@@ -362,6 +378,8 @@ enum IssueSub {
         summary: String,
         #[arg(long)]
         knowledge: Option<String>,
+        #[arg(long = "agent-id")]
+        agent_id: Option<String>,
     },
     Verify {
         #[arg(long)]
@@ -567,6 +585,8 @@ enum TemplateSub {
         dir: String,
         #[arg(long)]
         name: String,
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
     },
     Upgrade {
         #[arg(long)]
@@ -580,6 +600,8 @@ enum TemplateSub {
         dir: String,
         #[arg(long)]
         name: String,
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
     },
 }
 
@@ -685,6 +707,8 @@ enum CloudSub {
         dest: String,
         #[arg(long)]
         name: String,
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
     },
     SharedProjects,
 }
@@ -818,6 +842,7 @@ async fn main() {
             dir: args.dir,
             name: args.name,
             profile: args.project_type.into(),
+            overwrite: args.overwrite,
         },
         Commands::Brief {
             include_standards,
@@ -846,13 +871,17 @@ async fn main() {
                 title,
                 column,
                 note,
+                expected_revision,
+                claimed_by,
             } => CommandRequest::BoardUpsert {
                 card_id,
                 title,
                 column: column.into(),
                 note,
+                expected_revision,
+                claimed_by,
             },
-            BoardSub::Complete { card_id } => CommandRequest::BoardComplete { card_id },
+            BoardSub::Complete { card_id, force } => CommandRequest::BoardComplete { card_id, force },
             BoardSub::Checklist {
                 card_id,
                 step,
@@ -904,9 +933,21 @@ async fn main() {
             IssueSub::List { status } => CommandRequest::IssueList {
                 status: status.map(Into::into),
             },
-            IssueSub::Create { title, description } => {
-                CommandRequest::IssueCreate { title, description }
-            }
+            IssueSub::Create {
+                title,
+                description,
+                target_id,
+                page_url,
+                expected_behavior,
+                repro_steps,
+            } => CommandRequest::IssueCreate {
+                title,
+                description,
+                target_id,
+                page_url,
+                expected_behavior,
+                repro_steps,
+            },
             IssueSub::Claim { id, agent_id } => CommandRequest::IssueClaim {
                 issue_id: id,
                 agent_id,
@@ -915,10 +956,12 @@ async fn main() {
                 id,
                 summary,
                 knowledge,
+                agent_id,
             } => CommandRequest::IssueResolve {
                 issue_id: id,
                 fix_summary_plain: summary,
                 knowledge_note: knowledge,
+                agent_id,
             },
             IssueSub::Verify { id, approved } => CommandRequest::IssueVerify {
                 issue_id: id,
@@ -1070,20 +1113,30 @@ async fn main() {
                 description,
             },
             TemplateSub::Preview { file } => CommandRequest::TemplatePreview { template_path: file },
-            TemplateSub::Import { file, dir, name } => CommandRequest::TemplateImport {
+            TemplateSub::Import {
+                file,
+                dir,
+                name,
+                overwrite,
+            } => CommandRequest::TemplateImport {
                 template_path: file,
                 dest_dir: dir,
                 project_name: name,
+                overwrite,
             },
             TemplateSub::Upgrade { file } => CommandRequest::TemplateUpgrade { template_path: file },
             TemplateSub::OfficialList => CommandRequest::TemplateCatalogOfficial,
-            TemplateSub::OfficialUse { id, dir, name } => {
-                CommandRequest::TemplateInstantiateOfficial {
-                    template_id: id,
-                    dest_dir: dir,
-                    project_name: name,
-                }
-            }
+            TemplateSub::OfficialUse {
+                id,
+                dir,
+                name,
+                overwrite,
+            } => CommandRequest::TemplateInstantiateOfficial {
+                template_id: id,
+                dest_dir: dir,
+                project_name: name,
+                overwrite,
+            },
         },
         Commands::Runtime { action } => match action {
             RuntimeSub::List => CommandRequest::RuntimeCatalogList,
@@ -1159,11 +1212,13 @@ async fn main() {
                 template_id,
                 dest,
                 name,
+                overwrite,
             } => CommandRequest::CloudTemplateInstall {
                 api_base_url,
                 template_id,
                 dest_dir: dest,
                 project_name: name,
+                overwrite,
             },
             CloudSub::SharedProjects => CommandRequest::CloudSharedProjectsList,
         },
@@ -1489,6 +1544,59 @@ mod tests {
             c10.command,
             Commands::Issue {
                 action: IssueSub::Claim {
+                    agent_id: Some(_),
+                    ..
+                }
+            }
+        ));
+
+        let c11 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "init",
+            "--dir",
+            "/tmp/p",
+            "--name",
+            "Demo",
+            "--overwrite",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c11.command,
+            Commands::Init(InitArgs { overwrite: true, .. })
+        ));
+
+        let c12 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "board",
+            "complete",
+            "--card-id",
+            "TASK-1",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c12.command,
+            Commands::Board {
+                action: BoardSub::Complete { force: true, .. }
+            }
+        ));
+
+        let c13 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "issue",
+            "resolve",
+            "--id",
+            "ISS-42",
+            "--summary",
+            "fixed",
+            "--agent-id",
+            "claude-code",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c13.command,
+            Commands::Issue {
+                action: IssueSub::Resolve {
                     agent_id: Some(_),
                     ..
                 }

@@ -7709,6 +7709,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "wpmmcc-core-bus",
  "wpmmcc-protocol",
 ]
@@ -7776,10 +7777,13 @@ name = "wpmmcc-delivery"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chrono",
+ "dirs 6.0.0",
  "flate2",
  "regex",
  "reqwest 0.12.28",
+ "ring",
  "russh",
  "serde",
  "serde_json",

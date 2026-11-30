@@ -1,6 +1,6 @@
 //! Managed child service process lifecycle, PID registry, and secret-redacted log reader.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -27,6 +27,8 @@ pub struct ManagedProcessRecord {
     pub port: Option<u32>,
     pub started_at: String,
     pub log_path: String,
+    #[serde(default)]
+    pub command_fingerprint: Option<String>,
 }
 
 /// Manages local background service processes spawned by `EnvironmentProvider::up`.
@@ -102,7 +104,9 @@ impl ProcessManager {
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
             let normalized = normalize_cross_os_command(&effective_cmd);
-            let launcher_path = build_windows_service_launcher(&logs_dir, &spec.id, &normalized)?;
+            let env_keys: BTreeSet<String> = effective_env.keys().cloned().collect();
+            let launcher_path =
+                build_windows_service_launcher_with_env(&logs_dir, &spec.id, &normalized, &env_keys)?;
             let launcher_p = launcher_path.to_string_lossy();
             let log_p = log_path.to_string_lossy();
             // Do NOT customize stdin/stdout/stderr on Windows so Rust sets `bInheritHandles=FALSE`
@@ -147,6 +151,11 @@ impl ProcessManager {
             port: allocated_port,
             started_at: Utc::now().to_rfc3339(),
             log_path: log_path.to_string_lossy().to_string(),
+            command_fingerprint: Some(build_command_fingerprint(
+                &spec.id,
+                &effective_cmd,
+                allocated_port,
+            )),
         };
 
         let pid_file = pids_dir.join(format!("{}.json", spec.id));
@@ -182,6 +191,7 @@ impl ProcessManager {
             if let Some(rec) = read_pid_record(project_root, service_id)
                 && !stopped
                 && rec.pid > 0
+                && verify_pid_matches_record(&rec)
             {
                 stopped = terminate_pid(rec.pid).await;
             }
@@ -965,11 +975,52 @@ fn has_real_binary_on_path(exe_name: &str) -> bool {
     false
 }
 
+/// Escape literal `%` signs for Windows `.cmd` batch files (`%` -> `%%`), preserving
+/// valid `%VAR%` environment expansions when `VAR` is in `env_keys` or set in the process environment.
+pub fn escape_cmd_batch_percent(cmd: &str, env_keys: &BTreeSet<String>) -> String {
+    let bytes = cmd.as_bytes();
+    let mut out = String::with_capacity(cmd.len() + 8);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let name_start = i + 1;
+            if name_start < bytes.len()
+                && (bytes[name_start].is_ascii_alphabetic() || bytes[name_start] == b'_')
+            {
+                let mut name_end = name_start + 1;
+                while name_end < bytes.len()
+                    && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'_')
+                {
+                    name_end += 1;
+                }
+                if name_end < bytes.len() && bytes[name_end] == b'%' {
+                    let var_name = &cmd[name_start..name_end];
+                    let is_known_env = env_keys.iter().any(|k| k.eq_ignore_ascii_case(var_name))
+                        || std::env::var_os(var_name).is_some();
+                    if is_known_env {
+                        out.push_str(&cmd[i..=name_end]);
+                        i = name_end + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push_str("%%");
+            i += 1;
+        } else {
+            let ch = cmd[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 #[cfg(any(windows, test))]
-fn build_windows_service_launcher(
+fn build_windows_service_launcher_with_env(
     logs_dir: &Path,
     service_id: &str,
     normalized_cmd: &str,
+    env_keys: &BTreeSet<String>,
 ) -> Result<PathBuf, std::io::Error> {
     fs::create_dir_all(logs_dir)?;
     let safe_id: String = service_id
@@ -988,9 +1039,19 @@ fn build_windows_service_launcher(
         safe_id
     };
     let launcher_path = logs_dir.join(format!("svc-{safe_id}-launch.cmd"));
-    let content = format!("@echo off\r\n{normalized_cmd}\r\n");
+    let escaped = escape_cmd_batch_percent(normalized_cmd, env_keys);
+    let content = format!("@echo off\r\n{escaped}\r\n");
     fs::write(&launcher_path, content)?;
     Ok(launcher_path)
+}
+
+#[cfg(any(windows, test))]
+fn build_windows_service_launcher(
+    logs_dir: &Path,
+    service_id: &str,
+    normalized_cmd: &str,
+) -> Result<PathBuf, std::io::Error> {
+    build_windows_service_launcher_with_env(logs_dir, service_id, normalized_cmd, &BTreeSet::new())
 }
 
 /// Build a cross-OS shell `Command` without Windows CRT backslash-escaping inner quotes.
@@ -1050,18 +1111,305 @@ fn process_key(project_root: &Path, service_id: &str) -> String {
     format!("{}:{service_id}", norm.to_string_lossy())
 }
 
-async fn terminate_pid(pid: u32) -> bool {
+fn extract_exec_token(command: &str) -> String {
+    let mut first = String::new();
+    visit_command_position_tokens(command, |tok, _, _| {
+        if first.is_empty() {
+            first = tok.to_string();
+        }
+    });
+    if first.is_empty() {
+        first = command
+            .split_whitespace()
+            .next()
+            .unwrap_or("sh")
+            .to_string();
+    }
+    let unquoted = first.trim_matches(|c| c == '"' || c == '\'');
+    Path::new(unquoted)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(unquoted)
+        .to_ascii_lowercase()
+}
+
+fn build_command_fingerprint(
+    service_id: &str,
+    effective_cmd: &str,
+    allocated_port: Option<u32>,
+) -> String {
+    let exec_tok = extract_exec_token(effective_cmd);
+    let port_part = allocated_port
+        .map(|p| p.to_string())
+        .unwrap_or_default();
+    format!("exec={exec_tok}|svc={service_id}|port={port_part}")
+}
+
+fn parse_fingerprint_field<'a>(fp: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
+    fp.split('|')
+        .find_map(|part| part.strip_prefix(&prefix))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn verify_pid_matches_record(rec: &ManagedProcessRecord) -> bool {
+    if rec.pid <= 1 || rec.pid == std::process::id() || !is_pid_alive(rec.pid) {
+        return false;
+    }
+
     #[cfg(unix)]
     {
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-p", &rec.pid.to_string(), "-o", "command="])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let cmdline = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .to_ascii_lowercase();
+        if cmdline.is_empty() {
+            return false;
+        }
+        cmdline_matches_managed_record(&cmdline, rec)
+    }
+    #[cfg(windows)]
+    {
+        let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {}", rec.pid), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        if !text.contains(&format!(",\"{}\",", rec.pid)) {
+            return false;
+        }
+        let image = text
+            .lines()
+            .find(|l| l.contains(&format!(",\"{}\",", rec.pid)))
+            .and_then(|l| l.split(',').next())
+            .unwrap_or("")
+            .trim_matches('"');
+        if matches!(
+            image,
+            "cmd.exe"
+                | "powershell.exe"
+                | "pwsh.exe"
+                | "python.exe"
+                | "python3.exe"
+                | "node.exe"
+                | "uv.exe"
+                | "mise.exe"
+                | "caddy.exe"
+                | "ollama.exe"
+                | "ping.exe"
+        ) {
+            return true;
+        }
+        if let Some(fp) = rec.command_fingerprint.as_deref() {
+            let exec_tok = parse_fingerprint_field(fp, "exec").unwrap_or(fp).to_ascii_lowercase();
+            if !exec_tok.is_empty() && image.starts_with(&exec_tok) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(any(unix, test))]
+fn exec_family_matches_cmdline(exec_tok: &str, cmdline_lower: &str) -> bool {
+    if exec_tok.is_empty() {
+        return false;
+    }
+    if cmdline_lower.contains(exec_tok) {
+        return true;
+    }
+    // macOS Python.framework / Homebrew execs `python3` / `python3.12` as `.../Python`
+    if exec_tok.starts_with("python") && cmdline_lower.contains("python") {
+        return true;
+    }
+    // `uv` / `mise` wrappers may exec into `python` or `node`
+    if matches!(exec_tok, "uv" | "mise")
+        && (cmdline_lower.contains("python") || cmdline_lower.contains("node"))
+    {
+        return true;
+    }
+    // Node package managers / aliases may exec into `node`
+    if matches!(exec_tok, "node" | "nodejs" | "npm" | "pnpm" | "yarn")
+        && cmdline_lower.contains("node")
+    {
+        return true;
+    }
+    if exec_tok.starts_with("php") && cmdline_lower.contains("php") {
+        return true;
+    }
+    false
+}
+
+#[cfg(any(unix, test))]
+fn cmdline_matches_managed_record(cmdline_lower: &str, rec: &ManagedProcessRecord) -> bool {
+    let is_shell_wrapper = cmdline_lower.contains("sh -c ")
+        || cmdline_lower.starts_with("sh -c")
+        || cmdline_lower.contains("dash -c ")
+        || cmdline_lower.contains("bash -c ");
+
+    if let Some(fp) = rec.command_fingerprint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let exec_tok = parse_fingerprint_field(fp, "exec")
+            .unwrap_or(fp)
+            .to_ascii_lowercase();
+        let port_tok = parse_fingerprint_field(fp, "port")
+            .map(ToString::to_string)
+            .or_else(|| rec.port.map(|p| p.to_string()));
+
+        if exec_family_matches_cmdline(&exec_tok, cmdline_lower) {
+            return true;
+        }
+        if is_shell_wrapper {
+            if let Some(ref port_s) = port_tok
+                && !port_s.is_empty()
+                && cmdline_lower.contains(port_s)
+            {
+                return true;
+            }
+            let svc_lower = rec.service_id.to_ascii_lowercase();
+            if !svc_lower.is_empty() && cmdline_lower.contains(&svc_lower) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Legacy PID records without `command_fingerprint`: match only known managed shell/runtime tokens
+    // or explicit service port / service_id in a shell command.
+    const MANAGED_TOKENS: &[&str] = &[
+        "sh -c",
+        "bash -c",
+        "dash -c",
+        "python",
+        "uvicorn",
+        "node",
+        "npm",
+        "pnpm",
+        "uv ",
+        "mise",
+        "caddy",
+        "ollama",
+        "flutter",
+        "gradle",
+        "platformio",
+        "arduino-cli",
+        "sleep ",
+    ];
+    if MANAGED_TOKENS.iter().any(|t| cmdline_lower.contains(t)) {
+        return true;
+    }
+    if let Some(port) = rec.port
+        && cmdline_lower.contains(&port.to_string())
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
+fn is_unix_process_group_leader(pid: u32) -> bool {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-o", "pgid=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .is_ok_and(|pgid| pgid == pid)
+}
+
+/// Forcefully kill a spawned process group (Unix, only when `pgid == pid`) or process tree (Windows).
+pub async fn kill_process_group_force(pid: u32) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let pg_leader = is_unix_process_group_leader(pid);
         let pgid_target = format!("-{pid}");
         let pid_str = pid.to_string();
-        let pg_ok = tokio::process::Command::new("kill")
-            .args(["-TERM", "--", &pgid_target])
+        let pg_ok = if pg_leader {
+            let term = tokio::process::Command::new("kill")
+                .args(["-TERM", "--", &pgid_target])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let kill = tokio::process::Command::new("kill")
+                .args(["-KILL", "--", &pgid_target])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+            term || kill
+        } else {
+            false
+        };
+        let p_ok = tokio::process::Command::new("kill")
+            .args(["-KILL", &pid_str])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .await
             .is_ok_and(|s| s.success());
+        pg_ok || p_ok
+    }
+    #[cfg(windows)]
+    {
+        tokio::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|s| s.success())
+    }
+}
+
+async fn terminate_pid(pid: u32) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let signal_pg = is_unix_process_group_leader(pid);
+        let pgid_target = format!("-{pid}");
+        let pid_str = pid.to_string();
+        let pg_ok = if signal_pg {
+            tokio::process::Command::new("kill")
+                .args(["-TERM", "--", &pgid_target])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success())
+        } else {
+            false
+        };
         let p_ok = tokio::process::Command::new("kill")
             .args(["-TERM", &pid_str])
             .stdout(Stdio::null())
@@ -1077,14 +1425,15 @@ async fn terminate_pid(pid: u32) -> bool {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
-        // Always issue SIGKILL to the dedicated process group so any lingering forked
-        // children (e.g. Ubuntu `dash` -> `python3` / `node`) release listening ports immediately.
-        let _ = tokio::process::Command::new("kill")
-            .args(["-KILL", "--", &pgid_target])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        // Only signal process group `-pid` when `ps -p <pid> -o pgid=` equals `pid`.
+        if signal_pg {
+            let _ = tokio::process::Command::new("kill")
+                .args(["-KILL", "--", &pgid_target])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
         let _ = tokio::process::Command::new("kill")
             .args(["-KILL", &pid_str])
             .stdout(Stdio::null())
@@ -1330,6 +1679,100 @@ mod tests {
             "@echo off\r\npython -c \"print('ready)')\"\r\n"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_cmd_batch_percent_preserves_known_env_vars_and_doubles_literal_percents() {
+        let mut env_keys = BTreeSet::new();
+        env_keys.insert("PORT".to_string());
+        env_keys.insert("WPMMCC_PORT_API".to_string());
+
+        assert_eq!(
+            escape_cmd_batch_percent("python -c \"print('%d' % 5)\"", &env_keys),
+            "python -c \"print('%%d' %% 5)\""
+        );
+        assert_eq!(
+            escape_cmd_batch_percent("curl http://127.0.0.1:%PORT%/a%20b", &env_keys),
+            "curl http://127.0.0.1:%PORT%/a%%20b"
+        );
+        assert_eq!(
+            escape_cmd_batch_percent("echo %PORT% %UNKNOWN_NONEXISTENT_VAR_999%", &env_keys),
+            "echo %PORT% %%UNKNOWN_NONEXISTENT_VAR_999%%"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-win-esc-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let launcher = build_windows_service_launcher_with_env(
+            &dir,
+            "api",
+            "python -c \"print('%d' % 5)\" --port %PORT%",
+            &env_keys,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(launcher).unwrap(),
+            "@echo off\r\npython -c \"print('%%d' %% 5)\" --port %PORT%\r\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn e1_stale_pid_file_does_not_kill_unrelated_reused_process() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-e1-stale-pid-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let pids_dir = dir.join(PIDS_REL_DIR);
+        fs::create_dir_all(&pids_dir).unwrap();
+
+        // Spawn an unrelated dummy process (`tail -f /dev/null`) that does NOT match a `python3` service.
+        let mut unrelated = tokio::process::Command::new("tail")
+            .args(["-f", "/dev/null"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let unrelated_pid = unrelated.id().unwrap();
+        assert!(is_pid_alive(unrelated_pid));
+
+        let stale_rec = ManagedProcessRecord {
+            service_id: "api".to_string(),
+            pid: unrelated_pid,
+            port: Some(18912),
+            started_at: Utc::now().to_rfc3339(),
+            log_path: String::new(),
+            command_fingerprint: Some("exec=python3|svc=api|port=18912".to_string()),
+        };
+        let pid_file = pids_dir.join("api.json");
+        fs::write(&pid_file, serde_json::to_string_pretty(&stale_rec).unwrap()).unwrap();
+
+        // A fresh ProcessManager (simulating app restart) must NOT kill the unrelated process!
+        let fresh_pm = ProcessManager::new();
+        let stopped = fresh_pm.stop_service(&dir, "api").await.unwrap();
+        assert!(!stopped, "must not claim unrelated process was killed");
+        assert!(!pid_file.exists(), "stale PID file must be removed");
+        assert!(
+            is_pid_alive(unrelated_pid),
+            "unrelated process MUST remain alive after stale PID cleanup"
+        );
+
+        // Verify macOS Python.framework argv[0] (`.../Python -m http.server 18100`) matches `exec=python3`
+        assert!(cmdline_matches_managed_record(
+            "/usr/local/cellar/python@3.15/3.15.2/frameworks/python.framework/versions/3.15/resources/python.app/contents/macos/python -m http.server 18100",
+            &stale_rec,
+        ));
+        assert!(!cmdline_matches_managed_record(
+            "/applications/visual studio code.app/contents/macos/electron",
+            &stale_rec,
+        ));
+
+        let _ = unrelated.kill().await;
+        let _ = unrelated.wait().await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

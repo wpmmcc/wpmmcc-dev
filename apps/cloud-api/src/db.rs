@@ -1,4 +1,4 @@
-//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` + `0002_beta1_beta2_admin_audit.sql` + `0003_official_templates_and_versions.sql` + `0004_order_entitlement_batches.sql` + `0005_currency_partial_refund_and_backfill.sql` + `0006_legacy_order_links_currency_and_gdpr.sql`.
+//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` + `0002_beta1_beta2_admin_audit.sql` + `0003_official_templates_and_versions.sql` + `0004_order_entitlement_batches.sql` + `0005_currency_partial_refund_and_backfill.sql` + `0006_legacy_order_links_currency_and_gdpr.sql` + `0007_billing_and_collab_hardening.sql`.
 
 use std::fs;
 use std::path::Path;
@@ -381,14 +381,17 @@ fn init_schema(conn: &Connection) -> Result<(), CloudError> {
     // R-10: Idempotently backfill legacy active memberships & top-up balances into order-level ledgers.
     backfill_legacy_entitlements_sqlite(conn, now)?;
 
-    // 0006 parity: Idempotently repair legacy Alipay/WeChat order currency and link legacy grants/batches to paid orders.
+    // 0006 parity: Idempotently repair legacy Alipay/WeChat order currency and link single-order legacy grants/batches to paid orders.
     repair_legacy_currency_and_order_links_sqlite(conn)?;
+
+    // 0007 parity: Normalize legacy cumulative refund keys, unlink multi-order legacy grants/batches, and scrub deleted owner collab pubkeys.
+    harden_billing_and_collab_sqlite(conn)?;
 
     Ok(())
 }
 
 /// 0006 parity: Idempotently repair legacy `alipay`/`wechat_pay` currency (`USD` -> `CNY`)
-/// and link `mgr_legacy_*` / `bat_legacy_*` rows with `order_id IS NULL` to latest unlinked paid orders.
+/// and link single-order `mgr_legacy_*` / `bat_legacy_*` rows with `order_id IS NULL`.
 fn repair_legacy_currency_and_order_links_sqlite(conn: &Connection) -> Result<(), CloudError> {
     conn.execute(
         "UPDATE billing_orders
@@ -413,7 +416,19 @@ fn repair_legacy_currency_and_order_links_sqlite(conn: &Connection) -> Result<()
              LIMIT 1
          )
          WHERE grant_id LIKE 'mgr_legacy_%'
-           AND order_id IS NULL",
+           AND order_id IS NULL
+           AND (
+               SELECT COUNT(*)
+               FROM billing_orders o
+               WHERE o.user_id = membership_grants.user_id
+                 AND o.sku = 'membership_annual_15usd'
+                 AND o.status IN ('paid', 'refund_pending')
+                 AND NOT EXISTS (
+                     SELECT 1 FROM membership_grants g2
+                     WHERE g2.order_id = o.order_id
+                       AND g2.grant_id NOT LIKE 'mgr_legacy_%'
+                 )
+           ) = 1",
         [],
     )?;
 
@@ -432,7 +447,110 @@ fn repair_legacy_currency_and_order_links_sqlite(conn: &Connection) -> Result<()
              LIMIT 1
          )
          WHERE batch_id LIKE 'bat_legacy_%'
-           AND order_id IS NULL",
+           AND order_id IS NULL
+           AND initial_bytes <= ?1
+           AND (
+               SELECT COUNT(*)
+               FROM billing_orders o
+               WHERE o.user_id = quota_topup_batches.user_id
+                 AND o.sku = 'relay_topup_1tb_3usd'
+                 AND o.status IN ('paid', 'refund_pending')
+                 AND NOT EXISTS (
+                     SELECT 1 FROM quota_topup_batches b2
+                     WHERE b2.order_id = o.order_id
+                       AND b2.batch_id NOT LIKE 'bat_legacy_%'
+                 )
+           ) = 1",
+        params![ONE_TB_BYTES],
+    )?;
+
+    Ok(())
+}
+
+/// 0007 parity: Normalize legacy unprefixed cumulative refund keys, unlink over-bound multi-order
+/// legacy grants/batches, and idempotently scrub stale collab pubkeys for already-deleted owners.
+fn harden_billing_and_collab_sqlite(conn: &Connection) -> Result<(), CloudError> {
+    conn.execute(
+        "DELETE FROM billing_refund_events
+         WHERE (refund_key LIKE 'stripe_evt:%' OR refund_key LIKE 'stripe_ch:%')
+           AND EXISTS (
+               SELECT 1
+               FROM billing_refund_events e2
+               WHERE e2.refund_key = 'stripe_cum:' || billing_refund_events.refund_key
+           )",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE billing_refund_events
+         SET refund_key = 'stripe_cum:' || refund_key
+         WHERE refund_key LIKE 'stripe_evt:%' OR refund_key LIKE 'stripe_ch:%'",
+        [],
+    )?;
+
+    conn.execute(
+        "UPDATE membership_grants
+         SET order_id = NULL
+         WHERE grant_id LIKE 'mgr_legacy_%'
+           AND order_id IS NOT NULL
+           AND (
+               SELECT COUNT(*)
+               FROM billing_orders o
+               WHERE o.user_id = membership_grants.user_id
+                 AND o.sku = 'membership_annual_15usd'
+                 AND o.status IN ('paid', 'refund_pending')
+                 AND NOT EXISTS (
+                     SELECT 1 FROM membership_grants g2
+                     WHERE g2.order_id = o.order_id
+                       AND g2.grant_id NOT LIKE 'mgr_legacy_%'
+                 )
+           ) > 1",
+        [],
+    )?;
+
+    conn.execute(
+        "UPDATE quota_topup_batches
+         SET order_id = NULL
+         WHERE batch_id LIKE 'bat_legacy_%'
+           AND order_id IS NOT NULL
+           AND (
+               initial_bytes > ?1
+               OR remaining_bytes > ?1
+               OR (
+                   SELECT COUNT(*)
+                   FROM billing_orders o
+                   WHERE o.user_id = quota_topup_batches.user_id
+                     AND o.sku = 'relay_topup_1tb_3usd'
+                     AND o.status IN ('paid', 'refund_pending')
+                     AND NOT EXISTS (
+                         SELECT 1 FROM quota_topup_batches b2
+                         WHERE b2.order_id = o.order_id
+                           AND b2.batch_id NOT LIKE 'bat_legacy_%'
+                     )
+               ) > 1
+           )",
+        params![ONE_TB_BYTES],
+    )?;
+
+    conn.execute(
+        "UPDATE shared_projects
+         SET key_epoch = key_epoch + 1
+         WHERE id IN (
+             SELECT spm.shared_project_id
+             FROM shared_project_members spm
+             JOIN users u ON u.id = spm.user_id
+             WHERE u.status = 'deleted'
+               AND (spm.public_key_b64 IS NOT NULL OR spm.node_id != '')
+         )",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE shared_project_members
+         SET public_key_b64 = NULL,
+             node_id = '',
+             direct_addrs_json = '[]',
+             workspace_manifest_blake3 = NULL
+         WHERE user_id IN (SELECT id FROM users WHERE status = 'deleted')
+           AND (public_key_b64 IS NOT NULL OR node_id != '')",
         [],
     )?;
 
@@ -480,8 +598,22 @@ fn backfill_legacy_entitlements_sqlite(
         let rem_days = ((secs + 86_399) / 86_400).max(1);
         let inc = inc_rem.max(0);
         let grant_id = format!("mgr_legacy_{user_id}");
-        let linked_order_id: Option<String> = conn
-            .query_row(
+        let eligible_orders: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM billing_orders o
+             WHERE o.user_id = ?1
+               AND o.sku = 'membership_annual_15usd'
+               AND o.status IN ('paid', 'refund_pending')
+               AND NOT EXISTS (
+                   SELECT 1 FROM membership_grants g2
+                   WHERE g2.order_id = o.order_id
+                     AND g2.grant_id NOT LIKE 'mgr_legacy_%'
+               )",
+            params![user_id],
+            |r| r.get(0),
+        )?;
+        let linked_order_id: Option<String> = if rem_days <= 365 && eligible_orders == 1 {
+            conn.query_row(
                 "SELECT o.order_id
                  FROM billing_orders o
                  WHERE o.user_id = ?1
@@ -495,7 +627,10 @@ fn backfill_legacy_entitlements_sqlite(
                 params![user_id],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()?
+        } else {
+            None
+        };
         conn.execute(
             "INSERT OR IGNORE INTO membership_grants
              (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at)
@@ -521,8 +656,22 @@ fn backfill_legacy_entitlements_sqlite(
 
     for (user_id, topup_rem) in legacy_topups {
         let batch_id = format!("bat_legacy_{user_id}");
-        let linked_order_id: Option<String> = conn
-            .query_row(
+        let eligible_orders: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM billing_orders o
+             WHERE o.user_id = ?1
+               AND o.sku = 'relay_topup_1tb_3usd'
+               AND o.status IN ('paid', 'refund_pending')
+               AND NOT EXISTS (
+                   SELECT 1 FROM quota_topup_batches b2
+                   WHERE b2.order_id = o.order_id
+                     AND b2.batch_id NOT LIKE 'bat_legacy_%'
+               )",
+            params![user_id],
+            |r| r.get(0),
+        )?;
+        let linked_order_id: Option<String> = if topup_rem <= ONE_TB_BYTES && eligible_orders == 1 {
+            conn.query_row(
                 "SELECT o.order_id
                  FROM billing_orders o
                  WHERE o.user_id = ?1
@@ -536,7 +685,10 @@ fn backfill_legacy_entitlements_sqlite(
                 params![user_id],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()?
+        } else {
+            None
+        };
         conn.execute(
             "INSERT OR IGNORE INTO quota_topup_batches
              (batch_id, user_id, order_id, initial_bytes, remaining_bytes, consumed_bytes, status, created_at, revoked_at)

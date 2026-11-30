@@ -549,6 +549,22 @@ impl CloudState {
         if self.allow_mock_checkout_fallback {
             return Err("生产模式禁止开启 WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK".to_string());
         }
+        if self
+            .stripe_secret_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            let valid_whsec = self.stripe_webhook_secret.as_deref().is_some_and(|s| {
+                let trimmed = s.trim();
+                !trimmed.is_empty() && !trimmed.starts_with("REPLACE_WITH_")
+            });
+            if !valid_whsec {
+                return Err(
+                    "生产模式拒绝启动: 已配置 STRIPE_SECRET_KEY 但缺少 STRIPE_WEBHOOK_SECRET，线上真实 Stripe 回调将全部验签失败"
+                        .to_string(),
+                );
+            }
+        }
 
         Ok(())
     }
@@ -7807,6 +7823,1162 @@ mod tests {
         let post_del_json: serde_json::Value = post_del.json().await.unwrap();
         assert_eq!(post_del_json["deleted"], true);
         assert_eq!(post_del_json["user_id"], uid3);
+
+        handle.abort();
+    }
+
+    #[test]
+    fn stripe_webhook_secret_production_readiness_check() {
+        let dir = TempDir::new("stripe-whsec-prod-check");
+        let db = CloudDb::open(&dir.0.join("cloud.sqlite")).unwrap();
+        let base_state = CloudState::new(
+            db,
+            dir.0.join("storage"),
+            "strong_billing_secret_123456".into(),
+            "strong_internal_secret_123456".into(),
+            "strong_cdn_secret_123456".into(),
+            "strong_admin_secret_123456".into(),
+        )
+        .unwrap()
+        .with_stripe_config(None, None)
+        .with_stripe_webhook_secret(None);
+
+        // Neither STRIPE_SECRET_KEY nor STRIPE_WEBHOOK_SECRET configured -> OK
+        assert!(base_state
+            .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
+            .is_ok());
+
+        // STRIPE_SECRET_KEY configured without STRIPE_WEBHOOK_SECRET -> Err in production
+        let missing_whsec = base_state
+            .clone()
+            .with_stripe_config(Some("sk_live_test_1234567890".into()), None)
+            .with_stripe_webhook_secret(None);
+        let err = missing_whsec
+            .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
+            .expect_err("production mode must reject STRIPE_SECRET_KEY without STRIPE_WEBHOOK_SECRET");
+        assert!(err.contains("STRIPE_WEBHOOK_SECRET"), "unexpected err: {err}");
+
+        // Placeholder REPLACE_WITH_* STRIPE_WEBHOOK_SECRET -> Err in production
+        let placeholder_whsec = base_state
+            .clone()
+            .with_stripe_config(Some("sk_live_test_1234567890".into()), None)
+            .with_stripe_webhook_secret(Some("REPLACE_WITH_STRIPE_WHSEC".into()));
+        assert!(placeholder_whsec
+            .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
+            .is_err());
+
+        // Non-production loopback mode allows missing STRIPE_WEBHOOK_SECRET
+        assert!(missing_whsec
+            .validate_production_readiness_with_flags("127.0.0.1:8787", None, false)
+            .is_ok());
+
+        // Both STRIPE_SECRET_KEY and valid STRIPE_WEBHOOK_SECRET configured -> OK
+        let both_set = base_state
+            .with_stripe_config(Some("sk_live_test_1234567890".into()), None)
+            .with_stripe_webhook_secret(Some("whsec_live_1234567890abcdef".into()));
+        assert!(both_set
+            .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn r11_legacy_unprefixed_cumulative_refund_keys_not_double_counted() {
+        let dir = TempDir::new("r11-legacy-cum-keys");
+        let db_path = dir.0.join("cloud.sqlite");
+        let now_str = Utc::now().to_rfc3339();
+        let exp_str = (Utc::now() + chrono::Duration::days(365)).to_rfc3339();
+
+        // Part A: Pre-upgrade DB with unprefixed `stripe_evt:*` / `stripe_ch:*` cumulative snapshots
+        // (including a duplicate where both legacy and `stripe_cum:` exist) is normalized by 0007 on reopen.
+        {
+            let db0 = CloudDb::open(&db_path).unwrap();
+            let conn = db0.conn.lock().unwrap();
+            let pw = auth::hash_password("password123").unwrap();
+            conn.execute(
+                "INSERT INTO users (id, email, password_hash, email_verified, status, role, created_at)
+                 VALUES ('usr_r11_upg', 'r11upg@pay.test', ?1, 1, 'active', 'user', ?2)",
+                params![pw, now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memberships (user_id, status, expires_at, updated_at)
+                 VALUES ('usr_r11_upg', 'active', ?1, ?2)",
+                params![exp_str, now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at)
+                 VALUES ('usr_r11_upg', ?1, 0, 0, ?2)",
+                params![db::ONE_TB_BYTES, now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, provider_trade_no, created_at, paid_at)
+                 VALUES ('ord_r11_upg', 'usr_r11_upg', 'membership_annual_15usd', 1500, 'USD', 800, 'paid', 'stripe', 'pi_r11_upg', ?1, ?1)",
+                params![now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO membership_grants (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at)
+                 VALUES ('mgr_r11_upg', 'usr_r11_upg', 'ord_r11_upg', 365, ?1, ?1, 'active', ?2, NULL)",
+                params![db::ONE_TB_BYTES, now_str],
+            )
+            .unwrap();
+            // Legacy unprefixed cumulative keys + an already-prefixed collision key
+            conn.execute(
+                "INSERT INTO billing_refund_events (refund_key, order_id, amount_cents, created_at)
+                 VALUES ('stripe_evt:evt_pre_upg_1', 'ord_r11_upg', 800, ?1)",
+                params![now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_refund_events (refund_key, order_id, amount_cents, created_at)
+                 VALUES ('stripe_ch:ord_r11_upg:re_1:800', 'ord_r11_upg', 800, ?1)",
+                params![now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_refund_events (refund_key, order_id, amount_cents, created_at)
+                 VALUES ('stripe_cum:stripe_evt:evt_pre_upg_1', 'ord_r11_upg', 800, ?1)",
+                params![now_str],
+            )
+            .unwrap();
+        }
+
+        // Reopen triggers 0007 normalization without PK violation
+        let db_reopened = CloudDb::open(&db_path).unwrap();
+        {
+            let conn = db_reopened.conn.lock().unwrap();
+            let unprefixed_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM billing_refund_events
+                     WHERE refund_key LIKE 'stripe_evt:%' OR refund_key LIKE 'stripe_ch:%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(unprefixed_cnt, 0, "0007 must normalize all legacy cumulative keys");
+            let prefixed_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM billing_refund_events
+                     WHERE order_id = 'ord_r11_upg' AND refund_key LIKE 'stripe_cum:%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(prefixed_cnt, 2);
+        }
+
+        let state = CloudState::new(
+            db_reopened,
+            dir.0.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_allow_mock_checkout_fallback(true);
+        let state_ref = state.clone();
+        let (base, handle) = spawn_cloud_with_state(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let now_ts = Utc::now().timestamp();
+
+        // Subsequent itemized refund.updated (800 cents) for upgraded order MUST NOT double-count to 1600!
+        let ref_upg_1 = serde_json::to_vec(&serde_json::json!({
+            "id": "evt_r11_upg_ref1",
+            "type": "refund.updated",
+            "data": {
+                "object": {
+                    "id": "re_r11_upg_1",
+                    "status": "succeeded",
+                    "amount": 800,
+                    "payment_intent": "pi_r11_upg"
+                }
+            }
+        }))
+        .unwrap();
+        let resp_upg_1: serde_json::Value = client
+            .post(format!("{base}/v1/billing/webhook/stripe"))
+            .header("Stripe-Signature", stripe_sign_header("bill_sec", now_ts, &ref_upg_1))
+            .header("Content-Type", "application/json")
+            .body(ref_upg_1)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(resp_upg_1["action"], "partially_refunded");
+
+        // Part B: Even WITHOUT 0007 migration having run (direct unprefixed `stripe_evt:*` / `stripe_ch:*`
+        // rows present at query time), SQL aggregation MUST treat them as cumulative floor, NOT itemized sum!
+        let (_uid_b, tok_b) = register_and_pay(&client, &base, "r11live@pay.test", false).await;
+        let chk_b: serde_json::Value = client
+            .post(format!("{base}/v1/billing/checkout"))
+            .bearer_auth(&tok_b)
+            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ord_b = chk_b["order_id"].as_str().unwrap().to_string();
+        settle_order_internal(&client, &base, &ord_b, Some("pi_r11_live")).await;
+
+        {
+            let conn = state_ref.db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO billing_refund_events (refund_key, order_id, amount_cents, created_at)
+                 VALUES ('stripe_evt:evt_live_legacy_1', ?1, 800, ?2)",
+                params![ord_b, now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_refund_events (refund_key, order_id, amount_cents, created_at)
+                 VALUES (?1, ?2, 800, ?3)",
+                params![format!("stripe_ch:{ord_b}:re_live_1:800"), ord_b, now_str],
+            )
+            .unwrap();
+        }
+
+        // First refund.updated (800) must stay partially_refunded (max(800, 800) = 800 < 1500)
+        let ref_live_1 = serde_json::to_vec(&serde_json::json!({
+            "id": "evt_r11_live_ref1",
+            "type": "refund.updated",
+            "data": {
+                "object": {
+                    "id": "re_r11_live_1",
+                    "status": "succeeded",
+                    "amount": 800,
+                    "payment_intent": "pi_r11_live"
+                }
+            }
+        }))
+        .unwrap();
+        let r1: serde_json::Value = client
+            .post(format!("{base}/v1/billing/webhook/stripe"))
+            .header("Stripe-Signature", stripe_sign_header("bill_sec", now_ts, &ref_live_1))
+            .header("Content-Type", "application/json")
+            .body(ref_live_1)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r1["action"], "partially_refunded");
+
+        let me_mid: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_mid["is_paid_member"], true);
+
+        // Second distinct refund.updated (700) brings itemized sum to 1500 -> full refund & revocation
+        let ref_live_2 = serde_json::to_vec(&serde_json::json!({
+            "id": "evt_r11_live_ref2",
+            "type": "refund.updated",
+            "data": {
+                "object": {
+                    "id": "re_r11_live_2",
+                    "status": "succeeded",
+                    "amount": 700,
+                    "payment_intent": "pi_r11_live"
+                }
+            }
+        }))
+        .unwrap();
+        let r2: serde_json::Value = client
+            .post(format!("{base}/v1/billing/webhook/stripe"))
+            .header("Stripe-Signature", stripe_sign_header("bill_sec", now_ts, &ref_live_2))
+            .header("Content-Type", "application/json")
+            .body(ref_live_2)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r2["action"], "refunded");
+
+        let me_done: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_done["is_paid_member"], false);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn r10_multi_order_legacy_backfill_refund_preserves_remaining_order() {
+        let dir = TempDir::new("r10-multi-order-legacy");
+        let db_path = dir.0.join("cloud.sqlite");
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let earlier_str = (now - chrono::Duration::days(10)).to_rfc3339();
+        let exp_730 = (now + chrono::Duration::days(730)).to_rfc3339();
+
+        // Simulate a DB containing TWO multi-order legacy users:
+        // 1) `usr_fresh`: pre-0004 user with 2 annual membership orders (730d / 2TB) & 2 topup orders (2TB),
+        //    and NO membership_grants / quota_topup_batches rows yet.
+        // 2) `usr_buggy0006`: already-migrated DB under buggy 0006 where `mgr_legacy_*` (730d / 2TB)
+        //    and `bat_legacy_*` (2TB) were erroneously bound to `ord_bug_m2` / `ord_bug_t2`!
+        {
+            let db0 = CloudDb::open(&db_path).unwrap();
+            let conn = db0.conn.lock().unwrap();
+            let pw = auth::hash_password("password123").unwrap();
+
+            for (uid, email) in [
+                ("usr_fresh", "fresh@r10multi.test"),
+                ("usr_buggy0006", "buggy@r10multi.test"),
+            ] {
+                conn.execute(
+                    "INSERT INTO users (id, email, password_hash, email_verified, status, role, created_at)
+                     VALUES (?1, ?2, ?3, 1, 'active', 'user', ?4)",
+                    params![uid, email, pw, earlier_str],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO memberships (user_id, status, expires_at, updated_at)
+                     VALUES (?1, 'active', ?2, ?3)",
+                    params![uid, exp_730, now_str],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at)
+                     VALUES (?1, ?2, ?2, 0, ?3)",
+                    params![uid, db::ONE_TB_BYTES * 2, now_str],
+                )
+                .unwrap();
+            }
+
+            // Orders for usr_fresh
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, created_at, paid_at)
+                 VALUES ('ord_fr_m1', 'usr_fresh', 'membership_annual_15usd', 1500, 'USD', 0, 'paid', 'sandbox', ?1, ?1)",
+                params![earlier_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, created_at, paid_at)
+                 VALUES ('ord_fr_m2', 'usr_fresh', 'membership_annual_15usd', 1500, 'USD', 0, 'paid', 'sandbox', ?1, ?1)",
+                params![now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, created_at, paid_at)
+                 VALUES ('ord_fr_t1', 'usr_fresh', 'relay_topup_1tb_3usd', 300, 'USD', 0, 'paid', 'sandbox', ?1, ?1)",
+                params![earlier_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, created_at, paid_at)
+                 VALUES ('ord_fr_t2', 'usr_fresh', 'relay_topup_1tb_3usd', 300, 'USD', 0, 'paid', 'sandbox', ?1, ?1)",
+                params![now_str],
+            )
+            .unwrap();
+
+            // Orders + buggy 0006 over-bound legacy ledger rows for usr_buggy0006
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, created_at, paid_at)
+                 VALUES ('ord_bug_m1', 'usr_buggy0006', 'membership_annual_15usd', 1500, 'USD', 0, 'paid', 'sandbox', ?1, ?1)",
+                params![earlier_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, created_at, paid_at)
+                 VALUES ('ord_bug_m2', 'usr_buggy0006', 'membership_annual_15usd', 1500, 'USD', 0, 'paid', 'sandbox', ?1, ?1)",
+                params![now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, created_at, paid_at)
+                 VALUES ('ord_bug_t1', 'usr_buggy0006', 'relay_topup_1tb_3usd', 300, 'USD', 0, 'paid', 'sandbox', ?1, ?1)",
+                params![earlier_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, created_at, paid_at)
+                 VALUES ('ord_bug_t2', 'usr_buggy0006', 'relay_topup_1tb_3usd', 300, 'USD', 0, 'paid', 'sandbox', ?1, ?1)",
+                params![now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO membership_grants (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at)
+                 VALUES ('mgr_legacy_usr_buggy0006', 'usr_buggy0006', 'ord_bug_m2', 730, ?1, ?1, 'active', ?2, NULL)",
+                params![db::ONE_TB_BYTES * 2, now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO quota_topup_batches (batch_id, user_id, order_id, initial_bytes, remaining_bytes, consumed_bytes, status, created_at, revoked_at)
+                 VALUES ('bat_legacy_usr_buggy0006', 'usr_buggy0006', 'ord_bug_t2', ?1, ?1, 0, 'active', ?2, NULL)",
+                params![db::ONE_TB_BYTES * 2, now_str],
+            )
+            .unwrap();
+        }
+
+        // Reopen runs backfill + fixed 0006 + 0007 unlink!
+        let db_reopened = CloudDb::open(&db_path).unwrap();
+        {
+            let conn = db_reopened.conn.lock().unwrap();
+            for gid in ["mgr_legacy_usr_fresh", "mgr_legacy_usr_buggy0006"] {
+                let oid: Option<String> = conn
+                    .query_row(
+                        "SELECT order_id FROM membership_grants WHERE grant_id = ?1",
+                        params![gid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(oid, None, "{gid} must stay/become unlinked for multi-order user");
+            }
+            for bid in ["bat_legacy_usr_fresh", "bat_legacy_usr_buggy0006"] {
+                let oid: Option<String> = conn
+                    .query_row(
+                        "SELECT order_id FROM quota_topup_batches WHERE batch_id = ?1",
+                        params![bid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(oid, None, "{bid} must stay/become unlinked for multi-order user");
+            }
+        }
+
+        let state = CloudState::new(
+            db_reopened,
+            dir.0.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_allow_mock_checkout_fallback(true);
+        let state_ref = state.clone();
+        let (base, handle) = spawn_cloud_with_state(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let login_fresh: serde_json::Value = client
+            .post(format!("{base}/v1/auth/login"))
+            .json(&serde_json::json!({ "email": "fresh@r10multi.test", "password": "password123" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tok_fresh = login_fresh["access_token"].as_str().unwrap().to_string();
+
+        // Refund LATEST membership order -> preserves 365d / 1TB
+        let r_m2 = client
+            .post(format!("{base}/v1/admin/orders/ord_fr_m2/refund"))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_m2.status(), StatusCode::OK);
+        let me_after_m2: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok_fresh)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_after_m2["is_paid_member"], true);
+        assert_eq!(me_after_m2["relay_included_bytes"], db::ONE_TB_BYTES);
+
+        // Refund EARLIER membership order -> revokes remaining 365d / 1TB cleanly
+        let r_m1 = client
+            .post(format!("{base}/v1/admin/orders/ord_fr_m1/refund"))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_m1.status(), StatusCode::OK);
+        let me_after_m1: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok_fresh)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_after_m1["is_paid_member"], false);
+        assert_eq!(me_after_m1["relay_included_bytes"], 0);
+
+        // Refund LATEST topup order -> preserves 1TB; refund EARLIER topup -> 0
+        let r_t2 = client
+            .post(format!("{base}/v1/admin/orders/ord_fr_t2/refund"))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_t2.status(), StatusCode::OK);
+        let me_after_t2: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok_fresh)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_after_t2["relay_topup_bytes"], db::ONE_TB_BYTES);
+
+        let r_t1 = client
+            .post(format!("{base}/v1/admin/orders/ord_fr_t1/refund"))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_t1.status(), StatusCode::OK);
+        let me_after_t1: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok_fresh)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_after_t1["relay_topup_bytes"], 0);
+
+        // Runtime guard verification: even if a legacy multi-year/multi-TB row is STILL bound to `order_id`
+        // at refund time, refunding the bound order decrements strictly 365d / 1TB and clears `order_id = NULL`!
+        let (uid_rt, tok_rt) = register_and_pay(&client, &base, "runtime@r10multi.test", false).await;
+        {
+            let conn = state_ref.db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO memberships (user_id, status, expires_at, updated_at) VALUES (?1, 'active', ?2, ?3)",
+                params![uid_rt, exp_730, now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE relay_quotas SET included_remaining_bytes = ?2, topup_remaining_bytes = ?2 WHERE user_id = ?1",
+                params![uid_rt, db::ONE_TB_BYTES * 2],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, created_at, paid_at)
+                 VALUES ('ord_rt_m1', ?1, 'membership_annual_15usd', 1500, 'USD', 0, 'paid', 'sandbox', ?2, ?2)",
+                params![uid_rt, earlier_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, created_at, paid_at)
+                 VALUES ('ord_rt_m2', ?1, 'membership_annual_15usd', 1500, 'USD', 0, 'paid', 'sandbox', ?2, ?2)",
+                params![uid_rt, now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, created_at, paid_at)
+                 VALUES ('ord_rt_t1', ?1, 'relay_topup_1tb_3usd', 300, 'USD', 0, 'paid', 'sandbox', ?2, ?2)",
+                params![uid_rt, earlier_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, created_at, paid_at)
+                 VALUES ('ord_rt_t2', ?1, 'relay_topup_1tb_3usd', 300, 'USD', 0, 'paid', 'sandbox', ?2, ?2)",
+                params![uid_rt, now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO membership_grants (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at)
+                 VALUES (?1, ?2, 'ord_rt_m2', 730, ?3, ?3, 'active', ?4, NULL)",
+                params![format!("mgr_legacy_{uid_rt}"), uid_rt, db::ONE_TB_BYTES * 2, now_str],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO quota_topup_batches (batch_id, user_id, order_id, initial_bytes, remaining_bytes, consumed_bytes, status, created_at, revoked_at)
+                 VALUES (?1, ?2, 'ord_rt_t2', ?3, ?3, 0, 'active', ?4, NULL)",
+                params![format!("bat_legacy_{uid_rt}"), uid_rt, db::ONE_TB_BYTES * 2, now_str],
+            )
+            .unwrap();
+        }
+
+        // Refund bound latest order `ord_rt_m2` and `ord_rt_t2` -> decrements to 365d/1TB + 1TB and unlinks order_id
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/admin/orders/ord_rt_m2/refund"))
+                .header("X-Admin-Secret", "admin_sec")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/admin/orders/ord_rt_t2/refund"))
+                .header("X-Admin-Secret", "admin_sec")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let me_rt_mid: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok_rt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_rt_mid["is_paid_member"], true);
+        assert_eq!(me_rt_mid["relay_included_bytes"], db::ONE_TB_BYTES);
+        assert_eq!(me_rt_mid["relay_topup_bytes"], db::ONE_TB_BYTES);
+
+        // Refund earlier orders `ord_rt_m1` and `ord_rt_t1` -> revokes remaining 365d/1TB + 1TB cleanly
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/admin/orders/ord_rt_m1/refund"))
+                .header("X-Admin-Secret", "admin_sec")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/admin/orders/ord_rt_t1/refund"))
+                .header("X-Admin-Secret", "admin_sec")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let me_rt_done: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok_rt)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_rt_done["is_paid_member"], false);
+        assert_eq!(me_rt_done["relay_included_bytes"], 0);
+        assert_eq!(me_rt_done["relay_topup_bytes"], 0);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn s1_owner_account_deletion_bumps_key_epoch_and_revokes_pubkey() {
+        let (_dir, state, base, handle) = spawn_cloud("s1-owner-del-collab").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (owner_uid, owner_tok) = register_and_pay(&client, &base, "owner@s1collab.test", true).await;
+        let (collab_uid, collab_tok) = register_and_pay(&client, &base, "collab@s1collab.test", true).await;
+
+        let sp_resp: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "name": "S1 Owner Delete Space" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sp_id = sp_resp["shared_project_id"].as_str().unwrap().to_string();
+        assert_eq!(sp_resp["key_epoch"], 1);
+
+        let add_resp = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/members"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "email_or_id": "collab@s1collab.test" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(add_resp.status().is_success());
+
+        // Owner and collaborator both register device public keys via rendezvous
+        let owner_pub = "OWNER_ED25519_PUBKEY_BASE64_TEST==";
+        let collab_pub = "COLLAB_ED25519_PUBKEY_BASE64_TEST==";
+        let rdz_owner = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/rendezvous"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "node_id": "node_owner_1",
+                "direct_addrs": ["192.168.1.10:9000"],
+                "public_key_b64": owner_pub
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(rdz_owner.status().is_success());
+
+        let rdz_collab = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/rendezvous"))
+            .bearer_auth(&collab_tok)
+            .json(&serde_json::json!({
+                "node_id": "node_collab_1",
+                "direct_addrs": ["192.168.1.11:9000"],
+                "public_key_b64": collab_pub
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(rdz_collab.status().is_success());
+
+        // Before deletion: collaborator sees key_epoch=1 and owner's pubkey in /members
+        let before_members: serde_json::Value = client
+            .get(format!("{base}/v1/shared-projects/{sp_id}/members"))
+            .bearer_auth(&collab_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(before_members["key_epoch"], 1);
+        assert_eq!(before_members["members"].as_array().unwrap().len(), 2);
+        assert!(before_members["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["user_id"] == owner_uid && m["public_key_b64"] == owner_pub));
+
+        // Owner deletes account
+        let del_resp = client
+            .delete(format!("{base}/v1/account"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "password": "password123", "confirm": "DELETE" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        // After deletion: key_epoch increments to 2 AND owner's pubkey disappears from /members & /rendezvous!
+        let after_members: serde_json::Value = client
+            .get(format!("{base}/v1/shared-projects/{sp_id}/members"))
+            .bearer_auth(&collab_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_members["key_epoch"], 2);
+        let members_arr = after_members["members"].as_array().unwrap();
+        assert_eq!(members_arr.len(), 1);
+        assert_eq!(members_arr[0]["user_id"], collab_uid);
+        assert!(!members_arr.iter().any(|m| m["user_id"] == owner_uid));
+        assert!(!members_arr
+            .iter()
+            .any(|m| m["public_key_b64"].as_str() == Some(owner_pub)));
+
+        let after_rdz: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/rendezvous"))
+            .bearer_auth(&collab_tok)
+            .json(&serde_json::json!({
+                "node_id": "node_collab_1",
+                "direct_addrs": ["192.168.1.11:9000"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after_rdz["key_epoch"], 2);
+        let peers_arr = after_rdz["peers"].as_array().unwrap();
+        assert_eq!(peers_arr.len(), 1);
+        assert_eq!(peers_arr[0]["user_id"], collab_uid);
+
+        // Verify owner's DB row has public_key_b64 cleared and node_id emptied
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let (pk, nid): (Option<String>, String) = conn
+                .query_row(
+                    "SELECT public_key_b64, node_id FROM shared_project_members
+                     WHERE shared_project_id = ?1 AND user_id = ?2",
+                    params![sp_id, owner_uid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(pk, None);
+            assert_eq!(nid, "");
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn s2_late_paid_webhook_for_deleted_user_reconciles_without_reactivating() {
+        let (_dir, state, base, handle) = spawn_cloud("s2-late-paid-deleted").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let now_ts = Utc::now().timestamp();
+
+        let (uid, tok) = register_and_pay(&client, &base, "latepay@deleted.test", true).await;
+
+        // Create pending renewal membership + pending top-up orders BEFORE deleting account
+        let chk_mem: serde_json::Value = client
+            .post(format!("{base}/v1/billing/checkout"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ord_mem = chk_mem["order_id"].as_str().unwrap().to_string();
+
+        let chk_top: serde_json::Value = client
+            .post(format!("{base}/v1/billing/checkout"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd", "provider": "sandbox" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ord_top = chk_top["order_id"].as_str().unwrap().to_string();
+
+        // User permanently deletes account (revokes initial membership & zeros quotas)
+        let del_resp = client
+            .delete(format!("{base}/v1/account"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "password": "password123", "confirm": "DELETE" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        // Late Stripe checkout.session.completed webhook arrives for membership order
+        let stripe_ev = serde_json::to_vec(&serde_json::json!({
+            "id": "evt_s2_late_paid_1",
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "id": "cs_s2_late_1",
+                    "payment_status": "paid",
+                    "payment_intent": "pi_s2_late_1",
+                    "amount_total": 1500,
+                    "currency": "usd",
+                    "metadata": { "order_id": ord_mem }
+                }
+            }
+        }))
+        .unwrap();
+        let stripe_resp = client
+            .post(format!("{base}/v1/billing/webhook/stripe"))
+            .header("Stripe-Signature", stripe_sign_header("bill_sec", now_ts, &stripe_ev))
+            .header("Content-Type", "application/json")
+            .body(stripe_ev)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stripe_resp.status(), StatusCode::OK);
+        let stripe_json: serde_json::Value = stripe_resp.json().await.unwrap();
+        assert_eq!(stripe_json["activated"], false);
+
+        // Late internal HMAC webhook arrives for top-up order
+        settle_order_internal(&client, &base, &ord_top, Some("sb_s2_late_top")).await;
+
+        // Verify accounting reconciliation recorded BOTH paid orders + audit logs,
+        // while membership and relay quota entitlements were NEVER reactivated!
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let (mem_status, mem_trade): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT status, provider_trade_no FROM billing_orders WHERE order_id = ?1",
+                    params![ord_mem],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(mem_status, "paid");
+            assert_eq!(mem_trade.as_deref(), Some("pi_s2_late_1"));
+
+            let top_status: String = conn
+                .query_row(
+                    "SELECT status FROM billing_orders WHERE order_id = ?1",
+                    params![ord_top],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(top_status, "paid");
+
+            let active_grants_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM membership_grants WHERE user_id = ?1 AND status = 'active'",
+                    params![uid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(active_grants_cnt, 0);
+
+            let late_grant_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM membership_grants WHERE order_id = ?1",
+                    params![ord_mem],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(late_grant_cnt, 0);
+
+            let batches_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM quota_topup_batches WHERE user_id = ?1",
+                    params![uid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(batches_cnt, 0);
+
+            assert!(!db::is_user_active_paid_member(&conn, &uid).unwrap());
+
+            let (inc, top): (i64, i64) = conn
+                .query_row(
+                    "SELECT included_remaining_bytes, topup_remaining_bytes FROM relay_quotas WHERE user_id = ?1",
+                    params![uid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(inc, 0);
+            assert_eq!(top, 0);
+
+            let audit_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM admin_audit_logs
+                     WHERE action = 'billing.paid_after_account_deleted'
+                       AND target_id IN (?1, ?2)",
+                    params![ord_mem, ord_top],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(audit_cnt, 2);
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn s3_stripe_refund_updated_failed_and_canceled_revert_refund_pending_to_paid() {
+        let (_dir, state, base, handle) = spawn_cloud("s3-refund-failed-revert").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let now_ts = Utc::now().timestamp();
+
+        let (_uid, tok) = register_and_pay(&client, &base, "s3refund@pay.test", false).await;
+
+        let chk: serde_json::Value = client
+            .post(format!("{base}/v1/billing/checkout"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "stripe" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let order_id = chk["order_id"].as_str().unwrap().to_string();
+        settle_order_internal(&client, &base, &order_id, Some("pi_s3_refund_1")).await;
+
+        // Place order into `refund_pending` as occurs when Stripe returns async pending refund
+        {
+            let conn = state.db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE billing_orders
+                 SET status = 'refund_pending',
+                     refund_channel_status = 'pending',
+                     refund_provider_id = 're_s3_pending_1'
+                 WHERE order_id = ?1",
+                params![order_id],
+            )
+            .unwrap();
+        }
+
+        // Stripe `refund.updated` with status="failed" cleanly reverts `refund_pending` -> `paid`
+        let failed_ev = serde_json::to_vec(&serde_json::json!({
+            "id": "evt_s3_ref_failed_1",
+            "type": "refund.updated",
+            "data": {
+                "object": {
+                    "id": "re_s3_pending_1",
+                    "status": "failed",
+                    "amount": 1500,
+                    "payment_intent": "pi_s3_refund_1"
+                }
+            }
+        }))
+        .unwrap();
+        let failed_resp = client
+            .post(format!("{base}/v1/billing/webhook/stripe"))
+            .header("Stripe-Signature", stripe_sign_header("bill_sec", now_ts, &failed_ev))
+            .header("Content-Type", "application/json")
+            .body(failed_ev)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(failed_resp.status(), StatusCode::OK);
+        let failed_json: serde_json::Value = failed_resp.json().await.unwrap();
+        assert_eq!(failed_json["action"], "refund_failed_reverted");
+        assert_eq!(failed_json["reverted"], true);
+        assert_eq!(failed_json["order_id"], order_id);
+
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let (st, ch_st, ref_id): (String, Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT status, refund_channel_status, refund_provider_id
+                     FROM billing_orders WHERE order_id = ?1",
+                    params![order_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "paid");
+            assert_eq!(ch_st.as_deref(), Some("failed"));
+            assert_eq!(ref_id.as_deref(), Some("re_s3_pending_1"));
+        }
+
+        // Membership remains active because refund failed
+        let me_ok: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_ok["is_paid_member"], true);
+
+        // Also test `status = "canceled"` reverting `refund_pending` -> `paid`
+        {
+            let conn = state.db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE billing_orders SET status = 'refund_pending', refund_channel_status = 'pending' WHERE order_id = ?1",
+                params![order_id],
+            )
+            .unwrap();
+        }
+        let canceled_ev = serde_json::to_vec(&serde_json::json!({
+            "id": "evt_s3_ref_canceled_1",
+            "type": "refund.updated",
+            "data": {
+                "object": {
+                    "id": "re_s3_pending_2",
+                    "status": "canceled",
+                    "amount": 1500,
+                    "payment_intent": "pi_s3_refund_1"
+                }
+            }
+        }))
+        .unwrap();
+        let canceled_json: serde_json::Value = client
+            .post(format!("{base}/v1/billing/webhook/stripe"))
+            .header("Stripe-Signature", stripe_sign_header("bill_sec", now_ts, &canceled_ev))
+            .header("Content-Type", "application/json")
+            .body(canceled_ev)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(canceled_json["action"], "refund_failed_reverted");
+        assert_eq!(canceled_json["reverted"], true);
+
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let (st, ch_st): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT status, refund_channel_status FROM billing_orders WHERE order_id = ?1",
+                    params![order_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(st, "paid");
+            assert_eq!(ch_st.as_deref(), Some("canceled"));
+        }
+
+        // Finally confirm that a late `failed` webhook NEVER regresses an already-`refunded` order
+        let ok_ev = serde_json::to_vec(&serde_json::json!({
+            "id": "evt_s3_ref_ok_1",
+            "type": "refund.updated",
+            "data": {
+                "object": {
+                    "id": "re_s3_ok_1",
+                    "status": "succeeded",
+                    "amount": 1500,
+                    "payment_intent": "pi_s3_refund_1"
+                }
+            }
+        }))
+        .unwrap();
+        let ok_json: serde_json::Value = client
+            .post(format!("{base}/v1/billing/webhook/stripe"))
+            .header("Stripe-Signature", stripe_sign_header("bill_sec", now_ts, &ok_ev))
+            .header("Content-Type", "application/json")
+            .body(ok_ev)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_json["action"], "refunded");
+
+        let late_fail_ev = serde_json::to_vec(&serde_json::json!({
+            "id": "evt_s3_ref_late_fail",
+            "type": "refund.updated",
+            "data": {
+                "object": {
+                    "id": "re_s3_pending_1",
+                    "status": "failed",
+                    "amount": 1500,
+                    "payment_intent": "pi_s3_refund_1"
+                }
+            }
+        }))
+        .unwrap();
+        let late_fail_json: serde_json::Value = client
+            .post(format!("{base}/v1/billing/webhook/stripe"))
+            .header("Stripe-Signature", stripe_sign_header("bill_sec", now_ts, &late_fail_ev))
+            .header("Content-Type", "application/json")
+            .body(late_fail_ev)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(late_fail_json["action"], "refund_failed_reverted");
+        assert_eq!(late_fail_json["reverted"], false);
+
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let st: String = conn
+                .query_row(
+                    "SELECT status FROM billing_orders WHERE order_id = ?1",
+                    params![order_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(st, "refunded");
+        }
 
         handle.abort();
     }

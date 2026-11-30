@@ -150,17 +150,57 @@ async fn ingest_telemetry(
 }
 
 async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {
-    let path_query = req
-        .uri()
+    let (parts, body) = req.into_parts();
+    let path_query = parts
+        .uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
     let target_url = format!("{}{path_query}", state.upstream_base);
 
-    let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes())
+    let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::GET);
 
-    let upstream_resp = match state.client.request(method, &target_url).send().await {
+    let req_body = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(err) => {
+            return Response::builder()
+                .status(StatusCode::PAYLOAD_TOO_LARGE)
+                .body(Body::from(format!("Request body read error: {err}")))
+                .unwrap();
+        }
+    };
+
+    let mut req_builder = state.client.request(method, &target_url);
+    for (k, v) in &parts.headers {
+        let lower = k.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailers"
+                | "transfer-encoding"
+                | "upgrade"
+                | "content-length"
+                | "accept-encoding"
+        ) {
+            continue;
+        }
+        if let Ok(name) = reqwest::header::HeaderName::from_bytes(k.as_str().as_bytes())
+            && let Ok(val) = reqwest::header::HeaderValue::from_bytes(v.as_bytes())
+        {
+            req_builder = req_builder.header(name, val);
+        }
+    }
+    if !req_body.is_empty() {
+        req_builder = req_builder.body(req_body);
+    }
+
+    let upstream_resp = match req_builder.send().await {
         Ok(r) => r,
         Err(err) => {
             return Response::builder()
@@ -181,6 +221,7 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
             || lower == "content-security-policy"
             || lower == "content-security-policy-report-only"
             || lower == "content-length"
+            || lower == "transfer-encoding"
         {
             continue;
         }
@@ -194,7 +235,7 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         if let Ok(name) = axum::http::header::HeaderName::from_bytes(k.as_str().as_bytes())
             && let Ok(val) = HeaderValue::from_bytes(v.as_bytes())
         {
-            headers_out.insert(name, val);
+            headers_out.append(name, val);
         }
     }
 
@@ -238,6 +279,23 @@ pub async fn execute_run_target(
     target_id: &str,
     inputs: &BTreeMap<String, String>,
     scoped_env: &BTreeMap<String, String>,
+) -> Result<RunExecutionResult, String> {
+    execute_run_target_with_timeout(
+        project_root,
+        target_id,
+        inputs,
+        scoped_env,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+async fn execute_run_target_with_timeout(
+    project_root: &Path,
+    target_id: &str,
+    inputs: &BTreeMap<String, String>,
+    scoped_env: &BTreeMap<String, String>,
+    timeout_dur: Duration,
 ) -> Result<RunExecutionResult, String> {
     let targets = load_run_targets(project_root)?;
     let target = targets
@@ -299,21 +357,59 @@ pub async fn execute_run_target(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    cmd.current_dir(project_root);
+    cmd.current_dir(project_root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     for (k, v) in &effective_env {
         cmd.env(k, v);
     }
 
-    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
-        .await
-        .map_err(|_| "脚本测试执行超时 (30s)".to_string())?
-        .map_err(|e| format!("启动脚本失败: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("启动脚本失败: {e}"))?;
+    let child_pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
+        }
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
+        }
+        buf
+    });
+
+    let status = match tokio::time::timeout(timeout_dur, child.wait()).await {
+        Ok(res) => res.map_err(|e| format!("等待脚本进程失败: {e}"))?,
+        Err(_) => {
+            if let Some(pid) = child_pid {
+                wpmmcc_env_providers::process_mgr::kill_process_group_force(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
+            return Err(format!(
+                "脚本测试执行超时 ({}s)",
+                timeout_dur.as_secs().max(1)
+            ));
+        }
+    };
+
+    let stdout_bytes = out_task.await.unwrap_or_default();
+    let stderr_bytes = err_task.await.unwrap_or_default();
 
     let log_file = project_root
         .join(".wpmmcc-dev/logs")
         .join(format!("run-{target_id}.log"));
-    let stdout_raw = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr_raw = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout_raw = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr_raw = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
     let combined_raw = format!("{stdout_raw}\n{stderr_raw}");
     let out_comp = compress_build_log(&stdout_raw, Some(&log_file));
@@ -321,7 +417,7 @@ pub async fn execute_run_target(
 
     Ok(RunExecutionResult {
         target_id: target_id.to_string(),
-        exit_code: output.status.code().unwrap_or(-1),
+        exit_code: status.code().unwrap_or(-1),
         duration_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
         stdout_excerpt: out_comp.excerpt,
         stderr_excerpt: err_comp.excerpt,
@@ -540,6 +636,117 @@ python = "3.12"
             "missing UV_PYTHON_INSTALL_DIR: {}",
             res.stdout_excerpt
         );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn f6_proxy_forwards_post_json_body_cookie_and_authorization_headers_intact() {
+        use axum::http::HeaderMap;
+
+        let upstream = Router::new().route(
+            "/api/login",
+            post(|headers: HeaderMap, Json(payload): Json<serde_json::Value>| async move {
+                let cookie = headers
+                    .get("cookie")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let ct = headers
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let custom = headers
+                    .get("x-trace-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                Json(serde_json::json!({
+                    "cookie": cookie,
+                    "authorization": auth,
+                    "content_type": ct,
+                    "x_trace_id": custom,
+                    "body": payload,
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let server = PreviewProxyServer::start(format!("http://{addr}")).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let res = client
+            .post(format!("{}/api/login", server.proxy_url))
+            .header("Cookie", "sid=abc123; theme=dark")
+            .header("Authorization", "Bearer demo-token-42")
+            .header("X-Trace-Id", "trace-999")
+            .json(&serde_json::json!({"username": "alice", "role": "admin"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let echoed: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(echoed["cookie"], "sid=abc123; theme=dark");
+        assert_eq!(echoed["authorization"], "Bearer demo-token-42");
+        assert!(echoed["content_type"].as_str().unwrap().contains("application/json"));
+        assert_eq!(echoed["x_trace_id"], "trace-999");
+        assert_eq!(echoed["body"]["username"], "alice");
+        assert_eq!(echoed["body"]["role"], "admin");
+
+        server.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn f8_run_target_timeout_kills_entire_process_group() {
+        let dir = temp_dir("f8-timeout");
+        let pid_file = dir.join("child.pid");
+        fs::write(
+            dir.join("run.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": "1.0",
+                "targets": [{
+                    "id": "slow",
+                    "label": "Slow Task",
+                    "command": format!("sleep 30 & echo $! > '{}' ; wait", pid_file.display()),
+                    "inputs": []
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let err = execute_run_target_with_timeout(
+            &dir,
+            "slow",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Duration::from_millis(350),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("超时"), "expected timeout error, got: {err}");
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Ok(pid_str) = fs::read_to_string(&pid_file)
+            && let Ok(gpid) = pid_str.trim().parse::<u32>()
+        {
+            assert!(
+                !wpmmcc_env_providers::is_pid_alive(gpid),
+                "grandchild PID {gpid} MUST be dead after run_target timeout"
+            );
+        }
 
         let _ = fs::remove_dir_all(dir);
     }

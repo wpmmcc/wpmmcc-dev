@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   Copy,
@@ -19,6 +19,7 @@ import {
   buildEffectiveDeeplink,
   deleteUserAccount,
   exportAccountData,
+  isCurrentAccountRequest,
   type AccountExportData,
   type AuthResponse,
   type EmailVerifyRequestResp,
@@ -79,6 +80,17 @@ export default function AccountPanel({
   const [deletePassword, setDeletePassword] = useState("");
   const [deleteConfirmed, setDeleteConfirmed] = useState(false);
   const [deletingAccount, setDeletingAccount] = useState(false);
+  const activeTokenRef = useRef<string | null>(token);
+  const exportReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    activeTokenRef.current = token;
+    exportReqSeqRef.current += 1;
+    setExportedData(null);
+    setExportingAccount(false);
+    setDeletePassword("");
+    setDeleteConfirmed(false);
+  }, [token]);
 
   const effectiveDeeplink = buildEffectiveDeeplink(
     deeplinkUrl,
@@ -332,18 +344,49 @@ export default function AccountPanel({
       onNotify("请先登录账号后再导出个人数据。", "error");
       return;
     }
+    const reqToken = token;
+    const reqSeq = ++exportReqSeqRef.current;
     setExportingAccount(true);
     try {
-      const data = await exportAccountData(apiBase, token);
+      const data = await exportAccountData(apiBase, reqToken);
+      if (
+        !isCurrentAccountRequest(
+          activeTokenRef.current,
+          reqToken,
+          exportReqSeqRef.current,
+          reqSeq
+        )
+      ) {
+        return;
+      }
       setExportedData(data);
       onNotify("个人全部数据导出完成，可查看摘要或下载 JSON 文件。", "success");
     } catch (err) {
+      if (
+        !isCurrentAccountRequest(
+          activeTokenRef.current,
+          reqToken,
+          exportReqSeqRef.current,
+          reqSeq
+        )
+      ) {
+        return;
+      }
       onNotify(
         err instanceof Error ? `导出个人数据失败：${err.message}` : "导出个人数据失败",
         "error"
       );
     } finally {
-      setExportingAccount(false);
+      if (
+        isCurrentAccountRequest(
+          activeTokenRef.current,
+          reqToken,
+          exportReqSeqRef.current,
+          reqSeq
+        )
+      ) {
+        setExportingAccount(false);
+      }
     }
   };
 

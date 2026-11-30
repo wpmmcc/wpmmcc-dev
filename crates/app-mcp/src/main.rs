@@ -74,6 +74,10 @@ pub struct BoardCardParams {
     pub title: Option<String>,
     pub column: Option<BoardColumn>,
     pub note: Option<String>,
+    #[serde(default)]
+    pub expected_revision: Option<u32>,
+    #[serde(default)]
+    pub claimed_by: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -93,6 +97,14 @@ pub struct ManageIssuesParams {
     pub agent_id: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub page_url: Option<String>,
+    #[serde(default)]
+    pub expected_behavior: Option<String>,
+    #[serde(default)]
+    pub repro_steps: Option<String>,
     pub fix_summary_plain: Option<String>,
     pub knowledge_note: Option<String>,
 }
@@ -132,11 +144,29 @@ impl WpmmccMcpServer {
             .and_then(|raw| serde_json::from_str::<WpmmccProject>(&raw).ok())
             .map(|p| p.project_id);
 
+        let agent_prefix = std::env::var("WPMMCC_AGENT_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "mcp".to_string());
+        let short_uuid = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let session_id = format!("{agent_prefix}-{}-{short_uuid}", std::process::id());
+
         Self {
             bus,
             project_dir,
-            caller: CallerContext::AgentMcp { session_project_id },
+            caller: CallerContext::AgentMcp {
+                session_project_id,
+                session_id,
+            },
             tool_router: Self::tool_router(),
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        match &self.caller {
+            CallerContext::AgentMcp { session_id, .. } => session_id.as_str(),
+            _ => "",
         }
     }
 
@@ -217,6 +247,8 @@ impl WpmmccMcpServer {
                     title: p.title.unwrap_or_else(|| "未命名任务".to_string()),
                     column: p.column.unwrap_or(BoardColumn::Todo),
                     note: p.note,
+                    expected_revision: p.expected_revision,
+                    claimed_by: p.claimed_by,
                 })
                 .await
             }
@@ -241,6 +273,10 @@ impl WpmmccMcpServer {
                 self.dispatch_json(CommandRequest::IssueCreate {
                     title: p.title.unwrap_or_else(|| "未命名问题".to_string()),
                     description: p.description.unwrap_or_default(),
+                    target_id: p.target_id,
+                    page_url: p.page_url,
+                    expected_behavior: p.expected_behavior,
+                    repro_steps: p.repro_steps,
                 })
                 .await
             }
@@ -256,6 +292,7 @@ impl WpmmccMcpServer {
                     issue_id: p.issue_id.unwrap_or_default(),
                     fix_summary_plain: p.fix_summary_plain.unwrap_or_default(),
                     knowledge_note: p.knowledge_note,
+                    agent_id: p.agent_id,
                 })
                 .await
             }
@@ -441,6 +478,7 @@ mod tests {
                     dir: proj.to_string_lossy().to_string(),
                     name: "MCP Claim Demo".into(),
                     profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
                 },
             )
             .await;
@@ -455,12 +493,17 @@ mod tests {
                 agent_id: None,
                 title: Some("Broken build".into()),
                 description: Some("Fix cargo build".into()),
+                target_id: Some("TASK-1".into()),
+                page_url: Some("http://127.0.0.1:18310/".into()),
+                expected_behavior: Some("Should compile".into()),
+                repro_steps: Some("Run cargo build".into()),
                 fix_summary_plain: None,
                 knowledge_note: None,
             }))
             .await;
         let created: serde_json::Value = serde_json::from_str(&created_raw).unwrap();
         assert_eq!(created["ok"], true);
+        assert_eq!(created["data"]["target_id"], "TASK-1");
         let issue_id = created["data"]["issue_id"].as_str().unwrap().to_string();
 
         let claim1_raw = server
@@ -471,6 +514,10 @@ mod tests {
                 agent_id: Some("agent-alpha".into()),
                 title: None,
                 description: None,
+                target_id: None,
+                page_url: None,
+                expected_behavior: None,
+                repro_steps: None,
                 fix_summary_plain: None,
                 knowledge_note: None,
             }))
@@ -488,6 +535,10 @@ mod tests {
                 agent_id: Some("agent-beta".into()),
                 title: None,
                 description: None,
+                target_id: None,
+                page_url: None,
+                expected_behavior: None,
+                repro_steps: None,
                 fix_summary_plain: None,
                 knowledge_note: None,
             }))
@@ -495,6 +546,122 @@ mod tests {
         let claim2: serde_json::Value = serde_json::from_str(&claim2_raw).unwrap();
         assert_eq!(claim2["ok"], false);
         assert_eq!(claim2["error"]["code"], "INVALID_PARAMS");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mcp_dual_servers_have_distinct_session_ids_and_block_cross_session_hijack() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-mcp-dual-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        fs::create_dir_all(&home).unwrap();
+        let profile = ProfileConfig::resolve_with_home(&home, Some("mcp-dual"));
+        let bus = CommandBus::new(profile);
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Dual MCP".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+
+        let srv_a = WpmmccMcpServer::new(bus.clone(), proj.clone());
+        let srv_b = WpmmccMcpServer::new(bus, proj);
+        assert!(!srv_a.session_id().is_empty());
+        assert!(!srv_b.session_id().is_empty());
+        assert_ne!(srv_a.session_id(), srv_b.session_id());
+
+        let created_raw = srv_a
+            .manage_issues(Parameters(ManageIssuesParams {
+                action: "create".into(),
+                status: None,
+                issue_id: None,
+                agent_id: None,
+                title: Some("Race bug".into()),
+                description: Some("Two sessions".into()),
+                target_id: None,
+                page_url: None,
+                expected_behavior: None,
+                repro_steps: None,
+                fix_summary_plain: None,
+                knowledge_note: None,
+            }))
+            .await;
+        let created: serde_json::Value = serde_json::from_str(&created_raw).unwrap();
+        let issue_id = created["data"]["issue_id"].as_str().unwrap().to_string();
+
+        // srv_a claims without explicit agent_id -> defaults to srv_a's unique session_id!
+        let claim_a_raw = srv_a
+            .manage_issues(Parameters(ManageIssuesParams {
+                action: "claim".into(),
+                status: None,
+                issue_id: Some(issue_id.clone()),
+                agent_id: None,
+                title: None,
+                description: None,
+                target_id: None,
+                page_url: None,
+                expected_behavior: None,
+                repro_steps: None,
+                fix_summary_plain: None,
+                knowledge_note: None,
+            }))
+            .await;
+        let claim_a: serde_json::Value = serde_json::from_str(&claim_a_raw).unwrap();
+        assert_eq!(claim_a["ok"], true);
+        assert_eq!(claim_a["data"]["claimed_by"], srv_a.session_id());
+
+        // srv_b without explicit agent_id MUST NOT hijack claim or resolve!
+        let hijack_resolve_raw = srv_b
+            .manage_issues(Parameters(ManageIssuesParams {
+                action: "resolve".into(),
+                status: None,
+                issue_id: Some(issue_id.clone()),
+                agent_id: None,
+                title: None,
+                description: None,
+                target_id: None,
+                page_url: None,
+                expected_behavior: None,
+                repro_steps: None,
+                fix_summary_plain: Some("Unauthorized fix".into()),
+                knowledge_note: None,
+            }))
+            .await;
+        let hijack_resolve: serde_json::Value = serde_json::from_str(&hijack_resolve_raw).unwrap();
+        assert_eq!(hijack_resolve["ok"], false);
+        assert_eq!(hijack_resolve["error"]["code"], "AUTH_SCOPE_VIOLATION");
+
+        // srv_a resolves cleanly
+        let ok_resolve_raw = srv_a
+            .manage_issues(Parameters(ManageIssuesParams {
+                action: "resolve".into(),
+                status: None,
+                issue_id: Some(issue_id),
+                agent_id: None,
+                title: None,
+                description: None,
+                target_id: None,
+                page_url: None,
+                expected_behavior: None,
+                repro_steps: None,
+                fix_summary_plain: Some("Fixed by owner session".into()),
+                knowledge_note: None,
+            }))
+            .await;
+        let ok_resolve: serde_json::Value = serde_json::from_str(&ok_resolve_raw).unwrap();
+        assert_eq!(ok_resolve["ok"], true);
+        assert_eq!(ok_resolve["data"]["status"], "ready_for_retest");
 
         let _ = fs::remove_dir_all(&root);
     }

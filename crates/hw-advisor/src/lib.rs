@@ -1,8 +1,10 @@
 //! Cross-platform hardware, GPU/VRAM, WSL2, disk capacity, proxy, and local environment probe (`hw-advisor`).
 
 use std::env;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use sysinfo::{Disks, System};
 use wpmmcc_protocol::{
@@ -13,8 +15,17 @@ const HOST_TOOLS: &[&str] = &[
     "podman", "docker", "mise", "uv", "pixi", "caddy", "ollama", "git",
 ];
 
+const CMD_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const CMD_PROBE_POLL: Duration = Duration::from_millis(15);
+
 /// Collect a non-blocking snapshot of host CPU, RAM, GPUs, disks, proxies, WSL2, and installed engines.
 pub fn collect_hardware_report() -> HardwareReport {
+    collect_hardware_report_with_bins(&[])
+}
+
+/// Collect a hardware & toolchain snapshot, also probing `extra_bin_dirs` (e.g. `<profile>/bin`)
+/// and `WPMMCC_BIN_DIR` so managed runtimes report `installed: true`.
+pub fn collect_hardware_report_with_bins(extra_bin_dirs: &[PathBuf]) -> HardwareReport {
     let os = env::consts::OS.to_string();
     let arch = env::consts::ARCH.to_string();
     let os_version = System::long_os_version().unwrap_or_else(|_| os.clone());
@@ -65,7 +76,7 @@ pub fn collect_hardware_report() -> HardwareReport {
     let tools: Vec<ToolPresence> = tools_to_check
         .into_iter()
         .map(|name| {
-            let found = find_in_path(name);
+            let found = find_in_path_with_extra_bins(name, extra_bin_dirs);
             ToolPresence {
                 name: name.to_string(),
                 installed: found.is_some(),
@@ -264,10 +275,7 @@ pub fn probe_wsl2_status(os: &str) -> Option<String> {
     let Some(wsl_bin) = find_in_path("wsl") else {
         return Some("missing".to_string());
     };
-    let Ok(out) = Command::new(wsl_bin).arg("--status").output() else {
-        return Some("needs_update".to_string());
-    };
-    if out.status.success() {
+    if run_bin_with_timeout(&wsl_bin, &["--status"], CMD_PROBE_TIMEOUT).is_some() {
         Some("ready".to_string())
     } else {
         Some("needs_update".to_string())
@@ -425,14 +433,59 @@ fn classify_gpu_vendor(raw: &str) -> String {
     }
 }
 
-fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
+fn run_bin_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let stdout_pipe = child.stdout.take();
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return None;
+                }
+                std::thread::sleep(CMD_PROBE_POLL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader_handle.join();
+                return None;
+            }
+        }
+    };
+
+    let bytes = reader_handle.join().unwrap_or_default();
+    status.success().then_some(bytes)
+}
+
+fn run_cmd_stdout_with_timeout(bin: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let found = find_in_path(bin)?;
-    let out = Command::new(found).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let bytes = run_bin_with_timeout(&found, args, timeout)?;
+    let s = String::from_utf8_lossy(&bytes).trim().to_string();
     (!s.is_empty()).then_some(s)
+}
+
+fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
+    run_cmd_stdout_with_timeout(bin, args, CMD_PROBE_TIMEOUT)
 }
 
 fn first_env(keys: &[&str]) -> Option<String> {
@@ -442,6 +495,26 @@ fn first_env(keys: &[&str]) -> Option<String> {
 }
 
 fn find_in_path(bin: &str) -> Option<PathBuf> {
+    find_in_path_with_extra_bins(bin, &[])
+}
+
+fn find_in_path_with_extra_bins(bin: &str, extra_bin_dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in extra_bin_dirs {
+        if !dir.as_os_str().is_empty()
+            && let Some(found) = check_executable_in_dir(dir, bin)
+        {
+            return Some(found);
+        }
+    }
+    if let Some(wpmmcc_bin) = env::var_os("WPMMCC_BIN_DIR")
+        && !wpmmcc_bin.is_empty()
+    {
+        for dir in env::split_paths(&wpmmcc_bin) {
+            if let Some(found) = check_executable_in_dir(&dir, bin) {
+                return Some(found);
+            }
+        }
+    }
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
         if let Some(found) = check_executable_in_dir(&dir, bin) {
@@ -531,5 +604,50 @@ mod tests {
         );
         assert!(recs.iter().any(|r| r.contains("WSL2")));
         assert!(recs.iter().any(|r| r.contains("云端推理密钥")));
+    }
+
+    #[test]
+    fn e5_collect_hardware_report_with_bins_detects_managed_tools_and_times_out_hanging_cmds() {
+        let dir = env::temp_dir().join(format!(
+            "wpmmcc-hw-e5-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        #[cfg(target_os = "windows")]
+        let stub_name = "pixi.exe";
+        #[cfg(not(target_os = "windows"))]
+        let stub_name = "pixi";
+        let stub_path = dir.join(stub_name);
+        std::fs::write(&stub_path, b"#!/bin/sh\necho pixi\n").unwrap();
+
+        let report = collect_hardware_report_with_bins(std::slice::from_ref(&dir));
+        let pixi = report
+            .tools
+            .iter()
+            .find(|t| t.name == "pixi")
+            .expect("pixi entry");
+        assert!(pixi.installed, "managed pixi stub must report installed");
+        assert_eq!(
+            pixi.resolved_path.as_deref(),
+            Some(stub_path.to_string_lossy().as_ref())
+        );
+
+        #[cfg(unix)]
+        {
+            let started = Instant::now();
+            let out = run_cmd_stdout_with_timeout("sleep", &["10"], Duration::from_millis(200));
+            let elapsed = started.elapsed();
+            assert!(out.is_none(), "hanging command must return None on timeout");
+            assert!(
+                elapsed < Duration::from_millis(1200),
+                "timeout should abort hanging command quickly, took {elapsed:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

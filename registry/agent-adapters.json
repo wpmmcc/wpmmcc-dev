@@ -96,6 +96,7 @@
       "region": "global",
       "cli_names": ["claude"],
       "config_dirs": ["~/.claude"],
+      "rule_bridge_path": "CLAUDE.md",
       "mcp": {
         "scope": "global_and_project",
         "global_path": "~/.claude.json",
@@ -160,6 +161,7 @@
       "region": "global",
       "cli_names": ["cursor"],
       "config_dirs": ["~/.cursor"],
+      "rule_bridge_path": ".cursor/rules/wpmmcc-dev.mdc",
       "mcp": {
         "scope": "global_and_project",
         "global_path": "~/.cursor/mcp.json",
@@ -176,6 +178,7 @@
       "region": "global",
       "cli_names": ["code"],
       "config_dirs": ["~/.vscode"],
+      "rule_bridge_path": ".github/copilot-instructions.md",
       "mcp": {
         "scope": "project",
         "project_path": ".vscode/mcp.json",
@@ -191,6 +194,7 @@
       "region": "global",
       "cli_names": ["windsurf"],
       "config_dirs": ["~/.codeium/windsurf"],
+      "rule_bridge_path": ".windsurfrules",
       "mcp": {
         "scope": "global_only",
         "global_path": "~/.codeium/windsurf/mcp_config.json",
@@ -206,6 +210,7 @@
       "region": "global",
       "cli_names": ["cline"],
       "config_dirs": ["~/.cline"],
+      "rule_bridge_path": ".clinerules",
       "mcp": {
         "scope": "global_and_project",
         "global_path": "~/.cline/mcp_settings.json",
@@ -232,6 +237,11 @@
       "mcp": {
         "scope": "global_only",
         "global_path": "~/Library/Application Support/Claude/claude_desktop_config.json",
+        "global_paths_by_os": {
+          "macos": "~/Library/Application Support/Claude/claude_desktop_config.json",
+          "windows": "%APPDATA%\\Claude\\claude_desktop_config.json",
+          "linux": "~/.config/Claude/claude_desktop_config.json"
+        },
         "format": "json",
         "root_key": "mcpServers",
         "install_mode": "surgical_merge"
@@ -244,6 +254,7 @@
       "region": "global",
       "cli_names": ["gemini"],
       "config_dirs": ["~/.gemini"],
+      "rule_bridge_path": "GEMINI.md",
       "mcp": {
         "scope": "global_and_project",
         "global_path": "~/.gemini/settings.json",
@@ -260,6 +271,7 @@
       "region": "global",
       "cli_names": ["code"],
       "config_dirs": ["~/.vscode"],
+      "rule_bridge_path": ".github/copilot-instructions.md",
       "mcp": {
         "scope": "project",
         "project_path": ".vscode/mcp.json",

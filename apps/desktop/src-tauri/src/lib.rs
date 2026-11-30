@@ -370,13 +370,13 @@ async fn start_preview_proxy(
     state: tauri::State<'_, AppState>,
     upstream_url: String,
 ) -> Result<PreviewProxyInfo, String> {
-    start_service_preview_proxy(state, "default".to_string(), upstream_url).await
+    start_service_preview_proxy(state, "default".to_string(), upstream_url, None).await
 }
 
 #[tauri::command]
 #[specta::specta]
 async fn stop_preview_proxy(state: tauri::State<'_, AppState>) -> Result<PreviewProxyInfo, String> {
-    stop_service_preview_proxy(state, "default".to_string()).await
+    stop_service_preview_proxy(state, "default".to_string(), None).await
 }
 
 #[tauri::command]
@@ -384,15 +384,16 @@ async fn stop_preview_proxy(state: tauri::State<'_, AppState>) -> Result<Preview
 async fn get_preview_telemetry(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<PreviewTelemetryEvent>, String> {
-    get_service_preview_telemetry(state, "default".to_string()).await
+    get_service_preview_telemetry(state, "default".to_string(), None).await
 }
 
 async fn start_service_preview_proxy_inner(
     preview: &Mutex<BTreeMap<String, PreviewProxyServer>>,
     service_id: &str,
     upstream_url: String,
+    project_dir: Option<&str>,
 ) -> PreviewProxyInfo {
-    let key = normalize_preview_key(service_id);
+    let key = normalize_preview_key(project_dir, service_id);
     let mut guard = preview.lock().await;
     if let Some(prev) = guard.remove(&key) {
         prev.shutdown();
@@ -415,8 +416,9 @@ async fn start_service_preview_proxy_inner(
 async fn stop_service_preview_proxy_inner(
     preview: &Mutex<BTreeMap<String, PreviewProxyServer>>,
     service_id: &str,
+    project_dir: Option<&str>,
 ) -> PreviewProxyInfo {
-    let key = normalize_preview_key(service_id);
+    let key = normalize_preview_key(project_dir, service_id);
     let mut guard = preview.lock().await;
     if let Some(prev) = guard.remove(&key) {
         prev.shutdown();
@@ -432,8 +434,9 @@ async fn stop_service_preview_proxy_inner(
 async fn get_service_preview_telemetry_inner(
     preview: &Mutex<BTreeMap<String, PreviewProxyServer>>,
     service_id: &str,
+    project_dir: Option<&str>,
 ) -> Vec<PreviewTelemetryEvent> {
-    let key = normalize_preview_key(service_id);
+    let key = normalize_preview_key(project_dir, service_id);
     let guard = preview.lock().await;
     guard
         .get(&key)
@@ -447,8 +450,15 @@ async fn start_service_preview_proxy(
     state: tauri::State<'_, AppState>,
     service_id: String,
     upstream_url: String,
+    project_dir: Option<String>,
 ) -> Result<PreviewProxyInfo, String> {
-    Ok(start_service_preview_proxy_inner(&state.preview, &service_id, upstream_url).await)
+    Ok(start_service_preview_proxy_inner(
+        &state.preview,
+        &service_id,
+        upstream_url,
+        project_dir.as_deref(),
+    )
+    .await)
 }
 
 #[tauri::command]
@@ -456,8 +466,11 @@ async fn start_service_preview_proxy(
 async fn stop_service_preview_proxy(
     state: tauri::State<'_, AppState>,
     service_id: String,
+    project_dir: Option<String>,
 ) -> Result<PreviewProxyInfo, String> {
-    Ok(stop_service_preview_proxy_inner(&state.preview, &service_id).await)
+    Ok(
+        stop_service_preview_proxy_inner(&state.preview, &service_id, project_dir.as_deref()).await,
+    )
 }
 
 #[tauri::command]
@@ -465,17 +478,26 @@ async fn stop_service_preview_proxy(
 async fn get_service_preview_telemetry(
     state: tauri::State<'_, AppState>,
     service_id: String,
+    project_dir: Option<String>,
 ) -> Result<Vec<PreviewTelemetryEvent>, String> {
-    Ok(get_service_preview_telemetry_inner(&state.preview, &service_id).await)
+    Ok(get_service_preview_telemetry_inner(
+        &state.preview,
+        &service_id,
+        project_dir.as_deref(),
+    )
+    .await)
 }
 
-fn normalize_preview_key(raw: &str) -> String {
+fn normalize_preview_key(project_dir: Option<&str>, raw: &str) -> String {
     let t = raw.trim();
-    if t.is_empty() {
-        "default".to_string()
-    } else {
-        t.to_string()
-    }
+    let svc = if t.is_empty() { "default" } else { t };
+    let Some(raw_proj) = project_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return svc.to_string();
+    };
+    let normalized_proj = std::fs::canonicalize(Path::new(raw_proj))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| raw_proj.to_string());
+    format!("{normalized_proj}::{svc}")
 }
 
 #[tauri::command]
@@ -854,6 +876,8 @@ struct UiProjectDirBody {
 struct UiPreviewStartBody {
     #[serde(default)]
     service_id: Option<String>,
+    #[serde(default)]
+    project_dir: Option<String>,
     upstream_url: String,
 }
 
@@ -861,6 +885,8 @@ struct UiPreviewStartBody {
 struct UiPreviewServiceBody {
     #[serde(default)]
     service_id: Option<String>,
+    #[serde(default)]
+    project_dir: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1096,7 +1122,15 @@ async fn ui_bridge_preview_start(
     Json(body): Json<UiPreviewStartBody>,
 ) -> Json<PreviewProxyInfo> {
     let service_id = body.service_id.as_deref().unwrap_or("default");
-    Json(start_service_preview_proxy_inner(&state.preview, service_id, body.upstream_url).await)
+    Json(
+        start_service_preview_proxy_inner(
+            &state.preview,
+            service_id,
+            body.upstream_url,
+            body.project_dir.as_deref(),
+        )
+        .await,
+    )
 }
 
 async fn ui_bridge_preview_stop(
@@ -1110,7 +1144,8 @@ async fn ui_bridge_preview_stop(
     };
     let service_id = parsed.service_id.as_deref().unwrap_or("default");
     Ok(Json(
-        stop_service_preview_proxy_inner(&state.preview, service_id).await,
+        stop_service_preview_proxy_inner(&state.preview, service_id, parsed.project_dir.as_deref())
+            .await,
     ))
 }
 
@@ -1125,7 +1160,12 @@ async fn ui_bridge_preview_telemetry(
     };
     let service_id = parsed.service_id.as_deref().unwrap_or("default");
     Ok(Json(
-        get_service_preview_telemetry_inner(&state.preview, service_id).await,
+        get_service_preview_telemetry_inner(
+            &state.preview,
+            service_id,
+            parsed.project_dir.as_deref(),
+        )
+        .await,
     ))
 }
 
@@ -2741,6 +2781,7 @@ mod tests {
                     dir: proj_dir.to_string_lossy().to_string(),
                     name: "L3 Bridge Test".to_string(),
                     profile: wpmmcc_protocol::ProjectProfile::Web,
+                    overwrite: false,
                 },
             )
             .await;
@@ -3104,6 +3145,41 @@ mod tests {
         let targets = list_run_targets_inner(&valid_project.to_string_lossy());
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].id, "t1");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preview_proxy_keys_are_scoped_per_project_dir_and_preserve_legacy_default() {
+        assert_eq!(normalize_preview_key(None, ""), "default");
+        assert_eq!(normalize_preview_key(None, "  web "), "web");
+        assert_eq!(normalize_preview_key(Some("   "), "default"), "default");
+
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-preview-scope-{}",
+            Uuid::new_v4().simple()
+        ));
+        let proj_a = base.join("proj-a");
+        let proj_b = base.join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let key_a = normalize_preview_key(Some(&proj_a.to_string_lossy()), "default");
+        let key_b = normalize_preview_key(Some(&proj_b.to_string_lossy()), "default");
+        assert_ne!(key_a, key_b);
+        assert!(key_a.ends_with("::default"));
+        assert!(key_b.ends_with("::default"));
+
+        // Equivalent path with trailing slash normalizes to identical canonical key
+        let key_a_trailing = normalize_preview_key(
+            Some(&format!("{}/", proj_a.to_string_lossy())),
+            "default",
+        );
+        assert_eq!(key_a, key_a_trailing);
+
+        // Non-existent path falls back to trimmed path without panicking
+        let fallback_key = normalize_preview_key(Some("  /nonexistent/proj-x  "), "api");
+        assert_eq!(fallback_key, "/nonexistent/proj-x::api");
 
         let _ = std::fs::remove_dir_all(&base);
     }

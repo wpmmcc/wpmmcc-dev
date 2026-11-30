@@ -38,6 +38,8 @@ export interface BoardCardDto {
   updated_by: string;
   updated_at: string;
   checklist: Array<{ step: number; action: string; expected: string; passed: boolean }>;
+  claimed_by?: string | null;
+  revision?: number;
 }
 
 export interface AuditLogEntryDto {
@@ -60,6 +62,11 @@ export interface IssueRecordDto {
   description: string;
   fix_summary_plain: string | null;
   claimed_by: string | null;
+  claimed_at?: string | null;
+  target_id?: string | null;
+  page_url?: string | null;
+  expected_behavior?: string | null;
+  repro_steps?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -74,6 +81,9 @@ export interface AgentAdapterDto {
   guided_snippet: string | null;
   skills_synced?: boolean;
   skills_path?: string | null;
+  mcp_binary_exists?: boolean;
+  supported_scopes?: string;
+  recommended?: boolean;
 }
 
 export interface PreflightReportDto {
@@ -178,6 +188,9 @@ export interface TemplatePreviewDto {
   managed_paths: string[];
   safety_warnings: string[];
   safe_to_import: boolean;
+  signature_verified?: boolean;
+  signer_public_key_b64?: string | null;
+  signature_trust_level?: string;
 }
 
 export interface TemplateUpgradeDto {
@@ -428,6 +441,8 @@ export interface ProjectBriefDto {
   secret_keys: SecretKeyStatusDto[];
   port_leases: PortLeaseDto[];
   active_changes_count: number;
+  constitution_markdown?: string | null;
+  charter_markdown?: string | null;
 }
 
 export interface CloudTemplateItemDto {
@@ -811,43 +826,52 @@ export async function parseDeeplinkAuth(url: string): Promise<DeeplinkAuthPayloa
 
 export async function startServicePreviewProxy(
   serviceId: string,
-  upstreamUrl: string
+  upstreamUrl: string,
+  projectDir?: string | null
 ): Promise<PreviewProxyInfo_Serialize> {
+  const normalizedDir = projectDir?.trim() ? projectDir.trim() : null;
   if (isTauriRuntime()) {
-    return commands.startServicePreviewProxy(serviceId, upstreamUrl);
+    return commands.startServicePreviewProxy(serviceId, upstreamUrl, normalizedDir);
   }
   if (hasUiBridge()) {
     return uiBridgeFetch<PreviewProxyInfo_Serialize>("/api/ui/preview/start", "POST", {
       service_id: serviceId,
       upstream_url: upstreamUrl,
+      project_dir: normalizedDir,
     });
   }
   return { running: false, proxy_url: null, upstream_url: null, telemetry_count: 0 };
 }
 
 export async function stopServicePreviewProxy(
-  serviceId: string
+  serviceId: string,
+  projectDir?: string | null
 ): Promise<PreviewProxyInfo_Serialize> {
+  const normalizedDir = projectDir?.trim() ? projectDir.trim() : null;
   if (isTauriRuntime()) {
-    return commands.stopServicePreviewProxy(serviceId);
+    return commands.stopServicePreviewProxy(serviceId, normalizedDir);
   }
   if (hasUiBridge()) {
     return uiBridgeFetch<PreviewProxyInfo_Serialize>("/api/ui/preview/stop", "POST", {
       service_id: serviceId,
+      project_dir: normalizedDir,
     });
   }
   return { running: false, proxy_url: null, upstream_url: null, telemetry_count: 0 };
 }
 
 export async function getServicePreviewTelemetry(
-  serviceId: string
+  serviceId: string,
+  projectDir?: string | null
 ): Promise<PreviewTelemetryEvent_Serialize[]> {
+  const normalizedDir = projectDir?.trim() ? projectDir.trim() : null;
   if (isTauriRuntime()) {
-    return commands.getServicePreviewTelemetry(serviceId);
+    return commands.getServicePreviewTelemetry(serviceId, normalizedDir);
   }
   if (hasUiBridge()) {
     return uiBridgeFetch<PreviewTelemetryEvent_Serialize[]>("/api/ui/preview/telemetry", "POST", {
       service_id: serviceId,
+      project_dir: normalizedDir,
     });
   }
   return [];

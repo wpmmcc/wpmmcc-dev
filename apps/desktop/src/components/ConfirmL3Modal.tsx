@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { ShieldAlert, X } from "lucide-react";
 import { useI18n } from "../i18n";
 
@@ -10,6 +11,8 @@ export interface ConfirmL3ModalProps {
   cancelLabel?: string;
   danger?: boolean;
   busy?: boolean;
+  confirmDisabled?: boolean;
+  children?: ReactNode;
   onCancel: () => void;
   onConfirm: () => void;
 }
@@ -23,6 +26,8 @@ export default function ConfirmL3Modal({
   cancelLabel = "取消",
   danger = false,
   busy = false,
+  confirmDisabled = false,
+  children,
   onCancel,
   onConfirm,
 }: ConfirmL3ModalProps) {
@@ -70,6 +75,8 @@ export default function ConfirmL3Modal({
           </div>
         )}
 
+        {children && <div className="mt-3">{children}</div>}
+
         <div className="mt-5 flex items-center justify-end gap-2 text-xs">
           <button
             onClick={onCancel}
@@ -80,7 +87,7 @@ export default function ConfirmL3Modal({
           </button>
           <button
             onClick={onConfirm}
-            disabled={busy}
+            disabled={busy || confirmDisabled}
             className={`rounded-lg px-4 py-2 font-semibold text-white disabled:opacity-50 ${
               danger
                 ? "bg-rose-600 hover:bg-rose-700"

@@ -312,11 +312,16 @@ def check_gate_02_free_tier_desktop_ux(root: pathlib.Path) -> GateResult:
 
     r01_suite = root / "scripts" / "verify-fix-review-r01-17.py"
     plat6_suite = root / "scripts" / "verify-6platform-runner.py"
+    beginner_suite = root / "scripts" / "verify-beginner-workflow-e2e.py"
     checks.append(
         CheckItem(
-            "R-01..R-17 adversarial & 6-platform cross-OS verification suites exist",
-            r01_suite.is_file() and plat6_suite.is_file(),
-            f"verify-fix-review-r01-17.py={r01_suite.is_file()}, verify-6platform-runner.py={plat6_suite.is_file()}",
+            "R-01..R-17 adversarial, 6-platform cross-OS & beginner workflow E2E suites exist",
+            r01_suite.is_file() and plat6_suite.is_file() and beginner_suite.is_file(),
+            (
+                f"verify-fix-review-r01-17.py={r01_suite.is_file()}, "
+                f"verify-6platform-runner.py={plat6_suite.is_file()}, "
+                f"verify-beginner-workflow-e2e.py={beginner_suite.is_file()}"
+            ),
         )
     )
 
@@ -373,11 +378,15 @@ def check_gate_03_mcp_zero_l3_firewall(root: pathlib.Path) -> GateResult:
             )
             l3_with_mcp = [cid for cid, perm, _, mcp in entries if perm == "L3HumanOnly" and mcp]
             proto_tools = {mcp for _, _, _, mcp in entries if mcp}
+            checklist_l3 = any(
+                cid == "board.checklist.toggle" and perm == "L3HumanOnly" and not mcp
+                for cid, perm, _, mcp in entries
+            )
             checks.append(
                 CheckItem(
-                    "Protocol ALL_COMMAND_DESCRIPTORS zero L3 MCP exposure",
-                    len(entries) >= 30 and len(l3_with_mcp) == 0 and proto_tools == expected_tools,
-                    f"descriptors={len(entries)}, l3_exposed={len(l3_with_mcp)}, mcp_tools={len(proto_tools)}",
+                    "Protocol ALL_COMMAND_DESCRIPTORS zero L3 MCP exposure & P4 L3 checklist toggle",
+                    len(entries) >= 30 and len(l3_with_mcp) == 0 and proto_tools == expected_tools and checklist_l3,
+                    f"descriptors={len(entries)}, l3_exposed={len(l3_with_mcp)}, mcp_tools={len(proto_tools)}, checklist_l3={checklist_l3}",
                 )
             )
         else:
@@ -1137,6 +1146,10 @@ def run_all_gates(root: pathlib.Path) -> list[GateResult]:
 REPORT_TITLE = "Engineering Asset & Static Compliance Audit (NOT a Production Public Beta Sign-Off)"
 
 DYNAMIC_LOCAL_SUITES: tuple[tuple[str, str], ...] = (
+    (
+        "scripts/verify-beginner-workflow-e2e.py",
+        "Beginner full-lifecycle & hardening E2E suite (T1–T6, T8, P1–P7, P9, F1–F3, F6, F9, MCP env exec, D1–D5, D9–D10, A1–A4, R-10, R-11, S1–S3 + live container delivery)",
+    ),
     (
         "scripts/verify-fix-review-r01-17.py",
         "Adversarial verification suite for R-01..R-17, Round 2 & P0 hardening (R-04-FRESH, R-10-LEGACY-REFUND, R-11-MIXED, R-13-LEGACY-CNY, R-15-STRICT-STRIPE, R-17-UNMATCHED-NO-UV, P0-01-02-03-SECURITY, P0-04-TPL-SIG, P0-10-MISSING-COMPOSE-CLI, P0-12-GDPR), S-01..S-05, ISS-09-CONCURRENT & P3 (SQLite + PostgreSQL 16)",

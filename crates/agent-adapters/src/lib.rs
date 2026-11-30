@@ -59,18 +59,55 @@ struct AdapterEntry {
     desktop_paths: DesktopPaths,
     #[serde(default)]
     skills_dir: Option<String>,
+    #[serde(default)]
+    rule_bridge_path: Option<String>,
     mcp: McpSpec,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct McpSpec {
     #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
     global_path: Option<String>,
+    #[serde(default)]
+    global_paths_by_os: BTreeMap<String, String>,
     #[serde(default)]
     project_path: Option<String>,
     format: String,
     root_key: String,
     install_mode: String,
+}
+
+fn mcp_server_entry_key(agent_id: &str) -> &'static str {
+    if agent_id == "github-copilot" {
+        "wpmmcc-dev-copilot"
+    } else {
+        "wpmmcc-dev"
+    }
+}
+
+fn effective_supported_scopes(entry: &AdapterEntry) -> String {
+    if let Some(ref s) = entry.mcp.scope
+        && !s.trim().is_empty()
+    {
+        return s.trim().to_string();
+    }
+    match (
+        entry.mcp.global_path.is_some() || !entry.mcp.global_paths_by_os.is_empty(),
+        entry.mcp.project_path.is_some(),
+    ) {
+        (true, true) => "global_and_project".to_string(),
+        (false, true) => "project".to_string(),
+        _ => "global_only".to_string(),
+    }
+}
+
+fn is_recommended_adapter(agent_id: &str) -> bool {
+    matches!(
+        agent_id,
+        "cursor" | "claude-code" | "trae" | "vscode" | "windsurf" | "antigravity"
+    )
 }
 
 fn load_registry(override_path: Option<&Path>) -> Vec<AdapterEntry> {
@@ -156,13 +193,22 @@ pub fn install_adapter_scoped(
     scope: &str,
     override_path: Option<&Path>,
 ) -> Result<AgentAdapterStatus, String> {
-    let entry = load_registry(override_path)
+    let registry = load_registry(override_path);
+    let entry = registry
         .into_iter()
         .find(|a| a.id == agent_id)
         .ok_or_else(|| format!("未知的 Agent 适配器 `{agent_id}`"))?;
+    let server_key = mcp_server_entry_key(&entry.id);
+    let rule_path_override = rule_bridge_rel_path_for_entry(&entry);
 
     let is_project = scope.trim().eq_ignore_ascii_case("project");
     if is_project {
+        if entry.mcp.scope.as_deref() == Some("global_only") {
+            return Err(format!(
+                "适配器 `{}` 仅支持全局安装 (global_only)，不支持项目级 (project) 配置",
+                entry.id
+            ));
+        }
         let pdir = project_dir
             .ok_or_else(|| "项目级接入需要先打开或指定项目目录".to_string())?;
         let target_rel = entry.mcp.project_path.as_deref().unwrap_or(".mcp.json");
@@ -172,10 +218,17 @@ pub fn install_adapter_scoped(
 
         let existing = fs::read_to_string(&target_path).unwrap_or_default();
         let updated = match entry.mcp.format.as_str() {
-            "toml" => upsert_toml_mcp(&existing, &entry.mcp.root_key, mcp_bin_path, extra_args)?,
+            "toml" => upsert_toml_mcp(
+                &existing,
+                &entry.mcp.root_key,
+                server_key,
+                mcp_bin_path,
+                extra_args,
+            )?,
             _ => upsert_json_mcp(
                 &existing,
                 &entry.mcp.root_key,
+                server_key,
                 mcp_bin_path,
                 extra_args,
                 entry.id == "opencode",
@@ -186,7 +239,7 @@ pub fn install_adapter_scoped(
         let project_skill_path = pdir.join(".agents/skills/wpmmcc-dev/SKILL.md");
         atomic_write(&project_skill_path, render_wpmmcc_skill_md())?;
 
-        sync_agent_rule_bridge(pdir, &entry.id)?;
+        sync_agent_rule_bridge_with_backup(pdir, &entry.id, rule_path_override, backups_dir)?;
 
         if entry.id == "antigravity" {
             let plugin_root = pdir.join(".agents/plugins/wpmmcc-dev");
@@ -205,7 +258,7 @@ pub fn install_adapter_scoped(
     if entry.mcp.install_mode == "guided_manual_global" {
         let _ = sync_skill_file(&entry, home_dir);
         if let Some(pdir) = project_dir {
-            sync_agent_rule_bridge(pdir, &entry.id)?;
+            sync_agent_rule_bridge_with_backup(pdir, &entry.id, rule_path_override, backups_dir)?;
         }
         return Ok(inspect_entry_scoped(
             &entry,
@@ -222,10 +275,17 @@ pub fn install_adapter_scoped(
 
     let existing = fs::read_to_string(&target_path).unwrap_or_default();
     let updated = match entry.mcp.format.as_str() {
-        "toml" => upsert_toml_mcp(&existing, &entry.mcp.root_key, mcp_bin_path, extra_args)?,
+        "toml" => upsert_toml_mcp(
+            &existing,
+            &entry.mcp.root_key,
+            server_key,
+            mcp_bin_path,
+            extra_args,
+        )?,
         _ => upsert_json_mcp(
             &existing,
             &entry.mcp.root_key,
+            server_key,
             mcp_bin_path,
             extra_args,
             entry.id == "opencode",
@@ -235,7 +295,7 @@ pub fn install_adapter_scoped(
     atomic_write(&target_path, &updated)?;
     sync_skill_file(&entry, home_dir)?;
     if let Some(pdir) = project_dir {
-        sync_agent_rule_bridge(pdir, &entry.id)?;
+        sync_agent_rule_bridge_with_backup(pdir, &entry.id, rule_path_override, backups_dir)?;
     }
 
     if entry.id == "antigravity" {
@@ -281,13 +341,23 @@ pub fn uninstall_adapter_scoped(
     scope: &str,
     override_path: Option<&Path>,
 ) -> Result<AgentAdapterStatus, String> {
-    let entry = load_registry(override_path)
-        .into_iter()
+    let registry = load_registry(override_path);
+    let entry = registry
+        .iter()
         .find(|a| a.id == agent_id)
+        .cloned()
         .ok_or_else(|| format!("未知的 Agent 适配器 `{agent_id}`"))?;
+    let server_key = mcp_server_entry_key(&entry.id);
+    let rule_path_override = rule_bridge_rel_path_for_entry(&entry);
 
     let is_project = scope.trim().eq_ignore_ascii_case("project");
     if is_project {
+        if entry.mcp.scope.as_deref() == Some("global_only") {
+            return Err(format!(
+                "适配器 `{}` 仅支持全局卸载 (global_only)，不支持项目级 (project) 配置",
+                entry.id
+            ));
+        }
         let pdir = project_dir
             .ok_or_else(|| "项目级卸载需要先打开或指定项目目录".to_string())?;
         let target_rel = entry.mcp.project_path.as_deref().unwrap_or(".mcp.json");
@@ -295,29 +365,32 @@ pub fn uninstall_adapter_scoped(
 
         if target_path.is_file() {
             backup_if_exists(&target_path, backups_dir, agent_id)?;
-            if entry.id != "antigravity" {
-                let existing = fs::read_to_string(&target_path).map_err(|e| e.to_string())?;
-                let updated = match entry.mcp.format.as_str() {
-                    "toml" => remove_toml_mcp(&existing, &entry.mcp.root_key)?,
-                    _ => remove_json_mcp(
-                        &existing,
-                        &entry.mcp.root_key,
-                        entry.id == "opencode",
-                    )?,
-                };
-                atomic_write(&target_path, &updated)?;
+            let existing = fs::read_to_string(&target_path).map_err(|e| e.to_string())?;
+            let updated = match entry.mcp.format.as_str() {
+                "toml" => remove_toml_mcp(&existing, &entry.mcp.root_key, server_key)?,
+                _ => remove_json_mcp(
+                    &existing,
+                    &entry.mcp.root_key,
+                    server_key,
+                    entry.id == "opencode",
+                )?,
+            };
+            atomic_write(&target_path, &updated)?;
+        }
+
+        if !any_other_project_adapter_active(&registry, &entry.id, pdir) {
+            let project_skill_path = pdir.join(".agents/skills/wpmmcc-dev/SKILL.md");
+            if project_skill_path.is_file() {
+                let _ = fs::remove_file(&project_skill_path);
+                if let Some(parent) = project_skill_path.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
             }
         }
 
-        let project_skill_path = pdir.join(".agents/skills/wpmmcc-dev/SKILL.md");
-        if project_skill_path.is_file() {
-            let _ = fs::remove_file(&project_skill_path);
-            if let Some(parent) = project_skill_path.parent() {
-                let _ = fs::remove_dir(parent);
-            }
+        if !any_other_adapter_shares_rule_bridge(&registry, &entry, home_dir, Some(pdir)) {
+            remove_agent_rule_bridge_with_backup(pdir, &entry.id, rule_path_override, backups_dir)?;
         }
-
-        remove_agent_rule_bridge(pdir, &entry.id)?;
 
         if entry.id == "antigravity" {
             let plugin_root = pdir.join(".agents/plugins/wpmmcc-dev");
@@ -339,15 +412,22 @@ pub fn uninstall_adapter_scoped(
         backup_if_exists(&target_path, backups_dir, agent_id)?;
         let existing = fs::read_to_string(&target_path).map_err(|e| e.to_string())?;
         let updated = match entry.mcp.format.as_str() {
-            "toml" => remove_toml_mcp(&existing, &entry.mcp.root_key)?,
-            _ => remove_json_mcp(&existing, &entry.mcp.root_key, entry.id == "opencode")?,
+            "toml" => remove_toml_mcp(&existing, &entry.mcp.root_key, server_key)?,
+            _ => remove_json_mcp(
+                &existing,
+                &entry.mcp.root_key,
+                server_key,
+                entry.id == "opencode",
+            )?,
         };
         atomic_write(&target_path, &updated)?;
     }
 
     remove_skill_file(&entry, home_dir);
-    if let Some(pdir) = project_dir {
-        remove_agent_rule_bridge(pdir, &entry.id)?;
+    if let Some(pdir) = project_dir
+        && !any_other_adapter_shares_rule_bridge(&registry, &entry, home_dir, Some(pdir))
+    {
+        remove_agent_rule_bridge_with_backup(pdir, &entry.id, rule_path_override, backups_dir)?;
     }
     if entry.id == "antigravity" {
         let plugin_root = home_dir.join(".gemini/config/plugins/wpmmcc-dev");
@@ -362,12 +442,81 @@ pub fn uninstall_adapter_scoped(
     ))
 }
 
+fn any_other_project_adapter_active(
+    registry: &[AdapterEntry],
+    exclude_agent_id: &str,
+    project_dir: &Path,
+) -> bool {
+    registry.iter().any(|other| {
+        if other.id == exclude_agent_id || other.mcp.scope.as_deref() == Some("global_only") {
+            return false;
+        }
+        let Some(proj_rel) = other.mcp.project_path.as_deref() else {
+            return false;
+        };
+        let proj_path = project_dir.join(proj_rel);
+        fs::read_to_string(proj_path).ok().is_some_and(|content| {
+            has_wpmmcc_entry(
+                &content,
+                &other.mcp.format,
+                &other.mcp.root_key,
+                mcp_server_entry_key(&other.id),
+            )
+        })
+    })
+}
+
+fn any_other_adapter_shares_rule_bridge(
+    registry: &[AdapterEntry],
+    current: &AdapterEntry,
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+) -> bool {
+    let Some(my_bridge) = rule_bridge_rel_path_for_entry(current) else {
+        return false;
+    };
+    registry.iter().any(|other| {
+        if other.id == current.id {
+            return false;
+        }
+        if rule_bridge_rel_path_for_entry(other) != Some(my_bridge) {
+            return false;
+        }
+        let other_key = mcp_server_entry_key(&other.id);
+        let project_active = project_dir.is_some_and(|pdir| {
+            other.mcp.scope.as_deref() != Some("global_only")
+                && other
+                    .mcp
+                    .project_path
+                    .as_deref()
+                    .and_then(|rel| fs::read_to_string(pdir.join(rel)).ok())
+                    .is_some_and(|c| {
+                        has_wpmmcc_entry(&c, &other.mcp.format, &other.mcp.root_key, other_key)
+                    })
+        });
+        if project_active {
+            return true;
+        }
+        resolve_global_mcp_path(other, home_dir)
+            .and_then(|p| fs::read_to_string(p).ok())
+            .is_some_and(|c| {
+                has_wpmmcc_entry(&c, &other.mcp.format, &other.mcp.root_key, other_key)
+            })
+    })
+}
+
 fn inspect_entry_scoped(
     entry: &AdapterEntry,
     home_dir: &Path,
     project_dir: Option<&Path>,
     mcp_bin_path: &Path,
 ) -> AgentAdapterStatus {
+    let server_key = mcp_server_entry_key(&entry.id);
+    let supported_scopes = effective_supported_scopes(entry);
+    let recommended = is_recommended_adapter(&entry.id);
+    let mcp_binary_exists =
+        mcp_bin_path.is_file() || binary_in_path(&mcp_bin_path.to_string_lossy());
+
     let installed_dir = entry
         .config_dirs
         .iter()
@@ -379,16 +528,20 @@ fn inspect_entry_scoped(
         .any(|d| expand_path_vars(d, home_dir).exists());
     let installed_cli = entry.cli_names.iter().any(|c| binary_in_path(c));
 
-    // Check project-scoped MCP config first when a project directory is provided.
-    if let Some(pdir) = project_dir {
-        let proj_cfg_path = pdir.join(entry.mcp.project_path.as_deref().unwrap_or(".mcp.json"));
+    // Check project-scoped MCP config first ONLY for adapters that actually support project scope.
+    if let Some(pdir) = project_dir
+        && entry.mcp.scope.as_deref() != Some("global_only")
+        && let Some(proj_rel) = entry.mcp.project_path.as_deref()
+    {
+        let proj_cfg_path = pdir.join(proj_rel);
         if let Ok(content) = fs::read_to_string(&proj_cfg_path)
-            && has_wpmmcc_entry(&content, &entry.mcp.format, &entry.mcp.root_key)
+            && has_wpmmcc_entry(&content, &entry.mcp.format, &entry.mcp.root_key, server_key)
         {
             let status = if matches_expected_mcp_command(
                 &content,
                 &entry.mcp.format,
                 &entry.mcp.root_key,
+                server_key,
                 mcp_bin_path,
             ) {
                 "connected_healthy"
@@ -416,6 +569,9 @@ fn inspect_entry_scoped(
                     .then(|| guided_json_snippet(mcp_bin_path)),
                 skills_synced,
                 skills_path: skill_md_path.map(|p| p.to_string_lossy().to_string()),
+                mcp_binary_exists,
+                supported_scopes,
+                recommended,
             };
         }
     }
@@ -443,11 +599,19 @@ fn inspect_entry_scoped(
         }
     } else {
         match cfg_path.as_ref().and_then(|p| fs::read_to_string(p).ok()) {
-            Some(content) if has_wpmmcc_entry(&content, &entry.mcp.format, &entry.mcp.root_key) => {
+            Some(content)
+                if has_wpmmcc_entry(
+                    &content,
+                    &entry.mcp.format,
+                    &entry.mcp.root_key,
+                    server_key,
+                ) =>
+            {
                 if matches_expected_mcp_command(
                     &content,
                     &entry.mcp.format,
                     &entry.mcp.root_key,
+                    server_key,
                     mcp_bin_path,
                 ) {
                     "connected_healthy"
@@ -471,16 +635,19 @@ fn inspect_entry_scoped(
             .then(|| guided_json_snippet(mcp_bin_path)),
         skills_synced,
         skills_path: skill_md_path.map(|p| p.to_string_lossy().to_string()),
+        mcp_binary_exists,
+        supported_scopes,
+        recommended,
     }
 }
 
-fn has_wpmmcc_entry(content: &str, format: &str, root_key: &str) -> bool {
+fn has_wpmmcc_entry(content: &str, format: &str, root_key: &str, server_key: &str) -> bool {
     if format == "toml" {
         if let Ok(doc) = content.parse::<DocumentMut>() {
             return doc
                 .get(root_key)
                 .and_then(|v| v.as_table())
-                .and_then(|t| t.get("wpmmcc-dev"))
+                .and_then(|t| t.get(server_key))
                 .is_some();
         }
         return false;
@@ -488,7 +655,7 @@ fn has_wpmmcc_entry(content: &str, format: &str, root_key: &str) -> bool {
     let stripped = strip_json_comments(content);
     serde_json::from_str::<serde_json::Value>(&stripped)
         .ok()
-        .and_then(|v| v.get(root_key)?.get("wpmmcc-dev").cloned())
+        .and_then(|v| v.get(root_key)?.get(server_key).cloned())
         .is_some()
 }
 
@@ -542,13 +709,18 @@ pub fn normalize_path_for_compare(p: &str) -> String {
     }
 }
 
-fn extract_configured_command(content: &str, format: &str, root_key: &str) -> Option<String> {
+fn extract_configured_command(
+    content: &str,
+    format: &str,
+    root_key: &str,
+    server_key: &str,
+) -> Option<String> {
     if format == "toml" {
         let doc = content.parse::<DocumentMut>().ok()?;
         let srv = doc
             .get(root_key)?
             .as_table()?
-            .get("wpmmcc-dev")?
+            .get(server_key)?
             .as_table()?;
         let cmd_item = srv.get("command")?;
         if let Some(s) = cmd_item.as_str() {
@@ -562,7 +734,7 @@ fn extract_configured_command(content: &str, format: &str, root_key: &str) -> Op
 
     let stripped = strip_json_comments(content);
     let val = serde_json::from_str::<serde_json::Value>(&stripped).ok()?;
-    let cmd_val = val.get(root_key)?.get("wpmmcc-dev")?.get("command")?;
+    let cmd_val = val.get(root_key)?.get(server_key)?.get("command")?;
     match cmd_val {
         serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Array(arr) => arr
@@ -577,9 +749,10 @@ fn matches_expected_mcp_command(
     content: &str,
     format: &str,
     root_key: &str,
+    server_key: &str,
     mcp_bin_path: &Path,
 ) -> bool {
-    let Some(configured) = extract_configured_command(content, format, root_key) else {
+    let Some(configured) = extract_configured_command(content, format, root_key, server_key) else {
         return false;
     };
     normalize_path_for_compare(&configured)
@@ -589,6 +762,7 @@ fn matches_expected_mcp_command(
 fn upsert_json_mcp(
     existing: &str,
     root_key: &str,
+    server_key: &str,
     mcp_bin_path: &Path,
     extra_args: &[String],
     opencode_style: bool,
@@ -628,12 +802,13 @@ fn upsert_json_mcp(
 
     if opencode_style
         && (existing.contains("//") || existing.contains("/*"))
-        && let Some(spliced) = try_surgical_jsonc_upsert(existing, root_key, &entry_val)
+        && let Some(spliced) =
+            try_surgical_jsonc_upsert(existing, root_key, server_key, &entry_val)
     {
         return Ok(spliced);
     }
 
-    servers_map.insert("wpmmcc-dev".to_string(), entry_val);
+    servers_map.insert(server_key.to_string(), entry_val);
     serde_json::to_string_pretty(&root)
         .map(|s| format!("{s}\n"))
         .map_err(|e| e.to_string())
@@ -642,6 +817,7 @@ fn upsert_json_mcp(
 fn remove_json_mcp(
     existing: &str,
     root_key: &str,
+    server_key: &str,
     opencode_style: bool,
 ) -> Result<String, String> {
     let clean = strip_json_comments(existing);
@@ -650,7 +826,7 @@ fn remove_json_mcp(
 
     if opencode_style
         && (existing.contains("//") || existing.contains("/*"))
-        && let Some(spliced) = try_surgical_jsonc_remove(existing, root_key)
+        && let Some(spliced) = try_surgical_jsonc_remove(existing, root_key, server_key)
     {
         return Ok(spliced);
     }
@@ -660,7 +836,7 @@ fn remove_json_mcp(
         .and_then(|o| o.get_mut(root_key))
         .and_then(|v| v.as_object_mut())
     {
-        servers.remove("wpmmcc-dev");
+        servers.remove(server_key);
     }
     serde_json::to_string_pretty(&root)
         .map(|s| format!("{s}\n"))
@@ -1022,6 +1198,7 @@ fn remove_jsonc_object_property(src: &str, obj_open: usize, prop_key: &str) -> O
 fn try_surgical_jsonc_upsert(
     existing: &str,
     root_key: &str,
+    server_key: &str,
     entry_val: &serde_json::Value,
 ) -> Option<String> {
     let root_open = skip_ws_and_comments(existing, 0);
@@ -1030,31 +1207,33 @@ fn try_surgical_jsonc_upsert(
         if *existing.as_bytes().get(mcp_prop.value_start)? != b'{' {
             return None;
         }
-        splice_jsonc_object_property(existing, mcp_prop.value_start, "wpmmcc-dev", entry_val)?
+        splice_jsonc_object_property(existing, mcp_prop.value_start, server_key, entry_val)?
     } else {
-        let mcp_obj = serde_json::json!({ "wpmmcc-dev": entry_val });
+        let mut map = serde_json::Map::new();
+        map.insert(server_key.to_string(), entry_val.clone());
+        let mcp_obj = serde_json::Value::Object(map);
         splice_jsonc_object_property(existing, root_open, root_key, &mcp_obj)?
     };
 
     let stripped = strip_json_comments(&candidate);
     let parsed: serde_json::Value = serde_json::from_str(&stripped).ok()?;
-    parsed.get(root_key)?.get("wpmmcc-dev")?;
+    parsed.get(root_key)?.get(server_key)?;
     Some(candidate)
 }
 
-fn try_surgical_jsonc_remove(existing: &str, root_key: &str) -> Option<String> {
+fn try_surgical_jsonc_remove(existing: &str, root_key: &str, server_key: &str) -> Option<String> {
     let root_open = skip_ws_and_comments(existing, 0);
     let (_, root_entries) = find_object_entries(existing, root_open)?;
     let mcp_prop = root_entries.iter().find(|e| e.key == root_key)?;
     if *existing.as_bytes().get(mcp_prop.value_start)? != b'{' {
         return None;
     }
-    let candidate = remove_jsonc_object_property(existing, mcp_prop.value_start, "wpmmcc-dev")?;
+    let candidate = remove_jsonc_object_property(existing, mcp_prop.value_start, server_key)?;
     let stripped = strip_json_comments(&candidate);
     let parsed: serde_json::Value = serde_json::from_str(&stripped).ok()?;
     if parsed
         .get(root_key)
-        .and_then(|v| v.get("wpmmcc-dev"))
+        .and_then(|v| v.get(server_key))
         .is_some()
     {
         return None;
@@ -1065,6 +1244,7 @@ fn try_surgical_jsonc_remove(existing: &str, root_key: &str) -> Option<String> {
 fn upsert_toml_mcp(
     existing: &str,
     root_key: &str,
+    server_key: &str,
     mcp_bin_path: &Path,
     extra_args: &[String],
 ) -> Result<String, String> {
@@ -1092,19 +1272,57 @@ fn upsert_toml_mcp(
     let root_tbl = doc[root_key]
         .as_table_mut()
         .ok_or_else(|| format!("TOML 节点 `{root_key}` 不是表"))?;
-    root_tbl.insert("wpmmcc-dev", Item::Table(srv));
+    root_tbl.insert(server_key, Item::Table(srv));
 
     Ok(doc.to_string())
 }
 
-fn remove_toml_mcp(existing: &str, root_key: &str) -> Result<String, String> {
+fn remove_toml_mcp(existing: &str, root_key: &str, server_key: &str) -> Result<String, String> {
     let mut doc = existing
         .parse::<DocumentMut>()
         .map_err(|e| format!("解析 TOML 配置失败: {e}"))?;
     if let Some(tbl) = doc.get_mut(root_key).and_then(|v| v.as_table_mut()) {
-        tbl.remove("wpmmcc-dev");
+        tbl.remove(server_key);
     }
     Ok(doc.to_string())
+}
+
+fn parse_backup_timestamp_key(path: &Path) -> Option<u128> {
+    let fname = path.file_name()?.to_str()?;
+    let without_bak = fname.strip_suffix(".bak")?;
+    let (_, ts_part) = without_bak.rsplit_once('.')?;
+    if ts_part.len() == 17 && ts_part.bytes().all(|b| b.is_ascii_digit()) {
+        ts_part.parse::<u128>().ok()
+    } else {
+        None
+    }
+}
+
+fn backup_sort_key(path: &Path) -> (u8, u128, String) {
+    if let Some(ts) = parse_backup_timestamp_key(path) {
+        return (
+            0,
+            ts,
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string(),
+        );
+    }
+    let mtime_ms = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    (
+        1,
+        mtime_ms,
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string(),
+    )
 }
 
 fn backup_if_exists(target: &Path, backups_dir: &Path, agent_id: &str) -> Result<(), String> {
@@ -1121,14 +1339,14 @@ fn backup_if_exists(target: &Path, backups_dir: &Path, agent_id: &str) -> Result
     let bk_path = agent_bk_dir.join(format!("{fname}.{ts}.bak"));
     fs::copy(target, bk_path).map_err(|e| e.to_string())?;
 
-    // Prune older backups beyond MAX_BACKUPS_PER_AGENT
+    // Prune older backups beyond MAX_BACKUPS_PER_AGENT sorted chronologically oldest-first.
     if let Ok(entries) = fs::read_dir(&agent_bk_dir) {
         let mut files: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.is_file())
             .collect();
-        files.sort();
+        files.sort_by_key(|p| backup_sort_key(p));
         if files.len() > MAX_BACKUPS_PER_AGENT {
             for old in &files[..files.len() - MAX_BACKUPS_PER_AGENT] {
                 let _ = fs::remove_file(old);
@@ -1156,6 +1374,16 @@ fn resolve_global_mcp_path_for_os(
     home_dir: &Path,
     os: &str,
 ) -> Option<PathBuf> {
+    if let Some(os_path) = entry
+        .mcp
+        .global_paths_by_os
+        .get(os)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(expand_path_vars(os_path, home_dir));
+    }
     if entry.id == "claude-desktop" {
         let os_path = match os {
             "windows" => "%APPDATA%\\Claude\\claude_desktop_config.json",
@@ -1186,6 +1414,15 @@ fn rule_bridge_rel_path(agent_id: &str) -> Option<&'static str> {
         "gemini-cli" => Some("GEMINI.md"),
         _ => None,
     }
+}
+
+fn rule_bridge_rel_path_for_entry(entry: &AdapterEntry) -> Option<&str> {
+    entry
+        .rule_bridge_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| rule_bridge_rel_path(&entry.id))
 }
 
 fn render_rule_bridge_block() -> String {
@@ -1255,10 +1492,32 @@ fn strip_marker_block(existing: &str) -> Option<String> {
 /// (`CLAUDE.md`, `.cursor/rules/wpmmcc-dev.mdc`, `.windsurfrules`, `.clinerules`,
 /// `.github/copilot-instructions.md`, `GEMINI.md`) inside `project_dir`.
 pub fn sync_agent_rule_bridge(project_dir: &Path, agent_id: &str) -> Result<Option<PathBuf>, String> {
-    let Some(rel) = rule_bridge_rel_path(agent_id) else {
+    sync_agent_rule_bridge_impl(project_dir, agent_id, rule_bridge_rel_path(agent_id), None)
+}
+
+fn sync_agent_rule_bridge_with_backup(
+    project_dir: &Path,
+    agent_id: &str,
+    rel_override: Option<&str>,
+    backups_dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let rel = rel_override.or_else(|| rule_bridge_rel_path(agent_id));
+    sync_agent_rule_bridge_impl(project_dir, agent_id, rel, Some(backups_dir))
+}
+
+fn sync_agent_rule_bridge_impl(
+    project_dir: &Path,
+    agent_id: &str,
+    rel_opt: Option<&str>,
+    backups_dir: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(rel) = rel_opt else {
         return Ok(None);
     };
     let target = project_dir.join(rel);
+    if let Some(bk_dir) = backups_dir {
+        backup_if_exists(&target, bk_dir, agent_id)?;
+    }
     let existing = fs::read_to_string(&target).unwrap_or_default();
     let block = render_rule_bridge_block();
 
@@ -1284,7 +1543,26 @@ pub fn sync_agent_rule_bridge(project_dir: &Path, agent_id: &str) -> Result<Opti
 /// Remove only the marker-wrapped managed block from the agent's project rule bridge file,
 /// deleting the file (and empty intermediate rule directories) ONLY if no user content remains.
 pub fn remove_agent_rule_bridge(project_dir: &Path, agent_id: &str) -> Result<bool, String> {
-    let Some(rel) = rule_bridge_rel_path(agent_id) else {
+    remove_agent_rule_bridge_impl(project_dir, agent_id, rule_bridge_rel_path(agent_id), None)
+}
+
+fn remove_agent_rule_bridge_with_backup(
+    project_dir: &Path,
+    agent_id: &str,
+    rel_override: Option<&str>,
+    backups_dir: &Path,
+) -> Result<bool, String> {
+    let rel = rel_override.or_else(|| rule_bridge_rel_path(agent_id));
+    remove_agent_rule_bridge_impl(project_dir, agent_id, rel, Some(backups_dir))
+}
+
+fn remove_agent_rule_bridge_impl(
+    project_dir: &Path,
+    agent_id: &str,
+    rel_opt: Option<&str>,
+    backups_dir: Option<&Path>,
+) -> Result<bool, String> {
+    let Some(rel) = rel_opt else {
         return Ok(false);
     };
     let target = project_dir.join(rel);
@@ -1295,6 +1573,9 @@ pub fn remove_agent_rule_bridge(project_dir: &Path, agent_id: &str) -> Result<bo
     let Some(remaining) = strip_marker_block(&existing) else {
         return Ok(false);
     };
+    if let Some(bk_dir) = backups_dir {
+        backup_if_exists(&target, bk_dir, agent_id)?;
+    }
 
     let only_managed_remains = remaining.trim().is_empty()
         || (agent_id == "cursor" && remaining.trim() == CURSOR_MDC_FRONTMATTER);
@@ -1427,7 +1708,14 @@ fn write_antigravity_plugin_bundle(
     if write_mcp_config {
         let mcp_path = plugin_root.join("mcp_config.json");
         let existing = fs::read_to_string(&mcp_path).unwrap_or_default();
-        let updated = upsert_json_mcp(&existing, "mcpServers", mcp_bin_path, extra_args, false)?;
+        let updated = upsert_json_mcp(
+            &existing,
+            "mcpServers",
+            "wpmmcc-dev",
+            mcp_bin_path,
+            extra_args,
+            false,
+        )?;
         atomic_write(&mcp_path, &updated)?;
     }
 
@@ -1442,29 +1730,67 @@ fn write_antigravity_plugin_bundle(
     Ok(())
 }
 
+fn mcp_config_has_other_user_entries(content: &str, root_key: &str) -> bool {
+    let stripped = strip_json_comments(content);
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&stripped) else {
+        return true;
+    };
+    let Some(obj) = val.as_object() else {
+        return true;
+    };
+    if obj.keys().any(|k| k != root_key) {
+        return true;
+    }
+    obj.get(root_key)
+        .and_then(|v| v.as_object())
+        .is_some_and(|servers| !servers.is_empty())
+}
+
 fn remove_antigravity_plugin_bundle(plugin_root: &Path) {
-    let files = [
+    let managed_files = [
         plugin_root.join("plugin.json"),
-        plugin_root.join("mcp_config.json"),
         plugin_root.join("rules/AGENTS.md"),
         plugin_root.join("skills/wpmmcc-dev/SKILL.md"),
     ];
-    for file in files {
+    for file in managed_files {
         if file.is_file() {
             let _ = fs::remove_file(&file);
         }
     }
-    let dirs = [
+
+    let mut keep_mcp_config = false;
+    let mcp_path = plugin_root.join("mcp_config.json");
+    if mcp_path.is_file() {
+        match fs::read_to_string(&mcp_path) {
+            Ok(existing) => {
+                let cleaned = remove_json_mcp(&existing, "mcpServers", "wpmmcc-dev", false)
+                    .unwrap_or(existing);
+                if mcp_config_has_other_user_entries(&cleaned, "mcpServers") {
+                    let _ = atomic_write(&mcp_path, &cleaned);
+                    keep_mcp_config = true;
+                } else {
+                    let _ = fs::remove_file(&mcp_path);
+                }
+            }
+            Err(_) => {
+                keep_mcp_config = true;
+            }
+        }
+    }
+
+    let managed_dirs = [
         plugin_root.join("rules"),
         plugin_root.join("skills/wpmmcc-dev"),
         plugin_root.join("skills"),
-        plugin_root.to_path_buf(),
     ];
-    for dir in dirs {
+    for dir in managed_dirs {
         let _ = fs::remove_dir(&dir);
     }
-    if let Some(parent) = plugin_root.parent() {
-        let _ = fs::remove_dir(parent);
+    if !keep_mcp_config {
+        let _ = fs::remove_dir(plugin_root);
+        if let Some(parent) = plugin_root.parent() {
+            let _ = fs::remove_dir(parent);
+        }
     }
 }
 
@@ -1817,7 +2143,8 @@ mod tests {
             Some(plugin_mcp.to_string_lossy().as_ref())
         );
 
-        // Uninstall cleanly removes all plugin bundle files and empty dirs.
+        // A1: Surgical uninstall removes managed plugin files & `wpmmcc-dev` entry while PRESERVING
+        // the user's pre-existing `custom-tool` MCP server inside `mcp_config.json`!
         let removed = uninstall_adapter_scoped(
             &home,
             Some(&project),
@@ -1828,8 +2155,18 @@ mod tests {
         )
         .unwrap();
         assert_ne!(removed.status, "connected_healthy");
-        assert!(!plugin_root.exists());
+        assert!(!plugin_root.join("plugin.json").exists());
+        assert!(!plugin_root.join("rules/AGENTS.md").exists());
+        assert!(!plugin_root.join("skills/wpmmcc-dev/SKILL.md").exists());
         assert!(!project_skill.exists());
+        assert!(
+            plugin_mcp.is_file(),
+            "mcp_config.json with other user MCP servers MUST survive uninstall"
+        );
+        let mcp_after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&plugin_mcp).unwrap()).unwrap();
+        assert!(mcp_after["mcpServers"]["custom-tool"].is_object());
+        assert!(mcp_after["mcpServers"].get("wpmmcc-dev").is_none());
 
         let _ = fs::remove_dir_all(home);
         let _ = fs::remove_dir_all(project);
@@ -2390,6 +2727,293 @@ mod tests {
                 .expect("post-uninstall opencode.jsonc must remain valid JSONC");
         assert!(parsed_removed["mcp"]["existing-tool"].is_object());
         assert!(parsed_removed["mcp"].get("wpmmcc-dev").is_none());
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn a1_antigravity_uninstall_deletes_empty_plugin_dir_and_preserves_user_mcp_nodes() {
+        let home = temp_dir("a1-agy-home");
+        let project = temp_dir("a1-agy-proj");
+        let backups = home.join("backups");
+        let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+
+        // 1. Without other user servers: uninstall removes mcp_config.json and empty plugin_root cleanly
+        install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin,
+            &[],
+            "antigravity",
+            "project",
+            None,
+        )
+        .unwrap();
+        let plugin_root = project.join(".agents/plugins/wpmmcc-dev");
+        assert!(plugin_root.join("mcp_config.json").is_file());
+        uninstall_adapter_scoped(&home, Some(&project), &backups, "antigravity", "project", None)
+            .unwrap();
+        assert!(
+            !plugin_root.exists(),
+            "empty plugin_root with no user servers should be removed cleanly"
+        );
+
+        // 2. With another user server in global plugin mcp_config.json: user server survives uninstall!
+        let global_plugin = home.join(".gemini/config/plugins/wpmmcc-dev");
+        fs::create_dir_all(&global_plugin).unwrap();
+        let global_plugin_mcp = global_plugin.join("mcp_config.json");
+        fs::write(
+            &global_plugin_mcp,
+            r#"{"mcpServers":{"user-db":{"command":"uvx","args":["pg-mcp"]}}}"#,
+        )
+        .unwrap();
+        install_adapter_scoped(&home, None, &backups, &mcp_bin, &[], "antigravity", "global", None)
+            .unwrap();
+        uninstall_adapter_scoped(&home, None, &backups, "antigravity", "global", None).unwrap();
+        assert!(global_plugin_mcp.is_file());
+        let val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&global_plugin_mcp).unwrap()).unwrap();
+        assert!(val["mcpServers"]["user-db"].is_object());
+        assert!(val["mcpServers"].get("wpmmcc-dev").is_none());
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn a2_vscode_and_github_copilot_coexist_without_clobbering_shared_config_skill_or_rules() {
+        let home = temp_dir("a2-vsc-home");
+        let project = temp_dir("a2-vsc-proj");
+        let backups = home.join("backups");
+        let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+
+        // Install BOTH vscode and github-copilot in project scope
+        let vsc = install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin,
+            &[],
+            "vscode",
+            "project",
+            None,
+        )
+        .unwrap();
+        let cop = install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin,
+            &[],
+            "github-copilot",
+            "project",
+            None,
+        )
+        .unwrap();
+        assert_eq!(vsc.status, "connected_healthy");
+        assert_eq!(cop.status, "connected_healthy");
+
+        let mcp_path = project.join(".vscode/mcp.json");
+        let skill_path = project.join(".agents/skills/wpmmcc-dev/SKILL.md");
+        let copilot_rules = project.join(".github/copilot-instructions.md");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&mcp_path).unwrap()).unwrap();
+        assert!(parsed["servers"]["wpmmcc-dev"].is_object());
+        assert!(parsed["servers"]["wpmmcc-dev-copilot"].is_object());
+        assert!(skill_path.is_file());
+        assert!(copilot_rules.is_file());
+
+        // Uninstall github-copilot: vscode entry, shared skill, and shared rule bridge MUST remain!
+        let cop_rm = uninstall_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            "github-copilot",
+            "project",
+            None,
+        )
+        .unwrap();
+        assert_ne!(cop_rm.status, "connected_healthy");
+        let after_cop_rm: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&mcp_path).unwrap()).unwrap();
+        assert!(after_cop_rm["servers"].get("wpmmcc-dev-copilot").is_none());
+        assert!(
+            after_cop_rm["servers"]["wpmmcc-dev"].is_object(),
+            "vscode node must remain intact after copilot uninstall"
+        );
+        assert!(skill_path.is_file(), "shared project SKILL.md must remain while vscode is active");
+        assert!(
+            copilot_rules.is_file(),
+            "shared copilot-instructions.md must remain while vscode is active"
+        );
+
+        // Scan confirms vscode is still connected_healthy while github-copilot is disconnected
+        let scanned = scan_agents_scoped(&home, Some(&project), &mcp_bin, None);
+        assert_eq!(
+            scanned.iter().find(|a| a.id == "vscode").unwrap().status,
+            "connected_healthy"
+        );
+        assert_ne!(
+            scanned.iter().find(|a| a.id == "github-copilot").unwrap().status,
+            "connected_healthy"
+        );
+
+        // Now uninstall vscode (last active adapter): shared skill & shared rule bridge are cleaned up!
+        uninstall_adapter_scoped(&home, Some(&project), &backups, "vscode", "project", None)
+            .unwrap();
+        assert!(!skill_path.exists());
+        assert!(!copilot_rules.exists());
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn a3_global_only_scope_rejected_on_project_and_health_fields_populated() {
+        let home = temp_dir("a3-scope-home");
+        let project = temp_dir("a3-scope-proj");
+        let backups = home.join("backups");
+        let existing_bin = home.join("bin/wpmmcc-dev-mcp");
+        fs::create_dir_all(existing_bin.parent().unwrap()).unwrap();
+        fs::write(&existing_bin, b"stub").unwrap();
+        let missing_bin = home.join("bin/nonexistent-wpmmcc-dev-mcp");
+
+        // Project scope MUST be rejected for `windsurf` and `claude-desktop` without creating `.mcp.json`
+        for id in ["windsurf", "claude-desktop"] {
+            let err = install_adapter_scoped(
+                &home,
+                Some(&project),
+                &backups,
+                &existing_bin,
+                &[],
+                id,
+                "project",
+                None,
+            )
+            .unwrap_err();
+            assert!(err.contains("global_only"), "unexpected error for {id}: {err}");
+            assert!(!project.join(".mcp.json").exists());
+        }
+
+        // Installing claude-code in `.mcp.json` MUST NOT cause `windsurf` or `claude-desktop` to report connected!
+        install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &existing_bin,
+            &[],
+            "claude-code",
+            "project",
+            None,
+        )
+        .unwrap();
+
+        let scanned = scan_agents_scoped(&home, Some(&project), &existing_bin, None);
+        let ws = scanned.iter().find(|a| a.id == "windsurf").unwrap();
+        assert_ne!(ws.status, "connected_healthy");
+        assert_eq!(ws.supported_scopes, "global_only");
+        assert!(ws.recommended);
+        assert!(ws.mcp_binary_exists);
+
+        let cd = scanned.iter().find(|a| a.id == "claude-desktop").unwrap();
+        assert_ne!(cd.status, "connected_healthy");
+        assert_eq!(cd.supported_scopes, "global_only");
+        assert!(!cd.recommended);
+
+        let cc = scanned.iter().find(|a| a.id == "claude-code").unwrap();
+        assert_eq!(cc.status, "connected_healthy");
+        assert_eq!(cc.supported_scopes, "global_and_project");
+        assert!(cc.recommended);
+        assert!(cc.mcp_binary_exists);
+
+        // Missing binary sets mcp_binary_exists = false accurately
+        let scanned_missing = scan_agents_scoped(&home, Some(&project), &missing_bin, None);
+        assert!(
+            !scanned_missing
+                .iter()
+                .find(|a| a.id == "claude-code")
+                .unwrap()
+                .mcp_binary_exists
+        );
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn a4_backup_prunes_oldest_by_timestamp_across_filenames_and_backs_up_rule_bridges() {
+        let home = temp_dir("a4-bk-home");
+        let project = temp_dir("a4-bk-proj");
+        let backups = home.join("backups");
+        let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+
+        // 1. Rule bridge modification creates a backup of existing CLAUDE.md
+        let claude_md = project.join("CLAUDE.md");
+        fs::write(&claude_md, "# Existing user CLAUDE.md\n").unwrap();
+        install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin,
+            &[],
+            "claude-code",
+            "project",
+            None,
+        )
+        .unwrap();
+        let bk_files: Vec<String> = fs::read_dir(backups.join("claude-code"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            bk_files.iter().any(|f| f.starts_with("CLAUDE.md.")),
+            "expected backup of CLAUDE.md, got: {bk_files:?}"
+        );
+
+        // 2. Chronological pruning across mixed filenames keeps the 5 NEWEST timestamps,
+        //    even when lexicographical filename order disagrees with timestamps!
+        let bk_agent_dir = backups.join("mixed-agent");
+        fs::create_dir_all(&bk_agent_dir).unwrap();
+        let seed_files = [
+            "z_config.json.20260101000001000.bak", // oldest (should be pruned!)
+            "a_rules.md.20260101000002000.bak",    // 2nd oldest (should be pruned!)
+            "z_config.json.20260101000003000.bak",
+            "a_rules.md.20260101000004000.bak",
+            "m_mcp.json.20260101000005000.bak",
+            "a_rules.md.20260101000006000.bak",
+        ];
+        for name in seed_files {
+            fs::write(bk_agent_dir.join(name), name).unwrap();
+        }
+        let dummy_target = project.join("b_new.json");
+        fs::write(&dummy_target, "{}").unwrap();
+        backup_if_exists(&dummy_target, &backups, "mixed-agent").unwrap();
+
+        let remaining: Vec<String> = fs::read_dir(&bk_agent_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(remaining.len(), MAX_BACKUPS_PER_AGENT);
+        assert!(
+            !remaining.iter().any(|f| f.contains("20260101000001000")),
+            "oldest backup z_config must be pruned first: {remaining:?}"
+        );
+        assert!(
+            !remaining.iter().any(|f| f.contains("20260101000002000")),
+            "second oldest backup a_rules must be pruned second: {remaining:?}"
+        );
+        assert!(
+            remaining.iter().any(|f| f.contains("20260101000006000")),
+            "newer backup must be kept: {remaining:?}"
+        );
+        assert!(
+            remaining.iter().any(|f| f.starts_with("b_new.json.")),
+            "newest backup must be kept: {remaining:?}"
+        );
 
         let _ = fs::remove_dir_all(home);
         let _ = fs::remove_dir_all(project);

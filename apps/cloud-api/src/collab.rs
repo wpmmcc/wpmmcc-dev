@@ -265,6 +265,7 @@ pub async fn list_members(
              FROM shared_project_members spm
              JOIN users u ON u.id = spm.user_id
              WHERE spm.shared_project_id = ?1
+               AND u.status = 'active'
              ORDER BY CASE WHEN spm.role = 'owner' THEN 0 ELSE 1 END, u.email ASC",
         )?;
         let rows = stmt.query_map(params![proj_id], |r| {
@@ -418,9 +419,11 @@ pub async fn rendezvous(
             .unwrap_or(1);
 
         let mut stmt = conn.prepare(
-            "SELECT user_id, role, node_id, direct_addrs_json, public_key_b64, workspace_manifest_blake3, last_seen_at
-             FROM shared_project_members
-             WHERE shared_project_id = ?1",
+            "SELECT spm.user_id, spm.role, spm.node_id, spm.direct_addrs_json, spm.public_key_b64, spm.workspace_manifest_blake3, spm.last_seen_at
+             FROM shared_project_members spm
+             JOIN users u ON u.id = spm.user_id
+             WHERE spm.shared_project_id = ?1
+               AND u.status = 'active'",
         )?;
         let rows = stmt.query_map(params![proj_id], |r| {
             let raw_addrs: String = r.get(3)?;
@@ -522,7 +525,12 @@ fn ensure_project_member(
 ) -> Result<(), CloudError> {
     let exists: Option<i64> = conn
         .query_row(
-            "SELECT 1 FROM shared_project_members WHERE shared_project_id = ?1 AND user_id = ?2",
+            "SELECT 1
+             FROM shared_project_members spm
+             JOIN users u ON u.id = spm.user_id
+             WHERE spm.shared_project_id = ?1
+               AND spm.user_id = ?2
+               AND u.status = 'active'",
             params![proj_id, user_id],
             |r| r.get(0),
         )

@@ -1120,6 +1120,34 @@ pub(crate) fn apply_paid_order_settlement_verified(
         params![order_id, now_str, clean_trade_no],
     )?;
 
+    // S2: Late payment webhook on a deleted account must reconcile the order without
+    // reactivating membership or relay quota entitlements.
+    let user_status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM users WHERE id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if user_status.as_deref() == Some("deleted") {
+        crate::admin::insert_sqlite_audit_log(
+            tx,
+            "system:billing_webhook",
+            "billing.paid_after_account_deleted",
+            order_id,
+            &serde_json::json!({
+                "order_id": order_id,
+                "user_id": user_id,
+                "sku": sku,
+                "amount_cents": amount_cents,
+                "currency": currency,
+                "provider_trade_no": clean_trade_no,
+                "entitlement_activated": false
+            }),
+        )?;
+        return Ok(false);
+    }
+
     if sku == "membership_annual_15usd" {
         ensure_legacy_membership_backfilled(tx, &user_id, now)?;
         let grant_id = next_ledger_id("mgr");
@@ -1207,11 +1235,12 @@ pub(crate) fn record_partial_or_full_refund(
     }
 
     // R-11: Recompute itemized refunds vs cumulative charge snapshots separately so mixed
-    // `charge.refunded` + `refund.updated` events NEVER double-count the same refund.
+    // `charge.refunded` + `refund.updated` events (including legacy pre-upgrade `stripe_evt:*`
+    // and `stripe_ch:*` cumulative keys) NEVER double-count the same refund.
     let (itemized_sum, cumulative_floor): (i64, i64) = tx.query_row(
         "SELECT
-             COALESCE(SUM(CASE WHEN refund_key NOT LIKE 'stripe_cum:%' THEN amount_cents ELSE 0 END), 0),
-             COALESCE(MAX(CASE WHEN refund_key LIKE 'stripe_cum:%' THEN amount_cents ELSE 0 END), 0)
+             COALESCE(SUM(CASE WHEN refund_key NOT LIKE 'stripe_cum:%' AND refund_key NOT LIKE 'stripe_evt:%' AND refund_key NOT LIKE 'stripe_ch:%' THEN amount_cents ELSE 0 END), 0),
+             COALESCE(MAX(CASE WHEN refund_key LIKE 'stripe_cum:%' OR refund_key LIKE 'stripe_evt:%' OR refund_key LIKE 'stripe_ch:%' THEN amount_cents ELSE 0 END), 0)
          FROM billing_refund_events
          WHERE order_id = ?1",
         params![order_id],
@@ -1296,30 +1325,66 @@ pub(crate) fn apply_order_refund_with_channel(
 
     if status == "paid" || status == "refund_pending" {
         if sku == "membership_annual_15usd" {
-            let affected = tx.execute(
-                "UPDATE membership_grants
-                 SET status = 'revoked', included_remaining_bytes = 0, revoked_at = ?2
-                 WHERE order_id = ?1 AND status = 'active'",
-                params![order_id, now_str],
+            let remaining_legacy_orders: i64 = tx.query_row(
+                "SELECT COUNT(*)
+                 FROM billing_orders o
+                 WHERE o.user_id = ?1
+                   AND o.sku = 'membership_annual_15usd'
+                   AND o.status IN ('paid', 'refund_pending')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM membership_grants g
+                       WHERE g.order_id = o.order_id
+                         AND g.grant_id NOT LIKE 'mgr_legacy_%'
+                   )",
+                params![user_id],
+                |r| r.get(0),
             )?;
-            if affected == 0 {
-                // R-10 fallback: revoke or decrement backfilled legacy `mgr_legacy_*` grant with `order_id IS NULL`.
+            let matched_grant: Option<(String, i64, i64)> = tx
+                .query_row(
+                    "SELECT grant_id, days, included_remaining_bytes
+                     FROM membership_grants
+                     WHERE order_id = ?1 AND status = 'active'",
+                    params![order_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((gid, days, inc_rem)) = matched_grant {
+                if gid.starts_with("mgr_legacy_") && remaining_legacy_orders > 0 && days > 365 {
+                    let new_days = days - 365;
+                    let new_inc = (inc_rem - ONE_TB_BYTES).max(0);
+                    tx.execute(
+                        "UPDATE membership_grants
+                         SET days = ?2, included_remaining_bytes = ?3, order_id = NULL
+                         WHERE grant_id = ?1",
+                        params![gid, new_days, new_inc],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE membership_grants
+                         SET status = 'revoked', included_remaining_bytes = 0, revoked_at = ?2
+                         WHERE grant_id = ?1",
+                        params![gid, now_str],
+                    )?;
+                }
+            } else {
+                // R-10 fallback: revoke or decrement backfilled legacy `mgr_legacy_*` grant
+                // (`order_id IS NULL`, or multi-year legacy grant with `days > 365`).
                 let legacy: Option<(String, i64, i64)> = tx
                     .query_row(
                         "SELECT grant_id, days, included_remaining_bytes
                          FROM membership_grants
                          WHERE user_id = ?1
-                           AND order_id IS NULL
                            AND grant_id LIKE 'mgr_legacy_%'
                            AND status = 'active'
-                         ORDER BY granted_at DESC, grant_id DESC
+                           AND (order_id IS NULL OR days > 365)
+                         ORDER BY CASE WHEN order_id IS NULL THEN 0 ELSE 1 END, granted_at DESC, grant_id DESC
                          LIMIT 1",
                         params![user_id],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()?;
                 if let Some((gid, days, inc_rem)) = legacy {
-                    if days <= 365 {
+                    if remaining_legacy_orders == 0 || days <= 365 {
                         tx.execute(
                             "UPDATE membership_grants
                              SET status = 'revoked', included_remaining_bytes = 0, revoked_at = ?2
@@ -1356,25 +1421,46 @@ pub(crate) fn apply_order_refund_with_channel(
                 )?;
             }
         } else if sku == "relay_topup_1tb_3usd" {
-            let affected = tx.execute(
-                "UPDATE quota_topup_batches
-                 SET status = 'revoked', remaining_bytes = 0, revoked_at = ?2
-                 WHERE order_id = ?1 AND status = 'active'",
-                params![order_id, now_str],
-            )?;
-            if affected == 0 {
-                // R-10 fallback: deduct up to 1TB across active legacy `bat_legacy_*` batches with `order_id IS NULL`.
+            let matched_batch: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT batch_id, remaining_bytes
+                     FROM quota_topup_batches
+                     WHERE order_id = ?1 AND status = 'active'",
+                    params![order_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((bid, rem)) = matched_batch {
+                if bid.starts_with("bat_legacy_") && rem > ONE_TB_BYTES {
+                    let new_rem = (rem - ONE_TB_BYTES).max(0);
+                    tx.execute(
+                        "UPDATE quota_topup_batches
+                         SET remaining_bytes = ?2, order_id = NULL
+                         WHERE batch_id = ?1",
+                        params![bid, new_rem],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE quota_topup_batches
+                         SET status = 'revoked', remaining_bytes = 0, revoked_at = ?2
+                         WHERE batch_id = ?1",
+                        params![bid, now_str],
+                    )?;
+                }
+            } else {
+                // R-10 fallback: deduct up to 1TB across active legacy `bat_legacy_*` batches
+                // (`order_id IS NULL`, or multi-TB legacy batch with `remaining_bytes > ONE_TB_BYTES`).
                 let mut stmt = tx.prepare(
                     "SELECT batch_id, remaining_bytes
                      FROM quota_topup_batches
                      WHERE user_id = ?1
-                       AND order_id IS NULL
                        AND batch_id LIKE 'bat_legacy_%'
                        AND status = 'active'
-                     ORDER BY created_at DESC, batch_id DESC",
+                       AND (order_id IS NULL OR remaining_bytes > ?2)
+                     ORDER BY CASE WHEN order_id IS NULL THEN 0 ELSE 1 END, created_at DESC, batch_id DESC",
                 )?;
                 let legacy_batches = stmt
-                    .query_map(params![user_id], |r| {
+                    .query_map(params![user_id, ONE_TB_BYTES], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
@@ -1424,6 +1510,31 @@ pub(crate) fn apply_order_refund_with_channel(
     }
 
     Ok(true)
+}
+
+/// S3: Revert an order stuck in `refund_pending` back to `paid` when upstream async refund fails/cancels.
+pub(crate) fn revert_failed_refund_pending(
+    tx: &rusqlite::Transaction<'_>,
+    order_id: &str,
+    channel_status: &str,
+    refund_provider_id: Option<&str>,
+) -> Result<bool, CloudError> {
+    let clean_status = channel_status.trim();
+    let status_val = if clean_status.is_empty() {
+        "failed"
+    } else {
+        clean_status
+    };
+    let clean_prov_id = refund_provider_id.map(str::trim).filter(|s| !s.is_empty());
+    let updated = tx.execute(
+        "UPDATE billing_orders
+         SET status = 'paid',
+             refund_channel_status = ?2,
+             refund_provider_id = COALESCE(?3, refund_provider_id)
+         WHERE order_id = ?1 AND status = 'refund_pending'",
+        params![order_id, status_val, clean_prov_id],
+    )?;
+    Ok(updated > 0)
 }
 
 pub async fn ingest_relay_usage(

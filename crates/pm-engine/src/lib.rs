@@ -121,6 +121,169 @@ pub fn slugify_name(name: &str) -> String {
     }
 }
 
+/// Return `true` if `dir` exists and contains at least one entry (ignoring `.DS_Store`).
+/// An existing **empty** directory (or one containing only `.DS_Store`) returns `Ok(false)`.
+pub fn dir_has_entries(dir: &Path) -> std::io::Result<bool> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    if !dir.is_dir() {
+        return Ok(true);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == ".DS_Store" {
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Render beginner-friendly structured Chinese `specs/charter.md`.
+pub fn render_charter_md(
+    project_name: &str,
+    profile: wpmmcc_protocol::ProjectProfile,
+    source_note: Option<&str>,
+) -> String {
+    let source_line = match source_note {
+        Some(note) if !note.trim().is_empty() => format!("- 来源说明：{}\n", note.trim()),
+        _ => String::new(),
+    };
+    format!(
+        "# 项目启动卡：{project_name}\n\n\
+         - 项目类型：`{}`\n\
+         {source_line}\
+         - 治理级别：软规范引导 + L3 人类安全红线\n\
+         - 下一步：在外部 Agent 工具中先执行 `get_project_brief`，再开始需求澄清与开发。\n\n\
+         ## 目标用户\n\
+         - 主要使用人群：（请用 1~2 句白话描述谁会使用本项目，例如“内部运营同学 / 普通访客 / 我自己”）\n\
+         - 典型使用场景：（描述用户打开本项目最常完成的一件事）\n\n\
+         ## 核心功能清单\n\
+         1. （核心功能 1：用大白话写清楚用户点什么、看到什么结果）\n\
+         2. （核心功能 2：先聚焦最小可用闭环，首版建议不超过 3~5 项）\n\
+         3. （核心功能 3：待补充）\n\n\
+         ## 明确不做范围\n\
+         - 暂不做复杂的权限多租户或超出首版目标的扩展模块，避免 AI 过度设计。\n\
+         - 严禁未经人类确认擅自接入付费第三方服务或修改生产配置。\n\n\
+         ## 白话验收标准\n\
+         1. 本地预览或一键运行可正常打开，无白屏、无控制台报错。\n\
+         2. 核心功能清单中的主流程可按步骤点通并看到预期结果。\n\
+         3. 每次提测均附带 3~5 条非技术用户可逐条勾选验证的白话步骤。\n",
+        profile.as_str()
+    )
+}
+
+/// Render beginner-friendly structured Chinese `standards/constitution.md` (human-only read-only rules).
+pub fn render_constitution_md(project_name: &str, profile: wpmmcc_protocol::ProjectProfile) -> String {
+    format!(
+        "# 项目宪法：{project_name}\n\n\
+         > 本文件由人类与平台共同维护，外部 Agent 仅可读取，严禁自行修改。\n\n\
+         - 项目类型：`{}`\n\n\
+         ## 核心数据字段\n\
+         - 所有持久化数据与接口字段需命名清晰、含义一致；新增或变更关键字段前先记录在规格书或变更提案中。\n\
+         - 不随意删除或破坏已有业务数据文件与表结构；涉及破坏性变更前必须先创建影子快照 (`vcs_checkpoint`)。\n\n\
+         ## 角色权限边界\n\
+         - **外部 AI Agent（L0–L2）**：仅限在本项目沙箱内开发、更新看板至「待我测试」、认领并修复 Issue、提交变更提案。\n\
+         - **人类用户（L3 独占）**：规格冻结、勾选验收步骤、确认卡片完成、关闭 Issue、设置密钥、恢复快照与生产导出仅限人类操作。\n\n\
+         ## 页面与交互规范\n\
+         - 面向用户的文案保持简洁白话，遇到错误给出可执行的下一步提示，不暴露底层堆栈。\n\
+         - 每次提测 (`submit_for_testing`) 必须附带 3~5 条非技术用户看得懂的白话验收步骤。\n\n\
+         ## 安全红线\n\
+         - 严禁在源码、日志、模板包或发布交付物中硬编码任何真实 API Key、数据库密码、私钥或 `.env` 文件。\n\
+         - 所有敏感凭据统一通过桌面端「安全与模板」托管至 OS Keyring / 安全保险箱，仅通过环境变量在运行时注入。\n\
+         - 严禁越出项目根目录读写外部文件或执行破坏性 Shell 指令。\n",
+        profile.as_str()
+    )
+}
+
+/// Render default `AGENTS.md` for initialized or minimal-template projects.
+pub fn render_agents_md(
+    project_name: &str,
+    profile: wpmmcc_protocol::ProjectProfile,
+    template_note: Option<&str>,
+) -> String {
+    let header_note = match template_note {
+        Some(note) if !note.trim().is_empty() => format!("{note}（类型：`{}`）。", profile.as_str()),
+        _ => format!("本项目由 **wpmmcc-dev** 托管（类型：`{}`）。", profile.as_str()),
+    };
+    format!(
+        "# AGENTS.md · {project_name}\n\n\
+         {header_note}\n\n\
+         ## 会话必做规则\n\
+         1. 起步先调用 `get_project_brief`（或 `wpmmcc-dev brief --json`）获取项目启动卡、项目宪法与待办上下文。\n\
+         2. `standards/constitution.md`、`wpmmcc.json` 与 `.env*` 为人类只读红线，禁止改写或读取真实密钥。\n\
+         3. 需求未冻结前可通过 `request_user_decision` 向用户发起白话选择题，再调用 `manage_spec` 起草规格书；规格冻结后变更请走 `propose_delta`。\n\
+         4. 提测时请调用 `submit_for_testing` 并附带 3~5 条白话验收步骤，由用户在桌面端逐条勾选确认完成。\n"
+    )
+}
+
+/// Render default `.agents/skills/wpmmcc-workflow/SKILL.md`.
+pub fn render_default_skill_md() -> &'static str {
+    "---\n\
+     name: wpmmcc-workflow\n\
+     description: Standard workflow for wpmmcc-dev projects.\n\
+     ---\n\n\
+     # wpmmcc-dev 标准协同工作流\n\n\
+     1. 先调 `get_project_brief` 读取项目宪法与启动卡；\n\
+     2. 需求模糊时调 `request_user_decision` 发起白话选择题；\n\
+     3. 规格就绪调 `manage_spec`（冻结后改动请走 `propose_delta`）；\n\
+     4. 提测调 `submit_for_testing` 并附带 3~5 条白话验收步骤；\n\
+     5. 修复缺陷先 `claim` 再 `resolve`（调 `manage_issues`）。\n"
+}
+
+/// Render sensible default `workspace.toml` for a given `ProjectProfile` and `slug`.
+pub fn render_default_workspace_toml(
+    profile: wpmmcc_protocol::ProjectProfile,
+    slug: &str,
+) -> String {
+    use wpmmcc_protocol::ProjectProfile;
+    match profile {
+        ProjectProfile::Web => format!(
+            "schema_version = \"1.0\"\nprofile = \"web\"\n\n[[services]]\nid = \"web\"\nlabel = \"Web 前端服务\"\nprovider = \"mise\"\nworkdir = \".\"\nport = 18310\nhealth_url = \"https://{slug}.localhost/health\"\n\n[[services]]\nid = \"api\"\nlabel = \"后端 API 服务\"\nprovider = \"uv\"\nworkdir = \".\"\nport = 18311\n\n[[services]]\nid = \"edge\"\nlabel = \"Caddy 反代网关\"\nprovider = \"caddy\"\nworkdir = \".\"\nport = 18312\noptional = true\n"
+        ),
+        ProjectProfile::Script => {
+            "schema_version = \"1.0\"\nprofile = \"script\"\n\n[[services]]\nid = \"worker\"\nlabel = \"Python 脚本运行时\"\nprovider = \"uv\"\nworkdir = \".\"\n"
+                .to_string()
+        }
+        ProjectProfile::AiLlm => {
+            "schema_version = \"1.0\"\nprofile = \"ai-llm\"\n\n[[services]]\nid = \"ai-app\"\nlabel = \"AI 应用运行时\"\nprovider = \"uv\"\nworkdir = \".\"\nport = 18320\n\n[[services]]\nid = \"local-llm\"\nlabel = \"Ollama 本地模型\"\nprovider = \"ollama\"\nworkdir = \".\"\nmodels = [\"qwen2.5:7b-instruct-q4_K_M\"]\noptional = true\n"
+                .to_string()
+        }
+        ProjectProfile::Monorepo => {
+            "schema_version = \"1.0\"\nprofile = \"monorepo\"\n\n[[services]]\nid = \"web\"\nlabel = \"前端应用 (Web)\"\nprovider = \"mise\"\nworkdir = \".\"\nport = 18330\n\n[[services]]\nid = \"api\"\nlabel = \"核心 API 服务\"\nprovider = \"uv\"\nworkdir = \".\"\nport = 18331\n\n[[services]]\nid = \"db\"\nlabel = \"Podman 数据库容器\"\nprovider = \"podman-compose\"\nworkdir = \".\"\nport = 18332\noptional = true\n"
+                .to_string()
+        }
+        ProjectProfile::App => {
+            "schema_version = \"1.0\"\nprofile = \"app\"\n\n[[services]]\nid = \"app\"\nlabel = \"Flutter 客户端引擎\"\nprovider = \"flutter\"\nworkdir = \".\"\n\n[[services]]\nid = \"android\"\nlabel = \"Android Gradle / ADB\"\nprovider = \"gradle-android\"\nworkdir = \".\"\noptional = true\n"
+                .to_string()
+        }
+        ProjectProfile::Hardware => {
+            "schema_version = \"1.0\"\nprofile = \"hardware\"\n\n[[services]]\nid = \"firmware\"\nlabel = \"PlatformIO 固件引擎\"\nprovider = \"platformio\"\nworkdir = \".\"\n\n[[services]]\nid = \"arduino\"\nlabel = \"Arduino CLI 工具链\"\nprovider = \"arduino-cli\"\nworkdir = \".\"\noptional = true\n"
+                .to_string()
+        }
+    }
+}
+
+/// Render sensible default `run.json` for a given `ProjectProfile`.
+pub fn render_default_run_json(profile: wpmmcc_protocol::ProjectProfile) -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "schema_version": "1.0",
+        "targets": [
+            {
+                "id": "smoke_demo",
+                "label": format!("{} 示例自检任务", profile.as_str()),
+                "description": "无需输入参数即可直接验证环境执行能力",
+                "command": "echo wpmmcc-dev smoke check ok",
+                "inputs": [],
+                "smoke_command": "echo ok"
+            }
+        ]
+    }))
+    .unwrap()
+        + "\n"
+}
+
 /// Return true if a relative POSIX workspace path should be excluded from snapshots and templates.
 pub fn is_workspace_excluded(rel_posix: &str) -> bool {
     let norm = rel_posix.trim_start_matches("./");
@@ -578,6 +741,8 @@ mod tests {
             updated_by: "agent".to_string(),
             updated_at: Utc::now().to_rfc3339(),
             checklist: vec![],
+            claimed_by: None,
+            revision: 1,
         };
         atomic_write_json(&proj_dir.join("board/TASK-101.json"), &card).unwrap();
 
@@ -588,6 +753,11 @@ mod tests {
             description: "顶部导航折行".to_string(),
             fix_summary_plain: None,
             claimed_by: None,
+            claimed_at: None,
+            target_id: None,
+            page_url: None,
+            expected_behavior: None,
+            repro_steps: None,
             created_at: Utc::now().to_rfc3339(),
             updated_at: Utc::now().to_rfc3339(),
         };

@@ -16,6 +16,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 regex = { workspace = true }
 sha2 = { workspace = true }
+ring = { workspace = true }
+base64 = { workspace = true }
+dirs = { workspace = true }
 chrono = { workspace = true }
 reqwest = { workspace = true }
 russh = { workspace = true }

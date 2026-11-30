@@ -816,10 +816,39 @@ pub fn render_podman_registries_conf(manifest: &MirrorsManifest) -> String {
     out
 }
 
-/// Ensure `<runtimes_dir>/containers/registries.conf` exists for `"cn"` / `"china_mainland"` / `"auto"` presets.
+fn host_indicates_china_mainland_from(
+    lang: Option<&str>,
+    lc_all: Option<&str>,
+    tz: Option<&str>,
+) -> bool {
+    let is_zh_cn = |v: Option<&str>| {
+        v.map(str::trim)
+            .is_some_and(|s| s.to_ascii_lowercase().starts_with("zh_cn"))
+    };
+    let is_shanghai = tz
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("Asia/Shanghai"));
+    is_zh_cn(lang) || is_zh_cn(lc_all) || is_shanghai
+}
+
+fn host_indicates_china_mainland() -> bool {
+    host_indicates_china_mainland_from(
+        std::env::var("LANG").ok().as_deref(),
+        std::env::var("LC_ALL").ok().as_deref(),
+        std::env::var("TZ").ok().as_deref(),
+    )
+}
+
+/// Ensure `<runtimes_dir>/containers/registries.conf` exists for `"cn"` / `"china_mainland"`,
+/// or `"auto"` only when host locale/timezone indicates China mainland (`zh_CN` or `Asia/Shanghai`).
 pub fn ensure_podman_registries_conf(runtimes_dir: &Path, region_preset: &str) -> Option<PathBuf> {
     let preset = region_preset.trim().to_ascii_lowercase();
-    if !matches!(preset.as_str(), "cn" | "china_mainland" | "auto") {
+    let use_cn = match preset.as_str() {
+        "cn" | "china_mainland" => true,
+        "auto" => host_indicates_china_mainland(),
+        _ => false,
+    };
+    if !use_cn {
         return None;
     }
 
@@ -1131,6 +1160,64 @@ fn utc_now_rfc3339() -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
+struct InstallLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for InstallLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+async fn acquire_install_lock(
+    lock_path: &Path,
+    stale_after: Duration,
+    wait_timeout: Duration,
+) -> Result<InstallLockGuard, RuntimeError> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let deadline = Instant::now() + wait_timeout;
+    let mut backoff_ms = 25u64;
+
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(mut f) => {
+                let _ = write!(f, "pid={}\nts={}\n", std::process::id(), utc_now_rfc3339());
+                let _ = f.sync_all();
+                return Ok(InstallLockGuard {
+                    path: lock_path.to_path_buf(),
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::metadata(lock_path)
+                    && let Ok(modified) = meta.modified()
+                    && let Ok(age) = modified.elapsed()
+                    && age >= stale_after
+                {
+                    let _ = fs::remove_file(lock_path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err(RuntimeError::Manifest(format!(
+                        "等待运行时安装锁超时（{}），请确认无其他安装进程占用",
+                        lock_path.display()
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(200);
+            }
+            Err(e) => return Err(RuntimeError::Io(e)),
+        }
+    }
+}
+
 /// Install or import an isolated managed runtime into `<runtimes_dir>/<tool>/<version>/` and `<bin_dir>/`.
 #[allow(clippy::too_many_arguments)]
 pub async fn install_managed_runtime(
@@ -1162,6 +1249,10 @@ pub async fn install_managed_runtime(
             entry.tool_id, entry.official
         )));
     }
+
+    let lock_path = runtimes_dir.join(&entry.tool_id).join(".install.lock");
+    let _install_lock =
+        acquire_install_lock(&lock_path, Duration::from_secs(120), Duration::from_secs(30)).await?;
 
     let platform_asset = entry.current_platform_asset().cloned();
     let exe = platform_asset
@@ -2804,12 +2895,23 @@ mod tests {
         assert_eq!(conf_pb, runtimes_dir.join("containers/registries.conf"));
         assert_eq!(fs::read_to_string(&conf_pb).unwrap(), conf);
 
-        // "auto" preset also sets CONTAINERS_REGISTRIES_CONF
-        let env_auto = build_scoped_env(&runtimes_dir, &bin_dir, "auto");
-        assert_eq!(
-            env_auto.get("CONTAINERS_REGISTRIES_CONF"),
-            Some(conf_path)
-        );
+        // "auto" preset only sets CONTAINERS_REGISTRIES_CONF when host locale/TZ indicates CN
+        let auto_dir = temp_dir("registries-auto");
+        let env_auto = build_scoped_env(&auto_dir.join("runtimes"), &auto_dir.join("bin"), "auto");
+        if host_indicates_china_mainland() {
+            assert!(env_auto.contains_key("CONTAINERS_REGISTRIES_CONF"));
+        } else {
+            assert!(!env_auto.contains_key("CONTAINERS_REGISTRIES_CONF"));
+            assert!(!auto_dir.join("runtimes/containers/registries.conf").exists());
+        }
+
+        // Verify E3 locale/timezone CN detection rules explicitly
+        assert!(host_indicates_china_mainland_from(Some("zh_CN.UTF-8"), None, None));
+        assert!(host_indicates_china_mainland_from(None, Some("zh_CN.GBK"), None));
+        assert!(host_indicates_china_mainland_from(Some("en_US.UTF-8"), None, Some("Asia/Shanghai")));
+        assert!(!host_indicates_china_mainland_from(Some("en_US.UTF-8"), None, Some("UTC")));
+        assert!(!host_indicates_china_mainland_from(Some("zh_TW.UTF-8"), None, Some("Asia/Taipei")));
+        assert!(!host_indicates_china_mainland_from(None, None, None));
 
         // "global" preset does NOT set CONTAINERS_REGISTRIES_CONF
         let global_dir = temp_dir("registries-global");
@@ -2818,6 +2920,7 @@ mod tests {
         assert!(!global_dir.join("runtimes/containers/registries.conf").exists());
 
         let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(auto_dir);
         let _ = fs::remove_dir_all(global_dir);
     }
 
@@ -2954,6 +3057,134 @@ mod tests {
             let restored_mode = fs::metadata(&target_bin).unwrap().permissions().mode();
             assert_ne!(restored_mode & 0o111, 0, "executable permission bits must be restored");
         }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn e4_install_lock_serializes_concurrent_installs_and_recovers_stale_locks() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = temp_dir("e4-lock");
+        let runtimes_dir = dir.join("runtimes");
+        let bin_dir = dir.join("bin");
+        let exe = exe_name("uv");
+
+        let payload = b"#!/bin/sh\necho locked-uv\n";
+        let tgz_path = dir.join("uv-lock.tar.gz");
+        {
+            let enc = GzEncoder::new(File::create(&tgz_path).unwrap(), Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, &exe, &payload[..]).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let tgz_bytes = fs::read(&tgz_path).unwrap();
+        let tgz_sha = sha256_file(&tgz_path).unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let data_srv = tgz_bytes.clone();
+        let app = Router::new().route(
+            "/uv.tar.gz",
+            get(move || {
+                let c = hits_srv.clone();
+                let d = data_srv.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    d
+                }
+            }),
+        );
+        let base = spawn_test_server(app).await;
+
+        let plat = current_platform_key();
+        let manifest_path = dir.join("mirrors-lock.json");
+        fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "schema_version": "1.1",
+                "layers": { "binaries": {}, "package_managers": {} },
+                "catalog": [{
+                    "tool_id": "uv",
+                    "display_name": "uv",
+                    "version": "0.6.3",
+                    "binary_name": "uv",
+                    "archive_format": "tar.gz",
+                    "install_strategy": "managed_archive",
+                    "install_kind": "managed_archive",
+                    "official": format!("{base}/uv.tar.gz"),
+                    "cn_mirror": format!("{base}/uv.tar.gz"),
+                    "platforms": {
+                        plat: {
+                            "url": format!("{base}/uv.tar.gz"),
+                            "archive_format": "tar.gz",
+                            "sha256": tgz_sha,
+                            "executable": exe.clone()
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1. Concurrent installs serialize via `.install.lock`: 1 downloads, 1 reuses cache!
+        let (r1, r2) = tokio::join!(
+            install_managed_runtime(
+                "uv",
+                &runtimes_dir,
+                &bin_dir,
+                "auto",
+                None,
+                None,
+                None,
+                Some(&manifest_path)
+            ),
+            install_managed_runtime(
+                "uv",
+                &runtimes_dir,
+                &bin_dir,
+                "auto",
+                None,
+                None,
+                None,
+                Some(&manifest_path)
+            )
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "concurrent installs must serialize so only one downloads"
+        );
+        assert!(
+            r1.reused_existing ^ r2.reused_existing,
+            "one install should download and the second should reuse cache: r1={r1:?}, r2={r2:?}"
+        );
+        let lock_file = runtimes_dir.join("uv").join(".install.lock");
+        assert!(!lock_file.exists(), "lock file must be cleaned up on drop");
+
+        // 2. Stale lock recovery when lock age exceeds stale_after
+        fs::write(&lock_file, "pid=999999\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        {
+            let _guard = acquire_install_lock(
+                &lock_file,
+                Duration::from_millis(10),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            assert!(lock_file.is_file());
+        }
+        assert!(!lock_file.exists(), "RAII guard must remove lock file on drop");
 
         let _ = fs::remove_dir_all(dir);
     }

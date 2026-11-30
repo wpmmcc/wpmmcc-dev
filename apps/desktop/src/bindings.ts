@@ -15,9 +15,9 @@ export const commands = {
 	startPreviewProxy: (upstreamUrl: string, options?: InvokeOptions) => __TAURI_INVOKE<PreviewProxyInfo_Serialize>("start_preview_proxy", { upstreamUrl }, options),
 	stopPreviewProxy: (options?: InvokeOptions) => __TAURI_INVOKE<PreviewProxyInfo_Serialize>("stop_preview_proxy", undefined, options),
 	getPreviewTelemetry: (options?: InvokeOptions) => __TAURI_INVOKE<PreviewTelemetryEvent_Serialize[]>("get_preview_telemetry", undefined, options),
-	startServicePreviewProxy: (serviceId: string, upstreamUrl: string, options?: InvokeOptions) => __TAURI_INVOKE<PreviewProxyInfo_Serialize>("start_service_preview_proxy", { serviceId, upstreamUrl }, options),
-	stopServicePreviewProxy: (serviceId: string, options?: InvokeOptions) => __TAURI_INVOKE<PreviewProxyInfo_Serialize>("stop_service_preview_proxy", { serviceId }, options),
-	getServicePreviewTelemetry: (serviceId: string, options?: InvokeOptions) => __TAURI_INVOKE<PreviewTelemetryEvent_Serialize[]>("get_service_preview_telemetry", { serviceId }, options),
+	startServicePreviewProxy: (serviceId: string, upstreamUrl: string, projectDir: string | null, options?: InvokeOptions) => __TAURI_INVOKE<PreviewProxyInfo_Serialize>("start_service_preview_proxy", { serviceId, upstreamUrl, projectDir }, options),
+	stopServicePreviewProxy: (serviceId: string, projectDir: string | null, options?: InvokeOptions) => __TAURI_INVOKE<PreviewProxyInfo_Serialize>("stop_service_preview_proxy", { serviceId, projectDir }, options),
+	getServicePreviewTelemetry: (serviceId: string, projectDir: string | null, options?: InvokeOptions) => __TAURI_INVOKE<PreviewTelemetryEvent_Serialize[]>("get_service_preview_telemetry", { serviceId, projectDir }, options),
 	watchProject: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("watch_project", { projectDir }, options),
 	checkDesktopUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckDto_Serialize>("check_desktop_update", undefined, options),
 	installDesktopUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateInstallDto_Serialize>("install_desktop_update", undefined, options),
@@ -75,6 +75,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	dir: string,
 	name: string,
 	profile: ProjectProfile,
+	overwrite?: boolean,
 } } | { command: "brief_get"; params: {
 	include_standards: boolean,
 	include_open_issues: boolean,
@@ -98,8 +99,11 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	title: string,
 	column: BoardColumn,
 	note?: string | null,
+	expected_revision?: number | null,
+	claimed_by?: string | null,
 } } | { command: "board_complete"; params: {
 	card_id: string,
+	force?: boolean,
 } } | { command: "test_submit"; params: {
 	card_id: string,
 	summary_plain: string,
@@ -112,10 +116,15 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "issue_create"; params: {
 	title: string,
 	description: string,
+	target_id?: string | null,
+	page_url?: string | null,
+	expected_behavior?: string | null,
+	repro_steps?: string | null,
 } } | { command: "issue_resolve"; params: {
 	issue_id: string,
 	fix_summary_plain: string,
 	knowledge_note?: string | null,
+	agent_id?: string | null,
 } } | { command: "issue_verify"; params: {
 	issue_id: string,
 	approved: boolean,
@@ -165,6 +174,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	template_path: string,
 	dest_dir: string,
 	project_name: string,
+	overwrite?: boolean,
 } } | { command: "template_upgrade"; params: {
 	template_path: string,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
@@ -200,6 +210,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	template_id: string,
 	dest_dir: string,
 	project_name: string,
+	overwrite?: boolean,
 } } | { command: "diagnostics_export"; params: {
 	output_path: string,
 } } | { command: "registry_refresh"; params: {
@@ -230,6 +241,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	template_id: string,
 	dest_dir: string,
 	project_name: string,
+	overwrite?: boolean,
 } } | { command: "cloud_shared_projects_list" } | { command: "p2p_net_push"; params: {
 	shared_project_id: string,
 	relay_url: string,
@@ -272,6 +284,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	dir: string,
 	name: string,
 	profile: ProjectProfile,
+	overwrite: boolean,
 } } | { command: "brief_get"; params: {
 	include_standards: boolean,
 	include_open_issues: boolean,
@@ -295,8 +308,11 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	title: string,
 	column: BoardColumn,
 	note: string | null,
+	expected_revision: number | null,
+	claimed_by: string | null,
 } } | { command: "board_complete"; params: {
 	card_id: string,
+	force: boolean,
 } } | { command: "test_submit"; params: {
 	card_id: string,
 	summary_plain: string,
@@ -309,10 +325,15 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "issue_create"; params: {
 	title: string,
 	description: string,
+	target_id: string | null,
+	page_url: string | null,
+	expected_behavior: string | null,
+	repro_steps: string | null,
 } } | { command: "issue_resolve"; params: {
 	issue_id: string,
 	fix_summary_plain: string,
 	knowledge_note: string | null,
+	agent_id: string | null,
 } } | { command: "issue_verify"; params: {
 	issue_id: string,
 	approved: boolean,
@@ -362,6 +383,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	template_path: string,
 	dest_dir: string,
 	project_name: string,
+	overwrite: boolean,
 } } | { command: "template_upgrade"; params: {
 	template_path: string,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
@@ -397,6 +419,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	template_id: string,
 	dest_dir: string,
 	project_name: string,
+	overwrite: boolean,
 } } | { command: "diagnostics_export"; params: {
 	output_path: string,
 } } | { command: "registry_refresh"; params: {
@@ -427,6 +450,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	template_id: string,
 	dest_dir: string,
 	project_name: string,
+	overwrite: boolean,
 } } | { command: "cloud_shared_projects_list" } | { command: "p2p_net_push"; params: {
 	shared_project_id: string,
 	relay_url: string,

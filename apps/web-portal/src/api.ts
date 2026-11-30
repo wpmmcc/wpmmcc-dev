@@ -1112,6 +1112,20 @@ export async function exportAccountData(
   });
 }
 
+/**
+ * S4: Race-guard predicate ensuring an async account-scoped request (such as
+ * GDPR account export) only updates UI state if the active session token and
+ * monotonic request sequence still match the values captured on dispatch.
+ */
+export function isCurrentAccountRequest(
+  activeToken: string | null,
+  reqToken: string | null,
+  currentSeq: number,
+  reqSeq: number
+): boolean {
+  return Boolean(reqToken) && activeToken === reqToken && currentSeq === reqSeq;
+}
+
 export async function deleteUserAccount(
   apiBase: string,
   token: string,

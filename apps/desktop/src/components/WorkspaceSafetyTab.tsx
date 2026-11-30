@@ -50,8 +50,45 @@ interface PendingL3Action {
   title: string;
   description: string;
   targetSummary?: string;
+  confirmLabel?: string;
   danger?: boolean;
   onConfirm: () => Promise<void>;
+}
+
+function isNonEmptyDirError(err?: { message?: string } | null): boolean {
+  const msg = err?.message ?? "";
+  return (
+    msg.includes("目标目录非空") ||
+    msg.includes("目标目录已存在项目或文件") ||
+    msg.includes("--overwrite") ||
+    msg.includes("确认备份") ||
+    msg.toLowerCase().includes("not empty")
+  );
+}
+
+function signatureTrustBadge(level?: string): { label: string; className: string } {
+  switch (level) {
+    case "official_verified":
+      return {
+        label: "官方签名已验证",
+        className: "border border-emerald-200 bg-emerald-100 text-emerald-800",
+      };
+    case "third_party_signed":
+      return {
+        label: "第三方自签名（请核实作者来源）",
+        className: "border border-amber-200 bg-amber-100 text-amber-900",
+      };
+    case "tampered":
+      return {
+        label: "签名校验失败（疑似篡改）",
+        className: "border border-rose-300 bg-rose-100 text-rose-800",
+      };
+    default:
+      return {
+        label: "未签名本地包（无作者签名，仅导入可信来源）",
+        className: "border border-amber-300 bg-amber-50 text-rose-900",
+      };
+  }
 }
 
 interface IssuedL3TicketView {
@@ -208,6 +245,14 @@ export default function WorkspaceSafetyTab({
   };
 
   useEffect(() => {
+    setCheckpoints([]);
+    setSecretKeys([]);
+    setCpFeedback(null);
+    setSecretFeedback(null);
+    setTplUpgrade(null);
+  }, [projectDir]);
+
+  useEffect(() => {
     void loadSafetyData();
     void loadPendingCliL3();
   }, [projectDir, envProfile, refreshToken]);
@@ -272,30 +317,60 @@ export default function WorkspaceSafetyTab({
   };
 
   const runL3Confirmed = async () => {
-    if (!pendingL3) return;
+    const current = pendingL3;
+    if (!current) return;
     setL3Busy(true);
     try {
-      await pendingL3.onConfirm();
+      await current.onConfirm();
     } finally {
       setL3Busy(false);
-      setPendingL3(null);
+      setPendingL3((prev) => (prev === current ? null : prev));
     }
   };
 
   const handleUseOfficialTemplate = async (templateId: string) => {
     const target = joinOsPath(officialDestDir.trim(), templateId);
+    const projName = officialProjName.trim() || templateId;
     const res = await dispatch(null, {
       command: "template_instantiate_official",
       params: {
         template_id: templateId,
         dest_dir: target,
-        project_name: officialProjName.trim() || templateId,
+        project_name: projName,
+        overwrite: false,
       },
     });
     if (res.ok) {
       setTplFeedback(`已从官方免费模板创建项目至：${target}`);
       onSelectProjectDir(target);
       onProjectsChanged();
+    } else if (isNonEmptyDirError(res.error)) {
+      setPendingL3({
+        title: "目标目录已有文件，是否先备份再覆盖？",
+        description:
+          "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动保存保护快照再套用官方模板。",
+        targetSummary: `${templateId} -> ${target}`,
+        confirmLabel: "确认执行备份并覆盖 (L3)",
+        danger: true,
+        onConfirm: async () => {
+          const retry = await dispatch(null, {
+            command: "template_instantiate_official",
+            params: {
+              template_id: templateId,
+              dest_dir: target,
+              project_name: projName,
+              overwrite: true,
+            },
+          });
+          if (retry.ok) {
+            setTplFeedback(`已自动备份并从官方免费模板覆盖创建项目至：${target}`);
+            onSelectProjectDir(target);
+            onProjectsChanged();
+          } else {
+            setTplFeedback(`覆盖创建失败：${retry.error?.message ?? ""}`);
+          }
+        },
+      });
     } else {
       setTplFeedback(`实例化官方模板失败：${res.error?.message ?? ""}`);
     }
@@ -394,6 +469,7 @@ export default function WorkspaceSafetyTab({
   const handleImportTemplate = () => {
     const tplPath = templateFile.trim();
     const dest = importDestDir.trim();
+    const projName = importProjName.trim();
     setPendingL3({
       title: "确认从 .tplpkg 安全导入新项目",
       description:
@@ -405,13 +481,41 @@ export default function WorkspaceSafetyTab({
           params: {
             template_path: tplPath,
             dest_dir: dest,
-            project_name: importProjName.trim(),
+            project_name: projName,
+            overwrite: false,
           },
         });
         if (res.ok) {
           setTplFeedback(`已通过 L3 安全确认并导入项目至：${dest}`);
           onSelectProjectDir(dest);
           onProjectsChanged();
+        } else if (isNonEmptyDirError(res.error)) {
+          setPendingL3({
+            title: "目标目录已有文件，是否先备份再覆盖？",
+            description:
+              "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再导入该本地模板。",
+            targetSummary: `${tplPath} -> ${dest}`,
+            confirmLabel: "确认执行备份并覆盖 (L3)",
+            danger: true,
+            onConfirm: async () => {
+              const retry = await dispatch(null, {
+                command: "template_import",
+                params: {
+                  template_path: tplPath,
+                  dest_dir: dest,
+                  project_name: projName,
+                  overwrite: true,
+                },
+              });
+              if (retry.ok) {
+                setTplFeedback(`已自动备份并安全导入项目至：${dest}`);
+                onSelectProjectDir(dest);
+                onProjectsChanged();
+              } else {
+                setTplFeedback(`覆盖导入失败：${retry.error?.message ?? ""}`);
+              }
+            },
+          });
         } else {
           setTplFeedback(`导入失败：${res.error?.message ?? ""}`);
         }
@@ -482,12 +586,41 @@ export default function WorkspaceSafetyTab({
             template_id: tpl.id,
             dest_dir: dest,
             project_name: projName,
+            overwrite: false,
           },
         });
         if (res.ok) {
           setCloudMsg(`云端模板安装成功：${dest}`);
           onSelectProjectDir(dest);
           onProjectsChanged();
+        } else if (isNonEmptyDirError(res.error)) {
+          setPendingL3({
+            title: "目标目录已有文件，是否先备份再覆盖？",
+            description:
+              "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再安装云端模板。",
+            targetSummary: `${tpl.id} -> ${dest}`,
+            confirmLabel: "确认执行备份并覆盖 (L3)",
+            danger: true,
+            onConfirm: async () => {
+              const retry = await dispatch(null, {
+                command: "cloud_template_install",
+                params: {
+                  api_base_url: cloudApiUrl.trim() || null,
+                  template_id: tpl.id,
+                  dest_dir: dest,
+                  project_name: projName,
+                  overwrite: true,
+                },
+              });
+              if (retry.ok) {
+                setCloudMsg(`已自动备份并安装云端模板至：${dest}`);
+                onSelectProjectDir(dest);
+                onProjectsChanged();
+              } else {
+                setCloudMsg(`覆盖安装失败：${retry.error?.message ?? ""}`);
+              }
+            },
+          });
         } else {
           setCloudMsg(`安装失败：${res.error?.message ?? ""}`);
         }
@@ -1014,31 +1147,39 @@ export default function WorkspaceSafetyTab({
           <div className="rounded-lg bg-slate-100 p-2.5 text-xs text-slate-800">{tplFeedback}</div>
         )}
 
-        {tplPreview && (
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
-            <div className="flex items-center gap-2 font-semibold">
-              <ShieldAlert className="h-4 w-4 text-emerald-600" />
-              预检：{tplPreview.manifest.name} v{tplPreview.manifest.version} · 共{" "}
-              {tplPreview.file_count} 文件 ·{" "}
-              {tplPreview.safe_to_import ? "安全校验通过" : "发现高危拦截项"}
+        {tplPreview && (() => {
+          const trust = signatureTrustBadge(tplPreview.signature_trust_level);
+          return (
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
+              <div className="flex flex-wrap items-center gap-2 font-semibold">
+                <ShieldAlert className="h-4 w-4 text-emerald-600" />
+                <span>
+                  预检：{tplPreview.manifest.name} v{tplPreview.manifest.version} · 共{" "}
+                  {tplPreview.file_count} 文件 ·{" "}
+                  {tplPreview.safe_to_import ? "安全校验通过" : "发现高危拦截项"}
+                </span>
+                <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${trust.className}`}>
+                  {trust.label}
+                </span>
+              </div>
+              {tplPreview.safety_warnings.length > 0 && (
+                <ul className="mt-1.5 list-disc pl-5 text-amber-800">
+                  {tplPreview.safety_warnings.map((w, i) => (
+                    <li key={i}>{w}</li>
+                  ))}
+                </ul>
+              )}
             </div>
-            {tplPreview.safety_warnings.length > 0 && (
-              <ul className="mt-1.5 list-disc pl-5 text-amber-800">
-                {tplPreview.safety_warnings.map((w, i) => (
-                  <li key={i}>{w}</li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
+          );
+        })()}
 
         {tplUpgrade && (
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-950">
+          <div className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-950">
             <div>
               已从 v{tplUpgrade.from_version} 升级到 v{tplUpgrade.to_version} · 保护快照{" "}
               <code>{tplUpgrade.safety_checkpoint_id}</code>
             </div>
-            <div className="mt-1">
+            <div>
               更新受控文件 ({tplUpgrade.updated_files.length}):{" "}
               {tplUpgrade.updated_files.join(", ") || "无"}
             </div>
@@ -1046,6 +1187,31 @@ export default function WorkspaceSafetyTab({
               完整保留业务文件 ({tplUpgrade.preserved_user_files.length}):{" "}
               {tplUpgrade.preserved_user_files.slice(0, 8).join(", ")}
             </div>
+            {tplUpgrade.conflict_warnings.length > 0 && (
+              <div className="space-y-1.5 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-amber-950">
+                <div className="font-semibold text-amber-900">
+                  升级差异与人工留意提醒 ({tplUpgrade.conflict_warnings.length})
+                </div>
+                <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
+                  {tplUpgrade.conflict_warnings.map((warn, idx) => (
+                    <li key={idx}>{warn}</li>
+                  ))}
+                </ul>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] font-medium text-amber-900">
+                  <span>
+                    如需回退，点击下方「恢复 (L3)」即可一键回到升级前状态（保护快照{" "}
+                    <code>{tplUpgrade.safety_checkpoint_id}</code>）。
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleRestoreCheckpoint(tplUpgrade.safety_checkpoint_id)}
+                    className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-700"
+                  >
+                    <RotateCcw className="h-3 w-3" /> 立即还原升级前快照
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -1129,6 +1295,7 @@ export default function WorkspaceSafetyTab({
         title={pendingL3?.title ?? ""}
         description={pendingL3?.description ?? ""}
         targetSummary={pendingL3?.targetSummary}
+        confirmLabel={pendingL3?.confirmLabel}
         danger={pendingL3?.danger}
         busy={l3Busy}
         onCancel={() => setPendingL3(null)}

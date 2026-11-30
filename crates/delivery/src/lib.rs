@@ -2,7 +2,7 @@
 
 pub mod deploy_trigger;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -24,12 +24,27 @@ const SKIP_DIRS: &[&str] = &[
     "__pycache__",
     "releases",
     "dist",
+    "issues",
+    "board",
+    "decisions",
+    "knowledge",
+    "specs",
+    "changes",
+    ".agents",
+];
+
+const SKIP_APP_FILES: &[&str] = &[
+    "wpmmcc.json",
+    ".template-lock.json",
+    ".syncignore",
+    "AGENTS.md",
 ];
 
 /// Run the 5 offline safety checks before producing a production delivery bundle.
 pub fn run_release_preflight(project_root: &Path) -> ReleasePreflightReport {
     let mut findings = Vec::new();
     scan_dir(project_root, project_root, &mut findings);
+    scan_open_issues_and_board(project_root, &mut findings);
 
     if !project_root.join(".env.prod.example").is_file() {
         findings.push(PreflightFinding {
@@ -99,11 +114,22 @@ pub fn prepare_release_bundle(
         ));
     }
 
-    let plan = detect_deployment_plan(project_root, project)?;
+    let plan = detect_deployment_plan(project_root, project, clean_ver)?;
     let env_vars = scan_required_env_vars(project_root);
 
     let release_dir = project_root.join("releases").join(format!("v{clean_ver}"));
+    let prior_archive = project_root
+        .join("releases")
+        .join(format!("{}-v{clean_ver}-delivery.tar.gz", project.slug));
     if release_dir.exists() {
+        if prior_archive.is_file() {
+            backup_prior_exported_release_metadata(
+                project_root,
+                &release_dir,
+                &prior_archive,
+                clean_ver,
+            )?;
+        }
         let _ = fs::remove_dir_all(&release_dir);
     }
     let deploy_dir = release_dir.join("deploy");
@@ -123,8 +149,9 @@ pub fn prepare_release_bundle(
 
     let env_example_src = project_root.join(".env.prod.example");
     if env_example_src.is_file() {
-        fs::copy(&env_example_src, release_dir.join(".env.prod.example"))
-            .map_err(|e| e.to_string())?;
+        let existing_env = fs::read_to_string(&env_example_src).map_err(|e| e.to_string())?;
+        let merged_env = merge_env_prod_example(&existing_env, &env_vars);
+        fs::write(release_dir.join(".env.prod.example"), merged_env).map_err(|e| e.to_string())?;
     } else {
         let env_example = render_env_prod_example(&env_vars);
         fs::write(release_dir.join(".env.prod.example"), env_example)
@@ -134,6 +161,9 @@ pub fn prepare_release_bundle(
     if let Some(ref dockerfile) = plan.dockerfile {
         fs::write(deploy_dir.join("Dockerfile"), dockerfile).map_err(|e| e.to_string())?;
     }
+    for (filename, content) in &plan.extra_deploy_files {
+        fs::write(deploy_dir.join(filename), content).map_err(|e| e.to_string())?;
+    }
     fs::write(deploy_dir.join("docker-compose.prod.yml"), &plan.compose_prod)
         .map_err(|e| e.to_string())?;
 
@@ -142,7 +172,7 @@ pub fn prepare_release_bundle(
         fs::copy(&caddy_src, deploy_dir.join("Caddyfile")).map_err(|e| e.to_string())?;
     }
 
-    let deploy_md = render_deploy_md(project, clean_ver);
+    let deploy_md = render_deploy_md(project, clean_ver, plan.health_check_path);
     fs::write(release_dir.join("DEPLOY.md"), deploy_md).map_err(|e| e.to_string())?;
 
     let required_env_json: Vec<serde_json::Value> = env_vars
@@ -333,6 +363,128 @@ fn scan_dir(root: &Path, dir: &Path, findings: &mut Vec<PreflightFinding>) {
     }
 }
 
+fn scan_open_issues_and_board(project_root: &Path, findings: &mut Vec<PreflightFinding>) {
+    let issues_dir = project_root.join("issues");
+    if issues_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&issues_dir)
+    {
+        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let status = val
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("open");
+            if !status.eq_ignore_ascii_case("closed") {
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("issue.json");
+                let issue_id = val
+                    .get("issue_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(fname);
+                let title = val
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("未命名问题");
+                findings.push(PreflightFinding {
+                    severity: "warning".to_string(),
+                    rule: "OPEN_ISSUES_REMAINING".to_string(),
+                    file: format!("issues/{fname}"),
+                    line: None,
+                    message: format!("仍有未关闭问题 {issue_id}（{status}）：{title}，建议发版前确认验收。"),
+                });
+            }
+        }
+    }
+
+    let board_dir = project_root.join("board");
+    if board_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&board_dir)
+    {
+        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let column = val
+                .get("column")
+                .and_then(|v| v.as_str())
+                .unwrap_or("todo");
+            if !column.eq_ignore_ascii_case("done") {
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("card.json");
+                let card_id = val
+                    .get("card_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(fname);
+                let title = val
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("未命名卡片");
+                findings.push(PreflightFinding {
+                    severity: "warning".to_string(),
+                    rule: "UNVERIFIED_BOARD_CARDS".to_string(),
+                    file: format!("board/{fname}"),
+                    line: None,
+                    message: format!("看板任务 {card_id} 尚未完成验收（当前列：{column}）：{title}。"),
+                });
+            }
+        }
+    }
+}
+
+fn backup_prior_exported_release_metadata(
+    project_root: &Path,
+    release_dir: &Path,
+    prior_archive: &Path,
+    clean_ver: &str,
+) -> Result<(), String> {
+    let artifacts_dir = project_root.join(".wpmmcc-dev/artifacts");
+    fs::create_dir_all(&artifacts_dir).map_err(|e| e.to_string())?;
+
+    let prior_manifest: Option<serde_json::Value> =
+        fs::read_to_string(release_dir.join("release-manifest.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok());
+    let archive_bytes = fs::read(prior_archive).ok();
+    let archive_size = archive_bytes.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+    let archive_sha256 = archive_bytes.as_deref().map(sha256_hex);
+
+    let ts = Utc::now().format("%Y%m%d%H%M%S%3f");
+    let backup_path = artifacts_dir.join(format!("release-v{clean_ver}-{ts}-backup.json"));
+    let record = serde_json::json!({
+        "schema_version": "1.0",
+        "version": clean_ver,
+        "backed_up_at": Utc::now().to_rfc3339(),
+        "prior_archive_name": prior_archive.file_name().and_then(|s| s.to_str()),
+        "prior_archive_bytes": archive_size,
+        "prior_archive_sha256": archive_sha256,
+        "prior_manifest": prior_manifest,
+    });
+    let payload = serde_json::to_string_pretty(&record).map_err(|e| e.to_string())? + "\n";
+    fs::write(backup_path, payload).map_err(|e| e.to_string())
+}
+
 fn copy_clean_app_tree(root: &Path, dir: &Path, out_app: &Path) -> Result<(), String> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(());
@@ -348,7 +500,10 @@ fn copy_clean_app_tree(root: &Path, dir: &Path, out_app: &Path) -> Result<(), St
             fs::create_dir_all(out_app.join(rel)).map_err(|e| e.to_string())?;
             copy_clean_app_tree(root, &path, out_app)?;
         } else {
-            if name == ".env" || (name.starts_with(".env.") && !name.ends_with(".example")) {
+            if SKIP_APP_FILES.contains(&name.as_str())
+                || name == ".env"
+                || (name.starts_with(".env.") && !name.ends_with(".example"))
+            {
                 continue;
             }
             let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
@@ -361,6 +516,7 @@ fn copy_clean_app_tree(root: &Path, dir: &Path, out_app: &Path) -> Result<(), St
 struct DeploymentPlan {
     runtime_kind: &'static str,
     dockerfile: Option<String>,
+    extra_deploy_files: Vec<(&'static str, String)>,
     compose_prod: String,
     health_check_path: &'static str,
     include_dist_dir: bool,
@@ -376,16 +532,19 @@ struct RequiredEnvVar {
 fn detect_deployment_plan(
     project_root: &Path,
     project: &WpmmccProject,
+    clean_ver: &str,
 ) -> Result<DeploymentPlan, String> {
-    // 1. Existing `deploy/docker-compose.yml` -> preserve verbatim.
+    // 1. Existing `deploy/docker-compose.yml` -> adapt project name, env_file, and relative mounts.
     let deploy_compose = project_root.join("deploy/docker-compose.yml");
     if deploy_compose.is_file() {
         let compose_raw = fs::read_to_string(&deploy_compose).map_err(|e| e.to_string())?;
+        let adapted = adapt_deploy_compose_for_prod(&compose_raw, project_root, &project.slug);
         let existing_df = read_existing_dockerfile(project_root);
         return Ok(DeploymentPlan {
             runtime_kind: "existing-compose",
             dockerfile: existing_df,
-            compose_prod: compose_raw,
+            extra_deploy_files: Vec::new(),
+            compose_prod: adapted,
             health_check_path: "/",
             include_dist_dir: false,
         });
@@ -396,11 +555,12 @@ fn detect_deployment_plan(
         let path = project_root.join(candidate);
         if path.is_file() {
             let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let adapted = adapt_root_compose_for_prod(&raw);
+            let adapted = adapt_root_compose_for_prod(&raw, project_root, &project.slug);
             let existing_df = read_existing_dockerfile(project_root);
             return Ok(DeploymentPlan {
                 runtime_kind: "root-compose",
                 dockerfile: existing_df,
+                extra_deploy_files: Vec::new(),
                 compose_prod: adapted,
                 health_check_path: "/",
                 include_dist_dir: false,
@@ -412,6 +572,7 @@ fn detect_deployment_plan(
     if let Some(df) = read_existing_dockerfile(project_root) {
         let compose = render_compose_prod(
             project,
+            clean_ver,
             "../app",
             "../deploy/Dockerfile",
             8080,
@@ -420,6 +581,7 @@ fn detect_deployment_plan(
         return Ok(DeploymentPlan {
             runtime_kind: "custom-dockerfile",
             dockerfile: Some(df),
+            extra_deploy_files: Vec::new(),
             compose_prod: compose,
             health_check_path: "/health",
             include_dist_dir: false,
@@ -436,19 +598,25 @@ fn detect_deployment_plan(
             project_root.join(subdir).join("package.json")
         };
         if pkg_path.is_file() {
-            return Ok(build_node_plan(project, &pkg_path, subdir, &declared_runtimes));
+            return Ok(build_node_plan(
+                project,
+                clean_ver,
+                &pkg_path,
+                subdir,
+                &declared_runtimes,
+            ));
         }
     }
 
     // 5. Python / FastAPI / HTTP service / Script (`pyproject.toml`, `requirements.txt`, or recognized `.py`).
-    if let Some(plan) = detect_python_plan(project_root, project, &declared_runtimes) {
+    if let Some(plan) = detect_python_plan(project_root, project, clean_ver, &declared_runtimes) {
         return Ok(plan);
     }
 
     // 6. Rust binary (`Cargo.toml`).
     let cargo_toml = project_root.join("Cargo.toml");
     if cargo_toml.is_file() {
-        return Ok(build_rust_plan(project, &cargo_toml));
+        return Ok(build_rust_plan(project, clean_ver, &cargo_toml));
     }
 
     // 7. Static HTML / Web (`index.html`, `public/index.html`, `web/index.html`, `dist/index.html`, etc.).
@@ -459,7 +627,7 @@ fn detect_deployment_plan(
             project_root.join(static_sub).join("index.html")
         };
         if index_path.is_file() {
-            return Ok(build_static_nginx_plan(project, static_sub));
+            return Ok(build_static_nginx_plan(project, clean_ver, static_sub));
         }
     }
 
@@ -483,36 +651,162 @@ fn read_existing_dockerfile(project_root: &Path) -> Option<String> {
     None
 }
 
-fn adapt_root_compose_for_prod(raw: &str) -> String {
-    if raw.contains("env_file:") {
-        return raw.replace(".env.prod.example", "../.env");
+fn has_top_level_compose_name(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && line.trim_start().starts_with("name:")
+    })
+}
+
+fn rewrite_compose_volume_line(line: &str, project_root: &Path, src_prefix: &str) -> String {
+    let trimmed = line.trim_start();
+    let indent = &line[..line.len() - trimmed.len()];
+
+    // Short syntax: `- ../path:/container[:mode]` or `- "../path:/container"`
+    if let Some(after_dash) = trimmed.strip_prefix("- ") {
+        let item_ws_stripped = after_dash.trim_start();
+        let dash_pad = &after_dash[..after_dash.len() - item_ws_stripped.len()];
+        let (quote, inner, suffix) = if let Some(rest) = item_ws_stripped.strip_prefix('"')
+            && let Some(end_q) = rest.find('"')
+        {
+            ("\"", &rest[..end_q], &rest[end_q..])
+        } else if let Some(rest) = item_ws_stripped.strip_prefix('\'')
+            && let Some(end_q) = rest.find('\'')
+        {
+            ("'", &rest[..end_q], &rest[end_q..])
+        } else {
+            ("", item_ws_stripped, "")
+        };
+
+        if let Some(after_prefix) = inner.strip_prefix(src_prefix)
+            && let Some((host_subpath, container_rest)) = after_prefix.split_once(':')
+            && should_rewrite_bind_subpath(project_root, host_subpath)
+        {
+            return format!(
+                "{indent}- {dash_pad}{quote}../app/{host_subpath}:{container_rest}{suffix}"
+            );
+        }
     }
-    let mut out = String::with_capacity(raw.len() + 128);
+
+    // Long syntax: `source: ../path`
+    if let Some(after_source) = trimmed.strip_prefix("source:") {
+        let val_ws = after_source.trim_start();
+        let pad = &after_source[..after_source.len() - val_ws.len()];
+        let (quote, inner, suffix) = if let Some(rest) = val_ws.strip_prefix('"')
+            && let Some(end_q) = rest.find('"')
+        {
+            ("\"", &rest[..end_q], &rest[end_q..])
+        } else if let Some(rest) = val_ws.strip_prefix('\'')
+            && let Some(end_q) = rest.find('\'')
+        {
+            ("'", &rest[..end_q], &rest[end_q..])
+        } else {
+            ("", val_ws.trim_end(), "")
+        };
+
+        if let Some(after_prefix) = inner.strip_prefix(src_prefix)
+            && should_rewrite_bind_subpath(project_root, after_prefix)
+        {
+            return format!("{indent}source:{pad}{quote}../app/{after_prefix}{suffix}");
+        }
+    }
+
+    line.to_string()
+}
+
+fn should_rewrite_bind_subpath(project_root: &Path, subpath: &str) -> bool {
+    let clean = subpath.trim();
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.starts_with("app/")
+        || clean == "app"
+        || clean.starts_with("deploy/")
+        || clean == "deploy"
+        || clean.starts_with(".env")
+        || clean.contains("..")
+    {
+        return false;
+    }
+    project_root.join(clean).exists()
+}
+
+fn adapt_compose_for_prod(
+    raw: &str,
+    project_root: &Path,
+    project_slug: &str,
+    volume_src_prefix: &str,
+) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut out = String::with_capacity(raw.len() + 192);
+    if !has_top_level_compose_name(raw) {
+        out.push_str(&format!("name: {project_slug}\n"));
+    }
+
     let mut in_services = false;
-    for line in raw.lines() {
-        out.push_str(line);
+    let mut in_volumes = false;
+    let mut volumes_indent = 0usize;
+
+    for (idx, raw_line) in lines.iter().enumerate() {
+        let mut line = (*raw_line).replace(".env.prod.example", "../.env");
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let trimmed_owned = line.trim().to_string();
+        let trimmed = trimmed_owned.as_str();
+
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if indent == 0 {
+                in_services = trimmed == "services:";
+                in_volumes = false;
+            } else if in_volumes && indent <= volumes_indent {
+                in_volumes = false;
+            }
+        }
+
+        if in_services && in_volumes && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            line = rewrite_compose_volume_line(&line, project_root, volume_src_prefix);
+        }
+
+        out.push_str(&line);
         out.push('\n');
-        let trimmed = line.trim();
-        if trimmed == "services:" {
-            in_services = true;
-            continue;
-        }
-        if in_services && !line.starts_with(' ') && !trimmed.is_empty() && !trimmed.starts_with('#')
-        {
-            in_services = false;
-            continue;
-        }
-        // Inject `env_file: - ../.env` directly under top-level service headers (2-space indented `name:`)
-        if in_services
-            && line.starts_with("  ")
-            && !line.starts_with("   ")
-            && trimmed.ends_with(':')
-            && !trimmed.starts_with('#')
-        {
-            out.push_str("    env_file:\n      - ../.env\n");
+
+        if in_services && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if indent == 4 && trimmed == "volumes:" {
+                in_volumes = true;
+                volumes_indent = indent;
+            } else if indent == 2 && trimmed.ends_with(':') {
+                in_volumes = false;
+                // Check if this service block already defines `env_file:` before next service/section.
+                let mut svc_has_env_file = false;
+                for next_line in &lines[idx + 1..] {
+                    let next_trim = next_line.trim();
+                    if next_trim.is_empty() || next_trim.starts_with('#') {
+                        continue;
+                    }
+                    let next_indent = next_line.len() - next_line.trim_start_matches(' ').len();
+                    if next_indent <= 2 {
+                        break;
+                    }
+                    if next_indent == 4 && next_trim.starts_with("env_file:") {
+                        svc_has_env_file = true;
+                        break;
+                    }
+                }
+                if !svc_has_env_file {
+                    out.push_str("    env_file:\n      - ../.env\n");
+                }
+            }
         }
     }
+
     out
+}
+
+fn adapt_deploy_compose_for_prod(raw: &str, project_root: &Path, project_slug: &str) -> String {
+    adapt_compose_for_prod(raw, project_root, project_slug, "../")
+}
+
+fn adapt_root_compose_for_prod(raw: &str, project_root: &Path, project_slug: &str) -> String {
+    adapt_compose_for_prod(raw, project_root, project_slug, "./")
 }
 
 fn is_safe_runtime_image_version(ver: &str) -> bool {
@@ -622,6 +916,7 @@ fn extract_workspace_runtimes(project_root: &Path) -> BTreeMap<String, String> {
 
 fn build_node_plan(
     project: &WpmmccProject,
+    clean_ver: &str,
     pkg_path: &Path,
     subdir: &str,
     declared_runtimes: &BTreeMap<String, String>,
@@ -658,7 +953,8 @@ fn build_node_plan(
     } else if let Some(main_js) = main_field {
         format!("CMD [\"node\", {main_js:?}]")
     } else if has_preview {
-        "CMD [\"npm\", \"run\", \"preview\", \"--\", \"--host\", \"0.0.0.0\"]".to_string()
+        "CMD [\"npm\", \"run\", \"preview\", \"--\", \"--host\", \"0.0.0.0\", \"--port\", \"8080\"]"
+            .to_string()
     } else {
         "CMD [\"npm\", \"start\"]".to_string()
     };
@@ -672,21 +968,87 @@ fn build_node_plan(
         profile = project.profile.as_str(),
     );
 
-    let healthcheck = r#"["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.APP_PORT || process.env.PORT || '8080') + '/').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))\""]"#;
-    let compose = render_compose_prod(project, "..", "deploy/Dockerfile", 8080, healthcheck);
+    let healthcheck = r#"["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '8080') + '/').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))\""]"#;
+    let compose = render_compose_prod(
+        project,
+        clean_ver,
+        "..",
+        "deploy/Dockerfile",
+        8080,
+        healthcheck,
+    );
 
     DeploymentPlan {
         runtime_kind: "node",
         dockerfile: Some(dockerfile),
+        extra_deploy_files: Vec::new(),
         compose_prod: compose,
         health_check_path: "/",
         include_dist_dir: false,
     }
 }
 
+fn derive_asgi_target(project_root: &Path, found_entry: Option<&str>) -> String {
+    static ASGI_APP_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ASGI_APP_RE.get_or_init(|| {
+        Regex::new(r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*(?:FastAPI|Starlette)\s*\(")
+            .unwrap()
+    });
+
+    let Some(entry) = found_entry else {
+        return "main:app".to_string();
+    };
+    let module_path = entry
+        .trim()
+        .strip_suffix(".py")
+        .unwrap_or(entry.trim())
+        .replace(['/', '\\'], ".");
+    let module_path = if module_path.is_empty() {
+        "main".to_string()
+    } else {
+        module_path
+    };
+    let app_var = fs::read_to_string(project_root.join(entry))
+        .ok()
+        .and_then(|src| re.captures(&src).map(|c| c[1].to_string()))
+        .unwrap_or_else(|| "app".to_string());
+    format!("{module_path}:{app_var}")
+}
+
+fn render_fullstack_nginx_conf() -> String {
+    r#"server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    location = /health {
+        proxy_pass http://api:8080/health;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    location /api/ {
+        proxy_pass http://api:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+"#
+    .to_string()
+}
+
 fn detect_python_plan(
     project_root: &Path,
     project: &WpmmccProject,
+    clean_ver: &str,
     declared_runtimes: &BTreeMap<String, String>,
 ) -> Option<DeploymentPlan> {
     let has_pyproject = project_root.join("pyproject.toml").is_file();
@@ -731,16 +1093,10 @@ fn detect_python_plan(
     };
 
     let (cmd_line, is_http, health_path) = if is_asgi {
-        let asgi_target = match found_entry {
-            Some("app.py") => "app:app",
-            Some("src/main.py") => "src.main:app",
-            Some("src/app.py") => "src.app:app",
-            Some("api/server.py") => "api.server:app",
-            _ => "main:app",
-        };
+        let asgi_target = derive_asgi_target(project_root, found_entry);
         (
             format!(
-                "CMD [\"sh\", \"-c\", \"uvicorn {asgi_target} --host 0.0.0.0 --port ${{APP_PORT:-8080}}\"]"
+                "CMD [\"sh\", \"-c\", \"uvicorn {asgi_target} --host 0.0.0.0 --port ${{PORT:-8080}}\"]"
             ),
             true,
             "/health",
@@ -770,25 +1126,67 @@ fn detect_python_plan(
     );
 
     let healthcheck = if is_http {
-        r#"["CMD-SHELL", "python3 -c \"import os, urllib.request; p = os.environ.get('APP_PORT', os.environ.get('PORT', '8080')); urllib.request.urlopen(f'http://127.0.0.1:{p}/', timeout=3)\""]"#.to_string()
+        if health_path == "/health" {
+            r#"["CMD-SHELL", "python3 -c \"import os, urllib.request; p = os.environ.get('PORT', '8080'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=3)\" || python3 -c \"import os, urllib.request; p = os.environ.get('PORT', '8080'); urllib.request.urlopen(f'http://127.0.0.1:{p}/', timeout=3)\""]"#.to_string()
+        } else {
+            r#"["CMD-SHELL", "python3 -c \"import os, urllib.request; p = os.environ.get('PORT', '8080'); urllib.request.urlopen(f'http://127.0.0.1:{p}/', timeout=3)\""]"#.to_string()
+        }
     } else {
         let entry = found_entry.unwrap_or("main.py");
         format!(
             r#"["CMD-SHELL", "python3 -c \"import pathlib, sys; sys.exit(0 if pathlib.Path('/app/{entry}').is_file() else 1)\""]"#
         )
     };
-    let compose = render_compose_prod(project, "..", "deploy/Dockerfile", 8080, &healthcheck);
+
+    let has_fullstack_web = project_root.join("web/index.html").is_file()
+        && found_entry.is_some_and(|e| e.starts_with("api/") || e.starts_with("services/api/"));
+    if has_fullstack_web {
+        let nginx_conf = render_fullstack_nginx_conf();
+        let web_dockerfile = format!(
+            "# Generated by wpmmcc-dev (fullstack-web-nginx / {profile})\nFROM nginx:1.27-alpine\nCOPY deploy/nginx.conf /etc/nginx/conf.d/default.conf\nCOPY app/web/ /usr/share/nginx/html/\nEXPOSE 80\n",
+            profile = project.profile.as_str(),
+        );
+        let slug = &project.slug;
+        let compose = format!(
+            "name: {slug}\nservices:\n  web:\n    image: {slug}-web:{clean_ver}\n    build:\n      context: ..\n      dockerfile: deploy/Dockerfile.web\n    restart: unless-stopped\n    env_file:\n      - ../.env\n    ports:\n      - \"${{APP_PORT:-8080}}:80\"\n    depends_on:\n      api:\n        condition: service_healthy\n    healthcheck:\n      test: [\"CMD-SHELL\", \"wget -qO- http://127.0.0.1:80/ >/dev/null 2>&1 || exit 1\"]\n      interval: 30s\n      timeout: 5s\n      retries: 3\n  api:\n    image: {slug}-api:{clean_ver}\n    build:\n      context: ..\n      dockerfile: deploy/Dockerfile\n    restart: unless-stopped\n    env_file:\n      - ../.env\n    environment:\n      PORT: \"8080\"\n      APP_PORT: \"8080\"\n    expose:\n      - \"8080\"\n    healthcheck:\n      test: {healthcheck}\n      interval: 30s\n      timeout: 5s\n      retries: 3\n"
+        );
+        return Some(DeploymentPlan {
+            runtime_kind: "python-fullstack",
+            dockerfile: Some(dockerfile),
+            extra_deploy_files: vec![
+                ("nginx.conf", nginx_conf),
+                ("Dockerfile.web", web_dockerfile),
+            ],
+            compose_prod: compose,
+            health_check_path: "/health",
+            include_dist_dir: false,
+        });
+    }
+
+    let compose = render_compose_prod(
+        project,
+        clean_ver,
+        "..",
+        "deploy/Dockerfile",
+        8080,
+        &healthcheck,
+    );
 
     Some(DeploymentPlan {
         runtime_kind: if is_asgi { "python-asgi" } else { "python" },
         dockerfile: Some(dockerfile),
+        extra_deploy_files: Vec::new(),
         compose_prod: compose,
         health_check_path: health_path,
         include_dist_dir: false,
     })
 }
 
-fn build_rust_plan(project: &WpmmccProject, cargo_toml: &Path) -> DeploymentPlan {
+fn build_rust_plan(
+    project: &WpmmccProject,
+    clean_ver: &str,
+    cargo_toml: &Path,
+) -> DeploymentPlan {
     let raw = fs::read_to_string(cargo_toml).unwrap_or_default();
     let bin_name = extract_cargo_pkg_name(&raw).unwrap_or_else(|| project.slug.clone());
 
@@ -797,12 +1195,20 @@ fn build_rust_plan(project: &WpmmccProject, cargo_toml: &Path) -> DeploymentPlan
         profile = project.profile.as_str(),
     );
     let healthcheck =
-        r#"["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/${APP_PORT:-8080}' || exit 1"]"#;
-    let compose = render_compose_prod(project, "..", "deploy/Dockerfile", 8080, healthcheck);
+        r#"["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/${PORT:-8080}' || exit 1"]"#;
+    let compose = render_compose_prod(
+        project,
+        clean_ver,
+        "..",
+        "deploy/Dockerfile",
+        8080,
+        healthcheck,
+    );
 
     DeploymentPlan {
         runtime_kind: "rust",
         dockerfile: Some(dockerfile),
+        extra_deploy_files: Vec::new(),
         compose_prod: compose,
         health_check_path: "/health",
         include_dist_dir: false,
@@ -815,7 +1221,11 @@ fn extract_cargo_pkg_name(cargo_toml: &str) -> Option<String> {
     re.captures(cargo_toml).map(|c| c[1].to_string())
 }
 
-fn build_static_nginx_plan(project: &WpmmccProject, static_sub: &str) -> DeploymentPlan {
+fn build_static_nginx_plan(
+    project: &WpmmccProject,
+    clean_ver: &str,
+    static_sub: &str,
+) -> DeploymentPlan {
     let copy_src = if static_sub.is_empty() {
         "app/".to_string()
     } else {
@@ -827,11 +1237,19 @@ fn build_static_nginx_plan(project: &WpmmccProject, static_sub: &str) -> Deploym
     );
     let healthcheck =
         r#"["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ >/dev/null 2>&1 || exit 1"]"#;
-    let compose = render_compose_prod(project, "..", "deploy/Dockerfile", 80, healthcheck);
+    let compose = render_compose_prod(
+        project,
+        clean_ver,
+        "..",
+        "deploy/Dockerfile",
+        80,
+        healthcheck,
+    );
 
     DeploymentPlan {
         runtime_kind: "static-nginx",
         dockerfile: Some(dockerfile),
+        extra_deploy_files: Vec::new(),
         compose_prod: compose,
         health_check_path: "/",
         include_dist_dir: static_sub == "dist",
@@ -840,13 +1258,14 @@ fn build_static_nginx_plan(project: &WpmmccProject, static_sub: &str) -> Deploym
 
 fn render_compose_prod(
     project: &WpmmccProject,
+    clean_ver: &str,
     context: &str,
     dockerfile: &str,
     container_port: u16,
     healthcheck_test: &str,
 ) -> String {
     format!(
-        "services:\n  {slug}:\n    build:\n      context: {context}\n      dockerfile: {dockerfile}\n    restart: unless-stopped\n    env_file:\n      - ../.env\n    ports:\n      - \"${{APP_PORT:-8080}}:{container_port}\"\n    healthcheck:\n      test: {healthcheck_test}\n      interval: 30s\n      timeout: 5s\n      retries: 3\n",
+        "name: {slug}\nservices:\n  {slug}:\n    image: {slug}:{clean_ver}\n    build:\n      context: {context}\n      dockerfile: {dockerfile}\n    restart: unless-stopped\n    env_file:\n      - ../.env\n    ports:\n      - \"${{APP_PORT:-8080}}:{container_port}\"\n    healthcheck:\n      test: {healthcheck_test}\n      interval: 30s\n      timeout: 5s\n      retries: 3\n",
         slug = project.slug
     )
 }
@@ -986,6 +1405,47 @@ fn is_likely_secret_key(key: &str) -> bool {
         || upper.contains("CREDENTIAL")
 }
 
+fn merge_env_prod_example(existing: &str, vars: &[RequiredEnvVar]) -> String {
+    let mut present_keys: BTreeSet<String> = BTreeSet::new();
+    for line in existing.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if let Some((k, _)) = t.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                present_keys.insert(key.to_string());
+            }
+        }
+    }
+
+    let mut out = existing.to_string();
+    let mut appended_header = false;
+    for var in vars {
+        if present_keys.contains(&var.key) {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !appended_header {
+            out.push_str("# 以下必填变量由 wpmmcc-dev 发版扫描自动补齐\n");
+            appended_header = true;
+        }
+        if var.secret {
+            out.push_str(&format!(
+                "# {} 为敏感凭据，请在部署环境安全填写\n{}=\n",
+                var.key, var.key
+            ));
+        } else {
+            let val = var.default_value.as_deref().unwrap_or("");
+            out.push_str(&format!("{}={val}\n", var.key));
+        }
+    }
+    out
+}
+
 fn render_env_prod_example(vars: &[RequiredEnvVar]) -> String {
     let mut out = String::from(
         "# 生产环境变量模板（请复制为 .env 并填写真实值后部署，绝勿提交真实密钥到 Git）\n",
@@ -1001,10 +1461,16 @@ fn render_env_prod_example(vars: &[RequiredEnvVar]) -> String {
     out
 }
 
-fn render_deploy_md(project: &WpmmccProject, version: &str) -> String {
+fn render_deploy_md(project: &WpmmccProject, version: &str, health_check_path: &str) -> String {
+    let health_path = if health_check_path.starts_with('/') {
+        health_check_path.to_string()
+    } else {
+        format!("/{health_check_path}")
+    };
     format!(
-        "# {name} (v{version}) 部署与运行指南\n\n## 1. 服务器最低要求\n- CPU：1 核及以上；内存：1 GB 及以上；开放端口：80 / 443 / 8080。\n\n## 2. 上线前准备清单\n- 复制 `.env.prod.example` 为 `.env`，按注释填入线上环境变量。\n\n## 3. 3 步快速启动指南（兼容 1Panel / 宝塔 / Coolify）\n1. 上传并解压本交付包；\n2. 在面板「编排/Compose」中导入 `deploy/docker-compose.prod.yml`；\n3. 点击启动服务。\n\n## 4. 首次运行验证方法\n- 访问线上地址 `/health`，返回 HTTP 200 即表示运行正常。\n\n## 5. 数据备份与版本回滚\n- 升级前备份 `.env` 与挂载数据目录；回滚时切换回上一版本镜像即可。\n\n## 6. 常见报错速查\n- 端口被占用：修改 `.env` 中的 `APP_PORT` 后重启编排。\n",
-        name = project.name
+        "# {name} (v{version}) 部署与运行指南\n\n## 1. 服务器最低要求\n- CPU：1 核及以上；内存：1 GB 及以上；开放端口：80 / 443 / 8080。\n\n## 2. 上线前准备清单\n- 在交付包解压目录下执行以下命令生成生产环境配置并填写真实密钥：\n```bash\ncp .env.prod.example .env\n```\n\n## 3. 快速启动命令（支持原生 Docker / 1Panel / 宝塔 / Coolify）\n1. 上传并解压本交付包至服务器目录（例如 `/srv/{slug}/releases/v{version}`）；\n2. 确认 `.env` 已填写完整，随后启动并构建容器：\n```bash\ndocker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build\n```\n3. 若使用面板（1Panel / Coolify / Dokploy），导入 `deploy/docker-compose.prod.yml` 并配置 `.env` 环境变量即可。\n\n## 4. 首次运行验证方法\n- 执行健康检查确认返回 HTTP 200：\n```bash\ncurl -i \"http://127.0.0.1:${{APP_PORT:-8080}}{health_path}\"\n```\n- 线上浏览器访问 `{health_path}` 返回正常响应即表示运行健康。\n\n## 5. 数据备份与版本回滚\n- 升级前请先备份 `.env` 与持久化数据卷；\n- 本次发布镜像已按版本号打标（`{slug}:{version}` 或服务镜像标签），如需回滚至上一版本 `<prev>`，切换回上一版编排文件重新拉起即可：\n```bash\ndocker compose --env-file .env -f releases/v<prev>/deploy/docker-compose.prod.yml up -d\n```\n\n## 6. 常见报错速查\n- 端口被占用：修改 `.env` 中的 `APP_PORT` 后重新执行 `docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d`。\n",
+        name = project.name,
+        slug = project.slug,
     )
 }
 
@@ -1096,12 +1562,13 @@ mod tests {
         let dir = temp_dir("export-tgz");
         fs::create_dir_all(dir.join("deploy")).unwrap();
         fs::create_dir_all(dir.join("wp-content/themes/wpmmcc-starter")).unwrap();
+        fs::create_dir_all(dir.join("wp-content/plugins")).unwrap();
         fs::write(
             dir.join("wp-content/themes/wpmmcc-starter/index.php"),
             "<?php echo 'hello';\n",
         )
         .unwrap();
-        let custom_compose = "services:\n  wordpress:\n    image: docker.io/library/wordpress:php8.3-apache\n    restart: unless-stopped\n  mariadb:\n    image: docker.io/library/mariadb:11\n    restart: unless-stopped\n";
+        let custom_compose = "services:\n  wordpress:\n    image: docker.io/library/wordpress:php8.3-apache\n    restart: unless-stopped\n    environment:\n      WORDPRESS_DB_PASSWORD: ${WP_DB_PASS:?missing WP_DB_PASS}\n    volumes:\n      - ../wp-content/themes/wpmmcc-starter:/var/www/html/wp-content/themes/wpmmcc-starter\n      - ../wp-content/plugins:/var/www/html/wp-content/plugins\n      - wp_uploads:/var/www/html/wp-content/uploads\n  mariadb:\n    image: docker.io/library/mariadb:11\n    restart: unless-stopped\n    environment:\n      MARIADB_ROOT_PASSWORD: ${WP_DB_ROOT_PASS:?missing WP_DB_ROOT_PASS}\n";
         let custom_caddy = ":8080 {\n  reverse_proxy wordpress:80\n}\n";
         let custom_env = "APP_ENV=production\nWORDPRESS_DB_NAME=custom_wp\n";
         fs::write(dir.join("deploy/docker-compose.yml"), custom_compose).unwrap();
@@ -1136,17 +1603,44 @@ mod tests {
             entries.insert(path, body);
         }
 
-        assert_eq!(
-            entries.get("deploy/docker-compose.prod.yml").map(String::as_str),
-            Some(custom_compose)
+        let adapted_compose = entries
+            .get("deploy/docker-compose.prod.yml")
+            .expect("docker-compose.prod.yml missing");
+        assert!(
+            adapted_compose.starts_with("name: shop-web\n"),
+            "missing project name: {adapted_compose}"
+        );
+        assert!(
+            adapted_compose.contains("    env_file:\n      - ../.env\n"),
+            "missing env_file injection: {adapted_compose}"
+        );
+        assert!(
+            adapted_compose.contains(
+                "- ../app/wp-content/themes/wpmmcc-starter:/var/www/html/wp-content/themes/wpmmcc-starter"
+            ),
+            "expected rewritten theme bind mount: {adapted_compose}"
+        );
+        assert!(
+            adapted_compose.contains("- ../app/wp-content/plugins:/var/www/html/wp-content/plugins"),
+            "expected rewritten plugins bind mount: {adapted_compose}"
+        );
+        assert!(
+            adapted_compose.contains("- wp_uploads:/var/www/html/wp-content/uploads"),
+            "named volume must stay unchanged: {adapted_compose}"
         );
         assert_eq!(
             entries.get("deploy/Caddyfile").map(String::as_str),
             Some(custom_caddy)
         );
-        assert_eq!(
-            entries.get(".env.prod.example").map(String::as_str),
-            Some(custom_env)
+        let merged_env = entries
+            .get(".env.prod.example")
+            .expect(".env.prod.example missing");
+        assert!(merged_env.contains("APP_ENV=production"));
+        assert!(merged_env.contains("WORDPRESS_DB_NAME=custom_wp"));
+        assert!(merged_env.contains("WP_DB_PASS="), "merged_env={merged_env}");
+        assert!(
+            merged_env.contains("WP_DB_ROOT_PASS="),
+            "merged_env={merged_env}"
         );
         assert!(entries.contains_key("release-manifest.json"));
         assert!(entries.contains_key("DEPLOY.md"));
@@ -1340,5 +1834,191 @@ mod tests {
         let bad_df = fs::read_to_string(bad_dir.join("releases/v1.0.0/deploy/Dockerfile")).unwrap();
         assert!(bad_df.contains("FROM python:3.12-slim\n"), "bad_df={bad_df}");
         let _ = fs::remove_dir_all(bad_dir);
+    }
+
+    #[test]
+    fn d1_d3_d8_d9_d10_fullstack_governance_exclusions_preflight_and_backup() {
+        // 1. Fullstack web/index.html + services/api/server.py with custom FastAPI variable
+        let fs_dir = temp_dir("d3-fullstack");
+        fs::create_dir_all(fs_dir.join("web")).unwrap();
+        fs::create_dir_all(fs_dir.join("services/api")).unwrap();
+        fs::write(fs_dir.join("web/index.html"), "<h1>Fullstack UI</h1>").unwrap();
+        fs::write(fs_dir.join("requirements.txt"), "fastapi==0.115.0\nuvicorn==0.32.0\n").unwrap();
+        fs::write(
+            fs_dir.join("services/api/server.py"),
+            "from fastapi import FastAPI\napi_app = FastAPI(title='Demo')\n",
+        )
+        .unwrap();
+
+        // Add governance dirs & files that must be excluded from app/ (D9)
+        for gdir in [
+            "issues",
+            "board",
+            "decisions",
+            "knowledge",
+            "specs",
+            "changes",
+            ".agents",
+        ] {
+            fs::create_dir_all(fs_dir.join(gdir)).unwrap();
+            fs::write(fs_dir.join(gdir).join("meta.txt"), "meta").unwrap();
+        }
+        fs::write(
+            fs_dir.join("issues/ISS-001.json"),
+            r#"{"issue_id":"ISS-001","status":"open","title":"Fix bug"}"#,
+        )
+        .unwrap();
+        fs::write(
+            fs_dir.join("issues/ISS-002.json"),
+            r#"{"issue_id":"ISS-002","status":"closed","title":"Done bug"}"#,
+        )
+        .unwrap();
+        fs::write(
+            fs_dir.join("board/TASK-001.json"),
+            r#"{"card_id":"TASK-001","column":"testing","title":"Pending card"}"#,
+        )
+        .unwrap();
+        fs::write(
+            fs_dir.join("board/TASK-002.json"),
+            r#"{"card_id":"TASK-002","column":"done","title":"Done card"}"#,
+        )
+        .unwrap();
+        for gfile in ["wpmmcc.json", ".template-lock.json", ".syncignore", "AGENTS.md"] {
+            fs::write(fs_dir.join(gfile), "governance").unwrap();
+        }
+
+        // Preflight warns on open issues and unverified board cards without blocking
+        let preflight = run_release_preflight(&fs_dir);
+        assert!(preflight.passed);
+        assert!(
+            preflight
+                .findings
+                .iter()
+                .any(|f| f.rule == "OPEN_ISSUES_REMAINING" && f.file == "issues/ISS-001.json")
+        );
+        assert!(
+            !preflight
+                .findings
+                .iter()
+                .any(|f| f.file == "issues/ISS-002.json")
+        );
+        assert!(
+            preflight
+                .findings
+                .iter()
+                .any(|f| f.rule == "UNVERIFIED_BOARD_CARDS" && f.file == "board/TASK-001.json")
+        );
+        assert!(
+            !preflight
+                .findings
+                .iter()
+                .any(|f| f.file == "board/TASK-002.json")
+        );
+
+        let res = prepare_release_bundle(&fs_dir, &sample_project(), "2.0.0").unwrap();
+        assert_eq!(res["runtime_kind"], "python-fullstack");
+
+        let rel = fs_dir.join("releases/v2.0.0");
+        let api_df = fs::read_to_string(rel.join("deploy/Dockerfile")).unwrap();
+        assert!(
+            api_df.contains("uvicorn services.api.server:api_app"),
+            "api_df={api_df}"
+        );
+        let web_df = fs::read_to_string(rel.join("deploy/Dockerfile.web")).unwrap();
+        assert!(web_df.contains("FROM nginx:1.27-alpine"));
+        assert!(web_df.contains("COPY app/web/ /usr/share/nginx/html/"));
+        let nginx_conf = fs::read_to_string(rel.join("deploy/nginx.conf")).unwrap();
+        assert!(nginx_conf.contains("proxy_pass http://api:8080/health"));
+        assert!(nginx_conf.contains("proxy_pass http://api:8080;"));
+
+        let compose = fs::read_to_string(rel.join("deploy/docker-compose.prod.yml")).unwrap();
+        assert!(compose.starts_with("name: shop-web\n"), "compose={compose}");
+        assert!(compose.contains("image: shop-web-web:2.0.0"), "compose={compose}");
+        assert!(compose.contains("image: shop-web-api:2.0.0"), "compose={compose}");
+        assert!(compose.contains("dockerfile: deploy/Dockerfile.web"));
+        assert!(compose.contains("dockerfile: deploy/Dockerfile"));
+        assert!(compose.contains("/health"), "compose={compose}");
+
+        let deploy_md = fs::read_to_string(rel.join("DEPLOY.md")).unwrap();
+        assert!(deploy_md.contains("cp .env.prod.example .env"));
+        assert!(deploy_md.contains("docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build"));
+        assert!(deploy_md.contains("/health"));
+        assert!(deploy_md.contains("releases/v<prev>/deploy/docker-compose.prod.yml"));
+
+        // Verify governance dirs/files excluded from app/ (D9)
+        for gdir in [
+            "issues",
+            "board",
+            "decisions",
+            "knowledge",
+            "specs",
+            "changes",
+            ".agents",
+        ] {
+            assert!(!rel.join("app").join(gdir).exists(), "{gdir} leaked into app/");
+        }
+        for gfile in ["wpmmcc.json", ".template-lock.json", ".syncignore", "AGENTS.md"] {
+            assert!(!rel.join("app").join(gfile).exists(), "{gfile} leaked into app/");
+        }
+
+        // Export archive once, then re-prepare same version -> prior metadata backed up to .wpmmcc-dev/artifacts/ (D8)
+        let exp = export_release_archive(&fs_dir, &sample_project(), "2.0.0").unwrap();
+        assert_eq!(exp["exported"], true);
+        assert!(
+            !fs_dir.join(".wpmmcc-dev/artifacts").exists(),
+            "first prepare->export should not create premature backup"
+        );
+        prepare_release_bundle(&fs_dir, &sample_project(), "2.0.0").unwrap();
+        let backups: Vec<_> = fs::read_dir(fs_dir.join(".wpmmcc-dev/artifacts"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let bk_raw = fs::read_to_string(backups[0].path()).unwrap();
+        assert!(bk_raw.contains("\"version\": \"2.0.0\""));
+        assert!(bk_raw.contains("prior_archive_sha256"));
+        let _ = fs::remove_dir_all(fs_dir);
+
+        // 2. Vite preview node app passes `--port 8080` and tags image (D1 & D10)
+        let vite_dir = temp_dir("d10-vite");
+        fs::write(
+            vite_dir.join("package.json"),
+            r#"{"name":"vite-app","scripts":{"build":"vite build","preview":"vite preview"}}"#,
+        )
+        .unwrap();
+        prepare_release_bundle(&vite_dir, &sample_project(), "1.5.0").unwrap();
+        let vite_df = fs::read_to_string(vite_dir.join("releases/v1.5.0/deploy/Dockerfile")).unwrap();
+        assert!(
+            vite_df.contains(
+                r#"CMD ["npm", "run", "preview", "--", "--host", "0.0.0.0", "--port", "8080"]"#
+            ),
+            "vite_df={vite_df}"
+        );
+        let vite_compose =
+            fs::read_to_string(vite_dir.join("releases/v1.5.0/deploy/docker-compose.prod.yml"))
+                .unwrap();
+        assert!(vite_compose.starts_with("name: shop-web\n"));
+        assert!(vite_compose.contains("image: shop-web:1.5.0"));
+        let _ = fs::remove_dir_all(vite_dir);
+
+        // 3. Root compose rewrites `./<subpath>:/...` -> `../app/<subpath>:/...` and adds `name:` (D2)
+        let rc_dir = temp_dir("d2-root-compose");
+        fs::create_dir_all(rc_dir.join("static")).unwrap();
+        fs::write(rc_dir.join("static/hello.txt"), "hi").unwrap();
+        fs::write(
+            rc_dir.join("docker-compose.yml"),
+            "services:\n  web:\n    image: nginx:1.27-alpine\n    volumes:\n      - ./static:/usr/share/nginx/html:ro\n",
+        )
+        .unwrap();
+        prepare_release_bundle(&rc_dir, &sample_project(), "1.0.0").unwrap();
+        let rc_compose =
+            fs::read_to_string(rc_dir.join("releases/v1.0.0/deploy/docker-compose.prod.yml"))
+                .unwrap();
+        assert!(rc_compose.starts_with("name: shop-web\n"), "rc_compose={rc_compose}");
+        assert!(
+            rc_compose.contains("- ../app/static:/usr/share/nginx/html:ro"),
+            "rc_compose={rc_compose}"
+        );
+        let _ = fs::remove_dir_all(rc_dir);
     }
 }

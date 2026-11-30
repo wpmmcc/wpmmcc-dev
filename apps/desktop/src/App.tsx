@@ -41,7 +41,7 @@ import WorkspaceSafetyTab from "./components/WorkspaceSafetyTab";
 import CloudCollabTab from "./components/CloudCollabTab";
 import { joinOsPath } from "./utils/paths";
 
-type ViewId = "charter" | "board" | "preview" | "issues" | "safety" | "collab" | "delivery";
+export type ViewId = "charter" | "board" | "preview" | "issues" | "safety" | "collab" | "delivery";
 
 function normalizeProjectPath(raw: string): string {
   const cleaned = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
@@ -463,6 +463,7 @@ export default function App() {
               profileInfo={profileInfo}
               onSelectProjectDir={setProjectDir}
               onProjectsChanged={() => void loadProjects()}
+              onNavigate={setActiveView}
               hwReport={hwReport}
             />
           )}

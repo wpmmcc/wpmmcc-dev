@@ -258,6 +258,12 @@ pub struct AgentAdapterStatus {
     pub skills_synced: bool,
     #[serde(default)]
     pub skills_path: Option<String>,
+    #[serde(default)]
+    pub mcp_binary_exists: bool,
+    #[serde(default)]
+    pub supported_scopes: String,
+    #[serde(default)]
+    pub recommended: bool,
 }
 
 /// Single finding emitted by the release preflight gate (`delivery`).
@@ -386,6 +392,10 @@ pub struct BoardCard {
     pub updated_by: String,
     pub updated_at: String,
     pub checklist: Vec<ChecklistItem>,
+    #[serde(default)]
+    pub claimed_by: Option<String>,
+    #[serde(default)]
+    pub revision: u32,
 }
 
 /// Human-in-the-loop clarification or architecture choice option.
@@ -428,6 +438,16 @@ pub struct IssueRecord {
     pub description: String,
     pub fix_summary_plain: Option<String>,
     pub claimed_by: Option<String>,
+    #[serde(default)]
+    pub claimed_at: Option<String>,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub page_url: Option<String>,
+    #[serde(default)]
+    pub expected_behavior: Option<String>,
+    #[serde(default)]
+    pub repro_steps: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -573,6 +593,8 @@ pub struct TemplatePreviewReport {
     pub signature_verified: bool,
     #[serde(default)]
     pub signer_public_key_b64: Option<String>,
+    #[serde(default)]
+    pub signature_trust_level: String,
 }
 
 /// Persistent local command execution audit trail record (`command_audit_logs`).
@@ -955,6 +977,10 @@ pub struct ProjectBriefData {
     pub port_leases: Vec<PortLease>,
     #[serde(default)]
     pub active_changes_count: u32,
+    #[serde(default)]
+    pub constitution_markdown: Option<String>,
+    #[serde(default)]
+    pub charter_markdown: Option<String>,
 }
 
 /// Strongly-typed command union routed through `CommandBus::dispatch`.
@@ -978,6 +1004,8 @@ pub enum CommandRequest {
         dir: String,
         name: String,
         profile: ProjectProfile,
+        #[serde(default)]
+        overwrite: bool,
     },
     BriefGet {
         include_standards: bool,
@@ -1011,9 +1039,15 @@ pub enum CommandRequest {
         title: String,
         column: BoardColumn,
         note: Option<String>,
+        #[serde(default)]
+        expected_revision: Option<u32>,
+        #[serde(default)]
+        claimed_by: Option<String>,
     },
     BoardComplete {
         card_id: String,
+        #[serde(default)]
+        force: bool,
     },
     TestSubmit {
         card_id: String,
@@ -1030,11 +1064,21 @@ pub enum CommandRequest {
     IssueCreate {
         title: String,
         description: String,
+        #[serde(default)]
+        target_id: Option<String>,
+        #[serde(default)]
+        page_url: Option<String>,
+        #[serde(default)]
+        expected_behavior: Option<String>,
+        #[serde(default)]
+        repro_steps: Option<String>,
     },
     IssueResolve {
         issue_id: String,
         fix_summary_plain: String,
         knowledge_note: Option<String>,
+        #[serde(default)]
+        agent_id: Option<String>,
     },
     IssueVerify {
         issue_id: String,
@@ -1108,6 +1152,8 @@ pub enum CommandRequest {
         template_path: String,
         dest_dir: String,
         project_name: String,
+        #[serde(default)]
+        overwrite: bool,
     },
     TemplateUpgrade {
         template_path: String,
@@ -1159,6 +1205,8 @@ pub enum CommandRequest {
         template_id: String,
         dest_dir: String,
         project_name: String,
+        #[serde(default)]
+        overwrite: bool,
     },
     DiagnosticsExport {
         output_path: String,
@@ -1207,6 +1255,8 @@ pub enum CommandRequest {
         template_id: String,
         dest_dir: String,
         project_name: String,
+        #[serde(default)]
+        overwrite: bool,
     },
     CloudSharedProjectsList,
     P2pNetPush {
@@ -1334,7 +1384,7 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     CommandDescriptor { command_id: "p2p.net.push", permission: PermissionLevel::L2ControlledEnv, mcp_tool_name: None },
     CommandDescriptor { command_id: "p2p.net.pull", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
     CommandDescriptor { command_id: "p2p.sync.inbox", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "board.checklist.toggle", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: None },
+    CommandDescriptor { command_id: "board.checklist.toggle", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
     CommandDescriptor { command_id: "audit.log.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
     CommandDescriptor { command_id: "issue.claim", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("manage_issues") },
 ];
@@ -1458,7 +1508,6 @@ impl CommandRequest {
             Self::SpecPropose { .. }
             | Self::DecisionCreate { .. }
             | Self::BoardUpsert { .. }
-            | Self::BoardChecklistToggle { .. }
             | Self::TestSubmit { .. }
             | Self::IssueCreate { .. }
             | Self::IssueClaim { .. }
@@ -1481,6 +1530,7 @@ impl CommandRequest {
             | Self::SpecFreeze
             | Self::DecisionResolve { .. }
             | Self::BoardComplete { .. }
+            | Self::BoardChecklistToggle { .. }
             | Self::IssueVerify { .. }
             | Self::SecretSet { .. }
             | Self::VcsCheckpointRestore { .. }
@@ -1579,6 +1629,7 @@ mod tests {
                 template_id: "tpl_1".into(),
                 dest_dir: "/tmp/demo".into(),
                 project_name: "Demo".into(),
+                overwrite: false,
             },
             CommandRequest::CloudSharedProjectsList,
             CommandRequest::P2pNetPush {
@@ -1683,7 +1734,7 @@ mod tests {
             passed: true,
         };
         assert_eq!(toggle.command_id(), "board.checklist.toggle");
-        assert_eq!(toggle.permission_level(), PermissionLevel::L1LocalSoftWrite);
+        assert_eq!(toggle.permission_level(), PermissionLevel::L3HumanOnly);
         assert!(!toggle.is_mcp_exposed());
 
         let audit = CommandRequest::AuditLogList { limit: Some(25) };

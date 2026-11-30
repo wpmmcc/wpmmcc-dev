@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowLeft,
@@ -27,10 +27,13 @@ import {
   Terminal,
 } from "lucide-react";
 import type { HardwareReport_Serialize, ProfileRuntimeInfo, ProjectProfile } from "../bindings";
+import type { ViewId } from "../App";
 import { useI18n, type MessageKey } from "../i18n";
 import {
   dispatch,
   pickDirectory,
+  type AgentAdapterDto,
+  type BoardCardDto,
   type ChangeDeltaDto,
   type CloudTemplateItemDto,
   type DecisionCardDto,
@@ -51,6 +54,7 @@ interface Props {
   profileInfo: ProfileRuntimeInfo | null;
   onSelectProjectDir: (dir: string) => void;
   onProjectsChanged: () => void;
+  onNavigate?: (view: ViewId) => void;
   hwReport: HardwareReport_Serialize | null;
 }
 
@@ -58,8 +62,45 @@ interface PendingL3Action {
   title: string;
   description: string;
   targetSummary?: string;
+  confirmLabel?: string;
   danger?: boolean;
   onConfirm: () => Promise<void>;
+}
+
+function isNonEmptyDirError(err?: { message?: string } | null): boolean {
+  const msg = err?.message ?? "";
+  return (
+    msg.includes("目标目录非空") ||
+    msg.includes("目标目录已存在项目或文件") ||
+    msg.includes("--overwrite") ||
+    msg.includes("确认备份") ||
+    msg.toLowerCase().includes("not empty")
+  );
+}
+
+function signatureTrustBadge(level?: string): { label: string; className: string } {
+  switch (level) {
+    case "official_verified":
+      return {
+        label: "官方签名已验证",
+        className: "border border-emerald-200 bg-emerald-100 text-emerald-800",
+      };
+    case "third_party_signed":
+      return {
+        label: "第三方自签名（请核实作者来源）",
+        className: "border border-amber-200 bg-amber-100 text-amber-900",
+      };
+    case "tampered":
+      return {
+        label: "签名校验失败（疑似篡改）",
+        className: "border border-rose-300 bg-rose-100 text-rose-800",
+      };
+    default:
+      return {
+        label: "未签名本地包（无作者签名，仅导入可信来源）",
+        className: "border border-amber-300 bg-amber-50 text-rose-900",
+      };
+  }
 }
 
 type WizardStep = 1 | 2 | 3;
@@ -100,9 +141,18 @@ export default function OverviewTab({
   profileInfo,
   onSelectProjectDir,
   onProjectsChanged,
+  onNavigate,
   hwReport,
 }: Props) {
   const { t } = useI18n();
+  const activeProjectRef = useRef(projectDir);
+  const briefSeqRef = useRef(0);
+  const wizardSectionRef = useRef<HTMLElement | null>(null);
+  const specSectionRef = useRef<HTMLElement | null>(null);
+
+  // Mainline beginner guide live signals
+  const [connectedAgentsCount, setConnectedAgentsCount] = useState(0);
+  const [boardCards, setBoardCards] = useState<BoardCardDto[]>([]);
 
   // 3-Step Project Creation Wizard
   const [wizardStep, setWizardStep] = useState<WizardStep>(1);
@@ -244,16 +294,30 @@ export default function OverviewTab({
     }
   };
 
-  const handleLoadBrief = async () => {
-    if (!projectDir.trim()) return;
-    const [briefRes, deltaRes, decRes] = await Promise.all([
-      dispatch(projectDir, {
+  const handleLoadBrief = async (explicitDir?: string) => {
+    const targetDir = explicitDir ?? activeProjectRef.current;
+    const seq = ++briefSeqRef.current;
+    if (!targetDir.trim()) {
+      setBriefData(null);
+      setBriefSummary(null);
+      setDeltas([]);
+      setDecisions([]);
+      setBoardCards([]);
+      return;
+    }
+    const [briefRes, deltaRes, decRes, cardsRes] = await Promise.all([
+      dispatch(targetDir, {
         command: "brief_get",
         params: { include_standards: true, include_open_issues: true },
       }),
-      dispatch(projectDir, { command: "change_delta_list" }),
-      dispatch(projectDir, { command: "decision_list" }),
+      dispatch(targetDir, { command: "change_delta_list" }),
+      dispatch(targetDir, { command: "decision_list" }),
+      dispatch(targetDir, { command: "board_list" }),
     ]);
+
+    if (seq !== briefSeqRef.current || activeProjectRef.current !== targetDir) {
+      return;
+    }
 
     if (briefRes.ok && briefRes.data && typeof briefRes.data === "object") {
       const dto = briefRes.data as ProjectBriefDto;
@@ -263,6 +327,10 @@ export default function OverviewTab({
         setSpecTitle(dto.spec.title);
         setSpecSummary(dto.spec.summary_plain);
         setSpecCriteria((dto.spec.acceptance_criteria ?? []).join("\n"));
+      } else {
+        setSpecTitle("");
+        setSpecSummary("");
+        setSpecCriteria("");
       }
     } else {
       setBriefData(null);
@@ -284,15 +352,37 @@ export default function OverviewTab({
     ) {
       setDecisions((decRes.data as { decisions: DecisionCardDto[] }).decisions);
     }
+    if (
+      cardsRes.ok &&
+      cardsRes.data &&
+      typeof cardsRes.data === "object" &&
+      "cards" in cardsRes.data
+    ) {
+      setBoardCards((cardsRes.data as { cards: BoardCardDto[] }).cards);
+    }
   };
 
   useEffect(() => {
     void loadRuntimes();
-  }, [refreshToken]);
+    void dispatch(projectDir.trim() || null, { command: "agent_scan" }).then((res) => {
+      if (res.ok && Array.isArray(res.data)) {
+        const list = res.data as AgentAdapterDto[];
+        setConnectedAgentsCount(list.filter((a) => a.status === "connected_healthy").length);
+      }
+    });
+  }, [projectDir, refreshToken]);
 
   useEffect(() => {
+    activeProjectRef.current = projectDir;
+    briefSeqRef.current += 1;
     if (projectDir.trim()) {
-      void handleLoadBrief();
+      void handleLoadBrief(projectDir);
+    } else {
+      setBriefData(null);
+      setBriefSummary(null);
+      setDeltas([]);
+      setDecisions([]);
+      setBoardCards([]);
     }
   }, [projectDir, refreshToken]);
 
@@ -346,13 +436,14 @@ export default function OverviewTab({
   };
 
   const runL3Confirmed = async () => {
-    if (!pendingL3) return;
+    const current = pendingL3;
+    if (!current) return;
     setL3Busy(true);
     try {
-      await pendingL3.onConfirm();
+      await current.onConfirm();
     } finally {
       setL3Busy(false);
-      setPendingL3(null);
+      setPendingL3((prev) => (prev === current ? null : prev));
     }
   };
 
@@ -457,12 +548,34 @@ export default function OverviewTab({
     try {
       const res = await dispatch(null, {
         command: "project_init",
-        params: { dir: dest, name, profile: initProfile },
+        params: { dir: dest, name, profile: initProfile, overwrite: false },
       });
       if (res.ok) {
         onSelectProjectDir(dest);
         onProjectsChanged();
         setStatusMsg(`已初始化项目并绑定目录：${dest}`);
+      } else if (isNonEmptyDirError(res.error)) {
+        setPendingL3({
+          title: "目标目录已有文件，是否先备份再覆盖？",
+          description:
+            "目标目录已有文件，是否先自动创建安全快照再覆盖？系统会自动保留原有项目编号与备份快照，不覆盖您修改过的 AI 规则。",
+          targetSummary: dest,
+          confirmLabel: "确认执行备份并覆盖 (L3)",
+          danger: true,
+          onConfirm: async () => {
+            const retry = await dispatch(null, {
+              command: "project_init",
+              params: { dir: dest, name, profile: initProfile, overwrite: true },
+            });
+            if (retry.ok) {
+              onSelectProjectDir(dest);
+              onProjectsChanged();
+              setStatusMsg(`已自动备份并覆盖初始化项目：${dest}`);
+            } else {
+              setStatusMsg(`覆盖初始化失败：${retry.error?.message ?? "未知错误"}`);
+            }
+          },
+        });
       } else {
         setStatusMsg(`初始化失败：${res.error?.message ?? "未知错误"}`);
       }
@@ -483,12 +596,40 @@ export default function OverviewTab({
           template_id: tpl.template_id,
           dest_dir: dest,
           project_name: name,
+          overwrite: false,
         },
       });
       if (res.ok) {
         onSelectProjectDir(dest);
         onProjectsChanged();
         setStatusMsg(`已从官方免费模板「${tpl.name}」创建项目至：${dest}`);
+      } else if (isNonEmptyDirError(res.error)) {
+        setPendingL3({
+          title: "目标目录已有文件，是否先备份再覆盖？",
+          description:
+            "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再套用官方模板。",
+          targetSummary: `${tpl.template_id} -> ${dest}`,
+          confirmLabel: "确认执行备份并覆盖 (L3)",
+          danger: true,
+          onConfirm: async () => {
+            const retry = await dispatch(null, {
+              command: "template_instantiate_official",
+              params: {
+                template_id: tpl.template_id,
+                dest_dir: dest,
+                project_name: name,
+                overwrite: true,
+              },
+            });
+            if (retry.ok) {
+              onSelectProjectDir(dest);
+              onProjectsChanged();
+              setStatusMsg(`已自动备份并从官方模板「${tpl.name}」覆盖创建项目至：${dest}`);
+            } else {
+              setStatusMsg(`覆盖创建失败：${retry.error?.message ?? ""}`);
+            }
+          },
+        });
       } else {
         setStatusMsg(`实例化官方模板失败：${res.error?.message ?? ""}`);
       }
@@ -551,12 +692,41 @@ export default function OverviewTab({
             template_id: tpl.id,
             dest_dir: dest,
             project_name: projName,
+            overwrite: false,
           },
         });
         if (res.ok) {
           setStatusMsg(`云端模板安装成功：${dest}`);
           onSelectProjectDir(dest);
           onProjectsChanged();
+        } else if (isNonEmptyDirError(res.error)) {
+          setPendingL3({
+            title: "目标目录已有文件，是否先备份再覆盖？",
+            description:
+              "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再安装云端模板。",
+            targetSummary: `${tpl.id} -> ${dest}`,
+            confirmLabel: "确认执行备份并覆盖 (L3)",
+            danger: true,
+            onConfirm: async () => {
+              const retry = await dispatch(null, {
+                command: "cloud_template_install",
+                params: {
+                  api_base_url: cloudApiUrl.trim() || null,
+                  template_id: tpl.id,
+                  dest_dir: dest,
+                  project_name: projName,
+                  overwrite: true,
+                },
+              });
+              if (retry.ok) {
+                setStatusMsg(`已自动备份并安装云端模板至：${dest}`);
+                onSelectProjectDir(dest);
+                onProjectsChanged();
+              } else {
+                setStatusMsg(`覆盖安装失败：${retry.error?.message ?? ""}`);
+              }
+            },
+          });
         } else {
           setStatusMsg(`安装失败：${res.error?.message ?? ""}`);
         }
@@ -597,12 +767,40 @@ export default function OverviewTab({
             template_path: tplPath,
             dest_dir: dest,
             project_name: projName,
+            overwrite: false,
           },
         });
         if (res.ok) {
           setStatusMsg(`已通过 L3 安全确认并导入项目至：${dest}`);
           onSelectProjectDir(dest);
           onProjectsChanged();
+        } else if (isNonEmptyDirError(res.error)) {
+          setPendingL3({
+            title: "目标目录已有文件，是否先备份再覆盖？",
+            description:
+              "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再导入该本地模板。",
+            targetSummary: `${tplPath} -> ${dest}`,
+            confirmLabel: "确认执行备份并覆盖 (L3)",
+            danger: true,
+            onConfirm: async () => {
+              const retry = await dispatch(null, {
+                command: "template_import",
+                params: {
+                  template_path: tplPath,
+                  dest_dir: dest,
+                  project_name: projName,
+                  overwrite: true,
+                },
+              });
+              if (retry.ok) {
+                setStatusMsg(`已自动备份并安全导入项目至：${dest}`);
+                onSelectProjectDir(dest);
+                onProjectsChanged();
+              } else {
+                setStatusMsg(`覆盖导入失败：${retry.error?.message ?? ""}`);
+              }
+            },
+          });
         } else {
           setStatusMsg(`导入失败：${res.error?.message ?? ""}`);
         }
@@ -647,8 +845,111 @@ export default function OverviewTab({
   const selectedProfileOption =
     PROFILE_OPTIONS.find((opt) => opt.id === initProfile) ?? PROFILE_OPTIONS[0];
 
+  const testingCardsCount = boardCards.filter((c) => c.column === "testing").length;
+  const doneCardsCount = boardCards.filter((c) => c.column === "done").length;
+
+  const mainlineSteps = [
+    {
+      num: "①",
+      label: "建项目",
+      done: Boolean(projectDir.trim() && briefData),
+      status: briefData ? briefData.project.name : "待创建/选择",
+      onClick: () => wizardSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
+    },
+    {
+      num: "②",
+      label: "连 AI 工具",
+      done: connectedAgentsCount > 0,
+      status: connectedAgentsCount > 0 ? `已连 ${connectedAgentsCount} 个` : "前往一键接入",
+      onClick: () => onNavigate?.("issues"),
+    },
+    {
+      num: "③",
+      label: "定需求",
+      done: Boolean(briefData?.spec),
+      status: briefData?.project.spec_frozen
+        ? "规格已冻结"
+        : briefData?.spec
+          ? "草案已保存"
+          : "待写大白话需求",
+      onClick: () => specSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
+    },
+    {
+      num: "④",
+      label: "等 AI 提测",
+      done: testingCardsCount > 0 || doneCardsCount > 0,
+      status:
+        testingCardsCount > 0
+          ? `${testingCardsCount} 张待测`
+          : boardCards.length > 0
+            ? `进行中 ${boardCards.length} 张`
+            : "前往看板查看",
+      onClick: () => onNavigate?.("board"),
+    },
+    {
+      num: "⑤",
+      label: "点验收",
+      done: doneCardsCount > 0,
+      status: doneCardsCount > 0 ? `已验收 ${doneCardsCount} 张` : "去预览与复测",
+      onClick: () => onNavigate?.(testingCardsCount > 0 ? "board" : "preview"),
+    },
+    {
+      num: "⑥",
+      label: "打包交付",
+      done: false,
+      status: "体检与导出",
+      onClick: () => onNavigate?.("delivery"),
+    },
+  ];
+
   return (
     <div className="space-y-6">
+      {/* 6-Step Beginner Mainline Guide Bar */}
+      <section className="rounded-2xl border border-emerald-200 bg-gradient-to-r from-emerald-50 via-teal-50/70 to-sky-50/60 p-4 shadow-sm">
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-emerald-950">
+            <Sparkles className="h-4 w-4 text-emerald-600" />
+            <span>新手 6 步主线引导</span>
+            <span className="text-xs font-normal text-emerald-800">
+              （按顺序点击即可走通从建项目到上线交付全流程）
+            </span>
+          </div>
+          {briefData && briefData.open_issues_count > 0 && (
+            <button
+              type="button"
+              onClick={() => onNavigate?.("issues")}
+              className="rounded-full bg-rose-100 px-2.5 py-0.5 text-[11px] font-medium text-rose-800 hover:bg-rose-200"
+            >
+              待修问题 {briefData.open_issues_count} 条 →
+            </button>
+          )}
+        </div>
+        <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3 lg:grid-cols-6">
+          {mainlineSteps.map((step) => (
+            <button
+              key={step.num}
+              type="button"
+              onClick={step.onClick}
+              className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition ${
+                step.done
+                  ? "border-emerald-300 bg-white text-emerald-950 shadow-xs hover:border-emerald-400"
+                  : "border-white/80 bg-white/80 text-slate-800 hover:border-emerald-200 hover:bg-white"
+              }`}
+            >
+              <div className="flex w-full items-center justify-between gap-1 font-semibold">
+                <span>
+                  {step.num} {step.label}
+                </span>
+                {step.done && <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />}
+              </div>
+              <span className="mt-0.5 w-full truncate text-[11px] text-slate-500">
+                {step.status}
+              </span>
+            </button>
+          ))}
+        </div>
+      </section>
+
       {/* Beginner 3-Step Quickstart Banner */}
       {!projectDir.trim() && (
         <section className="rounded-2xl border border-emerald-200 bg-gradient-to-r from-emerald-50 to-teal-50 p-4 shadow-sm">
@@ -666,10 +967,13 @@ export default function OverviewTab({
 
       {/* Hardware Advisor */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div className="mb-4 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Cpu className="h-5 w-5 text-emerald-600" />
-            <h2 className="text-base font-semibold">{t("hwDoctorTitle")}</h2>
+        <div className="mb-4 flex items-start justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <Cpu className="h-5 w-5 text-emerald-600" />
+              <h2 className="text-base font-semibold">{t("hwDoctorTitle")}</h2>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">{t("hwDoctorSubtitle")}</p>
           </div>
           {hwReport && (
             <span className="rounded-md bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
@@ -811,10 +1115,13 @@ export default function OverviewTab({
 
       {/* Managed Runtimes 1-Click Installer */}
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div className="mb-3 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Download className="h-5 w-5 text-emerald-600" />
-            <h2 className="text-base font-semibold">{t("managedRuntimesTitle")}</h2>
+        <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <Download className="h-5 w-5 text-emerald-600" />
+              <h2 className="text-base font-semibold">{t("managedRuntimesTitle")}</h2>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">{t("managedRuntimesSubtitle")}</p>
           </div>
           {runtimeFeedback && (
             <span className="max-w-md truncate text-xs text-emerald-800">{runtimeFeedback}</span>
@@ -929,7 +1236,10 @@ export default function OverviewTab({
 
       {/* Unified 3-Step Project Creation Wizard & Charter/Spec Governance */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <section
+          ref={wizardSectionRef}
+          className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <FolderPlus className="h-5 w-5 text-emerald-600" />
@@ -1364,35 +1674,41 @@ export default function OverviewTab({
                     </div>
                   </div>
 
-                  {localTplPreview && (
-                    <div className="rounded-xl border border-slate-200 bg-white p-3">
-                      <div className="flex flex-wrap items-center gap-2 font-semibold">
-                        <ShieldAlert className="h-4 w-4 text-emerald-600" />
-                        <span>
-                          {localTplPreview.manifest.name} v{localTplPreview.manifest.version} ·{" "}
-                          {localTplPreview.file_count} files
-                        </span>
-                        <span
-                          className={`rounded px-1.5 py-0.5 text-[10px] ${
-                            localTplPreview.safe_to_import
-                              ? "bg-emerald-100 text-emerald-800"
-                              : "bg-rose-100 text-rose-800"
-                          }`}
-                        >
-                          {localTplPreview.safe_to_import
-                            ? t("wizardSafePassBadge")
-                            : t("wizardSafeBlockedBadge")}
-                        </span>
+                  {localTplPreview && (() => {
+                    const trust = signatureTrustBadge(localTplPreview.signature_trust_level);
+                    return (
+                      <div className="rounded-xl border border-slate-200 bg-white p-3">
+                        <div className="flex flex-wrap items-center gap-2 font-semibold">
+                          <ShieldAlert className="h-4 w-4 text-emerald-600" />
+                          <span>
+                            {localTplPreview.manifest.name} v{localTplPreview.manifest.version} ·{" "}
+                            {localTplPreview.file_count} files
+                          </span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] ${
+                              localTplPreview.safe_to_import
+                                ? "bg-emerald-100 text-emerald-800"
+                                : "bg-rose-100 text-rose-800"
+                            }`}
+                          >
+                            {localTplPreview.safe_to_import
+                              ? t("wizardSafePassBadge")
+                              : t("wizardSafeBlockedBadge")}
+                          </span>
+                          <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${trust.className}`}>
+                            {trust.label}
+                          </span>
+                        </div>
+                        {localTplPreview.safety_warnings.length > 0 && (
+                          <ul className="mt-1.5 list-disc pl-5 text-amber-800">
+                            {localTplPreview.safety_warnings.map((w, i) => (
+                              <li key={i}>{w}</li>
+                            ))}
+                          </ul>
+                        )}
                       </div>
-                      {localTplPreview.safety_warnings.length > 0 && (
-                        <ul className="mt-1.5 list-disc pl-5 text-amber-800">
-                          {localTplPreview.safety_warnings.map((w, i) => (
-                            <li key={i}>{w}</li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   <button
                     type="button"
@@ -1424,7 +1740,10 @@ export default function OverviewTab({
           )}
         </section>
 
-        <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <section
+          ref={specSectionRef}
+          className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
+        >
           <div className="mb-4 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-5 w-5 text-emerald-600" />
@@ -1661,6 +1980,7 @@ export default function OverviewTab({
         title={pendingL3?.title ?? ""}
         description={pendingL3?.description ?? ""}
         targetSummary={pendingL3?.targetSummary}
+        confirmLabel={pendingL3?.confirmLabel}
         danger={pendingL3?.danger}
         busy={l3Busy}
         onCancel={() => setPendingL3(null)}

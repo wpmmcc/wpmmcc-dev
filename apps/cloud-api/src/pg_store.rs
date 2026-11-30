@@ -1,4 +1,4 @@
-//! Production PostgreSQL dual-backend store (`0001_initial_postgres.sql` + `0002_beta1_beta2_admin_audit.sql` + `0003_official_templates_and_versions.sql` + `0004_order_entitlement_batches.sql` + `0005_currency_partial_refund_and_backfill.sql` + `0006_legacy_order_links_currency_and_gdpr.sql`)
+//! Production PostgreSQL dual-backend store (`0001_initial_postgres.sql` + `0002_beta1_beta2_admin_audit.sql` + `0003_official_templates_and_versions.sql` + `0004_order_entitlement_batches.sql` + `0005_currency_partial_refund_and_backfill.sql` + `0006_legacy_order_links_currency_and_gdpr.sql` + `0007_billing_and_collab_hardening.sql`)
 //! using zero-OpenSSL `sqlx` (`tls-rustls-ring-webpki`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +34,8 @@ pub const PG_MIGRATION_0005: &str =
     include_str!("../migrations/0005_currency_partial_refund_and_backfill.sql");
 pub const PG_MIGRATION_0006: &str =
     include_str!("../migrations/0006_legacy_order_links_currency_and_gdpr.sql");
+pub const PG_MIGRATION_0007: &str =
+    include_str!("../migrations/0007_billing_and_collab_hardening.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -42,6 +44,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0004", PG_MIGRATION_0004),
     ("0005", PG_MIGRATION_0005),
     ("0006", PG_MIGRATION_0006),
+    ("0007", PG_MIGRATION_0007),
 ];
 
 /// PostgreSQL transactional advisory lock SQL statements (ISS-17).
@@ -101,7 +104,7 @@ impl PgMirrorStore {
         Ok(Self { pool, masked_url })
     }
 
-    /// Execute idempotent DDL statements from `0001` through `0006` Postgres migrations.
+    /// Execute idempotent DDL statements from `0001` through `0007` Postgres migrations.
     pub async fn init_schema(&self) -> Result<(), CloudError> {
         for &(ver, sql) in MIGRATIONS {
             sqlx::raw_sql(sql).execute(&self.pool).await.map_err(|e| {
@@ -869,13 +872,26 @@ impl PgMirrorStore {
              SET key_epoch = key_epoch + 1
              WHERE id IN (
                  SELECT shared_project_id FROM shared_project_members
-                 WHERE user_id = $1 AND role != 'owner'
+                 WHERE user_id = $1
              )",
         )
         .bind(user_id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| map_pg_err("递增移除成员后共享项目密钥纪元失败", e))?;
+        .map_err(|e| map_pg_err("递增账号注销后共享项目密钥纪元失败", e))?;
+
+        sqlx::query(
+            "UPDATE shared_project_members
+             SET public_key_b64 = NULL,
+                 node_id = '',
+                 direct_addrs_json = '[]',
+                 workspace_manifest_blake3 = NULL
+             WHERE user_id = $1 AND role = 'owner'",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("清理已注销项目所有者公钥与节点信息失败", e))?;
 
         sqlx::query("DELETE FROM shared_project_members WHERE user_id = $1 AND role != 'owner'")
             .bind(user_id)
@@ -1446,6 +1462,38 @@ impl PgMirrorStore {
         .await
         .map_err(|e| map_pg_err("更新订单已支付状态失败", e))?;
 
+        // S2: Late payment webhook on a deleted account must reconcile the order without
+        // reactivating membership or relay quota entitlements.
+        let user_status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM users WHERE id = $1",
+        )
+        .bind(&user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询订单所属账号状态失败", e))?;
+        if user_status.as_deref() == Some("deleted") {
+            Self::insert_audit_log_tx(
+                &mut tx,
+                "system:billing_webhook",
+                "billing.paid_after_account_deleted",
+                order_id,
+                &serde_json::json!({
+                    "order_id": order_id,
+                    "user_id": user_id,
+                    "sku": sku,
+                    "amount_cents": amount_cents,
+                    "currency": currency,
+                    "provider_trade_no": clean_trade_no,
+                    "entitlement_activated": false
+                }),
+            )
+            .await?;
+            tx.commit()
+                .await
+                .map_err(|e| map_pg_err("提交已注销账号补单对账事务失败", e))?;
+            return Ok(false);
+        }
+
         if sku == "membership_annual_15usd" {
             Self::ensure_legacy_membership_backfilled_tx(&mut tx, &user_id, now).await?;
             let grant_id = next_ledger_id("mgr");
@@ -1568,11 +1616,12 @@ impl PgMirrorStore {
         }
 
         // R-11: Recompute itemized refunds vs cumulative charge snapshots separately so mixed
-        // `charge.refunded` + `refund.updated` events NEVER double-count the same refund.
+        // `charge.refunded` + `refund.updated` events (including legacy pre-upgrade `stripe_evt:*`
+        // and `stripe_ch:*` cumulative keys) NEVER double-count the same refund.
         let agg = sqlx::query(
             "SELECT
-                 COALESCE(SUM(CASE WHEN refund_key NOT LIKE 'stripe_cum:%' THEN amount_cents ELSE 0 END), 0)::BIGINT,
-                 COALESCE(MAX(CASE WHEN refund_key LIKE 'stripe_cum:%' THEN amount_cents ELSE 0 END), 0)::BIGINT
+                 COALESCE(SUM(CASE WHEN refund_key NOT LIKE 'stripe_cum:%' AND refund_key NOT LIKE 'stripe_evt:%' AND refund_key NOT LIKE 'stripe_ch:%' THEN amount_cents ELSE 0 END), 0)::BIGINT,
+                 COALESCE(MAX(CASE WHEN refund_key LIKE 'stripe_cum:%' OR refund_key LIKE 'stripe_evt:%' OR refund_key LIKE 'stripe_ch:%' THEN amount_cents ELSE 0 END), 0)::BIGINT
              FROM billing_refund_events
              WHERE order_id = $1",
         )
@@ -1714,26 +1763,74 @@ impl PgMirrorStore {
 
         if status == "paid" || status == "refund_pending" {
             if sku == "membership_annual_15usd" {
-                let res = sqlx::query(
-                    "UPDATE membership_grants
-                     SET status = 'revoked', included_remaining_bytes = 0, revoked_at = NOW()
-                     WHERE order_id = $1 AND status = 'active'",
+                let remaining_legacy_orders: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*)::BIGINT
+                     FROM billing_orders o
+                     WHERE o.user_id = $1
+                       AND o.sku = 'membership_annual_15usd'
+                       AND o.status IN ('paid', 'refund_pending')
+                       AND NOT EXISTS (
+                           SELECT 1 FROM membership_grants g
+                           WHERE g.order_id = o.order_id
+                             AND g.grant_id NOT LIKE 'mgr_legacy_%'
+                       )",
+                )
+                .bind(&user_id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|e| map_pg_err("统计剩余历史会员订单数失败", e))?;
+
+                let matched_grant = sqlx::query(
+                    "SELECT grant_id, days::BIGINT, included_remaining_bytes
+                     FROM membership_grants
+                     WHERE order_id = $1 AND status = 'active'
+                     FOR UPDATE",
                 )
                 .bind(order_id)
-                .execute(&mut **tx)
+                .fetch_optional(&mut **tx)
                 .await
-                .map_err(|e| map_pg_err("回收指定订单会员授权失败", e))?;
+                .map_err(|e| map_pg_err("查询指定订单会员授权失败", e))?;
 
-                if res.rows_affected() == 0 {
-                    // R-10 fallback: revoke or decrement backfilled legacy `mgr_legacy_*` grant with `order_id IS NULL`.
+                if let Some(mr) = matched_grant {
+                    let gid = mr.try_get::<String, _>(0).map_err(map_row_err)?;
+                    let days = mr.try_get::<i64, _>(1).map_err(map_row_err)?;
+                    let inc_rem = mr.try_get::<i64, _>(2).map_err(map_row_err)?;
+                    if gid.starts_with("mgr_legacy_") && remaining_legacy_orders > 0 && days > 365 {
+                        let new_days = i32::try_from(days - 365).unwrap_or(1);
+                        let new_inc = (inc_rem - ONE_TB_BYTES).max(0);
+                        sqlx::query(
+                            "UPDATE membership_grants
+                             SET days = $2, included_remaining_bytes = $3, order_id = NULL
+                             WHERE grant_id = $1",
+                        )
+                        .bind(&gid)
+                        .bind(new_days)
+                        .bind(new_inc)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(|e| map_pg_err("扣减多单历史回填会员天数失败", e))?;
+                    } else {
+                        sqlx::query(
+                            "UPDATE membership_grants
+                             SET status = 'revoked', included_remaining_bytes = 0, revoked_at = NOW()
+                             WHERE grant_id = $1",
+                        )
+                        .bind(&gid)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(|e| map_pg_err("回收指定订单会员授权失败", e))?;
+                    }
+                } else {
+                    // R-10 fallback: revoke or decrement backfilled legacy `mgr_legacy_*` grant
+                    // (`order_id IS NULL`, or multi-year legacy grant with `days > 365`).
                     let legacy_row = sqlx::query(
                         "SELECT grant_id, days::BIGINT, included_remaining_bytes
                          FROM membership_grants
                          WHERE user_id = $1
-                           AND order_id IS NULL
                            AND grant_id LIKE 'mgr_legacy_%'
                            AND status = 'active'
-                         ORDER BY granted_at DESC, grant_id DESC
+                           AND (order_id IS NULL OR days > 365)
+                         ORDER BY CASE WHEN order_id IS NULL THEN 0 ELSE 1 END, granted_at DESC, grant_id DESC
                          LIMIT 1
                          FOR UPDATE",
                     )
@@ -1745,7 +1842,7 @@ impl PgMirrorStore {
                         let gid = lr.try_get::<String, _>(0).map_err(map_row_err)?;
                         let days = lr.try_get::<i64, _>(1).map_err(map_row_err)?;
                         let inc_rem = lr.try_get::<i64, _>(2).map_err(map_row_err)?;
-                        if days <= 365 {
+                        if remaining_legacy_orders == 0 || days <= 365 {
                             sqlx::query(
                                 "UPDATE membership_grants
                                  SET status = 'revoked', included_remaining_bytes = 0, revoked_at = NOW()
@@ -1801,29 +1898,58 @@ impl PgMirrorStore {
                     .map_err(|e| map_pg_err("清零赠送流量配额失败", e))?;
                 }
             } else if sku == "relay_topup_1tb_3usd" {
-                let res = sqlx::query(
-                    "UPDATE quota_topup_batches
-                     SET status = 'revoked', remaining_bytes = 0, revoked_at = NOW()
-                     WHERE order_id = $1 AND status = 'active'",
+                let matched_batch = sqlx::query(
+                    "SELECT batch_id, remaining_bytes
+                     FROM quota_topup_batches
+                     WHERE order_id = $1 AND status = 'active'
+                     FOR UPDATE",
                 )
                 .bind(order_id)
-                .execute(&mut **tx)
+                .fetch_optional(&mut **tx)
                 .await
-                .map_err(|e| map_pg_err("回收指定订单加购流量批次失败", e))?;
+                .map_err(|e| map_pg_err("查询指定订单加购流量批次失败", e))?;
 
-                if res.rows_affected() == 0 {
-                    // R-10 fallback: deduct up to 1TB across active legacy `bat_legacy_*` batches with `order_id IS NULL`.
+                if let Some(mb) = matched_batch {
+                    let bid = mb.try_get::<String, _>(0).map_err(map_row_err)?;
+                    let rem = mb.try_get::<i64, _>(1).map_err(map_row_err)?;
+                    if bid.starts_with("bat_legacy_") && rem > ONE_TB_BYTES {
+                        let new_rem = (rem - ONE_TB_BYTES).max(0);
+                        sqlx::query(
+                            "UPDATE quota_topup_batches
+                             SET remaining_bytes = $2, order_id = NULL
+                             WHERE batch_id = $1",
+                        )
+                        .bind(&bid)
+                        .bind(new_rem)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(|e| map_pg_err("扣减多单历史回填加购流量批次失败", e))?;
+                    } else {
+                        sqlx::query(
+                            "UPDATE quota_topup_batches
+                             SET status = 'revoked', remaining_bytes = 0, revoked_at = NOW()
+                             WHERE batch_id = $1",
+                        )
+                        .bind(&bid)
+                        .execute(&mut **tx)
+                        .await
+                        .map_err(|e| map_pg_err("回收指定订单加购流量批次失败", e))?;
+                    }
+                } else {
+                    // R-10 fallback: deduct up to 1TB across active legacy `bat_legacy_*` batches
+                    // (`order_id IS NULL`, or multi-TB legacy batch with `remaining_bytes > ONE_TB_BYTES`).
                     let legacy_batches = sqlx::query(
                         "SELECT batch_id, remaining_bytes
                          FROM quota_topup_batches
                          WHERE user_id = $1
-                           AND order_id IS NULL
                            AND batch_id LIKE 'bat_legacy_%'
                            AND status = 'active'
-                         ORDER BY created_at DESC, batch_id DESC
+                           AND (order_id IS NULL OR remaining_bytes > $2)
+                         ORDER BY CASE WHEN order_id IS NULL THEN 0 ELSE 1 END, created_at DESC, batch_id DESC
                          FOR UPDATE",
                     )
                     .bind(&user_id)
+                    .bind(ONE_TB_BYTES)
                     .fetch_all(&mut **tx)
                     .await
                     .map_err(|e| map_pg_err("查找历史回填加购流量批次失败", e))?;
@@ -1889,6 +2015,36 @@ impl PgMirrorStore {
         }
 
         Ok(true)
+    }
+
+    /// S3: Revert an order stuck in `refund_pending` back to `paid` when upstream async refund fails/cancels.
+    pub async fn revert_failed_refund_pending(
+        &self,
+        order_id: &str,
+        channel_status: &str,
+        refund_provider_id: Option<&str>,
+    ) -> Result<bool, CloudError> {
+        let clean_status = channel_status.trim();
+        let status_val = if clean_status.is_empty() {
+            "failed"
+        } else {
+            clean_status
+        };
+        let clean_prov_id = refund_provider_id.map(str::trim).filter(|s| !s.is_empty());
+        let res = sqlx::query(
+            "UPDATE billing_orders
+             SET status = 'paid',
+                 refund_channel_status = $2,
+                 refund_provider_id = COALESCE($3, refund_provider_id)
+             WHERE order_id = $1 AND status = 'refund_pending'",
+        )
+        .bind(order_id)
+        .bind(status_val)
+        .bind(clean_prov_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("回滚异步退款失败订单状态失败", e))?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn ingest_relay_usage(
@@ -3007,6 +3163,7 @@ impl PgMirrorStore {
              FROM shared_project_members spm
              JOIN users u ON u.id = spm.user_id
              WHERE spm.shared_project_id = $1
+               AND u.status = 'active'
              ORDER BY CASE WHEN spm.role = 'owner' THEN 0 ELSE 1 END, u.email ASC",
         )
         .bind(proj_id)
@@ -3129,10 +3286,12 @@ impl PgMirrorStore {
         .unwrap_or(1);
 
         let rows = sqlx::query(
-            "SELECT user_id, role, node_id, direct_addrs_json, public_key_b64, workspace_manifest_blake3,
-                    to_char(last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
-             FROM shared_project_members
-             WHERE shared_project_id = $1",
+            "SELECT spm.user_id, spm.role, spm.node_id, spm.direct_addrs_json, spm.public_key_b64, spm.workspace_manifest_blake3,
+                    to_char(spm.last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM shared_project_members spm
+             JOIN users u ON u.id = spm.user_id
+             WHERE spm.shared_project_id = $1
+               AND u.status = 'active'",
         )
         .bind(proj_id)
         .fetch_all(&mut *tx)
@@ -3208,7 +3367,12 @@ impl PgMirrorStore {
         user_id: &str,
     ) -> Result<(), CloudError> {
         let exists: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM shared_project_members WHERE shared_project_id = $1 AND user_id = $2",
+            "SELECT 1
+             FROM shared_project_members spm
+             JOIN users u ON u.id = spm.user_id
+             WHERE spm.shared_project_id = $1
+               AND spm.user_id = $2
+               AND u.status = 'active'",
         )
         .bind(proj_id)
         .bind(user_id)
@@ -3897,11 +4061,11 @@ pub fn parse_pg_migration_statements(sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Offline parity validation checking that migrations `0001` through `0006`
+/// Offline parity validation checking that migrations `0001` through `0007`
 /// define all core tables/columns and avoid SQLite-only `PRAGMA` statements.
 pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
     let combined = format!(
-        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}"
+        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}\n{PG_MIGRATION_0007}"
     );
     let upper = combined.to_ascii_uppercase();
     if upper.contains("PRAGMA ") {
@@ -3989,6 +4153,20 @@ pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
         }
     }
 
+    for item in [
+        "stripe_cum:",
+        "stripe_evt:%",
+        "stripe_ch:%",
+        "mgr_legacy_%",
+        "bat_legacy_%",
+        "public_key_b64",
+        "key_epoch",
+    ] {
+        if !PG_MIGRATION_0007.contains(item) {
+            return Err(format!("0007 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
+
     Ok(found)
 }
 
@@ -4017,7 +4195,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 6);
+        assert_eq!(MIGRATIONS.len(), 7);
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

@@ -114,6 +114,9 @@ jobs:
       - name: Run full MCP JSON-RPC 2.0 E2E suite
         run: python3 scripts/run-mcp-full-e2e.py
 
+      - name: Run Beginner Workflow & Hardening E2E suite (containerless)
+        run: python3 scripts/verify-beginner-workflow-e2e.py --bin-dir target/debug --no-containers
+
   docs-cross-ref-check:
     runs-on: ubuntu-22.04
     steps:

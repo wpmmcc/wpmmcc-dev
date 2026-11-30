@@ -10,8 +10,9 @@ use wpmmcc_protocol::{
 };
 
 use crate::{
-    PmError, atomic_write_bytes, atomic_write_json,
-    template::{import_template, pack_template},
+    PmError, atomic_write_bytes, atomic_write_json, render_agents_md, render_charter_md,
+    render_constitution_md, render_default_skill_md,
+    template::{import_template_with_options, pack_template},
 };
 
 struct OfficialTemplateSpec {
@@ -106,7 +107,9 @@ optional = true
     async function checkApi() {
       const out = document.getElementById('out');
       try {
-        const apiBase = window.__API_BASE__ || (window.location.protocol + '//' + window.location.hostname + ':18311');
+        const apiBase = window.__API_BASE__ || (window.location.port === '18310'
+          ? (window.location.protocol + '//' + window.location.hostname + ':18311')
+          : '');
         const res = await fetch(apiBase + '/health');
         out.textContent = await res.text();
       } catch (err) {
@@ -124,9 +127,32 @@ optional = true
 import http.server
 import json
 import os
+from pathlib import Path
+import urllib.parse
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def find_index_html():
+    for candidate in (BASE_DIR.parent / "web" / "index.html", BASE_DIR / "web" / "index.html"):
+        if candidate.is_file():
+            return candidate
+    return None
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        parsed_path = urllib.parse.urlsplit(self.path).path
+        if parsed_path in ("/", "/index.html"):
+            index_file = find_index_html()
+            if index_file is not None:
+                body = index_file.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
         payload = json.dumps({"ok": True, "path": self.path, "service": "official-web-api"}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -210,7 +236,7 @@ optional = true
   ]
 }
 "#,
-        env_example: "# WordPress CMS 生产环境变量模板（真实数据库口令请通过桌面端「安全与模板」托管至 OS Keyring）\nAPP_ENV=production\nAPP_PORT=8080\nWORDPRESS_DB_HOST=mariadb:3306\nWORDPRESS_DB_NAME=wpmmcc_wp\nWORDPRESS_DB_USER=wp_app\n",
+        env_example: "# WordPress CMS 生产环境变量模板（真实数据库口令请通过桌面端「安全与模板」托管至 OS Keyring）\nAPP_ENV=production\nAPP_PORT=8080\nWORDPRESS_DB_HOST=mariadb:3306\nWORDPRESS_DB_NAME=wpmmcc_wp\nWORDPRESS_DB_USER=wp_app\n# 数据库应用密码（留空占位，切勿硬编码明文；本地开发启动容器时将自动生成并托管，生产部署请通过安全保险箱或环境变量注入）\nWP_DB_PASS=\"\"\n# MariaDB 管理员根密码（留空占位，切勿硬编码明文）\nWP_DB_ROOT_PASS=\"\"\n",
         files: &[
             (
                 "deploy/docker-compose.yml",
@@ -2444,6 +2470,16 @@ pub fn instantiate_official_template(
     dest_dir: &Path,
     project_name: &str,
 ) -> Result<TemplateImportReport, PmError> {
+    instantiate_official_template_with_options(template_id, dest_dir, project_name, false)
+}
+
+/// Instantiate an official free template into `dest_dir` with explicit non-empty directory overwrite control.
+pub fn instantiate_official_template_with_options(
+    template_id: &str,
+    dest_dir: &Path,
+    project_name: &str,
+    allow_overwrite: bool,
+) -> Result<TemplateImportReport, PmError> {
     let spec = OFFICIAL_TEMPLATES
         .iter()
         .find(|s| s.id == template_id.trim())
@@ -2457,7 +2493,14 @@ pub fn instantiate_official_template(
     let pkg_path = temp_root.join(format!("{}.tplpkg", spec.id));
     fs::create_dir_all(&stage_dir)?;
 
-    let res = stage_and_import(spec, &stage_dir, &pkg_path, dest_dir, project_name);
+    let res = stage_and_import(
+        spec,
+        &stage_dir,
+        &pkg_path,
+        dest_dir,
+        project_name,
+        allow_overwrite,
+    );
     let _ = fs::remove_dir_all(&temp_root);
     res
 }
@@ -2468,6 +2511,7 @@ fn stage_and_import(
     pkg_path: &Path,
     dest_dir: &Path,
     project_name: &str,
+    allow_overwrite: bool,
 ) -> Result<TemplateImportReport, PmError> {
     let clean_name = if project_name.trim().is_empty() {
         spec.name
@@ -2507,38 +2551,27 @@ fn stage_and_import(
         &stage_dir.join(".syncignore"),
         b".env\n.env.*\n!.env.prod.example\nnode_modules/\ntarget/\n.venv/\n__pycache__/\nreleases/\n",
     )?;
+    let source_note = format!("官方免费模板 `{}` (v{}, `{}`)", spec.id, spec.version, spec.category);
     atomic_write_bytes(
         &stage_dir.join("specs/charter.md"),
-        format!(
-            "# 项目启动卡：{{{{project_name}}}}\n\n- 来源官方模板：`{}` ({}, `{}`)\n- 类型：`{}`\n- 下一步：在外部 Agent 中运行 `get_project_brief`。\n",
-            spec.id,
-            spec.version,
-            spec.category,
-            spec.profile.as_str()
-        )
-        .as_bytes(),
+        render_charter_md("{{project_name}}", spec.profile, Some(&source_note)).as_bytes(),
     )?;
     atomic_write_bytes(
         &stage_dir.join("standards/constitution.md"),
-        format!(
-            "# 项目宪法：{{{{project_name}}}}\n\n> 本文件由人类与平台维护，外部 Agent 仅可读取。\n\n- 领域类型：`{}`\n- 安全红线：严禁在源码、日志或发布包中包含真实密钥。\n",
-            spec.profile.as_str()
-        )
-        .as_bytes(),
+        render_constitution_md("{{project_name}}", spec.profile).as_bytes(),
     )?;
     atomic_write_bytes(
         &stage_dir.join("AGENTS.md"),
-        format!(
-            "# AGENTS.md\n\n本项目基于官方模板 `{}` 创建（类型：`{}`，分类：`{}`）。请优先调用 `get_project_brief`。\n",
-            spec.id,
-            spec.profile.as_str(),
-            spec.category
+        render_agents_md(
+            "{{project_name}}",
+            spec.profile,
+            Some(&format!("本项目基于{source_note}创建")),
         )
         .as_bytes(),
     )?;
     atomic_write_bytes(
         &stage_dir.join(".agents/skills/wpmmcc-workflow/SKILL.md"),
-        "---\nname: wpmmcc-workflow\ndescription: Standard workflow for wpmmcc-dev projects.\n---\n\n1. 先调用 `get_project_brief`\n2. 需求不清晰调 `request_user_decision`\n3. 提测调 `submit_for_testing`\n".as_bytes(),
+        render_default_skill_md().as_bytes(),
     )?;
 
     for (rel, body) in spec.files {
@@ -2553,7 +2586,7 @@ fn stage_and_import(
         spec.version,
         spec.description,
     )?;
-    import_template(pkg_path, dest_dir, clean_name)
+    import_template_with_options(pkg_path, dest_dir, clean_name, false, &[], allow_overwrite)
 }
 
 #[cfg(test)]
@@ -2673,6 +2706,61 @@ mod tests {
                 }
             }
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn t2_t8_d2_d3_official_template_content_and_overwrite_guard() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-official-d2d3-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // D3: official-web-vite-api
+        let vite_dir = root.join("vite");
+        fs::create_dir_all(&vite_dir).unwrap(); // existing empty dir MUST work
+        let rep = instantiate_official_template("official-web-vite-api", &vite_dir, "我的全栈站点")
+            .unwrap();
+        let html = fs::read_to_string(vite_dir.join("web/index.html")).unwrap();
+        assert!(html.contains("window.location.port === '18310'"));
+        assert!(html.contains(": ''"));
+        let py = fs::read_to_string(vite_dir.join("api/server.py")).unwrap();
+        assert!(py.contains("text/html; charset=utf-8"));
+        assert!(py.contains("web") && py.contains("index.html"));
+
+        // T8: enriched beginner charter & constitution
+        let charter = fs::read_to_string(vite_dir.join("specs/charter.md")).unwrap();
+        assert!(charter.contains("## 目标用户"));
+        assert!(charter.contains("## 核心功能清单"));
+        assert!(charter.contains("## 明确不做范围"));
+        assert!(charter.contains("## 白话验收标准"));
+        let constitution = fs::read_to_string(vite_dir.join("standards/constitution.md")).unwrap();
+        assert!(constitution.contains("## 核心数据字段"));
+        assert!(constitution.contains("## 角色权限边界"));
+        assert!(constitution.contains("## 页面与交互规范"));
+        assert!(constitution.contains("## 安全红线"));
+
+        // T2: instantiating into non-empty dir without overwrite MUST fail; with overwrite preserves project_id
+        let err = instantiate_official_template("official-web-vite-api", &vite_dir, "覆盖测试")
+            .unwrap_err();
+        assert!(matches!(err, PmError::InvalidParam(_)));
+        let over = instantiate_official_template_with_options(
+            "official-web-vite-api",
+            &vite_dir,
+            "覆盖测试",
+            true,
+        )
+        .unwrap();
+        assert_eq!(over.project.project_id, rep.project.project_id);
+
+        // D2: official-web-wordpress-cms env_example has WP_DB_PASS= and WP_DB_ROOT_PASS= placeholders
+        let wp_dir = root.join("wp");
+        instantiate_official_template("official-web-wordpress-cms", &wp_dir, "企业官网").unwrap();
+        let env_ex = fs::read_to_string(wp_dir.join(".env.prod.example")).unwrap();
+        assert!(env_ex.contains("WP_DB_PASS="));
+        assert!(env_ex.contains("WP_DB_ROOT_PASS="));
 
         let _ = fs::remove_dir_all(&root);
     }

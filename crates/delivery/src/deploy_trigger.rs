@@ -1,15 +1,23 @@
 //! External deployment trigger adapters for 1Panel, Coolify, Dokploy (HTTPS/loopback webhooks)
-//! and pure-Rust SSH (`russh`, zero OpenSSL) remote deploy execution.
+//! and pure-Rust SSH (`russh`, zero OpenSSL) remote deploy execution with OpenSSH `known_hosts` verification.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::fs;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use chrono::Utc;
+use ring::hmac;
 use russh::client;
-use russh::keys::{PrivateKeyWithHashAlg, load_secret_key};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKey, load_secret_key};
 use russh::{ChannelMsg, Disconnect};
 use tokio::time::timeout;
 use wpmmcc_protocol::DeployTriggerReport;
+
+use crate::sha256_hex;
 
 /// Supported external deployment targets (`1panel`, `coolify`, `dokploy`, `ssh`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,42 +51,242 @@ impl DeployTargetKind {
     }
 }
 
-struct SshClientHandler;
+struct SshClientHandler {
+    host: String,
+    port: u16,
+    known_hosts_paths: Vec<PathBuf>,
+    rejected_fingerprint: Arc<Mutex<Option<String>>>,
+}
 
 impl client::Handler for SshClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let server_key = server_public_key.public_key();
+        match verify_server_key_in_known_hosts(
+            &self.host,
+            self.port,
+            &server_key,
+            &self.known_hosts_paths,
+        ) {
+            Ok(()) => Ok(true),
+            Err(reason) => {
+                if let Ok(mut guard) = self.rejected_fingerprint.lock() {
+                    *guard = Some(reason);
+                }
+                Ok(false)
+            }
+        }
     }
 }
 
-/// Validate that non-SSH HTTP webhook URLs use `https://` unless targeting strict loopback addresses.
+fn collect_known_hosts_paths(project_root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(env_path) = std::env::var("WPMMCC_SSH_KNOWN_HOSTS") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            paths.push(PathBuf::from(trimmed));
+        }
+    }
+    paths.push(project_root.join(".wpmmcc-dev/known_hosts"));
+    if let Some(home) = dirs::home_dir() {
+        paths.push(home.join(".ssh/known_hosts"));
+    }
+    paths
+}
+
+fn known_hosts_candidates(host: &str, port: u16) -> Vec<String> {
+    let clean_host = host.trim();
+    if port == 22 {
+        vec![clean_host.to_string(), format!("[{clean_host}]:22")]
+    } else {
+        vec![format!("[{clean_host}]:{port}")]
+    }
+}
+
+fn match_hashed_known_host(candidate: &str, token: &str) -> bool {
+    let Some(rest) = token.strip_prefix("|1|") else {
+        return false;
+    };
+    let Some((salt_b64, hash_b64)) = rest.split_once('|') else {
+        return false;
+    };
+    if hash_b64.contains('|') {
+        return false;
+    }
+    let Ok(salt) = B64.decode(salt_b64.as_bytes()) else {
+        return false;
+    };
+    let Ok(expected_hash) = B64.decode(hash_b64.as_bytes()) else {
+        return false;
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &salt);
+    hmac::verify(&key, candidate.as_bytes(), &expected_hash).is_ok()
+}
+
+fn host_matches_known_hosts_pattern(host: &str, port: u16, hosts_field: &str) -> bool {
+    let candidates = known_hosts_candidates(host, port);
+    let mut matched = false;
+    for raw_pat in hosts_field.split(',') {
+        let pat = raw_pat.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        let (negated, pattern) = match pat.strip_prefix('!') {
+            Some(p) => (true, p),
+            None => (false, pat),
+        };
+        let hit = if pattern.starts_with("|1|") {
+            candidates
+                .iter()
+                .any(|c| match_hashed_known_host(c, pattern))
+        } else {
+            candidates.iter().any(|c| c.eq_ignore_ascii_case(pattern))
+        };
+        if hit {
+            if negated {
+                return false;
+            }
+            matched = true;
+        }
+    }
+    matched
+}
+
+fn verify_server_key_in_known_hosts(
+    host: &str,
+    port: u16,
+    server_key: &PublicKey,
+    known_hosts_paths: &[PathBuf],
+) -> Result<(), String> {
+    let key_type = server_key.algorithm().as_str().to_string();
+    let fingerprint = server_key.fingerprint(HashAlg::Sha256).to_string();
+    let server_openssh = server_key
+        .to_openssh()
+        .unwrap_or_else(|_| format!("{key_type} <unencoded>"));
+    let host_entry = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
+
+    let mut matched = false;
+    let mut mismatch_location: Option<String> = None;
+
+    for kh_path in known_hosts_paths {
+        let Ok(raw) = fs::read_to_string(kh_path) else {
+            continue;
+        };
+        for (line_idx, raw_line) in raw.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let Some(first) = parts.next() else {
+                continue;
+            };
+            let (marker, hosts_field) = if first.starts_with('@') {
+                let Some(h) = parts.next() else {
+                    continue;
+                };
+                (Some(first), h)
+            } else {
+                (None, first)
+            };
+
+            if marker == Some("@cert-authority") {
+                continue;
+            }
+            if !host_matches_known_hosts_pattern(host, port, hosts_field) {
+                continue;
+            }
+
+            let (Some(rec_type), Some(rec_b64)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let parsed = PublicKey::from_openssh(&format!("{rec_type} {rec_b64}"))
+                .or_else(|_| russh::keys::parse_public_key_base64(rec_b64).map_err(|_| russh::keys::ssh_key::Error::FormatEncoding));
+            let Ok(recorded_key) = parsed else {
+                continue;
+            };
+
+            let same_key = recorded_key.key_data() == server_key.key_data();
+            if marker == Some("@revoked") && same_key {
+                return Err(format!(
+                    "SSH 主机密钥已被吊销 (@revoked)：{host}:{port}（{key_type} {fingerprint}），命中 {}:{}",
+                    kh_path.display(),
+                    line_idx + 1
+                ));
+            }
+            if same_key {
+                matched = true;
+            } else if mismatch_location.is_none() {
+                mismatch_location = Some(format!("{}:{}", kh_path.display(), line_idx + 1));
+            }
+        }
+    }
+
+    if matched {
+        return Ok(());
+    }
+
+    if let Some(loc) = mismatch_location {
+        return Err(format!(
+            "SSH 主机密钥校验失败（疑似中间人攻击或主机重装，已在认证前中止）：{host}:{port} 远端指纹 {key_type} {fingerprint} 与 {loc} 记录不一致。核实无误后请更新 known_hosts：{host_entry} {server_openssh}"
+        ));
+    }
+
+    Err(format!(
+        "SSH 主机密钥未受信任（已在认证前中止）：{host}:{port} 未在 known_hosts 中找到匹配记录。远端公钥指纹：{key_type} {fingerprint}。核实服务器指纹后，请将以下行写入 .wpmmcc-dev/known_hosts 或 ~/.ssh/known_hosts：{host_entry} {server_openssh}"
+    ))
+}
+
+/// Validate that non-SSH HTTP webhook URLs use `https://` unless targeting strict loopback addresses,
+/// and reject embedded credentials or spoofed hostnames.
 pub fn validate_webhook_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("部署目标地址不能为空".to_string());
     }
-    if trimmed.starts_with("https://") {
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|e| format!("无效的 Webhook URL `{trimmed}`: {e}"))?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(format!("无效的 Webhook URL 协议: {trimmed}"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("安全门禁拦截：Webhook URL 禁止内嵌用户名或密码凭据".to_string());
+    }
+    let Some(host_str) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Err(format!("无效的 Webhook URL（缺少主机名）: {trimmed}"));
+    };
+    if scheme == "https" {
         return Ok(trimmed.to_string());
     }
-    if let Some(after) = trimmed.strip_prefix("http://") {
-        let host_port = after.split('/').next().unwrap_or("");
-        let is_loopback = host_port.starts_with("127.0.0.1")
-            || host_port.starts_with("localhost")
-            || host_port.starts_with("[::1]");
-        if is_loopback {
-            return Ok(trimmed.to_string());
-        }
-        return Err(
-            "安全门禁拦截：除本地环回地址外，外部部署 Webhook 必须使用 https:// 协议"
-                .to_string(),
-        );
+
+    let is_loopback = if host_str.eq_ignore_ascii_case("localhost") {
+        true
+    } else if let Ok(v4) = host_str.parse::<Ipv4Addr>() {
+        v4.is_loopback()
+    } else if let Some(inner) = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        && let Ok(v6) = inner.parse::<Ipv6Addr>()
+    {
+        v6.is_loopback()
+    } else {
+        false
+    };
+
+    if is_loopback {
+        Ok(trimmed.to_string())
+    } else {
+        Err("安全门禁拦截：除本地环回地址外，外部部署 Webhook 必须使用 https:// 协议".to_string())
     }
-    Err(format!("无效的 Webhook URL 协议: {trimmed}"))
 }
 
 /// Parse `ssh://user@host:port`, `user@host:port`, or `host:port` into `(user, host, port)`.
@@ -110,6 +318,35 @@ fn sanitize_excerpt(raw: &str) -> String {
     raw.chars().take(512).collect()
 }
 
+fn append_deploy_history(project_root: &Path, report: &DeployTriggerReport) {
+    let history_dir = project_root.join(".wpmmcc-dev");
+    if fs::create_dir_all(&history_dir).is_err() {
+        return;
+    }
+    let history_path = history_dir.join("deploy-history.json");
+    let mut records: Vec<serde_json::Value> = fs::read_to_string(&history_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    records.push(serde_json::json!({
+        "timestamp": Utc::now().to_rfc3339(),
+        "target": report.target,
+        "version": report.version,
+        "endpoint": report.endpoint,
+        "triggered": report.triggered,
+        "http_status": report.http_status,
+        "command_preview": report.command_preview,
+        "response_excerpt": report.response_excerpt,
+    }));
+    if records.len() > 200 {
+        let drain_count = records.len() - 200;
+        records.drain(..drain_count);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&records) {
+        let _ = fs::write(history_path, format!("{json}\n"));
+    }
+}
+
 /// Trigger deployment to `1panel`, `coolify`, `dokploy`, or `ssh` (respecting `dry_run` preview).
 pub async fn trigger_external_deploy(
     project_root: &Path,
@@ -138,9 +375,28 @@ pub async fn trigger_external_deploy(
     let token_configured = token_clean.is_some();
 
     let compose_rel = format!("releases/v{clean_ver}/deploy/docker-compose.prod.yml");
+    let archive_name = format!("{project_slug}-v{clean_ver}-delivery.tar.gz");
+    let archive_path = project_root.join("releases").join(&archive_name);
+
+    let ssh_remote_cmd = if archive_path.is_file() {
+        format!(
+            "cd /srv/{project_slug}/releases/v{clean_ver} && docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build"
+        )
+    } else {
+        format!(
+            "cd /srv/{project_slug} && docker compose --env-file .env -f {compose_rel} up -d --build"
+        )
+    };
+
     let command_preview = match kind {
         DeployTargetKind::Ssh => {
-            format!("cd /srv/{project_slug} && docker compose -f {compose_rel} up -d")
+            if archive_path.is_file() {
+                format!(
+                    "upload {archive_name} -> /srv/{project_slug}/releases/v{clean_ver} && {ssh_remote_cmd}"
+                )
+            } else {
+                ssh_remote_cmd.clone()
+            }
         }
         _ => {
             let url_disp = clean_endpoint.as_deref().unwrap_or("<dry-run-no-endpoint>");
@@ -175,7 +431,19 @@ pub async fn trigger_external_deploy(
 
     let ep = clean_endpoint.expect("checked above");
     if kind == DeployTargetKind::Ssh {
-        return trigger_ssh_deploy(&ep, token_clean, clean_ver, &command_preview).await;
+        let report = trigger_ssh_deploy(
+            project_root,
+            project_slug,
+            &ep,
+            token_clean,
+            clean_ver,
+            &archive_path,
+            &ssh_remote_cmd,
+            &command_preview,
+        )
+        .await?;
+        append_deploy_history(project_root, &report);
+        return Ok(report);
     }
 
     let valid_url = validate_webhook_url(&ep)?;
@@ -184,19 +452,45 @@ pub async fn trigger_external_deploy(
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
 
-    let payload = serde_json::json!({
-        "project_slug": project_slug,
-        "version": clean_ver,
-        "target": kind.as_str(),
-        "release_dir": project_root.join("releases").join(format!("v{clean_ver}")).to_string_lossy(),
-        "compose_file": compose_rel,
-    });
+    let mut payload_map = serde_json::Map::new();
+    payload_map.insert(
+        "project_slug".to_string(),
+        serde_json::Value::String(project_slug.to_string()),
+    );
+    payload_map.insert(
+        "version".to_string(),
+        serde_json::Value::String(clean_ver.to_string()),
+    );
+    payload_map.insert(
+        "target".to_string(),
+        serde_json::Value::String(kind.as_str().to_string()),
+    );
+    payload_map.insert(
+        "compose_file".to_string(),
+        serde_json::Value::String(compose_rel.clone()),
+    );
+    if let Ok(compose_content) = fs::read_to_string(project_root.join(&compose_rel)) {
+        payload_map.insert(
+            "compose_content".to_string(),
+            serde_json::Value::String(compose_content),
+        );
+    }
+    if archive_path.is_file()
+        && let Ok(archive_bytes) = fs::read(&archive_path)
+    {
+        payload_map.insert(
+            "archive_sha256".to_string(),
+            serde_json::Value::String(sha256_hex(&archive_bytes)),
+        );
+    }
+    let payload = serde_json::Value::Object(payload_map);
 
     let mut req = client.post(&valid_url).json(&payload);
     if let Some(tok) = token_clean {
         req = match kind {
             DeployTargetKind::OnePanel => req
                 .header("X-1Panel-Token", tok)
+                .header("1Panel-Timestamp", Utc::now().timestamp().to_string())
                 .bearer_auth(tok),
             DeployTargetKind::Coolify => req.bearer_auth(tok),
             DeployTargetKind::Dokploy => req.header("X-API-Key", tok).bearer_auth(tok),
@@ -211,7 +505,7 @@ pub async fn trigger_external_deploy(
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
 
-    Ok(DeployTriggerReport {
+    let report = DeployTriggerReport {
         target: kind.as_str().to_string(),
         version: clean_ver.to_string(),
         endpoint: Some(valid_url),
@@ -221,28 +515,55 @@ pub async fn trigger_external_deploy(
         http_status: Some(status.as_u16() as u32),
         command_preview,
         response_excerpt: sanitize_excerpt(&body),
-    })
+    };
+    append_deploy_history(project_root, &report);
+    Ok(report)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn trigger_ssh_deploy(
+    project_root: &Path,
+    project_slug: &str,
     endpoint: &str,
     token: Option<&str>,
     version: &str,
+    archive_path: &Path,
+    ssh_remote_cmd: &str,
     command_preview: &str,
 ) -> Result<DeployTriggerReport, String> {
     let (user, host, port) = parse_ssh_target(endpoint)?;
     let cfg = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(6)),
+        inactivity_timeout: Some(Duration::from_secs(300)),
         ..Default::default()
     });
 
-    let mut session = timeout(
-        Duration::from_secs(6),
-        client::connect(cfg, (host.as_str(), port), SshClientHandler),
+    let rejected_fingerprint: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let handler = SshClientHandler {
+        host: host.clone(),
+        port,
+        known_hosts_paths: collect_known_hosts_paths(project_root),
+        rejected_fingerprint: Arc::clone(&rejected_fingerprint),
+    };
+
+    let mut session = match timeout(
+        Duration::from_secs(10),
+        client::connect(cfg, (host.as_str(), port), handler),
     )
     .await
-    .map_err(|_| format!("连接 SSH {host}:{port} 超时（6s）"))?
-    .map_err(|e| format!("建立 SSH 会话失败: {e}"))?;
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            if let Some(reason) = rejected_fingerprint
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+            {
+                return Err(reason);
+            }
+            return Err(format!("建立 SSH 会话失败: {e}"));
+        }
+        Err(_) => return Err(format!("连接 SSH {host}:{port} 超时（10s）")),
+    };
 
     let mut authed = false;
     if let Some(tok) = token {
@@ -276,12 +597,62 @@ async fn trigger_ssh_deploy(
         return Err("SSH 认证未通过：请通过 --token 传入部署密码或私钥路径".to_string());
     }
 
+    // If a release delivery archive exists locally, upload and unpack it on the remote host first.
+    if archive_path.is_file() {
+        let archive_bytes =
+            fs::read(archive_path).map_err(|e| format!("读取本地交付归档失败: {e}"))?;
+        let upload_cmd = format!(
+            "mkdir -p /srv/{project_slug}/releases/v{version} && tar -xzf - -C /srv/{project_slug}/releases/v{version}"
+        );
+        let mut upload_ch = session
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("打开 SSH 上传通道失败: {e}"))?;
+        upload_ch
+            .exec(true, upload_cmd)
+            .await
+            .map_err(|e| format!("发起 SSH 归档上传命令失败: {e}"))?;
+        upload_ch
+            .data(&archive_bytes[..])
+            .await
+            .map_err(|e| format!("传输交付归档流失败: {e}"))?;
+        upload_ch
+            .eof()
+            .await
+            .map_err(|e| format!("结束交付归档流失败: {e}"))?;
+
+        let mut upload_out = Vec::new();
+        let mut upload_exit: Option<u32> = None;
+        while let Some(msg) = upload_ch.wait().await {
+            match msg {
+                ChannelMsg::Data { ref data } | ChannelMsg::ExtendedData { ref data, .. } => {
+                    if upload_out.len() < 2048 {
+                        upload_out.extend_from_slice(data);
+                    }
+                }
+                ChannelMsg::ExitStatus { exit_status } => {
+                    upload_exit = Some(exit_status);
+                }
+                _ => {}
+            }
+        }
+        if upload_exit != Some(0) {
+            let _ = session
+                .disconnect(Disconnect::ByApplication, "upload-failed", "en")
+                .await;
+            return Err(format!(
+                "SSH 交付归档上传解压失败（exit={upload_exit:?}）：{}",
+                sanitize_excerpt(&String::from_utf8_lossy(&upload_out))
+            ));
+        }
+    }
+
     let mut channel = session
         .channel_open_session()
         .await
         .map_err(|e| format!("打开 SSH 通道失败: {e}"))?;
     channel
-        .exec(true, command_preview)
+        .exec(true, ssh_remote_cmd)
         .await
         .map_err(|e| format!("发送 SSH 部署命令失败: {e}"))?;
 
@@ -329,7 +700,16 @@ mod tests {
     fn enforces_https_or_loopback_and_parses_ssh_targets() {
         assert!(validate_webhook_url("https://panel.example.com/hook").is_ok());
         assert!(validate_webhook_url("http://127.0.0.1:9000/hook").is_ok());
+        assert!(validate_webhook_url("http://localhost:8080/hook").is_ok());
+        assert!(validate_webhook_url("http://[::1]:9000/hook").is_ok());
         assert!(validate_webhook_url("http://remote.example.com/hook").is_err());
+
+        // D5: Spoofed loopback subdomains & embedded userinfo credentials MUST be rejected!
+        assert!(validate_webhook_url("http://127.0.0.1.evil.com/hook").is_err());
+        assert!(validate_webhook_url("http://localhost.evil.com/hook").is_err());
+        assert!(validate_webhook_url("http://127.0.0.1@evil.com/hook").is_err());
+        assert!(validate_webhook_url("https://user:pass@panel.example.com/hook").is_err());
+        assert!(validate_webhook_url("ftp://127.0.0.1/hook").is_err());
 
         assert_eq!(
             parse_ssh_target("ssh://ops@10.0.0.2:2222").unwrap(),
@@ -341,10 +721,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn known_hosts_parser_supports_plain_port_comma_and_hmac_sha1_hashed_hosts() {
+        use russh::keys::PrivateKey;
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+
+        let mut seed = [7u8; 32];
+        let k1 = PrivateKey::from(Ed25519Keypair::from_seed(&seed))
+            .public_key()
+            .clone();
+        seed[0] = 9;
+        let k2 = PrivateKey::from(Ed25519Keypair::from_seed(&seed))
+            .public_key()
+            .clone();
+
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-kh-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let kh = dir.join("known_hosts");
+
+        // Build OpenSSH `|1|<salt>|<hmac-sha1>` hashed hostname for `[10.0.0.5]:2222`
+        let salt = b"0123456789abcdef0123";
+        let hmac_key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, salt);
+        let tag = hmac::sign(&hmac_key, b"[10.0.0.5]:2222");
+        let hashed_entry = format!("|1|{}|{}", B64.encode(salt), B64.encode(tag.as_ref()));
+
+        let k1_openssh = k1.to_openssh().unwrap();
+        let content = format!(
+            "# comment\nprod.example.com,10.0.0.1 {k1_openssh}\n{hashed_entry} {k1_openssh}\n"
+        );
+        fs::write(&kh, content).unwrap();
+
+        let kh_slice = std::slice::from_ref(&kh);
+        assert!(verify_server_key_in_known_hosts("prod.example.com", 22, &k1, kh_slice).is_ok());
+        assert!(verify_server_key_in_known_hosts("10.0.0.1", 22, &k1, kh_slice).is_ok());
+        assert!(verify_server_key_in_known_hosts("10.0.0.5", 2222, &k1, kh_slice).is_ok());
+
+        // Mismatched key for known host is rejected with fingerprint
+        let mismatch_err =
+            verify_server_key_in_known_hosts("10.0.0.5", 2222, &k2, kh_slice).unwrap_err();
+        assert!(mismatch_err.contains("SHA256:"), "err={mismatch_err}");
+        assert!(mismatch_err.contains("不一致"), "err={mismatch_err}");
+
+        // Unknown host is rejected with fingerprint & trust instructions
+        let unknown_err =
+            verify_server_key_in_known_hosts("unknown.host", 22, &k1, kh_slice).unwrap_err();
+        assert!(unknown_err.contains("SHA256:"), "err={unknown_err}");
+        assert!(unknown_err.contains("known_hosts"), "err={unknown_err}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn triggers_panel_webhooks_and_ssh_dry_run_safely() {
-        let dir = std::env::temp_dir().join(format!("wpmmcc-trigger-{}", uuid::Uuid::new_v4().simple()));
-        type CapturedHook = Arc<Mutex<Option<(String, serde_json::Value)>>>;
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-trigger-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join("releases/v1.2.3/deploy")).unwrap();
+        fs::write(
+            dir.join("releases/v1.2.3/deploy/docker-compose.prod.yml"),
+            "name: shop-web\nservices:\n  shop-web:\n    image: shop-web:1.2.3\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("releases/shop-web-v1.2.3-delivery.tar.gz"),
+            b"fake-tar-gz-bytes",
+        )
+        .unwrap();
+
+        type CapturedHook = Arc<Mutex<Option<(String, String, serde_json::Value)>>>;
         let captured: CapturedHook = Arc::new(Mutex::new(None));
         let cap_clone = captured.clone();
 
@@ -360,7 +808,12 @@ mod tests {
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("")
                             .to_string();
-                        *cap.lock().unwrap() = Some((tok, body));
+                        let ts = headers
+                            .get("1Panel-Timestamp")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        *cap.lock().unwrap() = Some((tok, ts, body));
                         Json(serde_json::json!({"deployed": true}))
                     },
                 ),
@@ -388,9 +841,30 @@ mod tests {
         assert_eq!(report.http_status, Some(200));
         assert!(report.token_configured);
         assert!(!report.response_excerpt.contains("panel-secret-tok"));
-        let (tok, payload) = captured.lock().unwrap().clone().unwrap();
+        let (tok, ts, payload) = captured.lock().unwrap().clone().unwrap();
         assert_eq!(tok, "panel-secret-tok");
+        assert!(!ts.is_empty(), "1Panel-Timestamp header must be sent");
         assert_eq!(payload["version"], "1.2.3");
+        assert_eq!(payload["project_slug"], "shop-web");
+        assert_eq!(
+            payload["compose_file"],
+            "releases/v1.2.3/deploy/docker-compose.prod.yml"
+        );
+        // D6: NEVER leak local absolute release_dir; include compose_content & archive_sha256
+        assert!(
+            payload.get("release_dir").is_none(),
+            "must never leak local release_dir: {payload}"
+        );
+        assert!(
+            payload["compose_content"]
+                .as_str()
+                .is_some_and(|s| s.contains("shop-web:1.2.3"))
+        );
+        assert_eq!(payload["archive_sha256"].as_str().unwrap().len(), 64);
+
+        // History file written on live deploy
+        let history_raw = fs::read_to_string(dir.join(".wpmmcc-dev/deploy-history.json")).unwrap();
+        assert!(history_raw.contains("\"target\": \"1panel\""));
 
         // Dry-run SSH returns compose preview without network call
         let ssh_dry = trigger_external_deploy(
@@ -406,7 +880,13 @@ mod tests {
         .unwrap();
         assert!(ssh_dry.dry_run);
         assert!(!ssh_dry.triggered);
-        assert!(ssh_dry.command_preview.contains("docker compose -f releases/v1.2.3/deploy/docker-compose.prod.yml up -d"));
+        assert!(
+            ssh_dry
+                .command_preview
+                .contains("docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build"),
+            "preview={}",
+            ssh_dry.command_preview
+        );
 
         // Invalid SSH endpoint fails cleanly instead of hanging
         let err = trigger_external_deploy(
@@ -423,10 +903,12 @@ mod tests {
         assert!(err.contains("SSH"));
 
         server.abort();
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
-    async fn executes_real_in_process_russh_deploy_with_ed25519_pubkey() {
+    async fn executes_real_in_process_russh_deploy_with_ed25519_pubkey_known_hosts_and_tarball_upload()
+    {
         use russh::keys::ssh_key::{LineEnding, private::Ed25519Keypair};
         use russh::keys::{PrivateKey, PublicKey};
         use russh::{Channel, ChannelId, server};
@@ -434,7 +916,9 @@ mod tests {
         struct MockDeploySshHandler {
             expected_user: String,
             expected_pubkey: PublicKey,
-            captured_cmd: Arc<Mutex<Option<String>>>,
+            captured_cmds: Arc<Mutex<Vec<String>>>,
+            captured_uploads: Arc<Mutex<Vec<u8>>>,
+            current_is_upload: bool,
         }
 
         impl server::Handler for MockDeploySshHandler {
@@ -469,12 +953,43 @@ mod tests {
                 session: &mut server::Session,
             ) -> Result<(), Self::Error> {
                 let cmd = String::from_utf8_lossy(data).to_string();
-                *self.captured_cmd.lock().unwrap() = Some(cmd);
+                self.captured_cmds.lock().unwrap().push(cmd.clone());
                 session.channel_success(channel)?;
-                session.data(channel, b"DEPLOY_SSH_OK\n".to_vec())?;
-                session.exit_status_request(channel, 0)?;
-                session.eof(channel)?;
-                session.close(channel)?;
+                if cmd.contains("tar -xzf -") {
+                    self.current_is_upload = true;
+                } else {
+                    self.current_is_upload = false;
+                    session.data(channel, b"DEPLOY_SSH_OK\n".to_vec())?;
+                    session.exit_status_request(channel, 0)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                }
+                Ok(())
+            }
+
+            async fn data(
+                &mut self,
+                _channel: ChannelId,
+                data: &[u8],
+                _session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                if self.current_is_upload {
+                    self.captured_uploads.lock().unwrap().extend_from_slice(data);
+                }
+                Ok(())
+            }
+
+            async fn channel_eof(
+                &mut self,
+                channel: ChannelId,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                if self.current_is_upload {
+                    session.data(channel, b"UPLOAD_OK\n".to_vec())?;
+                    session.exit_status_request(channel, 0)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                }
                 Ok(())
             }
         }
@@ -487,6 +1002,7 @@ mod tests {
         };
 
         let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&make_seed()));
+        let host_pub_openssh = host_key.public_key().to_openssh().unwrap();
         let client_key = PrivateKey::from(Ed25519Keypair::from_seed(&make_seed()));
         let expected_pubkey = client_key.public_key().clone();
 
@@ -494,10 +1010,17 @@ mod tests {
             "wpmmcc-ssh-deploy-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("releases")).unwrap();
         let key_path = tmp_dir.join("deploy_ed25519.key");
         let pem = client_key.to_openssh(LineEnding::LF).unwrap();
         std::fs::write(&key_path, pem.as_bytes()).unwrap();
+
+        let mock_tarball = b"MOCK_DELIVERY_TAR_GZ_PAYLOAD_BYTES";
+        std::fs::write(
+            tmp_dir.join("releases/shop-web-v1.0.0-delivery.tar.gz"),
+            mock_tarball,
+        )
+        .unwrap();
 
         let server_cfg = Arc::new(server::Config {
             keys: vec![host_key],
@@ -508,8 +1031,10 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let captured_cmd: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let captured_for_srv = captured_cmd.clone();
+        let captured_cmds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_uploads: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let cmds_for_srv = captured_cmds.clone();
+        let uploads_for_srv = captured_uploads.clone();
 
         let server_task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -517,7 +1042,9 @@ mod tests {
                 let handler = MockDeploySshHandler {
                     expected_user: "deploy".to_string(),
                     expected_pubkey: expected_pubkey.clone(),
-                    captured_cmd: captured_for_srv.clone(),
+                    captured_cmds: cmds_for_srv.clone(),
+                    captured_uploads: uploads_for_srv.clone(),
+                    current_is_upload: false,
                 };
                 tokio::spawn(async move {
                     if let Ok(running) = server::run_stream(cfg, stream, handler).await {
@@ -527,12 +1054,43 @@ mod tests {
             }
         });
 
+        let ssh_endpoint = format!("ssh://deploy@127.0.0.1:{port}");
+
+        // 1. Without known_hosts entry -> MUST reject BEFORE auth and return fingerprint guidance!
+        let untrusted_err = trigger_external_deploy(
+            &tmp_dir,
+            "shop-web",
+            "ssh",
+            "1.0.0",
+            Some(&ssh_endpoint),
+            Some(key_path.to_str().unwrap()),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            untrusted_err.contains("SHA256:") && untrusted_err.contains("known_hosts"),
+            "expected known_hosts rejection with fingerprint, got: {untrusted_err}"
+        );
+        assert!(
+            captured_cmds.lock().unwrap().is_empty(),
+            "must not run any command when host key is untrusted"
+        );
+
+        // 2. Trust host key in project `.wpmmcc-dev/known_hosts` -> upload + compose deploy succeeds!
+        std::fs::create_dir_all(tmp_dir.join(".wpmmcc-dev")).unwrap();
+        std::fs::write(
+            tmp_dir.join(".wpmmcc-dev/known_hosts"),
+            format!("[127.0.0.1]:{port} {host_pub_openssh}\n"),
+        )
+        .unwrap();
+
         let report = trigger_external_deploy(
             &tmp_dir,
             "shop-web",
             "ssh",
             "1.0.0",
-            Some(&format!("ssh://deploy@127.0.0.1:{port}")),
+            Some(&ssh_endpoint),
             Some(key_path.to_str().unwrap()),
             false,
         )
@@ -549,11 +1107,21 @@ mod tests {
             report.response_excerpt
         );
 
-        let executed = captured_cmd.lock().unwrap().clone().unwrap_or_default();
+        let cmds = captured_cmds.lock().unwrap().clone();
+        assert_eq!(cmds.len(), 2, "expected upload + deploy execs, got: {cmds:?}");
         assert_eq!(
-            executed,
-            "cd /srv/shop-web && docker compose -f releases/v1.0.0/deploy/docker-compose.prod.yml up -d"
+            cmds[0],
+            "mkdir -p /srv/shop-web/releases/v1.0.0 && tar -xzf - -C /srv/shop-web/releases/v1.0.0"
         );
+        assert_eq!(
+            cmds[1],
+            "cd /srv/shop-web/releases/v1.0.0 && docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build"
+        );
+        assert_eq!(captured_uploads.lock().unwrap().as_slice(), mock_tarball);
+
+        let history_raw =
+            std::fs::read_to_string(tmp_dir.join(".wpmmcc-dev/deploy-history.json")).unwrap();
+        assert!(history_raw.contains("\"target\": \"ssh\""));
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);

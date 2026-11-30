@@ -1205,17 +1205,31 @@ class McpFullE2eRunner:
             f"P0 #7 expected board complete to fail while checklist step 1 unchecked, got rc={rc_blk} env={blk_env}",
         )
 
-        # Toggle checklist step 1 passed=true via CLI, then complete card
+        # P4: Non-interactive CLI `board checklist` without an L3 UI ticket MUST be blocked
+        rc_chk_blk, chk_blk_env, _ = self.run_cli(
+            ["board", "checklist", "--card-id", "TASK-1", "--step", "1", "--passed", "true"],
+            project_dir=self.project_dir,
+        )
+        self.assert_true(
+            rc_chk_blk != 0
+            and chk_blk_env is not None
+            and chk_blk_env.get("ok") is False
+            and chk_blk_env.get("error", {}).get("code") == "AUTH_HUMAN_APPROVAL_REQUIRED",
+            f"P4 expected non-interactive CLI board checklist without ticket to fail with AUTH_HUMAN_APPROVAL_REQUIRED, got rc={rc_chk_blk} env={chk_blk_env}",
+        )
+
+        # Toggle checklist step 1 passed=true via L3 UI-ticket-approved CLI (or HumanUi), then complete card
         rc_chk, chk_env, _ = self.run_cli(
             ["board", "checklist", "--card-id", "TASK-1", "--step", "1", "--passed", "true"],
             project_dir=self.project_dir,
+            use_pty=True,
         )
         self.assert_true(
             rc_chk == 0
             and chk_env is not None
             and chk_env.get("ok") is True
             and chk_env["data"]["checklist"][0]["passed"] is True,
-            f"CLI board checklist toggle failed: rc={rc_chk} env={chk_env}",
+            f"L3 CLI board checklist toggle failed: rc={rc_chk} env={chk_env}",
         )
 
         rc, complete_env, _ = self.run_cli(

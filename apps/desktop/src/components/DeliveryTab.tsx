@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { PackageCheck, Rocket, ShieldAlert, ShieldCheck, Wifi } from "lucide-react";
+import { useEffect, useState } from "react";
+import { History, PackageCheck, Rocket, ShieldAlert, ShieldCheck, Wifi } from "lucide-react";
 import { useI18n } from "../i18n";
 import {
   dispatch,
@@ -17,14 +17,36 @@ interface RegistryRefreshReportDto {
   verified_ed25519: boolean;
 }
 
+interface DeployHistoryEntry {
+  target: string;
+  version: string;
+  dryRun: boolean;
+  ok: boolean;
+  timestamp: string;
+  detail: string;
+}
+
 interface Props {
   projectDir: string;
+}
+
+function bumpPatchVersion(raw: string): string {
+  const trimmed = raw.trim();
+  const m = trimmed.match(/^(\d+)\.(\d+)\.(\d+)(.*)$/);
+  if (!m) {
+    return trimmed ? `${trimmed}-1` : "1.0.1";
+  }
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]) + 1;
+  return `${major}.${minor}.${patch}${m[4] ?? ""}`;
 }
 
 export default function DeliveryTab({ projectDir }: Props) {
   const { t } = useI18n();
   const [preflight, setPreflight] = useState<PreflightReportDto | null>(null);
   const [version, setVersion] = useState("1.0.0");
+  const [lastExportedVersion, setLastExportedVersion] = useState<string | null>(null);
   const [bundleOutput, setBundleOutput] = useState<string | null>(null);
   const [mirrorResult, setMirrorResult] = useState<MirrorRaceDto | null>(null);
   const [registryUrl, setRegistryUrl] = useState("");
@@ -38,10 +60,20 @@ export default function DeliveryTab({ projectDir }: Props) {
   const [deployDryRun, setDeployDryRun] = useState(true);
   const [deployResult, setDeployResult] = useState<DeployTriggerReportDto | null>(null);
   const [deployError, setDeployError] = useState<string | null>(null);
+  const [deployHistory, setDeployHistory] = useState<DeployHistoryEntry[]>([]);
   const [confirmDeployOpen, setConfirmDeployOpen] = useState(false);
   const [deployBusy, setDeployBusy] = useState(false);
   const [confirmExportOpen, setConfirmExportOpen] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
+
+  useEffect(() => {
+    setPreflight(null);
+    setBundleOutput(null);
+    setLastExportedVersion(null);
+    setDeployResult(null);
+    setDeployError(null);
+    setDeployHistory([]);
+  }, [projectDir]);
 
   const handlePreflight = async () => {
     const res = await dispatch(projectDir, { command: "release_preflight" });
@@ -89,8 +121,10 @@ export default function DeliveryTab({ projectDir }: Props) {
         setBundleOutput(
           headerLines.length > 0 ? `${headerLines.join("\n")}\n\n${jsonBody}` : jsonBody
         );
+        setLastExportedVersion(version.trim());
       } else if (res.ok) {
         setBundleOutput(JSON.stringify(res.data, null, 2));
+        setLastExportedVersion(version.trim());
       } else {
         setBundleOutput(`导出 .tar.gz 失败：${res.error?.message ?? "未知错误"}`);
       }
@@ -153,11 +187,40 @@ export default function DeliveryTab({ projectDir }: Props) {
           dry_run: deployDryRun,
         },
       });
+      const timestamp = new Date().toLocaleTimeString();
       if (res.ok && res.data) {
-        setDeployResult(res.data as DeployTriggerReportDto);
+        const report = res.data as DeployTriggerReportDto;
+        setDeployResult(report);
+        setDeployHistory((prev) => [
+          {
+            target: report.target,
+            version: report.version,
+            dryRun: report.dry_run,
+            ok: report.dry_run || report.triggered,
+            timestamp,
+            detail: report.dry_run
+              ? "Dry-Run 命令预览成功"
+              : report.triggered
+                ? `已触发 (HTTP/Exit: ${report.http_status ?? "OK"})`
+                : `触发未完成 (${report.http_status ?? "ERR"})`,
+          },
+          ...prev.slice(0, 9),
+        ]);
       } else {
+        const errMsg = res.error?.message ?? "触发外部部署失败";
         setDeployResult(null);
-        setDeployError(res.error?.message ?? "触发外部部署失败");
+        setDeployError(errMsg);
+        setDeployHistory((prev) => [
+          {
+            target: deployTarget,
+            version,
+            dryRun: deployDryRun,
+            ok: false,
+            timestamp,
+            detail: errMsg,
+          },
+          ...prev.slice(0, 9),
+        ]);
       }
     } finally {
       setDeployBusy(false);
@@ -173,13 +236,21 @@ export default function DeliveryTab({ projectDir }: Props) {
     }
   };
 
+  const isSameAsLastExported =
+    lastExportedVersion !== null && lastExportedVersion === version.trim();
+
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
       {/* Delivery Preflight & Bundler */}
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div className="flex items-center gap-2">
-          <PackageCheck className="h-5 w-5 text-emerald-600" />
-          <h2 className="text-base font-semibold">标准交付打包与 5 项安全门禁 (`delivery`)</h2>
+        <div>
+          <div className="flex items-center gap-2">
+            <PackageCheck className="h-5 w-5 text-emerald-600" />
+            <h2 className="text-base font-semibold">标准交付打包与 5 项安全门禁 (`delivery`)</h2>
+          </div>
+          <p className="mt-0.5 text-xs text-slate-500">
+            发版前自动检查密钥泄露、敏感文件与未修问题，通过后即可生成并导出标准部署归档。
+          </p>
         </div>
 
         <div className="flex flex-wrap gap-2 text-xs">
@@ -210,6 +281,21 @@ export default function DeliveryTab({ projectDir }: Props) {
           </button>
         </div>
 
+        {isSameAsLastExported && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900">
+            <span>
+              提示：当前版本 <code>v{version}</code> 刚已导出，如需再次发布建议递增版本号以免覆盖历史包。
+            </span>
+            <button
+              type="button"
+              onClick={() => setVersion(bumpPatchVersion(version))}
+              className="rounded border border-amber-300 bg-white px-2 py-0.5 font-mono text-[11px] font-medium text-amber-900 hover:bg-amber-100"
+            >
+              版本号 +1 ({bumpPatchVersion(version)})
+            </button>
+          </div>
+        )}
+
         {preflight && (
           <div className="space-y-2 rounded-xl bg-slate-50 p-3 text-xs">
             <div className="flex items-center gap-1.5 font-semibold">
@@ -237,14 +323,19 @@ export default function DeliveryTab({ projectDir }: Props) {
 
       {/* Concurrent Mirror Race */}
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Wifi className="h-5 w-5 text-slate-800" />
-            <h2 className="text-base font-semibold">2 秒并发镜像测速 (`runtime-mgr`)</h2>
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <Wifi className="h-5 w-5 text-slate-800" />
+              <h2 className="text-base font-semibold">2 秒并发镜像测速 (`runtime-mgr`)</h2>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">
+              安装工具或依赖较慢时，一键测试国内外软件源延迟，自动择优加速下载。
+            </p>
           </div>
           <button
             onClick={() => void handleRaceMirrors()}
-            className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+            className="shrink-0 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
           >
             立即测速择优
           </button>
@@ -273,7 +364,7 @@ export default function DeliveryTab({ projectDir }: Props) {
         )}
       </section>
 
-      {/* Track-B Signed Registry Hot-Update (Ed25519) */}
+      {/* Track-B Signed Registry Hot-Update (Ed25519) - MUST stay mounted & visible in DOM */}
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -309,49 +400,56 @@ export default function DeliveryTab({ projectDir }: Props) {
           />
         </div>
 
-        {(registryResult || registryError) && (
-          <div
-            data-testid="registry-refresh-result"
-            className={`rounded-xl p-3 text-xs ${
-              registryError
-                ? "border border-rose-200 bg-rose-50 text-rose-700"
-                : "border border-emerald-200 bg-emerald-50 text-emerald-950"
-            }`}
-          >
-            {registryError ? (
-              <div>{registryError}</div>
-            ) : (
-              registryResult && (
-                <div className="space-y-1 font-mono text-[11px]">
-                  <div className="font-sans text-xs font-semibold text-emerald-800">
-                    {t("registryRefreshSuccess")}
-                  </div>
-                  <div>
-                    asset_kind: <strong>{registryResult.asset_kind}</strong> · version:{" "}
-                    <strong>{registryResult.version}</strong> · verified_ed25519:{" "}
-                    <strong>{String(registryResult.verified_ed25519)}</strong>
-                  </div>
-                  <div className="break-all text-slate-700">sha256: {registryResult.sha256}</div>
-                  {registryResult.installed_path && (
-                    <div className="break-all text-slate-600">
-                      installed_path: {registryResult.installed_path}
-                    </div>
-                  )}
+        <div
+          data-testid="registry-refresh-result"
+          className={
+            registryResult || registryError
+              ? `rounded-xl p-3 text-xs ${
+                  registryError
+                    ? "border border-rose-200 bg-rose-50 text-rose-700"
+                    : "border border-emerald-200 bg-emerald-50 text-emerald-950"
+                }`
+              : "text-[11px] text-slate-400"
+          }
+        >
+          {registryError ? (
+            <div>{registryError}</div>
+          ) : registryResult ? (
+            <div className="space-y-1 font-mono text-[11px]">
+              <div className="font-sans text-xs font-semibold text-emerald-800">
+                {t("registryRefreshSuccess")}
+              </div>
+              <div>
+                asset_kind: <strong>{registryResult.asset_kind}</strong> · version:{" "}
+                <strong>{registryResult.version}</strong> · verified_ed25519:{" "}
+                <strong>{String(registryResult.verified_ed25519)}</strong>
+              </div>
+              <div className="break-all text-slate-700">sha256: {registryResult.sha256}</div>
+              {registryResult.installed_path && (
+                <div className="break-all text-slate-600">
+                  installed_path: {registryResult.installed_path}
                 </div>
-              )
-            )}
-          </div>
-        )}
+              )}
+            </div>
+          ) : (
+            <span>尚未执行热更新；填写官方签名清单地址与公钥后点击右上角按钮即可验证更新。</span>
+          )}
+        </div>
       </section>
 
       {/* External Deployment Triggers (1Panel / Coolify / Dokploy / SSH) */}
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Rocket className="h-5 w-5 text-indigo-600" />
-            <h2 className="text-base font-semibold">
-              外部运维平台与纯 Rust SSH 发布触发器（L3 人工确认）
-            </h2>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <Rocket className="h-5 w-5 text-indigo-600" />
+              <h2 className="text-base font-semibold">
+                外部运维平台与纯 Rust SSH 发布触发器（L3 人工确认）
+              </h2>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">
+              将已通过安全体检的版本发布到 1Panel / Coolify / Dokploy 或远程主机；默认开启 Dry-Run 仅预览命令，安全无副作用。
+            </p>
           </div>
           <label className="flex items-center gap-1.5 text-xs text-slate-600">
             <input
@@ -394,7 +492,7 @@ export default function DeliveryTab({ projectDir }: Props) {
           />
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <button
             onClick={() => void handleDeployTrigger()}
             className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
@@ -404,6 +502,11 @@ export default function DeliveryTab({ projectDir }: Props) {
           <span className="text-[11px] text-slate-500">
             除本机回环地址外强制要求 HTTPS；SSH 使用纯 Rust russh（零 OpenSSL）。
           </span>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+          <span className="font-semibold text-slate-700">发版回滚指引：</span>
+          若发布后发现线上异常，可先到「安全与模板」页还原发版前的时光机快照，或将上方版本号改为上一个稳定版本重新导出交付包并触发部署。
         </div>
 
         {deployError && (
@@ -425,6 +528,31 @@ export default function DeliveryTab({ projectDir }: Props) {
             {deployResult.response_excerpt && (
               <div className="text-[11px] text-slate-600">{deployResult.response_excerpt}</div>
             )}
+          </div>
+        )}
+
+        {deployHistory.length > 0 && (
+          <div className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
+            <div className="flex items-center gap-1.5 font-semibold text-slate-700">
+              <History className="h-3.5 w-3.5 text-slate-500" />
+              <span>本次会话发布记录 ({deployHistory.length})</span>
+            </div>
+            <div className="space-y-1">
+              {deployHistory.map((item, idx) => (
+                <div
+                  key={`${item.timestamp}-${idx}`}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-1.5 text-[11px]"
+                >
+                  <span className="font-mono text-slate-700">
+                    {item.timestamp} · {item.target} · v{item.version}
+                    {item.dryRun ? " (Dry-Run)" : ""}
+                  </span>
+                  <span className={item.ok ? "text-emerald-700" : "text-rose-700"}>
+                    {item.detail}
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </section>

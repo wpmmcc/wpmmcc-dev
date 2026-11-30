@@ -49,9 +49,9 @@ use wpmmcc_pm_engine::{
     checkpoint::{create_checkpoint, list_checkpoints, restore_checkpoint},
     index::LocalIndex,
     lock::ProjectWriteLock,
-    official_templates::{instantiate_official_template, list_official_templates},
+    official_templates::{instantiate_official_template_with_options, list_official_templates},
     secrets::{SecretBackend, list_secret_keys, resolve_runtime_secrets, set_secret},
-    template::{import_template, pack_template, preview_template, upgrade_template},
+    template::{import_template_with_options, pack_template, preview_template, upgrade_template},
     watcher::EchoSuppressor,
 };
 use wpmmcc_protocol::{
@@ -77,7 +77,10 @@ pub enum CallerContext {
         ui_nonce: Option<String>,
     },
     /// External Agent via `wpmmcc-dev-mcp`. Locked to a single `project_id`; L3 strictly forbidden.
-    AgentMcp { session_project_id: Option<String> },
+    AgentMcp {
+        session_project_id: Option<String>,
+        session_id: String,
+    },
 }
 
 /// Lightweight real-time change notification emitted to UI subscribers.
@@ -100,6 +103,7 @@ pub struct CommandBus {
     identity: Arc<DeviceIdentity>,
     l3_fallback_key: [u8; 32],
     direct_listener: Arc<tokio::sync::Mutex<Option<Arc<DirectSyncListener>>>>,
+    hw_cache: Arc<std::sync::Mutex<Option<(Instant, wpmmcc_protocol::HardwareReport)>>>,
     storage_init_error: Option<String>,
 }
 
@@ -157,7 +161,51 @@ impl CommandBus {
             identity: Arc::new(identity),
             l3_fallback_key,
             direct_listener: Arc::new(tokio::sync::Mutex::new(None)),
+            hw_cache: Arc::new(std::sync::Mutex::new(None)),
             storage_init_error,
+        }
+    }
+
+    fn collect_hardware_report_fresh(&self) -> wpmmcc_protocol::HardwareReport {
+        let mut extra_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(env_bin) = std::env::var_os("WPMMCC_BIN_DIR")
+            && !env_bin.is_empty()
+        {
+            extra_dirs.push(PathBuf::from(env_bin));
+        }
+        extra_dirs.push(self.profile.bin_dir.clone());
+        let mut report = wpmmcc_hw_advisor::collect_hardware_report_with_bins(&extra_dirs);
+        for tool in &mut report.tools {
+            if !tool.installed {
+                for dir in &extra_dirs {
+                    if let Some(found) = check_executable_in_dir(dir, &tool.name) {
+                        tool.installed = true;
+                        tool.resolved_path = Some(found.to_string_lossy().to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        if let Ok(mut guard) = self.hw_cache.lock() {
+            *guard = Some((Instant::now(), report.clone()));
+        }
+        report
+    }
+
+    fn get_cached_hardware_report(&self) -> wpmmcc_protocol::HardwareReport {
+        const HW_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+        if let Ok(guard) = self.hw_cache.lock()
+            && let Some((ts, ref cached)) = *guard
+            && ts.elapsed() < HW_CACHE_TTL
+        {
+            return cached.clone();
+        }
+        self.collect_hardware_report_fresh()
+    }
+
+    fn invalidate_hw_cache(&self) {
+        if let Ok(mut guard) = self.hw_cache.lock() {
+            *guard = None;
         }
     }
 
@@ -580,7 +628,7 @@ impl CommandBus {
             String::new()
         };
 
-        let env = self.dispatch_inner(caller, project_dir, req, started).await;
+        let mut env = self.dispatch_inner(caller, project_dir, req, started).await;
 
         if should_audit && self.storage_init_error.is_none() {
             let (caller_kind, caller_id) = caller_audit_identity(caller);
@@ -599,7 +647,7 @@ impl CommandBus {
                 req_summary
             };
             let detail_summary: String = redact_secrets(&detail_raw).chars().take(512).collect();
-            let _ = self.index.record_audit_log(
+            if let Err(err) = self.index.record_audit_log(
                 caller_kind,
                 &caller_id,
                 command_id,
@@ -608,7 +656,19 @@ impl CommandBus {
                 env.ok,
                 err_code,
                 &detail_summary,
-            );
+            ) {
+                tracing::error!(
+                    error = %err,
+                    command_id = %command_id,
+                    caller_kind = %caller_kind,
+                    caller_id = %caller_id,
+                    "Failed to persist audit log entry"
+                );
+                env.advisory_warnings.push(AdvisoryWarning {
+                    code: "AUDIT_LOG_WRITE_FAILED".to_string(),
+                    message: format!("审计日志写入失败（请检查本地 index.sqlite 状态与磁盘空间）: {err}"),
+                });
+            }
         }
 
         env
@@ -630,7 +690,7 @@ impl CommandBus {
         // Global commands that do not require an existing project directory.
         match &req {
             CommandRequest::HwDoctor => {
-                let report = wpmmcc_hw_advisor::collect_hardware_report();
+                let report = self.collect_hardware_report_fresh();
                 return ok_json(command_id, None, &report, vec![], started);
             }
             CommandRequest::MirrorRace { preset } => {
@@ -697,8 +757,13 @@ impl CommandBus {
                     ),
                 };
             }
-            CommandRequest::ProjectInit { dir, name, profile } => {
-                return self.handle_project_init(dir, name, *profile, started);
+            CommandRequest::ProjectInit {
+                dir,
+                name,
+                profile,
+                overwrite,
+            } => {
+                return self.handle_project_init(dir, name, *profile, *overwrite, started);
             }
             CommandRequest::ProjectList => {
                 return match self.index.list_projects() {
@@ -752,11 +817,15 @@ impl CommandBus {
                 template_path,
                 dest_dir,
                 project_name,
+                overwrite,
             } => {
-                return match import_template(
+                return match import_template_with_options(
                     Path::new(template_path),
                     Path::new(dest_dir),
                     project_name,
+                    false,
+                    &[],
+                    *overwrite,
                 ) {
                     Ok(rep) => {
                         let dest = PathBuf::from(&rep.project_dir);
@@ -842,6 +911,7 @@ impl CommandBus {
                 template_id,
                 dest_dir,
                 project_name,
+                overwrite,
             } => {
                 return match self
                     .handle_cloud_template_install(
@@ -849,6 +919,7 @@ impl CommandBus {
                         template_id,
                         dest_dir,
                         project_name,
+                        *overwrite,
                     )
                     .await
                 {
@@ -922,6 +993,7 @@ impl CommandBus {
                 .await
                 {
                     Ok(rep) => {
+                        self.invalidate_hw_cache();
                         self.emit("runtime.installed", None, &rep.tool_id);
                         ok_json(command_id, None, &rep, vec![], started)
                     }
@@ -952,11 +1024,13 @@ impl CommandBus {
                 template_id,
                 dest_dir,
                 project_name,
+                overwrite,
             } => {
-                return match instantiate_official_template(
+                return match instantiate_official_template_with_options(
                     template_id,
                     Path::new(dest_dir),
                     project_name,
+                    *overwrite,
                 ) {
                     Ok(rep) => {
                         let dest = PathBuf::from(&rep.project_dir);
@@ -1113,6 +1187,7 @@ impl CommandBus {
         // Scope Jail: MCP sessions are locked to their startup project_id.
         if let CallerContext::AgentMcp {
             session_project_id: Some(bound_id),
+            ..
         } = caller
             && bound_id != &project.project_id
         {
@@ -1142,7 +1217,8 @@ impl CommandBus {
                 acceptance_criteria,
             } => self.handle_spec_propose(
                 &project_root,
-                &project,
+                project,
+                caller,
                 title,
                 summary_plain,
                 acceptance_criteria,
@@ -1185,6 +1261,8 @@ impl CommandBus {
                 title,
                 column,
                 note,
+                expected_revision,
+                claimed_by,
             } => self.handle_board_upsert(
                 &project_root,
                 &project,
@@ -1193,14 +1271,23 @@ impl CommandBus {
                 title,
                 column,
                 note,
+                expected_revision,
+                claimed_by,
             ),
             CommandRequest::BoardChecklistToggle {
                 card_id,
                 step,
                 passed,
-            } => self.handle_board_checklist_toggle(&project_root, &project, &card_id, step, passed),
-            CommandRequest::BoardComplete { card_id } => {
-                self.handle_board_complete(&project_root, &project, &card_id)
+            } => self.handle_board_checklist_toggle(
+                &project_root,
+                &project,
+                caller,
+                &card_id,
+                step,
+                passed,
+            ),
+            CommandRequest::BoardComplete { card_id, force } => {
+                self.handle_board_complete(&project_root, &project, caller, &card_id, force)
             }
             CommandRequest::BoardSyncExternal {
                 provider,
@@ -1289,15 +1376,36 @@ impl CommandBus {
                 card_id,
                 summary_plain,
                 checklist,
-            } => self.handle_test_submit(&project_root, &project, &card_id, &summary_plain, checklist),
+            } => self.handle_test_submit(
+                &project_root,
+                &project,
+                caller,
+                &card_id,
+                &summary_plain,
+                checklist,
+            ),
             CommandRequest::TestRun { target_id, inputs } => {
                 self.handle_test_run(&project_root, &project, &target_id, &inputs)
                     .await
             }
             CommandRequest::IssueList { status } => self.handle_issue_list(&project_root, status),
-            CommandRequest::IssueCreate { title, description } => {
-                self.handle_issue_create(&project_root, &project, title, description)
-            }
+            CommandRequest::IssueCreate {
+                title,
+                description,
+                target_id,
+                page_url,
+                expected_behavior,
+                repro_steps,
+            } => self.handle_issue_create(
+                &project_root,
+                &project,
+                title,
+                description,
+                target_id,
+                page_url,
+                expected_behavior,
+                repro_steps,
+            ),
             CommandRequest::IssueClaim { issue_id, agent_id } => {
                 self.handle_issue_claim(&project_root, &project, caller, &issue_id, agent_id)
             }
@@ -1305,12 +1413,15 @@ impl CommandBus {
                 issue_id,
                 fix_summary_plain,
                 knowledge_note,
+                agent_id,
             } => self.handle_issue_resolve(
                 &project_root,
                 &project,
+                caller,
                 &issue_id,
                 fix_summary_plain,
                 knowledge_note,
+                agent_id,
             ),
             CommandRequest::IssueVerify { issue_id, approved } => {
                 self.handle_issue_verify(&project_root, &project, &issue_id, approved)
@@ -1683,6 +1794,7 @@ impl CommandBus {
         dir: &str,
         name: &str,
         profile: ProjectProfile,
+        overwrite: bool,
         started: Instant,
     ) -> CommandEnvelope<serde_json::Value> {
         let trimmed_name = name.trim();
@@ -1696,6 +1808,38 @@ impl CommandBus {
         }
 
         let target = PathBuf::from(dir);
+        let target_non_empty = match wpmmcc_pm_engine::dir_has_entries(&target) {
+            Ok(v) => v,
+            Err(e) => {
+                return CommandEnvelope::failure(
+                    "project.init",
+                    None,
+                    internal_err(&format!("检查目标项目目录状态失败: {e}")),
+                    meta_elapsed(started),
+                );
+            }
+        };
+        if target_non_empty && !overwrite {
+            return CommandEnvelope::failure(
+                "project.init",
+                None,
+                invalid_params(
+                    "目标目录已存在项目或文件，为防止覆盖您的业务代码与规则已拦截初始化。请更换新目录，或显式确认备份并覆盖 (--overwrite)。",
+                ),
+                meta_elapsed(started),
+            );
+        }
+        if target_non_empty && overwrite
+            && let Err(e) = create_checkpoint(&target, "Auto backup before re-init")
+        {
+            return CommandEnvelope::failure(
+                "project.init",
+                None,
+                pm_err_to_cmd_err(e),
+                meta_elapsed(started),
+            );
+        }
+
         if let Err(e) = fs::create_dir_all(&target) {
             return CommandEnvelope::failure(
                 "project.init",
@@ -1705,8 +1849,21 @@ impl CommandBus {
             );
         }
 
+        let existing_proj = if overwrite {
+            load_project(&target).ok()
+        } else {
+            None
+        };
         let slug = slugify(trimmed_name);
-        let project_id = format!("proj_{}", Uuid::new_v4().simple());
+        let project_id = existing_proj
+            .as_ref()
+            .map(|p| p.project_id.clone())
+            .unwrap_or_else(|| format!("proj_{}", Uuid::new_v4().simple()));
+        let created_at = existing_proj
+            .as_ref()
+            .map(|p| p.created_at.clone())
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
+        let spec_frozen = existing_proj.as_ref().map(|p| p.spec_frozen).unwrap_or(false);
         let project = WpmmccProject {
             schema_version: "1.0".to_string(),
             project_id: project_id.clone(),
@@ -1715,8 +1872,8 @@ impl CommandBus {
             profile,
             mode: ProjectMode::DevLocal,
             governance_level: "soft_advisory".to_string(),
-            created_at: Utc::now().to_rfc3339(),
-            spec_frozen: false,
+            created_at,
+            spec_frozen,
         };
 
         for sub in [
@@ -1746,15 +1903,9 @@ impl CommandBus {
         let workspace_toml = render_workspace_toml(profile, &slug);
         let run_json = render_default_run_json(profile);
         let constitution_md = render_constitution_md(profile, trimmed_name);
-        let charter_md = format!(
-            "# 项目启动卡：{trimmed_name}\n\n- 项目类型：`{}`\n- 治理级别：软规范引导 + L3 安全红线\n- 下一步：在外部 Agent 工具中执行 `get_project_brief` 开始需求澄清与开发。\n",
-            profile.as_str()
-        );
-        let agents_md = format!(
-            "# AGENTS.md\n\n本项目由 **wpmmcc-dev** 托管（类型：`{}`）。\n\n## 会话必做规则\n1. 起步先调用 `get_project_brief`（或 `wpmmcc-dev brief --json`）获取完整上下文。\n2. `standards/constitution.md` 与 `.env*` 为人类只读红线，禁止改写或读取真实密钥。\n3. 需求未冻结前可通过 `request_user_decision` 向小白发起白话选择题，再调用 `manage_spec` 起草规格书。\n4. 提测时请调用 `submit_for_testing` 并附带 3~5 条白话验收步骤。\n",
-            profile.as_str()
-        );
-        let skill_md = "---\nname: wpmmcc-workflow\ndescription: Standard workflow for wpmmcc-dev projects.\n---\n\n# wpmmcc-dev 标准协同工作流\n\n1. 先调 `get_project_brief`；\n2. 需求模糊时调 `request_user_decision`；\n3. 规格就绪调 `manage_spec`；\n4. 提测调 `submit_for_testing`；\n5. 修复缺陷调 `manage_issues`。\n";
+        let charter_md = wpmmcc_pm_engine::render_charter_md(trimmed_name, profile, None);
+        let agents_md = wpmmcc_pm_engine::render_agents_md(trimmed_name, profile, None);
+        let skill_md = wpmmcc_pm_engine::render_default_skill_md();
 
         let writes: Vec<(&str, String)> = vec![
             ("workspace.toml", workspace_toml),
@@ -1775,6 +1926,12 @@ impl CommandBus {
             );
         }
         for (rel, content) in writes {
+            if overwrite
+                && matches!(rel, "standards/constitution.md" | "specs/charter.md")
+                && target.join(rel).is_file()
+            {
+                continue;
+            }
             if let Err(e) = sandbox::atomic_write_str(&target.join(rel), &content) {
                 return CommandEnvelope::failure(
                     "project.init",
@@ -2000,17 +2157,28 @@ impl CommandBus {
                 .push("已启用领域宪法 standards/constitution.md（只读约束）。".to_string());
         }
 
+        let (constitution_markdown, charter_markdown) = if include_standards {
+            (
+                read_markdown_capped(&root.join("standards/constitution.md"), 16_384),
+                read_markdown_capped(&root.join("specs/charter.md"), 16_384),
+            )
+        } else {
+            (None, None)
+        };
+
         let brief = ProjectBriefData {
             project: project.clone(),
             spec,
             open_issues_count,
             pending_decisions_count,
             board_cards_count: cards.len() as u32,
-            hardware_summary: Some(wpmmcc_hw_advisor::collect_hardware_report()),
+            hardware_summary: Some(self.get_cached_hardware_report()),
             advisory_notes,
             secret_keys,
             port_leases,
             active_changes_count,
+            constitution_markdown,
+            charter_markdown,
         };
 
         Ok((serde_json::to_value(brief).unwrap(), vec![]))
@@ -2027,11 +2195,22 @@ impl CommandBus {
     fn handle_spec_propose(
         &self,
         root: &Path,
-        project: &WpmmccProject,
+        mut project: WpmmccProject,
+        caller: &CallerContext,
         title: String,
         summary_plain: String,
         acceptance_criteria: Vec<String>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        if project.spec_frozen && matches!(caller, CallerContext::AgentMcp { .. }) {
+            return Err(CommandError {
+                code: ErrorCode::AuthHumanApprovalRequired,
+                message: "规格书已由人类冻结，Agent 不可直接覆盖基线规格".to_string(),
+                hint: "请改用 manage_spec(action=\"propose_delta\") 提交需求变更提案，或请用户在桌面端修改规格。"
+                    .to_string(),
+                retryable: false,
+            });
+        }
+
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
         let spec = SpecDocument {
             title,
@@ -2059,8 +2238,20 @@ impl CommandBus {
         sandbox::atomic_write_str(&md_path, &md)
             .map_err(|e| internal_err(&format!("写入 specs/baseline.md 失败: {e}")))?;
 
+        let mut warnings = Vec::new();
+        if project.spec_frozen {
+            project.spec_frozen = false;
+            sandbox::atomic_write_json(&root.join("wpmmcc.json"), &project)
+                .map_err(|e| internal_err(&format!("更新 wpmmcc.json 解冻状态失败: {e}")))?;
+            warnings.push(AdvisoryWarning {
+                code: "SPEC_AUTO_UNFROZEN".to_string(),
+                message: "规格书已由人类重新起草并自动解除冻结状态，请在确认新版基线后重新冻结。"
+                    .to_string(),
+            });
+        }
+
         self.record_project_write(root, &project.project_id, "spec.proposed", &spec.title);
-        Ok((serde_json::to_value(&spec).unwrap(), vec![]))
+        Ok((serde_json::to_value(&spec).unwrap(), warnings))
     }
 
     fn handle_spec_freeze(
@@ -2383,6 +2574,8 @@ impl CommandBus {
         title: String,
         column: BoardColumn,
         note: Option<String>,
+        expected_revision: Option<u32>,
+        claimed_by: Option<String>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         if column == BoardColumn::Done && matches!(caller, CallerContext::AgentMcp { .. }) {
             return Err(CommandError {
@@ -2401,17 +2594,47 @@ impl CommandBus {
         let path = sandbox::safe_join_in_sandbox(root, &format!("board/{cid}.json"))?;
         let existing: Option<BoardCard> = read_json_optional(&path);
 
+        let current_rev = existing.as_ref().map(|c| c.revision).unwrap_or(0);
+        if let Some(exp) = expected_revision
+            && current_rev != exp
+        {
+            return Err(invalid_params(&format!(
+                "看板卡片 `{cid}` 发生并发版本冲突：期望版本 revision={exp}，当前磁盘版本 revision={current_rev}，请刷新看板后重试"
+            )));
+        }
+
+        let next_claimed_by = match claimed_by {
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => existing.as_ref().and_then(|c| c.claimed_by.clone()),
+        };
+
         let card = BoardCard {
             card_id: cid.clone(),
             title,
             column,
             note,
             updated_by: match caller {
-                CallerContext::AgentMcp { .. } => "agent".to_string(),
-                _ => "human".to_string(),
+                CallerContext::AgentMcp { session_id, .. } => {
+                    if session_id.trim().is_empty() {
+                        "agent".to_string()
+                    } else {
+                        session_id.trim().to_string()
+                    }
+                }
+                CallerContext::HumanUi => "human-ui".to_string(),
+                CallerContext::LocalCli { .. } => "human-cli".to_string(),
             },
             updated_at: Utc::now().to_rfc3339(),
             checklist: existing.map(|c| c.checklist).unwrap_or_default(),
+            claimed_by: next_claimed_by,
+            revision: current_rev.saturating_add(1).max(1),
         };
         sandbox::atomic_write_json(&path, &card)
             .map_err(|e| internal_err(&format!("保存看板卡片失败: {e}")))?;
@@ -2432,6 +2655,7 @@ impl CommandBus {
         &self,
         root: &Path,
         project: &WpmmccProject,
+        caller: &CallerContext,
         card_id: &str,
         step: u32,
         passed: bool,
@@ -2444,13 +2668,19 @@ impl CommandBus {
         let path = sandbox::safe_join_in_sandbox(root, &format!("board/{clean_id}.json"))?;
         let mut card: BoardCard = read_json_optional(&path)
             .ok_or_else(|| invalid_params(&format!("未找到看板卡片 {clean_id}")))?;
+        normalize_legacy_checklist_steps(&mut card.checklist);
         let item = card
             .checklist
             .iter_mut()
             .find(|c| c.step == step)
             .ok_or_else(|| invalid_params(&format!("看板卡片 {clean_id} 不存在验收步骤 #{step}")))?;
         item.passed = passed;
-        card.updated_by = "human".to_string();
+        card.updated_by = match caller {
+            CallerContext::HumanUi => "human-ui".to_string(),
+            CallerContext::LocalCli { .. } => "human-cli".to_string(),
+            CallerContext::AgentMcp { session_id, .. } => session_id.clone(),
+        };
+        card.revision = card.revision.saturating_add(1).max(1);
         card.updated_at = Utc::now().to_rfc3339();
         sandbox::atomic_write_json(&path, &card)
             .map_err(|e| internal_err(&format!("更新验收清单状态失败: {e}")))?;
@@ -2467,39 +2697,77 @@ impl CommandBus {
         &self,
         root: &Path,
         project: &WpmmccProject,
+        caller: &CallerContext,
         card_id: &str,
+        force: bool,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
         let path = sandbox::safe_join_in_sandbox(root, &format!("board/{card_id}.json"))?;
         let mut card: BoardCard = read_json_optional(&path)
             .ok_or_else(|| invalid_params(&format!("未找到看板卡片 {card_id}")))?;
-        if card.column != BoardColumn::Testing && card.column != BoardColumn::Done {
-            return Err(invalid_params(
-                "只有处于「待我测试 (testing)」列的任务卡片才能执行验收通过",
-            ));
-        }
-        if !card.checklist.is_empty() && card.checklist.iter().any(|item| !item.passed) {
-            return Err(invalid_params(
-                "尚有未勾选通过的验收步骤，请逐条测试勾选后再完成验收",
-            ));
+        let mut warnings = Vec::new();
+        if !force {
+            if card.column != BoardColumn::Testing && card.column != BoardColumn::Done {
+                return Err(invalid_params(
+                    "只有处于「待我测试 (testing)」列的任务卡片才能执行验收通过",
+                ));
+            }
+            if !card.checklist.is_empty() && card.checklist.iter().any(|item| !item.passed) {
+                return Err(invalid_params(
+                    "尚有未勾选通过的验收步骤，请逐条测试勾选后再完成验收",
+                ));
+            }
+        } else {
+            warnings.push(AdvisoryWarning {
+                code: "BOARD_COMPLETE_FORCED".to_string(),
+                message: format!(
+                    "任务卡片 `{card_id}` 已由人类强制确认完成（跳过列状态或未勾选验收步骤检查）。"
+                ),
+            });
         }
         card.column = BoardColumn::Done;
-        card.updated_by = "human".to_string();
+        card.updated_by = match caller {
+            CallerContext::HumanUi => "human-ui".to_string(),
+            CallerContext::LocalCli { .. } => "human-cli".to_string(),
+            CallerContext::AgentMcp { session_id, .. } => session_id.clone(),
+        };
+        card.revision = card.revision.saturating_add(1).max(1);
         card.updated_at = Utc::now().to_rfc3339();
         sandbox::atomic_write_json(&path, &card)
             .map_err(|e| internal_err(&format!("更新卡片完成状态失败: {e}")))?;
-        self.record_project_write(root, &project.project_id, "board.completed", card_id);
-        Ok((serde_json::to_value(&card).unwrap(), vec![]))
+        let event = if force {
+            "board.completed.forced"
+        } else {
+            "board.completed"
+        };
+        self.record_project_write(root, &project.project_id, event, card_id);
+        Ok((serde_json::to_value(&card).unwrap(), warnings))
     }
 
     fn handle_test_submit(
         &self,
         root: &Path,
         project: &WpmmccProject,
+        caller: &CallerContext,
         card_id: &str,
         summary_plain: &str,
         checklist: Vec<ChecklistItem>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let mut seen_steps = std::collections::BTreeSet::new();
+        for item in &checklist {
+            if item.step == 0 {
+                return Err(invalid_params(
+                    "验收清单步骤编号 step 必须为大于 0 的正整数",
+                ));
+            }
+            if !seen_steps.insert(item.step) {
+                return Err(invalid_params(&format!(
+                    "验收清单存在重复的步骤编号 step #{}，请确保每个步骤编号唯一",
+                    item.step
+                )));
+            }
+        }
+
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
         let path = sandbox::safe_join_in_sandbox(root, &format!("board/{card_id}.json"))?;
         let mut card: BoardCard = read_json_optional(&path).unwrap_or_else(|| BoardCard {
@@ -2510,10 +2778,44 @@ impl CommandBus {
             updated_by: "agent".to_string(),
             updated_at: Utc::now().to_rfc3339(),
             checklist: vec![],
+            claimed_by: None,
+            revision: 0,
         });
+
+        let prev_passed: std::collections::BTreeSet<(String, String)> = card
+            .checklist
+            .iter()
+            .filter(|item| item.passed)
+            .map(|item| (item.action.trim().to_string(), item.expected.trim().to_string()))
+            .collect();
+
+        if checklist.is_empty() && !card.checklist.is_empty() {
+            // Preserve existing human-reviewed checklist instead of wiping it on an empty resubmit.
+        } else {
+            card.checklist = checklist
+                .into_iter()
+                .map(|mut item| {
+                    let key = (item.action.trim().to_string(), item.expected.trim().to_string());
+                    item.passed = prev_passed.contains(&key);
+                    item
+                })
+                .collect();
+        }
+
         card.column = BoardColumn::Testing;
         card.note = Some(summary_plain.to_string());
-        card.checklist = checklist;
+        card.updated_by = match caller {
+            CallerContext::AgentMcp { session_id, .. } => {
+                if session_id.trim().is_empty() {
+                    "agent".to_string()
+                } else {
+                    session_id.trim().to_string()
+                }
+            }
+            CallerContext::HumanUi => "human-ui".to_string(),
+            CallerContext::LocalCli { .. } => "human-cli".to_string(),
+        };
+        card.revision = card.revision.saturating_add(1).max(1);
         card.updated_at = Utc::now().to_rfc3339();
 
         sandbox::atomic_write_json(&path, &card)
@@ -2568,12 +2870,17 @@ impl CommandBus {
         Ok((serde_json::json!({ "issues": issues }), vec![]))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_issue_create(
         &self,
         root: &Path,
         project: &WpmmccProject,
         title: String,
         description: String,
+        target_id: Option<String>,
+        page_url: Option<String>,
+        expected_behavior: Option<String>,
+        repro_steps: Option<String>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
         let id = format!("ISS-{}", &Uuid::new_v4().simple().to_string()[..6]);
@@ -2585,6 +2892,11 @@ impl CommandBus {
             description,
             fix_summary_plain: None,
             claimed_by: None,
+            claimed_at: None,
+            target_id: clean_optional_str(target_id),
+            page_url: clean_optional_str(page_url),
+            expected_behavior: clean_optional_str(expected_behavior),
+            repro_steps: clean_optional_str(repro_steps),
             created_at: now.clone(),
             updated_at: now,
         };
@@ -2632,22 +2944,28 @@ impl CommandBus {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| match caller {
-                CallerContext::AgentMcp { .. } => "mcp-agent".to_string(),
-                _ => "human".to_string(),
+                CallerContext::AgentMcp { session_id, .. } => {
+                    if session_id.trim().is_empty() {
+                        format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..8])
+                    } else {
+                        session_id.trim().to_string()
+                    }
+                }
+                CallerContext::HumanUi => "human-ui".to_string(),
+                CallerContext::LocalCli { .. } => "human-cli".to_string(),
             });
-        if rec.status == IssueStatus::InProgress
-            && rec
-                .claimed_by
-                .as_deref()
-                .is_some_and(|cur| !cur.is_empty() && cur != claimant)
+        let now = Utc::now();
+        if is_claim_lease_active(&rec, now) && rec.claimed_by.as_deref() != Some(claimant.as_str())
         {
             return Err(invalid_params(
-                "该 Issue 已被其他 Agent 认领锁定，避免并发覆盖",
+                "该 Issue 已被其他 Agent 认领锁定（租约未过期），避免并发覆盖",
             ));
         }
+        let now_str = now.to_rfc3339();
         rec.status = IssueStatus::InProgress;
         rec.claimed_by = Some(claimant.clone());
-        rec.updated_at = Utc::now().to_rfc3339();
+        rec.claimed_at = Some(now_str.clone());
+        rec.updated_at = now_str;
         sandbox::atomic_write_json(&path, &rec)
             .map_err(|e| internal_err(&format!("认领 Issue 失败: {e}")))?;
         self.record_project_write(
@@ -2659,21 +2977,53 @@ impl CommandBus {
         Ok((serde_json::to_value(&rec).unwrap(), vec![]))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_issue_resolve(
         &self,
         root: &Path,
         project: &WpmmccProject,
+        caller: &CallerContext,
         issue_id: &str,
         fix_summary_plain: String,
         knowledge_note: Option<String>,
+        agent_id: Option<String>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
         let path = sandbox::safe_join_in_sandbox(root, &format!("issues/{issue_id}.json"))?;
         let mut rec: IssueRecord = read_json_optional(&path)
             .ok_or_else(|| invalid_params(&format!("未找到 Issue {issue_id}")))?;
+        if rec.status == IssueStatus::Closed {
+            return Err(invalid_params(
+                "该 Issue 已由人类确认关闭，不可再标记为待复测；如需继续跟进请新建 Issue 或由人类重新打开",
+            ));
+        }
+        let actor = agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| match caller {
+                CallerContext::AgentMcp { session_id, .. } => session_id.trim().to_string(),
+                _ => "human".to_string(),
+            });
+        let now = Utc::now();
+        if matches!(caller, CallerContext::AgentMcp { .. })
+            && is_claim_lease_active(&rec, now)
+            && rec.claimed_by.as_deref() != Some(actor.as_str())
+        {
+            return Err(CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: format!(
+                    "该 Issue 正在由 `{}` 认领处理中（租约未过期），当前 Agent (`{actor}`) 不能越权标记已解决",
+                    rec.claimed_by.as_deref().unwrap_or("")
+                ),
+                hint: "请等待认领方完成修复、租约 30 分钟过期或认领其他未锁定 Issue。".to_string(),
+                retryable: false,
+            });
+        }
         rec.status = IssueStatus::ReadyForRetest;
         rec.fix_summary_plain = Some(fix_summary_plain);
-        rec.updated_at = Utc::now().to_rfc3339();
+        rec.updated_at = now.to_rfc3339();
         sandbox::atomic_write_json(&path, &rec)
             .map_err(|e| internal_err(&format!("更新 Issue 失败: {e}")))?;
 
@@ -2699,11 +3049,18 @@ impl CommandBus {
         let path = sandbox::safe_join_in_sandbox(root, &format!("issues/{issue_id}.json"))?;
         let mut rec: IssueRecord = read_json_optional(&path)
             .ok_or_else(|| invalid_params(&format!("未找到 Issue {issue_id}")))?;
-        rec.status = if approved {
-            IssueStatus::Closed
+        if approved && rec.status != IssueStatus::ReadyForRetest {
+            return Err(invalid_params(
+                "只有处于「待复测 (ready_for_retest)」状态的 Issue 才能确认修好关闭，当前尚未收到 Agent 修复提交",
+            ));
+        }
+        if approved {
+            rec.status = IssueStatus::Closed;
         } else {
-            IssueStatus::Reopened
-        };
+            rec.status = IssueStatus::Reopened;
+            rec.claimed_by = None;
+            rec.claimed_at = None;
+        }
         rec.updated_at = Utc::now().to_rfc3339();
         sandbox::atomic_write_json(&path, &rec)
             .map_err(|e| internal_err(&format!("复测确认失败: {e}")))?;
@@ -2964,7 +3321,7 @@ impl CommandBus {
 
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let mcp_bin = self.resolve_effective_mcp_bin();
-        let hw = wpmmcc_hw_advisor::collect_hardware_report();
+        let hw = self.get_cached_hardware_report();
         let prof = self.profile.to_runtime_info();
         let catalog = wpmmcc_runtime_mgr::list_runtime_catalog(
             &self.profile.runtimes_dir,
@@ -3163,6 +3520,7 @@ impl CommandBus {
         template_id: &str,
         dest_dir: &str,
         project_name: &str,
+        overwrite: bool,
     ) -> Result<TemplateImportReport, CommandError> {
         let clean_tpl_id = validate_safe_remote_id(template_id, "template_id")?;
         let clean_dest = dest_dir.trim();
@@ -3356,8 +3714,15 @@ impl CommandBus {
         fs::write(&tmp_pkg, &pkg_bytes)
             .map_err(|e| internal_err(&format!("写入临时模板包失败: {e}")))?;
 
-        let rep = import_template(&tmp_pkg, Path::new(clean_dest), clean_name)
-            .map_err(pm_err_to_cmd_err)?;
+        let rep = import_template_with_options(
+            &tmp_pkg,
+            Path::new(clean_dest),
+            clean_name,
+            false,
+            &[],
+            overwrite,
+        )
+        .map_err(pm_err_to_cmd_err)?;
         drop(guard);
 
         let dest = PathBuf::from(&rep.project_dir);
@@ -3894,6 +4259,18 @@ impl CommandBus {
         } else if let Some(cached) = read_json_optional::<CachedP2pMembers>(&cache_path)
             && !cached.public_keys_b64.is_empty()
         {
+            let ttl_secs = effective_p2p_cache_ttl_secs();
+            if !is_p2p_member_cache_fresh(&cached.updated_at, Utc::now(), ttl_secs) {
+                return Err(CommandError {
+                    code: ErrorCode::EnvUnavailable,
+                    message: format!(
+                        "云端成员接口不可达，且本地缓存的共享项目成员白名单已过期或时间无效（updated_at={}，最大有效期 {} 秒），出于安全已拒绝应用同步包",
+                        cached.updated_at, ttl_secs
+                    ),
+                    hint: "请恢复云端 API 连接以刷新共享项目有效成员公钥白名单后再重试。".to_string(),
+                    retryable: true,
+                });
+            }
             if !cached
                 .public_keys_b64
                 .iter()
@@ -5099,10 +5476,139 @@ fn render_default_run_json(profile: ProjectProfile) -> String {
 }
 
 fn render_constitution_md(profile: ProjectProfile, name: &str) -> String {
-    format!(
-        "# 项目宪法：{name}\n\n> 本文件由人类与平台共同维护，外部 Agent 仅可读取，禁止自行修改。\n\n- 项目类型：`{}`\n- 安全红线：严禁在源码、日志或交付物中硬编码密钥、私钥或真实 `.env`。\n- 提测约定：每次提交测试请附带 3~5 条非技术用户看得懂的白话验收步骤。\n",
-        profile.as_str()
-    )
+    wpmmcc_pm_engine::render_constitution_md(name, profile)
+}
+
+fn check_executable_in_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        for ext in ["exe", "cmd", "bat"] {
+            let candidate = dir.join(format!("{bin}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        None
+    }
+}
+
+fn read_markdown_capped(path: &Path, max_chars: usize) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    Some(raw.chars().take(max_chars).collect())
+}
+
+fn clean_optional_str(val: Option<String>) -> Option<String> {
+    val.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn normalize_legacy_checklist_steps(checklist: &mut [ChecklistItem]) {
+    let mut seen = std::collections::BTreeSet::new();
+    let has_dup_or_zero = checklist.iter().any(|c| c.step == 0 || !seen.insert(c.step));
+    if !has_dup_or_zero {
+        return;
+    }
+    let mut next_step = checklist
+        .iter()
+        .map(|c| c.step)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(1);
+    let mut used = std::collections::BTreeSet::new();
+    for item in checklist.iter_mut() {
+        if item.step == 0 || !used.insert(item.step) {
+            while !used.insert(next_step) {
+                next_step = next_step.saturating_add(1);
+            }
+            item.step = next_step;
+            next_step = next_step.saturating_add(1);
+        }
+    }
+}
+
+const ISSUE_CLAIM_LEASE_SECS: i64 = 1800;
+
+fn effective_issue_claim_lease_secs() -> i64 {
+    std::env::var("WPMMCC_ISSUE_CLAIM_LEASE_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&v| v >= 0)
+        .unwrap_or(ISSUE_CLAIM_LEASE_SECS)
+}
+
+fn is_claim_lease_active(rec: &IssueRecord, now: chrono::DateTime<Utc>) -> bool {
+    is_claim_lease_active_with_ttl(rec, now, effective_issue_claim_lease_secs())
+}
+
+fn is_claim_lease_active_with_ttl(
+    rec: &IssueRecord,
+    now: chrono::DateTime<Utc>,
+    lease_secs: i64,
+) -> bool {
+    if rec.status != IssueStatus::InProgress {
+        return false;
+    }
+    if !rec
+        .claimed_by
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return false;
+    }
+    if lease_secs <= 0 {
+        return false;
+    }
+    let ts_str = rec
+        .claimed_at
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(rec.updated_at.as_str());
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(ts_str) else {
+        return false;
+    };
+    let age_secs = now
+        .signed_duration_since(parsed.with_timezone(&Utc))
+        .num_seconds();
+    age_secs < lease_secs
+}
+
+const P2P_MEMBER_CACHE_TTL_SECS: i64 = 86_400;
+
+fn effective_p2p_cache_ttl_secs() -> i64 {
+    std::env::var("WPMMCC_P2P_CACHE_TTL_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&v| v >= 0)
+        .unwrap_or(P2P_MEMBER_CACHE_TTL_SECS)
+}
+
+fn is_p2p_member_cache_fresh(
+    updated_at: &str,
+    now: chrono::DateTime<Utc>,
+    ttl_secs: i64,
+) -> bool {
+    if ttl_secs <= 0 {
+        return false;
+    }
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(updated_at.trim()) else {
+        return false;
+    };
+    let age_secs = now
+        .signed_duration_since(parsed.with_timezone(&Utc))
+        .num_seconds();
+    age_secs <= ttl_secs
 }
 
 fn ok_json<T: Serialize>(
@@ -5297,6 +5803,10 @@ const HARD_REJECTED_MCP_EXEC: &[&str] = &[
     "killall",
     "docker",
     "podman",
+    "uvx",
+    "pipx",
+    "bunx",
+    "pnpx",
 ];
 
 const SAFE_TOOLCHAIN_MCP_EXEC: &[&str] = &[
@@ -5307,7 +5817,6 @@ const SAFE_TOOLCHAIN_MCP_EXEC: &[&str] = &[
     "node",
     "npm",
     "pnpm",
-    "npx",
     "yarn",
     "cargo",
     "rustc",
@@ -5315,6 +5824,48 @@ const SAFE_TOOLCHAIN_MCP_EXEC: &[&str] = &[
     "php",
     "composer",
     "wp",
+];
+
+const SAFE_PYTHON_MODULES: &[&str] = &[
+    "pytest",
+    "unittest",
+    "py_compile",
+    "json.tool",
+    "compileall",
+];
+
+const UV_RUN_VALUE_FLAGS: &[&str] = &[
+    "--with",
+    "--with-editable",
+    "--with-requirements",
+    "--python",
+    "-p",
+    "--package",
+    "--directory",
+    "--project",
+    "--env-file",
+    "--index",
+    "--default-index",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--group",
+    "--only-group",
+    "--script",
+];
+
+const JS_PKG_MGR_VALUE_FLAGS: &[&str] = &[
+    "--prefix",
+    "-C",
+    "--dir",
+    "--cwd",
+    "--filter",
+    "-F",
+    "--workspace",
+    "-w",
+    "--loglevel",
+    "--registry",
+    "--userconfig",
 ];
 
 const DANGEROUS_INLINE_EVAL_PATTERNS: &[&str] = &[
@@ -5545,40 +6096,261 @@ fn is_versioned_php_exe(exe_base: &str) -> bool {
     false
 }
 
-fn check_interpreter_inline_eval(exe_base: &str, args: &[String]) -> bool {
-    if !(is_versioned_python_exe(exe_base)
-        || is_versioned_php_exe(exe_base)
-        || exe_base == "node")
+fn is_safe_python_module(mod_name: &str) -> bool {
+    let lower = mod_name.trim().to_ascii_lowercase();
+    !lower.is_empty() && SAFE_PYTHON_MODULES.contains(&lower.as_str())
+}
+
+fn is_project_relative_py_script(root: &Path, tok: &str) -> bool {
+    let trimmed = tok.trim();
+    if !trimmed.to_ascii_lowercase().ends_with(".py") {
+        return false;
+    }
+    let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains("..")
+        || Path::new(rel).is_absolute()
     {
+        return false;
+    }
+    sandbox::safe_join_in_sandbox(root, rel).is_ok()
+}
+
+fn check_js_pkg_mgr_args(exe_base: &str, args: &[String]) -> bool {
+    if !matches!(exe_base, "npm" | "pnpm" | "yarn") {
         return true;
     }
-    let mut i = 0;
+    for arg in args {
+        if matches!(arg.as_str(), "-c" | "--call") || arg.starts_with("--call=") {
+            return false;
+        }
+    }
+    let mut i = 0usize;
     while i < args.len() {
-        let arg = args[i].as_str();
-        if matches!(arg, "-c" | "-e" | "--eval" | "-r") {
-            let Some(payload) = args.get(i + 1) else {
-                return false;
-            };
-            if contains_dangerous_inline_eval(payload) {
-                return false;
-            }
+        let tok = args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if JS_PKG_MGR_VALUE_FLAGS.contains(&tok) {
             i += 2;
             continue;
         }
-        if let Some(rest) = arg.strip_prefix("--eval=") {
-            if contains_dangerous_inline_eval(rest) {
-                return false;
-            }
-        } else if arg.len() > 2
-            && !arg.starts_with("--")
-            && (arg.starts_with("-c") || arg.starts_with("-e") || arg.starts_with("-r"))
-            && contains_dangerous_inline_eval(&arg[2..])
-        {
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let sub = tok.to_ascii_lowercase();
+        if matches!(sub.as_str(), "exec" | "x" | "dlx" | "create") {
             return false;
         }
-        i += 1;
+        break;
     }
     true
+}
+
+fn check_interpreter_inline_eval(exe_base: &str, args: &[String]) -> bool {
+    if is_versioned_python_exe(exe_base) {
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if arg == "--" {
+                break;
+            }
+            if arg == "-c" {
+                let Some(payload) = args.get(i + 1) else {
+                    return false;
+                };
+                if contains_dangerous_inline_eval(payload) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if arg == "-m" {
+                let Some(mod_name) = args.get(i + 1) else {
+                    return false;
+                };
+                if !is_safe_python_module(mod_name) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if arg.len() > 2 && !arg.starts_with("--") {
+                if let Some(rest) = arg.strip_prefix("-c") {
+                    if contains_dangerous_inline_eval(rest) {
+                        return false;
+                    }
+                } else if let Some(rest) = arg.strip_prefix("-m")
+                    && !is_safe_python_module(rest)
+                {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    if exe_base == "node" {
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if arg == "--" {
+                break;
+            }
+            if matches!(
+                arg,
+                "--import" | "--require" | "-r" | "--loader" | "--experimental-loader"
+            ) || arg.starts_with("--import=")
+                || arg.starts_with("--require=")
+                || arg.starts_with("--loader=")
+                || arg.starts_with("--experimental-loader=")
+                || (arg.len() > 2 && !arg.starts_with("--") && arg.starts_with("-r"))
+            {
+                return false;
+            }
+            if matches!(arg, "-e" | "--eval" | "-p" | "--print") {
+                let Some(payload) = args.get(i + 1) else {
+                    return false;
+                };
+                if contains_dangerous_inline_eval(payload) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(rest) = arg
+                .strip_prefix("--eval=")
+                .or_else(|| arg.strip_prefix("--print="))
+            {
+                if contains_dangerous_inline_eval(rest) {
+                    return false;
+                }
+            } else if arg.len() > 2
+                && !arg.starts_with("--")
+                && (arg.starts_with("-e") || arg.starts_with("-p"))
+                && contains_dangerous_inline_eval(&arg[2..])
+            {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    if is_versioned_php_exe(exe_base) {
+        let mut i = 0;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if arg == "--" {
+                break;
+            }
+            if arg == "-r" {
+                let Some(payload) = args.get(i + 1) else {
+                    return false;
+                };
+                if contains_dangerous_inline_eval(payload) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if arg.len() > 2
+                && !arg.starts_with("--")
+                && let Some(rest) = arg.strip_prefix("-r")
+                && contains_dangerous_inline_eval(rest)
+            {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    true
+}
+
+fn validate_uv_subcommand(
+    root: &Path,
+    allowlist: &std::collections::BTreeSet<String>,
+    args: &[String],
+) -> bool {
+    let Some(subcmd) = args.first().map(String::as_str) else {
+        return true;
+    };
+    if subcmd == "tool" && args.get(1).map(String::as_str) == Some("run") {
+        return false;
+    }
+    if subcmd != "run" {
+        return true;
+    }
+    let rest = &args[1..];
+    let mut i = 0usize;
+    while i < rest.len() {
+        let tok = rest[i].as_str();
+        if tok == "--" {
+            i += 1;
+            break;
+        }
+        if tok == "-m" || tok == "--module" {
+            let Some(mod_name) = rest.get(i + 1) else {
+                return false;
+            };
+            return is_safe_python_module(mod_name);
+        }
+        if let Some(mod_name) = tok.strip_prefix("--module=") {
+            return is_safe_python_module(mod_name);
+        }
+        if tok.len() > 2
+            && !tok.starts_with("--")
+            && let Some(mod_name) = tok.strip_prefix("-m")
+        {
+            return is_safe_python_module(mod_name);
+        }
+        if tok == "--script" {
+            let Some(script_path) = rest.get(i + 1) else {
+                return false;
+            };
+            return is_project_relative_py_script(root, script_path);
+        }
+        if let Some(script_path) = tok.strip_prefix("--script=") {
+            return is_project_relative_py_script(root, script_path);
+        }
+        if UV_RUN_VALUE_FLAGS.contains(&tok) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+
+    let Some(sub_tok) = rest.get(i) else {
+        return false;
+    };
+    if is_project_relative_py_script(root, sub_tok) {
+        return true;
+    }
+    let sub_base = extract_executable_basename(sub_tok);
+    if sub_base.is_empty()
+        || HARD_REJECTED_MCP_EXEC.contains(&sub_base.as_str())
+        || sub_base == "uv"
+    {
+        return false;
+    }
+    let sub_allowed = allowlist.contains(&sub_base)
+        || (is_versioned_python_exe(&sub_base) && allowlist.contains("python3"))
+        || (is_versioned_php_exe(&sub_base) && allowlist.contains("php"));
+    if !sub_allowed {
+        return false;
+    }
+    let sub_args = &rest[i + 1..];
+    check_interpreter_inline_eval(&sub_base, sub_args) && check_js_pkg_mgr_args(&sub_base, sub_args)
 }
 
 fn validate_mcp_env_exec_command(root: &Path, cmd: &str) -> Result<(), CommandError> {
@@ -5600,20 +6372,12 @@ fn validate_mcp_env_exec_command(root: &Path, cmd: &str) -> Result<(), CommandEr
         return Err(mcp_env_exec_blocked_err());
     }
 
-    // Prevent using `uv run <blocked_cmd>` to smuggle raw shells/dangerous tools
-    if exe_base == "uv"
-        && tokens.get(1).map(String::as_str) == Some("run")
-        && let Some((offset, sub_tok)) = tokens[2..]
-            .iter()
-            .enumerate()
-            .find(|(_, t)| !t.starts_with('-'))
-    {
-        let sub_base = extract_executable_basename(sub_tok);
-        if HARD_REJECTED_MCP_EXEC.contains(&sub_base.as_str())
-            || !check_interpreter_inline_eval(&sub_base, &tokens[2 + offset + 1..])
-        {
-            return Err(mcp_env_exec_blocked_err());
-        }
+    if !check_js_pkg_mgr_args(&exe_base, &tokens[1..]) {
+        return Err(mcp_env_exec_blocked_err());
+    }
+
+    if exe_base == "uv" && !validate_uv_subcommand(root, &allowlist, &tokens[1..]) {
+        return Err(mcp_env_exec_blocked_err());
     }
 
     Ok(())
@@ -5659,14 +6423,21 @@ fn caller_audit_identity(caller: &CallerContext) -> (&'static str, String) {
             };
             ("local_cli", cid.to_string())
         }
-        CallerContext::AgentMcp { session_project_id } => (
-            "agent_mcp",
-            session_project_id
+        CallerContext::AgentMcp {
+            session_project_id,
+            session_id,
+        } => {
+            let sid = if session_id.trim().is_empty() {
+                "mcp-session"
+            } else {
+                session_id.trim()
+            };
+            let scope = session_project_id
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .unwrap_or("mcp-unbound")
-                .to_string(),
-        ),
+                .unwrap_or("none");
+            ("agent_mcp", format!("{sid}@{scope}"))
+        }
     }
 }
 
@@ -5751,6 +6522,7 @@ mod tests {
                     dir: proj.to_string_lossy().to_string(),
                     name: "L3 Audit App".to_string(),
                     profile: ProjectProfile::Web,
+                    overwrite: false,
                 },
             )
             .await;
@@ -5772,6 +6544,12 @@ mod tests {
             },
             CommandRequest::BoardComplete {
                 card_id: "TASK-1".into(),
+                force: false,
+            },
+            CommandRequest::BoardChecklistToggle {
+                card_id: "TASK-1".into(),
+                step: 1,
+                passed: true,
             },
             CommandRequest::IssueVerify {
                 issue_id: "ISS-1".into(),
@@ -5803,6 +6581,7 @@ mod tests {
                 template_path: "/tmp/nonexistent.tplpkg".into(),
                 dest_dir: proj.to_string_lossy().to_string(),
                 project_name: "Demo".into(),
+                overwrite: false,
             },
             CommandRequest::TemplateUpgrade {
                 template_path: "/tmp/nonexistent.tplpkg".into(),
@@ -5835,6 +6614,7 @@ mod tests {
                 template_id: "official-script-python-uv".into(),
                 dest_dir: home.join("tpl-dest").to_string_lossy().to_string(),
                 project_name: "Demo".into(),
+                overwrite: false,
             },
             CommandRequest::RegistryRefresh {
                 url: home.join("nonexistent-registry.json").to_string_lossy().to_string(),
@@ -5860,6 +6640,7 @@ mod tests {
                 template_id: "tpl_demo".into(),
                 dest_dir: home.join("cloud-tpl-dest").to_string_lossy().to_string(),
                 project_name: "Cloud Demo".into(),
+                overwrite: false,
             },
             CommandRequest::P2pNetPull {
                 shared_project_id: "shr_1".into(),
@@ -5881,6 +6662,7 @@ mod tests {
 
         let mcp_caller = CallerContext::AgentMcp {
             session_project_id: None,
+            session_id: "test-mcp-session".to_string(),
         };
         let cli_non_tty = CallerContext::LocalCli {
             interactive_tty: false,
@@ -5925,6 +6707,7 @@ mod tests {
                     dir: proj.to_string_lossy().to_string(),
                     name: "Sandbox Test".to_string(),
                     profile: ProjectProfile::Script,
+                    overwrite: false,
                 },
             )
             .await
@@ -5933,6 +6716,7 @@ mod tests {
 
         let mcp = CallerContext::AgentMcp {
             session_project_id: None,
+            session_id: "test-mcp-session".to_string(),
         };
 
         let traversal = bus
@@ -5989,6 +6773,7 @@ mod tests {
                     dir: proj.to_string_lossy().to_string(),
                     name: "Co-Create Demo".to_string(),
                     profile: ProjectProfile::AiLlm,
+                    overwrite: false,
                 },
             )
             .await;
@@ -5997,6 +6782,7 @@ mod tests {
 
         let mcp = CallerContext::AgentMcp {
             session_project_id: Some(pid),
+            session_id: "test-mcp-session".to_string(),
         };
 
         let brief = bus
@@ -6044,6 +6830,8 @@ mod tests {
                     title: "搭建检索原型".to_string(),
                     column: BoardColumn::Doing,
                     note: None,
+                    expected_revision: None,
+                    claimed_by: None,
                 },
             )
             .await;
@@ -6133,6 +6921,7 @@ mod tests {
                     dir: proj.to_string_lossy().to_string(),
                     name: "Phase1B Shop".into(),
                     profile: ProjectProfile::Web,
+                    overwrite: false,
                 },
             )
             .await;
@@ -6195,6 +6984,7 @@ mod tests {
             .dispatch(
                 &CallerContext::AgentMcp {
                     session_project_id: None,
+            session_id: "test-mcp-session".to_string(),
                 },
                 Some(&proj),
                 CommandRequest::SecretListKeys {
@@ -6213,6 +7003,7 @@ mod tests {
             .dispatch(
                 &CallerContext::AgentMcp {
                     session_project_id: None,
+            session_id: "test-mcp-session".to_string(),
                 },
                 Some(&proj),
                 CommandRequest::VcsCheckpointCreate {
@@ -6275,6 +7066,7 @@ mod tests {
                     template_path: tpl_pkg.to_string_lossy().to_string(),
                     dest_dir: dest.to_string_lossy().to_string(),
                     project_name: "Imported Shop".into(),
+                overwrite: false,
                 },
             )
             .await;
@@ -6343,6 +7135,7 @@ mod tests {
                     template_id: "official-script-python-uv".into(),
                     dest_dir: proj.to_string_lossy().to_string(),
                     project_name: "DiagScript".into(),
+                overwrite: false,
                 },
             )
             .await
@@ -6412,6 +7205,7 @@ mod tests {
                         dir: pdir.to_string_lossy().to_string(),
                         name: format!("Demo {idx}"),
                         profile,
+                        overwrite: false,
                     },
                 )
                 .await;
@@ -6432,6 +7226,7 @@ mod tests {
             .dispatch(
                 &CallerContext::AgentMcp {
                     session_project_id: None,
+            session_id: "test-mcp-session".to_string(),
                 },
                 Some(&proj),
                 CommandRequest::DecisionCreate {
@@ -6580,6 +7375,7 @@ mod tests {
                     dir: src_proj.to_string_lossy().to_string(),
                     name: "Cloud Starter".into(),
                     profile: ProjectProfile::Web,
+                    overwrite: false,
                 },
             )
             .await
@@ -6761,6 +7557,7 @@ mod tests {
             .dispatch(
                 &CallerContext::AgentMcp {
                     session_project_id: None,
+            session_id: "test-mcp-session".to_string(),
                 },
                 None,
                 CommandRequest::CloudTemplatesList {
@@ -6809,6 +7606,7 @@ mod tests {
                     template_id: "tpl_rel".into(),
                     dest_dir: dest_rel.to_string_lossy().to_string(),
                     project_name: "Rel App".into(),
+                overwrite: false,
                 },
             )
             .await;
@@ -6883,6 +7681,7 @@ mod tests {
                     template_id: "tpl_s3".into(),
                     dest_dir: dest_s3.to_string_lossy().to_string(),
                     project_name: "S3 App".into(),
+                overwrite: false,
                 },
             )
             .await;
@@ -7205,6 +8004,7 @@ mod tests {
                         dir: dir.to_string_lossy().to_string(),
                         name: name.into(),
                         profile: ProjectProfile::Web,
+                    overwrite: false,
                     },
                 )
                 .await
@@ -7446,6 +8246,7 @@ mod tests {
                         template_id: tpl.template_id.clone(),
                         dest_dir: dest.to_string_lossy().to_string(),
                         project_name: format!("Test {}", tpl.template_id),
+                        overwrite: false,
                     },
                 )
                 .await;
@@ -7529,6 +8330,7 @@ mod tests {
                     template_id: "official-web-wordpress-cms".into(),
                     dest_dir: dest.to_string_lossy().to_string(),
                     project_name: "Enterprise CMS".into(),
+                overwrite: false,
                 },
             )
             .await;
@@ -7733,6 +8535,7 @@ mod tests {
                     dir: proj.to_string_lossy().to_string(),
                     name: "AGY Scoped Demo".into(),
                     profile: ProjectProfile::Web,
+                    overwrite: false,
                 },
             )
             .await;
@@ -7822,6 +8625,7 @@ mod tests {
                     template_id: "official-monorepo-fullstack".into(),
                     dest_dir: dest.to_string_lossy().to_string(),
                     project_name: "Mono Secret Test".into(),
+                overwrite: false,
                 },
             )
             .await;
@@ -7918,6 +8722,7 @@ mod tests {
                     dir: proj.to_string_lossy().to_string(),
                     name: "Demo Delete".into(),
                     profile: ProjectProfile::Script,
+                    overwrite: false,
                 },
             )
             .await;
@@ -7990,6 +8795,7 @@ mod tests {
                         dir: dir.to_string_lossy().to_string(),
                         name: name.into(),
                         profile: ProjectProfile::Script,
+                    overwrite: false,
                     },
                 )
                 .await
@@ -8185,6 +8991,7 @@ mod tests {
                     dir: proj.to_string_lossy().to_string(),
                     name: "Sym Bus".into(),
                     profile: ProjectProfile::Script,
+                    overwrite: false,
                 },
             )
             .await
@@ -8264,6 +9071,7 @@ mod tests {
                         dir: dir.to_string_lossy().to_string(),
                         name: name.into(),
                         profile: ProjectProfile::Script,
+                    overwrite: false,
                     },
                 )
                 .await
@@ -8689,6 +9497,7 @@ mod tests {
                         dir: dir.to_string_lossy().to_string(),
                         name: name.into(),
                         profile: ProjectProfile::Web,
+                    overwrite: false,
                     },
                 )
                 .await
@@ -8801,6 +9610,7 @@ mod tests {
                     dir: proj.to_string_lossy().to_string(),
                     name: "Queue Guard App".into(),
                     profile: ProjectProfile::Script,
+                    overwrite: false,
                 },
             )
             .await
@@ -8856,6 +9666,7 @@ mod tests {
         let mcp_approve = bus.approve_pending_l3_request(
             &CallerContext::AgentMcp {
                 session_project_id: None,
+            session_id: "test-mcp-session".to_string(),
             },
             &entry.request_id,
             60,
@@ -8943,6 +9754,7 @@ mod tests {
                         dir: dir.to_string_lossy().to_string(),
                         name: name.into(),
                         profile: ProjectProfile::Script,
+                    overwrite: false,
                     },
                 )
                 .await
@@ -9187,6 +9999,7 @@ mod tests {
                         dir: dir.to_string_lossy().to_string(),
                         name: name.into(),
                         profile: ProjectProfile::Script,
+                    overwrite: false,
                     },
                 )
                 .await
@@ -9352,6 +10165,7 @@ mod tests {
                     dir: proj.to_string_lossy().to_string(),
                     name: "Resume App".into(),
                     profile: ProjectProfile::Script,
+                    overwrite: false,
                 },
             )
             .await
@@ -9599,6 +10413,7 @@ mod tests {
                     dir: proj.to_string_lossy().to_string(),
                     name: "Exec Firewall Demo".into(),
                     profile: ProjectProfile::Script,
+                    overwrite: false,
                 },
             )
             .await;
@@ -9606,6 +10421,7 @@ mod tests {
         let pid = init.project_id.clone().unwrap();
         let mcp = CallerContext::AgentMcp {
             session_project_id: Some(pid),
+            session_id: "test-mcp-session".to_string(),
         };
 
         // 1. Safe allowlisted python3 inline print MUST pass the firewall
@@ -9708,6 +10524,7 @@ mod tests {
                     dir: home.join("proj").to_string_lossy().to_string(),
                     name: "Should Fail".into(),
                     profile: ProjectProfile::Web,
+                    overwrite: false,
                 },
             )
             .await;
@@ -9734,6 +10551,7 @@ mod tests {
                     dir: proj.to_string_lossy().to_string(),
                     name: "Gov App".into(),
                     profile: ProjectProfile::Web,
+                    overwrite: false,
                 },
             )
             .await;
@@ -9741,6 +10559,7 @@ mod tests {
         let pid = init.project_id.clone().unwrap();
         let mcp = CallerContext::AgentMcp {
             session_project_id: Some(pid.clone()),
+            session_id: "test-mcp-session".to_string(),
         };
 
         // 1. Board acceptance state machine: Todo/Doing -> cannot complete
@@ -9753,6 +10572,8 @@ mod tests {
                     title: "Build checkout".into(),
                     column: BoardColumn::Doing,
                     note: None,
+                    expected_revision: None,
+                    claimed_by: None,
                 },
             )
             .await;
@@ -9764,6 +10585,7 @@ mod tests {
                 Some(&proj),
                 CommandRequest::BoardComplete {
                     card_id: "TASK-10".into(),
+                    force: false,
                 },
             )
             .await;
@@ -9821,6 +10643,7 @@ mod tests {
                 Some(&proj),
                 CommandRequest::BoardComplete {
                     card_id: "TASK-10".into(),
+                    force: false,
                 },
             )
             .await;
@@ -9846,6 +10669,7 @@ mod tests {
                 Some(&proj),
                 CommandRequest::BoardComplete {
                     card_id: "TASK-10".into(),
+                    force: false,
                 },
             )
             .await;
@@ -9870,6 +10694,7 @@ mod tests {
                 Some(&proj),
                 CommandRequest::BoardComplete {
                     card_id: "TASK-10".into(),
+                    force: false,
                 },
             )
             .await;
@@ -9884,6 +10709,10 @@ mod tests {
                 CommandRequest::IssueCreate {
                     title: "Fix login timeout".into(),
                     description: "Timeout after 5s".into(),
+                    target_id: None,
+                    page_url: None,
+                    expected_behavior: None,
+                    repro_steps: None,
                 },
             )
             .await;
@@ -10014,6 +10843,7 @@ mod tests {
                     dir: src_proj.to_string_lossy().to_string(),
                     name: "Signed Source".into(),
                     profile: ProjectProfile::Script,
+                    overwrite: false,
                 },
             )
             .await
@@ -10133,6 +10963,7 @@ mod tests {
                     template_id: "tpl_sec".into(),
                     dest_dir: home.join("dest-missing").to_string_lossy().to_string(),
                     project_name: "Missing Sig".into(),
+                overwrite: false,
                 },
             )
             .await;
@@ -10150,6 +10981,7 @@ mod tests {
                     template_id: "tpl_sec".into(),
                     dest_dir: home.join("dest-tampered").to_string_lossy().to_string(),
                     project_name: "Tampered".into(),
+                overwrite: false,
                 },
             )
             .await;
@@ -10167,6 +10999,7 @@ mod tests {
                     template_id: "tpl_sec".into(),
                     dest_dir: home.join("dest-ok").to_string_lossy().to_string(),
                     project_name: "Valid Signed".into(),
+                overwrite: false,
                 },
             )
             .await;
@@ -10184,6 +11017,7 @@ mod tests {
                     template_id: "tpl_sec".into(),
                     dest_dir: home.join("dest-swap").to_string_lossy().to_string(),
                     project_name: "Key Swap".into(),
+                overwrite: false,
                 },
             )
             .await;
@@ -10201,6 +11035,7 @@ mod tests {
                     template_id: "tpl_sec".into(),
                     dest_dir: home.join("dest-hdr").to_string_lossy().to_string(),
                     project_name: "Header Sig".into(),
+                overwrite: false,
                 },
             )
             .await;
@@ -10247,6 +11082,7 @@ mod tests {
                         dir: dir.to_string_lossy().to_string(),
                         name: name.into(),
                         profile: ProjectProfile::Script,
+                    overwrite: false,
                     },
                 )
                 .await
@@ -10468,6 +11304,947 @@ mod tests {
         assert_eq!(
             pull_rogue_cached.error.unwrap().code,
             ErrorCode::AuthScopeViolation
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn t1_project_init_blocks_non_empty_allows_empty_and_overwrite_preserves_governance() {
+        let home = temp_dir("t1-init-guard");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("t1-init")));
+
+        // 1. Existing empty directory (even with .DS_Store) MUST be allowed
+        let proj = home.join("empty-proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join(".DS_Store"), b"finder").unwrap();
+        let init1 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "First Init".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init1.ok, "init into empty dir failed: {:?}", init1.error);
+        let p1 = load_project(&proj).unwrap();
+
+        // User customizes constitution.md and charter.md and adds business code
+        fs::write(proj.join("standards/constitution.md"), "# User Custom Constitution\n").unwrap();
+        fs::write(proj.join("specs/charter.md"), "# User Custom Charter\n").unwrap();
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::write(proj.join("src/biz.ts"), "export const keep = true;\n").unwrap();
+
+        // 2. Re-init without overwrite MUST be blocked with InvalidParams
+        let blocked = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Second Init".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(!blocked.ok);
+        let err = blocked.error.unwrap();
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+        assert!(err.message.contains("目标目录已存在项目或文件"));
+
+        // 3. Re-init WITH overwrite captures backup checkpoint, preserves project_id/created_at,
+        //    and does NOT overwrite user-modified constitution.md or charter.md
+        let reinit = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Renamed Project".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: true,
+                },
+            )
+            .await;
+        assert!(reinit.ok, "overwrite init failed: {:?}", reinit.error);
+        let p2 = load_project(&proj).unwrap();
+        assert_eq!(p2.project_id, p1.project_id);
+        assert_eq!(p2.created_at, p1.created_at);
+        assert_eq!(p2.name, "Renamed Project");
+        assert_eq!(
+            fs::read_to_string(proj.join("standards/constitution.md")).unwrap(),
+            "# User Custom Constitution\n"
+        );
+        assert_eq!(
+            fs::read_to_string(proj.join("specs/charter.md")).unwrap(),
+            "# User Custom Charter\n"
+        );
+        assert!(!list_checkpoints(&proj).is_empty());
+
+        // 4. If charter.md was missing on overwrite re-init, it IS created with beginner sections
+        fs::remove_file(proj.join("specs/charter.md")).unwrap();
+        let reinit2 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Renamed Project".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: true,
+                },
+            )
+            .await;
+        assert!(reinit2.ok);
+        let restored_charter = fs::read_to_string(proj.join("specs/charter.md")).unwrap();
+        assert!(restored_charter.contains("## 目标用户"));
+        assert!(restored_charter.contains("## 白话验收标准"));
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn p1_p2_p3_p4_p5_p9_board_checklist_trust_force_complete_and_optimistic_concurrency() {
+        let home = temp_dir("p1-p9-board");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("p1-p9")));
+        let proj = home.join("proj");
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Board Trust".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.unwrap();
+        let mcp = CallerContext::AgentMcp {
+            session_project_id: Some(pid.clone()),
+            session_id: "sess-board-1".to_string(),
+        };
+
+        // P9: BoardUpsert revision tracking, expected_revision check, claimed_by
+        let c1 = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-P9".into()),
+                    title: "V1".into(),
+                    column: BoardColumn::Doing,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: Some("sess-board-1".into()),
+                },
+            )
+            .await;
+        assert!(c1.ok);
+        let c1_data = c1.data.unwrap();
+        assert_eq!(c1_data["revision"], 1);
+        assert_eq!(c1_data["claimed_by"], "sess-board-1");
+
+        // Stale expected_revision MUST be rejected
+        let stale = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-P9".into()),
+                    title: "Stale".into(),
+                    column: BoardColumn::Doing,
+                    note: None,
+                    expected_revision: Some(99),
+                    claimed_by: None,
+                },
+            )
+            .await;
+        assert!(!stale.ok);
+        assert_eq!(stale.error.unwrap().code, ErrorCode::InvalidParams);
+
+        // Matching expected_revision succeeds and preserves claimed_by when omitted
+        let c2 = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-P9".into()),
+                    title: "V2".into(),
+                    column: BoardColumn::Doing,
+                    note: None,
+                    expected_revision: Some(1),
+                    claimed_by: None,
+                },
+            )
+            .await;
+        assert!(c2.ok);
+        let c2_data = c2.data.unwrap();
+        assert_eq!(c2_data["revision"], 2);
+        assert_eq!(c2_data["claimed_by"], "sess-board-1");
+
+        // P3: TestSubmit rejects step==0 and duplicate step numbers
+        let bad_zero = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::TestSubmit {
+                    card_id: "TASK-P9".into(),
+                    summary_plain: "Zero step".into(),
+                    checklist: vec![ChecklistItem {
+                        step: 0,
+                        action: "Click".into(),
+                        expected: "Works".into(),
+                        passed: false,
+                    }],
+                },
+            )
+            .await;
+        assert!(!bad_zero.ok);
+        assert_eq!(bad_zero.error.unwrap().code, ErrorCode::InvalidParams);
+
+        let bad_dup = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::TestSubmit {
+                    card_id: "TASK-P9".into(),
+                    summary_plain: "Dup step".into(),
+                    checklist: vec![
+                        ChecklistItem {
+                            step: 1,
+                            action: "A".into(),
+                            expected: "B".into(),
+                            passed: false,
+                        },
+                        ChecklistItem {
+                            step: 1,
+                            action: "C".into(),
+                            expected: "D".into(),
+                            passed: false,
+                        },
+                    ],
+                },
+            )
+            .await;
+        assert!(!bad_dup.ok);
+        let bad_dup_err = bad_dup.error.unwrap();
+        assert_eq!(bad_dup_err.code, ErrorCode::InvalidParams);
+        assert!(bad_dup_err.message.contains("重复"));
+
+        // P1: Agent passes passed=true -> server MUST force passed=false!
+        let sub1 = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::TestSubmit {
+                    card_id: "TASK-P9".into(),
+                    summary_plain: "Ready".into(),
+                    checklist: vec![
+                        ChecklistItem {
+                            step: 1,
+                            action: "Open home".into(),
+                            expected: "Shows title".into(),
+                            passed: true,
+                        },
+                        ChecklistItem {
+                            step: 2,
+                            action: "Submit form".into(),
+                            expected: "Saved".into(),
+                            passed: true,
+                        },
+                    ],
+                },
+            )
+            .await;
+        assert!(sub1.ok);
+        let sub1_card: BoardCard = serde_json::from_value(sub1.data.unwrap()).unwrap();
+        assert!(!sub1_card.checklist[0].passed);
+        assert!(!sub1_card.checklist[1].passed);
+        assert_eq!(sub1_card.revision, 3);
+
+        // P4: Non-interactive CLI without UI ticket MUST be blocked on BoardChecklistToggle (L3HumanOnly)
+        let cli_no_ticket = CallerContext::LocalCli {
+            interactive_tty: false,
+            ui_nonce: None,
+        };
+        let cli_blocked = bus
+            .dispatch(
+                &cli_no_ticket,
+                Some(&proj),
+                CommandRequest::BoardChecklistToggle {
+                    card_id: "TASK-P9".into(),
+                    step: 1,
+                    passed: true,
+                },
+            )
+            .await;
+        assert!(!cli_blocked.ok);
+        assert_eq!(
+            cli_blocked.error.unwrap().code,
+            ErrorCode::AuthHumanApprovalRequired
+        );
+
+        // HumanUi toggles step 1 to passed=true -> updated_by == "human-ui", revision incremented
+        let t1 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardChecklistToggle {
+                    card_id: "TASK-P9".into(),
+                    step: 1,
+                    passed: true,
+                },
+            )
+            .await;
+        assert!(t1.ok);
+        let t1_card: BoardCard = serde_json::from_value(t1.data.unwrap()).unwrap();
+        assert_eq!(t1_card.updated_by, "human-ui");
+        assert!(t1_card.checklist[0].passed);
+        assert_eq!(t1_card.revision, 4);
+
+        // P2: Agent resubmits with empty checklist -> existing checklist MUST NOT be wiped!
+        let sub_empty = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::TestSubmit {
+                    card_id: "TASK-P9".into(),
+                    summary_plain: "Minor tweak".into(),
+                    checklist: vec![],
+                },
+            )
+            .await;
+        assert!(sub_empty.ok);
+        let sub_empty_card: BoardCard = serde_json::from_value(sub_empty.data.unwrap()).unwrap();
+        assert_eq!(sub_empty_card.checklist.len(), 2);
+        assert!(sub_empty_card.checklist[0].passed);
+
+        // P2: Agent resubmits with same step 1 (passed=false) + new step 2 (passed=true)
+        //     -> step 1 preserves human passed=true; new step 2 is forced to false!
+        let sub2 = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::TestSubmit {
+                    card_id: "TASK-P9".into(),
+                    summary_plain: "Updated checklist".into(),
+                    checklist: vec![
+                        ChecklistItem {
+                            step: 1,
+                            action: " Open home ".into(),
+                            expected: " Shows title ".into(),
+                            passed: false,
+                        },
+                        ChecklistItem {
+                            step: 2,
+                            action: "New step".into(),
+                            expected: "New expected".into(),
+                            passed: true,
+                        },
+                    ],
+                },
+            )
+            .await;
+        assert!(sub2.ok);
+        let sub2_card: BoardCard = serde_json::from_value(sub2.data.unwrap()).unwrap();
+        assert!(sub2_card.checklist[0].passed, "human-passed step 1 must be preserved");
+        assert!(!sub2_card.checklist[1].passed, "agent-supplied passed=true on new step must be ignored");
+
+        // P4 legacy duplicate step normalization on disk
+        let legacy_card_path = proj.join("board/TASK-LEGACY.json");
+        let legacy_card = BoardCard {
+            card_id: "TASK-LEGACY".into(),
+            title: "Legacy".into(),
+            column: BoardColumn::Testing,
+            note: None,
+            updated_by: "agent".into(),
+            updated_at: Utc::now().to_rfc3339(),
+            checklist: vec![
+                ChecklistItem {
+                    step: 1,
+                    action: "First".into(),
+                    expected: "E1".into(),
+                    passed: false,
+                },
+                ChecklistItem {
+                    step: 1,
+                    action: "Dup".into(),
+                    expected: "E2".into(),
+                    passed: false,
+                },
+            ],
+            claimed_by: None,
+            revision: 1,
+        };
+        sandbox::atomic_write_json(&legacy_card_path, &legacy_card).unwrap();
+        let norm_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardChecklistToggle {
+                    card_id: "TASK-LEGACY".into(),
+                    step: 1,
+                    passed: true,
+                },
+            )
+            .await;
+        assert!(norm_res.ok);
+        let norm_card: BoardCard = serde_json::from_value(norm_res.data.unwrap()).unwrap();
+        assert_ne!(norm_card.checklist[0].step, norm_card.checklist[1].step);
+
+        // P5: BoardComplete with force=true bypasses unpassed checklist & emits BOARD_COMPLETE_FORCED
+        let mut rx = bus.subscribe();
+        let forced = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardComplete {
+                    card_id: "TASK-P9".into(),
+                    force: true,
+                },
+            )
+            .await;
+        assert!(forced.ok, "forced complete failed: {:?}", forced.error);
+        assert!(
+            forced
+                .advisory_warnings
+                .iter()
+                .any(|w| w.code == "BOARD_COMPLETE_FORCED")
+        );
+        let evt = rx.try_recv().unwrap();
+        assert_eq!(evt.event, "board.completed.forced");
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn p6_p7_e5_spec_freeze_guard_and_rich_brief_with_hw_cache() {
+        let home = temp_dir("p6-p7-spec-brief");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("p6-p7")));
+        let proj = home.join("proj");
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Spec Brief Demo".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.unwrap();
+        let mcp = CallerContext::AgentMcp {
+            session_project_id: Some(pid),
+            session_id: "sess-spec".to_string(),
+        };
+
+        // Propose and freeze spec
+        assert!(
+            bus.dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::SpecPropose {
+                    title: "V1 Spec".into(),
+                    summary_plain: "Initial baseline".into(),
+                    acceptance_criteria: vec!["Works".into()],
+                },
+            )
+            .await
+            .ok
+        );
+        assert!(
+            bus.dispatch(&CallerContext::HumanUi, Some(&proj), CommandRequest::SpecFreeze)
+                .await
+                .ok
+        );
+
+        // P6: AgentMcp cannot overwrite frozen spec
+        let mcp_overwrite = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::SpecPropose {
+                    title: "Hijack Spec".into(),
+                    summary_plain: "Overwrite".into(),
+                    acceptance_criteria: vec![],
+                },
+            )
+            .await;
+        assert!(!mcp_overwrite.ok);
+        let err = mcp_overwrite.error.unwrap();
+        assert_eq!(err.code, ErrorCode::AuthHumanApprovalRequired);
+        assert!(err.hint.contains("propose_delta"));
+
+        // P6: HumanUi proposing on frozen spec auto-unfreezes both baseline.json and wpmmcc.json!
+        let human_revise = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::SpecPropose {
+                    title: "V2 Human Spec".into(),
+                    summary_plain: "Revised by human".into(),
+                    acceptance_criteria: vec!["Revised".into()],
+                },
+            )
+            .await;
+        assert!(human_revise.ok);
+        assert!(
+            human_revise
+                .advisory_warnings
+                .iter()
+                .any(|w| w.code == "SPEC_AUTO_UNFROZEN")
+        );
+        assert!(!load_project(&proj).unwrap().spec_frozen);
+        let spec_disk: SpecDocument =
+            read_json_optional(&proj.join("specs/baseline.json")).unwrap();
+        assert!(!spec_disk.frozen);
+
+        // P7: Write a >16_384 char constitution.md to verify safe UTF-8 truncation in brief
+        let long_cn = "宪法条款内容测试。".repeat(3000);
+        assert!(long_cn.chars().count() > 16_384);
+        fs::write(proj.join("standards/constitution.md"), &long_cn).unwrap();
+
+        let brief_with = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::BriefGet {
+                    include_standards: true,
+                    include_open_issues: true,
+                },
+            )
+            .await;
+        assert!(brief_with.ok);
+        let bdata: ProjectBriefData = serde_json::from_value(brief_with.data.unwrap()).unwrap();
+        let const_md = bdata.constitution_markdown.unwrap();
+        assert_eq!(const_md.chars().count(), 16_384);
+        let charter_md = bdata.charter_markdown.unwrap();
+        assert!(charter_md.contains("Spec Brief Demo"));
+        assert!(bdata.hardware_summary.is_some());
+
+        let brief_without = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::BriefGet {
+                    include_standards: false,
+                    include_open_issues: true,
+                },
+            )
+            .await;
+        let bdata2: ProjectBriefData = serde_json::from_value(brief_without.data.unwrap()).unwrap();
+        assert!(bdata2.constitution_markdown.is_none());
+        assert!(bdata2.charter_markdown.is_none());
+
+        // E5: hw_cache is populated by BriefGet and refreshed by HwDoctor (detecting profile.bin_dir tool)
+        assert!(bus.hw_cache.lock().unwrap().is_some());
+        let doc = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::HwDoctor)
+            .await;
+        assert!(doc.ok);
+        assert!(bus.hw_cache.lock().unwrap().is_some());
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn f1_f2_f3_issue_lifecycle_lease_and_distinct_session_audit() {
+        let home = temp_dir("f1-f3-issues");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("f1-f3")));
+        let proj = home.join("proj");
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Issue Lifecycle".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.unwrap();
+
+        let mcp_a = CallerContext::AgentMcp {
+            session_project_id: Some(pid.clone()),
+            session_id: "sess-alpha".to_string(),
+        };
+        let mcp_b = CallerContext::AgentMcp {
+            session_project_id: Some(pid.clone()),
+            session_id: "sess-beta".to_string(),
+        };
+
+        let created = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::IssueCreate {
+                    title: "Button dead".into(),
+                    description: "Nothing happens".into(),
+                    target_id: Some("TASK-1".into()),
+                    page_url: Some("http://127.0.0.1:18310/".into()),
+                    expected_behavior: Some("Opens modal".into()),
+                    repro_steps: Some("Click Save".into()),
+                },
+            )
+            .await;
+        assert!(created.ok);
+        let rec: IssueRecord = serde_json::from_value(created.data.unwrap()).unwrap();
+        assert_eq!(rec.target_id.as_deref(), Some("TASK-1"));
+        let issue_id = rec.issue_id;
+
+        // F3: Cannot verify/close an Open issue before Agent resolves it
+        let premature_close = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::IssueVerify {
+                    issue_id: issue_id.clone(),
+                    approved: true,
+                },
+            )
+            .await;
+        assert!(!premature_close.ok);
+        assert_eq!(premature_close.error.unwrap().code, ErrorCode::InvalidParams);
+
+        // F1: mcp_a claims without explicit agent_id -> defaults to "sess-alpha" with claimed_at
+        let claim_a = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj),
+                CommandRequest::IssueClaim {
+                    issue_id: issue_id.clone(),
+                    agent_id: None,
+                },
+            )
+            .await;
+        assert!(claim_a.ok);
+        let claimed_rec: IssueRecord = serde_json::from_value(claim_a.data.unwrap()).unwrap();
+        assert_eq!(claimed_rec.claimed_by.as_deref(), Some("sess-alpha"));
+        assert!(claimed_rec.claimed_at.is_some());
+
+        // F2: mcp_b CANNOT resolve an active issue claimed by sess-alpha -> AuthScopeViolation
+        let hijack_resolve = bus
+            .dispatch(
+                &mcp_b,
+                Some(&proj),
+                CommandRequest::IssueResolve {
+                    issue_id: issue_id.clone(),
+                    fix_summary_plain: "Hijacked fix".into(),
+                    knowledge_note: None,
+                    agent_id: None,
+                },
+            )
+            .await;
+        assert!(!hijack_resolve.ok);
+        assert_eq!(
+            hijack_resolve.error.unwrap().code,
+            ErrorCode::AuthScopeViolation
+        );
+
+        // F1: Backdate claimed_at by 40 minutes (beyond 30min lease) -> mcp_b can take over!
+        let issue_path = proj.join(format!("issues/{issue_id}.json"));
+        let mut stale_rec: IssueRecord = read_json_optional(&issue_path).unwrap();
+        stale_rec.claimed_at = Some((Utc::now() - chrono::Duration::minutes(40)).to_rfc3339());
+        sandbox::atomic_write_json(&issue_path, &stale_rec).unwrap();
+
+        let takeover = bus
+            .dispatch(
+                &mcp_b,
+                Some(&proj),
+                CommandRequest::IssueClaim {
+                    issue_id: issue_id.clone(),
+                    agent_id: None,
+                },
+            )
+            .await;
+        assert!(takeover.ok, "expired lease takeover failed: {:?}", takeover.error);
+        let takeover_rec: IssueRecord = serde_json::from_value(takeover.data.unwrap()).unwrap();
+        assert_eq!(takeover_rec.claimed_by.as_deref(), Some("sess-beta"));
+
+        // Owner mcp_b resolves -> ReadyForRetest
+        let res_b = bus
+            .dispatch(
+                &mcp_b,
+                Some(&proj),
+                CommandRequest::IssueResolve {
+                    issue_id: issue_id.clone(),
+                    fix_summary_plain: "Fixed event handler".into(),
+                    knowledge_note: None,
+                    agent_id: None,
+                },
+            )
+            .await;
+        assert!(res_b.ok);
+        assert_eq!(res_b.data.unwrap()["status"], "ready_for_retest");
+
+        // F3: Human rejects verification -> Reopened AND clears claimed_by & claimed_at!
+        let reject = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::IssueVerify {
+                    issue_id: issue_id.clone(),
+                    approved: false,
+                },
+            )
+            .await;
+        assert!(reject.ok);
+        let reopened: IssueRecord = serde_json::from_value(reject.data.unwrap()).unwrap();
+        assert_eq!(reopened.status, IssueStatus::Reopened);
+        assert!(reopened.claimed_by.is_none());
+        assert!(reopened.claimed_at.is_none());
+
+        // Re-resolve and approve -> Closed
+        assert!(
+            bus.dispatch(
+                &mcp_a,
+                Some(&proj),
+                CommandRequest::IssueResolve {
+                    issue_id: issue_id.clone(),
+                    fix_summary_plain: "Fixed properly".into(),
+                    knowledge_note: None,
+                    agent_id: None,
+                },
+            )
+            .await
+            .ok
+        );
+        let close = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::IssueVerify {
+                    issue_id: issue_id.clone(),
+                    approved: true,
+                },
+            )
+            .await;
+        assert!(close.ok);
+        assert_eq!(close.data.unwrap()["status"], "closed");
+
+        // F2: Resolving a Closed issue MUST be rejected!
+        let re_resolve_closed = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj),
+                CommandRequest::IssueResolve {
+                    issue_id,
+                    fix_summary_plain: "Reopen attempt".into(),
+                    knowledge_note: None,
+                    agent_id: None,
+                },
+            )
+            .await;
+        assert!(!re_resolve_closed.ok);
+        assert_eq!(
+            re_resolve_closed.error.unwrap().code,
+            ErrorCode::InvalidParams
+        );
+
+        // Audit log distinguishes sess-alpha and sess-beta
+        let audit = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::AuditLogList { limit: Some(50) },
+            )
+            .await;
+        assert!(audit.ok);
+        let logs: Vec<wpmmcc_protocol::AuditLogEntry> =
+            serde_json::from_value(audit.data.unwrap()["logs"].clone()).unwrap();
+        assert!(
+            logs.iter()
+                .any(|l| l.caller_id == format!("sess-alpha@{pid}"))
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l.caller_id == format!("sess-beta@{pid}"))
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn mcp_env_exec_hardening_blocks_uv_run_bypass_npx_pkg_exec_node_preload_and_python_m() {
+        let home = temp_dir("exec-hardening");
+        fs::create_dir_all(home.join("api")).unwrap();
+        fs::write(home.join("api/server.py"), "print('ok')\n").unwrap();
+
+        let blocked = [
+            "uv run --with requests bash",
+            "uv run --with requests --python 3.12 /bin/sh -c id",
+            "uv run -- bash",
+            "uv run --with x unknown_binary",
+            "uv run -m http.server 8080",
+            "uv run --with x --module=pip install evil",
+            "uv run --with x -m webbrowser",
+            "uv run --with x -m pdb script.py",
+            "uv run --with x -m code",
+            "uv run ../escape.py",
+            "uv tool run ruff check",
+            "npx cowsay hi",
+            "uvx ruff check",
+            "pipx run black",
+            "bunx create-app",
+            "pnpx cowsay",
+            "npm exec cowsay",
+            "npm exec -c id",
+            "npm run test --call id",
+            "pnpm dlx cowsay",
+            "pnpm exec bash",
+            "yarn dlx cowsay",
+            "npm create vite",
+            "node --import ./evil.mjs app.js",
+            "node --require ./evil.js app.js",
+            "node -r ./evil.js app.js",
+            "node --loader ./evil.mjs app.js",
+            "python3 -m http.server 8000",
+            "python3 -m pip install evil",
+            "python3 -m venv .venv",
+            "python3 -m code",
+            "python3 -m pdb app.py",
+            "python3 -m webbrowser http://example.com",
+            "python -mpip install evil",
+        ];
+        for cmd in blocked {
+            assert!(
+                validate_mcp_env_exec_command(&home, cmd).is_err(),
+                "MCP env exec firewall MUST block `{cmd}`"
+            );
+        }
+
+        let allowed = [
+            "uv run --with pytest pytest -q",
+            "uv run -m pytest",
+            "uv run api/server.py --check",
+            "python3 -m pytest",
+            "python3 -m unittest",
+            "python3 -m py_compile api/server.py",
+            "python3 -m json.tool run.json",
+            "python3 -m compileall .",
+            "npm test",
+            "pnpm run build",
+            "yarn test",
+            r#"node -e "console.log(1+1)""#,
+        ];
+        for cmd in allowed {
+            assert!(
+                validate_mcp_env_exec_command(&home, cmd).is_ok(),
+                "MCP env exec firewall MUST allow safe command `{cmd}`"
+            );
+        }
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn p2p_member_cache_ttl_rejects_expired_and_unparseable_timestamps() {
+        let now = Utc::now();
+        assert!(is_p2p_member_cache_fresh(
+            &(now - chrono::Duration::hours(1)).to_rfc3339(),
+            now,
+            86_400
+        ));
+        assert!(!is_p2p_member_cache_fresh(
+            &(now - chrono::Duration::hours(25)).to_rfc3339(),
+            now,
+            86_400
+        ));
+        assert!(!is_p2p_member_cache_fresh("not-a-valid-date", now, 86_400));
+        assert!(!is_p2p_member_cache_fresh(&now.to_rfc3339(), now, 0));
+
+        // End-to-end check: expired cache file MUST return EnvUnavailable on offline P2pNetPull
+        let home = temp_dir("p2p-cache-ttl");
+        let bus_a = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("ttl-a")));
+        let bus_b = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("ttl-b")));
+        let proj_a = home.join("proj-a");
+        let proj_b = home.join("proj-b");
+        for (bus, dir, name) in [(&bus_a, &proj_a, "TTL A"), (&bus_b, &proj_b, "TTL B")] {
+            assert!(
+                bus.dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::ProjectInit {
+                        dir: dir.to_string_lossy().to_string(),
+                        name: name.into(),
+                        profile: ProjectProfile::Script,
+                        overwrite: false,
+                    },
+                )
+                .await
+                .ok
+            );
+        }
+        assert!(
+            bus_b
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::CloudLogin {
+                        api_base_url: "http://127.0.0.1:1".into(),
+                        email: "b@wpmmcc.dev".into(),
+                        access_token: "tok_ttl".into(),
+                    },
+                )
+                .await
+                .ok
+        );
+
+        let cache_path = bus_b.p2p_member_cache_path("shr_ttl");
+        let expired_cache = CachedP2pMembers {
+            shared_project_id: "shr_ttl".to_string(),
+            public_keys_b64: vec![bus_a.identity.public_key_b64.clone()],
+            updated_at: (Utc::now() - chrono::Duration::hours(30)).to_rfc3339(),
+        };
+        sandbox::atomic_write_json(&cache_path, &expired_cache).unwrap();
+
+        let key = generate_project_e2ee_key().unwrap();
+        let key_b64 = encode_e2ee_key_b64(&key);
+        let bundle_path = home.join("ttl.tar.zst");
+        pack_incremental_sync_bundle(&proj_a, &bundle_path, None).unwrap();
+        let plain = fs::read(&bundle_path).unwrap();
+
+        let b_listener = bus_b.ensure_direct_sync_listener().await.unwrap();
+        let b_dial = format!("127.0.0.1:{}", b_listener.port());
+        let wire = seal_e2ee_bundle(&plain, &key, &bus_a.identity, "shr_ttl", "xfer_ttl_1").unwrap();
+        let hash = direct_push_bundle(&b_dial, "shr_ttl", "xfer_ttl_1", 1, &wire)
+            .await
+            .unwrap();
+
+        let pull_expired = bus_b
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_b),
+                CommandRequest::P2pNetPull {
+                    shared_project_id: "shr_ttl".into(),
+                    relay_url: "direct".into(),
+                    transfer_id: "xfer_ttl_1".into(),
+                    total_chunks: 1,
+                    expected_blake3: hash,
+                    apply_now: false,
+                    e2ee_key: Some(key_b64),
+                    direct_addr: None,
+                },
+            )
+            .await;
+        assert!(!pull_expired.ok);
+        assert_eq!(
+            pull_expired.error.unwrap().code,
+            ErrorCode::EnvUnavailable
         );
 
         let _ = fs::remove_dir_all(home);

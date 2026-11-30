@@ -292,6 +292,7 @@ pub async fn sync_external_board(
                         column: target_col,
                         updated_by: format!("sync:{}", provider.as_str()),
                         updated_at: now.clone(),
+                        revision: prev.revision.saturating_add(1).max(1),
                         ..prev
                     };
                     atomic_write_json(&card_path, &updated)?;
@@ -306,6 +307,8 @@ pub async fn sync_external_board(
                     updated_by: format!("sync:{}", provider.as_str()),
                     updated_at: now.clone(),
                     checklist: vec![],
+                    claimed_by: None,
+                    revision: 1,
                 };
                 atomic_write_json(&card_path, &card)?;
                 pulled_count += 1;
@@ -408,6 +411,8 @@ mod tests {
             updated_by: "human".to_string(),
             updated_at: Utc::now().to_rfc3339(),
             checklist: vec![],
+            claimed_by: None,
+            revision: 1,
         };
         atomic_write_json(&dir.join("board/TASK-LOCAL-1.json"), &local_card).unwrap();
 

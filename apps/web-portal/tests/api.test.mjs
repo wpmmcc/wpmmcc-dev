@@ -16,6 +16,7 @@ import {
   formatBytes,
   formatCurrencyCents,
   formatMoney,
+  isCurrentAccountRequest,
   normalizeTemplateTags,
   publishTemplateVersion,
   removeSharedProjectMember,
@@ -826,6 +827,151 @@ test("deleteUserAccount posts password and DELETE confirm to /v1/account/delete"
       () => deleteUserAccount("https://api.wpmmcc.dev", "wpt_gdpr_tok", "wrong"),
       /当前密码验证失败/
     );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("S4 isCurrentAccountRequest prevents cross-account stale export race", async () => {
+  assert.equal(isCurrentAccountRequest("tok_a", "tok_a", 1, 1), true);
+  assert.equal(isCurrentAccountRequest("tok_b", "tok_a", 2, 1), false);
+  assert.equal(isCurrentAccountRequest("tok_a", "tok_a", 2, 1), false);
+  assert.equal(isCurrentAccountRequest(null, "tok_a", 2, 1), false);
+  assert.equal(isCurrentAccountRequest("tok_a", null, 1, 1), false);
+
+  const originalFetch = globalThis.fetch;
+  let resolveA;
+  let resolveB;
+  globalThis.fetch = async (_url, init) => {
+    const auth = init?.headers?.Authorization;
+    if (auth === "Bearer tok_user_a") {
+      return new Promise((res) => {
+        resolveA = () =>
+          res(
+            new Response(
+              JSON.stringify({
+                ok: true,
+                exported_at: "2026-11-30T11:00:00Z",
+                profile: {
+                  id: "usr_a",
+                  email: "alice@wpmmcc.dev",
+                  email_verified: true,
+                  status: "active",
+                  role: "user",
+                  created_at: "2026-10-01T00:00:00Z",
+                },
+                sessions: [],
+                membership: null,
+                membership_grants: [],
+                relay_quota: {
+                  included_remaining_bytes: 0,
+                  topup_remaining_bytes: 0,
+                  total_used_bytes: 0,
+                  updated_at: "2026-11-30T11:00:00Z",
+                },
+                topup_batches: [],
+                billing_orders: [],
+                owned_templates: [],
+                shared_projects: [],
+              }),
+              { status: 200 }
+            )
+          );
+      });
+    }
+    return new Promise((res) => {
+      resolveB = () =>
+        res(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              exported_at: "2026-11-30T11:01:00Z",
+              profile: {
+                id: "usr_b",
+                email: "bob@wpmmcc.dev",
+                email_verified: true,
+                status: "active",
+                role: "user",
+                created_at: "2026-10-02T00:00:00Z",
+              },
+              sessions: [],
+              membership: null,
+              membership_grants: [],
+              relay_quota: {
+                included_remaining_bytes: 0,
+                topup_remaining_bytes: 0,
+                total_used_bytes: 0,
+                updated_at: "2026-11-30T11:01:00Z",
+              },
+              topup_batches: [],
+              billing_orders: [],
+              owned_templates: [],
+              shared_projects: [],
+            }),
+            { status: 200 }
+          )
+        );
+    });
+  };
+
+  try {
+    let activeToken = "tok_user_a";
+    let reqSeq = 0;
+    let displayedExport = null;
+    let exporting = false;
+    const notifications = [];
+
+    const startExport = async () => {
+      const capturedToken = activeToken;
+      const capturedSeq = ++reqSeq;
+      exporting = true;
+      try {
+        const data = await exportAccountData("https://api.wpmmcc.dev", capturedToken);
+        if (!isCurrentAccountRequest(activeToken, capturedToken, reqSeq, capturedSeq)) {
+          return;
+        }
+        displayedExport = data;
+        notifications.push(`exported:${data.profile.id}`);
+      } finally {
+        if (isCurrentAccountRequest(activeToken, capturedToken, reqSeq, capturedSeq)) {
+          exporting = false;
+        }
+      }
+    };
+
+    const switchAccount = (nextToken) => {
+      activeToken = nextToken;
+      reqSeq += 1;
+      displayedExport = null;
+      exporting = false;
+    };
+
+    // 1. User A triggers slow export
+    const exportAPromise = startExport();
+    assert.equal(exporting, true);
+
+    // 2. User switches to Account B before A resolves
+    switchAccount("tok_user_b");
+    assert.equal(displayedExport, null);
+    assert.equal(exporting, false);
+
+    // 3. User B triggers export; A resolves LATE while B is still in flight
+    const exportBPromise = startExport();
+    assert.equal(exporting, true);
+    resolveA();
+    await exportAPromise;
+
+    // A's stale response MUST NOT overwrite B's state, emit a notification, or clear B's spinner
+    assert.equal(displayedExport, null);
+    assert.equal(exporting, true);
+    assert.deepEqual(notifications, []);
+
+    // 4. B resolves cleanly and updates UI
+    resolveB();
+    await exportBPromise;
+    assert.equal(displayedExport?.profile?.id, "usr_b");
+    assert.equal(exporting, false);
+    assert.deepEqual(notifications, ["exported:usr_b"]);
   } finally {
     globalThis.fetch = originalFetch;
   }
