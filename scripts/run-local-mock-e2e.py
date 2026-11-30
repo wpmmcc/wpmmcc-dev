@@ -1394,9 +1394,11 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
     )
     h.pass_check("Live E2EE Relay chunk sync pushed/pulled cleanly with LF norm, .env shield & pre-apply shadow checkpoint")
 
-    # Flush relay metering to cloud-api and verify exact quota deductions
+    # Flush any remaining pending relay metering to cloud-api and verify exact quota deductions.
+    # Note: Relay's background outbox flusher may already have flushed the push report before
+    # manual flush on slower CI runners; exact cloud-side deductions for both users are asserted below.
     st, flush_resp = http_json(f"{h.relay_url}/v1/relay/flush", method="POST")
-    h.assert_true(st == 200 and flush_resp.get("ok") and flush_resp.get("flushed_reports", 0) >= 2, f"relay flush failed: {flush_resp}")
+    h.assert_true(st == 200 and flush_resp.get("ok") is True, f"relay flush failed: {flush_resp}")
 
     for label, tok in [("creator", creator_tok), ("collab", collab_tok)]:
         st, me = http_json(f"{h.cloud_url}/v1/me", token=tok)
