@@ -22,6 +22,8 @@ struct WorktreeEntry {
     branch: String,
     path: String,
     created_at: String,
+    #[serde(default)]
+    allocated_port_base: Option<u32>,
 }
 
 fn validate_branch_name(raw: &str) -> Result<String, PmError> {
@@ -86,6 +88,7 @@ fn inspect_entry(entry: &WorktreeEntry) -> WorktreeInfo {
         exists_on_disk,
         dirty,
         created_at: entry.created_at.clone(),
+        allocated_port_base: entry.allocated_port_base,
     }
 }
 
@@ -139,10 +142,36 @@ pub fn create_card_worktree(
         branch,
         path: wt_str,
         created_at: Utc::now().to_rfc3339(),
+        allocated_port_base: None,
     };
     reg.entries.push(entry.clone());
     atomic_write_json(&registry_path(project_root), &reg)?;
     Ok(inspect_entry(&entry))
+}
+
+/// Persist an isolated port base (`18100-18999`) for a card worktree and write `.wpmmcc-worktree.env`.
+pub fn set_worktree_port_base(
+    project_root: &Path,
+    card_id: &str,
+    port_base: u32,
+) -> Result<Option<WorktreeInfo>, PmError> {
+    let cid = validate_safe_id(card_id, "card_id")?;
+    let _lock = ProjectWriteLock::acquire(project_root)?;
+    let mut reg = load_registry(project_root);
+    let Some(entry) = reg.entries.iter_mut().find(|e| e.card_id == cid) else {
+        return Ok(None);
+    };
+    entry.allocated_port_base = Some(port_base);
+    let updated = inspect_entry(entry);
+    let wt_path = Path::new(&entry.path);
+    if wt_path.is_dir() {
+        let env_hint = format!(
+            "# Auto-generated isolated port hint for worktree {cid}\nWPMMCC_WORKTREE_PORT_BASE={port_base}\nPORT={port_base}\n"
+        );
+        let _ = fs::write(wt_path.join(".wpmmcc-worktree.env"), env_hint);
+    }
+    atomic_write_json(&registry_path(project_root), &reg)?;
+    Ok(Some(updated))
 }
 
 /// List all tracked per-card Git worktrees with live `dirty` git status probing.
@@ -173,6 +202,7 @@ pub fn remove_card_worktree(
             branch: format!("agent/{cid}"),
             path: expected_path.to_string_lossy().to_string(),
             created_at: Utc::now().to_rfc3339(),
+            allocated_port_base: None,
         });
 
     let wt_path = Path::new(&existing.path);
@@ -201,6 +231,7 @@ pub fn remove_card_worktree(
         exists_on_disk: false,
         dirty: false,
         created_at: existing.created_at,
+        allocated_port_base: existing.allocated_port_base,
     })
 }
 

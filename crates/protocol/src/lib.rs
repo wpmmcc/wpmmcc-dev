@@ -221,6 +221,8 @@ pub struct ProfileRuntimeInfo {
     pub logs_dir: String,
     pub daemon_file: String,
     pub app_version: String,
+    #[serde(default)]
+    pub default_projects_dir: String,
 }
 
 /// Probe result for a single mirror candidate (`runtime-mgr`).
@@ -252,6 +254,10 @@ pub struct AgentAdapterStatus {
     pub install_mode: String,
     pub config_path: Option<String>,
     pub guided_snippet: Option<String>,
+    #[serde(default)]
+    pub skills_synced: bool,
+    #[serde(default)]
+    pub skills_path: Option<String>,
 }
 
 /// Single finding emitted by the release preflight gate (`delivery`).
@@ -451,6 +457,7 @@ pub enum AssetType {
 #[serde(rename_all = "snake_case")]
 pub enum EnvAction {
     Status,
+    Prepare,
     Up,
     Down,
     Exec,
@@ -603,6 +610,49 @@ pub struct CloudSessionInfo {
     pub node_id: String,
 }
 
+/// Cloud template marketplace catalog entry returned by `GET /v1/templates`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CloudTemplateItem {
+    pub id: String,
+    pub owner_user_id: String,
+    pub slug: String,
+    pub name: String,
+    pub profile: String,
+    pub visibility: String,
+    pub latest_version: String,
+    pub status: String,
+    pub description: String,
+    pub created_at: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub is_official: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub category: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tags: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub license: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_url: Option<String>,
+}
+
+fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Cloud shared project membership entry returned by `GET /v1/shared-projects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CloudSharedProjectItem {
+    pub shared_project_id: String,
+    pub owner_user_id: String,
+    pub name: String,
+    pub created_at: String,
+    pub my_role: String,
+}
+
 /// Local Ed25519 user-space P2P identity (`NodeId`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct P2pIdentityInfo {
@@ -662,6 +712,57 @@ pub struct SyncDiffReport {
     pub conflict_count: u32,
     pub skipped_protected_files: Vec<String>,
     pub entries: Vec<SyncDiffEntry>,
+}
+
+/// Summary of networked chunked P2P sync push/pull via cloud rendezvous + direct P2P / official relay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CloudP2pSyncReport {
+    pub direction: String,
+    pub shared_project_id: String,
+    pub relay_url: String,
+    pub transfer_id: String,
+    pub chunk_count: u32,
+    pub bundle_blake3: String,
+    pub peer_count: u32,
+    pub applied: bool,
+    pub diff: Option<SyncDiffReport>,
+    pub apply_report: Option<SyncApplyReport>,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub e2ee_encrypted: bool,
+    #[serde(default)]
+    pub signature_verified: bool,
+    #[serde(default)]
+    pub sender_node_id: Option<String>,
+    #[serde(default)]
+    pub e2ee_key_fingerprint: Option<String>,
+    #[serde(default)]
+    pub files_packed: u32,
+    #[serde(default)]
+    pub incremental: bool,
+    #[serde(default)]
+    pub direct_addr: Option<String>,
+}
+
+/// Incoming P2P sync package notification discovered via direct P2P listener or relay mailbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct P2pInboxItem {
+    pub source: String,
+    pub shared_project_id: String,
+    pub transfer_id: String,
+    pub chunk_count: u32,
+    pub bundle_blake3: String,
+    pub sender_node_id: String,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub direct_addr: Option<String>,
+    #[serde(default)]
+    pub e2ee_key_fingerprint: Option<String>,
+    #[serde(default)]
+    pub files_packed: u32,
+    pub created_at: String,
 }
 
 /// Granular permission levels for P2P Live Assist (`DOC-08`).
@@ -739,6 +840,8 @@ pub struct OfficialTemplateSummary {
     pub name: String,
     pub version: String,
     pub profile: ProjectProfile,
+    #[serde(default)]
+    pub category: String,
     pub description: String,
     pub tags: Vec<String>,
     pub requires_login: bool,
@@ -807,6 +910,8 @@ pub struct WorktreeInfo {
     pub exists_on_disk: bool,
     pub dirty: bool,
     pub created_at: String,
+    #[serde(default)]
+    pub allocated_port_base: Option<u32>,
 }
 
 /// Brief payload returned to external Agents on session start (`brief.get`).
@@ -860,6 +965,7 @@ pub enum CommandRequest {
         acceptance_criteria: Vec<String>,
     },
     SpecFreeze,
+    DecisionList,
     DecisionCreate {
         question_plain: String,
         context_plain: String,
@@ -946,6 +1052,8 @@ pub enum CommandRequest {
     },
     ProjectDelete {
         project_id: String,
+        #[serde(default)]
+        purge_files: bool,
     },
     ProjectList,
     ProjectReindex,
@@ -1058,6 +1166,51 @@ pub enum CommandRequest {
         #[serde(default)]
         force: bool,
     },
+    CloudTemplatesList {
+        #[serde(default)]
+        api_base_url: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        source: Option<String>,
+    },
+    CloudTemplateInstall {
+        #[serde(default)]
+        api_base_url: Option<String>,
+        template_id: String,
+        dest_dir: String,
+        project_name: String,
+    },
+    CloudSharedProjectsList,
+    P2pNetPush {
+        shared_project_id: String,
+        relay_url: String,
+        #[serde(default)]
+        transfer_id: Option<String>,
+        #[serde(default)]
+        e2ee_key: Option<String>,
+        #[serde(default)]
+        force_full: bool,
+    },
+    P2pNetPull {
+        shared_project_id: String,
+        relay_url: String,
+        transfer_id: String,
+        total_chunks: u32,
+        expected_blake3: String,
+        apply_now: bool,
+        #[serde(default)]
+        e2ee_key: Option<String>,
+        #[serde(default)]
+        direct_addr: Option<String>,
+    },
+    P2pSyncInbox {
+        shared_project_id: String,
+        #[serde(default)]
+        relay_url: String,
+    },
 }
 
 /// Static descriptor for exhaustive L0-L3 security and contract audits.
@@ -1080,6 +1233,7 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     CommandDescriptor { command_id: "spec.get", permission: PermissionLevel::L0Read, mcp_tool_name: Some("manage_spec") },
     CommandDescriptor { command_id: "spec.propose", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("manage_spec") },
     CommandDescriptor { command_id: "spec.freeze", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
+    CommandDescriptor { command_id: "decision.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
     CommandDescriptor { command_id: "decision.create", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("request_user_decision") },
     CommandDescriptor { command_id: "decision.resolve", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
     CommandDescriptor { command_id: "env.control", permission: PermissionLevel::L2ControlledEnv, mcp_tool_name: Some("env_control") },
@@ -1135,6 +1289,12 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     CommandDescriptor { command_id: "worktree.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
     CommandDescriptor { command_id: "worktree.create", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
     CommandDescriptor { command_id: "worktree.remove", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
+    CommandDescriptor { command_id: "cloud.templates.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
+    CommandDescriptor { command_id: "cloud.template.install", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
+    CommandDescriptor { command_id: "cloud.shared_projects.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
+    CommandDescriptor { command_id: "p2p.net.push", permission: PermissionLevel::L2ControlledEnv, mcp_tool_name: None },
+    CommandDescriptor { command_id: "p2p.net.pull", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
+    CommandDescriptor { command_id: "p2p.sync.inbox", permission: PermissionLevel::L0Read, mcp_tool_name: None },
 ];
 
 impl CommandRequest {
@@ -1151,6 +1311,7 @@ impl CommandRequest {
             Self::SpecGet => "spec.get",
             Self::SpecPropose { .. } => "spec.propose",
             Self::SpecFreeze => "spec.freeze",
+            Self::DecisionList => "decision.list",
             Self::DecisionCreate { .. } => "decision.create",
             Self::DecisionResolve { .. } => "decision.resolve",
             Self::EnvControl { .. } => "env.control",
@@ -1206,6 +1367,12 @@ impl CommandRequest {
             Self::WorktreeList => "worktree.list",
             Self::WorktreeCreate { .. } => "worktree.create",
             Self::WorktreeRemove { .. } => "worktree.remove",
+            Self::CloudTemplatesList { .. } => "cloud.templates.list",
+            Self::CloudTemplateInstall { .. } => "cloud.template.install",
+            Self::CloudSharedProjectsList => "cloud.shared_projects.list",
+            Self::P2pNetPush { .. } => "p2p.net.push",
+            Self::P2pNetPull { .. } => "p2p.net.pull",
+            Self::P2pSyncInbox { .. } => "p2p.sync.inbox",
         }
     }
 
@@ -1227,12 +1394,16 @@ impl CommandRequest {
             | Self::SecretListKeys { .. }
             | Self::TemplatePreview { .. }
             | Self::CloudSessionStatus
+            | Self::CloudTemplatesList { .. }
+            | Self::CloudSharedProjectsList
             | Self::P2pIdentity
+            | Self::P2pSyncInbox { .. }
             | Self::RuntimeCatalogList
             | Self::TemplateCatalogOfficial
             | Self::P2pSyncDiff { .. }
             | Self::HardwareSerialList
             | Self::HardwareSerialRead { .. }
+            | Self::DecisionList
             | Self::WorktreeList => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
@@ -1255,7 +1426,8 @@ impl CommandRequest {
             | Self::TestRun { .. }
             | Self::ReleasePrepare { .. }
             | Self::TemplatePack { .. }
-            | Self::P2pAssistPropose { .. } => PermissionLevel::L2ControlledEnv,
+            | Self::P2pAssistPropose { .. }
+            | Self::P2pNetPush { .. } => PermissionLevel::L2ControlledEnv,
             Self::AgentInstall { .. }
             | Self::AgentUninstall { .. }
             | Self::SpecFreeze
@@ -1271,8 +1443,10 @@ impl CommandRequest {
             | Self::TemplateUpgrade { .. }
             | Self::CloudLogin { .. }
             | Self::CloudLogout
+            | Self::CloudTemplateInstall { .. }
             | Self::P2pSyncApply { .. }
             | Self::P2pAssistApprove { .. }
+            | Self::P2pNetPull { .. }
             | Self::HwMigrateStorage { .. }
             | Self::HwWslAssist { .. }
             | Self::RuntimeInstall { .. }
@@ -1301,15 +1475,20 @@ impl CommandRequest {
                     | Self::TemplatePack { .. }
                     | Self::TemplatePreview { .. }
                     | Self::CloudSessionStatus
+                    | Self::CloudTemplatesList { .. }
+                    | Self::CloudSharedProjectsList
                     | Self::P2pIdentity
                     | Self::P2pSyncPack { .. }
                     | Self::P2pAssistPropose { .. }
+                    | Self::P2pNetPush { .. }
+                    | Self::P2pSyncInbox { .. }
                     | Self::RuntimeCatalogList
                     | Self::TemplateCatalogOfficial
                     | Self::DiagnosticsExport { .. }
                     | Self::P2pSyncDiff { .. }
                     | Self::HardwareSerialList
                     | Self::HardwareSerialRead { .. }
+                    | Self::DecisionList
                     | Self::WorktreeList
             )
     }
@@ -1318,6 +1497,7 @@ impl CommandRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn all_l3_descriptors_never_expose_mcp_tools() {
@@ -1333,8 +1513,100 @@ mod tests {
     }
 
     #[test]
+    fn beta1_cloud_and_p2p_net_commands_have_valid_descriptors_and_no_mcp_exposure() {
+        let ids: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS.iter().map(|d| d.command_id).collect();
+        assert_eq!(ids.len(), ALL_COMMAND_DESCRIPTORS.len());
+
+        let requests = [
+            CommandRequest::CloudTemplatesList {
+                api_base_url: None,
+                profile: None,
+                category: None,
+                source: None,
+            },
+            CommandRequest::CloudTemplateInstall {
+                api_base_url: None,
+                template_id: "tpl_1".into(),
+                dest_dir: "/tmp/demo".into(),
+                project_name: "Demo".into(),
+            },
+            CommandRequest::CloudSharedProjectsList,
+            CommandRequest::P2pNetPush {
+                shared_project_id: "shr_1".into(),
+                relay_url: "http://127.0.0.1:8788".into(),
+                transfer_id: None,
+                e2ee_key: None,
+                force_full: false,
+            },
+            CommandRequest::P2pNetPull {
+                shared_project_id: "shr_1".into(),
+                relay_url: "http://127.0.0.1:8788".into(),
+                transfer_id: "xfer_1".into(),
+                total_chunks: 1,
+                expected_blake3: "abc".into(),
+                apply_now: false,
+                e2ee_key: None,
+                direct_addr: None,
+            },
+            CommandRequest::P2pSyncInbox {
+                shared_project_id: "shr_1".into(),
+                relay_url: "http://127.0.0.1:8788".into(),
+            },
+        ];
+
+        for req in requests {
+            assert!(!req.is_mcp_exposed(), "{} must not expose MCP", req.command_id());
+            let desc = ALL_COMMAND_DESCRIPTORS
+                .iter()
+                .find(|d| d.command_id == req.command_id())
+                .expect("descriptor exists");
+            assert_eq!(desc.permission, req.permission_level());
+            assert!(desc.mcp_tool_name.is_none());
+        }
+    }
+
+    #[test]
     fn error_codes_serialize_in_screaming_snake_case() {
         let raw = serde_json::to_string(&ErrorCode::AuthHumanApprovalRequired).unwrap();
         assert_eq!(raw, "\"AUTH_HUMAN_APPROVAL_REQUIRED\"");
+    }
+
+    #[test]
+    fn cloud_templates_list_and_items_support_default_and_extended_fields() {
+        let legacy_req: CommandRequest =
+            serde_json::from_str(r#"{"command":"cloud_templates_list","params":{}}"#).unwrap();
+        assert_eq!(
+            legacy_req,
+            CommandRequest::CloudTemplatesList {
+                api_base_url: None,
+                profile: None,
+                category: None,
+                source: None,
+            }
+        );
+
+        let filtered_req: CommandRequest = serde_json::from_str(
+            r#"{"command":"cloud_templates_list","params":{"api_base_url":"https://api.wpmmcc.dev","profile":"web","category":"cms","source":"official"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            filtered_req,
+            CommandRequest::CloudTemplatesList {
+                api_base_url: Some("https://api.wpmmcc.dev".into()),
+                profile: Some("web".into()),
+                category: Some("cms".into()),
+                source: Some("official".into()),
+            }
+        );
+
+        let item: CloudTemplateItem = serde_json::from_str(
+            r#"{"id":"t1","owner_user_id":"u1","slug":"wp","name":"WP","profile":"web","visibility":"free_public","latest_version":"1.0.0","status":"active","description":"desc","created_at":"2026-01-01T00:00:00Z","is_official":true,"category":"cms","tags":["wp"],"license":"MIT","upstream_url":null}"#,
+        )
+        .unwrap();
+        assert!(item.is_official);
+        assert_eq!(item.category, "cms");
+        assert_eq!(item.tags, vec!["wp".to_string()]);
+        assert_eq!(item.license, "MIT");
+        assert_eq!(item.upstream_url, None);
     }
 }

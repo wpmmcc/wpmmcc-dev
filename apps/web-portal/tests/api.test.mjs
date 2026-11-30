@@ -1,0 +1,715 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  adminRefundOrder,
+  adminUnsuspendTemplate,
+  adminUploadOfficialTemplate,
+  apiRequest,
+  buildAdminHeaders,
+  buildEffectiveDeeplink,
+  describeAdminRefundOutcome,
+  encodeHeaderValue,
+  extractRevenueByCurrency,
+  fetchSharedProjectMembers,
+  formatBytes,
+  formatCurrencyCents,
+  formatMoney,
+  normalizeTemplateTags,
+  publishTemplateVersion,
+  removeSharedProjectMember,
+  resolveDownloadUrl,
+  uploadBinaryTemplate,
+} from "../src/api.ts";
+
+test("resolveDownloadUrl handles S3 presigned URLs and relative CDN paths", () => {
+  const s3Url =
+    "https://cdn.wpmmcc.dev/wpmmcc-tpls/templates/tpl_abc.tplpkg?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef";
+  assert.equal(resolveDownloadUrl("https://api.wpmmcc.dev/", s3Url), s3Url);
+  assert.equal(
+    resolveDownloadUrl("http://127.0.0.1:8787", "http://minio:9000/bucket/obj"),
+    "http://minio:9000/bucket/obj"
+  );
+  assert.equal(
+    resolveDownloadUrl(
+      "http://127.0.0.1:8787/",
+      "/v1/cdn/templates/tpl_1/1.0.0?exp=999&sig=sig1"
+    ),
+    "http://127.0.0.1:8787/v1/cdn/templates/tpl_1/1.0.0?exp=999&sig=sig1"
+  );
+  assert.equal(
+    resolveDownloadUrl("https://api.wpmmcc.dev", "v1/cdn/templates/tpl_1/1.0.0"),
+    "https://api.wpmmcc.dev/v1/cdn/templates/tpl_1/1.0.0"
+  );
+  assert.equal(resolveDownloadUrl("https://api.wpmmcc.dev", "   "), "");
+});
+
+test("buildEffectiveDeeplink appends api_url only when missing", () => {
+  assert.equal(
+    buildEffectiveDeeplink(
+      "wpmmcc-dev://auth/callback?email=a@b.com&token=wpt_1",
+      "https://api.wpmmcc.dev/"
+    ),
+    "wpmmcc-dev://auth/callback?email=a@b.com&token=wpt_1&api_url=https%3A%2F%2Fapi.wpmmcc.dev"
+  );
+  assert.equal(
+    buildEffectiveDeeplink(
+      "wpmmcc://auth/callback?email=a@b.com&token=wpt_1&api_url=http://127.0.0.1:8787",
+      "https://api.wpmmcc.dev"
+    ),
+    "wpmmcc://auth/callback?email=a@b.com&token=wpt_1&api_url=http://127.0.0.1:8787"
+  );
+  assert.equal(
+    buildEffectiveDeeplink(null, "http://127.0.0.1:8787/", "dev@test.io", "wpt_2"),
+    "wpmmcc-dev://auth/callback?email=dev%40test.io&token=wpt_2&api_url=http%3A%2F%2F127.0.0.1%3A8787"
+  );
+});
+
+test("buildAdminHeaders and encodeHeaderValue sanitize headers cleanly", () => {
+  assert.deepEqual(
+    buildAdminHeaders({
+      secret: " sec_123 ",
+      totp: " 654321 ",
+      actor: "ops@wpmmcc.dev",
+    }),
+    {
+      "X-Admin-Secret": "sec_123",
+      "X-Admin-Totp": "654321",
+      "X-Admin-Actor": "ops@wpmmcc.dev",
+    }
+  );
+  assert.deepEqual(
+    buildAdminHeaders({ secret: "sec_123", totp: "   ", actor: "" }),
+    { "X-Admin-Secret": "sec_123" }
+  );
+  assert.equal(encodeHeaderValue("Clean ASCII\r\nTitle"), "Clean ASCII Title");
+  assert.equal(encodeHeaderValue("中文模板"), "%E4%B8%AD%E6%96%87%E6%A8%A1%E6%9D%BF");
+});
+
+test("apiRequest forwards extraHeaders, bearer token, and handles errors", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured = null;
+  globalThis.fetch = async (url, init) => {
+    captured = { url, init };
+    return new Response(JSON.stringify({ ok: true, users_total: 42 }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  try {
+    const res = await apiRequest(
+      "http://127.0.0.1:8787/",
+      "/v1/admin/overview",
+      "wpt_tok",
+      { method: "GET" },
+      { "X-Admin-Secret": "admin_sec", "X-Admin-Totp": "123456" }
+    );
+    assert.equal(res.users_total, 42);
+    assert.equal(captured.url, "http://127.0.0.1:8787/v1/admin/overview");
+    assert.equal(captured.init.headers.Authorization, "Bearer wpt_tok");
+    assert.equal(captured.init.headers["X-Admin-Secret"], "admin_sec");
+    assert.equal(captured.init.headers["X-Admin-Totp"], "123456");
+
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ ok: false, error: "权限不足" }), {
+        status: 403,
+      });
+    await assert.rejects(
+      () => apiRequest("http://127.0.0.1:8787", "/v1/me", "wpt_tok"),
+      /权限不足/
+    );
+
+    globalThis.fetch = async () => new Response("Bad Gateway", { status: 502 });
+    await assert.rejects(
+      () => apiRequest("http://127.0.0.1:8787", "/v1/me", "wpt_tok"),
+      /HTTP 502: Bad Gateway/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("uploadBinaryTemplate posts raw bytes with X-Template-* headers and bearer token", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured = null;
+  globalThis.fetch = async (url, init) => {
+    captured = { url, init };
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        template_id: "tpl_123456",
+        visibility: "free_public",
+        latest_version: "1.2.0",
+        review_status: "approved",
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const payload = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x01, 0x02]);
+    const resp = await uploadBinaryTemplate("http://127.0.0.1:8787/", "wpt_user", {
+      slug: "rag-starter",
+      name: "AI RAG Starter",
+      profile: "ai-llm",
+      visibility: "free_public",
+      version: "1.2.0",
+      description: "Clean zstd package",
+      data: payload,
+    });
+
+    assert.equal(resp.template_id, "tpl_123456");
+    assert.equal(captured.url, "http://127.0.0.1:8787/v1/templates/upload");
+    assert.equal(captured.init.method, "POST");
+    assert.equal(captured.init.headers.Authorization, "Bearer wpt_user");
+    assert.equal(captured.init.headers["Content-Type"], "application/octet-stream");
+    assert.equal(captured.init.headers["X-Template-Slug"], "rag-starter");
+    assert.equal(captured.init.headers["X-Template-Name"], "AI RAG Starter");
+    assert.equal(captured.init.headers["X-Template-Profile"], "ai-llm");
+    assert.equal(captured.init.headers["X-Template-Visibility"], "free_public");
+    assert.equal(captured.init.headers["X-Template-Version"], "1.2.0");
+    assert.equal(
+      captured.init.headers["X-Template-Description"],
+      "Clean zstd package"
+    );
+    assert.deepEqual(new Uint8Array(captured.init.body), payload);
+
+    await assert.rejects(
+      () =>
+        uploadBinaryTemplate("http://127.0.0.1:8787", "", {
+          slug: "x",
+          name: "x",
+          profile: "web",
+          visibility: "free_public",
+          version: "1.0.0",
+          data: payload,
+        }),
+      /请先登录/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("currency and byte formatters format accurately", () => {
+  assert.equal(formatMoney(1500, "USD"), "$15.00");
+  assert.equal(formatMoney(1500), "$15.00");
+  assert.equal(formatMoney(300, "USD"), "$3.00");
+  assert.equal(formatMoney(10800, "CNY"), "¥108.00");
+  assert.equal(formatMoney(2200, "CNY"), "¥22.00");
+  assert.equal(formatMoney(2200, "cny"), "¥22.00");
+  assert.equal(formatCurrencyCents(1500), "$15.00");
+  assert.equal(formatCurrencyCents(300, "USD"), "$3.00");
+  assert.equal(formatCurrencyCents(1500, "CNY"), "¥15.00");
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(1099511627776), "1.00 TB");
+});
+
+test("extractRevenueByCurrency keeps USD cents and CNY fen strictly separated", () => {
+  const overviewResp = {
+    ok: true,
+    total_revenue_cents: 1500,
+    total_revenue_usd_cents: 1500,
+    total_revenue_cny_fen: 13000,
+    revenue_by_currency: {
+      USD: 1500,
+      CNY: 13000,
+    },
+  };
+  const sep = extractRevenueByCurrency(overviewResp, []);
+  assert.equal(sep.usdCents, 1500);
+  assert.equal(sep.cnyFen, 13000);
+  assert.equal(formatMoney(sep.usdCents, "USD"), "$15.00");
+  assert.equal(formatMoney(sep.cnyFen, "CNY"), "¥130.00");
+  assert.notEqual(sep.usdCents, 14500);
+  assert.notEqual(sep.cnyFen, 14500);
+  assert.deepEqual(sep.byCurrency, { USD: 1500, CNY: 13000 });
+
+  // Fallback aggregation from mixed USD + CNY orders (including partial refund & full refund)
+  const fallback = extractRevenueByCurrency(null, [
+    { status: "paid", amount_cents: 1500, currency: "USD", refunded_amount_cents: 0 },
+    { status: "paid", amount_cents: 10800, currency: "CNY", refunded_amount_cents: 0 },
+    { status: "paid", amount_cents: 2200, currency: "CNY", refunded_amount_cents: 200 },
+    { status: "refunded", amount_cents: 1500, currency: "USD", refunded_amount_cents: 1500 },
+    { status: "pending", amount_cents: 10800, currency: "CNY", refunded_amount_cents: 0 },
+  ]);
+  assert.equal(fallback.usdCents, 1500);
+  assert.equal(fallback.cnyFen, 12800);
+  assert.equal(formatMoney(fallback.usdCents, "USD"), "$15.00");
+  assert.equal(formatMoney(fallback.cnyFen, "CNY"), "¥128.00");
+
+  // Partial refund outcome notice formats refunded amount in order currency
+  const partialNotice = describeAdminRefundOutcome({
+    ok: true,
+    order_id: "ord_part_cny",
+    status: "paid",
+    currency: "CNY",
+    refunded_amount_cents: 3000,
+    refund_channel_status: "partially_refunded",
+  });
+  assert.equal(partialNotice.tone, "info");
+  assert.match(partialNotice.message, /partially_refunded/);
+  assert.match(partialNotice.message, /¥30\.00/);
+});
+
+test("uploadBinaryTemplate forwards unified metadata headers (category, tags, license, upstream_url)", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured = null;
+  globalThis.fetch = async (url, init) => {
+    captured = { url, init };
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        template_id: "tpl_meta_01",
+        visibility: "designated_paid",
+        latest_version: "1.0.0",
+        category: "rag",
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const payload = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x10]);
+    const resp = await uploadBinaryTemplate("https://api.wpmmcc.dev/", "wpt_pro", {
+      slug: "enterprise-rag",
+      name: "企业知识库模板",
+      profile: "ai-llm",
+      visibility: "designated_paid",
+      version: "1.0.0",
+      description: "包含中文说明",
+      category: "rag",
+      tags: ["rag", " vector ", "企业"],
+      license: "Apache-2.0",
+      upstream_url: "https://github.com/wpmmcc/rag-template",
+      data: payload,
+    });
+
+    assert.equal(resp.template_id, "tpl_meta_01");
+    assert.equal(captured.url, "https://api.wpmmcc.dev/v1/templates/upload");
+    assert.equal(captured.init.headers["X-Template-Category"], "rag");
+    assert.equal(
+      captured.init.headers["X-Template-Tags"],
+      encodeHeaderValue("rag,vector,企业")
+    );
+    assert.equal(captured.init.headers["X-Template-License"], "Apache-2.0");
+    assert.equal(
+      captured.init.headers["X-Template-Upstream-Url"],
+      "https://github.com/wpmmcc/rag-template"
+    );
+    assert.equal(
+      normalizeTemplateTags("  nextjs, tailwind , , prisma "),
+      "nextjs,tailwind,prisma"
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("adminUploadOfficialTemplate posts to /v1/admin/templates/upload with admin headers and metadata", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured = null;
+  globalThis.fetch = async (url, init) => {
+    captured = { url, init };
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        template_id: "tpl_official_01",
+        visibility: "free_public",
+        latest_version: "1.0.0",
+        is_official: true,
+        category: "fullstack",
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const payload = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0xaa, 0xbb]);
+    const resp = await adminUploadOfficialTemplate(
+      "http://127.0.0.1:8787/",
+      { secret: "adm_sec", totp: "123456", actor: "ops管理员" },
+      {
+        slug: "official-saas",
+        name: "官方 SaaS 启动器",
+        profile: "web",
+        version: "1.0.0",
+        description: "官方开箱即用模板",
+        category: "fullstack",
+        tags: "saas,nextjs,postgres",
+        license: "MIT",
+        upstream_url: "https://github.com/wpmmcc/official-saas",
+        data: payload,
+      }
+    );
+
+    assert.equal(resp.template_id, "tpl_official_01");
+    assert.equal(resp.is_official, true);
+    assert.equal(captured.url, "http://127.0.0.1:8787/v1/admin/templates/upload");
+    assert.equal(captured.init.method, "POST");
+    assert.equal(captured.init.headers["Content-Type"], "application/octet-stream");
+    assert.equal(captured.init.headers["X-Admin-Secret"], "adm_sec");
+    assert.equal(captured.init.headers["X-Admin-Totp"], "123456");
+    assert.equal(
+      captured.init.headers["X-Admin-Actor"],
+      encodeHeaderValue("ops管理员")
+    );
+    assert.equal(captured.init.headers.Authorization, undefined);
+    assert.equal(captured.init.headers["X-Template-Visibility"], undefined);
+    assert.equal(captured.init.headers["X-Template-Slug"], "official-saas");
+    assert.equal(
+      captured.init.headers["X-Template-Name"],
+      encodeHeaderValue("官方 SaaS 启动器")
+    );
+    assert.equal(captured.init.headers["X-Template-Profile"], "web");
+    assert.equal(captured.init.headers["X-Template-Version"], "1.0.0");
+    assert.equal(captured.init.headers["X-Template-Category"], "fullstack");
+    assert.equal(captured.init.headers["X-Template-Tags"], "saas,nextjs,postgres");
+    assert.equal(captured.init.headers["X-Template-License"], "MIT");
+    assert.equal(
+      captured.init.headers["X-Template-Upstream-Url"],
+      "https://github.com/wpmmcc/official-saas"
+    );
+    assert.deepEqual(new Uint8Array(captured.init.body), payload);
+
+    await assert.rejects(
+      () =>
+        adminUploadOfficialTemplate(
+          "http://127.0.0.1:8787",
+          { secret: "   " },
+          {
+            slug: "x",
+            name: "x",
+            profile: "web",
+            version: "1.0.0",
+            data: payload,
+          }
+        ),
+      /X-Admin-Secret/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("publishTemplateVersion posts binary upgrade with version and changelog headers", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured = null;
+  globalThis.fetch = async (url, init) => {
+    captured = { url, init };
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        template_id: "tpl_abc",
+        version: "1.1.0",
+        latest_version: "1.1.0",
+        review_status: "approved",
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const payload = new Uint8Array([1, 2, 3, 4]);
+    const resp = await publishTemplateVersion(
+      "http://127.0.0.1:8787/",
+      "wpt_creator",
+      "tpl_abc",
+      {
+        version: "1.1.0",
+        changelog: "升级依赖并修复配置",
+        data: payload,
+      }
+    );
+
+    assert.equal(resp.version, "1.1.0");
+    assert.equal(
+      captured.url,
+      "http://127.0.0.1:8787/v1/templates/tpl_abc/versions"
+    );
+    assert.equal(captured.init.method, "POST");
+    assert.equal(captured.init.headers.Authorization, "Bearer wpt_creator");
+    assert.equal(captured.init.headers["Content-Type"], "application/octet-stream");
+    assert.equal(captured.init.headers["X-Template-Version"], "1.1.0");
+    assert.equal(
+      captured.init.headers["X-Template-Changelog"],
+      encodeHeaderValue("升级依赖并修复配置")
+    );
+    assert.deepEqual(new Uint8Array(captured.init.body), payload);
+
+    await assert.rejects(
+      () =>
+        publishTemplateVersion("http://127.0.0.1:8787", "", "tpl_abc", {
+          version: "1.1.0",
+          data: payload,
+        }),
+      /请先登录/
+    );
+    await assert.rejects(
+      () =>
+        publishTemplateVersion("http://127.0.0.1:8787", "wpt_creator", "tpl_abc", {
+          version: "  ",
+          data: payload,
+        }),
+      /新版本号/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("fetchSharedProjectMembers and removeSharedProjectMember call member management endpoints", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    if (init.method === "GET") {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          shared_project_id: "shr_proj1",
+          members: [
+            {
+              user_id: "usr_owner",
+              email: "owner@wpmmcc.dev",
+              role: "owner",
+              node_id: "node_a",
+              last_seen_at: "2026-11-29T12:00:00Z",
+            },
+            {
+              user_id: "usr_collab",
+              email: "collab@wpmmcc.dev",
+              role: "collaborator",
+              node_id: "node_b",
+              last_seen_at: null,
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (init.method === "DELETE") {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          shared_project_id: "shr_proj1",
+          removed_user_id: "usr_collab",
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("Method Not Allowed", { status: 405 });
+  };
+
+  try {
+    const membersResp = await fetchSharedProjectMembers(
+      "https://api.wpmmcc.dev/",
+      "wpt_owner",
+      "shr_proj1"
+    );
+    assert.equal(membersResp.members.length, 2);
+    assert.equal(membersResp.members[0].email, "owner@wpmmcc.dev");
+    assert.equal(membersResp.members[1].user_id, "usr_collab");
+    assert.equal(
+      calls[0].url,
+      "https://api.wpmmcc.dev/v1/shared-projects/shr_proj1/members"
+    );
+    assert.equal(calls[0].init.method, "GET");
+    assert.equal(calls[0].init.headers.Authorization, "Bearer wpt_owner");
+
+    const delResp = await removeSharedProjectMember(
+      "https://api.wpmmcc.dev/",
+      "wpt_owner",
+      "shr_proj1",
+      "usr_collab"
+    );
+    assert.equal(delResp.ok, true);
+    assert.equal(delResp.removed_user_id, "usr_collab");
+    assert.equal(
+      calls[1].url,
+      "https://api.wpmmcc.dev/v1/shared-projects/shr_proj1/members/usr_collab"
+    );
+    assert.equal(calls[1].init.method, "DELETE");
+    assert.equal(calls[1].init.headers.Authorization, "Bearer wpt_owner");
+
+    await assert.rejects(
+      () => fetchSharedProjectMembers("https://api.wpmmcc.dev", "", "shr_proj1"),
+      /请先登录/
+    );
+    await assert.rejects(
+      () =>
+        removeSharedProjectMember(
+          "https://api.wpmmcc.dev",
+          "wpt_owner",
+          "shr_proj1",
+          ""
+        ),
+      /不能为空/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("adminRefundOrder and describeAdminRefundOutcome distinguish all 4 backend refund outcomes", async () => {
+  const originalFetch = globalThis.fetch;
+  const creds = { secret: "adm_sec", totp: "654321", actor: "ops-admin" };
+
+  try {
+    // 1) Async refund_pending (HTTP 202)
+    let captured = null;
+    globalThis.fetch = async (url, init) => {
+      captured = { url, init };
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          order_id: "ord_async",
+          refunded: false,
+          status: "refund_pending",
+          order_status: "refund_pending",
+          refund_request_id: "ref_ord_async",
+          refund_channel_status: "pending",
+          refund_provider_id: "wx_ref_1",
+        }),
+        { status: 202 }
+      );
+    };
+    const pendingResp = await adminRefundOrder(
+      "https://api.wpmmcc.dev/",
+      creds,
+      "ord_async",
+      "user requested refund"
+    );
+    assert.equal(captured.url, "https://api.wpmmcc.dev/v1/admin/orders/ord_async/refund");
+    assert.equal(captured.init.headers["X-Admin-Secret"], "adm_sec");
+    assert.equal(pendingResp.status, "refund_pending");
+    assert.equal(pendingResp.refund_channel_status, "pending");
+    const pendingNotice = describeAdminRefundOutcome(pendingResp);
+    assert.equal(pendingNotice.tone, "info");
+    assert.match(pendingNotice.message, /refund_pending/);
+
+    // 2) Sandbox local ledger reversal (HTTP 200)
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          order_id: "ord_sb",
+          refunded: true,
+          status: "refunded",
+          order_status: "refunded",
+          refund_channel_status: "sandbox_ledger_only",
+        }),
+        { status: 200 }
+      );
+    const sbResp = await adminRefundOrder("https://api.wpmmcc.dev", creds, "ord_sb");
+    const sbNotice = describeAdminRefundOutcome(sbResp);
+    assert.equal(sbNotice.tone, "info");
+    assert.match(sbNotice.message, /沙箱订单已执行本地账本撤销/);
+
+    // 3) Live gateway refund succeeded (HTTP 200)
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          order_id: "ord_live",
+          refunded: true,
+          status: "refunded",
+          order_status: "refunded",
+          refund_channel_status: "succeeded",
+          refund_provider_id: "re_123",
+        }),
+        { status: 200 }
+      );
+    const okResp = await adminRefundOrder("https://api.wpmmcc.dev", creds, "ord_live");
+    const okNotice = describeAdminRefundOutcome(okResp);
+    assert.equal(okNotice.tone, "success");
+    assert.match(okNotice.message, /原路退款/);
+
+    // 4) Upstream refund failed (HTTP 502 with refund_channel_status = failed)
+    globalThis.fetch = async () =>
+      new Response(
+        JSON.stringify({
+          ok: false,
+          code: "BAD_GATEWAY",
+          error: "stripe charge already disputed",
+          order_id: "ord_fail",
+          status: "paid",
+          order_status: "paid",
+          refunded: false,
+          refund_channel_status: "failed",
+        }),
+        { status: 502 }
+      );
+    const failResp = await adminRefundOrder("https://api.wpmmcc.dev", creds, "ord_fail");
+    assert.equal(failResp.ok, false);
+    assert.equal(failResp.refund_channel_status, "failed");
+    assert.equal(failResp.status, "paid");
+    const failNotice = describeAdminRefundOutcome(failResp);
+    assert.equal(failNotice.tone, "error");
+    assert.match(failNotice.message, /paid/);
+    assert.match(failNotice.message, /stripe charge already disputed/);
+
+    // Non-refund HTTP error (e.g. 403) still rejects
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ ok: false, error: "管理员密钥无效" }), {
+        status: 403,
+      });
+    await assert.rejects(
+      () => adminRefundOrder("https://api.wpmmcc.dev", creds, "ord_403"),
+      /管理员密钥无效/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("adminUnsuspendTemplate posts to /v1/admin/templates/{id}/unsuspend with admin headers", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured = null;
+  globalThis.fetch = async (url, init) => {
+    captured = { url, init };
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        template_id: "tpl_susp_01",
+        status: "active",
+        review_status: "approved",
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const resp = await adminUnsuspendTemplate(
+      "https://api.wpmmcc.dev/",
+      { secret: "adm_sec", totp: "123456", actor: "ops-admin" },
+      "tpl_susp_01",
+      "compliance review cleared"
+    );
+    assert.equal(resp.ok, true);
+    assert.equal(resp.status, "active");
+    assert.equal(
+      captured.url,
+      "https://api.wpmmcc.dev/v1/admin/templates/tpl_susp_01/unsuspend"
+    );
+    assert.equal(captured.init.method, "POST");
+    assert.equal(captured.init.headers["X-Admin-Secret"], "adm_sec");
+    assert.equal(captured.init.headers["X-Admin-Totp"], "123456");
+    assert.deepEqual(JSON.parse(captured.init.body), {
+      reason: "compliance review cleared",
+    });
+
+    await assert.rejects(
+      () =>
+        adminUnsuspendTemplate(
+          "https://api.wpmmcc.dev",
+          { secret: "  " },
+          "tpl_susp_01"
+        ),
+      /X-Admin-Secret/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

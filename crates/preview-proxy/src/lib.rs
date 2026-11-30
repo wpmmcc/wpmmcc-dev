@@ -266,18 +266,49 @@ pub async fn execute_run_target(
     }
 
     let started = Instant::now();
+    let mut declared_runtimes: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(recipe) = wpmmcc_env_providers::load_workspace_recipe(project_root) {
+        for svc in recipe.services {
+            for (k, v) in svc.runtimes {
+                if !v.trim().is_empty() {
+                    declared_runtimes.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+
+    let mut effective_env = scoped_env.clone();
+    if !effective_env.contains_key("UV_PYTHON_INSTALL_DIR")
+        && let Some(rt_dir) = effective_env.get("WPMMCC_RUNTIMES_DIR").cloned()
+    {
+        effective_env.insert(
+            "UV_PYTHON_INSTALL_DIR".to_string(),
+            Path::new(&rt_dir)
+                .join("uv-python")
+                .to_string_lossy()
+                .to_string(),
+        );
+    }
+
+    let rewritten_cmd = wpmmcc_env_providers::rewrite_command_for_managed_runtimes(
+        &cmd_str,
+        &effective_env,
+        &declared_runtimes,
+    );
+    let normalized_cmd =
+        wpmmcc_env_providers::process_mgr::normalize_cross_os_command(&rewritten_cmd);
     let mut cmd = if cfg!(target_os = "windows") {
         let mut c = tokio::process::Command::new("cmd");
-        c.args(["/C", &cmd_str]);
+        c.args(["/C", &normalized_cmd]);
         c
     } else {
         let mut c = tokio::process::Command::new("sh");
-        c.args(["-c", &cmd_str]);
+        c.args(["-c", &normalized_cmd]);
         c
     };
 
     cmd.current_dir(project_root);
-    for (k, v) in scoped_env {
+    for (k, v) in &effective_env {
         cmd.env(k, v);
     }
 
@@ -434,6 +465,89 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("禁止的命令注入字符"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn run_target_routes_python3_through_managed_uv_in_scrubbed_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("uv-runjson");
+        let managed_bin = dir.join("managed_bin");
+        fs::create_dir_all(&managed_bin).unwrap();
+        let uv_stub = managed_bin.join("uv");
+        fs::write(
+            &uv_stub,
+            "#!/bin/sh\necho \"PREVIEW_UV_OK UV_PYTHON_INSTALL_DIR=$UV_PYTHON_INSTALL_DIR ARGS=$*\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&uv_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            dir.join("workspace.toml"),
+            r#"schema_version = "1.0"
+profile = "script"
+
+[[services]]
+id = "worker"
+label = "Worker"
+provider = "uv"
+workdir = "."
+
+[services.runtimes]
+python = "3.12"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("run.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": "1.0",
+                "targets": [{
+                    "id": "py_smoke",
+                    "label": "Python Smoke",
+                    "command": "python3 src/main.py --check",
+                    "inputs": []
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert("PATH".to_string(), "/bin".to_string());
+        scoped_env.insert(
+            "WPMMCC_BIN_DIR".to_string(),
+            managed_bin.to_string_lossy().to_string(),
+        );
+        scoped_env.insert(
+            "WPMMCC_RUNTIMES_DIR".to_string(),
+            dir.join("runtimes").to_string_lossy().to_string(),
+        );
+
+        let res = execute_run_target(&dir, "py_smoke", &BTreeMap::new(), &scoped_env)
+            .await
+            .unwrap();
+        assert_eq!(res.exit_code, 0, "stderr={}", res.stderr_excerpt);
+        assert!(
+            res.stdout_excerpt
+                .contains("PREVIEW_UV_OK"),
+            "stdout={}",
+            res.stdout_excerpt
+        );
+        assert!(
+            res.stdout_excerpt
+                .contains("ARGS=run --python 3.12 python src/main.py --check"),
+            "stdout={}",
+            res.stdout_excerpt
+        );
+        assert!(
+            res.stdout_excerpt.contains("uv-python"),
+            "missing UV_PYTHON_INSTALL_DIR: {}",
+            res.stdout_excerpt
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

@@ -2,9 +2,10 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use wpmmcc_pm_engine::{PmError, resolve_sandbox_path_no_symlink};
 use wpmmcc_protocol::{CommandError, ErrorCode};
 
 /// Locate the nearest ancestor directory containing `wpmmcc.json`.
@@ -24,21 +25,9 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Resolve `rel_path` strictly inside `project_root`, blocking `..` traversal and symlink escapes.
+/// Resolve `rel_path` strictly inside `project_root`, blocking `..` traversal and ANY symlink
+/// on intermediate ancestors or the final target (including dangling symlinks).
 pub fn safe_join_in_sandbox(project_root: &Path, rel_path: &str) -> Result<PathBuf, CommandError> {
-    let rel = Path::new(rel_path);
-    if rel.is_absolute() {
-        return Err(sandbox_err("不允许传入绝对路径"));
-    }
-    for comp in rel.components() {
-        match comp {
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(sandbox_err("路径包含越界片段 `..` 或根目录前缀"));
-            }
-            _ => {}
-        }
-    }
-
     let canonical_root = fs::canonicalize(project_root).map_err(|e| CommandError {
         code: ErrorCode::ProjectNotFound,
         message: format!("无法解析项目根目录: {e}"),
@@ -46,31 +35,10 @@ pub fn safe_join_in_sandbox(project_root: &Path, rel_path: &str) -> Result<PathB
         retryable: false,
     })?;
 
-    let target = canonical_root.join(rel);
-    if target.exists() {
-        let canonical_target = fs::canonicalize(&target)
-            .map_err(|e| sandbox_err(&format!("无法解析目标路径: {e}")))?;
-        if !canonical_target.starts_with(&canonical_root) {
-            return Err(sandbox_err("检测到符号链接逃逸出项目沙箱目录"));
-        }
-        return Ok(canonical_target);
-    }
-
-    // Check existing ancestor for symlink escape even when leaf doesn't exist yet.
-    let mut probe = target.clone();
-    while let Some(parent) = probe.parent() {
-        if parent.exists() {
-            let canonical_parent = fs::canonicalize(parent)
-                .map_err(|e| sandbox_err(&format!("无法解析父级目录: {e}")))?;
-            if !canonical_parent.starts_with(&canonical_root) {
-                return Err(sandbox_err("检测到父目录符号链接逃逸出项目沙箱"));
-            }
-            break;
-        }
-        probe = parent.to_path_buf();
-    }
-
-    Ok(target)
+    resolve_sandbox_path_no_symlink(&canonical_root, rel_path).map_err(|err| match err {
+        PmError::SecurityBlocked(msg) | PmError::InvalidParam(msg) => sandbox_err(&msg),
+        other => sandbox_err(&other.to_string()),
+    })
 }
 
 /// Check if a path targets read-only governance or sensitive secret files protected from Agent writes.
@@ -87,6 +55,14 @@ pub fn is_protected_read_only_path(rel_path: &str) -> bool {
 
 /// Atomically write UTF-8 text via temp file + rename inside the same parent directory.
 pub fn atomic_write_str(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "拒绝向符号链接目标写入文件",
+        ));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }

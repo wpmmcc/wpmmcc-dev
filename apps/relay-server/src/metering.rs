@@ -1,16 +1,19 @@
-//! Exact forwarded byte metering and idempotent HMAC-SHA256 cloud ledger batch flushing.
+//! Exact forwarded byte metering backed by a durable SQLite outbox (`relay_usage_outbox`)
+//! and idempotent HMAC-SHA256 cloud ledger flushing.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use wpmmcc_p2p_sync::transport::RelayTicket;
 
 use crate::RelayError;
+use crate::store::{RelayStore, UsageOutboxRow};
 
 /// Idempotent usage batch pushed to `cloud-api` `/v1/internal/relay/usage`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,19 +25,110 @@ pub struct RelayUsageReport {
     pub timestamp: String,
 }
 
-/// Accurate in-memory byte counter per `(user_id, shared_project_id)`.
-#[derive(Default)]
+/// Accurate byte meter backed by durable SQLite outbox, durable per-ticket usage (`relay_ticket_usage`),
+/// and durable settled user ledger (`relay_user_ledger`).
+///
+/// Quota enforcement atomically checks inside SQLite:
+/// 1. `ticket_used_bytes(ticket_id) + bytes <= ticket_remaining`
+/// 2. `max(settled_bytes, cloud_synced_used_bytes) + unsettled_outbox_bytes + bytes <= issued_used_bytes + ticket_remaining`
 pub struct UsageMeter {
-    pending_batches: Mutex<HashMap<(String, String), u64>>,
+    store: Arc<RelayStore>,
+    quota_lock: Mutex<()>,
     cumulative_user_bytes: Mutex<HashMap<String, u64>>,
 }
 
+impl Default for UsageMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl UsageMeter {
+    /// Construct a standalone in-memory `UsageMeter` (primarily for unit tests).
     pub fn new() -> Self {
-        Self::default()
+        let store = Arc::new(RelayStore::open_in_memory().expect("in-memory relay usage store"));
+        Self::with_store(store)
     }
 
-    /// Charge `bytes` to `(user_id, project_id)` while preventing overshoot beyond `ticket_remaining`.
+    /// Construct a durable `UsageMeter` backed by `RelayStore`.
+    pub fn with_store(store: Arc<RelayStore>) -> Self {
+        Self {
+            store,
+            quota_lock: Mutex::new(()),
+            cumulative_user_bytes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Charge `bytes` against a verified `RelayTicket` atomically using its signed `issued_used_bytes`
+    /// and `remaining_bytes` ceiling.
+    pub fn record_ticket_usage(&self, ticket: &RelayTicket, bytes: u64) -> Result<(), RelayError> {
+        self.record_for_ticket_with_used(
+            &ticket.ticket_id,
+            &ticket.user_id,
+            &ticket.shared_project_id,
+            bytes,
+            ticket.remaining_bytes,
+            ticket.issued_used_bytes,
+            ticket.expires_at,
+        )
+    }
+
+    /// Charge `bytes` to `(ticket_id, user_id, shared_project_id)` atomically with explicit
+    /// `issued_used_bytes` and `ticket_expires_at`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_for_ticket_with_used(
+        &self,
+        ticket_id: &str,
+        user_id: &str,
+        shared_project_id: &str,
+        bytes: u64,
+        ticket_remaining: u64,
+        issued_used_bytes: u64,
+        ticket_expires_at: i64,
+    ) -> Result<(), RelayError> {
+        let _guard = self.quota_lock.lock().expect("quota lock");
+
+        let event_id = format!("rlu_{}", Uuid::new_v4().simple());
+        let now_ms = Utc::now().timestamp_millis();
+        self.store.charge_ticket_and_insert_outbox(
+            &event_id,
+            ticket_id,
+            user_id,
+            shared_project_id,
+            bytes,
+            ticket_remaining,
+            issued_used_bytes,
+            ticket_expires_at,
+            now_ms,
+        )?;
+
+        let mut cum_guard = self.cumulative_user_bytes.lock().expect("cum lock");
+        let cum_used = cum_guard.get(user_id).copied().unwrap_or(0);
+        cum_guard.insert(user_id.to_string(), cum_used.saturating_add(bytes));
+        Ok(())
+    }
+
+    /// Compatibility wrapper charging `bytes` assuming `issued_used_bytes == 0`.
+    pub fn record_for_ticket(
+        &self,
+        ticket_id: &str,
+        user_id: &str,
+        shared_project_id: &str,
+        bytes: u64,
+        ticket_remaining: u64,
+    ) -> Result<(), RelayError> {
+        self.record_for_ticket_with_used(
+            ticket_id,
+            user_id,
+            shared_project_id,
+            bytes,
+            ticket_remaining,
+            0,
+            0,
+        )
+    }
+
+    /// Compatibility wrapper without explicit `ticket_id` (enforces unsettled outbox quota only).
     pub fn record(
         &self,
         user_id: &str,
@@ -42,24 +136,10 @@ impl UsageMeter {
         bytes: u64,
         ticket_remaining: u64,
     ) -> Result<(), RelayError> {
-        let mut cum_guard = self.cumulative_user_bytes.lock().expect("cum lock");
-        let used = cum_guard.get(user_id).copied().unwrap_or(0);
-        if used.saturating_add(bytes) > ticket_remaining {
-            return Err(RelayError::QuotaExhausted(
-                "本次中转流量超出当前账号可用流量包余额".to_string(),
-            ));
-        }
-        cum_guard.insert(user_id.to_string(), used.saturating_add(bytes));
-        drop(cum_guard);
-
-        let mut pend_guard = self.pending_batches.lock().expect("pending lock");
-        *pend_guard
-            .entry((user_id.to_string(), shared_project_id.to_string()))
-            .or_insert(0) += bytes;
-        Ok(())
+        self.record_for_ticket("", user_id, shared_project_id, bytes, ticket_remaining)
     }
 
-    /// Snapshot cumulative metered bytes for diagnostics/testing.
+    /// Snapshot observational cumulative metered bytes for diagnostics/testing.
     pub fn total_for_user(&self, user_id: &str) -> u64 {
         self.cumulative_user_bytes
             .lock()
@@ -69,22 +149,78 @@ impl UsageMeter {
             .unwrap_or(0)
     }
 
-    /// Drain unflushed byte totals into idempotent usage events.
-    pub fn drain_usage_batch(&self) -> Vec<RelayUsageReport> {
-        let mut pend_guard = self.pending_batches.lock().expect("pending lock");
-        let drained = std::mem::take(&mut *pend_guard);
-        let now = Utc::now().to_rfc3339();
-        drained
-            .into_iter()
-            .filter(|(_, bytes)| *bytes > 0)
-            .map(|((user_id, shared_project_id), bytes)| RelayUsageReport {
-                event_id: format!("rlu_{}", Uuid::new_v4().simple()),
-                user_id,
-                shared_project_id,
-                bytes,
-                timestamp: now.clone(),
-            })
-            .collect()
+    /// Snapshot observational cumulative metered bytes across all users.
+    pub fn total_metered_bytes(&self) -> u64 {
+        self.cumulative_user_bytes
+            .lock()
+            .expect("cum lock")
+            .values()
+            .sum()
+    }
+
+    /// Snapshot number of distinct metered users seen by this relay instance.
+    pub fn active_user_count(&self) -> usize {
+        self.cumulative_user_bytes.lock().expect("cum lock").len()
+    }
+
+    /// Snapshot total unsettled bytes waiting in durable SQLite outbox.
+    pub fn pending_bytes(&self) -> u64 {
+        self.store.outbox_stats().map(|(b, _)| b).unwrap_or(0)
+    }
+
+    /// Snapshot number of pending usage outbox rows waiting flush to `cloud-api`.
+    pub fn pending_report_count(&self) -> usize {
+        self.store.outbox_stats().map(|(_, c)| c).unwrap_or(0)
+    }
+
+    /// Peek durable outbox rows as `RelayUsageReport`s WITHOUT deleting them.
+    pub fn peek_usage_reports(&self) -> Result<Vec<RelayUsageReport>, RelayError> {
+        let rows = self.store.peek_usage_outbox()?;
+        Ok(rows.into_iter().map(row_to_report).collect())
+    }
+
+    /// Flush all pending durable outbox rows to `cloud-api` idempotently.
+    /// Rows are deleted ONLY after `cloud-api` responds with `2xx`; on error they remain in SQLite
+    /// with the exact same `event_id`s and incremented `attempts`.
+    pub async fn flush_pending_to_cloud(
+        &self,
+        cloud_api_url: &str,
+        internal_hmac_secret: &str,
+    ) -> Result<(u32, u32), RelayError> {
+        let rows = self.store.peek_usage_outbox()?;
+        if rows.is_empty() {
+            return Ok((0, 0));
+        }
+        let total_rows = rows.len().min(u32::MAX as usize) as u32;
+        let event_ids: Vec<String> = rows.iter().map(|r| r.event_id.clone()).collect();
+        let reports: Vec<RelayUsageReport> = rows.into_iter().map(row_to_report).collect();
+
+        match flush_to_cloud_with_balances(cloud_api_url, internal_hmac_secret, reports).await {
+            Ok((flushed, cloud_user_used)) => {
+                self.store
+                    .settle_usage_outbox_events(&event_ids, &cloud_user_used)?;
+                Ok((total_rows, flushed))
+            }
+            Err(err) => {
+                let _ = self
+                    .store
+                    .record_outbox_flush_failure(&event_ids, &err.to_string());
+                Err(err)
+            }
+        }
+    }
+}
+
+fn row_to_report(row: UsageOutboxRow) -> RelayUsageReport {
+    let ts = DateTime::from_timestamp_millis(row.created_at_ms)
+        .unwrap_or_else(Utc::now)
+        .to_rfc3339();
+    RelayUsageReport {
+        event_id: row.event_id,
+        user_id: row.user_id,
+        shared_project_id: row.shared_project_id,
+        bytes: row.bytes_used,
+        timestamp: ts,
     }
 }
 
@@ -101,8 +237,18 @@ pub async fn flush_to_cloud(
     internal_hmac_secret: &str,
     reports: Vec<RelayUsageReport>,
 ) -> Result<u32, RelayError> {
+    let (count, _) =
+        flush_to_cloud_with_balances(cloud_api_url, internal_hmac_secret, reports).await?;
+    Ok(count)
+}
+
+async fn flush_to_cloud_with_balances(
+    cloud_api_url: &str,
+    internal_hmac_secret: &str,
+    reports: Vec<RelayUsageReport>,
+) -> Result<(u32, HashMap<String, u64>), RelayError> {
     if reports.is_empty() {
-        return Ok(0);
+        return Ok((0, HashMap::new()));
     }
     let count = reports.len().min(u32::MAX as usize) as u32;
     let body = serde_json::to_vec(&serde_json::json!({ "reports": reports }))
@@ -132,5 +278,19 @@ pub async fn flush_to_cloud(
             "云端拒收中转计量 ({st}): {txt}"
         )));
     }
-    Ok(count)
+
+    let mut cloud_user_used: HashMap<String, u64> = HashMap::new();
+    if let Ok(val) = resp.json::<serde_json::Value>().await
+        && let Some(obj) = val.get("user_balances").and_then(|v| v.as_object())
+    {
+        for (uid, entry) in obj {
+            if let Some(total_used) = entry
+                .get("total_used_bytes")
+                .and_then(|v| v.as_u64())
+            {
+                cloud_user_used.insert(uid.clone(), total_used);
+            }
+        }
+    }
+    Ok((count, cloud_user_used))
 }

@@ -1,6 +1,20 @@
 import { useEffect, useState } from "react";
-import { Bug, Cpu, Globe, Play, Square } from "lucide-react";
+import {
+  AlertTriangle,
+  Bug,
+  Cpu,
+  Globe,
+  KeyRound,
+  Play,
+  RefreshCw,
+  ScrollText,
+  ServerCog,
+  Sparkles,
+  Square,
+  Wrench,
+} from "lucide-react";
 import type {
+  AdvisoryWarning,
   PreviewProxyInfo_Serialize,
   PreviewTelemetryEvent_Serialize,
   RunTargetDef_Serialize,
@@ -13,6 +27,8 @@ import {
   listWorkspaceServices,
   startServicePreviewProxy,
   stopServicePreviewProxy,
+  type EnvLogsDto,
+  type EnvServiceHealthDto,
   type RunExecutionDto,
   type SerialPortInfoDto,
   type WorkspaceServiceBrief_Serialize,
@@ -23,12 +39,49 @@ interface Props {
   refreshToken?: number;
 }
 
+interface MissingSecretsPromptState {
+  serviceId: string;
+  keys: string[];
+}
+
 const DEFAULT_PROXY: PreviewProxyInfo_Serialize = {
   running: false,
   proxy_url: null,
   upstream_url: null,
   telemetry_count: 0,
 };
+
+const SAFE_ALPHANUMERIC = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+function extractMissingComposeSecrets(message: string): string[] {
+  const regex = /required variable ([A-Z0-9_]+) is missing|configure ([A-Z0-9_]+) in OS Keyring/g;
+  const found = new Set<string>();
+  let match: RegExpExecArray | null = regex.exec(message);
+  while (match !== null) {
+    const key = match[1] ?? match[2];
+    if (key) {
+      found.add(key);
+    }
+    match = regex.exec(message);
+  }
+  return Array.from(found);
+}
+
+function generateSecureAlphanumericSecret(length = 24): string {
+  const maxValid = Math.floor(256 / SAFE_ALPHANUMERIC.length) * SAFE_ALPHANUMERIC.length;
+  const chars: string[] = [];
+  const buf = new Uint8Array(length * 2);
+  while (chars.length < length) {
+    crypto.getRandomValues(buf);
+    for (let i = 0; i < buf.length && chars.length < length; i += 1) {
+      const byte = buf[i];
+      if (byte < maxValid) {
+        chars.push(SAFE_ALPHANUMERIC[byte % SAFE_ALPHANUMERIC.length]);
+      }
+    }
+  }
+  return chars.join("");
+}
 
 export default function TestingTab({ projectDir, refreshToken }: Props) {
   const { t } = useI18n();
@@ -52,12 +105,48 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
   const [serialLines, setSerialLines] = useState<string[]>([]);
   const [serialErr, setSerialErr] = useState<string | null>(null);
 
+  // Environment container orchestration & live logs
+  const [envServices, setEnvServices] = useState<EnvServiceHealthDto[]>([]);
+  const [envBusyId, setEnvBusyId] = useState<string | null>(null);
+  const [envFeedback, setEnvFeedback] = useState<string | null>(null);
+  const [envFeedbackIsError, setEnvFeedbackIsError] = useState(false);
+  const [envAdvisories, setEnvAdvisories] = useState<AdvisoryWarning[]>([]);
+  const [missingSecretsPrompt, setMissingSecretsPrompt] =
+    useState<MissingSecretsPromptState | null>(null);
+  const [secretInputs, setSecretInputs] = useState<Record<string, string>>({});
+  const [secretSaving, setSecretSaving] = useState(false);
+  const [secretPanelError, setSecretPanelError] = useState<string | null>(null);
+  const [envLogs, setEnvLogs] = useState<EnvLogsDto | null>(null);
+
+  const loadEnvStatus = async () => {
+    if (!projectDir.trim()) {
+      setEnvServices([]);
+      return;
+    }
+    const res = await dispatch(projectDir, {
+      command: "env_control",
+      params: { target_service: null, action: "status", command: null },
+    });
+    if (res.ok && res.data && typeof res.data === "object" && "services" in res.data) {
+      setEnvServices((res.data as { services: EnvServiceHealthDto[] }).services);
+    }
+  };
+
+  useEffect(() => {
+    setEnvAdvisories([]);
+    setMissingSecretsPrompt(null);
+    setSecretInputs({});
+    setSecretPanelError(null);
+  }, [projectDir]);
+
   useEffect(() => {
     if (!projectDir.trim()) {
       setServices([]);
       setTargets([]);
+      setEnvServices([]);
       return;
     }
+    void loadEnvStatus();
     void Promise.all([listRunTargets(projectDir), listWorkspaceServices(projectDir)]).then(
       ([runList, svcList]) => {
         setTargets(runList);
@@ -126,8 +215,336 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
 
   const activeTarget = targets.find((tg) => tg.id === selectedTarget);
 
+  const handleEnvAction = async (
+    serviceId: string,
+    action: "prepare" | "up" | "down" | "logs"
+  ) => {
+    if (!projectDir.trim()) return;
+    setEnvBusyId(`${serviceId}:${action}`);
+    setEnvFeedback(null);
+    setEnvFeedbackIsError(false);
+    setEnvAdvisories([]);
+    setSecretPanelError(null);
+    try {
+      const res = await dispatch(projectDir, {
+        command: "env_control",
+        params: { target_service: serviceId, action, command: null },
+      });
+      if (!res.ok) {
+        const errMessage = res.error?.message ?? "未知错误";
+        setEnvFeedbackIsError(true);
+        setEnvFeedback(`${serviceId} (${action}) 失败：${errMessage}`);
+        if (action === "up") {
+          const missingKeys = extractMissingComposeSecrets(errMessage);
+          if (missingKeys.length > 0) {
+            setMissingSecretsPrompt({ serviceId, keys: missingKeys });
+            setSecretInputs((prev) => {
+              const next: Record<string, string> = {};
+              for (const k of missingKeys) {
+                next[k] = prev[k] ?? "";
+              }
+              return next;
+            });
+          }
+        }
+        return;
+      }
+
+      if (action === "up") {
+        setMissingSecretsPrompt((prev) => (prev?.serviceId === serviceId ? null : prev));
+        if (res.advisory_warnings && res.advisory_warnings.length > 0) {
+          setEnvAdvisories(res.advisory_warnings);
+        }
+      }
+
+      if (action === "logs" && res.data && typeof res.data === "object" && "logs" in res.data) {
+        setEnvLogs(res.data as EnvLogsDto);
+      } else if (res.data && typeof res.data === "object") {
+        const msg =
+          "message" in res.data && typeof res.data.message === "string"
+            ? res.data.message
+            : `${serviceId} ${action} 执行完成`;
+        setEnvFeedback(msg);
+        if (action === "up" && "port" in res.data && typeof res.data.port === "number") {
+          const url = `http://127.0.0.1:${res.data.port}`;
+          setUpstreamMap((prev) => ({ ...prev, [serviceId]: url }));
+          setActiveServiceTab(serviceId);
+        }
+      }
+      await loadEnvStatus();
+    } finally {
+      setEnvBusyId(null);
+    }
+  };
+
+  const handleAutoGenerateSecretsAndStart = async () => {
+    if (!missingSecretsPrompt || !projectDir.trim()) return;
+    const { serviceId, keys } = missingSecretsPrompt;
+    setSecretSaving(true);
+    setSecretPanelError(null);
+    try {
+      for (const key of keys) {
+        const value = generateSecureAlphanumericSecret(24);
+        const res = await dispatch(projectDir, {
+          command: "secret_set",
+          params: { env_profile: "dev", key, value },
+        });
+        if (!res.ok) {
+          setSecretPanelError(`${key}: ${res.error?.message ?? "写入密钥失败"}`);
+          return;
+        }
+      }
+      setMissingSecretsPrompt(null);
+      setSecretInputs({});
+      await handleEnvAction(serviceId, "up");
+    } finally {
+      setSecretSaving(false);
+    }
+  };
+
+  const handleSaveManualSecretsAndStart = async () => {
+    if (!missingSecretsPrompt || !projectDir.trim()) return;
+    const { serviceId, keys } = missingSecretsPrompt;
+    const missingEmpty = keys.some((k) => !(secretInputs[k] ?? "").trim());
+    if (missingEmpty) {
+      setSecretPanelError(t("containerSecretsEmptyErr"));
+      return;
+    }
+    setSecretSaving(true);
+    setSecretPanelError(null);
+    try {
+      for (const key of keys) {
+        const value = (secretInputs[key] ?? "").trim();
+        const res = await dispatch(projectDir, {
+          command: "secret_set",
+          params: { env_profile: "dev", key, value },
+        });
+        if (!res.ok) {
+          setSecretPanelError(`${key}: ${res.error?.message ?? "写入密钥失败"}`);
+          return;
+        }
+      }
+      setMissingSecretsPrompt(null);
+      setSecretInputs({});
+      await handleEnvAction(serviceId, "up");
+    } finally {
+      setSecretSaving(false);
+    }
+  };
+
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      {/* Multi-Engine Environment Container Control & Logs */}
+      <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ServerCog className="h-5 w-5 text-emerald-600" />
+            <h2 className="text-base font-semibold">{t("envContainerTitle")}</h2>
+          </div>
+          <button
+            onClick={() => void loadEnvStatus()}
+            className="flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium hover:bg-slate-50"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> 刷新服务健康状态
+          </button>
+        </div>
+
+        {envFeedback && (
+          <div
+            className={`rounded-lg p-2.5 text-xs ${
+              envFeedbackIsError
+                ? "border border-rose-200 bg-rose-50 text-rose-900"
+                : "bg-emerald-50 text-emerald-900"
+            }`}
+          >
+            {envFeedback}
+          </div>
+        )}
+
+        {envAdvisories.length > 0 && (
+          <div className="space-y-1.5 rounded-xl border border-amber-200 bg-amber-50/90 p-3 text-xs text-amber-950">
+            <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+              <span>{t("envAdvisoryTitle")}</span>
+            </div>
+            <ul className="list-disc space-y-1 pl-5 text-[11px] text-amber-900">
+              {envAdvisories.map((warn, idx) => (
+                <li key={`${warn.code}-${idx}`}>
+                  <code className="mr-1 rounded bg-amber-100/80 px-1 py-0.5 font-mono text-[10px] text-amber-900">
+                    {warn.code}
+                  </code>
+                  {warn.message}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {missingSecretsPrompt && (
+          <div className="space-y-3 rounded-xl border border-amber-300 bg-amber-50/70 p-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-amber-950">
+                <KeyRound className="h-4 w-4 text-amber-700" />
+                <span>
+                  {t("containerSecretsQuickFillTitle")} · <code>{missingSecretsPrompt.serviceId}</code>
+                </span>
+              </div>
+              <span className="rounded-full bg-white px-2 py-0.5 font-mono text-[10px] text-amber-800">
+                env_profile: dev
+              </span>
+            </div>
+            <p className="text-[11px] leading-relaxed text-amber-900">
+              {t("containerSecretsQuickFillDesc")}
+            </p>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {missingSecretsPrompt.keys.map((key) => (
+                <div key={key} className="space-y-1">
+                  <label className="block font-mono text-[11px] font-semibold text-slate-800">
+                    {key}
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={secretInputs[key] ?? ""}
+                    onChange={(e) =>
+                      setSecretInputs((prev) => ({ ...prev, [key]: e.target.value }))
+                    }
+                    placeholder={t("containerSecretsInputPlaceholder")}
+                    disabled={secretSaving}
+                    className="w-full rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+              ))}
+            </div>
+            {secretPanelError && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800">
+                {secretPanelError}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={secretSaving || envBusyId !== null}
+                onClick={() => void handleAutoGenerateSecretsAndStart()}
+                className="flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>
+                  {secretSaving ? t("containerSecretsSaving") : t("containerSecretsAutoGenerateBtn")}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={secretSaving || envBusyId !== null}
+                onClick={() => void handleSaveManualSecretsAndStart()}
+                className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>
+                  {secretSaving ? t("containerSecretsSaving") : t("containerSecretsSaveRetryBtn")}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={secretSaving}
+                onClick={() => {
+                  setMissingSecretsPrompt(null);
+                  setSecretInputs({});
+                  setSecretPanelError(null);
+                }}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                {t("containerSecretsCancelBtn")}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {envServices.length === 0 ? (
+          <p className="text-xs text-slate-500">
+            请先在顶部选择包含 `workspace.toml` 的项目目录，即可一键预装依赖、启停服务并实时查看日志。
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {envServices.map((svc) => (
+              <div
+                key={svc.service_id}
+                className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900">
+                      {svc.service_id}{" "}
+                      <span className="ml-1 rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-500">
+                        {svc.provider}
+                      </span>
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                        svc.healthy
+                          ? "bg-emerald-100 text-emerald-800"
+                          : "bg-amber-100 text-amber-800"
+                      }`}
+                    >
+                      {svc.healthy ? "就绪/运行中" : "未启动"}
+                      {svc.port ? ` · :${svc.port}` : ""}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-600">{svc.detail}</p>
+                </div>
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  <button
+                    onClick={() => void handleEnvAction(svc.service_id, "prepare")}
+                    disabled={envBusyId !== null}
+                    className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50"
+                  >
+                    <Wrench className="h-3 w-3" /> 预装依赖
+                  </button>
+                  <button
+                    onClick={() => void handleEnvAction(svc.service_id, "up")}
+                    disabled={envBusyId !== null}
+                    className="flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    <Play className="h-3 w-3" /> 启动
+                  </button>
+                  <button
+                    onClick={() => void handleEnvAction(svc.service_id, "down")}
+                    disabled={envBusyId !== null}
+                    className="flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                  >
+                    <Square className="h-3 w-3" /> 停止
+                  </button>
+                  <button
+                    onClick={() => void handleEnvAction(svc.service_id, "logs")}
+                    disabled={envBusyId !== null}
+                    className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50"
+                  >
+                    <ScrollText className="h-3 w-3" /> 查看日志
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {envLogs && (
+          <div className="space-y-1 rounded-xl border border-slate-200 bg-slate-900 p-3 text-[11px] text-slate-100">
+            <div className="flex items-center justify-between text-slate-400">
+              <span>
+                服务日志：<code>{envLogs.service_id}</code>
+                {envLogs.logs.full_log_path ? ` (${envLogs.logs.full_log_path})` : ""}
+              </span>
+              <button onClick={() => setEnvLogs(null)} className="underline hover:text-white">
+                收起
+              </button>
+            </div>
+            <pre className="max-h-40 overflow-auto font-mono whitespace-pre-wrap">
+              {envLogs.logs.excerpt || "（日志为空）"}
+            </pre>
+          </div>
+        )}
+      </section>
+
       {/* Multi-Service Axum Local Reverse Proxy Web Preview */}
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex items-center justify-between">

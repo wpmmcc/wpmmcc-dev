@@ -5,14 +5,14 @@ pub mod signed_registry;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use flate2::read::GzDecoder;
+use flate2::read::{DeflateDecoder, GzDecoder};
 use futures::StreamExt;
 use reqwest::header::{RANGE, HeaderValue};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tar::{Archive, Header};
 use thiserror::Error;
@@ -47,6 +47,17 @@ pub struct MirrorsManifest {
     pub catalog: Vec<CatalogRuntimeEntry>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformAssetSpec {
+    pub url: String,
+    #[serde(default)]
+    pub cn_mirror: Option<String>,
+    pub archive_format: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub executable: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CatalogRuntimeEntry {
     pub tool_id: String,
@@ -55,8 +66,91 @@ pub struct CatalogRuntimeEntry {
     pub binary_name: String,
     pub archive_format: String,
     pub install_strategy: String,
+    #[serde(default)]
+    pub install_kind: Option<String>,
     pub official: String,
     pub cn_mirror: String,
+    #[serde(default)]
+    pub platforms: BTreeMap<String, PlatformAssetSpec>,
+}
+
+/// Alias matching runtime tool specification terminology.
+pub type RuntimeToolSpec = CatalogRuntimeEntry;
+
+impl CatalogRuntimeEntry {
+    pub fn effective_install_kind(&self) -> &str {
+        self.install_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.install_strategy.as_str())
+    }
+
+    pub fn current_platform_asset(&self) -> Option<&PlatformAssetSpec> {
+        self.platforms.get(&current_platform_key())
+    }
+}
+
+/// Enriched catalog item returned by `list_runtime_catalog` including current-platform
+/// SHA256 verification metadata and platform availability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeCatalogEntry {
+    pub tool_id: String,
+    pub display_name: String,
+    pub version: String,
+    pub installed: bool,
+    pub managed_path: Option<String>,
+    pub system_path: Option<String>,
+    pub archive_format: String,
+    pub download_url_official: String,
+    pub download_url_cn: String,
+    pub install_strategy: String,
+    pub expected_sha256: Option<String>,
+    pub platform_supported: bool,
+}
+
+impl From<RuntimeCatalogEntry> for RuntimeCatalogItem {
+    fn from(entry: RuntimeCatalogEntry) -> Self {
+        Self {
+            tool_id: entry.tool_id,
+            display_name: entry.display_name,
+            version: entry.version,
+            installed: entry.installed,
+            managed_path: entry.managed_path,
+            system_path: entry.system_path,
+            archive_format: entry.archive_format,
+            download_url_official: entry.download_url_official,
+            download_url_cn: entry.download_url_cn,
+            install_strategy: entry.install_strategy,
+        }
+    }
+}
+
+/// Return canonical platform key (`macos-aarch64`, `macos-x86_64`, `linux-x86_64`,
+/// `linux-aarch64`, `windows-x86_64`, `windows-aarch64`).
+pub fn current_platform_key() -> String {
+    platform_key_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Normalize OS/arch pair into canonical platform key used by `registry/mirrors.json`.
+pub fn platform_key_for(os: &str, arch: &str) -> String {
+    let os_norm = match os {
+        "macos" | "darwin" => "macos",
+        "windows" => "windows",
+        other => other,
+    };
+    let arch_norm = match arch {
+        "aarch64" | "arm64" => "aarch64",
+        "x86_64" | "amd64" | "x64" => "x86_64",
+        other => other,
+    };
+    format!("{os_norm}-{arch_norm}")
+}
+
+/// Validate that a checksum string is a canonical 64-character hexadecimal SHA256 digest.
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -180,62 +274,178 @@ pub async fn race_default_mirrors(preset: &str, override_path: Option<&Path>) ->
 }
 
 /// Download `url` into `dest` using `<dest>.part`, HTTP Range resume, and strict SHA256 verification.
-/// Deletes `.part` immediately if SHA256 does not match.
+/// Uses connect + per-chunk stall timeouts (no fixed total transfer cap), preserves `.part` across
+/// transient network drops/truncations for Range resumption, and only deletes `.part` on HTTP 416
+/// or full-download SHA256 mismatch.
 pub async fn download_verified_resumable(
     url: &str,
     dest: &Path,
     expected_sha256: &str,
 ) -> Result<PathBuf, RuntimeError> {
+    let clean_sha = expected_sha256.trim();
+    if !is_valid_sha256_hex(clean_sha) {
+        return Err(RuntimeError::Manifest(
+            "缺少可信 SHA256 校验值，拒绝无校验下载".to_string(),
+        ));
+    }
+
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
     let part_path = PathBuf::from(format!("{}.part", dest.display()));
-    let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(15))
         .build()?;
 
-    let mut req = client.get(url);
-    if existing_len > 0 {
-        let range_val = format!("bytes={existing_len}-");
-        if let Ok(hv) = HeaderValue::from_str(&range_val) {
-            req = req.header(RANGE, hv);
+    for attempt in 0..2u8 {
+        let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let mut req = client.get(url);
+        if existing_len > 0 {
+            let range_val = format!("bytes={existing_len}-");
+            if let Ok(hv) = HeaderValue::from_str(&range_val) {
+                req = req.header(RANGE, hv);
+            }
         }
-    }
 
-    let resp = req.send().await?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(RuntimeError::BadStatus(status.as_u16()));
-    }
+        let resp = match tokio::time::timeout(Duration::from_secs(30), req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(RuntimeError::Http(e));
+            }
+            Err(_) => {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(RuntimeError::Manifest(format!(
+                    "下载中断（等待响应头超时，已保留 .part 断点文件共 {existing_len} 字节可供下次续传）"
+                )));
+            }
+        };
+        let status = resp.status();
 
-    // Only append when server honors partial content (206); otherwise restart cleanly.
-    let mut file = if existing_len > 0 && status.as_u16() == 206 {
-        OpenOptions::new().append(true).open(&part_path)?
-    } else {
-        File::create(&part_path)?
-    };
+        // Range Not Satisfiable (416): discard stale/oversized partial file and restart from byte 0.
+        if status.as_u16() == 416 {
+            let _ = fs::remove_file(&part_path);
+            if existing_len > 0 && attempt == 0 {
+                continue;
+            }
+            return Err(RuntimeError::BadStatus(416));
+        }
+        if !status.is_success() {
+            return Err(RuntimeError::BadStatus(status.as_u16()));
+        }
 
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk?;
-        file.write_all(&bytes)?;
-    }
-    file.sync_all()?;
-    drop(file);
+        // Only append when server honors partial content (206); otherwise restart cleanly.
+        let resumed = existing_len > 0 && status.as_u16() == 206;
+        let expected_total_bytes = if resumed {
+            parse_content_range_total(resp.headers())
+                .or_else(|| resp.content_length().map(|cl| existing_len.saturating_add(cl)))
+        } else {
+            resp.content_length()
+        };
 
-    let actual = sha256_file(&part_path)?;
-    if !actual.eq_ignore_ascii_case(expected_sha256.trim()) {
+        let mut file: Option<File> = if resumed {
+            Some(OpenOptions::new().append(true).open(&part_path)?)
+        } else if existing_len == 0 {
+            Some(File::create(&part_path)?)
+        } else {
+            None
+        };
+
+        let mut written_total: u64 = if resumed { existing_len } else { 0 };
+        let mut stream = resp.bytes_stream();
+        let mut stream_err: Option<RuntimeError> = None;
+
+        loop {
+            match tokio::time::timeout(Duration::from_secs(30), stream.next()).await {
+                Ok(Some(Ok(bytes))) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    let f = match file.as_mut() {
+                        Some(f) => f,
+                        None => file.insert(File::create(&part_path)?),
+                    };
+                    f.write_all(&bytes)?;
+                    written_total = written_total.saturating_add(bytes.len() as u64);
+                }
+                Ok(Some(Err(e))) => {
+                    stream_err = Some(RuntimeError::Http(e));
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    stream_err = Some(RuntimeError::Manifest(format!(
+                        "下载中断（流读取 30s 无响应，已保留 .part 断点文件共 {written_total} 字节可供下次续传）"
+                    )));
+                    break;
+                }
+            }
+        }
+
+        if let Some(f) = file.take() {
+            f.sync_all()?;
+            drop(f);
+        } else if stream_err.is_none() && expected_total_bytes.is_none_or(|exp| exp == 0) {
+            let f = File::create(&part_path)?;
+            f.sync_all()?;
+            drop(f);
+        }
+
+        if let Some(err) = stream_err {
+            if attempt == 0 {
+                continue;
+            }
+            return Err(err);
+        }
+
+        if let Some(exp) = expected_total_bytes
+            && written_total < exp
+        {
+            if attempt == 0 {
+                continue;
+            }
+            return Err(RuntimeError::Manifest(format!(
+                "下载中断（已保留 .part 断点文件可供下次续传：已接收 {written_total}/{exp} 字节）"
+            )));
+        }
+
+        let actual = sha256_file(&part_path)?;
+        if actual.eq_ignore_ascii_case(clean_sha) {
+            #[cfg(windows)]
+            if dest.exists() {
+                let _ = fs::remove_file(dest);
+            }
+            fs::rename(&part_path, dest)?;
+            return Ok(dest.to_path_buf());
+        }
+
+        // Always discard corrupted/tampered partial bytes after a complete download. If we resumed
+        // a stale `.part` file, retry once from byte 0 before declaring checksum mismatch.
         let _ = fs::remove_file(&part_path);
+        if resumed && attempt == 0 {
+            continue;
+        }
         return Err(RuntimeError::ChecksumMismatch {
-            expected: expected_sha256.to_lowercase(),
+            expected: clean_sha.to_ascii_lowercase(),
             actual,
         });
     }
 
-    fs::rename(&part_path, dest)?;
-    Ok(dest.to_path_buf())
+    Err(RuntimeError::Manifest("下载校验重试耗尽".to_string()))
+}
+
+fn parse_content_range_total(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let val = headers
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?
+        .trim();
+    let (_, total_str) = val.rsplit_once('/')?;
+    total_str.trim().parse::<u64>().ok()
 }
 
 /// Safely unpack an offline `.tar.gz` runtime archive with optional SHA256 check and Zip-Slip defense.
@@ -289,6 +499,221 @@ pub fn import_offline_tar_gz(
             entry.unpack(&target)?;
             unpacked.push(rel.to_string_lossy().to_string());
         }
+    }
+
+    Ok(unpacked)
+}
+
+const MAX_ZIP_UNPACK_BYTES: u64 = 512 * 1024 * 1024;
+const ZIP_EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+const ZIP_CD_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+const ZIP_LOCAL_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+
+/// Safely unpack an offline `.zip` runtime archive (Stored + Deflate) with SHA256 verification and Zip-Slip defense.
+pub fn import_offline_zip(
+    archive_path: &Path,
+    dest_dir: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<Vec<String>, RuntimeError> {
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_file(archive_path)?;
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            return Err(RuntimeError::ChecksumMismatch {
+                expected: expected.to_lowercase(),
+                actual,
+            });
+        }
+    }
+
+    fs::create_dir_all(dest_dir)?;
+    let canon_dest = fs::canonicalize(dest_dir)?;
+    let mut file = File::open(archive_path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 22 {
+        return Err(RuntimeError::Manifest("ZIP 文件头过短".to_string()));
+    }
+
+    let tail_len = file_len.min(65_557) as usize;
+    let tail_start = file_len - tail_len as u64;
+    file.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail)?;
+
+    let eocd_rel = (0..=tail_len - 22)
+        .rev()
+        .find(|&pos| {
+            if tail[pos..pos + 4] != ZIP_EOCD_SIG {
+                return false;
+            }
+            let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
+            pos + 22 + comment_len == tail_len
+        })
+        .ok_or_else(|| RuntimeError::Manifest("无效的 ZIP 目录尾 (EOCD)".to_string()))?;
+
+    let eocd = &tail[eocd_rel..];
+    let total_entries = u16::from_le_bytes([eocd[10], eocd[11]]);
+    if total_entries == u16::MAX {
+        return Err(RuntimeError::Manifest("暂不支持 ZIP64 扩展条目数".to_string()));
+    }
+    let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as u64;
+    let cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as u64;
+    if cd_offset.saturating_add(cd_size) > tail_start + eocd_rel as u64 {
+        return Err(RuntimeError::Manifest("ZIP 中央目录偏移越界".to_string()));
+    }
+
+    file.seek(SeekFrom::Start(cd_offset))?;
+    let mut cd_buf = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd_buf)?;
+
+    struct ZipEntryMeta {
+        rel_name: String,
+        is_dir: bool,
+        executable: bool,
+        method: u16,
+        compressed_size: u64,
+        local_header_offset: u64,
+    }
+
+    let mut entries = Vec::with_capacity(total_entries as usize);
+    let mut cursor = 0usize;
+    for _ in 0..total_entries {
+        if cursor + 46 > cd_buf.len() || cd_buf[cursor..cursor + 4] != ZIP_CD_SIG {
+            return Err(RuntimeError::Manifest("ZIP 中央目录条目损坏".to_string()));
+        }
+        let h = &cd_buf[cursor..cursor + 46];
+        let flags = u16::from_le_bytes([h[8], h[9]]);
+        let method = u16::from_le_bytes([h[10], h[11]]);
+        let compressed_size = u32::from_le_bytes([h[20], h[21], h[22], h[23]]) as u64;
+        let uncompressed_size = u32::from_le_bytes([h[24], h[25], h[26], h[27]]) as u64;
+        let fname_len = u16::from_le_bytes([h[28], h[29]]) as usize;
+        let extra_len = u16::from_le_bytes([h[30], h[31]]) as usize;
+        let comment_len = u16::from_le_bytes([h[32], h[33]]) as usize;
+        let external_attr = u32::from_le_bytes([h[38], h[39], h[40], h[41]]);
+        let local_header_offset = u32::from_le_bytes([h[42], h[43], h[44], h[45]]) as u64;
+        cursor += 46;
+
+        if cursor + fname_len + extra_len + comment_len > cd_buf.len() {
+            return Err(RuntimeError::Manifest("ZIP 条目长度超出中央目录边界".to_string()));
+        }
+        let raw_name = String::from_utf8_lossy(&cd_buf[cursor..cursor + fname_len]).into_owned();
+        cursor += fname_len + extra_len + comment_len;
+
+        if flags & 0x0001 != 0 {
+            return Err(RuntimeError::Manifest(format!("不支持加密 ZIP 条目: {raw_name}")));
+        }
+        let unix_mode = (external_attr >> 16) & 0o170000;
+        if unix_mode == 0o120000 {
+            return Err(RuntimeError::UnsafeArchiveEntry(
+                "ZIP 压缩包包含禁止的符号链接条目".to_string(),
+            ));
+        }
+        if uncompressed_size > MAX_ZIP_UNPACK_BYTES {
+            return Err(RuntimeError::UnsafeArchiveEntry(format!(
+                "ZIP 条目 `{raw_name}` 解压体积超过安全上限"
+            )));
+        }
+
+        let norm_name = raw_name.replace('\\', "/");
+        if norm_name.contains('\0') {
+            return Err(RuntimeError::UnsafeArchiveEntry(
+                "ZIP 条目名包含非法空字节".to_string(),
+            ));
+        }
+        let trimmed_rel = norm_name.trim_end_matches('/');
+        let rel_path = Path::new(trimmed_rel);
+        if trimmed_rel.is_empty() && !raw_name.ends_with('/') {
+            continue;
+        }
+        if norm_name.starts_with('/')
+            || rel_path.is_absolute()
+            || rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
+        {
+            return Err(RuntimeError::UnsafeArchiveEntry(format!(
+                "检测到 ZIP 路径穿越条目: {raw_name}"
+            )));
+        }
+
+        let executable = (external_attr >> 16) & 0o111 != 0;
+        entries.push(ZipEntryMeta {
+            rel_name: trimmed_rel.to_string(),
+            is_dir: raw_name.ends_with('/'),
+            executable,
+            method,
+            compressed_size,
+            local_header_offset,
+        });
+    }
+
+    let mut unpacked = Vec::new();
+    let mut total_written: u64 = 0;
+
+    for meta in entries {
+        if meta.rel_name.is_empty() {
+            continue;
+        }
+        let target = canon_dest.join(&meta.rel_name);
+        if meta.is_dir {
+            fs::create_dir_all(&target)?;
+            continue;
+        }
+
+        file.seek(SeekFrom::Start(meta.local_header_offset))?;
+        let mut lf = [0u8; 30];
+        file.read_exact(&mut lf)?;
+        if lf[..4] != ZIP_LOCAL_SIG {
+            return Err(RuntimeError::Manifest(format!(
+                "ZIP 本地文件头损坏: {}",
+                meta.rel_name
+            )));
+        }
+        let lf_name_len = u16::from_le_bytes([lf[26], lf[27]]) as u64;
+        let lf_extra_len = u16::from_le_bytes([lf[28], lf[29]]) as u64;
+        file.seek(SeekFrom::Start(
+            meta.local_header_offset + 30 + lf_name_len + lf_extra_len,
+        ))?;
+
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out_file = File::create(&target)?;
+        let budget = MAX_ZIP_UNPACK_BYTES.saturating_sub(total_written);
+        let written = {
+            let compressed_reader = (&mut file).take(meta.compressed_size);
+            match meta.method {
+                0 => {
+                    let mut limited = compressed_reader.take(budget + 1);
+                    std::io::copy(&mut limited, &mut out_file)?
+                }
+                8 => {
+                    let decoder = DeflateDecoder::new(compressed_reader);
+                    let mut limited = decoder.take(budget + 1);
+                    std::io::copy(&mut limited, &mut out_file)?
+                }
+                other => {
+                    return Err(RuntimeError::Manifest(format!(
+                        "不支持的 ZIP 压缩算法 ({other}): {}",
+                        meta.rel_name
+                    )));
+                }
+            }
+        };
+
+        total_written = total_written.saturating_add(written);
+        if total_written > MAX_ZIP_UNPACK_BYTES {
+            let _ = fs::remove_file(&target);
+            return Err(RuntimeError::UnsafeArchiveEntry(
+                "ZIP 累计解压体积超过安全上限".to_string(),
+            ));
+        }
+        if meta.executable {
+            ensure_executable_perms(&target)?;
+        }
+        unpacked.push(meta.rel_name);
     }
 
     Ok(unpacked)
@@ -356,6 +781,26 @@ pub fn build_scoped_env(
         "NO_PROXY".to_string(),
         "127.0.0.1,localhost,*.localhost,host.docker.internal".to_string(),
     );
+    env_map.insert(
+        "WPMMCC_RUNTIMES_DIR".to_string(),
+        runtimes_dir.to_string_lossy().to_string(),
+    );
+    env_map.insert(
+        "WPMMCC_BIN_DIR".to_string(),
+        bin_dir.to_string_lossy().to_string(),
+    );
+    env_map.insert(
+        "UV_PYTHON_INSTALL_DIR".to_string(),
+        runtimes_dir.join("uv-python").to_string_lossy().to_string(),
+    );
+    env_map.insert(
+        "UV_CACHE_DIR".to_string(),
+        runtimes_dir.join("uv-cache").to_string_lossy().to_string(),
+    );
+    env_map.insert(
+        "MISE_DATA_DIR".to_string(),
+        runtimes_dir.join("mise").to_string_lossy().to_string(),
+    );
 
     if let Ok(manifest) = load_mirrors_manifest(None) {
         let pm_key = if region_preset == "china_mainland" {
@@ -399,12 +844,13 @@ pub fn resolve_catalog_url(template: &str) -> String {
         .replace("{arch_triple}", arch_triple)
 }
 
-/// List supported managed runtimes together with managed and system installation paths.
+/// List supported managed runtimes together with managed/system paths, current-platform SHA256,
+/// and verified platform artifact availability.
 pub fn list_runtime_catalog(
     runtimes_dir: &Path,
     bin_dir: &Path,
     override_path: Option<&Path>,
-) -> Vec<RuntimeCatalogItem> {
+) -> Vec<RuntimeCatalogEntry> {
     let Ok(manifest) = load_mirrors_manifest(override_path) else {
         return vec![];
     };
@@ -412,7 +858,14 @@ pub fn list_runtime_catalog(
         .catalog
         .into_iter()
         .map(|entry| {
-            let exe = exe_name(&entry.binary_name);
+            let platform_asset = entry.current_platform_asset().cloned();
+            let exe = platform_asset
+                .as_ref()
+                .and_then(|p| p.executable.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| exe_name(&entry.binary_name));
             let bin_candidate = bin_dir.join(&exe);
             let managed_version_dir = runtimes_dir.join(&entry.tool_id).join(&entry.version);
             let managed_path = if bin_candidate.is_file() {
@@ -424,20 +877,149 @@ pub fn list_runtime_catalog(
             let system_path = find_system_in_path(&exe).map(|p| p.to_string_lossy().to_string());
             let installed = managed_path.is_some() || system_path.is_some();
 
-            RuntimeCatalogItem {
+            let (archive_format, download_url_official, download_url_cn, expected_sha256) =
+                if let Some(asset) = platform_asset {
+                    let sha = is_valid_sha256_hex(&asset.sha256)
+                        .then(|| asset.sha256.trim().to_ascii_lowercase());
+                    let cn = asset
+                        .cn_mirror
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| asset.url.clone());
+                    (asset.archive_format, asset.url, cn, sha)
+                } else {
+                    (
+                        entry.archive_format.clone(),
+                        resolve_catalog_url(&entry.official),
+                        resolve_catalog_url(&entry.cn_mirror),
+                        None,
+                    )
+                };
+            let platform_supported = expected_sha256.is_some();
+
+            RuntimeCatalogEntry {
                 tool_id: entry.tool_id,
                 display_name: entry.display_name,
                 version: entry.version,
                 installed,
                 managed_path,
                 system_path,
-                archive_format: entry.archive_format,
-                download_url_official: resolve_catalog_url(&entry.official),
-                download_url_cn: resolve_catalog_url(&entry.cn_mirror),
+                archive_format,
+                download_url_official,
+                download_url_cn,
                 install_strategy: entry.install_strategy,
+                expected_sha256,
+                platform_supported,
             }
         })
         .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InstalledRuntimeReceipt {
+    tool_id: String,
+    version: String,
+    platform: String,
+    archive_sha256: String,
+    binary_sha256: String,
+    installed_at: String,
+}
+
+fn read_runtime_receipt(path: &Path) -> Option<InstalledRuntimeReceipt> {
+    if !path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn temp_sibling_path(dest: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp_name = format!(".{fname}.tmp-{}-{nanos}", std::process::id());
+    match dest.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    }
+}
+
+fn write_file_atomic(dest: &Path, data: &[u8]) -> Result<(), RuntimeError> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = temp_sibling_path(dest);
+    let write_res = (|| -> Result<(), RuntimeError> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(windows)]
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn copy_file_atomic(src: &Path, dest: &Path) -> Result<(), RuntimeError> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = temp_sibling_path(dest);
+    if let Err(err) = fs::copy(src, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = ensure_executable_perms(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(windows)]
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn utc_now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
 /// Install or import an isolated managed runtime into `<runtimes_dir>/<tool>/<version>/` and `<bin_dir>/`.
@@ -460,25 +1042,66 @@ pub async fn install_managed_runtime(
         .find(|e| e.tool_id == clean_tool)
         .ok_or_else(|| RuntimeError::Manifest(format!("未知的托管运行时工具: {tool_id}")))?;
 
-    let exe = exe_name(&entry.binary_name);
+    let explicit_source = source_url.map(str::trim).filter(|s| !s.is_empty());
+
+    if entry.effective_install_kind() == "guided_system_pkg"
+        && offline_archive.is_none()
+        && explicit_source.is_none()
+    {
+        return Err(RuntimeError::Manifest(format!(
+            "`{}` 属于系统级安装包 (guided_system_pkg)，请使用官方系统安装引导完成安装：{}",
+            entry.tool_id, entry.official
+        )));
+    }
+
+    let platform_asset = entry.current_platform_asset().cloned();
+    let exe = platform_asset
+        .as_ref()
+        .and_then(|p| p.executable.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| exe_name(&entry.binary_name));
     let version_dir = runtimes_dir.join(&entry.tool_id).join(&entry.version);
     let target_bin = bin_dir.join(&exe);
+    let receipt_path = runtimes_dir.join(&entry.tool_id).join("installed-receipt.json");
+    let platform_key = current_platform_key();
+
+    let expected_archive_sha = expected_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            platform_asset
+                .as_ref()
+                .map(|p| p.sha256.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .filter(|s| is_valid_sha256_hex(s));
 
     if offline_archive.is_none()
-        && source_url.is_none()
+        && explicit_source.is_none()
         && target_bin.is_file()
+        && let Some(ref expected_sha) = expected_archive_sha
+        && let Some(receipt) = read_runtime_receipt(&receipt_path)
+        && receipt.tool_id == entry.tool_id
+        && receipt.version == entry.version
+        && receipt.platform == platform_key
+        && receipt.archive_sha256.eq_ignore_ascii_case(expected_sha)
     {
-        let sha = sha256_file(&target_bin)?;
-        let len = fs::metadata(&target_bin)?.len().min(u32::MAX as u64) as u32;
-        return Ok(RuntimeInstallReport {
-            tool_id: entry.tool_id,
-            version: entry.version,
-            source_url: "local-cache".to_string(),
-            installed_path: target_bin.to_string_lossy().to_string(),
-            sha256: sha,
-            bytes_written: len,
-            reused_existing: true,
-        });
+        let actual_bin_sha = sha256_file(&target_bin)?;
+        if actual_bin_sha.eq_ignore_ascii_case(&receipt.binary_sha256) {
+            let len = fs::metadata(&target_bin)?.len().min(u32::MAX as u64) as u32;
+            return Ok(RuntimeInstallReport {
+                tool_id: entry.tool_id,
+                version: entry.version,
+                source_url: "local-cache".to_string(),
+                installed_path: target_bin.to_string_lossy().to_string(),
+                sha256: actual_bin_sha,
+                bytes_written: len,
+                reused_existing: true,
+            });
+        }
     }
 
     fs::create_dir_all(&version_dir)?;
@@ -492,8 +1115,8 @@ pub async fn install_managed_runtime(
             )));
         }
         let sha = sha256_file(local_pkg)?;
-        if let Some(exp) = expected_sha256
-            && !sha.eq_ignore_ascii_case(exp.trim())
+        if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty())
+            && !sha.eq_ignore_ascii_case(exp)
         {
             return Err(RuntimeError::ChecksumMismatch {
                 expected: exp.to_lowercase(),
@@ -506,44 +1129,123 @@ pub async fn install_managed_runtime(
             sha,
         )
     } else {
-        let chosen_url = if let Some(explicit) = source_url.filter(|s| !s.trim().is_empty()) {
-            explicit.trim().to_string()
+        let Some(effective_sha) = expected_archive_sha else {
+            return Err(RuntimeError::Manifest(
+                "缺少可信 SHA256 校验值，拒绝无校验下载".to_string(),
+            ));
+        };
+
+        let candidates: Vec<(String, String)> = if let Some(explicit) = explicit_source {
+            vec![("explicit".to_string(), explicit.to_string())]
+        } else if let Some(ref asset) = platform_asset {
+            let official = asset.url.trim().to_string();
+            let cn = asset
+                .cn_mirror
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != official.as_str())
+                .map(ToString::to_string);
+            match (preset, cn) {
+                ("global", Some(cn_url)) => vec![
+                    ("official".to_string(), official),
+                    ("cn_mirror".to_string(), cn_url),
+                ],
+                (_, Some(cn_url)) => vec![
+                    ("cn_mirror".to_string(), cn_url),
+                    ("official".to_string(), official),
+                ],
+                (_, None) => vec![("official".to_string(), official)],
+            }
         } else {
             let official = resolve_catalog_url(&entry.official);
             let cn = resolve_catalog_url(&entry.cn_mirror);
-            let candidates = match preset {
-                "china_mainland" => vec![("cn_mirror".to_string(), cn), ("official".to_string(), official)],
-                "global" => vec![("official".to_string(), official), ("cn_mirror".to_string(), cn)],
-                _ => vec![("cn_mirror".to_string(), cn), ("official".to_string(), official)],
-            };
-            let race = race_mirrors(preset, &candidates, 2000).await;
-            race.winner_url.unwrap_or(candidates[0].1.clone())
+            match preset {
+                "global" => vec![
+                    ("official".to_string(), official),
+                    ("cn_mirror".to_string(), cn),
+                ],
+                _ => vec![
+                    ("cn_mirror".to_string(), cn),
+                    ("official".to_string(), official),
+                ],
+            }
         };
 
-        let dl_dest = version_dir.join(format!(
-            "{}-{}.download",
-            entry.tool_id, entry.version
-        ));
-        if let Some(exp) = expected_sha256.filter(|s| !s.trim().is_empty()) {
-            download_verified_resumable(&chosen_url, &dl_dest, exp).await?;
-        } else {
-            download_unverified_with_resume(&chosen_url, &dl_dest).await?;
+        let mut attempt_urls: Vec<String> = Vec::with_capacity(candidates.len());
+        if candidates.len() > 1 {
+            let race = race_mirrors(preset, &candidates, 2000).await;
+            if let Some(winner) = race.winner_url {
+                attempt_urls.push(winner);
+            }
         }
+        for (_, url) in candidates {
+            if !attempt_urls.contains(&url) {
+                attempt_urls.push(url);
+            }
+        }
+
+        let dl_dest = version_dir.join(format!("{}-{}.download", entry.tool_id, entry.version));
+        let part_path = PathBuf::from(format!("{}.part", dl_dest.display()));
+        let mut last_err: Option<RuntimeError> = None;
+        let mut downloaded_from: Option<String> = None;
+
+        for url in attempt_urls {
+            match download_verified_resumable(&url, &dl_dest, &effective_sha).await {
+                Ok(_) => {
+                    downloaded_from = Some(url);
+                    break;
+                }
+                Err(err) => {
+                    if matches!(
+                        err,
+                        RuntimeError::ChecksumMismatch { .. }
+                            | RuntimeError::BadStatus(404 | 403 | 410)
+                    ) {
+                        let _ = fs::remove_file(&part_path);
+                    }
+                    let _ = fs::remove_file(&dl_dest);
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        let Some(chosen_url) = downloaded_from else {
+            return Err(last_err.unwrap_or_else(|| {
+                RuntimeError::Manifest("所有镜像源下载校验均失败".to_string())
+            }));
+        };
         let sha = sha256_file(&dl_dest)?;
         (chosen_url, dl_dest, sha)
     };
+
+    let effective_format = platform_asset
+        .as_ref()
+        .map(|p| p.archive_format.as_str())
+        .unwrap_or(entry.archive_format.as_str());
+
+    let magic = read_magic_4(&archive_path);
+    let is_zip_magic = magic == [0x50, 0x4b, 0x03, 0x04] || magic == [0x50, 0x4b, 0x05, 0x06];
+    let is_gz_magic = magic[0] == 0x1f && magic[1] == 0x8b;
 
     let archive_name_lower = archive_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let is_tgz = archive_name_lower.ends_with(".tar.gz")
-        || archive_name_lower.ends_with(".tgz")
-        || (offline_archive.is_none()
-            && (entry.archive_format == "tar.gz" || entry.archive_format == "tgz"));
+    let is_tgz = is_gz_magic
+        || (!is_zip_magic
+            && (archive_name_lower.ends_with(".tar.gz")
+                || archive_name_lower.ends_with(".tgz")
+                || (offline_archive.is_none()
+                    && (effective_format == "tar.gz" || effective_format == "tgz"))));
+    let is_zip = is_zip_magic
+        || (!is_tgz
+            && (archive_name_lower.ends_with(".zip")
+                || (offline_archive.is_none() && effective_format == "zip")));
 
-    if is_tgz {
+    if is_zip {
+        import_offline_zip(&archive_path, &version_dir, None)?;
+    } else if is_tgz {
         import_offline_tar_gz(&archive_path, &version_dir, None)?;
     } else {
         fs::copy(&archive_path, version_dir.join(&exe))?;
@@ -557,8 +1259,22 @@ pub async fn install_managed_runtime(
     })?;
 
     ensure_executable_perms(&installed_exe)?;
-    fs::copy(&installed_exe, &target_bin)?;
+    copy_file_atomic(&installed_exe, &target_bin)?;
     ensure_executable_perms(&target_bin)?;
+
+    let installed_binary_sha = sha256_file(&target_bin)?;
+    let receipt = InstalledRuntimeReceipt {
+        tool_id: entry.tool_id.clone(),
+        version: entry.version.clone(),
+        platform: platform_key,
+        archive_sha256: archive_sha.to_ascii_lowercase(),
+        binary_sha256: installed_binary_sha.to_ascii_lowercase(),
+        installed_at: utc_now_rfc3339(),
+    };
+    let receipt_bytes = serde_json::to_string_pretty(&receipt)
+        .map_err(|e| RuntimeError::Manifest(format!("序列化安装凭据失败: {e}")))?
+        + "\n";
+    write_file_atomic(&receipt_path, receipt_bytes.as_bytes())?;
 
     let bytes_written = fs::metadata(&target_bin)?.len().min(u32::MAX as u64) as u32;
     Ok(RuntimeInstallReport {
@@ -609,23 +1325,12 @@ pub fn create_tar_gz_from_bytes(
     Ok(fs::metadata(output_path)?.len().min(u32::MAX as u64) as u32)
 }
 
-async fn download_unverified_with_resume(url: &str, dest: &Path) -> Result<(), RuntimeError> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()?;
-    let resp = client.get(url).send().await?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(RuntimeError::BadStatus(status.as_u16()));
+fn read_magic_4(path: &Path) -> [u8; 4] {
+    let mut buf = [0u8; 4];
+    if let Ok(mut f) = File::open(path) {
+        let _ = f.read(&mut buf);
     }
-    let mut file = File::create(dest)?;
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk?;
-        file.write_all(&bytes)?;
-    }
-    file.sync_all()?;
-    Ok(())
+    buf
 }
 
 fn exe_name(base: &str) -> String {
@@ -857,6 +1562,120 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    fn build_test_zip(dest: &Path, files: &[(&str, &[u8])]) {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in files {
+            let local_offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            let crc = crc32_ieee(data);
+
+            // Local file header (Stored = method 0)
+            out.extend_from_slice(&ZIP_LOCAL_SIG);
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes()); // flags
+            out.extend_from_slice(&0u16.to_le_bytes()); // method Stored
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header
+            central.extend_from_slice(&ZIP_CD_SIG);
+            central.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // unix made by
+            central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            central.extend_from_slice(&0u16.to_le_bytes()); // flags
+            central.extend_from_slice(&0u16.to_le_bytes()); // method Stored
+            central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            central.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+            central.extend_from_slice(&0u16.to_le_bytes()); // int attr
+            central.extend_from_slice(&((0o100755u32) << 16).to_le_bytes()); // ext attr
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+
+        // EOCD
+        out.extend_from_slice(&ZIP_EOCD_SIG);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        fs::write(dest, out).unwrap();
+    }
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    #[tokio::test]
+    async fn offline_zip_unpacks_valid_and_blocks_zip_slip_and_installs_by_magic() {
+        let dir = temp_dir("zip");
+        let exe = exe_name("uv");
+        let valid_zip = dir.join("uv-win.zip");
+        build_test_zip(&valid_zip, &[(exe.as_str(), b"uv-zip-binary-payload")]);
+        let sha = sha256_file(&valid_zip).unwrap();
+
+        let out = dir.join("zip_out");
+        let entries = import_offline_zip(&valid_zip, &out, Some(&sha)).unwrap();
+        assert_eq!(entries, vec![exe.clone()]);
+        assert_eq!(fs::read(out.join(&exe)).unwrap(), b"uv-zip-binary-payload");
+
+        let evil_zip = dir.join("evil.zip");
+        build_test_zip(&evil_zip, &[("../evil.txt", b"escape")]);
+        let err = import_offline_zip(&evil_zip, &dir.join("evil_out"), None).unwrap_err();
+        assert!(matches!(err, RuntimeError::UnsafeArchiveEntry(_)));
+        assert!(!dir.join("evil.txt").exists());
+
+        // Even though mirrors.json marks uv as tar.gz by default, magic bytes dispatch .zip cleanly
+        let runtimes_dir = dir.join("runtimes");
+        let bin_dir = dir.join("bin");
+        let installed = install_managed_runtime(
+            "uv",
+            &runtimes_dir,
+            &bin_dir,
+            "auto",
+            None,
+            Some(&sha),
+            Some(&valid_zip),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(PathBuf::from(&installed.installed_path).is_file());
+        assert_eq!(
+            fs::read(&installed.installed_path).unwrap(),
+            b"uv-zip-binary-payload"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn catalog_lists_all_six_runtimes_and_detects_installed_managed_binary() {
         let dir = temp_dir("catalog");
@@ -937,6 +1756,839 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(off.sha256, pkg_sha);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn embedded_mirrors_manifest_has_verified_per_platform_sha256_and_scoped_env_exports() {
+        let manifest = load_mirrors_manifest(None).unwrap();
+        let expected_platforms = [
+            "macos-aarch64",
+            "macos-x86_64",
+            "linux-x86_64",
+            "linux-aarch64",
+            "windows-x86_64",
+            "windows-aarch64",
+        ];
+        for tool in ["mise", "uv", "pixi", "caddy"] {
+            let entry = manifest
+                .catalog
+                .iter()
+                .find(|e| e.tool_id == tool)
+                .unwrap_or_else(|| panic!("missing catalog entry {tool}"));
+            assert_eq!(entry.effective_install_kind(), "managed_archive");
+            for plat in expected_platforms {
+                let asset = entry
+                    .platforms
+                    .get(plat)
+                    .unwrap_or_else(|| panic!("{tool} missing platform {plat}"));
+                assert!(
+                    is_valid_sha256_hex(&asset.sha256),
+                    "{tool}/{plat} has invalid sha256: {}",
+                    asset.sha256
+                );
+                assert!(asset.url.starts_with("https://github.com/"));
+            }
+        }
+        for guided in ["podman", "ollama"] {
+            let entry = manifest.catalog.iter().find(|e| e.tool_id == guided).unwrap();
+            assert_eq!(entry.effective_install_kind(), "guided_system_pkg");
+            assert!(!entry.official.contains(".tar.gz"));
+            assert!(!entry.official.contains(".tgz"));
+        }
+
+        let dir = temp_dir("scoped-env");
+        let runtimes_dir = dir.join("runtimes");
+        let bin_dir = dir.join("bin");
+        let env = build_scoped_env(&runtimes_dir, &bin_dir, "auto");
+        assert_eq!(
+            env.get("WPMMCC_RUNTIMES_DIR").map(String::as_str),
+            Some(runtimes_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get("WPMMCC_BIN_DIR").map(String::as_str),
+            Some(bin_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get("UV_PYTHON_INSTALL_DIR").map(String::as_str),
+            Some(runtimes_dir.join("uv-python").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get("UV_CACHE_DIR").map(String::as_str),
+            Some(runtimes_dir.join("uv-cache").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get("MISE_DATA_DIR").map(String::as_str),
+            Some(runtimes_dir.join("mise").to_string_lossy().as_ref())
+        );
+
+        let catalog = list_runtime_catalog(&runtimes_dir, &bin_dir, None);
+        let uv = catalog.iter().find(|c| c.tool_id == "uv").unwrap();
+        assert!(uv.platform_supported);
+        assert!(uv.expected_sha256.as_deref().is_some_and(is_valid_sha256_hex));
+        let podman = catalog.iter().find(|c| c.tool_id == "podman").unwrap();
+        assert!(!podman.platform_supported);
+        assert!(podman.expected_sha256.is_none());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn install_refuses_download_when_sha256_is_missing_from_caller_and_catalog() {
+        let dir = temp_dir("missing-sha");
+        let custom_manifest = dir.join("mirrors.json");
+        fs::write(
+            &custom_manifest,
+            serde_json::json!({
+                "schema_version": "1.1",
+                "layers": { "binaries": {}, "package_managers": {} },
+                "catalog": [{
+                    "tool_id": "uv",
+                    "display_name": "uv",
+                    "version": "0.6.3",
+                    "binary_name": "uv",
+                    "archive_format": "tar.gz",
+                    "install_strategy": "managed_archive",
+                    "install_kind": "managed_archive",
+                    "official": "http://127.0.0.1:1/uv.tar.gz",
+                    "cn_mirror": "http://127.0.0.1:1/uv.tar.gz",
+                    "platforms": {}
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let err = install_managed_runtime(
+            "uv",
+            &dir.join("runtimes"),
+            &dir.join("bin"),
+            "auto",
+            Some("http://127.0.0.1:1/uv.tar.gz"),
+            None,
+            None,
+            Some(&custom_manifest),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Manifest(ref m) if m.contains("缺少可信 SHA256")),
+            "expected missing SHA256 refusal, got: {err:?}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn install_discards_tampered_mirror_and_automatically_fails_over_to_valid_mirror() {
+        let dir = temp_dir("failover");
+        let exe = exe_name("uv");
+        let valid_tgz = dir.join("uv.tar.gz");
+        {
+            let enc = GzEncoder::new(File::create(&valid_tgz).unwrap(), Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let content = b"#!/bin/sh\necho uv-ok\n";
+            let mut header = Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, &exe, &content[..]).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let valid_bytes = fs::read(&valid_tgz).unwrap();
+        let valid_sha = sha256_file(&valid_tgz).unwrap();
+
+        // Mirror 1 wins the HEAD race (instant 200) but serves tampered bytes on GET.
+        // Mirror 2 is slower on HEAD (120ms) and serves authentic bytes on GET.
+        let valid_bytes_clone = valid_bytes.clone();
+        let app = Router::new()
+            .route(
+                "/mirror1/uv.tar.gz",
+                head(|| async { StatusCode::OK }).get(|| async { b"TAMPERED-CORRUPT-BYTES".to_vec() }),
+            )
+            .route(
+                "/mirror2/uv.tar.gz",
+                head(|| async {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    StatusCode::OK
+                })
+                .get(move || {
+                    let data = valid_bytes_clone.clone();
+                    async move { data }
+                }),
+            );
+        let base = spawn_test_server(app).await;
+
+        let plat = current_platform_key();
+        let custom_manifest = dir.join("mirrors.json");
+        fs::write(
+            &custom_manifest,
+            serde_json::json!({
+                "schema_version": "1.1",
+                "layers": { "binaries": {}, "package_managers": {} },
+                "catalog": [{
+                    "tool_id": "uv",
+                    "display_name": "uv",
+                    "version": "0.6.3",
+                    "binary_name": "uv",
+                    "archive_format": "tar.gz",
+                    "install_strategy": "managed_archive",
+                    "install_kind": "managed_archive",
+                    "official": format!("{base}/mirror2/uv.tar.gz"),
+                    "cn_mirror": format!("{base}/mirror1/uv.tar.gz"),
+                    "platforms": {
+                        plat: {
+                            "url": format!("{base}/mirror2/uv.tar.gz"),
+                            "cn_mirror": format!("{base}/mirror1/uv.tar.gz"),
+                            "archive_format": "tar.gz",
+                            "sha256": valid_sha,
+                            "executable": exe
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let report = install_managed_runtime(
+            "uv",
+            &dir.join("runtimes"),
+            &dir.join("bin"),
+            "auto",
+            None,
+            None,
+            None,
+            Some(&custom_manifest),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.source_url, format!("{base}/mirror2/uv.tar.gz"));
+        assert_eq!(report.sha256, valid_sha);
+        assert!(PathBuf::from(&report.installed_path).is_file());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn download_recovers_from_416_and_corrupted_part_file() {
+        let full_payload: Vec<u8> = b"authentic-wpmmcc-runtime-binary-bytes-2026".to_vec();
+        let expected_sha = {
+            let mut hasher = Sha256::new();
+            hasher.update(&full_payload);
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+
+        let app = Router::new()
+            .route(
+                "/pkg",
+                get(|State(data): State<Vec<u8>>, headers: HeaderMap| async move {
+                    if let Some(range) = headers.get(RANGE).and_then(|v| v.to_str().ok())
+                        && let Some(start_str) =
+                            range.strip_prefix("bytes=").and_then(|s| s.strip_suffix('-'))
+                        && let Ok(start) = start_str.parse::<usize>()
+                    {
+                        if start >= data.len() {
+                            return Response::builder()
+                                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        return Response::builder()
+                            .status(StatusCode::PARTIAL_CONTENT)
+                            .body(Body::from(data[start..].to_vec()))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from(data))
+                        .unwrap()
+                }),
+            )
+            .with_state(full_payload.clone());
+
+        let base = spawn_test_server(app).await;
+        let dir = temp_dir("resume-recover");
+
+        // Case 1: Oversized .part triggers HTTP 416 -> cleanly discards and downloads full file.
+        let dest_416 = dir.join("pkg416.bin");
+        fs::write(
+            format!("{}.part", dest_416.display()),
+            vec![b'X'; full_payload.len() + 20],
+        )
+        .unwrap();
+        let out_416 = download_verified_resumable(&format!("{base}/pkg"), &dest_416, &expected_sha)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&out_416).unwrap(), full_payload);
+
+        // Case 2: Corrupted short .part triggers 206 -> SHA mismatch -> discards & retries from byte 0.
+        let dest_corrupt = dir.join("pkgcorrupt.bin");
+        fs::write(format!("{}.part", dest_corrupt.display()), b"CORRUPT___").unwrap();
+        let out_corrupt =
+            download_verified_resumable(&format!("{base}/pkg"), &dest_corrupt, &expected_sha)
+                .await
+                .unwrap();
+        assert_eq!(fs::read(&out_corrupt).unwrap(), full_payload);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn guided_system_packages_reject_blind_archive_download() {
+        let dir = temp_dir("guided");
+        for tool in ["podman", "ollama"] {
+            let err = install_managed_runtime(
+                tool,
+                &dir.join("runtimes"),
+                &dir.join("bin"),
+                "auto",
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, RuntimeError::Manifest(ref m) if m.contains("guided_system_pkg")),
+                "expected guided_system_pkg rejection for {tool}, got: {err:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn r06_install_verifies_receipt_replaces_unverified_and_reinstalls_on_tamper_or_bump() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = temp_dir("r06-receipt");
+        let runtimes_dir = dir.join("runtimes");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let exe = exe_name("mise");
+        let verified_v1 = b"#!/bin/sh\necho mise-v2025-verified\n";
+        let verified_v2 = b"#!/bin/sh\necho mise-v2026-verified\n";
+
+        let make_tgz = |name: &str, payload: &[u8]| -> (Vec<u8>, String) {
+            let p = dir.join(name);
+            let enc = GzEncoder::new(File::create(&p).unwrap(), Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, &exe, payload).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+            let bytes = fs::read(&p).unwrap();
+            let sha = sha256_file(&p).unwrap();
+            (bytes, sha)
+        };
+
+        let (tgz_v1_bytes, tgz_v1_sha) = make_tgz("mise-v1.tar.gz", verified_v1);
+        let (tgz_v2_bytes, tgz_v2_sha) = make_tgz("mise-v2.tar.gz", verified_v2);
+
+        let v1_hits = Arc::new(AtomicUsize::new(0));
+        let v1_hits_srv = v1_hits.clone();
+        let v1_data = tgz_v1_bytes.clone();
+        let v2_data = tgz_v2_bytes.clone();
+        let app = Router::new()
+            .route(
+                "/mise-v1.tar.gz",
+                get(move || {
+                    let hits = v1_hits_srv.clone();
+                    let data = v1_data.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        data
+                    }
+                }),
+            )
+            .route(
+                "/mise-v2.tar.gz",
+                get(move || {
+                    let data = v2_data.clone();
+                    async move { data }
+                }),
+            );
+        let base = spawn_test_server(app).await;
+
+        let plat = current_platform_key();
+        let write_manifest = |path: &Path, version: &str, url: &str, sha: &str| {
+            fs::write(
+                path,
+                serde_json::json!({
+                    "schema_version": "1.1",
+                    "layers": { "binaries": {}, "package_managers": {} },
+                    "catalog": [{
+                        "tool_id": "mise",
+                        "display_name": "mise",
+                        "version": version,
+                        "binary_name": "mise",
+                        "archive_format": "tar.gz",
+                        "install_strategy": "managed_archive",
+                        "install_kind": "managed_archive",
+                        "official": url,
+                        "cn_mirror": url,
+                        "platforms": {
+                            plat.clone(): {
+                                "url": url,
+                                "archive_format": "tar.gz",
+                                "sha256": sha,
+                                "executable": exe.clone()
+                            }
+                        }
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
+        let manifest_v1 = dir.join("mirrors-v1.json");
+        write_manifest(
+            &manifest_v1,
+            "2025.1.0",
+            &format!("{base}/mise-v1.tar.gz"),
+            &tgz_v1_sha,
+        );
+
+        // 1. Pre-populate bin/mise with arbitrary unverified bytes (NO receipt) -> MUST NOT reuse!
+        let target_bin = bin_dir.join(&exe);
+        fs::write(&target_bin, b"arbitrary-unverified-binary-dropped-by-user").unwrap();
+
+        let r1 = install_managed_runtime(
+            "mise",
+            &runtimes_dir,
+            &bin_dir,
+            "auto",
+            None,
+            None,
+            None,
+            Some(&manifest_v1),
+        )
+        .await
+        .unwrap();
+        assert!(!r1.reused_existing, "must never blindly reuse unverified binary");
+        assert_eq!(fs::read(&target_bin).unwrap(), verified_v1);
+        assert_eq!(v1_hits.load(Ordering::SeqCst), 1);
+
+        let receipt_path = runtimes_dir.join("mise").join("installed-receipt.json");
+        let receipt = read_runtime_receipt(&receipt_path).expect("receipt must be written");
+        assert_eq!(receipt.tool_id, "mise");
+        assert_eq!(receipt.version, "2025.1.0");
+        assert_eq!(receipt.platform, plat);
+        assert_eq!(receipt.archive_sha256, tgz_v1_sha);
+        assert_eq!(receipt.binary_sha256, sha256_file(&target_bin).unwrap());
+
+        // 2. Second call with SAME version + SHA + intact binary -> MUST reuse without HTTP hit!
+        let r2 = install_managed_runtime(
+            "mise",
+            &runtimes_dir,
+            &bin_dir,
+            "auto",
+            None,
+            None,
+            None,
+            Some(&manifest_v1),
+        )
+        .await
+        .unwrap();
+        assert!(r2.reused_existing, "verified receipt + intact binary should reuse");
+        assert_eq!(v1_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Mutate a single byte of bin/mise -> third call MUST detect mismatch & reinstall!
+        let mut tampered = fs::read(&target_bin).unwrap();
+        tampered[0] ^= 0xFF;
+        fs::write(&target_bin, &tampered).unwrap();
+
+        let r3 = install_managed_runtime(
+            "mise",
+            &runtimes_dir,
+            &bin_dir,
+            "auto",
+            None,
+            None,
+            None,
+            Some(&manifest_v1),
+        )
+        .await
+        .unwrap();
+        assert!(!r3.reused_existing, "mutated binary must trigger verified reinstall");
+        assert_eq!(fs::read(&target_bin).unwrap(), verified_v1);
+        assert_eq!(v1_hits.load(Ordering::SeqCst), 2);
+
+        // 4. Catalog bumps version from 2025.1.0 -> 2026.1.0 -> MUST reinstall and update receipt!
+        let manifest_v2 = dir.join("mirrors-v2.json");
+        write_manifest(
+            &manifest_v2,
+            "2026.1.0",
+            &format!("{base}/mise-v2.tar.gz"),
+            &tgz_v2_sha,
+        );
+        let r4 = install_managed_runtime(
+            "mise",
+            &runtimes_dir,
+            &bin_dir,
+            "auto",
+            None,
+            None,
+            None,
+            Some(&manifest_v2),
+        )
+        .await
+        .unwrap();
+        assert!(!r4.reused_existing, "catalog version bump must not reuse stale binary");
+        assert_eq!(fs::read(&target_bin).unwrap(), verified_v2);
+        let receipt_v2 = read_runtime_receipt(&receipt_path).unwrap();
+        assert_eq!(receipt_v2.version, "2026.1.0");
+        assert_eq!(receipt_v2.archive_sha256, tgz_v2_sha);
+
+        // 5. Offline install also writes a verified installed-receipt.json.
+        let offline_dir = temp_dir("r06-offline-receipt");
+        let offline_rt = offline_dir.join("runtimes");
+        let offline_bin = offline_dir.join("bin");
+        let offline_tgz = dir.join("mise-v1.tar.gz");
+        let r_off = install_managed_runtime(
+            "mise",
+            &offline_rt,
+            &offline_bin,
+            "auto",
+            None,
+            Some(&tgz_v1_sha),
+            Some(&offline_tgz),
+            Some(&manifest_v1),
+        )
+        .await
+        .unwrap();
+        assert!(!r_off.reused_existing);
+        let off_receipt =
+            read_runtime_receipt(&offline_rt.join("mise").join("installed-receipt.json"))
+                .expect("offline install must write receipt");
+        assert_eq!(off_receipt.archive_sha256, tgz_v1_sha);
+        assert_eq!(
+            off_receipt.binary_sha256,
+            sha256_file(&offline_bin.join(&exe)).unwrap()
+        );
+        let _ = fs::remove_dir_all(offline_dir);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn r07_preserves_part_on_abrupt_drop_and_sends_range_on_retry() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let payload: Vec<u8> = (0..10_000usize).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let expected_sha = {
+            let mut hasher = Sha256::new();
+            hasher.update(&payload);
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+
+        // Case 1: Server declares Content-Length: 10000, sends 512 bytes and abruptly closes socket
+        // on EVERY request -> download fails, .part is preserved at 512 bytes, attempt #2 sent Range: bytes=512-!
+        let recorded_ranges: Arc<StdMutex<Vec<Option<String>>>> = Arc::new(StdMutex::new(Vec::new()));
+        let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let ranges_srv1 = recorded_ranges.clone();
+        let payload1 = payload.clone();
+        let srv1 = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener1.accept().await else {
+                    break;
+                };
+                let ranges = ranges_srv1.clone();
+                let data = payload1.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let range_hdr = req_str
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_string());
+                    ranges.lock().unwrap().push(range_hdr.clone());
+
+                    if range_hdr.is_some() {
+                        // Acknowledge 206 Partial Content then drop immediately after 0 bytes.
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 512-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len() - 1,
+                            data.len(),
+                            data.len() - 512
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&data[..512]).await;
+                    }
+                    let _ = sock.flush().await;
+                    drop(sock);
+                });
+            }
+        });
+
+        let dir = temp_dir("r07-drop");
+        let dest1 = dir.join("drop-always.bin");
+        let part1 = PathBuf::from(format!("{}.part", dest1.display()));
+        let err = download_verified_resumable(&format!("http://{addr1}/pkg"), &dest1, &expected_sha)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::Http(_) | RuntimeError::Manifest(_)),
+            "expected transient network/truncation error, got: {err:?}"
+        );
+        assert!(!dest1.exists(), "incomplete download must not create final dest");
+        assert!(part1.is_file(), ".part file MUST be preserved after network drop");
+        assert_eq!(fs::metadata(&part1).unwrap().len(), 512);
+        assert_eq!(fs::read(&part1).unwrap(), &payload[..512]);
+        let seen_ranges = recorded_ranges.lock().unwrap().clone();
+        assert_eq!(seen_ranges.len(), 2, "expected 2 attempts, got: {seen_ranges:?}");
+        assert_eq!(seen_ranges[0], None);
+        assert_eq!(seen_ranges[1].as_deref(), Some("bytes=512-"));
+        srv1.abort();
+
+        // Case 2: Request 1 sends 512 bytes and abruptly closes socket; Request 2 honors
+        // `Range: bytes=512-` and sends the remaining 9488 bytes -> single call automatically
+        // resumes and passes SHA256!
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let count_srv2 = req_count.clone();
+        let payload2 = payload.clone();
+        let srv2 = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener2.accept().await else {
+                    break;
+                };
+                let count = count_srv2.clone();
+                let data = payload2.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let range_hdr = req_str
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_string());
+                    let attempt_idx = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+                    if attempt_idx == 0 {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&data[..512]).await;
+                    } else if range_hdr.as_deref() == Some("bytes=512-") {
+                        let rem = &data[512..];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 512-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len() - 1,
+                            data.len(),
+                            rem.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(rem).await;
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                    let _ = sock.flush().await;
+                    drop(sock);
+                });
+            }
+        });
+
+        let dest2 = dir.join("drop-then-resume.bin");
+        let part2 = PathBuf::from(format!("{}.part", dest2.display()));
+        let out = download_verified_resumable(&format!("http://{addr2}/pkg"), &dest2, &expected_sha)
+            .await
+            .unwrap();
+        assert_eq!(out, dest2);
+        assert_eq!(fs::read(&dest2).unwrap(), payload);
+        assert!(!part2.exists(), ".part should be renamed to dest upon completion");
+        assert_eq!(
+            req_count.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "should succeed on the immediate Range resume attempt"
+        );
+        srv2.abort();
+
+        // Case 3: In `install_managed_runtime`, when mirror 1 transiently drops after 512 bytes,
+        // `.part` is NOT deleted so mirror 2 immediately resumes via `Range: bytes=512-`.
+        let exe = exe_name("uv");
+        let tgz_path = dir.join("uv-big.tar.gz");
+        let big_bin_payload: Vec<u8> = (0..12_000usize).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+        {
+            let enc = GzEncoder::new(File::create(&tgz_path).unwrap(), Compression::none());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = Header::new_gnu();
+            header.set_size(big_bin_payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, &exe, big_bin_payload.as_slice())
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let tgz_bytes = fs::read(&tgz_path).unwrap();
+        assert!(tgz_bytes.len() > 2048);
+        let tgz_sha = sha256_file(&tgz_path).unwrap();
+
+        let m2_ranges: Arc<StdMutex<Vec<Option<String>>>> = Arc::new(StdMutex::new(Vec::new()));
+        let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let m2_ranges_srv = m2_ranges.clone();
+        let tgz_srv = tgz_bytes.clone();
+        let srv3 = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener3.accept().await else {
+                    break;
+                };
+                let ranges = m2_ranges_srv.clone();
+                let data = tgz_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let range_hdr = req_str
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_string());
+
+                    if first_line.starts_with("HEAD ") {
+                        if first_line.contains("/m2") {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if first_line.contains("/m1") {
+                        // Mirror 1 always drops after 512 bytes (or 0 bytes on Range)
+                        if range_hdr.is_some() {
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 512-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len() - 1,
+                                data.len(),
+                                data.len() - 512
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&data[..512]).await;
+                        }
+                    } else if first_line.contains("/m2") {
+                        ranges.lock().unwrap().push(range_hdr.clone());
+                        if let Some(start) = range_hdr
+                            .as_deref()
+                            .and_then(|r| r.strip_prefix("bytes="))
+                            .and_then(|r| r.strip_suffix('-'))
+                            .and_then(|s| s.parse::<usize>().ok())
+                            && start < data.len()
+                        {
+                            let rem = &data[start..];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len() - 1,
+                                data.len(),
+                                rem.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(rem).await;
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&data).await;
+                        }
+                    }
+                    let _ = sock.flush().await;
+                    drop(sock);
+                });
+            }
+        });
+
+        let plat = current_platform_key();
+        let manifest_m = dir.join("mirrors-r07.json");
+        fs::write(
+            &manifest_m,
+            serde_json::json!({
+                "schema_version": "1.1",
+                "layers": { "binaries": {}, "package_managers": {} },
+                "catalog": [{
+                    "tool_id": "uv",
+                    "display_name": "uv",
+                    "version": "0.6.3",
+                    "binary_name": "uv",
+                    "archive_format": "tar.gz",
+                    "install_strategy": "managed_archive",
+                    "install_kind": "managed_archive",
+                    "official": format!("http://{addr3}/m2"),
+                    "cn_mirror": format!("http://{addr3}/m1"),
+                    "platforms": {
+                        plat: {
+                            "url": format!("http://{addr3}/m2"),
+                            "cn_mirror": format!("http://{addr3}/m1"),
+                            "archive_format": "tar.gz",
+                            "sha256": tgz_sha,
+                            "executable": exe
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let report = install_managed_runtime(
+            "uv",
+            &dir.join("runtimes"),
+            &dir.join("bin"),
+            "auto",
+            None,
+            None,
+            None,
+            Some(&manifest_m),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.source_url, format!("http://{addr3}/m2"));
+        assert_eq!(fs::read(&report.installed_path).unwrap(), big_bin_payload);
+        let seen_m2_ranges = m2_ranges.lock().unwrap().clone();
+        assert_eq!(
+            seen_m2_ranges.first().and_then(|o| o.as_deref()),
+            Some("bytes=512-"),
+            "mirror 2 must resume from preserved .part instead of restarting from 0: {seen_m2_ranges:?}"
+        );
+        srv3.abort();
 
         let _ = fs::remove_dir_all(dir);
     }

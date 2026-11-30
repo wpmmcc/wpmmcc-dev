@@ -1,17 +1,32 @@
 //! Thin Tauri 2 adapter exposing async `CommandBus`, multi-service `PreviewProxyServer`,
 //! native file dialogs, DeepLink auth parsing, daemon live sync, and echo-suppressed watcher.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex as StdMutex;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
-use specta_typescript::{Typescript, Unknown};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path as AxumPath, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use specta_typescript::{Number, Typescript, Unknown};
 use tauri::{Emitter, Manager, RunEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_updater::UpdaterExt;
 use tauri_specta::{Builder, collect_commands};
+use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use wpmmcc_core_bus::{BusEvent, CallerContext, CommandBus, ProfileConfig, daemon::DaemonHandle};
+use uuid::Uuid;
+use wpmmcc_core_bus::{
+    BusEvent, CallerContext, CommandBus, L3PendingRequest, ProfileConfig, daemon::DaemonHandle,
+};
 use wpmmcc_env_providers::load_workspace_recipe;
 use wpmmcc_pm_engine::watcher::ProjectWatcher;
 use wpmmcc_preview_proxy::PreviewProxyServer;
@@ -26,6 +41,8 @@ pub struct AppState {
     pub preview: Mutex<BTreeMap<String, PreviewProxyServer>>,
     pub watcher: StdMutex<Option<ProjectWatcher>>,
     pub daemon: StdMutex<Option<DaemonHandle>>,
+    pub ui_e2e_report_path: Option<PathBuf>,
+    pub native_window_meta: StdMutex<Option<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, specta::Type)]
@@ -53,7 +70,47 @@ pub struct UpdateCheckDto {
     pub detail: String,
 }
 
-#[derive(serde::Serialize, specta::Type)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct L3PendingRequestDto {
+    pub request_id: String,
+    pub command_id: String,
+    pub project_dir: Option<String>,
+    pub project_scope: String,
+    pub params_sha256: String,
+    pub request_json: String,
+    #[specta(type = Number)]
+    pub created_at_ms: i64,
+    #[specta(type = Number)]
+    pub expires_at_ms: i64,
+    pub status: String,
+}
+
+impl From<L3PendingRequest> for L3PendingRequestDto {
+    fn from(req: L3PendingRequest) -> Self {
+        Self {
+            request_id: req.request_id,
+            command_id: req.command_id,
+            project_dir: req.project_dir,
+            project_scope: req.project_scope,
+            params_sha256: req.params_sha256,
+            request_json: req.request_json,
+            created_at_ms: req.created_at_ms,
+            expires_at_ms: req.expires_at_ms,
+            status: req.status,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct L3ApprovalTicketDto {
+    pub ok: bool,
+    pub request_id: Option<String>,
+    pub ticket: String,
+    #[specta(type = Number)]
+    pub ttl_secs: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(transparent)]
 pub struct JsonPayload(#[specta(type = Unknown)] pub serde_json::Value);
 
@@ -89,17 +146,14 @@ fn get_profile_info(state: tauri::State<'_, AppState>) -> ProfileRuntimeInfo {
     state.profile_info.clone()
 }
 
-#[tauri::command]
-#[specta::specta]
-async fn run_hardware_doctor(state: tauri::State<'_, AppState>) -> Result<HardwareDoctorResponse, String> {
-    let raw: CommandEnvelope<serde_json::Value> = state
-        .bus
+async fn run_hardware_doctor_inner(bus: &CommandBus) -> HardwareDoctorResponse {
+    let raw: CommandEnvelope<serde_json::Value> = bus
         .dispatch(&CallerContext::HumanUi, None, CommandRequest::HwDoctor)
         .await;
     let data = raw
         .data
         .and_then(|v| serde_json::from_value::<HardwareReport>(v).ok());
-    Ok(HardwareDoctorResponse {
+    HardwareDoctorResponse {
         protocol_version: raw.protocol_version,
         ok: raw.ok && data.is_some(),
         command_id: raw.command_id,
@@ -108,25 +162,22 @@ async fn run_hardware_doctor(state: tauri::State<'_, AppState>) -> Result<Hardwa
         data,
         error: raw.error,
         meta: raw.meta,
-    })
+    }
 }
 
-#[tauri::command]
-#[specta::specta]
-async fn dispatch_command(
-    state: tauri::State<'_, AppState>,
+async fn dispatch_command_inner(
+    bus: &CommandBus,
     project_dir: Option<String>,
     request: CommandRequest,
-) -> Result<DynamicCommandResponse, String> {
+) -> DynamicCommandResponse {
     let path_opt = project_dir
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
-    let raw = state
-        .bus
+    let raw = bus
         .dispatch(&CallerContext::HumanUi, path_opt.as_deref(), request)
         .await;
-    Ok(DynamicCommandResponse {
+    DynamicCommandResponse {
         protocol_version: raw.protocol_version,
         ok: raw.ok,
         command_id: raw.command_id,
@@ -135,18 +186,18 @@ async fn dispatch_command(
         data: raw.data.map(JsonPayload),
         error: raw.error,
         meta: raw.meta,
-    })
+    }
 }
 
-#[tauri::command]
-#[specta::specta]
-fn list_run_targets(project_dir: String) -> Vec<RunTargetDef> {
-    wpmmcc_preview_proxy::load_run_targets(&PathBuf::from(project_dir)).unwrap_or_default()
+fn list_run_targets_inner(project_dir: &str) -> Vec<RunTargetDef> {
+    let trimmed = project_dir.trim();
+    if trimmed.is_empty() {
+        return vec![];
+    }
+    wpmmcc_preview_proxy::load_run_targets(Path::new(trimmed)).unwrap_or_default()
 }
 
-#[tauri::command]
-#[specta::specta]
-fn list_workspace_services(project_dir: String) -> Vec<WorkspaceServiceBrief> {
+fn list_workspace_services_inner(project_dir: &str) -> Vec<WorkspaceServiceBrief> {
     let trimmed = project_dir.trim();
     if trimmed.is_empty() {
         return vec![];
@@ -165,6 +216,34 @@ fn list_workspace_services(project_dir: String) -> Vec<WorkspaceServiceBrief> {
             health_url: s.health_url,
         })
         .collect()
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn run_hardware_doctor(state: tauri::State<'_, AppState>) -> Result<HardwareDoctorResponse, String> {
+    Ok(run_hardware_doctor_inner(&state.bus).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn dispatch_command(
+    state: tauri::State<'_, AppState>,
+    project_dir: Option<String>,
+    request: CommandRequest,
+) -> Result<DynamicCommandResponse, String> {
+    Ok(dispatch_command_inner(&state.bus, project_dir, request).await)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn list_run_targets(project_dir: String) -> Vec<RunTargetDef> {
+    list_run_targets_inner(&project_dir)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn list_workspace_services(project_dir: String) -> Vec<WorkspaceServiceBrief> {
+    list_workspace_services_inner(&project_dir)
 }
 
 #[tauri::command]
@@ -281,15 +360,13 @@ async fn get_preview_telemetry(
     get_service_preview_telemetry(state, "default".to_string()).await
 }
 
-#[tauri::command]
-#[specta::specta]
-async fn start_service_preview_proxy(
-    state: tauri::State<'_, AppState>,
-    service_id: String,
+async fn start_service_preview_proxy_inner(
+    preview: &Mutex<BTreeMap<String, PreviewProxyServer>>,
+    service_id: &str,
     upstream_url: String,
-) -> Result<PreviewProxyInfo, String> {
-    let key = normalize_preview_key(&service_id);
-    let mut guard = state.preview.lock().await;
+) -> PreviewProxyInfo {
+    let key = normalize_preview_key(service_id);
+    let mut guard = preview.lock().await;
     if let Some(prev) = guard.remove(&key) {
         prev.shutdown();
     }
@@ -297,15 +374,54 @@ async fn start_service_preview_proxy(
         Ok(srv) => {
             let info = srv.info();
             guard.insert(key, srv);
-            Ok(info)
+            info
         }
-        Err(_) => Ok(PreviewProxyInfo {
+        Err(_) => PreviewProxyInfo {
             running: false,
             proxy_url: None,
             upstream_url: None,
             telemetry_count: 0,
-        }),
+        },
     }
+}
+
+async fn stop_service_preview_proxy_inner(
+    preview: &Mutex<BTreeMap<String, PreviewProxyServer>>,
+    service_id: &str,
+) -> PreviewProxyInfo {
+    let key = normalize_preview_key(service_id);
+    let mut guard = preview.lock().await;
+    if let Some(prev) = guard.remove(&key) {
+        prev.shutdown();
+    }
+    PreviewProxyInfo {
+        running: false,
+        proxy_url: None,
+        upstream_url: None,
+        telemetry_count: 0,
+    }
+}
+
+async fn get_service_preview_telemetry_inner(
+    preview: &Mutex<BTreeMap<String, PreviewProxyServer>>,
+    service_id: &str,
+) -> Vec<PreviewTelemetryEvent> {
+    let key = normalize_preview_key(service_id);
+    let guard = preview.lock().await;
+    guard
+        .get(&key)
+        .map(PreviewProxyServer::recent_events)
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn start_service_preview_proxy(
+    state: tauri::State<'_, AppState>,
+    service_id: String,
+    upstream_url: String,
+) -> Result<PreviewProxyInfo, String> {
+    Ok(start_service_preview_proxy_inner(&state.preview, &service_id, upstream_url).await)
 }
 
 #[tauri::command]
@@ -314,17 +430,7 @@ async fn stop_service_preview_proxy(
     state: tauri::State<'_, AppState>,
     service_id: String,
 ) -> Result<PreviewProxyInfo, String> {
-    let key = normalize_preview_key(&service_id);
-    let mut guard = state.preview.lock().await;
-    if let Some(prev) = guard.remove(&key) {
-        prev.shutdown();
-    }
-    Ok(PreviewProxyInfo {
-        running: false,
-        proxy_url: None,
-        upstream_url: None,
-        telemetry_count: 0,
-    })
+    Ok(stop_service_preview_proxy_inner(&state.preview, &service_id).await)
 }
 
 #[tauri::command]
@@ -333,12 +439,7 @@ async fn get_service_preview_telemetry(
     state: tauri::State<'_, AppState>,
     service_id: String,
 ) -> Result<Vec<PreviewTelemetryEvent>, String> {
-    let key = normalize_preview_key(&service_id);
-    let guard = state.preview.lock().await;
-    Ok(guard
-        .get(&key)
-        .map(PreviewProxyServer::recent_events)
-        .unwrap_or_default())
+    Ok(get_service_preview_telemetry_inner(&state.preview, &service_id).await)
 }
 
 fn normalize_preview_key(raw: &str) -> String {
@@ -396,6 +497,86 @@ async fn watch_project(
     }
 }
 
+fn write_ui_e2e_report(
+    path: &Path,
+    mut payload: serde_json::Value,
+    native_window_meta: Option<&serde_json::Value>,
+) -> Result<bool, String> {
+    let ok = payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if let Some(meta) = native_window_meta
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("native_window".to_string(), meta.clone());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create UI E2E report parent dir: {e}"))?;
+    }
+    let pretty = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("Failed to serialize UI E2E report: {e}"))?;
+    std::fs::write(path, pretty)
+        .map_err(|e| format!("Failed to write UI E2E report: {e}"))?;
+    Ok(ok)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn finish_ui_e2e(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    report: JsonPayload,
+) -> Result<bool, String> {
+    let Some(path) = state.ui_e2e_report_path.as_ref() else {
+        return Ok(false);
+    };
+    let meta_snapshot = state
+        .native_window_meta
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let ok = write_ui_e2e_report(path, report.0, meta_snapshot.as_ref())?;
+    let app_for_exit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        app_for_exit.exit(if ok { 0 } else { 1 });
+    });
+    Ok(true)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn list_pending_l3_cli_requests(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<L3PendingRequestDto>, String> {
+    state
+        .bus
+        .list_pending_l3_requests()
+        .map(|items| items.into_iter().map(L3PendingRequestDto::from).collect())
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn approve_pending_l3_cli_request(
+    state: tauri::State<'_, AppState>,
+    request_id: String,
+    ttl_secs: Option<u32>,
+) -> Result<L3ApprovalTicketDto, String> {
+    let effective_ttl = ttl_secs.map(u64::from).unwrap_or(60).clamp(1, 300);
+    let ticket = state
+        .bus
+        .approve_pending_l3_request(&CallerContext::HumanUi, &request_id, effective_ttl)
+        .map_err(|e| e.message)?;
+    Ok(L3ApprovalTicketDto {
+        ok: true,
+        request_id: Some(request_id.trim().to_string()),
+        ticket,
+        ttl_secs: effective_ttl,
+    })
+}
+
 fn create_specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
         get_profile_info,
@@ -412,22 +593,87 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         stop_service_preview_proxy,
         get_service_preview_telemetry,
         watch_project,
-        check_desktop_update
+        check_desktop_update,
+        finish_ui_e2e,
+        list_pending_l3_cli_requests,
+        approve_pending_l3_cli_request
     ])
+}
+
+fn read_nonempty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn is_loopback_updater_url(url: &tauri::Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
 }
 
 #[tauri::command]
 #[specta::specta]
 async fn check_desktop_update(app: tauri::AppHandle) -> UpdateCheckDto {
     let current_version = app.package_info().version.to_string();
-    let Ok(updater) = app.updater() else {
-        return UpdateCheckDto {
-            current_version,
-            update_available: false,
-            latest_version: None,
-            endpoint_configured: false,
-            detail: "桌面端自动更新器未启用或签名公钥配置缺失。".to_string(),
-        };
+    let custom_endpoint = read_nonempty_env("WPMMCC_UPDATER_ENDPOINT");
+    let custom_pubkey = read_nonempty_env("WPMMCC_UPDATER_PUBKEY");
+
+    let updater_res = if custom_endpoint.is_some() || custom_pubkey.is_some() {
+        let mut builder = app.updater_builder();
+        if let Some(ref endpoint_raw) = custom_endpoint {
+            match endpoint_raw.parse::<tauri::Url>() {
+                Ok(parsed_url) => {
+                    if is_loopback_updater_url(&parsed_url) {
+                        builder = builder.no_proxy();
+                    }
+                    match builder.endpoints(vec![parsed_url]) {
+                        Ok(next) => builder = next,
+                        Err(err) => {
+                            return UpdateCheckDto {
+                                current_version,
+                                update_available: false,
+                                latest_version: None,
+                                endpoint_configured: false,
+                                detail: format!(
+                                    "自定义更新源配置被拒绝（{endpoint_raw}）：{err}"
+                                ),
+                            };
+                        }
+                    }
+                }
+                Err(err) => {
+                    return UpdateCheckDto {
+                        current_version,
+                        update_available: false,
+                        latest_version: None,
+                        endpoint_configured: false,
+                        detail: format!("自定义更新源 URL 无效（{endpoint_raw}）：{err}"),
+                    };
+                }
+            }
+        }
+        if let Some(pubkey) = custom_pubkey {
+            builder = builder.pubkey(pubkey);
+        }
+        builder.build()
+    } else {
+        app.updater()
+    };
+
+    let updater = match updater_res {
+        Ok(u) => u,
+        Err(err) => {
+            return UpdateCheckDto {
+                current_version,
+                update_available: false,
+                latest_version: None,
+                endpoint_configured: false,
+                detail: format!("桌面端自动更新器未启用或签名公钥配置缺失：{err}"),
+            };
+        }
     };
 
     match tokio::time::timeout(std::time::Duration::from_secs(4), updater.check()).await {
@@ -469,9 +715,640 @@ pub fn export_bindings_to(path: &std::path::Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to export TypeScript bindings: {e}"))
 }
 
+const UI_BRIDGE_MAX_EVENTS: usize = 200;
+
+struct UiBridgeState {
+    bus: CommandBus,
+    profile_info: ProfileRuntimeInfo,
+    daemon_addr: Option<String>,
+    preview: Arc<Mutex<BTreeMap<String, PreviewProxyServer>>>,
+    recent_events: Arc<StdMutex<VecDeque<BusEvent>>>,
+    events_total: Arc<AtomicU64>,
+    session_token: String,
+    dist_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UiDispatchBody {
+    #[serde(default)]
+    project_dir: Option<String>,
+    request: CommandRequest,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UiProjectDirBody {
+    #[serde(default)]
+    project_dir: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UiPreviewStartBody {
+    #[serde(default)]
+    service_id: Option<String>,
+    upstream_url: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct UiPreviewServiceBody {
+    #[serde(default)]
+    service_id: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UiApproveL3RequestBody {
+    request_id: String,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UiIssueL3TicketBody {
+    #[serde(default)]
+    project_dir: Option<String>,
+    request: CommandRequest,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+fn is_loopback_listen_addr(listen_addr: &str) -> bool {
+    let trimmed = listen_addr.trim();
+    (trimmed.starts_with("127.0.0.1:") || trimmed.starts_with("localhost:"))
+        && trimmed
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            .is_some()
+}
+
+fn resolve_desktop_dist_dir() -> Option<PathBuf> {
+    let manifest_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist");
+    if manifest_dist.join("index.html").is_file() {
+        return Some(manifest_dist);
+    }
+    let cwd_dist = PathBuf::from("apps/desktop/dist");
+    if cwd_dist.join("index.html").is_file() {
+        return Some(cwd_dist);
+    }
+    if manifest_dist.is_dir() {
+        return Some(manifest_dist);
+    }
+    if cwd_dist.is_dir() {
+        return Some(cwd_dist);
+    }
+    None
+}
+
+fn render_bridge_index_html(dist_dir: Option<&Path>, token: &str) -> String {
+    let payload = serde_json::json!({ "token": token }).to_string();
+    let script_tag = format!("<script>window.__WPMMCC_UI_BRIDGE__={payload};</script>");
+    if let Some(dir) = dist_dir
+        && let Ok(raw) = std::fs::read_to_string(dir.join("index.html"))
+    {
+        if let Some(idx) = raw.find("</head>") {
+            let mut out = String::with_capacity(raw.len() + script_tag.len());
+            out.push_str(&raw[..idx]);
+            out.push_str(&script_tag);
+            out.push_str(&raw[idx..]);
+            return out;
+        }
+        if let Some(idx) = raw.to_ascii_lowercase().find("</head>") {
+            let mut out = String::with_capacity(raw.len() + script_tag.len());
+            out.push_str(&raw[..idx]);
+            out.push_str(&script_tag);
+            out.push_str(&raw[idx..]);
+            return out;
+        }
+        return format!("{script_tag}{raw}");
+    }
+
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"UTF-8\" /><title>wpmmcc-dev UI Bridge</title>{script_tag}</head><body><div id=\"root\">wpmmcc-dev UI Bridge (dist/index.html not found)</div></body></html>"
+    )
+}
+
+fn content_type_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("js" | "mjs") => "application/javascript",
+        Some("css") => "text/css",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("json" | "map") => "application/json",
+        Some("ico") => "image/x-icon",
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+fn serve_dist_file(dist_dir: Option<&Path>, rel_path: &str) -> Response {
+    let Some(base_dir) = dist_dir else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.contains('\\')
+        || rel_path.contains('\0')
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let mut safe_rel = PathBuf::new();
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            Component::Normal(seg) => safe_rel.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            Component::CurDir => {}
+        }
+    }
+
+    let Ok(canon_base) = std::fs::canonicalize(base_dir) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let candidate = canon_base.join(&safe_rel);
+    let Ok(canon_target) = std::fs::canonicalize(&candidate) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !canon_target.starts_with(&canon_base) || !canon_target.is_file() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(bytes) = std::fs::read(&canon_target) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mime = content_type_for_path(&canon_target);
+    let mut resp = bytes.into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    resp
+}
+
+fn verify_ui_token(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
+    let Some(actual) = headers
+        .get("X-Wpmmcc-Ui-Token")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+async fn ui_bridge_auth_middleware(
+    State(state): State<Arc<UiBridgeState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if verify_ui_token(req.headers(), &state.session_token).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
+}
+
+async fn ui_bridge_index(State(state): State<Arc<UiBridgeState>>) -> Response {
+    let html = render_bridge_index_html(state.dist_dir.as_deref(), &state.session_token);
+    let mut resp = Html(html).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+async fn ui_bridge_asset(
+    State(state): State<Arc<UiBridgeState>>,
+    AxumPath(rel_path): AxumPath<String>,
+) -> Response {
+    serve_dist_file(state.dist_dir.as_deref(), &format!("assets/{rel_path}"))
+}
+
+async fn ui_bridge_root_file(
+    State(state): State<Arc<UiBridgeState>>,
+    AxumPath(file): AxumPath<String>,
+) -> Response {
+    if file == "index.html" {
+        return ui_bridge_index(State(state)).await;
+    }
+    serve_dist_file(state.dist_dir.as_deref(), &file)
+}
+
+async fn ui_bridge_health(State(state): State<Arc<UiBridgeState>>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "wpmmcc-desktop-ui-bridge",
+        "profile": state.profile_info.profile_name,
+        "daemon_addr": state.daemon_addr
+    }))
+}
+
+async fn ui_bridge_profile_info(
+    State(state): State<Arc<UiBridgeState>>,
+) -> Json<ProfileRuntimeInfo> {
+    Json(state.profile_info.clone())
+}
+
+async fn ui_bridge_hardware_doctor(
+    State(state): State<Arc<UiBridgeState>>,
+) -> Json<HardwareDoctorResponse> {
+    Json(run_hardware_doctor_inner(&state.bus).await)
+}
+
+async fn ui_bridge_dispatch(
+    State(state): State<Arc<UiBridgeState>>,
+    Json(body): Json<UiDispatchBody>,
+) -> Json<DynamicCommandResponse> {
+    Json(dispatch_command_inner(&state.bus, body.project_dir, body.request).await)
+}
+
+async fn ui_bridge_run_targets(Json(body): Json<UiProjectDirBody>) -> Json<Vec<RunTargetDef>> {
+    Json(list_run_targets_inner(&body.project_dir))
+}
+
+async fn ui_bridge_workspace_services(
+    Json(body): Json<UiProjectDirBody>,
+) -> Json<Vec<WorkspaceServiceBrief>> {
+    Json(list_workspace_services_inner(&body.project_dir))
+}
+
+async fn ui_bridge_preview_start(
+    State(state): State<Arc<UiBridgeState>>,
+    Json(body): Json<UiPreviewStartBody>,
+) -> Json<PreviewProxyInfo> {
+    let service_id = body.service_id.as_deref().unwrap_or("default");
+    Json(start_service_preview_proxy_inner(&state.preview, service_id, body.upstream_url).await)
+}
+
+async fn ui_bridge_preview_stop(
+    State(state): State<Arc<UiBridgeState>>,
+    body: Bytes,
+) -> Result<Json<PreviewProxyInfo>, StatusCode> {
+    let parsed = if body.is_empty() {
+        UiPreviewServiceBody::default()
+    } else {
+        serde_json::from_slice::<UiPreviewServiceBody>(&body).map_err(|_| StatusCode::BAD_REQUEST)?
+    };
+    let service_id = parsed.service_id.as_deref().unwrap_or("default");
+    Ok(Json(
+        stop_service_preview_proxy_inner(&state.preview, service_id).await,
+    ))
+}
+
+async fn ui_bridge_preview_telemetry(
+    State(state): State<Arc<UiBridgeState>>,
+    body: Bytes,
+) -> Result<Json<Vec<PreviewTelemetryEvent>>, StatusCode> {
+    let parsed = if body.is_empty() {
+        UiPreviewServiceBody::default()
+    } else {
+        serde_json::from_slice::<UiPreviewServiceBody>(&body).map_err(|_| StatusCode::BAD_REQUEST)?
+    };
+    let service_id = parsed.service_id.as_deref().unwrap_or("default");
+    Ok(Json(
+        get_service_preview_telemetry_inner(&state.preview, service_id).await,
+    ))
+}
+
+async fn ui_bridge_events(State(state): State<Arc<UiBridgeState>>) -> Json<serde_json::Value> {
+    let events: Vec<BusEvent> = state
+        .recent_events
+        .lock()
+        .map(|guard| guard.iter().cloned().collect())
+        .unwrap_or_default();
+    let total_count = state.events_total.load(Ordering::Relaxed);
+    Json(serde_json::json!({
+        "ok": true,
+        "events": events,
+        "total_count": total_count
+    }))
+}
+
+async fn ui_bridge_l3_pending(State(state): State<Arc<UiBridgeState>>) -> Response {
+    match state.bus.list_pending_l3_requests() {
+        Ok(items) => {
+            let requests: Vec<L3PendingRequestDto> =
+                items.into_iter().map(L3PendingRequestDto::from).collect();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "requests": requests
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": {
+                    "code": err.code,
+                    "message": err.message,
+                    "hint": err.hint
+                }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_bridge_approve_l3_request(
+    State(state): State<Arc<UiBridgeState>>,
+    Json(body): Json<UiApproveL3RequestBody>,
+) -> Response {
+    let ttl_secs = body.ttl_secs.unwrap_or(60).clamp(1, 300);
+    match state.bus.approve_pending_l3_request(
+        &CallerContext::HumanUi,
+        &body.request_id,
+        ttl_secs,
+    ) {
+        Ok(ticket) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "request_id": body.request_id.trim(),
+                "ticket": ticket,
+                "ttl_secs": ttl_secs
+            })),
+        )
+            .into_response(),
+        Err(err) => {
+            let status = if err.message.contains("不存在") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": {
+                        "code": err.code,
+                        "message": err.message,
+                        "hint": err.hint
+                    }
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn ui_bridge_issue_l3_ticket(
+    State(state): State<Arc<UiBridgeState>>,
+    Json(body): Json<UiIssueL3TicketBody>,
+) -> Response {
+    let ttl_secs = body.ttl_secs.unwrap_or(60).clamp(1, 300);
+    let path_opt = body
+        .project_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    match state.bus.issue_l3_ui_ticket_for_caller(
+        &CallerContext::HumanUi,
+        path_opt,
+        &body.request,
+        ttl_secs,
+    ) {
+        Ok(ticket) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "ticket": ticket,
+                "ttl_secs": ttl_secs
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": {
+                    "code": err.code,
+                    "message": err.message,
+                    "hint": err.hint
+                }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+fn build_ui_bridge_router(state: Arc<UiBridgeState>) -> Router {
+    let authed_api = Router::new()
+        .route("/api/ui/profile-info", get(ui_bridge_profile_info))
+        .route("/api/ui/hardware-doctor", post(ui_bridge_hardware_doctor))
+        .route("/api/ui/dispatch", post(ui_bridge_dispatch))
+        .route("/api/ui/run-targets", post(ui_bridge_run_targets))
+        .route(
+            "/api/ui/workspace-services",
+            post(ui_bridge_workspace_services),
+        )
+        .route("/api/ui/preview/start", post(ui_bridge_preview_start))
+        .route("/api/ui/preview/stop", post(ui_bridge_preview_stop))
+        .route(
+            "/api/ui/preview/telemetry",
+            post(ui_bridge_preview_telemetry),
+        )
+        .route("/api/ui/events", get(ui_bridge_events))
+        .route("/api/ui/l3-pending", get(ui_bridge_l3_pending))
+        .route(
+            "/api/ui/approve-l3-request",
+            post(ui_bridge_approve_l3_request),
+        )
+        .route("/api/ui/issue-l3-ticket", post(ui_bridge_issue_l3_ticket))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            ui_bridge_auth_middleware,
+        ));
+
+    Router::new()
+        .route("/", get(ui_bridge_index))
+        .route("/assets/{*path}", get(ui_bridge_asset))
+        .route("/api/ui/health", get(ui_bridge_health))
+        .merge(authed_api)
+        .route("/{file}", get(ui_bridge_root_file))
+        .with_state(state)
+}
+
+async fn ui_bridge_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+/// Headless loopback HTTP UI bridge mode (`--ui-bridge 127.0.0.1:<port>`).
+/// Serves built desktop UI assets with an injected session token and exposes
+/// authenticated loopback IPC endpoints backed by the real `CommandBus` & daemon.
+pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
+    let trimmed_addr = listen_addr.trim();
+    if !is_loopback_listen_addr(trimmed_addr) {
+        eprintln!(
+            "错误：--ui-bridge 仅允许绑定本机回环地址（127.0.0.1:<port> 或 localhost:<port>），拒绝地址 `{listen_addr}`"
+        );
+        return 2;
+    }
+
+    let profile_cfg = ProfileConfig::resolve(profile);
+    let _ = profile_cfg.ensure_dirs();
+    let _ = profile_cfg.stage_bundled_binaries();
+    let profile_info = profile_cfg.to_runtime_info();
+    let bus = CommandBus::new(profile_cfg);
+
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    else {
+        eprintln!("错误：无法初始化 Tokio 异步运行时");
+        return 1;
+    };
+
+    rt.block_on(async move {
+        let mut daemon_handle: Option<DaemonHandle> = match bus.start_daemon() {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("警告：启动本地 daemon 通知服务失败：{err}");
+                None
+            }
+        };
+        let daemon_addr = daemon_handle
+            .as_ref()
+            .map(|h| h.info().listen_addr.clone());
+
+        let preview = Arc::new(Mutex::new(BTreeMap::<String, PreviewProxyServer>::new()));
+        let recent_events = Arc::new(StdMutex::new(VecDeque::<BusEvent>::with_capacity(
+            UI_BRIDGE_MAX_EVENTS,
+        )));
+        let events_total = Arc::new(AtomicU64::new(0));
+
+        let mut rx = bus.subscribe();
+        let events_for_task = recent_events.clone();
+        let total_for_task = events_total.clone();
+        let subscriber_task = tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(evt) => {
+                        if let Ok(mut guard) = events_for_task.lock() {
+                            if guard.len() >= UI_BRIDGE_MAX_EVENTS {
+                                guard.pop_front();
+                            }
+                            guard.push_back(evt);
+                        }
+                        total_for_task.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+
+        let session_token = read_nonempty_env("WPMMCC_UI_BRIDGE_TOKEN")
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+        let dist_dir = resolve_desktop_dist_dir();
+
+        let state = Arc::new(UiBridgeState {
+            bus: bus.clone(),
+            profile_info: profile_info.clone(),
+            daemon_addr: daemon_addr.clone(),
+            preview: preview.clone(),
+            recent_events,
+            events_total,
+            session_token,
+            dist_dir,
+        });
+
+        let router = build_ui_bridge_router(state);
+        let listener = match TcpListener::bind(trimmed_addr).await {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("错误：无法监听回环地址 `{trimmed_addr}`：{err}");
+                subscriber_task.abort();
+                if let Some(mut handle) = daemon_handle.take() {
+                    handle.shutdown();
+                }
+                bus.shutdown_managed_services().await;
+                return 1;
+            }
+        };
+
+        let bound_addr = listener
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| trimmed_addr.to_string());
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "service": "wpmmcc-desktop-ui-bridge",
+                "listen_addr": bound_addr,
+                "profile": profile_info.profile_name,
+                "daemon_addr": daemon_addr
+            })
+        );
+        let _ = std::io::stdout().flush();
+
+        let serve_res = axum::serve(listener, router)
+            .with_graceful_shutdown(ui_bridge_shutdown_signal())
+            .await;
+
+        subscriber_task.abort();
+        {
+            let mut guard = preview.lock().await;
+            for (_, srv) in std::mem::take(&mut *guard) {
+                srv.shutdown();
+            }
+        }
+        if let Some(mut handle) = daemon_handle.take() {
+            handle.shutdown();
+        }
+        bus.shutdown_managed_services().await;
+
+        match serve_res {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("错误：UI Bridge 服务异常退出：{err}");
+                1
+            }
+        }
+    })
+}
+
 /// Non-GUI smoke verification used by CI installer lifecycle pipelines (`--smoke-test`).
 pub fn run_smoke_test(profile: Option<&str>) -> i32 {
     let profile_cfg = ProfileConfig::resolve(profile);
+    let _ = profile_cfg.ensure_dirs();
+    let _ = profile_cfg.stage_bundled_binaries();
     let bus = CommandBus::new(profile_cfg.clone());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -491,26 +1368,710 @@ pub fn run_smoke_test(profile: Option<&str>) -> i32 {
     i32::from(!env.ok)
 }
 
+fn build_native_ui_e2e_script_with_config(
+    helper_url: Option<&str>,
+    registry_pubkey: Option<&str>,
+) -> String {
+    let cfg_json = serde_json::json!({
+        "helper_url": helper_url,
+        "registry_pubkey": registry_pubkey,
+    })
+    .to_string();
+    format!("window.__WPMMCC_E2E_CONFIG__ = {cfg_json};\n{NATIVE_UI_E2E_JS}")
+}
+
+fn build_native_ui_e2e_script() -> String {
+    let helper_url = read_nonempty_env("WPMMCC_E2E_HELPER_URL");
+    let registry_pubkey = read_nonempty_env("WPMMCC_E2E_REGISTRY_PUBKEY");
+    build_native_ui_e2e_script_with_config(helper_url.as_deref(), registry_pubkey.as_deref())
+}
+
+const NATIVE_UI_E2E_JS: &str = r#"(async () => {
+  const jsErrors = [];
+  window.addEventListener("error", (ev) => {
+    jsErrors.push(`error: ${ev.message || String(ev.error || ev)}`);
+  });
+  window.addEventListener("unhandledrejection", (ev) => {
+    jsErrors.push(`unhandledrejection: ${String(ev.reason || ev)}`);
+  });
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitUntil = async (predicate, timeoutMs, intervalMs = 100) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const val = predicate();
+      if (val) return val;
+      await sleep(intervalMs);
+    }
+    return predicate();
+  };
+
+  const setReactInputValue = (el, value) => {
+    const proto = window.HTMLInputElement.prototype;
+    const desc = Object.getOwnPropertyDescriptor(proto, "value");
+    if (desc && desc.set) {
+      desc.set.call(el, value);
+    } else {
+      el.value = value;
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+
+  const findSectionByHeading = (needle) => {
+    const h2 = Array.from(document.querySelectorAll("h2")).find((h) =>
+      (h.textContent || "").includes(needle)
+    );
+    return h2 ? h2.closest("section") : null;
+  };
+
+  const isTauriRuntime = Boolean(
+    window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === "function"
+  );
+  const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
+  const e2eConfig = window.__WPMMCC_E2E_CONFIG__ || {};
+  const helperUrl =
+    typeof e2eConfig.helper_url === "string" ? e2eConfig.helper_url.replace(/\/+$/, "") : "";
+  const registryPubkey =
+    typeof e2eConfig.registry_pubkey === "string" ? e2eConfig.registry_pubkey.trim() : "";
+
+  const report = {
+    ok: false,
+    is_tauri_runtime: isTauriRuntime,
+    profile_name: null,
+    default_projects_dir: null,
+    hw_doctor_ok: false,
+    hw_os: null,
+    updater_check: null,
+    i18n_toggled: false,
+    deeplink_received: false,
+    bus_event_received: false,
+    wizard_project_created: false,
+    created_project_dir: null,
+    tabs_verified: 0,
+    tabs: [],
+    preview_proxy_url: null,
+    preview_telemetry_count: 0,
+    issue_created_from_preview: false,
+    l3_cancel_worked: false,
+    checkpoint_restored: false,
+    tarball_exported: false,
+    exported_tarball_path: null,
+    registry_refreshed: false,
+    project_reindexed: false,
+    project_deleted_safe: false,
+    js_errors: jsErrors,
+    error: null,
+  };
+
+  try {
+    if (!isTauriRuntime) {
+      throw new Error("window.__TAURI_INTERNALS__.invoke is unavailable");
+    }
+
+    // 1. Wait up to 8s for React root & navigation tabs to mount
+    const mounted = await waitUntil(() => {
+      const root = document.getElementById("root");
+      const navBtns = document.querySelectorAll("aside nav button");
+      return root && root.innerText.trim().length > 40 && navBtns.length >= 7;
+    }, 8000, 120);
+    if (!mounted) {
+      throw new Error("React root or navigation tabs did not mount within 8s");
+    }
+
+    // 2. Real Tauri IPC checks
+    const profileInfo = await invoke("get_profile_info");
+    report.profile_name = profileInfo?.profile_name ?? null;
+    report.default_projects_dir = profileInfo?.default_projects_dir ?? null;
+
+    const hwRes = await invoke("run_hardware_doctor");
+    report.hw_doctor_ok = Boolean(hwRes && hwRes.ok && hwRes.data && hwRes.data.os);
+    report.hw_os = hwRes?.data?.os ?? null;
+
+    const updateCheck = await invoke("check_desktop_update");
+    report.updater_check = updateCheck ?? null;
+
+    // 3. Verify emitted wpmmcc://deeplink-auth & wpmmcc://bus-event
+    await waitUntil(() => {
+      const asideText = document.querySelector("aside")?.innerText || "";
+      const hasDeep = asideText.includes("DeepLink native-e2e@example.com");
+      const hasBus =
+        asideText.includes("e2e.native.ping") || asideText.includes("native-window-ok");
+      return hasDeep && hasBus;
+    }, 3000, 100);
+    const asideSnapshot = document.querySelector("aside")?.innerText || "";
+    report.bus_event_received =
+      asideSnapshot.includes("e2e.native.ping") || asideSnapshot.includes("native-window-ok");
+    let deeplinkOk = asideSnapshot.includes("DeepLink native-e2e@example.com");
+    if (!deeplinkOk) {
+      const sesRes = await invoke("dispatch_command", {
+        projectDir: null,
+        request: { command: "cloud_session_status" },
+      });
+      deeplinkOk = Boolean(
+        sesRes && sesRes.ok && sesRes.data && sesRes.data.email === "native-e2e@example.com"
+      );
+    }
+    report.deeplink_received = deeplinkOk;
+
+    // 4. Test real DOM language toggle (ensure ZH -> EN -> ZH)
+    const langBtn = document.querySelector('button[title="Switch ZH / EN"]');
+    if (!langBtn) {
+      throw new Error("Language toggle button not found");
+    }
+    if ((langBtn.textContent || "").includes("中文")) {
+      langBtn.click();
+      await sleep(150);
+    }
+    const zhBefore = (document.querySelector("aside")?.innerText || "").includes("概览与规范");
+    langBtn.click();
+    const switchedToEn = await waitUntil(
+      () => (document.querySelector("aside")?.innerText || "").includes("Overview & Spec"),
+      2000,
+      80
+    );
+    langBtn.click();
+    const switchedBackToZh = await waitUntil(
+      () => (document.querySelector("aside")?.innerText || "").includes("概览与规范"),
+      2000,
+      80
+    );
+    report.i18n_toggled = Boolean(zhBefore && switchedToEn && switchedBackToZh);
+
+    // 5. Switch to Overview tab and run real DOM 3-step Project Creation Wizard
+    const clickNavTab = (label) => {
+      const btn = Array.from(document.querySelectorAll("aside nav button")).find(
+        (b) => (b.textContent || "").trim() === label
+      );
+      if (!btn) {
+        throw new Error(`Navigation tab not found: ${label}`);
+      }
+      btn.click();
+      return btn;
+    };
+
+    clickNavTab("概览与规范");
+    const wizardReady = await waitUntil(
+      () => (document.body.innerText || "").includes("向导式初始化项目"),
+      4000,
+      100
+    );
+    if (!wizardReady) {
+      throw new Error("OverviewTab project creation wizard did not render");
+    }
+
+    const wizardSection = findSectionByHeading("向导式初始化项目") || document;
+
+    // Step 1: Select Web profile card & click Next
+    const webCard = await waitUntil(
+      () =>
+        Array.from(wizardSection.querySelectorAll("button")).find((b) =>
+          (b.textContent || "").includes("Web 全栈 / CMS")
+        ),
+      3000,
+      80
+    );
+    if (!webCard) {
+      throw new Error("Wizard Step 1 Web profile card not found");
+    }
+    webCard.click();
+    await sleep(120);
+    const nextBtn1 = Array.from(wizardSection.querySelectorAll("button")).find(
+      (b) => (b.textContent || "").trim() === "下一步"
+    );
+    if (!nextBtn1) {
+      throw new Error("Wizard Step 1 Next button not found");
+    }
+    nextBtn1.click();
+
+    // Step 2: Fill project name & verify isolated default_projects_dir
+    const step2Ready = await waitUntil(
+      () => (wizardSection.innerText || "").includes("目标本地目录"),
+      3000,
+      80
+    );
+    if (!step2Ready) {
+      throw new Error("Wizard Step 2 did not render");
+    }
+    const suffix = Date.now().toString().slice(-5);
+    const step2Inputs = Array.from(wizardSection.querySelectorAll("input"));
+    if (step2Inputs.length >= 2) {
+      setReactInputValue(step2Inputs[0], `Native E2E Web ${suffix}`);
+      await sleep(150);
+      const currentDirVal = (step2Inputs[1].value || "").trim();
+      const expectedBase = (report.default_projects_dir || "").replace(/\/+$/, "");
+      if (expectedBase && !currentDirVal.startsWith(expectedBase)) {
+        setReactInputValue(step2Inputs[1], `${expectedBase}/native-e2e-web-${suffix}`);
+        await sleep(100);
+      }
+    }
+    const nextBtn2 = Array.from(wizardSection.querySelectorAll("button")).find(
+      (b) => (b.textContent || "").trim() === "下一步"
+    );
+    if (!nextBtn2) {
+      throw new Error("Wizard Step 2 Next button not found");
+    }
+    nextBtn2.click();
+
+    // Step 3: Instantiate official built-in Web template (official-web-vite-api)
+    const createTplBtn = await waitUntil(() => {
+      const btns = Array.from(wizardSection.querySelectorAll("button")).filter((b) =>
+        (b.textContent || "").includes("立即基于模板创建（免登录）")
+      );
+      if (btns.length === 0) return null;
+      const preferred = btns.find((b) =>
+        (b.parentElement?.textContent || "").includes("现代前后端全栈 Web 起步包")
+      );
+      return preferred || btns[0];
+    }, 4000, 100);
+    if (!createTplBtn) {
+      throw new Error("Wizard Step 3 official Web template create button not found");
+    }
+    createTplBtn.click();
+
+    // Wait up to 5s for project creation to populate header projectDir
+    const headerDirInput = document.querySelector("header input");
+    const createdDir = await waitUntil(() => {
+      const val = (headerDirInput && headerDirInput.value ? headerDirInput.value : "").trim();
+      if (
+        val.length > 0 &&
+        (!report.default_projects_dir || val.startsWith(report.default_projects_dir))
+      ) {
+        return val;
+      }
+      return null;
+    }, 5000, 120);
+    report.wizard_project_created = Boolean(createdDir);
+    report.created_project_dir = createdDir || null;
+
+    // 6. Click through ALL 7 navigation tabs in the real DOM
+    const expectedTabs = [
+      "概览与规范",
+      "任务看板",
+      "测试与预览",
+      "问题与 Agent",
+      "安全与模板",
+      "会员与协同",
+      "交付与镜像",
+    ];
+    for (const tabLabel of expectedTabs) {
+      clickNavTab(tabLabel);
+      await sleep(220);
+      const contentEl = document.querySelector("main > div");
+      const textLen = contentEl ? contentEl.innerText.trim().length : 0;
+      const tabOk = textLen > 20;
+      report.tabs.push({ label: tabLabel, tab_text_length: textLen, ok: tabOk });
+    }
+    report.tabs_verified = report.tabs.filter((t) => t.ok).length;
+
+    // 7. Deep Interactive Flow #1: TestingTab Preview Proxy Error -> One-Click Issue
+    if (!helperUrl) {
+      throw new Error("WPMMCC_E2E_HELPER_URL missing from window.__WPMMCC_E2E_CONFIG__");
+    }
+    clickNavTab("测试与预览");
+    const previewSection = await waitUntil(
+      () => findSectionByHeading("Web 反代预览与探针抓错"),
+      4000,
+      100
+    );
+    if (!previewSection) {
+      throw new Error("TestingTab preview section did not render");
+    }
+    const upstreamInput = Array.from(previewSection.querySelectorAll("input")).find((inp) =>
+      (inp.getAttribute("placeholder") || "").includes("上游站点地址")
+    );
+    if (!upstreamInput) {
+      throw new Error("TestingTab upstream URL input not found");
+    }
+    setReactInputValue(upstreamInput, `${helperUrl}/buggy-app`);
+    await sleep(120);
+    const startProxyBtn = Array.from(previewSection.querySelectorAll("button")).find((b) =>
+      (b.textContent || "").includes("启动本地反代")
+    );
+    if (!startProxyBtn) {
+      throw new Error("TestingTab start preview proxy button not found");
+    }
+    startProxyBtn.click();
+
+    const proxyUrl = await waitUntil(() => {
+      const code = Array.from(previewSection.querySelectorAll("code")).find((c) =>
+        (c.textContent || "").trim().startsWith("http://127.0.0.1:")
+      );
+      return code ? (code.textContent || "").trim() : null;
+    }, 5000, 100);
+    if (!proxyUrl) {
+      throw new Error("PreviewProxyServer did not publish proxy_url within 5s");
+    }
+    report.preview_proxy_url = proxyUrl;
+
+    const proxyResp = await fetch(`${proxyUrl}/`);
+    const proxyHtml = await proxyResp.text();
+    const proxyProbeInjected =
+      proxyResp.ok &&
+      proxyHtml.includes("__wpmmccProbe") &&
+      proxyHtml.includes("Buggy Preview Target");
+
+    // Poll UI refresh telemetry button while the live iframe executes buggy-app's probe/telemetry POST
+    let telemetryCount = 0;
+    const telemetryDeadline = Date.now() + 5000;
+    while (Date.now() < telemetryDeadline) {
+      const refreshTelBtn = Array.from(previewSection.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("拉取捕获报错")
+      );
+      if (refreshTelBtn) {
+        refreshTelBtn.click();
+      }
+      await sleep(220);
+      const latestBtn = Array.from(previewSection.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("拉取捕获报错")
+      );
+      const m = (latestBtn?.textContent || "").match(/\((\d+)\)/);
+      telemetryCount = m ? Number(m[1]) : 0;
+      if (telemetryCount >= 1) {
+        break;
+      }
+    }
+    report.preview_telemetry_count = telemetryCount;
+
+    const createIssueBtn = Array.from(previewSection.querySelectorAll("button")).find(
+      (b) =>
+        (b.textContent || "").includes("一键转为 Issue") ||
+        (b.textContent || "").includes("一键生成 Issue")
+    );
+    if (!createIssueBtn) {
+      throw new Error("TestingTab one-click create Issue button not found");
+    }
+    createIssueBtn.click();
+    const issueNoticeShown = await waitUntil(
+      () => (document.querySelector("main")?.innerText || "").includes("一键生成 Issue"),
+      5000,
+      100
+    );
+    report.issue_created_from_preview = Boolean(
+      proxyProbeInjected && telemetryCount >= 1 && issueNoticeShown
+    );
+    const stopProxyBtn = Array.from(previewSection.querySelectorAll("button")).find((b) =>
+      (b.textContent || "").includes("停止代理")
+    );
+    if (stopProxyBtn) {
+      stopProxyBtn.click();
+      await sleep(120);
+    }
+
+    // 8. Deep Interactive Flow #2: WorkspaceSafetyTab Checkpoint + ConfirmL3Modal Cancel & Confirm
+    clickNavTab("安全与模板");
+    const cpSection = await waitUntil(
+      () => findSectionByHeading("影子时光机快照与还原"),
+      4000,
+      100
+    );
+    if (!cpSection) {
+      throw new Error("WorkspaceSafetyTab checkpoint section did not render");
+    }
+    const createCpBtn = Array.from(cpSection.querySelectorAll("button")).find((b) =>
+      (b.textContent || "").includes("立即打快照")
+    );
+    if (!createCpBtn) {
+      throw new Error("WorkspaceSafetyTab create checkpoint button not found");
+    }
+    createCpBtn.click();
+
+    const restoreBtn1 = await waitUntil(
+      () =>
+        Array.from(cpSection.querySelectorAll("button")).find((b) =>
+          (b.textContent || "").includes("恢复 (L3)")
+        ),
+      6000,
+      120
+    );
+    if (!restoreBtn1) {
+      throw new Error("Checkpoint row with restore button did not appear");
+    }
+    restoreBtn1.click();
+
+    const l3Dialog1 = await waitUntil(() => {
+      const dlg = document.querySelector('[role="dialog"]');
+      return dlg && (dlg.innerText || "").includes("确认还原时光机快照") ? dlg : null;
+    }, 3000, 80);
+    if (!l3Dialog1) {
+      throw new Error("ConfirmL3Modal did not open on checkpoint restore click");
+    }
+    const cancelL3Btn = Array.from(l3Dialog1.querySelectorAll("button")).find(
+      (b) => (b.textContent || "").trim() === "取消"
+    );
+    if (!cancelL3Btn) {
+      throw new Error("ConfirmL3Modal cancel button not found");
+    }
+    cancelL3Btn.click();
+    const l3ClosedAfterCancel = await waitUntil(
+      () => !document.querySelector('[role="dialog"]'),
+      2500,
+      80
+    );
+    const notRestoredYet = !(cpSection.innerText || "").includes("已恢复");
+    report.l3_cancel_worked = Boolean(l3ClosedAfterCancel && notRestoredYet);
+
+    const restoreBtn2 = Array.from(cpSection.querySelectorAll("button")).find((b) =>
+      (b.textContent || "").includes("恢复 (L3)")
+    );
+    if (!restoreBtn2) {
+      throw new Error("Checkpoint restore button disappeared after L3 cancel");
+    }
+    restoreBtn2.click();
+    const l3Dialog2 = await waitUntil(() => {
+      const dlg = document.querySelector('[role="dialog"]');
+      return dlg && (dlg.innerText || "").includes("确认还原时光机快照") ? dlg : null;
+    }, 3000, 80);
+    if (!l3Dialog2) {
+      throw new Error("ConfirmL3Modal did not reopen on second restore click");
+    }
+    const confirmL3Btn = Array.from(l3Dialog2.querySelectorAll("button")).find((b) =>
+      (b.textContent || "").includes("确认执行")
+    );
+    if (!confirmL3Btn) {
+      throw new Error("ConfirmL3Modal confirm button not found");
+    }
+    confirmL3Btn.click();
+    const restoredOk = await waitUntil(
+      () =>
+        !document.querySelector('[role="dialog"]') &&
+        (cpSection.innerText || "").includes("已恢复"),
+      8000,
+      120
+    );
+    report.checkpoint_restored = Boolean(restoredOk);
+
+    // 9. Deep Interactive Flow #3: DeliveryTab Preflight + Prepare + L3 Export .tar.gz + registry_refresh
+    clickNavTab("交付与镜像");
+    const deliverySection = await waitUntil(
+      () => findSectionByHeading("标准交付打包与 5 项安全门禁"),
+      4000,
+      100
+    );
+    if (!deliverySection) {
+      throw new Error("DeliveryTab delivery section did not render");
+    }
+    const preflightBtn = Array.from(deliverySection.querySelectorAll("button")).find((b) =>
+      (b.textContent || "").includes("运行发版体检")
+    );
+    if (!preflightBtn) {
+      throw new Error("DeliveryTab preflight button not found");
+    }
+    preflightBtn.click();
+    const preflightPassed = await waitUntil(
+      () => (deliverySection.innerText || "").includes("安全门禁通过"),
+      5000,
+      100
+    );
+    if (!preflightPassed) {
+      throw new Error("DeliveryTab preflight did not pass");
+    }
+
+    const prepareBtn = Array.from(deliverySection.querySelectorAll("button")).find((b) =>
+      (b.textContent || "").includes("生成标准交付包")
+    );
+    if (!prepareBtn) {
+      throw new Error("DeliveryTab release_prepare button not found");
+    }
+    prepareBtn.click();
+    const preparedOk = await waitUntil(() => {
+      const pre = deliverySection.querySelector('[data-testid="delivery-bundle-output"]');
+      const txt = (pre?.textContent || "").trim();
+      return txt.length > 10 && !txt.includes("打包被门禁拦截");
+    }, 5000, 100);
+    if (!preparedOk) {
+      throw new Error("DeliveryTab release_prepare output did not appear");
+    }
+
+    const exportBtn = Array.from(deliverySection.querySelectorAll("button")).find((b) =>
+      (b.textContent || "").includes("导出交付包 .tar.gz (L3)")
+    );
+    if (!exportBtn) {
+      throw new Error("DeliveryTab L3 export button not found");
+    }
+    exportBtn.click();
+    const exportDialog = await waitUntil(() => {
+      const dlg = document.querySelector('[role="dialog"]');
+      return dlg && (dlg.innerText || "").includes("确认导出交付包 .tar.gz (L3)") ? dlg : null;
+    }, 3000, 80);
+    if (!exportDialog) {
+      throw new Error("DeliveryTab export ConfirmL3Modal did not open");
+    }
+    const exportConfirmBtn = Array.from(exportDialog.querySelectorAll("button")).find((b) =>
+      (b.textContent || "").includes("确认执行")
+    );
+    if (!exportConfirmBtn) {
+      throw new Error("DeliveryTab export ConfirmL3Modal confirm button not found");
+    }
+    exportConfirmBtn.click();
+    const exportOutputText = await waitUntil(() => {
+      if (document.querySelector('[role="dialog"]')) return null;
+      const pre = deliverySection.querySelector('[data-testid="delivery-bundle-output"]');
+      const txt = pre?.textContent || "";
+      return txt.includes(".tar.gz") && !txt.includes("导出 .tar.gz 失败") ? txt : null;
+    }, 8000, 120);
+    report.tarball_exported = Boolean(exportOutputText);
+    if (exportOutputText) {
+      const m1 = exportOutputText.match(/归档路径:\s*([^\r\n]+\.tar\.gz)/);
+      const m2 = exportOutputText.match(/"(?:archive_path|output_path|tarball_path)"\s*:\s*"([^"]+\.tar\.gz)"/);
+      report.exported_tarball_path = (m1 && m1[1]) || (m2 && m2[1]) || null;
+    }
+
+    // Track-B Signed Registry Hot-Update via DeliveryTab UI
+    if (!registryPubkey) {
+      throw new Error("WPMMCC_E2E_REGISTRY_PUBKEY missing from window.__WPMMCC_E2E_CONFIG__");
+    }
+    const regUrlInput = document.querySelector('[data-testid="registry-url-input"]');
+    const regPubkeyInput = document.querySelector('[data-testid="registry-pubkey-input"]');
+    const regBtn = document.querySelector('[data-testid="registry-refresh-btn"]');
+    if (!regUrlInput || !regPubkeyInput || !regBtn) {
+      throw new Error("DeliveryTab Track-B registry refresh inputs/button not found");
+    }
+    setReactInputValue(regUrlInput, `${helperUrl}/signed-mirrors.json`);
+    setReactInputValue(regPubkeyInput, registryPubkey);
+    await sleep(120);
+    regBtn.click();
+    const regVerified = await waitUntil(() => {
+      const box = document.querySelector('[data-testid="registry-refresh-result"]');
+      const txt = box?.innerText || "";
+      return txt.includes("mirrors.json") && txt.includes("verified_ed25519") && txt.includes("true");
+    }, 6000, 120);
+    report.registry_refreshed = Boolean(regVerified);
+
+    // 10. Deep Interactive Flow #4: App.tsx Project Bar project_reindex + safe project_delete (purge_files=false)
+    const reindexBtn = document.querySelector('[data-testid="project-reindex-btn"]');
+    if (!reindexBtn) {
+      throw new Error("App header project-reindex-btn not found");
+    }
+    reindexBtn.click();
+    const reindexOk = await waitUntil(() => {
+      const msg = document.querySelector('[data-testid="diag-message"]')?.innerText || "";
+      return msg.includes("项目本地索引已重建");
+    }, 5000, 100);
+    report.project_reindexed = Boolean(reindexOk);
+
+    const deleteBtn = await waitUntil(() => {
+      const btn = document.querySelector('[data-testid="project-delete-btn"]');
+      return btn && !btn.disabled ? btn : null;
+    }, 4000, 100);
+    if (!deleteBtn) {
+      throw new Error("App header project-delete-btn not enabled for active project");
+    }
+    deleteBtn.click();
+
+    const deleteModal = await waitUntil(
+      () => document.querySelector('[data-testid="project-delete-modal"]'),
+      3000,
+      80
+    );
+    if (!deleteModal) {
+      throw new Error("project-delete-modal did not open");
+    }
+    const purgeCheckbox = deleteModal.querySelector('[data-testid="project-delete-purge-checkbox"]');
+    const purgeDefaultUnchecked = Boolean(purgeCheckbox && purgeCheckbox.checked === false);
+    const deleteConfirmBtn = deleteModal.querySelector('[data-testid="project-delete-confirm-btn"]');
+    if (!deleteConfirmBtn) {
+      throw new Error("project-delete-confirm-btn not found");
+    }
+    deleteConfirmBtn.click();
+
+    const deletedSafeOk = await waitUntil(() => {
+      const modalGone = !document.querySelector('[data-testid="project-delete-modal"]');
+      const dirCleared = ((document.querySelector("header input")?.value) || "").trim() === "";
+      const asideTxt = document.querySelector("aside")?.innerText || "";
+      const removedFromList = asideTxt.includes("暂无索引项目");
+      const diagTxt = document.querySelector('[data-testid="diag-message"]')?.innerText || "";
+      const hasDoneMsg = diagTxt.includes("已移除项目");
+      return modalGone && dirCleared && removedFromList && hasDoneMsg;
+    }, 6000, 120);
+    report.project_deleted_safe = Boolean(purgeDefaultUnchecked && deletedSafeOk);
+
+    report.ok = Boolean(
+      report.is_tauri_runtime &&
+        Boolean(report.profile_name) &&
+        report.hw_doctor_ok &&
+        report.updater_check !== null &&
+        report.i18n_toggled &&
+        report.deeplink_received &&
+        report.bus_event_received &&
+        report.wizard_project_created &&
+        report.tabs_verified >= 7 &&
+        report.issue_created_from_preview &&
+        report.l3_cancel_worked &&
+        report.checkpoint_restored &&
+        report.tarball_exported &&
+        report.registry_refreshed &&
+        report.project_reindexed &&
+        report.project_deleted_safe &&
+        report.js_errors.length === 0
+    );
+  } catch (err) {
+    report.ok = false;
+    report.error = String(err && err.stack ? err.stack : err);
+  } finally {
+    try {
+      if (isTauriRuntime) {
+        await invoke("finish_ui_e2e", { report });
+      }
+    } catch (_ignore) {
+      // Rust 55s watchdog will write timeout report and exit non-zero
+    }
+  }
+})();"#;
+
+fn capture_native_window_meta(window: &tauri::WebviewWindow) -> serde_json::Value {
+    let title = window.title().unwrap_or_default();
+    let is_visible = window.is_visible().unwrap_or(false);
+    let scale_factor = window.scale_factor().unwrap_or(1.0);
+    let (inner_width, inner_height) = window
+        .inner_size()
+        .map(|s| (s.width, s.height))
+        .unwrap_or((0, 0));
+    serde_json::json!({
+        "label": window.label(),
+        "title": title,
+        "is_visible": is_visible,
+        "inner_width": inner_width,
+        "inner_height": inner_height,
+        "scale_factor": scale_factor,
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run(profile: Option<&str>) {
+    run_with_options(profile, None);
+}
+
+pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
     let profile_cfg = ProfileConfig::resolve(profile);
     let _ = profile_cfg.ensure_dirs();
+    let _ = profile_cfg.stage_bundled_binaries();
     let profile_info = profile_cfg.to_runtime_info();
     let bus = CommandBus::new(profile_cfg);
+
+    let ui_e2e_path = ui_e2e_report
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(ref report_path) = ui_e2e_path {
+        let _ = std::fs::remove_file(report_path);
+    }
 
     let builder = create_specta_builder();
 
     #[cfg(debug_assertions)]
-    {
+    if ui_e2e_path.is_none() {
         let out_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src/bindings.ts");
         let _ = builder.export(Typescript::default(), out_path);
     }
 
-    let app = tauri::Builder::default()
+    let mut tauri_builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        .plugin(tauri_plugin_updater::Builder::new().build());
+
+    if ui_e2e_path.is_none() {
+        tauri_builder = tauri_builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             for arg in args {
                 if let Some((api_url, email, token)) = parse_deeplink_auth_url(&arg) {
                     let _ = app.emit(
@@ -527,13 +2088,20 @@ pub fn run(profile: Option<&str>) {
                 let _ = window.show();
                 let _ = window.set_focus();
             }
-        }))
+        }));
+    }
+
+    let ui_e2e_path_for_setup = ui_e2e_path.clone();
+
+    let app = tauri_builder
         .manage(AppState {
             bus,
             profile_info,
             preview: Mutex::new(BTreeMap::new()),
             watcher: StdMutex::new(None),
             daemon: StdMutex::new(None),
+            ui_e2e_report_path: ui_e2e_path,
+            native_window_meta: StdMutex::new(None),
         })
         .invoke_handler(builder.invoke_handler())
         .setup(move |app| {
@@ -551,6 +2119,104 @@ pub fn run(profile: Option<&str>) {
                     let _ = app_handle.emit("wpmmcc://bus-event", &evt);
                 }
             });
+
+            if let Some(report_path) = ui_e2e_path_for_setup {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let meta = capture_native_window_meta(&window);
+                    if let Ok(mut guard) = app.state::<AppState>().native_window_meta.lock() {
+                        *guard = Some(meta);
+                    }
+                }
+
+                // Hard 55s watchdog so automated native E2E never hangs
+                let watchdog_path = report_path.clone();
+                let watchdog_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(55)).await;
+                    if !watchdog_path.exists() {
+                        let meta = watchdog_app
+                            .state::<AppState>()
+                            .native_window_meta
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        let timeout_payload = serde_json::json!({
+                            "ok": false,
+                            "error": "native WKWebView E2E timeout (55s)"
+                        });
+                        let _ = write_ui_e2e_report(&watchdog_path, timeout_payload, meta.as_ref());
+                        watchdog_app.exit(1);
+                    }
+                });
+
+                // Native WKWebView E2E driver task
+                let driver_app = app.handle().clone();
+                let driver_path = report_path;
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    if let Some(window) = driver_app.get_webview_window("main") {
+                        let _ = window.show();
+                        let meta = capture_native_window_meta(&window);
+                        if let Ok(mut guard) =
+                            driver_app.state::<AppState>().native_window_meta.lock()
+                        {
+                            *guard = Some(meta);
+                        }
+                    }
+
+                    let _ = driver_app.emit(
+                        "wpmmcc://deeplink-auth",
+                        DeeplinkAuthPayload {
+                            api_url: "http://127.0.0.1:18999".to_string(),
+                            email: "native-e2e@example.com".to_string(),
+                            token: "wpt_native_e2e_tok".to_string(),
+                        },
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                    let _ = driver_app.emit(
+                        "wpmmcc://bus-event",
+                        BusEvent {
+                            event: "e2e.native.ping".to_string(),
+                            project_id: None,
+                            detail: "native-window-ok".to_string(),
+                        },
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+                    if let Some(window) = driver_app.get_webview_window("main") {
+                        let eval_script = build_native_ui_e2e_script();
+                        if let Err(err) = window.eval(&eval_script) {
+                            let meta = driver_app
+                                .state::<AppState>()
+                                .native_window_meta
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.clone());
+                            let _ = write_ui_e2e_report(
+                                &driver_path,
+                                serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("window.eval failed: {err}")
+                                }),
+                                meta.as_ref(),
+                            );
+                            driver_app.exit(1);
+                        }
+                    } else {
+                        let _ = write_ui_e2e_report(
+                            &driver_path,
+                            serde_json::json!({
+                                "ok": false,
+                                "error": "main WebviewWindow not found"
+                            }),
+                            None,
+                        );
+                        driver_app.exit(1);
+                    }
+                });
+            }
+
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -623,5 +2289,638 @@ mod tests {
         assert!(!endpoints.is_empty());
         assert!(endpoints[0].as_str().unwrap().starts_with("https://"));
         assert_eq!(cfg["bundle"]["createUpdaterArtifacts"], true);
+    }
+
+    #[test]
+    fn ui_bridge_rejects_non_loopback_addresses() {
+        assert!(is_loopback_listen_addr("127.0.0.1:18790"));
+        assert!(is_loopback_listen_addr("localhost:18790"));
+        assert!(is_loopback_listen_addr("127.0.0.1:0"));
+        assert!(!is_loopback_listen_addr("0.0.0.0:18790"));
+        assert!(!is_loopback_listen_addr("192.168.1.5:18790"));
+        assert!(!is_loopback_listen_addr("example.com:80"));
+        assert!(!is_loopback_listen_addr("localhost:notaport"));
+
+        assert_eq!(run_ui_bridge(Some("test-reject"), "0.0.0.0:18790"), 2);
+        assert_eq!(run_ui_bridge(Some("test-reject"), "192.168.1.5:18790"), 2);
+    }
+
+    #[test]
+    fn ui_bridge_html_injection_mime_types_and_traversal_guard() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wpmmcc-ui-bridge-dist-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp.join("assets")).unwrap();
+        std::fs::write(
+            tmp.join("index.html"),
+            "<!doctype html><html><head><title>App</title></head><body><div id=\"root\"></div></body></html>",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("assets/app.js"), "console.log('ok');").unwrap();
+        std::fs::write(tmp.join("vite.svg"), "<svg></svg>").unwrap();
+
+        let injected = render_bridge_index_html(Some(&tmp), "tok123");
+        assert!(injected.contains(
+            "<script>window.__WPMMCC_UI_BRIDGE__={\"token\":\"tok123\"};</script></head>"
+        ));
+
+        let fallback = render_bridge_index_html(None, "tok456");
+        assert!(fallback.contains("window.__WPMMCC_UI_BRIDGE__={\"token\":\"tok456\"}"));
+
+        assert_eq!(
+            content_type_for_path(Path::new("a.js")),
+            "application/javascript"
+        );
+        assert_eq!(content_type_for_path(Path::new("a.css")), "text/css");
+        assert_eq!(content_type_for_path(Path::new("a.svg")), "image/svg+xml");
+        assert_eq!(content_type_for_path(Path::new("a.png")), "image/png");
+        assert_eq!(
+            content_type_for_path(Path::new("a.json")),
+            "application/json"
+        );
+        assert_eq!(
+            content_type_for_path(Path::new("a.bin")),
+            "application/octet-stream"
+        );
+
+        let ok_js = serve_dist_file(Some(&tmp), "assets/app.js");
+        assert_eq!(ok_js.status(), StatusCode::OK);
+        assert_eq!(
+            ok_js.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/javascript"
+        );
+
+        let ok_svg = serve_dist_file(Some(&tmp), "vite.svg");
+        assert_eq!(ok_svg.status(), StatusCode::OK);
+        assert_eq!(
+            ok_svg.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/svg+xml"
+        );
+
+        let traversal = serve_dist_file(Some(&tmp), "assets/../../Cargo.toml");
+        assert_eq!(traversal.status(), StatusCode::FORBIDDEN);
+
+        let missing = serve_dist_file(Some(&tmp), "assets/missing.js");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    async fn raw_http_request(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body_bytes = body.unwrap_or("").as_bytes();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n");
+        if let Some(tok) = token {
+            req.push_str(&format!("X-Wpmmcc-Ui-Token: {tok}\r\n"));
+        }
+        if body.is_some() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        if !body_bytes.is_empty() {
+            stream.write_all(body_bytes).await.unwrap();
+        }
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), resp_body.to_string())
+    }
+
+    #[tokio::test]
+    async fn ui_bridge_router_serves_health_auth_dispatch_and_events() {
+        let profile_name = format!("ut-ui-bridge-{}", Uuid::new_v4().simple());
+        let profile_cfg = ProfileConfig::resolve(Some(&profile_name));
+        let _ = profile_cfg.ensure_dirs();
+        let profile_info = profile_cfg.to_runtime_info();
+        let bus = CommandBus::new(profile_cfg.clone());
+        let mut daemon_handle = bus.start_daemon().expect("start daemon");
+        let daemon_addr = daemon_handle.info().listen_addr.clone();
+
+        let recent_events = Arc::new(StdMutex::new(VecDeque::<BusEvent>::with_capacity(
+            UI_BRIDGE_MAX_EVENTS,
+        )));
+        let events_total = Arc::new(AtomicU64::new(0));
+        let mut rx = bus.subscribe();
+        let events_for_task = recent_events.clone();
+        let total_for_task = events_total.clone();
+        let sub_task = tokio::spawn(async move {
+            while let Ok(evt) = rx.recv().await {
+                if let Ok(mut guard) = events_for_task.lock() {
+                    if guard.len() >= UI_BRIDGE_MAX_EVENTS {
+                        guard.pop_front();
+                    }
+                    guard.push_back(evt);
+                }
+                total_for_task.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let tmp_dist = std::env::temp_dir().join(format!(
+            "wpmmcc-ui-bridge-e2e-dist-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp_dist.join("assets")).unwrap();
+        std::fs::write(
+            tmp_dist.join("index.html"),
+            "<!doctype html><html><head><title>BridgeTest</title></head><body>ok</body></html>",
+        )
+        .unwrap();
+        std::fs::write(tmp_dist.join("assets/main.css"), "body{margin:0}").unwrap();
+
+        let token = Uuid::new_v4().simple().to_string();
+        let state = Arc::new(UiBridgeState {
+            bus: bus.clone(),
+            profile_info: profile_info.clone(),
+            daemon_addr: Some(daemon_addr.clone()),
+            preview: Arc::new(Mutex::new(BTreeMap::new())),
+            recent_events: recent_events.clone(),
+            events_total: events_total.clone(),
+            session_token: token.clone(),
+            dist_dir: Some(tmp_dist.clone()),
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_ui_bridge_router(state)).await;
+        });
+
+        // 1. Health check (no auth required)
+        let (st, _, body) = raw_http_request(addr, "GET", "/api/ui/health", None, None).await;
+        assert_eq!(st, 200);
+        let health: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["service"], "wpmmcc-desktop-ui-bridge");
+        assert_eq!(health["profile"], profile_info.profile_name);
+        assert_eq!(health["daemon_addr"], daemon_addr);
+
+        // 2. Root HTML injects token and static asset returns CSS
+        let (st, head, body) = raw_http_request(addr, "GET", "/", None, None).await;
+        assert_eq!(st, 200);
+        assert!(head.to_ascii_lowercase().contains("text/html; charset=utf-8"));
+        assert!(body.contains(&format!("window.__WPMMCC_UI_BRIDGE__={{\"token\":\"{token}\"}}")));
+
+        let (st, head, body) = raw_http_request(addr, "GET", "/assets/main.css", None, None).await;
+        assert_eq!(st, 200);
+        assert!(head.to_ascii_lowercase().contains("text/css"));
+        assert_eq!(body, "body{margin:0}");
+
+        // 3. Auth guard rejects missing or wrong token
+        let (st, _, _) = raw_http_request(addr, "GET", "/api/ui/profile-info", None, None).await;
+        assert_eq!(st, 401);
+        let (st, _, _) =
+            raw_http_request(addr, "GET", "/api/ui/profile-info", Some("wrong"), None).await;
+        assert_eq!(st, 401);
+
+        // 4. Authenticated profile-info, hardware-doctor, dispatch, run-targets, workspace-services
+        let (st, _, body) =
+            raw_http_request(addr, "GET", "/api/ui/profile-info", Some(&token), None).await;
+        assert_eq!(st, 200);
+        let pinfo: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(pinfo["profile_name"], profile_info.profile_name);
+
+        let (st, _, body) =
+            raw_http_request(addr, "POST", "/api/ui/hardware-doctor", Some(&token), Some("{}")).await;
+        assert_eq!(st, 200);
+        let hw: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(hw["ok"], true);
+        assert!(hw["data"].is_object());
+
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/dispatch",
+            Some(&token),
+            Some(r#"{"project_dir":null,"request":{"command":"project_list"}}"#),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let disp: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(disp["ok"], true);
+
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/run-targets",
+            Some(&token),
+            Some(r#"{"project_dir":""}"#),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(body.trim(), "[]");
+
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/workspace-services",
+            Some(&token),
+            Some(r#"{"project_dir":""}"#),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(body.trim(), "[]");
+
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/preview/stop",
+            Some(&token),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let stop_info: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(stop_info["running"], false);
+
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/preview/telemetry",
+            Some(&token),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(body.trim(), "[]");
+
+        // 5. Daemon notify -> bus.subscribe() -> GET /api/ui/events
+        let sample_env = CommandEnvelope::success(
+            "board.upsert",
+            Some("proj_bridge".to_string()),
+            serde_json::json!({}),
+            vec![],
+            ResponseMeta::default(),
+        );
+        bus.notify_daemon_for_envelope(&sample_env).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let (st, _, body) =
+            raw_http_request(addr, "GET", "/api/ui/events", Some(&token), None).await;
+        assert_eq!(st, 200);
+        let evts: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(evts["ok"], true);
+        let arr = evts["events"].as_array().unwrap();
+        assert!(arr.iter().any(|e| e["event"] == "board.upsert.completed"));
+
+        server_task.abort();
+        sub_task.abort();
+        daemon_handle.shutdown();
+        bus.shutdown_managed_services().await;
+        let _ = std::fs::remove_dir_all(&tmp_dist);
+        let _ = std::fs::remove_dir_all(&profile_cfg.data_dir);
+    }
+
+    #[tokio::test]
+    async fn ui_bridge_l3_pending_approve_and_issue_ticket_end_to_end() {
+        let profile_name = format!("ut-ui-bridge-l3-{}", Uuid::new_v4().simple());
+        let profile_cfg = ProfileConfig::resolve(Some(&profile_name));
+        let _ = profile_cfg.ensure_dirs();
+        let profile_info = profile_cfg.to_runtime_info();
+        let bus = CommandBus::new(profile_cfg.clone());
+
+        let proj_dir = std::env::temp_dir().join(format!(
+            "wpmmcc-ui-bridge-l3-proj-{}",
+            Uuid::new_v4().simple()
+        ));
+        let init_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj_dir.to_string_lossy().to_string(),
+                    name: "L3 Bridge Test".to_string(),
+                    profile: wpmmcc_protocol::ProjectProfile::Web,
+                },
+            )
+            .await;
+        assert!(init_env.ok, "project init failed: {:?}", init_env.error);
+
+        let token = Uuid::new_v4().simple().to_string();
+        let state = Arc::new(UiBridgeState {
+            bus: bus.clone(),
+            profile_info,
+            daemon_addr: None,
+            preview: Arc::new(Mutex::new(BTreeMap::new())),
+            recent_events: Arc::new(StdMutex::new(VecDeque::new())),
+            events_total: Arc::new(AtomicU64::new(0)),
+            session_token: token.clone(),
+            dist_dir: None,
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_ui_bridge_router(state)).await;
+        });
+
+        // 1. All 3 L3 endpoints MUST reject missing or invalid X-Wpmmcc-Ui-Token with 401.
+        let (st, _, _) = raw_http_request(addr, "GET", "/api/ui/l3-pending", None, None).await;
+        assert_eq!(st, 401);
+        let (st, _, _) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/approve-l3-request",
+            Some("wrong-token"),
+            Some(r#"{"request_id":"l3req_fake"}"#),
+        )
+        .await;
+        assert_eq!(st, 401);
+        let (st, _, _) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/issue-l3-ticket",
+            None,
+            Some(r#"{"project_dir":null,"request":{"command":"cloud_logout"}}"#),
+        )
+        .await;
+        assert_eq!(st, 401);
+
+        // 2. Trigger a LocalCli L3 command without a ticket -> denied & queued as pending.
+        let cli_req = CommandRequest::SecretSet {
+            key: "UI_BRIDGE_SECRET_KEY".to_string(),
+            value: "top-secret-bridge-val".to_string(),
+            env_profile: "dev".to_string(),
+        };
+        let denied = bus
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: true,
+                    ui_nonce: None,
+                },
+                Some(&proj_dir),
+                cli_req.clone(),
+            )
+            .await;
+        assert!(!denied.ok);
+        assert_eq!(
+            denied.error.as_ref().unwrap().code,
+            wpmmcc_protocol::ErrorCode::AuthHumanApprovalRequired
+        );
+
+        // 3. GET /api/ui/l3-pending returns the queued request (with redacted secret value).
+        let (st, _, body) =
+            raw_http_request(addr, "GET", "/api/ui/l3-pending", Some(&token), None).await;
+        assert_eq!(st, 200);
+        let pending_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(pending_json["ok"], true);
+        let reqs = pending_json["requests"].as_array().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let request_id = reqs[0]["request_id"].as_str().unwrap().to_string();
+        assert!(request_id.starts_with("l3req_"));
+        assert_eq!(reqs[0]["command_id"], "secret.set");
+        assert!(
+            !reqs[0]["request_json"]
+                .as_str()
+                .unwrap()
+                .contains("top-secret-bridge-val")
+        );
+
+        // 4. POST /api/ui/approve-l3-request mints a single-use ticket and consumes queue entry.
+        let approve_body = serde_json::json!({
+            "request_id": request_id,
+            "ttl_secs": 60
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/approve-l3-request",
+            Some(&token),
+            Some(&approve_body),
+        )
+        .await;
+        assert_eq!(st, 200, "approve failed: {body}");
+        let approve_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(approve_json["ok"], true);
+        assert_eq!(approve_json["request_id"], request_id);
+        assert_eq!(approve_json["ttl_secs"], 60);
+        let approved_ticket = approve_json["ticket"].as_str().unwrap().to_string();
+        assert!(approved_ticket.contains('.'));
+
+        // Re-approving the already-consumed request_id must fail (404).
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/approve-l3-request",
+            Some(&token),
+            Some(&approve_body),
+        )
+        .await;
+        assert_eq!(st, 404);
+        let err_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(err_json["ok"], false);
+        assert!(err_json["error"]["code"].is_string());
+
+        // Pending queue is now empty.
+        let (st, _, body) =
+            raw_http_request(addr, "GET", "/api/ui/l3-pending", Some(&token), None).await;
+        assert_eq!(st, 200);
+        let empty_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(empty_json["requests"].as_array().unwrap().is_empty());
+
+        // 5. Redeem minted ticket via LocalCli: executes secret.set ONCE, then fails replay!
+        let redeemed = bus
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: Some(approved_ticket.clone()),
+                },
+                Some(&proj_dir),
+                cli_req.clone(),
+            )
+            .await;
+        assert!(
+            redeemed.ok,
+            "approved ticket must execute once: {:?}",
+            redeemed.error
+        );
+
+        let replayed = bus
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: Some(approved_ticket),
+                },
+                Some(&proj_dir),
+                cli_req,
+            )
+            .await;
+        assert!(!replayed.ok);
+        assert_eq!(
+            replayed.error.as_ref().unwrap().code,
+            wpmmcc_protocol::ErrorCode::AuthHumanApprovalRequired
+        );
+
+        // 6. POST /api/ui/issue-l3-ticket mints a direct HumanUi ticket for a specific command.
+        let direct_req = CommandRequest::SecretSet {
+            key: "UI_BRIDGE_DIRECT_KEY".to_string(),
+            value: "direct-secret-val".to_string(),
+            env_profile: "staging".to_string(),
+        };
+        let issue_body = serde_json::json!({
+            "project_dir": proj_dir.to_string_lossy().to_string(),
+            "request": direct_req,
+            "ttl_secs": 45
+        })
+        .to_string();
+        let (st, _, body) = raw_http_request(
+            addr,
+            "POST",
+            "/api/ui/issue-l3-ticket",
+            Some(&token),
+            Some(&issue_body),
+        )
+        .await;
+        assert_eq!(st, 200, "issue ticket failed: {body}");
+        let issue_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(issue_json["ok"], true);
+        assert_eq!(issue_json["ttl_secs"], 45);
+        let direct_ticket = issue_json["ticket"].as_str().unwrap().to_string();
+
+        let direct_once = bus
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: Some(direct_ticket.clone()),
+                },
+                Some(&proj_dir),
+                direct_req.clone(),
+            )
+            .await;
+        assert!(
+            direct_once.ok,
+            "direct issued ticket must execute once: {:?}",
+            direct_once.error
+        );
+
+        let direct_replay = bus
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: Some(direct_ticket),
+                },
+                Some(&proj_dir),
+                direct_req,
+            )
+            .await;
+        assert!(!direct_replay.ok);
+        assert_eq!(
+            direct_replay.error.as_ref().unwrap().code,
+            wpmmcc_protocol::ErrorCode::AuthHumanApprovalRequired
+        );
+
+        server_task.abort();
+        bus.shutdown_managed_services().await;
+        let _ = std::fs::remove_dir_all(&proj_dir);
+        let _ = std::fs::remove_dir_all(&profile_cfg.data_dir);
+    }
+
+    #[test]
+    fn write_ui_e2e_report_merges_native_window_and_creates_parents() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wpmmcc-ui-e2e-report-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        let report_path = tmp_dir.join("nested").join("report.json");
+        let meta = serde_json::json!({
+            "label": "main",
+            "title": "wpmmcc-dev",
+            "is_visible": true,
+            "inner_width": 1280,
+            "inner_height": 840,
+            "scale_factor": 2.0
+        });
+        let ok = write_ui_e2e_report(
+            &report_path,
+            serde_json::json!({ "ok": true, "tabs_verified": 7 }),
+            Some(&meta),
+        )
+        .expect("write report");
+        assert!(ok);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["tabs_verified"], 7);
+        assert_eq!(parsed["native_window"]["label"], "main");
+        assert_eq!(parsed["native_window"]["is_visible"], true);
+
+        let fail_ok = write_ui_e2e_report(
+            &report_path,
+            serde_json::json!({ "ok": false, "error": "boom" }),
+            None,
+        )
+        .expect("write fail report");
+        assert!(!fail_ok);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn loopback_updater_url_detection_works() {
+        let local_ip: tauri::Url = "http://127.0.0.1:18999/update.json".parse().unwrap();
+        let localhost: tauri::Url = "http://localhost:8080/update.json".parse().unwrap();
+        let ipv6: tauri::Url = "http://[::1]:8080/update.json".parse().unwrap();
+        let remote: tauri::Url = "https://releases.wpmmcc.dev/desktop/darwin/aarch64/0.1.0"
+            .parse()
+            .unwrap();
+        assert!(is_loopback_updater_url(&local_ip));
+        assert!(is_loopback_updater_url(&localhost));
+        assert!(is_loopback_updater_url(&ipv6));
+        assert!(!is_loopback_updater_url(&remote));
+    }
+
+    #[test]
+    fn native_ui_e2e_script_covers_ipc_and_all_7_tabs() {
+        for needle in [
+            "get_profile_info",
+            "run_hardware_doctor",
+            "check_desktop_update",
+            "finish_ui_e2e",
+            "概览与规范",
+            "任务看板",
+            "测试与预览",
+            "问题与 Agent",
+            "安全与模板",
+            "会员与协同",
+            "交付与镜像",
+            "issue_created_from_preview",
+            "l3_cancel_worked",
+            "checkpoint_restored",
+            "tarball_exported",
+            "registry_refreshed",
+            "project_reindexed",
+            "project_deleted_safe",
+        ] {
+            assert!(
+                NATIVE_UI_E2E_JS.contains(needle),
+                "NATIVE_UI_E2E_JS missing expected needle: {needle}"
+            );
+        }
+
+        let injected = build_native_ui_e2e_script_with_config(
+            Some("http://127.0.0.1:19999"),
+            Some("BASE64_PUBKEY"),
+        );
+        assert!(injected.starts_with("window.__WPMMCC_E2E_CONFIG__ = "));
+        assert!(injected.contains("http://127.0.0.1:19999"));
+        assert!(injected.contains("BASE64_PUBKEY"));
+        assert!(injected.contains("finish_ui_e2e"));
     }
 }

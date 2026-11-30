@@ -1,27 +1,47 @@
 import { useState } from "react";
-import { PackageCheck, Rocket, ShieldAlert, Wifi } from "lucide-react";
+import { PackageCheck, Rocket, ShieldAlert, ShieldCheck, Wifi } from "lucide-react";
+import { useI18n } from "../i18n";
 import {
   dispatch,
   type DeployTriggerReportDto,
   type MirrorRaceDto,
   type PreflightReportDto,
 } from "../services/bridge";
+import ConfirmL3Modal from "./ConfirmL3Modal";
+
+interface RegistryRefreshReportDto {
+  asset_kind: string;
+  version: string;
+  installed_path: string;
+  sha256: string;
+  verified_ed25519: boolean;
+}
 
 interface Props {
   projectDir: string;
 }
 
 export default function DeliveryTab({ projectDir }: Props) {
+  const { t } = useI18n();
   const [preflight, setPreflight] = useState<PreflightReportDto | null>(null);
   const [version, setVersion] = useState("1.0.0");
   const [bundleOutput, setBundleOutput] = useState<string | null>(null);
   const [mirrorResult, setMirrorResult] = useState<MirrorRaceDto | null>(null);
+  const [registryUrl, setRegistryUrl] = useState("");
+  const [registryPubkey, setRegistryPubkey] = useState("");
+  const [registryBusy, setRegistryBusy] = useState(false);
+  const [registryResult, setRegistryResult] = useState<RegistryRefreshReportDto | null>(null);
+  const [registryError, setRegistryError] = useState<string | null>(null);
   const [deployTarget, setDeployTarget] = useState("1panel");
   const [deployEndpoint, setDeployEndpoint] = useState("");
   const [deployToken, setDeployToken] = useState("");
   const [deployDryRun, setDeployDryRun] = useState(true);
   const [deployResult, setDeployResult] = useState<DeployTriggerReportDto | null>(null);
   const [deployError, setDeployError] = useState<string | null>(null);
+  const [confirmDeployOpen, setConfirmDeployOpen] = useState(false);
+  const [deployBusy, setDeployBusy] = useState(false);
+  const [confirmExportOpen, setConfirmExportOpen] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
 
   const handlePreflight = async () => {
     const res = await dispatch(projectDir, { command: "release_preflight" });
@@ -39,6 +59,47 @@ export default function DeliveryTab({ projectDir }: Props) {
     );
   };
 
+  const executeExportBundle = async () => {
+    setExportBusy(true);
+    try {
+      const res = await dispatch(projectDir, {
+        command: "release_export",
+        params: { version },
+      });
+      if (res.ok && res.data && typeof res.data === "object") {
+        const payload = res.data as Record<string, unknown>;
+        const archivePath =
+          (typeof payload.archive_path === "string" && payload.archive_path) ||
+          (typeof payload.output_path === "string" && payload.output_path) ||
+          (typeof payload.tarball_path === "string" && payload.tarball_path) ||
+          null;
+        const sha256 =
+          (typeof payload.sha256 === "string" && payload.sha256) ||
+          (typeof payload.archive_sha256 === "string" && payload.archive_sha256) ||
+          (typeof payload.manifest_sha256 === "string" && payload.manifest_sha256) ||
+          null;
+        const headerLines: string[] = [];
+        if (archivePath) {
+          headerLines.push(`归档路径: ${archivePath}`);
+        }
+        if (sha256) {
+          headerLines.push(`SHA256: ${sha256}`);
+        }
+        const jsonBody = JSON.stringify(res.data, null, 2);
+        setBundleOutput(
+          headerLines.length > 0 ? `${headerLines.join("\n")}\n\n${jsonBody}` : jsonBody
+        );
+      } else if (res.ok) {
+        setBundleOutput(JSON.stringify(res.data, null, 2));
+      } else {
+        setBundleOutput(`导出 .tar.gz 失败：${res.error?.message ?? "未知错误"}`);
+      }
+    } finally {
+      setExportBusy(false);
+      setConfirmExportOpen(false);
+    }
+  };
+
   const handleRaceMirrors = async () => {
     const res = await dispatch(null, {
       command: "mirror_race",
@@ -49,23 +110,66 @@ export default function DeliveryTab({ projectDir }: Props) {
     }
   };
 
-  const handleDeployTrigger = async () => {
+  const handleRegistryRefresh = async () => {
+    const url = registryUrl.trim();
+    const publicKeyB64 = registryPubkey.trim();
+    if (!url || !publicKeyB64) {
+      setRegistryResult(null);
+      setRegistryError("URL / local path and Ed25519 public key (Base64) are required.");
+      return;
+    }
+    setRegistryBusy(true);
+    setRegistryError(null);
+    try {
+      const res = await dispatch(null, {
+        command: "registry_refresh",
+        params: {
+          url,
+          public_key_b64: publicKeyB64,
+        },
+      });
+      if (res.ok && res.data && typeof res.data === "object") {
+        setRegistryResult(res.data as RegistryRefreshReportDto);
+      } else {
+        setRegistryResult(null);
+        setRegistryError(res.error?.message ?? "Track-B registry refresh failed");
+      }
+    } finally {
+      setRegistryBusy(false);
+    }
+  };
+
+  const executeDeployTrigger = async () => {
+    setDeployBusy(true);
     setDeployError(null);
-    const res = await dispatch(projectDir, {
-      command: "release_trigger",
-      params: {
-        target: deployTarget,
-        version,
-        endpoint: deployEndpoint.trim() || null,
-        token: deployToken.trim() || null,
-        dry_run: deployDryRun,
-      },
-    });
-    if (res.ok && res.data) {
-      setDeployResult(res.data as DeployTriggerReportDto);
+    try {
+      const res = await dispatch(projectDir, {
+        command: "release_trigger",
+        params: {
+          target: deployTarget,
+          version,
+          endpoint: deployEndpoint.trim() || null,
+          token: deployToken.trim() || null,
+          dry_run: deployDryRun,
+        },
+      });
+      if (res.ok && res.data) {
+        setDeployResult(res.data as DeployTriggerReportDto);
+      } else {
+        setDeployResult(null);
+        setDeployError(res.error?.message ?? "触发外部部署失败");
+      }
+    } finally {
+      setDeployBusy(false);
+      setConfirmDeployOpen(false);
+    }
+  };
+
+  const handleDeployTrigger = () => {
+    if (deployDryRun) {
+      void executeDeployTrigger();
     } else {
-      setDeployResult(null);
-      setDeployError(res.error?.message ?? "触发外部部署失败");
+      setConfirmDeployOpen(true);
     }
   };
 
@@ -78,7 +182,7 @@ export default function DeliveryTab({ projectDir }: Props) {
           <h2 className="text-base font-semibold">标准交付打包与 5 项安全门禁 (`delivery`)</h2>
         </div>
 
-        <div className="flex gap-2 text-xs">
+        <div className="flex flex-wrap gap-2 text-xs">
           <input
             value={version}
             onChange={(e) => setVersion(e.target.value)}
@@ -96,6 +200,13 @@ export default function DeliveryTab({ projectDir }: Props) {
             className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
           >
             生成标准交付包
+          </button>
+          <button
+            onClick={() => setConfirmExportOpen(true)}
+            disabled={exportBusy}
+            className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            导出交付包 .tar.gz (L3)
           </button>
         </div>
 
@@ -115,7 +226,10 @@ export default function DeliveryTab({ projectDir }: Props) {
         )}
 
         {bundleOutput && (
-          <pre className="max-h-56 overflow-auto rounded-xl bg-slate-900 p-3 font-mono text-[11px] text-slate-100">
+          <pre
+            data-testid="delivery-bundle-output"
+            className="max-h-56 overflow-auto rounded-xl bg-slate-900 p-3 font-mono text-[11px] text-slate-100"
+          >
             {bundleOutput}
           </pre>
         )}
@@ -156,6 +270,77 @@ export default function DeliveryTab({ projectDir }: Props) {
           <p className="text-xs text-slate-500">
             点击「立即测速择优」并发测试国内外候选源，2 秒内选出最快下载镜像。
           </p>
+        )}
+      </section>
+
+      {/* Track-B Signed Registry Hot-Update (Ed25519) */}
+      <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-5 w-5 text-emerald-600" />
+            <h2 className="text-base font-semibold">{t("registryRefreshTitle")}</h2>
+          </div>
+          <button
+            data-testid="registry-refresh-btn"
+            onClick={() => void handleRegistryRefresh()}
+            disabled={registryBusy}
+            className="rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+          >
+            {t("registryRefreshBtn")}
+          </button>
+        </div>
+
+        <p className="text-xs text-slate-500">{t("registryRefreshDesc")}</p>
+
+        <div className="grid grid-cols-1 gap-2 text-xs md:grid-cols-2">
+          <input
+            data-testid="registry-url-input"
+            value={registryUrl}
+            onChange={(e) => setRegistryUrl(e.target.value)}
+            placeholder={t("registryRefreshUrlPlaceholder")}
+            className="rounded-lg border border-slate-200 px-3 py-1.5 font-mono"
+          />
+          <input
+            data-testid="registry-pubkey-input"
+            value={registryPubkey}
+            onChange={(e) => setRegistryPubkey(e.target.value)}
+            placeholder={t("registryRefreshPubkeyPlaceholder")}
+            className="rounded-lg border border-slate-200 px-3 py-1.5 font-mono"
+          />
+        </div>
+
+        {(registryResult || registryError) && (
+          <div
+            data-testid="registry-refresh-result"
+            className={`rounded-xl p-3 text-xs ${
+              registryError
+                ? "border border-rose-200 bg-rose-50 text-rose-700"
+                : "border border-emerald-200 bg-emerald-50 text-emerald-950"
+            }`}
+          >
+            {registryError ? (
+              <div>{registryError}</div>
+            ) : (
+              registryResult && (
+                <div className="space-y-1 font-mono text-[11px]">
+                  <div className="font-sans text-xs font-semibold text-emerald-800">
+                    {t("registryRefreshSuccess")}
+                  </div>
+                  <div>
+                    asset_kind: <strong>{registryResult.asset_kind}</strong> · version:{" "}
+                    <strong>{registryResult.version}</strong> · verified_ed25519:{" "}
+                    <strong>{String(registryResult.verified_ed25519)}</strong>
+                  </div>
+                  <div className="break-all text-slate-700">sha256: {registryResult.sha256}</div>
+                  {registryResult.installed_path && (
+                    <div className="break-all text-slate-600">
+                      installed_path: {registryResult.installed_path}
+                    </div>
+                  )}
+                </div>
+              )
+            )}
+          </div>
         )}
       </section>
 
@@ -243,6 +428,27 @@ export default function DeliveryTab({ projectDir }: Props) {
           </div>
         )}
       </section>
+
+      <ConfirmL3Modal
+        open={confirmExportOpen}
+        title="确认导出交付包 .tar.gz (L3)"
+        description="本次操作属于 L3 人工授权导出，将打包当前版本交付包为 .tar.gz 归档并输出归档路径与 SHA256 校验值。"
+        targetSummary={`release_export · v${version} (${projectDir.trim() || "当前项目目录"})`}
+        busy={exportBusy}
+        onCancel={() => setConfirmExportOpen(false)}
+        onConfirm={() => void executeExportBundle()}
+      />
+
+      <ConfirmL3Modal
+        open={confirmDeployOpen}
+        title="确认真实触发外部生产部署 (L3)"
+        description="您已关闭 Dry-Run，本次操作将真实向外部运维平台或远程主机发起发布部署请求，请确认版本号与目标地址无误。"
+        targetSummary={`${deployTarget} v${version} -> ${deployEndpoint.trim() || "(未填写终点)"}`}
+        danger
+        busy={deployBusy}
+        onCancel={() => setConfirmDeployOpen(false)}
+        onConfirm={() => void executeDeployTrigger()}
+      />
     </div>
   );
 }

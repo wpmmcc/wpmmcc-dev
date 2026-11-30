@@ -1,20 +1,63 @@
-//! Production PostgreSQL dual-backend store (`0001_initial_postgres.sql`) using zero-OpenSSL `sqlx` (`tls-rustls-ring-webpki`).
+//! Production PostgreSQL dual-backend store (`0001_initial_postgres.sql` + `0002_beta1_beta2_admin_audit.sql` + `0003_official_templates_and_versions.sql` + `0004_order_entitlement_batches.sql` + `0005_currency_partial_refund_and_backfill.sql`)
+//! using zero-OpenSSL `sqlx` (`tls-rustls-ring-webpki`).
 
-use sqlx::PgPool;
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, Duration, Utc};
 use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use uuid::Uuid;
 
-use crate::CloudError;
+use crate::{
+    CloudError,
+    admin::{AdminAuditLogItem, AdminOverview, AdminTemplateItem, AdminUserItem},
+    auth::{AuthedUser, MeQuotaData, SessionInfo},
+    billing::{OrderRecord, RelayUsageItem, UserRelayBalance, compute_chained_membership_expiry},
+    collab::{PeerEntry, SharedProjectMemberItem},
+    db::{
+        MAX_ACTIVE_DEVICES_PER_USER, MAX_MEMBERS_PER_SHARED_PROJECT, MAX_PUBLISHED_TEMPLATES,
+        MAX_SHARED_PROJECTS_PER_USER, ONE_TB_BYTES, next_ledger_id,
+    },
+    templates::{
+        NewTemplateRecord, NewTemplateVersionRecord, TemplateCatalogItem, TemplateListFilters,
+        TemplateVersionTarget,
+    },
+};
 
 pub const PG_INIT_SQL: &str = include_str!("../migrations/0001_initial_postgres.sql");
+pub const PG_MIGRATION_0002: &str = include_str!("../migrations/0002_beta1_beta2_admin_audit.sql");
+pub const PG_MIGRATION_0003: &str =
+    include_str!("../migrations/0003_official_templates_and_versions.sql");
+pub const PG_MIGRATION_0004: &str =
+    include_str!("../migrations/0004_order_entitlement_batches.sql");
+pub const PG_MIGRATION_0005: &str =
+    include_str!("../migrations/0005_currency_partial_refund_and_backfill.sql");
+
+/// PostgreSQL transactional advisory lock SQL statements (ISS-17).
+pub const PG_LOCK_USER_PROJECTS_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 1001))";
+pub const PG_LOCK_PROJECT_MEMBERS_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 1002))";
+pub const PG_LOCK_USER_TEMPLATES_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 1003))";
+pub const PG_LOCK_USER_LEDGER_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 1004))";
 
 pub const EXPECTED_TABLES: &[&str] = &[
     "users",
     "sessions",
+    "email_verifications",
+    "password_resets",
+    "admin_audit_logs",
     "memberships",
+    "membership_grants",
+    "quota_topup_batches",
     "relay_quotas",
     "relay_usage_events",
     "billing_orders",
+    "billing_refund_events",
     "templates",
+    "template_versions",
     "template_grants",
     "template_invite_codes",
     "shared_projects",
@@ -47,13 +90,28 @@ impl PgMirrorStore {
         Ok(Self { pool, masked_url })
     }
 
-    /// Execute idempotent DDL statements from `0001_initial_postgres.sql`.
+    /// Execute idempotent DDL statements from `0001` through `0005` Postgres migrations.
     pub async fn init_schema(&self) -> Result<(), CloudError> {
-        let _ = parse_pg_migration_statements(PG_INIT_SQL);
         sqlx::raw_sql(PG_INIT_SQL)
             .execute(&self.pool)
             .await
-            .map_err(|e| CloudError::Internal(format!("执行 PostgreSQL DDL 失败: {e}")))?;
+            .map_err(|e| CloudError::Internal(format!("执行 PostgreSQL 0001 DDL 失败: {e}")))?;
+        sqlx::raw_sql(PG_MIGRATION_0002)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CloudError::Internal(format!("执行 PostgreSQL 0002 DDL 失败: {e}")))?;
+        sqlx::raw_sql(PG_MIGRATION_0003)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CloudError::Internal(format!("执行 PostgreSQL 0003 DDL 失败: {e}")))?;
+        sqlx::raw_sql(PG_MIGRATION_0004)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CloudError::Internal(format!("执行 PostgreSQL 0004 DDL 失败: {e}")))?;
+        sqlx::raw_sql(PG_MIGRATION_0005)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CloudError::Internal(format!("执行 PostgreSQL 0005 DDL 失败: {e}")))?;
         Ok(())
     }
 
@@ -73,6 +131,3263 @@ impl PgMirrorStore {
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
+
+    // =========================================================================
+    // Auth CRUD
+    // =========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn auth_register(
+        &self,
+        user_id: &str,
+        email: &str,
+        pw_hash: &str,
+        device_id: &str,
+        token: &str,
+        now_str: &str,
+        exp_str: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let existing: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(email)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("查询用户邮箱失败", e))?;
+        if existing.is_some() {
+            return Err(CloudError::Conflict("该邮箱已注册，请直接登录".to_string()));
+        }
+
+        sqlx::query(
+            "INSERT INTO users (id, email, password_hash, email_verified, status, role, created_at)
+             VALUES ($1, $2, $3, FALSE, 'active', 'user', $4::timestamptz)",
+        )
+        .bind(user_id)
+        .bind(email)
+        .bind(pw_hash)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_unique_or_internal("插入用户失败", "该邮箱已注册，请直接登录", e))?;
+
+        sqlx::query(
+            "INSERT INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at)
+             VALUES ($1, 0, 0, 0, $2::timestamptz)",
+        )
+        .bind(user_id)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("初始化用户中转配额失败", e))?;
+
+        sqlx::query(
+            "INSERT INTO sessions (token, user_id, device_id, created_at, expires_at)
+             VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz)",
+        )
+        .bind(token)
+        .bind(user_id)
+        .bind(device_id)
+        .bind(now_str)
+        .bind(exp_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("创建登录会话失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交注册事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn get_user_for_login(
+        &self,
+        email: &str,
+    ) -> Result<Option<(String, String, String)>, CloudError> {
+        let row = sqlx::query("SELECT id, password_hash, status FROM users WHERE email = $1")
+            .bind(email)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("查询登录用户失败", e))?;
+        match row {
+            Some(r) => Ok(Some((
+                r.try_get::<String, _>(0).map_err(map_row_err)?,
+                r.try_get::<String, _>(1).map_err(map_row_err)?,
+                r.try_get::<String, _>(2).map_err(map_row_err)?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn create_login_session(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        token: &str,
+        now_str: &str,
+        exp_str: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        sqlx::query(
+            "DELETE FROM sessions WHERE user_id = $1 AND (device_id = $2 OR expires_at <= NOW())",
+        )
+        .bind(user_id)
+        .bind(device_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("清理过期会话失败", e))?;
+
+        let active_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM sessions WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("统计活跃会话失败", e))?;
+
+        if active_count >= MAX_ACTIVE_DEVICES_PER_USER {
+            let excess = active_count - MAX_ACTIVE_DEVICES_PER_USER + 1;
+            sqlx::query(
+                "DELETE FROM sessions WHERE token IN (
+                    SELECT token FROM sessions WHERE user_id = $1 ORDER BY created_at ASC, token ASC LIMIT $2
+                )",
+            )
+            .bind(user_id)
+            .bind(excess)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("淘汰最旧设备会话失败", e))?;
+        }
+
+        sqlx::query(
+            "INSERT INTO sessions (token, user_id, device_id, created_at, expires_at)
+             VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz)",
+        )
+        .bind(token)
+        .bind(user_id)
+        .bind(device_id)
+        .bind(now_str)
+        .bind(exp_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入登录会话失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交登录事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn authenticate_session(&self, token: &str) -> Result<Option<AuthedUser>, CloudError> {
+        let row = sqlx::query(
+            "SELECT u.id, u.email, u.status, u.role, u.email_verified
+             FROM sessions s
+             JOIN users u ON u.id = s.user_id
+             WHERE s.token = $1 AND s.expires_at > NOW()",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("校验登录会话失败", e))?;
+
+        match row {
+            Some(r) => Ok(Some(AuthedUser {
+                user_id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+                email: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                status: r.try_get::<String, _>(2).map_err(map_row_err)?,
+                role: r.try_get::<String, _>(3).map_err(map_row_err)?,
+                email_verified: r.try_get::<bool, _>(4).map_err(map_row_err)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn get_me_quota_data(&self, user_id: &str) -> Result<MeQuotaData, CloudError> {
+        let is_paid_member = self.is_active_paid_member(user_id).await?;
+        let membership_expires_at: Option<String> = sqlx::query_scalar(
+            "SELECT to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM memberships WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询会员到期时间失败", e))?;
+
+        let quota_row = sqlx::query(
+            "SELECT included_remaining_bytes, topup_remaining_bytes, total_used_bytes
+             FROM relay_quotas WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询中转配额失败", e))?;
+
+        let (included_bytes, topup_bytes, used_bytes) = match quota_row {
+            Some(r) => (
+                r.try_get::<i64, _>(0).map_err(map_row_err)?,
+                r.try_get::<i64, _>(1).map_err(map_row_err)?,
+                r.try_get::<i64, _>(2).map_err(map_row_err)?,
+            ),
+            None => (0, 0, 0),
+        };
+
+        let published_templates_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM templates WHERE owner_user_id = $1 AND status != 'deleted'",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("统计发布模板数失败", e))?;
+
+        let shared_projects_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT shared_project_id)::BIGINT FROM shared_project_members WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("统计共享项目数失败", e))?;
+
+        Ok(MeQuotaData {
+            is_paid_member,
+            membership_expires_at,
+            included_bytes,
+            topup_bytes,
+            used_bytes,
+            published_templates_count,
+            shared_projects_count,
+        })
+    }
+
+    pub async fn create_email_verification(
+        &self,
+        token: &str,
+        user_id: &str,
+        email: &str,
+        now_str: &str,
+        exp_str: &str,
+    ) -> Result<(), CloudError> {
+        sqlx::query(
+            "INSERT INTO email_verifications (token, user_id, email, expires_at, verified_at, created_at)
+             VALUES ($1, $2, $3, $4::timestamptz, NULL, $5::timestamptz)",
+        )
+        .bind(token)
+        .bind(user_id)
+        .bind(email)
+        .bind(exp_str)
+        .bind(now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("创建邮箱验证令牌失败", e))?;
+        Ok(())
+    }
+
+    pub async fn verify_email_token(&self, token: &str) -> Result<String, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let row = sqlx::query(
+            "SELECT user_id, email, (expires_at > NOW()), (verified_at IS NOT NULL)
+             FROM email_verifications WHERE token = $1 FOR UPDATE",
+        )
+        .bind(token)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询邮箱验证令牌失败", e))?;
+
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("邮箱验证令牌无效".to_string()));
+        };
+        let user_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let email = r.try_get::<String, _>(1).map_err(map_row_err)?;
+        let not_expired = r.try_get::<bool, _>(2).map_err(map_row_err)?;
+        let already_used = r.try_get::<bool, _>(3).map_err(map_row_err)?;
+
+        if already_used {
+            return Err(CloudError::BadRequest("该邮箱验证令牌已使用".to_string()));
+        }
+        if !not_expired {
+            return Err(CloudError::BadRequest("邮箱验证令牌已过期".to_string()));
+        }
+
+        sqlx::query("UPDATE email_verifications SET verified_at = NOW() WHERE token = $1")
+            .bind(token)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("更新邮箱验证状态失败", e))?;
+
+        sqlx::query("UPDATE users SET email_verified = TRUE WHERE id = $1")
+            .bind(&user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("标记用户邮箱已验证失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交邮箱验证事务失败", e))?;
+        Ok(email)
+    }
+
+    pub async fn find_user_by_email(
+        &self,
+        email: &str,
+    ) -> Result<Option<(String, String)>, CloudError> {
+        let row = sqlx::query("SELECT id, status FROM users WHERE email = $1")
+            .bind(email)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("按邮箱查询用户失败", e))?;
+        match row {
+            Some(r) => Ok(Some((
+                r.try_get::<String, _>(0).map_err(map_row_err)?,
+                r.try_get::<String, _>(1).map_err(map_row_err)?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn create_password_reset(
+        &self,
+        token: &str,
+        user_id: &str,
+        now_str: &str,
+        exp_str: &str,
+    ) -> Result<(), CloudError> {
+        sqlx::query(
+            "INSERT INTO password_resets (token, user_id, expires_at, used_at, created_at)
+             VALUES ($1, $2, $3::timestamptz, NULL, $4::timestamptz)",
+        )
+        .bind(token)
+        .bind(user_id)
+        .bind(exp_str)
+        .bind(now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("创建密码重置令牌失败", e))?;
+        Ok(())
+    }
+
+    pub async fn confirm_password_reset(
+        &self,
+        token: &str,
+        new_hash: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let row = sqlx::query(
+            "SELECT user_id, (expires_at > NOW()), (used_at IS NOT NULL)
+             FROM password_resets WHERE token = $1 FOR UPDATE",
+        )
+        .bind(token)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询密码重置令牌失败", e))?;
+
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("密码重置令牌无效".to_string()));
+        };
+        let user_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let not_expired = r.try_get::<bool, _>(1).map_err(map_row_err)?;
+        let already_used = r.try_get::<bool, _>(2).map_err(map_row_err)?;
+
+        if already_used {
+            return Err(CloudError::BadRequest("该密码重置令牌已使用".to_string()));
+        }
+        if !not_expired {
+            return Err(CloudError::BadRequest("密码重置令牌已过期".to_string()));
+        }
+
+        sqlx::query("UPDATE password_resets SET used_at = NOW() WHERE token = $1")
+            .bind(token)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("更新密码重置令牌失败", e))?;
+
+        sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+            .bind(&user_id)
+            .bind(new_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("更新用户密码失败", e))?;
+
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            .bind(&user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("清理旧设备会话失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交密码重置事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn list_user_sessions(
+        &self,
+        user_id: &str,
+        current_token: &str,
+    ) -> Result<Vec<SessionInfo>, CloudError> {
+        let rows = sqlx::query(
+            "SELECT token, device_id,
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM sessions
+             WHERE user_id = $1 AND expires_at > NOW()
+             ORDER BY created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询设备会话列表失败", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let tok = r.try_get::<String, _>(0).map_err(map_row_err)?;
+            out.push(SessionInfo {
+                device_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                created_at: r.try_get::<String, _>(2).map_err(map_row_err)?,
+                expires_at: r.try_get::<String, _>(3).map_err(map_row_err)?,
+                is_current: tok == current_token,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn revoke_user_session(
+        &self,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<u64, CloudError> {
+        let res = sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND device_id = $2")
+            .bind(user_id)
+            .bind(device_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("吊销设备会话失败", e))?;
+        Ok(res.rows_affected())
+    }
+
+    // =========================================================================
+    // Billing CRUD
+    // =========================================================================
+
+    pub async fn is_active_paid_member(&self, user_id: &str) -> Result<bool, CloudError> {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM memberships
+                WHERE user_id = $1 AND status = 'active' AND expires_at > NOW()
+            )",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("校验会员有效期失败", e))?;
+        Ok(active)
+    }
+
+    async fn is_active_paid_member_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: &str,
+    ) -> Result<bool, CloudError> {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM memberships
+                WHERE user_id = $1 AND status = 'active' AND expires_at > NOW()
+            )",
+        )
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("事务内校验会员有效期失败", e))?;
+        Ok(active)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_billing_order(
+        &self,
+        order_id: &str,
+        user_id: &str,
+        sku: &str,
+        amount_cents: i64,
+        currency: &str,
+        provider: &str,
+        checkout_url: Option<&str>,
+        qr_code_url: Option<&str>,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        let amount_cents_i32 = i32::try_from(amount_cents)
+            .map_err(|_| CloudError::BadRequest("订单金额超出允许范围".to_string()))?;
+        sqlx::query(
+            "INSERT INTO billing_orders (order_id, user_id, sku, amount_cents, currency, refunded_amount_cents, status, provider, checkout_url, qr_code_url, created_at)
+             VALUES ($1, $2, $3, $4, $5, 0, 'pending', $6, $7, $8, $9::timestamptz)",
+        )
+        .bind(order_id)
+        .bind(user_id)
+        .bind(sku)
+        .bind(amount_cents_i32)
+        .bind(currency)
+        .bind(provider)
+        .bind(checkout_url)
+        .bind(qr_code_url)
+        .bind(now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("创建支付订单失败", e))?;
+        Ok(())
+    }
+
+    pub async fn list_user_orders(&self, user_id: &str) -> Result<Vec<OrderRecord>, CloudError> {
+        let rows = sqlx::query(
+            "SELECT order_id, user_id, sku, amount_cents::BIGINT, currency, refunded_amount_cents::BIGINT,
+                    status, provider, checkout_url, qr_code_url,
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(paid_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(refunded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    provider_trade_no, refund_request_id, refund_channel_status, refund_provider_id
+             FROM billing_orders
+             WHERE user_id = $1
+             ORDER BY created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询用户订单失败", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(OrderRecord {
+                order_id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+                user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                user_email: None,
+                sku: r.try_get::<String, _>(2).map_err(map_row_err)?,
+                amount_cents: r.try_get::<i64, _>(3).map_err(map_row_err)?,
+                currency: r.try_get::<String, _>(4).map_err(map_row_err)?,
+                refunded_amount_cents: r.try_get::<i64, _>(5).map_err(map_row_err)?,
+                status: r.try_get::<String, _>(6).map_err(map_row_err)?,
+                provider: r.try_get::<String, _>(7).map_err(map_row_err)?,
+                checkout_url: r.try_get::<Option<String>, _>(8).map_err(map_row_err)?,
+                qr_code_url: r.try_get::<Option<String>, _>(9).map_err(map_row_err)?,
+                created_at: r.try_get::<String, _>(10).map_err(map_row_err)?,
+                paid_at: r.try_get::<Option<String>, _>(11).map_err(map_row_err)?,
+                refunded_at: r.try_get::<Option<String>, _>(12).map_err(map_row_err)?,
+                provider_trade_no: r.try_get::<Option<String>, _>(13).map_err(map_row_err)?,
+                refund_request_id: r.try_get::<Option<String>, _>(14).map_err(map_row_err)?,
+                refund_channel_status: r.try_get::<Option<String>, _>(15).map_err(map_row_err)?,
+                refund_provider_id: r.try_get::<Option<String>, _>(16).map_err(map_row_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn get_order_by_id(&self, order_id: &str) -> Result<Option<OrderRecord>, CloudError> {
+        let row = sqlx::query(
+            "SELECT o.order_id, o.user_id, u.email, o.sku, o.amount_cents::BIGINT, o.currency, o.refunded_amount_cents::BIGINT,
+                    o.status, o.provider, o.checkout_url, o.qr_code_url,
+                    to_char(o.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(o.paid_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(o.refunded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    o.provider_trade_no, o.refund_request_id, o.refund_channel_status, o.refund_provider_id
+             FROM billing_orders o
+             JOIN users u ON u.id = o.user_id
+             WHERE o.order_id = $1",
+        )
+        .bind(order_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询订单详情失败", e))?;
+
+        match row {
+            Some(r) => Ok(Some(OrderRecord {
+                order_id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+                user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                user_email: Some(r.try_get::<String, _>(2).map_err(map_row_err)?),
+                sku: r.try_get::<String, _>(3).map_err(map_row_err)?,
+                amount_cents: r.try_get::<i64, _>(4).map_err(map_row_err)?,
+                currency: r.try_get::<String, _>(5).map_err(map_row_err)?,
+                refunded_amount_cents: r.try_get::<i64, _>(6).map_err(map_row_err)?,
+                status: r.try_get::<String, _>(7).map_err(map_row_err)?,
+                provider: r.try_get::<String, _>(8).map_err(map_row_err)?,
+                checkout_url: r.try_get::<Option<String>, _>(9).map_err(map_row_err)?,
+                qr_code_url: r.try_get::<Option<String>, _>(10).map_err(map_row_err)?,
+                created_at: r.try_get::<String, _>(11).map_err(map_row_err)?,
+                paid_at: r.try_get::<Option<String>, _>(12).map_err(map_row_err)?,
+                refunded_at: r.try_get::<Option<String>, _>(13).map_err(map_row_err)?,
+                provider_trade_no: r.try_get::<Option<String>, _>(14).map_err(map_row_err)?,
+                refund_request_id: r.try_get::<Option<String>, _>(15).map_err(map_row_err)?,
+                refund_channel_status: r.try_get::<Option<String>, _>(16).map_err(map_row_err)?,
+                refund_provider_id: r.try_get::<Option<String>, _>(17).map_err(map_row_err)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn find_order_id_by_provider_ref(
+        &self,
+        trade_no: Option<&str>,
+        refund_request_id: Option<&str>,
+        refund_provider_id: Option<&str>,
+    ) -> Result<Option<String>, CloudError> {
+        if let Some(tn) = trade_no.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(id) = sqlx::query_scalar::<_, String>(
+                "SELECT order_id FROM billing_orders WHERE provider_trade_no = $1 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(tn)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("按交易号查询订单失败", e))?
+        {
+            return Ok(Some(id));
+        }
+        if let Some(rr) = refund_request_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(id) = sqlx::query_scalar::<_, String>(
+                "SELECT order_id FROM billing_orders WHERE refund_request_id = $1 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(rr)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("按退款请求号查询订单失败", e))?
+        {
+            return Ok(Some(id));
+        }
+        if let Some(rp) = refund_provider_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(id) = sqlx::query_scalar::<_, String>(
+                "SELECT order_id FROM billing_orders WHERE refund_provider_id = $1 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(rp)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("按上游退款单号查询订单失败", e))?
+        {
+            return Ok(Some(id));
+        }
+        Ok(None)
+    }
+
+    async fn lock_user_ledger_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: &str,
+    ) -> Result<(), CloudError> {
+        let lock_key = format!("user_ledger:{user_id}");
+        sqlx::query(PG_LOCK_USER_LEDGER_SQL)
+            .bind(lock_key)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_pg_err("获取用户台账事务咨询锁失败", e))?;
+        Ok(())
+    }
+
+    async fn ensure_legacy_membership_backfilled_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), CloudError> {
+        let existing_grants: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM membership_grants WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("检查历史会员授权台账失败", e))?;
+        if existing_grants > 0 {
+            return Ok(());
+        }
+
+        let row = sqlx::query(
+            "SELECT status,
+                    to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM memberships WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("读取历史会员到期时间失败", e))?;
+        let Some(r) = row else {
+            return Ok(());
+        };
+        let status = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let exp_str = r.try_get::<String, _>(1).map_err(map_row_err)?;
+        if status != "active" {
+            return Ok(());
+        }
+        let Ok(exp_dt) = DateTime::parse_from_rfc3339(&exp_str).map(|d| d.with_timezone(&Utc))
+        else {
+            return Ok(());
+        };
+        if exp_dt <= now {
+            return Ok(());
+        }
+
+        let rem_days = (((exp_dt - now).num_seconds() + 86_399) / 86_400).max(1);
+        let rem_days_i32 = i32::try_from(rem_days).unwrap_or(i32::MAX);
+        let inc: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(included_remaining_bytes, 0)::BIGINT FROM relay_quotas WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("读取历史会员赠送中转配额失败", e))?
+        .unwrap_or(0)
+        .max(0);
+        let grant_id = format!("mgr_legacy_{user_id}");
+        let now_str = now.to_rfc3339();
+        sqlx::query(
+            "INSERT INTO membership_grants
+             (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at)
+             VALUES ($1, $2, NULL, $3, $4, $4, 'active', $5::timestamptz, NULL)
+             ON CONFLICT (grant_id) DO NOTHING",
+        )
+        .bind(&grant_id)
+        .bind(user_id)
+        .bind(rem_days_i32)
+        .bind(inc)
+        .bind(&now_str)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("回填历史会员授权批次失败", e))?;
+        Ok(())
+    }
+
+    async fn ensure_legacy_topup_backfilled_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        let existing_batches: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM quota_topup_batches WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("检查历史加购流量批次台账失败", e))?;
+        if existing_batches > 0 {
+            return Ok(());
+        }
+
+        let legacy_topup: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(topup_remaining_bytes, 0)::BIGINT FROM relay_quotas WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("读取历史加购流量余额失败", e))?
+        .unwrap_or(0);
+        if legacy_topup <= 0 {
+            return Ok(());
+        }
+
+        let batch_id = format!("bat_legacy_{user_id}");
+        sqlx::query(
+            "INSERT INTO quota_topup_batches
+             (batch_id, user_id, order_id, initial_bytes, remaining_bytes, consumed_bytes, status, created_at, revoked_at)
+             VALUES ($1, $2, NULL, $3, $3, 0, 'active', $4::timestamptz, NULL)
+             ON CONFLICT (batch_id) DO NOTHING",
+        )
+        .bind(&batch_id)
+        .bind(user_id)
+        .bind(legacy_topup)
+        .bind(now_str)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("回填历史加购流量批次失败", e))?;
+        Ok(())
+    }
+
+    async fn recompute_membership_from_grants_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<String>, CloudError> {
+        Self::ensure_legacy_membership_backfilled_tx(tx, user_id, now).await?;
+        let rows = sqlx::query(
+            "SELECT to_char(granted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    days::BIGINT,
+                    included_remaining_bytes
+             FROM membership_grants
+             WHERE user_id = $1 AND status = 'active'
+             ORDER BY granted_at ASC, grant_id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("读取有效会员授权批次失败", e))?;
+
+        let mut parsed = Vec::with_capacity(rows.len());
+        let mut active_included_sum: i64 = 0;
+        for r in rows {
+            let granted_str = r.try_get::<String, _>(0).map_err(map_row_err)?;
+            let days = r.try_get::<i64, _>(1).map_err(map_row_err)?;
+            let rem_bytes = r.try_get::<i64, _>(2).map_err(map_row_err)?;
+            let dt = DateTime::parse_from_rfc3339(&granted_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or(now);
+            parsed.push((dt, days));
+            active_included_sum = active_included_sum.saturating_add(rem_bytes.max(0));
+        }
+
+        if let Some(exp_dt) = compute_chained_membership_expiry(&parsed) {
+            let status = if exp_dt > now { "active" } else { "expired" };
+            let exp_str = exp_dt.to_rfc3339();
+            sqlx::query(
+                "INSERT INTO memberships (user_id, status, expires_at, updated_at)
+                 VALUES ($1, $2, $3::timestamptz, NOW())
+                 ON CONFLICT (user_id) DO UPDATE SET
+                   status = EXCLUDED.status,
+                   expires_at = EXCLUDED.expires_at,
+                   updated_at = NOW()",
+            )
+            .bind(user_id)
+            .bind(status)
+            .bind(&exp_str)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_pg_err("重算会员到期时间失败", e))?;
+
+            sqlx::query(
+                "INSERT INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at)
+                 VALUES ($1, $2, 0, 0, NOW())
+                 ON CONFLICT (user_id) DO UPDATE SET
+                   included_remaining_bytes = $2,
+                   updated_at = NOW()",
+            )
+            .bind(user_id)
+            .bind(active_included_sum)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_pg_err("同步会员赠送中转流量余额失败", e))?;
+            Ok(Some(exp_str))
+        } else {
+            sqlx::query(
+                "UPDATE memberships SET status = 'expired', expires_at = NOW(), updated_at = NOW() WHERE user_id = $1",
+            )
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_pg_err("回收无有效授权用户的会员状态失败", e))?;
+
+            sqlx::query(
+                "UPDATE relay_quotas SET included_remaining_bytes = 0, updated_at = NOW() WHERE user_id = $1",
+            )
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_pg_err("清零无有效授权用户的赠送中转流量失败", e))?;
+            Ok(None)
+        }
+    }
+
+    async fn recompute_topup_from_batches_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        user_id: &str,
+    ) -> Result<i64, CloudError> {
+        let now_str = Utc::now().to_rfc3339();
+        Self::ensure_legacy_topup_backfilled_tx(tx, user_id, &now_str).await?;
+        let active_topup: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(remaining_bytes), 0)::BIGINT
+             FROM quota_topup_batches
+             WHERE user_id = $1 AND status = 'active'",
+        )
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("聚合有效加购流量批次余额失败", e))?;
+
+        sqlx::query(
+            "INSERT INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at)
+             VALUES ($1, 0, $2, 0, NOW())
+             ON CONFLICT (user_id) DO UPDATE SET
+               topup_remaining_bytes = $2,
+               updated_at = NOW()",
+        )
+        .bind(user_id)
+        .bind(active_topup)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("同步加购流量包余额失败", e))?;
+        Ok(active_topup)
+    }
+
+    pub async fn apply_paid_order_settlement(&self, order_id: &str) -> Result<bool, CloudError> {
+        self.apply_paid_order_settlement_verified(order_id, None, None, None)
+            .await
+    }
+
+    pub async fn apply_paid_order_settlement_with_trade(
+        &self,
+        order_id: &str,
+        provider_trade_no: Option<&str>,
+    ) -> Result<bool, CloudError> {
+        self.apply_paid_order_settlement_verified(order_id, provider_trade_no, None, None)
+            .await
+    }
+
+    pub async fn apply_paid_order_settlement_verified(
+        &self,
+        order_id: &str,
+        provider_trade_no: Option<&str>,
+        expected_amount_cents: Option<i64>,
+        expected_currency: Option<&str>,
+    ) -> Result<bool, CloudError> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let clean_trade_no = provider_trade_no.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut tx = self.begin_tx().await?;
+        let row = sqlx::query(
+            "SELECT user_id, sku, status, amount_cents::BIGINT, currency
+             FROM billing_orders WHERE order_id = $1 FOR UPDATE",
+        )
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("锁定订单失败", e))?;
+
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("订单不存在".to_string()));
+        };
+        let user_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let sku = r.try_get::<String, _>(1).map_err(map_row_err)?;
+        let status = r.try_get::<String, _>(2).map_err(map_row_err)?;
+        let amount_cents = r.try_get::<i64, _>(3).map_err(map_row_err)?;
+        let currency = r.try_get::<String, _>(4).map_err(map_row_err)?;
+
+        if let Some(amt) = expected_amount_cents
+            && amt != amount_cents
+        {
+            return Err(CloudError::BadRequest(format!(
+                "回调实付金额与订单金额不匹配: 回调={amt}, 订单={amount_cents}"
+            )));
+        }
+        if let Some(cur) = expected_currency.map(str::trim).filter(|s| !s.is_empty())
+            && !cur.eq_ignore_ascii_case(&currency)
+        {
+            return Err(CloudError::BadRequest(format!(
+                "回调币种与订单币种不匹配: 回调={cur}, 订单={currency}"
+            )));
+        }
+
+        Self::lock_user_ledger_tx(&mut tx, &user_id).await?;
+
+        if status == "paid" {
+            if let Some(tn) = clean_trade_no {
+                sqlx::query(
+                    "UPDATE billing_orders
+                     SET provider_trade_no = COALESCE(provider_trade_no, $2)
+                     WHERE order_id = $1",
+                )
+                .bind(order_id)
+                .bind(tn)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("补写支付渠道交易号失败", e))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| map_pg_err("提交交易号补写事务失败", e))?;
+            }
+            return Ok(false);
+        }
+        if status == "refunded" || status == "refund_pending" {
+            return Err(CloudError::Conflict("已退款或退款中的订单不可重新核销".to_string()));
+        }
+
+        sqlx::query(
+            "UPDATE billing_orders
+             SET status = 'paid',
+                 paid_at = NOW(),
+                 provider_trade_no = COALESCE($2, provider_trade_no)
+             WHERE order_id = $1",
+        )
+        .bind(order_id)
+        .bind(clean_trade_no)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新订单已支付状态失败", e))?;
+
+        if sku == "membership_annual_15usd" {
+            Self::ensure_legacy_membership_backfilled_tx(&mut tx, &user_id, now).await?;
+            let grant_id = next_ledger_id("mgr");
+            sqlx::query(
+                "INSERT INTO membership_grants (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at)
+                 VALUES ($1, $2, $3, 365, $4, $4, 'active', $5::timestamptz, NULL)
+                 ON CONFLICT (order_id) DO NOTHING",
+            )
+            .bind(&grant_id)
+            .bind(&user_id)
+            .bind(order_id)
+            .bind(ONE_TB_BYTES)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("写入订单级会员授权批次失败", e))?;
+
+            Self::recompute_membership_from_grants_tx(&mut tx, &user_id, now).await?;
+        } else if sku == "relay_topup_1tb_3usd" {
+            Self::ensure_legacy_topup_backfilled_tx(&mut tx, &user_id, &now_str).await?;
+            let batch_id = next_ledger_id("bat");
+            sqlx::query(
+                "INSERT INTO quota_topup_batches (batch_id, user_id, order_id, initial_bytes, remaining_bytes, consumed_bytes, status, created_at, revoked_at)
+                 VALUES ($1, $2, $3, $4, $4, 0, 'active', $5::timestamptz, NULL)
+                 ON CONFLICT (order_id) DO NOTHING",
+            )
+            .bind(&batch_id)
+            .bind(&user_id)
+            .bind(order_id)
+            .bind(ONE_TB_BYTES)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("写入订单级加购流量批次失败", e))?;
+
+            Self::recompute_topup_from_batches_tx(&mut tx, &user_id).await?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交订单核销事务失败", e))?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_partial_or_full_refund(
+        &self,
+        order_id: &str,
+        refund_event_key: &str,
+        refund_amount_cents: Option<i64>,
+        is_cumulative: bool,
+        refund_request_id: Option<&str>,
+        refund_provider_id: Option<&str>,
+    ) -> Result<&'static str, CloudError> {
+        let clean_req_id = refund_request_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_prov_id = refund_provider_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut tx = self.begin_tx().await?;
+        let row = sqlx::query(
+            "SELECT amount_cents::BIGINT, refunded_amount_cents::BIGINT, status
+             FROM billing_orders WHERE order_id = $1 FOR UPDATE",
+        )
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("锁定退款订单失败", e))?;
+
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("订单不存在".to_string()));
+        };
+        let amount_cents = r.try_get::<i64, _>(0).map_err(map_row_err)?;
+        let refunded_amount_cents = r.try_get::<i64, _>(1).map_err(map_row_err)?;
+        let status = r.try_get::<String, _>(2).map_err(map_row_err)?;
+
+        if status == "refunded" {
+            return Ok("already_refunded");
+        }
+
+        let Some(amt) = refund_amount_cents else {
+            let refunded = Self::apply_order_refund_tx(
+                &mut tx,
+                order_id,
+                clean_req_id,
+                Some("succeeded"),
+                clean_prov_id,
+            )
+            .await?;
+            tx.commit()
+                .await
+                .map_err(|e| map_pg_err("提交全额退款事务失败", e))?;
+            return Ok(if refunded {
+                "refunded"
+            } else {
+                "already_refunded"
+            });
+        };
+
+        if amt <= 0 {
+            return Err(CloudError::BadRequest("退款金额必须大于 0".to_string()));
+        }
+
+        let res = sqlx::query(
+            "INSERT INTO billing_refund_events (refund_key, order_id, amount_cents, created_at)
+             VALUES ($1, $2, $3, NOW())
+             ON CONFLICT (refund_key) DO NOTHING",
+        )
+        .bind(refund_event_key)
+        .bind(order_id)
+        .bind(amt)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入退款事件去重记录失败", e))?;
+        if res.rows_affected() == 0 {
+            return Ok("duplicate_partial_refund");
+        }
+
+        let new_refunded = if is_cumulative {
+            refunded_amount_cents.max(amt)
+        } else {
+            refunded_amount_cents.saturating_add(amt)
+        };
+
+        if new_refunded < amount_cents {
+            sqlx::query(
+                "UPDATE billing_orders
+                 SET refunded_amount_cents = $2,
+                     refund_channel_status = 'partially_refunded',
+                     refund_request_id = COALESCE($3, refund_request_id),
+                     refund_provider_id = COALESCE($4, refund_provider_id)
+                 WHERE order_id = $1 AND status != 'refunded'",
+            )
+            .bind(order_id)
+            .bind(new_refunded)
+            .bind(clean_req_id)
+            .bind(clean_prov_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("更新部分退款进度失败", e))?;
+            tx.commit()
+                .await
+                .map_err(|e| map_pg_err("提交部分退款事务失败", e))?;
+            return Ok("partially_refunded");
+        }
+
+        sqlx::query(
+            "UPDATE billing_orders SET refunded_amount_cents = amount_cents WHERE order_id = $1",
+        )
+        .bind(order_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新累计全额退款金额失败", e))?;
+
+        let refunded = Self::apply_order_refund_tx(
+            &mut tx,
+            order_id,
+            clean_req_id,
+            Some("succeeded"),
+            clean_prov_id,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交累计全额退款事务失败", e))?;
+        Ok(if refunded {
+            "refunded"
+        } else {
+            "already_refunded"
+        })
+    }
+
+    pub async fn apply_order_refund(&self, order_id: &str) -> Result<bool, CloudError> {
+        self.apply_order_refund_with_channel(order_id, None, None, None)
+            .await
+    }
+
+    pub async fn apply_order_refund_with_channel(
+        &self,
+        order_id: &str,
+        refund_request_id: Option<&str>,
+        refund_channel_status: Option<&str>,
+        refund_provider_id: Option<&str>,
+    ) -> Result<bool, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let refunded = Self::apply_order_refund_tx(
+            &mut tx,
+            order_id,
+            refund_request_id,
+            refund_channel_status,
+            refund_provider_id,
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交退款事务失败", e))?;
+        Ok(refunded)
+    }
+
+    async fn apply_order_refund_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        order_id: &str,
+        refund_request_id: Option<&str>,
+        refund_channel_status: Option<&str>,
+        refund_provider_id: Option<&str>,
+    ) -> Result<bool, CloudError> {
+        let now = Utc::now();
+        let clean_req_id = refund_request_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_chan_status = refund_channel_status
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let clean_prov_id = refund_provider_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let row = sqlx::query(
+            "SELECT user_id, sku, status FROM billing_orders WHERE order_id = $1 FOR UPDATE",
+        )
+        .bind(order_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("锁定退款订单失败", e))?;
+
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("订单不存在".to_string()));
+        };
+        let user_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let sku = r.try_get::<String, _>(1).map_err(map_row_err)?;
+        let status = r.try_get::<String, _>(2).map_err(map_row_err)?;
+
+        Self::lock_user_ledger_tx(tx, &user_id).await?;
+
+        if status == "refunded" {
+            return Ok(false);
+        }
+
+        sqlx::query(
+            "UPDATE billing_orders
+             SET status = 'refunded',
+                 refunded_amount_cents = amount_cents,
+                 refunded_at = NOW(),
+                 refund_request_id = COALESCE($2, refund_request_id),
+                 refund_channel_status = COALESCE($3, refund_channel_status),
+                 refund_provider_id = COALESCE($4, refund_provider_id)
+             WHERE order_id = $1",
+        )
+        .bind(order_id)
+        .bind(clean_req_id)
+        .bind(clean_chan_status)
+        .bind(clean_prov_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("更新订单退款状态失败", e))?;
+
+        if status == "paid" || status == "refund_pending" {
+            if sku == "membership_annual_15usd" {
+                sqlx::query(
+                    "UPDATE membership_grants
+                     SET status = 'revoked', included_remaining_bytes = 0, revoked_at = NOW()
+                     WHERE order_id = $1 AND status = 'active'",
+                )
+                .bind(order_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| map_pg_err("回收指定订单会员授权失败", e))?;
+
+                let ledger_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*)::BIGINT FROM membership_grants WHERE user_id = $1",
+                )
+                .bind(&user_id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|e| map_pg_err("检查会员授权台账失败", e))?;
+
+                if ledger_count > 0 {
+                    Self::recompute_membership_from_grants_tx(tx, &user_id, now).await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE memberships SET status = 'expired', expires_at = NOW(), updated_at = NOW() WHERE user_id = $1",
+                    )
+                    .bind(&user_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|e| map_pg_err("收回会员权益失败", e))?;
+
+                    sqlx::query(
+                        "UPDATE relay_quotas SET included_remaining_bytes = 0, updated_at = NOW() WHERE user_id = $1",
+                    )
+                    .bind(&user_id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|e| map_pg_err("清零赠送流量配额失败", e))?;
+                }
+            } else if sku == "relay_topup_1tb_3usd" {
+                sqlx::query(
+                    "UPDATE quota_topup_batches
+                     SET status = 'revoked', remaining_bytes = 0, revoked_at = NOW()
+                     WHERE order_id = $1 AND status = 'active'",
+                )
+                .bind(order_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| map_pg_err("回收指定订单加购流量批次失败", e))?;
+
+                let batch_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*)::BIGINT FROM quota_topup_batches WHERE user_id = $1",
+                )
+                .bind(&user_id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|e| map_pg_err("检查加购流量批次台账失败", e))?;
+
+                if batch_count > 0 {
+                    Self::recompute_topup_from_batches_tx(tx, &user_id).await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE relay_quotas
+                         SET topup_remaining_bytes = GREATEST(0::BIGINT, topup_remaining_bytes - $2), updated_at = NOW()
+                         WHERE user_id = $1",
+                    )
+                    .bind(&user_id)
+                    .bind(ONE_TB_BYTES)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|e| map_pg_err("扣减已退款加购流量包失败", e))?;
+                }
+            }
+        }
+
+        Ok(true)
+    }
+
+    pub async fn ingest_relay_usage(
+        &self,
+        reports: &[RelayUsageItem],
+    ) -> Result<(u32, u32, BTreeMap<String, UserRelayBalance>), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let mut applied = 0u32;
+        let mut duplicates = 0u32;
+
+        // Acquire per-user ledger advisory locks in deterministic sorted order to prevent deadlocks.
+        let touched_users: BTreeSet<&str> = reports.iter().map(|r| r.user_id.as_str()).collect();
+        let unique_users: BTreeSet<&str> = reports
+            .iter()
+            .filter(|r| r.bytes > 0)
+            .map(|r| r.user_id.as_str())
+            .collect();
+        for uid in unique_users {
+            Self::lock_user_ledger_tx(&mut tx, uid).await?;
+        }
+
+        for rep in reports {
+            if rep.bytes <= 0 {
+                continue;
+            }
+            let res = sqlx::query(
+                "INSERT INTO relay_usage_events (event_id, user_id, shared_project_id, bytes, created_at)
+                 VALUES ($1, $2, $3, $4, NOW())
+                 ON CONFLICT (event_id) DO NOTHING",
+            )
+            .bind(&rep.event_id)
+            .bind(&rep.user_id)
+            .bind(&rep.shared_project_id)
+            .bind(rep.bytes)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("写入中转用量事件失败", e))?;
+
+            if res.rows_affected() == 0 {
+                duplicates = duplicates.saturating_add(1);
+                continue;
+            }
+
+            let quota_row = sqlx::query(
+                "SELECT included_remaining_bytes, topup_remaining_bytes
+                 FROM relay_quotas WHERE user_id = $1 FOR UPDATE",
+            )
+            .bind(&rep.user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("锁定用户中转配额失败", e))?;
+
+            let (inc, top) = match quota_row {
+                Some(r) => (
+                    r.try_get::<i64, _>(0).map_err(map_row_err)?,
+                    r.try_get::<i64, _>(1).map_err(map_row_err)?,
+                ),
+                None => (0, 0),
+            };
+
+            let grant_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::BIGINT FROM membership_grants WHERE user_id = $1",
+            )
+            .bind(&rep.user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("查询会员授权批次数量失败", e))?;
+
+            let (from_inc, new_inc) = if grant_count > 0 {
+                let g_rows = sqlx::query(
+                    "SELECT grant_id, included_remaining_bytes
+                     FROM membership_grants
+                     WHERE user_id = $1 AND status = 'active' AND included_remaining_bytes > 0
+                     ORDER BY granted_at ASC, grant_id ASC
+                     FOR UPDATE",
+                )
+                .bind(&rep.user_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("锁定有效会员赠送流量批次失败", e))?;
+
+                let mut rem = rep.bytes;
+                let mut deducted = 0i64;
+                for r in g_rows {
+                    if rem <= 0 {
+                        break;
+                    }
+                    let grant_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+                    let g_rem = r.try_get::<i64, _>(1).map_err(map_row_err)?;
+                    let take = rem.min(g_rem);
+                    sqlx::query(
+                        "UPDATE membership_grants
+                         SET included_remaining_bytes = included_remaining_bytes - $2
+                         WHERE grant_id = $1",
+                    )
+                    .bind(&grant_id)
+                    .bind(take)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_pg_err("FIFO 扣减会员赠送流量批次失败", e))?;
+                    rem -= take;
+                    deducted += take;
+                }
+                let updated_inc: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(SUM(included_remaining_bytes), 0)::BIGINT
+                     FROM membership_grants
+                     WHERE user_id = $1 AND status = 'active'",
+                )
+                .bind(&rep.user_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("汇总会员剩余赠送流量失败", e))?;
+                (deducted, updated_inc)
+            } else {
+                let take = rep.bytes.min(inc);
+                (take, inc.saturating_sub(take))
+            };
+
+            let overflow = rep.bytes.saturating_sub(from_inc);
+            let batch_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::BIGINT FROM quota_topup_batches WHERE user_id = $1",
+            )
+            .bind(&rep.user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("查询加购流量批次数量失败", e))?;
+
+            let new_top = if batch_count > 0 {
+                if overflow > 0 {
+                    let b_rows = sqlx::query(
+                        "SELECT batch_id, remaining_bytes
+                         FROM quota_topup_batches
+                         WHERE user_id = $1 AND status = 'active' AND remaining_bytes > 0
+                         ORDER BY created_at ASC, batch_id ASC
+                         FOR UPDATE",
+                    )
+                    .bind(&rep.user_id)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| map_pg_err("锁定有效加购流量批次失败", e))?;
+
+                    let mut rem = overflow;
+                    for r in b_rows {
+                        if rem <= 0 {
+                            break;
+                        }
+                        let batch_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+                        let b_rem = r.try_get::<i64, _>(1).map_err(map_row_err)?;
+                        let take = rem.min(b_rem);
+                        sqlx::query(
+                            "UPDATE quota_topup_batches
+                             SET remaining_bytes = remaining_bytes - $2,
+                                 consumed_bytes = consumed_bytes + $2
+                             WHERE batch_id = $1",
+                        )
+                        .bind(&batch_id)
+                        .bind(take)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| map_pg_err("FIFO 扣减加购流量批次失败", e))?;
+                        rem -= take;
+                    }
+                }
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COALESCE(SUM(remaining_bytes), 0)::BIGINT
+                     FROM quota_topup_batches
+                     WHERE user_id = $1 AND status = 'active'",
+                )
+                .bind(&rep.user_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("汇总加购流量包剩余字节失败", e))?
+            } else {
+                let from_top = overflow.min(top);
+                top.saturating_sub(from_top)
+            };
+
+            sqlx::query(
+                "INSERT INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at)
+                 VALUES ($1, 0, 0, $2, NOW())
+                 ON CONFLICT (user_id) DO UPDATE SET
+                   included_remaining_bytes = $3,
+                   topup_remaining_bytes = $4,
+                   total_used_bytes = relay_quotas.total_used_bytes + $2,
+                   updated_at = NOW()",
+            )
+            .bind(&rep.user_id)
+            .bind(rep.bytes)
+            .bind(new_inc)
+            .bind(new_top)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("扣减中转流量台账失败", e))?;
+
+            applied = applied.saturating_add(1);
+        }
+
+        let mut user_balances = BTreeMap::new();
+        for uid in touched_users {
+            let row = sqlx::query(
+                "SELECT included_remaining_bytes, topup_remaining_bytes, total_used_bytes
+                 FROM relay_quotas WHERE user_id = $1",
+            )
+            .bind(uid)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("读取中转用量同步余额失败", e))?;
+            let (inc, top, used) = match row {
+                Some(r) => (
+                    r.try_get::<i64, _>(0).map_err(map_row_err)?,
+                    r.try_get::<i64, _>(1).map_err(map_row_err)?,
+                    r.try_get::<i64, _>(2).map_err(map_row_err)?,
+                ),
+                None => (0, 0, 0),
+            };
+            user_balances.insert(
+                uid.to_string(),
+                UserRelayBalance {
+                    total_used_bytes: used.max(0) as u64,
+                    remaining_bytes: inc.max(0).saturating_add(top.max(0)) as u64,
+                },
+            );
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交中转用量扣减事务失败", e))?;
+        Ok((applied, duplicates, user_balances))
+    }
+
+    // =========================================================================
+    // Templates & ACL CRUD
+    // =========================================================================
+
+    pub async fn list_templates(
+        &self,
+        user_id: Option<&str>,
+        filters: &TemplateListFilters,
+    ) -> Result<Vec<TemplateCatalogItem>, CloudError> {
+        let rows = sqlx::query(
+            "SELECT t.id, t.owner_user_id, t.slug, t.name, t.profile, t.visibility,
+                    t.latest_version, t.status, t.description,
+                    to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    t.is_official, t.category, t.tags_json, t.license, t.upstream_url
+             FROM templates t
+             WHERE t.status = 'active'
+               AND (
+                 t.visibility = 'free_public'
+                 OR ($1::text IS NOT NULL AND (
+                      t.owner_user_id = $1
+                      OR EXISTS (
+                          SELECT 1 FROM template_grants g
+                          WHERE g.template_id = t.id AND g.grantee_user_id = $1 AND g.revoked_at IS NULL
+                      )
+                 ))
+               )
+               AND ($2::text IS NULL OR t.profile = $2)
+               AND ($3::text IS NULL OR t.category = $3)
+               AND ($4::boolean IS NULL OR t.is_official = $4)
+               AND ($5::text IS NULL OR t.visibility = $5)
+               AND ($6::text IS NULL OR (
+                    t.name ILIKE $6 ESCAPE '\\'
+                    OR t.slug ILIKE $6 ESCAPE '\\'
+                    OR t.description ILIKE $6 ESCAPE '\\'
+                    OR t.tags_json ILIKE $6 ESCAPE '\\'
+               ))
+             ORDER BY t.is_official DESC, t.created_at DESC",
+        )
+        .bind(user_id)
+        .bind(filters.profile.as_deref())
+        .bind(filters.category.as_deref())
+        .bind(filters.is_official)
+        .bind(filters.visibility.as_deref())
+        .bind(filters.q_like.as_deref())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询模板目录失败", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let tags_json = r.try_get::<String, _>(12).map_err(map_row_err)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            out.push(TemplateCatalogItem {
+                id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+                owner_user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                slug: r.try_get::<String, _>(2).map_err(map_row_err)?,
+                name: r.try_get::<String, _>(3).map_err(map_row_err)?,
+                profile: r.try_get::<String, _>(4).map_err(map_row_err)?,
+                visibility: r.try_get::<String, _>(5).map_err(map_row_err)?,
+                latest_version: r.try_get::<String, _>(6).map_err(map_row_err)?,
+                status: r.try_get::<String, _>(7).map_err(map_row_err)?,
+                description: r.try_get::<String, _>(8).map_err(map_row_err)?,
+                created_at: r.try_get::<String, _>(9).map_err(map_row_err)?,
+                is_official: r.try_get::<bool, _>(10).map_err(map_row_err)?,
+                category: r.try_get::<String, _>(11).map_err(map_row_err)?,
+                tags,
+                license: r.try_get::<String, _>(13).map_err(map_row_err)?,
+                upstream_url: r.try_get::<String, _>(14).map_err(map_row_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn check_can_publish_template(&self, user_id: &str) -> Result<(), CloudError> {
+        if !self.is_active_paid_member(user_id).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "仅限 $15/年 有效付费会员发布云端模板".to_string(),
+            ));
+        }
+        let cur_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM templates WHERE owner_user_id = $1 AND status != 'deleted'",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("统计用户已发布模板数失败", e))?;
+        if cur_count >= MAX_PUBLISHED_TEMPLATES {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "已达到每个付费会员最多发布 {MAX_PUBLISHED_TEMPLATES} 个模板上限"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn insert_template(&self, rec: &NewTemplateRecord<'_>) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        if !rec.is_official {
+            let lock_key = format!("user_templates:{}", rec.owner_user_id);
+            sqlx::query(PG_LOCK_USER_TEMPLATES_SQL)
+                .bind(lock_key)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("获取用户模板配额事务咨询锁失败", e))?;
+
+            if !Self::is_active_paid_member_tx(&mut tx, rec.owner_user_id).await? {
+                return Err(CloudError::ForbiddenQuota(
+                    "仅限 $15/年 有效付费会员发布云端模板".to_string(),
+                ));
+            }
+            let cur_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::BIGINT FROM templates WHERE owner_user_id = $1 AND status != 'deleted'",
+            )
+            .bind(rec.owner_user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("事务内统计用户已发布模板数失败", e))?;
+            if cur_count >= MAX_PUBLISHED_TEMPLATES {
+                return Err(CloudError::ForbiddenQuota(format!(
+                    "已达到每个付费会员最多发布 {MAX_PUBLISHED_TEMPLATES} 个模板上限"
+                )));
+            }
+        }
+        sqlx::query(
+            "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, category, tags_json, license, upstream_url, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '', $14, $15, $16, $17, $18, $19::timestamptz)",
+        )
+        .bind(rec.tpl_id)
+        .bind(rec.owner_user_id)
+        .bind(rec.slug)
+        .bind(rec.name)
+        .bind(rec.profile)
+        .bind(rec.visibility)
+        .bind(rec.version)
+        .bind(rec.status)
+        .bind(rec.file_path)
+        .bind(rec.package_sha256)
+        .bind(rec.description)
+        .bind(rec.review_status)
+        .bind(rec.security_scan_json)
+        .bind(rec.is_official)
+        .bind(rec.category)
+        .bind(rec.tags_json)
+        .bind(rec.license)
+        .bind(rec.upstream_url)
+        .bind(rec.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            map_pg_unique_or_internal(
+                "保存云端模板记录失败",
+                &format!("同一账号下模板 slug `{}` 已存在", rec.slug),
+                e,
+            )
+        })?;
+
+        sqlx::query(
+            "INSERT INTO template_versions (id, template_id, version, file_path, package_sha256, changelog, created_at)
+             VALUES ($1, $2, $3, $4, $5, '', $6::timestamptz)",
+        )
+        .bind(rec.version_id)
+        .bind(rec.tpl_id)
+        .bind(rec.version)
+        .bind(rec.file_path)
+        .bind(rec.package_sha256)
+        .bind(rec.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入模板初始版本记录失败", e))?;
+
+        if let Some(actor) = rec.admin_actor {
+            Self::insert_audit_log_tx(
+                &mut tx,
+                actor,
+                "template.official_publish",
+                rec.tpl_id,
+                &serde_json::json!({
+                    "slug": rec.slug,
+                    "profile": rec.profile,
+                    "version": rec.version,
+                    "category": rec.category,
+                    "license": rec.license,
+                    "upstream_url": rec.upstream_url,
+                    "package_sha256": rec.package_sha256
+                }),
+            )
+            .await?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交保存模板事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn get_template_for_version_publish(
+        &self,
+        tpl_id: &str,
+    ) -> Result<Option<TemplateVersionTarget>, CloudError> {
+        let row = sqlx::query(
+            "SELECT id, owner_user_id, profile, visibility, is_official, category, tags_json, latest_version, status
+             FROM templates
+             WHERE id = $1 AND status != 'deleted'",
+        )
+        .bind(tpl_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询模板版本发布目标失败", e))?;
+
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let tags_json = r.try_get::<String, _>(6).map_err(map_row_err)?;
+        let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        Ok(Some(TemplateVersionTarget {
+            id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+            owner_user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
+            profile: r.try_get::<String, _>(2).map_err(map_row_err)?,
+            visibility: r.try_get::<String, _>(3).map_err(map_row_err)?,
+            is_official: r.try_get::<bool, _>(4).map_err(map_row_err)?,
+            category: r.try_get::<String, _>(5).map_err(map_row_err)?,
+            tags,
+            latest_version: r.try_get::<String, _>(7).map_err(map_row_err)?,
+            status: r.try_get::<String, _>(8).map_err(map_row_err)?,
+        }))
+    }
+
+    pub async fn template_version_exists(
+        &self,
+        tpl_id: &str,
+        version: &str,
+    ) -> Result<bool, CloudError> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM template_versions WHERE template_id = $1 AND version = $2)",
+        )
+        .bind(tpl_id)
+        .bind(version)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("校验模板版本号唯一性失败", e))?;
+        Ok(exists)
+    }
+
+    pub async fn publish_template_version(
+        &self,
+        rec: &NewTemplateVersionRecord<'_>,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let cur_status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM templates WHERE id = $1 AND status != 'deleted' FOR UPDATE",
+        )
+        .bind(rec.tpl_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("锁定目标模板状态失败", e))?;
+        let Some(cur_status) = cur_status else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        if rec.admin_actor.is_none() && matches!(cur_status.as_str(), "suspended" | "banned") {
+            return Err(CloudError::ForbiddenQuota(
+                "该模板已被平台管理员下架封禁，作者无法通过发布新版本自行恢复，请联系管理员申诉解封。"
+                    .to_string(),
+            ));
+        }
+
+        sqlx::query(
+            "INSERT INTO template_versions (id, template_id, version, file_path, package_sha256, changelog, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz)",
+        )
+        .bind(rec.version_id)
+        .bind(rec.tpl_id)
+        .bind(rec.version)
+        .bind(rec.file_path)
+        .bind(rec.package_sha256)
+        .bind(rec.changelog)
+        .bind(rec.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            map_pg_unique_or_internal(
+                "写入模板新版本记录失败",
+                &format!("模板版本 `{}` 已存在", rec.version),
+                e,
+            )
+        })?;
+
+        let is_admin_update = rec.admin_actor.is_some();
+        let res = sqlx::query(
+            "UPDATE templates
+             SET latest_version = $2,
+                 file_path = $3,
+                 package_sha256 = $4,
+                 security_scan_json = $5,
+                 status = CASE WHEN $8 THEN $6 WHEN status IN ('suspended', 'banned') THEN status ELSE $6 END,
+                 review_status = $7,
+                 rejection_reason = ''
+             WHERE id = $1 AND ($8 OR status NOT IN ('suspended', 'banned'))",
+        )
+        .bind(rec.tpl_id)
+        .bind(rec.version)
+        .bind(rec.file_path)
+        .bind(rec.package_sha256)
+        .bind(rec.security_scan_json)
+        .bind(rec.status)
+        .bind(rec.review_status)
+        .bind(is_admin_update)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新模板最新版本信息失败", e))?;
+
+        if res.rows_affected() == 0 {
+            return Err(CloudError::ForbiddenQuota(
+                "该模板已被平台管理员下架封禁，无法发布新版本".to_string(),
+            ));
+        }
+
+        if let Some(actor) = rec.admin_actor {
+            Self::insert_audit_log_tx(
+                &mut tx,
+                actor,
+                "template.official_version",
+                rec.tpl_id,
+                &serde_json::json!({
+                    "version": rec.version,
+                    "changelog": rec.changelog,
+                    "package_sha256": rec.package_sha256
+                }),
+            )
+            .await?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交发布模板新版本事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn grant_csv(
+        &self,
+        tpl_id: &str,
+        owner_id: &str,
+        csv_text: &str,
+    ) -> Result<(u32, u32, u32), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
+
+        let mut granted_count = 0u32;
+        let mut skipped_unregistered = 0u32;
+        let mut skipped_unpaid = 0u32;
+
+        for raw_line in csv_text.lines() {
+            let token = raw_line
+                .split([',', ';'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"');
+            if token.is_empty()
+                || token.eq_ignore_ascii_case("email")
+                || token.eq_ignore_ascii_case("user_id")
+            {
+                continue;
+            }
+            let target_uid: Option<String> = if token.contains('@') {
+                sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+                    .bind(token.to_ascii_lowercase())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| map_pg_err("按邮箱查找被授权用户失败", e))?
+            } else {
+                sqlx::query_scalar("SELECT id FROM users WHERE id = $1")
+                    .bind(token)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| map_pg_err("按 ID 查找被授权用户失败", e))?
+            };
+
+            let Some(uid) = target_uid else {
+                skipped_unregistered = skipped_unregistered.saturating_add(1);
+                continue;
+            };
+            if !Self::is_active_paid_member_tx(&mut tx, &uid).await? {
+                skipped_unpaid = skipped_unpaid.saturating_add(1);
+                continue;
+            }
+
+            sqlx::query(
+                "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
+                 VALUES ($1, $2, 'csv_batch', NOW(), NULL)
+                 ON CONFLICT (template_id, grantee_user_id) DO UPDATE SET
+                   grant_source = 'csv_batch',
+                   granted_at = NOW(),
+                   revoked_at = NULL",
+            )
+            .bind(tpl_id)
+            .bind(&uid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("写入模板 CSV 授权失败", e))?;
+            granted_count = granted_count.saturating_add(1);
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交模板批量授权事务失败", e))?;
+        Ok((granted_count, skipped_unregistered, skipped_unpaid))
+    }
+
+    pub async fn create_invite_code(
+        &self,
+        tpl_id: &str,
+        owner_id: &str,
+        code_hash: &str,
+        max_uses: i64,
+        now_str: &str,
+        exp_str: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
+
+        let max_uses_i32 = i32::try_from(max_uses).unwrap_or(i32::MAX);
+        sqlx::query(
+            "INSERT INTO template_invite_codes (code_hash, template_id, max_uses, used_count, expires_at, created_at)
+             VALUES ($1, $2, $3, 0, $4::timestamptz, $5::timestamptz)",
+        )
+        .bind(code_hash)
+        .bind(tpl_id)
+        .bind(max_uses_i32)
+        .bind(exp_str)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("创建模板邀请兑换码失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交创建邀请码事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn redeem_invite_code(
+        &self,
+        user_id: &str,
+        code_hash: &str,
+    ) -> Result<String, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "使用受邀兑换码领取指定模板权限前，请先开通 $15/年 付费会员".to_string(),
+            ));
+        }
+
+        let row = sqlx::query(
+            "SELECT template_id, max_uses::BIGINT, used_count::BIGINT,
+                    (expires_at IS NOT NULL AND expires_at < NOW())
+             FROM template_invite_codes WHERE code_hash = $1 FOR UPDATE",
+        )
+        .bind(code_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询模板兑换码失败", e))?;
+
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("兑换码无效".to_string()));
+        };
+        let tpl_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let max_uses = r.try_get::<i64, _>(1).map_err(map_row_err)?;
+        let used_count = r.try_get::<i64, _>(2).map_err(map_row_err)?;
+        let expired = r.try_get::<bool, _>(3).map_err(map_row_err)?;
+
+        if expired {
+            return Err(CloudError::BadRequest("兑换码已过期".to_string()));
+        }
+        if used_count >= max_uses {
+            return Err(CloudError::ForbiddenQuota("兑换码领取人数已满".to_string()));
+        }
+
+        sqlx::query(
+            "UPDATE template_invite_codes SET used_count = used_count + 1 WHERE code_hash = $1",
+        )
+        .bind(code_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("递增兑换码使用次数失败", e))?;
+
+        sqlx::query(
+            "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
+             VALUES ($1, $2, 'invite_code', NOW(), NULL)
+             ON CONFLICT (template_id, grantee_user_id) DO UPDATE SET
+               grant_source = 'invite_code',
+               granted_at = NOW(),
+               revoked_at = NULL",
+        )
+        .bind(&tpl_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入兑换码授权失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交兑换码事务失败", e))?;
+        Ok(tpl_id)
+    }
+
+    pub async fn grant_webhook(&self, tpl_id: &str, target: &str) -> Result<String, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let tpl_exists: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM templates WHERE id = $1 AND status != 'deleted'",
+        )
+        .bind(tpl_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("校验 Webhook 授权模板是否存在失败", e))?;
+        if tpl_exists.is_none() {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        }
+
+        let uid: Option<String> =
+            sqlx::query_scalar("SELECT id FROM users WHERE email = $1 OR id = $2")
+                .bind(target.to_ascii_lowercase())
+                .bind(target)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("查找 Webhook 被授权用户失败", e))?;
+        let Some(uid) = uid else {
+            return Err(CloudError::NotFound("目标用户未注册".to_string()));
+        };
+
+        if !Self::is_active_paid_member_tx(&mut tx, &uid).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "被授权用户须为有效付费会员".to_string(),
+            ));
+        }
+
+        sqlx::query(
+            "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
+             VALUES ($1, $2, 'webhook', NOW(), NULL)
+             ON CONFLICT (template_id, grantee_user_id) DO UPDATE SET
+               grant_source = 'webhook',
+               granted_at = NOW(),
+               revoked_at = NULL",
+        )
+        .bind(tpl_id)
+        .bind(&uid)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入 Webhook 模板授权失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 Webhook 授权事务失败", e))?;
+        Ok(uid)
+    }
+
+    pub async fn acquire_template(
+        &self,
+        tpl_id: &str,
+        user_id: Option<&str>,
+    ) -> Result<(String, String, String), CloudError> {
+        let row = sqlx::query(
+            "SELECT owner_user_id, visibility, latest_version, status, package_sha256, file_path
+             FROM templates WHERE id = $1",
+        )
+        .bind(tpl_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询模板信息失败", e))?;
+
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        let owner_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let visibility = r.try_get::<String, _>(1).map_err(map_row_err)?;
+        let version = r.try_get::<String, _>(2).map_err(map_row_err)?;
+        let status = r.try_get::<String, _>(3).map_err(map_row_err)?;
+        let pkg_sha = r.try_get::<String, _>(4).map_err(map_row_err)?;
+        let file_path = r.try_get::<String, _>(5).map_err(map_row_err)?;
+
+        if status != "active" {
+            return Err(CloudError::ForbiddenQuota(
+                "该模板已被平台下架或处于待审核状态".to_string(),
+            ));
+        }
+
+        if visibility != "free_public" {
+            let uid = user_id.ok_or_else(|| {
+                CloudError::Unauthorized("付费/指定用户模板需登录后验证会员及授权资格".to_string())
+            })?;
+            if !self.is_active_paid_member(uid).await? {
+                return Err(CloudError::ForbiddenQuota(
+                    "仅限有效付费会员获取该指定模板".to_string(),
+                ));
+            }
+            if owner_id != uid {
+                let granted: Option<i32> = sqlx::query_scalar(
+                    "SELECT 1 FROM template_grants WHERE template_id = $1 AND grantee_user_id = $2 AND revoked_at IS NULL",
+                )
+                .bind(tpl_id)
+                .bind(uid)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| map_pg_err("校验模板授权记录失败", e))?;
+                if granted.is_none() {
+                    return Err(CloudError::ForbiddenQuota(
+                        "当前账号未获得该指定模板授权".to_string(),
+                    ));
+                }
+            }
+        }
+
+        Ok((version, pkg_sha, file_path))
+    }
+
+    pub async fn get_template_download_info(
+        &self,
+        tpl_id: &str,
+        version: &str,
+    ) -> Result<(String, String), CloudError> {
+        let versioned = sqlx::query(
+            "SELECT t.status, tv.file_path
+             FROM template_versions tv
+             JOIN templates t ON t.id = tv.template_id
+             WHERE tv.template_id = $1 AND tv.version = $2",
+        )
+        .bind(tpl_id)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询模板版本文件定位失败", e))?;
+
+        let row = match versioned {
+            Some(r) => Some(r),
+            None => sqlx::query(
+                "SELECT status, file_path FROM templates WHERE id = $1 AND latest_version = $2",
+            )
+            .bind(tpl_id)
+            .bind(version)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("查询模板文件定位失败", e))?,
+        };
+
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("模板版本不存在".to_string()));
+        };
+        Ok((
+            r.try_get::<String, _>(0).map_err(map_row_err)?,
+            r.try_get::<String, _>(1).map_err(map_row_err)?,
+        ))
+    }
+
+    async fn ensure_template_owner_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        tpl_id: &str,
+        user_id: &str,
+    ) -> Result<(), CloudError> {
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT owner_user_id FROM templates WHERE id = $1 AND status != 'deleted'",
+        )
+        .bind(tpl_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("校验模板所有者失败", e))?;
+        let Some(o) = owner else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        if o != user_id {
+            return Err(CloudError::Unauthorized("仅模板发布者可执行授权操作".to_string()));
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    // Collab / Shared Projects CRUD
+    // =========================================================================
+
+    pub async fn create_shared_project(
+        &self,
+        user_id: &str,
+        proj_id: &str,
+        name: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let lock_key = format!("user_projects:{user_id}");
+        sqlx::query(PG_LOCK_USER_PROJECTS_SQL)
+            .bind(lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("获取用户共享项目配额事务咨询锁失败", e))?;
+
+        if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "共享项目协同为 $15/年 付费会员权益".to_string(),
+            ));
+        }
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT shared_project_id)::BIGINT FROM shared_project_members WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("统计共享项目上限失败", e))?;
+        if count >= MAX_SHARED_PROJECTS_PER_USER {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "已达到每个账号创建+加入最多 {MAX_SHARED_PROJECTS_PER_USER} 个共享项目上限"
+            )));
+        }
+
+        sqlx::query(
+            "INSERT INTO shared_projects (id, owner_user_id, name, created_at)
+             VALUES ($1, $2, $3, $4::timestamptz)",
+        )
+        .bind(proj_id)
+        .bind(user_id)
+        .bind(name)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("创建共享项目失败", e))?;
+
+        sqlx::query(
+            "INSERT INTO shared_project_members (shared_project_id, user_id, role, node_id, direct_addrs_json, last_seen_at)
+             VALUES ($1, $2, 'owner', '', '[]', NULL)",
+        )
+        .bind(proj_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("加入共享项目所有者记录失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交创建共享项目事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn list_shared_projects(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        let rows = sqlx::query(
+            "SELECT sp.id, sp.owner_user_id, sp.name,
+                    to_char(sp.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    spm.role, sp.key_epoch::BIGINT
+             FROM shared_projects sp
+             JOIN shared_project_members spm ON spm.shared_project_id = sp.id
+             WHERE spm.user_id = $1
+             ORDER BY sp.created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询共享项目列表失败", e))?;
+
+        let mut projects = Vec::with_capacity(rows.len());
+        for r in rows {
+            projects.push(serde_json::json!({
+                "shared_project_id": r.try_get::<String, _>(0).map_err(map_row_err)?,
+                "owner_user_id": r.try_get::<String, _>(1).map_err(map_row_err)?,
+                "name": r.try_get::<String, _>(2).map_err(map_row_err)?,
+                "created_at": r.try_get::<String, _>(3).map_err(map_row_err)?,
+                "my_role": r.try_get::<String, _>(4).map_err(map_row_err)?,
+                "key_epoch": r.try_get::<i64, _>(5).map_err(map_row_err)?
+            }));
+        }
+        Ok(projects)
+    }
+
+    pub async fn add_project_member(
+        &self,
+        owner_user_id: &str,
+        proj_id: &str,
+        target: &str,
+    ) -> Result<String, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let proj_lock_key = format!("project_members:{proj_id}");
+        sqlx::query(PG_LOCK_PROJECT_MEMBERS_SQL)
+            .bind(proj_lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("获取共享项目成员配额事务咨询锁失败", e))?;
+
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT owner_user_id FROM shared_projects WHERE id = $1")
+                .bind(proj_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("查询共享项目所有者失败", e))?;
+        let Some(owner_id) = owner else {
+            return Err(CloudError::NotFound("共享项目不存在".to_string()));
+        };
+        if owner_id != owner_user_id {
+            return Err(CloudError::Unauthorized("仅共享项目所有者可邀请成员".to_string()));
+        }
+
+        let target_uid: Option<String> =
+            sqlx::query_scalar("SELECT id FROM users WHERE email = $1 OR id = $2")
+                .bind(target.to_ascii_lowercase())
+                .bind(target)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("查找被邀请用户失败", e))?;
+        let Some(target_uid) = target_uid else {
+            return Err(CloudError::NotFound("被邀请用户未在官网注册".to_string()));
+        };
+
+        let user_proj_lock_key = format!("user_projects:{target_uid}");
+        sqlx::query(PG_LOCK_USER_PROJECTS_SQL)
+            .bind(user_proj_lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("获取被邀请用户共享项目数事务咨询锁失败", e))?;
+
+        if !Self::is_active_paid_member_tx(&mut tx, &target_uid).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "被邀请成员须为有效付费会员（$15/年）".to_string(),
+            ));
+        }
+
+        let cur_members: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM shared_project_members WHERE shared_project_id = $1",
+        )
+        .bind(proj_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("统计共享项目成员数失败", e))?;
+        if cur_members >= MAX_MEMBERS_PER_SHARED_PROJECT {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "每个共享项目最多支持 {MAX_MEMBERS_PER_SHARED_PROJECT} 名成员"
+            )));
+        }
+
+        let member_projects: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT shared_project_id)::BIGINT FROM shared_project_members WHERE user_id = $1",
+        )
+        .bind(&target_uid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("统计被邀请成员项目数失败", e))?;
+        if member_projects >= MAX_SHARED_PROJECTS_PER_USER {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "对方已达最多 {MAX_SHARED_PROJECTS_PER_USER} 个共享项目上限"
+            )));
+        }
+
+        sqlx::query(
+            "INSERT INTO shared_project_members (shared_project_id, user_id, role, node_id, direct_addrs_json, last_seen_at)
+             VALUES ($1, $2, 'collaborator', '', '[]', NULL)
+             ON CONFLICT (shared_project_id, user_id) DO NOTHING",
+        )
+        .bind(proj_id)
+        .bind(&target_uid)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("添加共享项目成员失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交添加共享项目成员事务失败", e))?;
+        Ok(target_uid)
+    }
+
+    pub async fn list_project_members(
+        &self,
+        caller_user_id: &str,
+        proj_id: &str,
+    ) -> Result<(i64, Vec<SharedProjectMemberItem>), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let key_epoch: Option<i64> =
+            sqlx::query_scalar("SELECT key_epoch::BIGINT FROM shared_projects WHERE id = $1")
+                .bind(proj_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("查询共享项目是否存在失败", e))?;
+        let Some(key_epoch) = key_epoch else {
+            return Err(CloudError::NotFound("共享项目不存在".to_string()));
+        };
+        Self::ensure_project_member_tx(&mut tx, proj_id, caller_user_id).await?;
+
+        let rows = sqlx::query(
+            "SELECT spm.user_id, u.email, spm.role, spm.node_id, spm.public_key_b64, spm.workspace_manifest_blake3,
+                    to_char(spm.last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM shared_project_members spm
+             JOIN users u ON u.id = spm.user_id
+             WHERE spm.shared_project_id = $1
+             ORDER BY CASE WHEN spm.role = 'owner' THEN 0 ELSE 1 END, u.email ASC",
+        )
+        .bind(proj_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询共享项目成员列表失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交共享项目成员查询事务失败", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(SharedProjectMemberItem {
+                user_id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+                email: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                role: r.try_get::<String, _>(2).map_err(map_row_err)?,
+                node_id: r.try_get::<String, _>(3).map_err(map_row_err)?,
+                public_key_b64: r.try_get::<Option<String>, _>(4).map_err(map_row_err)?,
+                workspace_manifest_blake3: r.try_get::<Option<String>, _>(5).map_err(map_row_err)?,
+                last_seen_at: r.try_get::<Option<String>, _>(6).map_err(map_row_err)?,
+            });
+        }
+        Ok((key_epoch, out))
+    }
+
+    pub async fn remove_project_member(
+        &self,
+        caller_user_id: &str,
+        proj_id: &str,
+        target_user_id: &str,
+    ) -> Result<i64, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT owner_user_id FROM shared_projects WHERE id = $1 FOR UPDATE")
+                .bind(proj_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("查询共享项目所有者失败", e))?;
+        let Some(owner_id) = owner else {
+            return Err(CloudError::NotFound("共享项目不存在".to_string()));
+        };
+        if owner_id != caller_user_id {
+            return Err(CloudError::Unauthorized("仅共享项目所有者可移除成员".to_string()));
+        }
+        if target_user_id == owner_id {
+            return Err(CloudError::BadRequest("共享项目所有者不能移除自己".to_string()));
+        }
+
+        let res = sqlx::query(
+            "DELETE FROM shared_project_members WHERE shared_project_id = $1 AND user_id = $2",
+        )
+        .bind(proj_id)
+        .bind(target_user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("移除共享项目成员失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::NotFound("目标成员不在该共享项目中".to_string()));
+        }
+
+        let new_epoch: i64 = sqlx::query_scalar(
+            "UPDATE shared_projects
+             SET key_epoch = key_epoch + 1
+             WHERE id = $1
+             RETURNING key_epoch::BIGINT",
+        )
+        .bind(proj_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("递增共享项目密钥轮换纪元失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交移除共享项目成员事务失败", e))?;
+        Ok(new_epoch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rendezvous(
+        &self,
+        user_id: &str,
+        proj_id: &str,
+        node_id: &str,
+        addrs_json: &str,
+        public_key_b64: Option<&str>,
+        workspace_manifest_blake3: Option<&str>,
+        now_str: &str,
+    ) -> Result<(i64, Vec<PeerEntry>), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::ensure_project_member_tx(&mut tx, proj_id, user_id).await?;
+
+        sqlx::query(
+            "UPDATE shared_project_members
+             SET node_id = $1,
+                 direct_addrs_json = $2,
+                 public_key_b64 = COALESCE($3, public_key_b64),
+                 workspace_manifest_blake3 = COALESCE($4, workspace_manifest_blake3),
+                 last_seen_at = $5::timestamptz
+             WHERE shared_project_id = $6 AND user_id = $7",
+        )
+        .bind(node_id)
+        .bind(addrs_json)
+        .bind(public_key_b64)
+        .bind(workspace_manifest_blake3)
+        .bind(now_str)
+        .bind(proj_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新 P2P 节点信令地址失败", e))?;
+
+        let key_epoch: i64 = sqlx::query_scalar(
+            "SELECT key_epoch::BIGINT FROM shared_projects WHERE id = $1",
+        )
+        .bind(proj_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("读取共享项目密钥纪元失败", e))?
+        .unwrap_or(1);
+
+        let rows = sqlx::query(
+            "SELECT user_id, role, node_id, direct_addrs_json, public_key_b64, workspace_manifest_blake3,
+                    to_char(last_seen_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM shared_project_members
+             WHERE shared_project_id = $1",
+        )
+        .bind(proj_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("读取协同对等节点列表失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交信令目录事务失败", e))?;
+
+        let mut peers = Vec::with_capacity(rows.len());
+        for r in rows {
+            let raw_addrs = r.try_get::<String, _>(3).map_err(map_row_err)?;
+            let direct_addrs: Vec<String> = serde_json::from_str(&raw_addrs).unwrap_or_default();
+            peers.push(PeerEntry {
+                user_id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+                role: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                node_id: r.try_get::<String, _>(2).map_err(map_row_err)?,
+                direct_addrs,
+                public_key_b64: r.try_get::<Option<String>, _>(4).map_err(map_row_err)?,
+                workspace_manifest_blake3: r.try_get::<Option<String>, _>(5).map_err(map_row_err)?,
+                last_seen_at: r.try_get::<Option<String>, _>(6).map_err(map_row_err)?,
+            });
+        }
+        Ok((key_epoch, peers))
+    }
+
+    pub async fn get_relay_ticket_quota(
+        &self,
+        user_id: &str,
+        proj_id: &str,
+    ) -> Result<(u64, u64), CloudError> {
+        if !self.is_active_paid_member(user_id).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "仅有效付费会员可签发官方中转 RelayTicket".to_string(),
+            ));
+        }
+        let mut tx = self.begin_tx().await?;
+        Self::ensure_project_member_tx(&mut tx, proj_id, user_id).await?;
+
+        let quota_row = sqlx::query(
+            "SELECT included_remaining_bytes, topup_remaining_bytes, total_used_bytes
+             FROM relay_quotas WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询中转票据余量失败", e))?;
+
+        let (inc, top, used) = match quota_row {
+            Some(r) => (
+                r.try_get::<i64, _>(0).map_err(map_row_err)?,
+                r.try_get::<i64, _>(1).map_err(map_row_err)?,
+                r.try_get::<i64, _>(2).map_err(map_row_err)?,
+            ),
+            None => (0, 0, 0),
+        };
+        let total = inc.max(0).saturating_add(top.max(0)) as u64;
+        if total == 0 {
+            return Err(CloudError::PaymentRequired(
+                "中转流量包余量为 0，直连仍免费可用；如需中转请在官网加购 $3/1TB".to_string(),
+            ));
+        }
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交票据余量校验事务失败", e))?;
+        Ok((total, used.max(0) as u64))
+    }
+
+    async fn ensure_project_member_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        proj_id: &str,
+        user_id: &str,
+    ) -> Result<(), CloudError> {
+        let exists: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM shared_project_members WHERE shared_project_id = $1 AND user_id = $2",
+        )
+        .bind(proj_id)
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("校验共享项目成员资格失败", e))?;
+        if exists.is_none() {
+            return Err(CloudError::Unauthorized("当前账号不属于该共享项目".to_string()));
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    // Admin Console & Audit Logs CRUD
+    // =========================================================================
+
+    pub async fn admin_overview(&self) -> Result<AdminOverview, CloudError> {
+        let r = sqlx::query(
+            "SELECT
+                (SELECT COUNT(*) FROM users WHERE status != 'system')::BIGINT,
+                (SELECT COUNT(*) FROM users WHERE status = 'active')::BIGINT,
+                (SELECT COUNT(*) FROM users WHERE status = 'banned')::BIGINT,
+                (SELECT COUNT(*) FROM memberships WHERE status = 'active' AND expires_at > NOW())::BIGINT,
+                (SELECT COUNT(*) FROM templates WHERE status != 'deleted')::BIGINT,
+                (SELECT COUNT(*) FROM templates WHERE status = 'pending_review' OR (status != 'deleted' AND review_status = 'pending_review'))::BIGINT,
+                (SELECT COUNT(*) FROM templates WHERE status = 'active')::BIGINT,
+                (SELECT COUNT(*) FROM templates WHERE status = 'suspended')::BIGINT,
+                (SELECT COUNT(*) FROM billing_orders)::BIGINT,
+                (SELECT COUNT(*) FROM billing_orders WHERE status = 'paid')::BIGINT,
+                (SELECT COUNT(*) FROM billing_orders WHERE status = 'refunded')::BIGINT,
+                COALESCE((SELECT SUM(total_used_bytes) FROM relay_quotas), 0)::BIGINT",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("统计管理员概览指标失败", e))?;
+
+        let rev_rows = sqlx::query(
+            "SELECT UPPER(currency), COALESCE(SUM(amount_cents), 0)::BIGINT
+             FROM billing_orders
+             WHERE status = 'paid'
+             GROUP BY UPPER(currency)",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("按币种统计已支付收入失败", e))?;
+
+        let mut revenue_by_currency: BTreeMap<String, i64> = BTreeMap::new();
+        revenue_by_currency.insert("USD".to_string(), 0);
+        revenue_by_currency.insert("CNY".to_string(), 0);
+        for rr in rev_rows {
+            let cur = rr.try_get::<String, _>(0).map_err(map_row_err)?;
+            let sum = rr.try_get::<i64, _>(1).map_err(map_row_err)?;
+            revenue_by_currency.insert(cur, sum);
+        }
+        let total_revenue_usd_cents = *revenue_by_currency.get("USD").unwrap_or(&0);
+        let total_revenue_cny_fen = *revenue_by_currency.get("CNY").unwrap_or(&0);
+        let total_revenue_cents = total_revenue_usd_cents;
+
+        Ok(AdminOverview {
+            users_total: r.try_get::<i64, _>(0).map_err(map_row_err)?,
+            users_active: r.try_get::<i64, _>(1).map_err(map_row_err)?,
+            users_banned: r.try_get::<i64, _>(2).map_err(map_row_err)?,
+            active_paid_memberships: r.try_get::<i64, _>(3).map_err(map_row_err)?,
+            templates_total: r.try_get::<i64, _>(4).map_err(map_row_err)?,
+            templates_pending: r.try_get::<i64, _>(5).map_err(map_row_err)?,
+            templates_active: r.try_get::<i64, _>(6).map_err(map_row_err)?,
+            templates_suspended: r.try_get::<i64, _>(7).map_err(map_row_err)?,
+            orders_total: r.try_get::<i64, _>(8).map_err(map_row_err)?,
+            orders_paid: r.try_get::<i64, _>(9).map_err(map_row_err)?,
+            orders_refunded: r.try_get::<i64, _>(10).map_err(map_row_err)?,
+            total_revenue_cents,
+            total_revenue_usd_cents,
+            total_revenue_cny_fen,
+            revenue_by_currency,
+            total_relay_bytes_used: r.try_get::<i64, _>(11).map_err(map_row_err)?,
+        })
+    }
+
+    pub async fn admin_list_templates(
+        &self,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<AdminTemplateItem>, CloudError> {
+        let rows = if let Some(st) = status_filter {
+            sqlx::query(
+                "SELECT t.id, t.owner_user_id, u.email, t.slug, t.name, t.profile, t.visibility,
+                        t.latest_version, t.status, t.review_status, t.security_scan_json,
+                        t.rejection_reason, t.package_sha256, t.description,
+                        to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                        t.is_official, t.category, t.tags_json
+                 FROM templates t
+                 JOIN users u ON u.id = t.owner_user_id
+                 WHERE t.status = $1 OR t.review_status = $1
+                 ORDER BY t.created_at DESC",
+            )
+            .bind(st)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("查询管理台模板列表失败", e))?
+        } else {
+            sqlx::query(
+                "SELECT t.id, t.owner_user_id, u.email, t.slug, t.name, t.profile, t.visibility,
+                        t.latest_version, t.status, t.review_status, t.security_scan_json,
+                        t.rejection_reason, t.package_sha256, t.description,
+                        to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                        t.is_official, t.category, t.tags_json
+                 FROM templates t
+                 JOIN users u ON u.id = t.owner_user_id
+                 ORDER BY t.created_at DESC",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("查询管理台全部模板失败", e))?
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(map_pg_admin_template_row(&r)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn admin_review_template(
+        &self,
+        tpl_id: &str,
+        action: &str,
+        new_status: &str,
+        new_review_status: &str,
+        reason: &str,
+        actor: &str,
+    ) -> Result<AdminTemplateItem, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let res = sqlx::query(
+            "UPDATE templates
+             SET status = $2, review_status = $3, rejection_reason = $4
+             WHERE id = $1",
+        )
+        .bind(tpl_id)
+        .bind(new_status)
+        .bind(new_review_status)
+        .bind(reason)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新模板审核状态失败", e))?;
+
+        if res.rows_affected() == 0 {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        }
+
+        Self::insert_audit_log_tx(
+            &mut tx,
+            actor,
+            &format!("template.review.{action}"),
+            tpl_id,
+            &serde_json::json!({
+                "status": new_status,
+                "review_status": new_review_status,
+                "reason": reason
+            }),
+        )
+        .await?;
+
+        let r = sqlx::query(
+            "SELECT t.id, t.owner_user_id, u.email, t.slug, t.name, t.profile, t.visibility,
+                    t.latest_version, t.status, t.review_status, t.security_scan_json,
+                    t.rejection_reason, t.package_sha256, t.description,
+                    to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    t.is_official, t.category, t.tags_json
+             FROM templates t
+             JOIN users u ON u.id = t.owner_user_id
+             WHERE t.id = $1",
+        )
+        .bind(tpl_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("读取审核后模板详情失败", e))?;
+
+        let item = map_pg_admin_template_row(&r)?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交模板审核事务失败", e))?;
+        Ok(item)
+    }
+
+    pub async fn admin_unsuspend_template(
+        &self,
+        tpl_id: &str,
+        reason: &str,
+        actor: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let res = sqlx::query(
+            "UPDATE templates
+             SET status = 'active', review_status = 'approved', rejection_reason = ''
+             WHERE id = $1 AND status != 'deleted'",
+        )
+        .bind(tpl_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("解封恢复模板状态失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        }
+
+        Self::insert_audit_log_tx(
+            &mut tx,
+            actor,
+            "admin.template.unsuspend",
+            tpl_id,
+            &serde_json::json!({
+                "status": "active",
+                "review_status": "approved",
+                "reason": reason
+            }),
+        )
+        .await?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交模板解封事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn admin_list_users(&self) -> Result<Vec<AdminUserItem>, CloudError> {
+        let rows = sqlx::query(
+            "SELECT u.id, u.email, u.email_verified, u.status, u.role,
+                    to_char(u.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    m.status,
+                    (m.status = 'active' AND m.expires_at > NOW()),
+                    to_char(m.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    COALESCE(q.included_remaining_bytes, 0),
+                    COALESCE(q.topup_remaining_bytes, 0),
+                    COALESCE(q.total_used_bytes, 0)
+             FROM users u
+             LEFT JOIN memberships m ON m.user_id = u.id
+             LEFT JOIN relay_quotas q ON q.user_id = u.id
+             WHERE u.status != 'system'
+             ORDER BY u.created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询管理台用户列表失败", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let is_paid = r
+                .try_get::<Option<bool>, _>(7)
+                .map_err(map_row_err)?
+                .unwrap_or(false);
+            out.push(AdminUserItem {
+                id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+                email: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                email_verified: r.try_get::<bool, _>(2).map_err(map_row_err)?,
+                status: r.try_get::<String, _>(3).map_err(map_row_err)?,
+                role: r.try_get::<String, _>(4).map_err(map_row_err)?,
+                created_at: r.try_get::<String, _>(5).map_err(map_row_err)?,
+                membership_status: r.try_get::<Option<String>, _>(6).map_err(map_row_err)?,
+                is_paid_member: is_paid,
+                membership_expires_at: r.try_get::<Option<String>, _>(8).map_err(map_row_err)?,
+                relay_included_bytes: r.try_get::<i64, _>(9).map_err(map_row_err)?,
+                relay_topup_bytes: r.try_get::<i64, _>(10).map_err(map_row_err)?,
+                relay_total_used_bytes: r.try_get::<i64, _>(11).map_err(map_row_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn admin_update_user_status(
+        &self,
+        user_id: &str,
+        new_status: &str,
+        reason: &str,
+        actor: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let res = sqlx::query("UPDATE users SET status = $2 WHERE id = $1")
+            .bind(user_id)
+            .bind(new_status)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("更新用户状态失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::NotFound("用户不存在".to_string()));
+        }
+
+        Self::insert_audit_log_tx(
+            &mut tx,
+            actor,
+            &format!("user.status.{new_status}"),
+            user_id,
+            &serde_json::json!({ "status": new_status, "reason": reason }),
+        )
+        .await?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交用户状态更新事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn admin_grant_membership(
+        &self,
+        user_id: &str,
+        days: i64,
+        reason: &str,
+        actor: &str,
+    ) -> Result<String, CloudError> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let mut tx = self.begin_tx().await?;
+        Self::lock_user_ledger_tx(&mut tx, user_id).await?;
+
+        let exists: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("检查被赠送会员用户是否存在失败", e))?;
+        if exists.is_none() {
+            return Err(CloudError::NotFound("用户不存在".to_string()));
+        }
+
+        Self::ensure_legacy_membership_backfilled_tx(&mut tx, user_id, now).await?;
+        let days_i32 = i32::try_from(days)
+            .map_err(|_| CloudError::BadRequest("赠送会员天数超出允许范围".to_string()))?;
+        let grant_id = next_ledger_id("mgr");
+        sqlx::query(
+            "INSERT INTO membership_grants (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at)
+             VALUES ($1, $2, NULL, $3, $4, $4, 'active', $5::timestamptz, NULL)",
+        )
+        .bind(&grant_id)
+        .bind(user_id)
+        .bind(days_i32)
+        .bind(ONE_TB_BYTES)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入管理员人工补偿会员授权批次失败", e))?;
+
+        let new_exp = Self::recompute_membership_from_grants_tx(&mut tx, user_id, now)
+            .await?
+            .unwrap_or_else(|| (now + Duration::days(days)).to_rfc3339());
+
+        Self::insert_audit_log_tx(
+            &mut tx,
+            actor,
+            "user.membership_grant",
+            user_id,
+            &serde_json::json!({ "days": days, "expires_at": new_exp, "reason": reason }),
+        )
+        .await?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交人工补偿会员事务失败", e))?;
+        Ok(new_exp)
+    }
+
+    pub async fn admin_list_orders(&self) -> Result<Vec<OrderRecord>, CloudError> {
+        let rows = sqlx::query(
+            "SELECT o.order_id, o.user_id, u.email, o.sku, o.amount_cents::BIGINT, o.currency, o.refunded_amount_cents::BIGINT,
+                    o.status, o.provider, o.checkout_url, o.qr_code_url,
+                    to_char(o.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(o.paid_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(o.refunded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    o.provider_trade_no, o.refund_request_id, o.refund_channel_status, o.refund_provider_id
+             FROM billing_orders o
+             JOIN users u ON u.id = o.user_id
+             ORDER BY o.created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询管理台全部订单失败", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(OrderRecord {
+                order_id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+                user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                user_email: Some(r.try_get::<String, _>(2).map_err(map_row_err)?),
+                sku: r.try_get::<String, _>(3).map_err(map_row_err)?,
+                amount_cents: r.try_get::<i64, _>(4).map_err(map_row_err)?,
+                currency: r.try_get::<String, _>(5).map_err(map_row_err)?,
+                refunded_amount_cents: r.try_get::<i64, _>(6).map_err(map_row_err)?,
+                status: r.try_get::<String, _>(7).map_err(map_row_err)?,
+                provider: r.try_get::<String, _>(8).map_err(map_row_err)?,
+                checkout_url: r.try_get::<Option<String>, _>(9).map_err(map_row_err)?,
+                qr_code_url: r.try_get::<Option<String>, _>(10).map_err(map_row_err)?,
+                created_at: r.try_get::<String, _>(11).map_err(map_row_err)?,
+                paid_at: r.try_get::<Option<String>, _>(12).map_err(map_row_err)?,
+                refunded_at: r.try_get::<Option<String>, _>(13).map_err(map_row_err)?,
+                provider_trade_no: r.try_get::<Option<String>, _>(14).map_err(map_row_err)?,
+                refund_request_id: r.try_get::<Option<String>, _>(15).map_err(map_row_err)?,
+                refund_channel_status: r.try_get::<Option<String>, _>(16).map_err(map_row_err)?,
+                refund_provider_id: r.try_get::<Option<String>, _>(17).map_err(map_row_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn admin_record_refund_failure(
+        &self,
+        order_id: &str,
+        refund_request_id: &str,
+        error: &str,
+        reason: &str,
+        actor: &str,
+    ) -> Result<bool, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let res = sqlx::query(
+            "UPDATE billing_orders
+             SET refund_request_id = $2, refund_channel_status = 'failed'
+             WHERE order_id = $1 AND status != 'refunded'",
+        )
+        .bind(order_id)
+        .bind(refund_request_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("记录上游退款失败状态失败", e))?;
+
+        if res.rows_affected() > 0 {
+            Self::insert_audit_log_tx(
+                &mut tx,
+                actor,
+                "order.refund.failed",
+                order_id,
+                &serde_json::json!({
+                    "refund_request_id": refund_request_id,
+                    "refund_channel_status": "failed",
+                    "error": error,
+                    "reason": reason
+                }),
+            )
+            .await?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交退款失败记录事务失败", e))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn admin_mark_refund_pending(
+        &self,
+        order_id: &str,
+        refund_request_id: &str,
+        provider_refund_id: Option<&str>,
+        reason: &str,
+        actor: &str,
+    ) -> Result<bool, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let res = sqlx::query(
+            "UPDATE billing_orders
+             SET status = 'refund_pending',
+                 refund_request_id = $2,
+                 refund_channel_status = 'pending',
+                 refund_provider_id = COALESCE($3, refund_provider_id)
+             WHERE order_id = $1 AND status IN ('paid', 'refund_pending')",
+        )
+        .bind(order_id)
+        .bind(refund_request_id)
+        .bind(provider_refund_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("标记订单为退款处理中失败", e))?;
+
+        if res.rows_affected() > 0 {
+            Self::insert_audit_log_tx(
+                &mut tx,
+                actor,
+                "order.refund.pending",
+                order_id,
+                &serde_json::json!({
+                    "refund_request_id": refund_request_id,
+                    "refund_channel_status": "pending",
+                    "refund_provider_id": provider_refund_id,
+                    "reason": reason
+                }),
+            )
+            .await?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交退款处理中事务失败", e))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn admin_refund_order_with_channel(
+        &self,
+        order_id: &str,
+        refund_request_id: &str,
+        refund_channel_status: &str,
+        refund_provider_id: Option<&str>,
+        reason: &str,
+        actor: &str,
+    ) -> Result<bool, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let refunded = Self::apply_order_refund_tx(
+            &mut tx,
+            order_id,
+            Some(refund_request_id),
+            Some(refund_channel_status),
+            refund_provider_id,
+        )
+        .await?;
+        Self::insert_audit_log_tx(
+            &mut tx,
+            actor,
+            "order.refund",
+            order_id,
+            &serde_json::json!({
+                "newly_refunded": refunded,
+                "refund_request_id": refund_request_id,
+                "refund_channel_status": refund_channel_status,
+                "refund_provider_id": refund_provider_id,
+                "reason": reason
+            }),
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交管理台退款事务失败", e))?;
+        Ok(refunded)
+    }
+
+    pub async fn admin_refund_order(
+        &self,
+        order_id: &str,
+        reason: &str,
+        actor: &str,
+    ) -> Result<bool, CloudError> {
+        let req_id = format!("ref_{order_id}");
+        self.admin_refund_order_with_channel(
+            order_id,
+            &req_id,
+            "sandbox_ledger_only",
+            None,
+            reason,
+            actor,
+        )
+        .await
+    }
+
+    pub async fn admin_list_audit_logs(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<AdminAuditLogItem>, CloudError> {
+        let rows = sqlx::query(
+            "SELECT id, admin_actor, action, target_id, detail_json,
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM admin_audit_logs
+             ORDER BY created_at DESC
+             LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询管理员审计日志失败", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(AdminAuditLogItem {
+                id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+                admin_actor: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                action: r.try_get::<String, _>(2).map_err(map_row_err)?,
+                target_id: r.try_get::<String, _>(3).map_err(map_row_err)?,
+                detail_json: r.try_get::<String, _>(4).map_err(map_row_err)?,
+                created_at: r.try_get::<String, _>(5).map_err(map_row_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn insert_audit_log_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        actor: &str,
+        action: &str,
+        target_id: &str,
+        detail: &serde_json::Value,
+    ) -> Result<(), CloudError> {
+        let id = format!("aud_{}", Uuid::new_v4().simple());
+        let detail_json = serde_json::to_string(detail)?;
+        sqlx::query(
+            "INSERT INTO admin_audit_logs (id, admin_actor, action, target_id, detail_json, created_at)
+             VALUES ($1, $2, $3, $4, $5, NOW())",
+        )
+        .bind(id)
+        .bind(actor)
+        .bind(action)
+        .bind(target_id)
+        .bind(detail_json)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("写入管理员审计日志失败", e))?;
+        Ok(())
+    }
+
+    async fn begin_tx(&self) -> Result<Transaction<'_, Postgres>, CloudError> {
+        self.pool
+            .begin()
+            .await
+            .map_err(|e| map_pg_err("开启 PostgreSQL 事务失败", e))
+    }
+}
+
+fn map_pg_admin_template_row(
+    r: &sqlx::postgres::PgRow,
+) -> Result<AdminTemplateItem, CloudError> {
+    let tags_json = r.try_get::<String, _>(17).map_err(map_row_err)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    Ok(AdminTemplateItem {
+        id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+        owner_user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
+        owner_email: r.try_get::<String, _>(2).map_err(map_row_err)?,
+        slug: r.try_get::<String, _>(3).map_err(map_row_err)?,
+        name: r.try_get::<String, _>(4).map_err(map_row_err)?,
+        profile: r.try_get::<String, _>(5).map_err(map_row_err)?,
+        visibility: r.try_get::<String, _>(6).map_err(map_row_err)?,
+        latest_version: r.try_get::<String, _>(7).map_err(map_row_err)?,
+        status: r.try_get::<String, _>(8).map_err(map_row_err)?,
+        review_status: r.try_get::<String, _>(9).map_err(map_row_err)?,
+        security_scan_json: r.try_get::<String, _>(10).map_err(map_row_err)?,
+        rejection_reason: r.try_get::<String, _>(11).map_err(map_row_err)?,
+        package_sha256: r.try_get::<String, _>(12).map_err(map_row_err)?,
+        description: r.try_get::<String, _>(13).map_err(map_row_err)?,
+        created_at: r.try_get::<String, _>(14).map_err(map_row_err)?,
+        is_official: r.try_get::<bool, _>(15).map_err(map_row_err)?,
+        category: r.try_get::<String, _>(16).map_err(map_row_err)?,
+        tags,
+    })
+}
+
+fn map_pg_err(context: &str, err: sqlx::Error) -> CloudError {
+    CloudError::Internal(format!("{context}: {err}"))
+}
+
+fn map_pg_unique_or_internal(context: &str, conflict_msg: &str, err: sqlx::Error) -> CloudError {
+    if err
+        .as_database_error()
+        .and_then(|d| d.code())
+        .as_deref()
+        == Some("23505")
+    {
+        CloudError::Conflict(conflict_msg.to_string())
+    } else {
+        CloudError::Internal(format!("{context}: {err}"))
+    }
+}
+
+fn map_row_err(err: sqlx::Error) -> CloudError {
+    CloudError::Internal(format!("解析 PostgreSQL 行字段失败: {err}"))
 }
 
 /// Mask credentials in `postgres://user:pass@host/db` -> `postgres://user:***@host/db`.
@@ -113,14 +3428,17 @@ pub fn parse_pg_migration_statements(sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Offline parity validation checking that `0001_initial_postgres.sql` defines all core tables
-/// and avoids SQLite-only `PRAGMA` statements.
+/// Offline parity validation checking that migrations `0001` through `0005`
+/// define all core tables/columns and avoid SQLite-only `PRAGMA` statements.
 pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
-    let upper = PG_INIT_SQL.to_ascii_uppercase();
+    let combined = format!(
+        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}"
+    );
+    let upper = combined.to_ascii_uppercase();
     if upper.contains("PRAGMA ") {
         return Err("PostgreSQL 迁移文件不得包含 SQLite PRAGMA 语法".to_string());
     }
-    let stmts = parse_pg_migration_statements(PG_INIT_SQL);
+    let stmts = parse_pg_migration_statements(&combined);
     if stmts.is_empty() {
         return Err("PostgreSQL 迁移文件未包含任何可执行 DDL".to_string());
     }
@@ -128,11 +3446,74 @@ pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
     let mut found = Vec::new();
     for table in EXPECTED_TABLES {
         let needle = format!("CREATE TABLE IF NOT EXISTS {table}");
-        if !PG_INIT_SQL.contains(&needle) {
+        if !combined.contains(&needle) {
             return Err(format!("PostgreSQL 迁移缺少核心表 `{table}`"));
         }
         found.push((*table).to_string());
     }
+
+    for col in [
+        "email_verified",
+        "status",
+        "role",
+        "provider",
+        "checkout_url",
+        "qr_code_url",
+        "paid_at",
+        "refunded_at",
+        "review_status",
+        "security_scan_json",
+        "rejection_reason",
+    ] {
+        if !PG_MIGRATION_0002.contains(col) {
+            return Err(format!("0002 PostgreSQL 迁移缺少增量字段 `{col}`"));
+        }
+    }
+
+    for item in [
+        "is_official",
+        "category",
+        "tags_json",
+        "license",
+        "upstream_url",
+        "usr_official_system",
+        "idx_template_versions_tpl",
+    ] {
+        if !PG_MIGRATION_0003.contains(item) {
+            return Err(format!("0003 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
+
+    for item in [
+        "provider_trade_no",
+        "refund_request_id",
+        "refund_channel_status",
+        "refund_provider_id",
+        "refund_pending",
+        "membership_grants",
+        "quota_topup_batches",
+        "included_remaining_bytes",
+        "public_key_b64",
+    ] {
+        if !PG_MIGRATION_0004.contains(item) {
+            return Err(format!("0004 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
+
+    for item in [
+        "currency",
+        "refunded_amount_cents",
+        "billing_refund_events",
+        "workspace_manifest_blake3",
+        "key_epoch",
+        "mgr_legacy_",
+        "bat_legacy_",
+    ] {
+        if !PG_MIGRATION_0005.contains(item) {
+            return Err(format!("0005 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
+
     Ok(found)
 }
 
@@ -161,13 +3542,40 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        let stmts = parse_pg_migration_statements(PG_INIT_SQL);
-        assert!(
-            stmts.len() >= EXPECTED_TABLES.len(),
-            "expected at least {} DDL statements, got {}",
-            EXPECTED_TABLES.len(),
-            stmts.len()
+        let stmts_0001 = parse_pg_migration_statements(PG_INIT_SQL);
+        let stmts_0002 = parse_pg_migration_statements(PG_MIGRATION_0002);
+        let stmts_0003 = parse_pg_migration_statements(PG_MIGRATION_0003);
+        let stmts_0004 = parse_pg_migration_statements(PG_MIGRATION_0004);
+        let stmts_0005 = parse_pg_migration_statements(PG_MIGRATION_0005);
+        assert!(!stmts_0001.is_empty());
+        assert!(!stmts_0002.is_empty());
+        assert!(!stmts_0003.is_empty());
+        assert!(!stmts_0004.is_empty());
+        assert!(!stmts_0005.is_empty());
+        assert!(!stmts_0001.iter().any(|s| s.starts_with("--")));
+        assert!(!stmts_0002.iter().any(|s| s.starts_with("--")));
+        assert!(!stmts_0003.iter().any(|s| s.starts_with("--")));
+        assert!(!stmts_0004.iter().any(|s| s.starts_with("--")));
+        assert!(!stmts_0005.iter().any(|s| s.starts_with("--")));
+    }
+
+    #[test]
+    fn verifies_postgres_transactional_advisory_lock_queries_for_iss_17() {
+        assert_eq!(
+            PG_LOCK_USER_PROJECTS_SQL,
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 1001))"
         );
-        assert!(!stmts.iter().any(|s| s.starts_with("--")));
+        assert_eq!(
+            PG_LOCK_PROJECT_MEMBERS_SQL,
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 1002))"
+        );
+        assert_eq!(
+            PG_LOCK_USER_TEMPLATES_SQL,
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 1003))"
+        );
+        assert_eq!(
+            PG_LOCK_USER_LEDGER_SQL,
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 1004))"
+        );
     }
 }

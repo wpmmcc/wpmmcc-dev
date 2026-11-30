@@ -11,13 +11,20 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let profile = parse_arg_value(&args, "--profile");
     let smoke_test = args.iter().any(|a| a == "--smoke-test");
+    let ui_bridge = parse_arg_value(&args, "--ui-bridge");
+    let ui_e2e = parse_arg_value(&args, "--ui-e2e");
 
     if smoke_test {
         let code = wpmmcc_desktop_lib::run_smoke_test(profile.as_deref());
         process::exit(code);
     }
 
-    wpmmcc_desktop_lib::run(profile.as_deref());
+    if let Some(listen_addr) = ui_bridge {
+        let code = wpmmcc_desktop_lib::run_ui_bridge(profile.as_deref(), &listen_addr);
+        process::exit(code);
+    }
+
+    wpmmcc_desktop_lib::run_with_options(profile.as_deref(), ui_e2e.as_deref());
 }
 
 fn parse_arg_value(args: &[String], flag: &str) -> Option<String> {

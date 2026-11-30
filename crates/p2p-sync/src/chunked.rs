@@ -7,11 +7,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use wpmmcc_pm_engine::normalize_safe_rel_path;
+use wpmmcc_pm_engine::{normalize_safe_rel_path, resolve_sandbox_path_no_symlink};
 use wpmmcc_protocol::{SyncDiffEntry, SyncDiffReport};
 
 use crate::P2pError;
-use crate::sync_bundle::is_protected_sync_target;
+use crate::sync_bundle::{
+    SyncManifest, is_protected_sync_target, verify_omitted_baseline_files,
+};
 use crate::transport::RelayTicket;
 
 pub const DEFAULT_CHUNK_BYTES: usize = 262_144;
@@ -44,12 +46,20 @@ pub fn reassemble_verified_chunks(
     Ok(out)
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct ChunkStatusResp {
+    #[serde(default)]
     received_chunks: Vec<u32>,
+    #[serde(default)]
+    bundle_blake3: Option<String>,
+    #[serde(default)]
+    total_chunks: Option<u32>,
+    #[serde(default)]
+    chunk_digests: BTreeMap<u32, String>,
 }
 
-/// Upload missing chunks for `transfer_id` to `relay-server` with automatic resume skipping already-stored chunks.
+/// Upload missing chunks for `transfer_id` to `relay-server` with digest-verified resumption
+/// and strict conflict detection against reused `transfer_id`s.
 pub async fn send_chunked_via_relay(
     relay_url: &str,
     ticket: &RelayTicket,
@@ -57,7 +67,8 @@ pub async fn send_chunked_via_relay(
     data: &[u8],
     chunk_size: usize,
 ) -> Result<(u32, String), P2pError> {
-    let chunks = split_into_chunks(data, chunk_size);
+    let effective_chunk_size = chunk_size.max(1024);
+    let chunks = split_into_chunks(data, effective_chunk_size);
     let total_blake3 = blake3::hash(data).to_hex().to_string();
     let total_chunks = chunks.len() as u32;
     let ticket_hdr = ticket.to_header_b64()?;
@@ -70,7 +81,7 @@ pub async fn send_chunked_via_relay(
         .map_err(|e| P2pError::Transport(e.to_string()))?;
 
     let status_url = format!("{base}/v1/relay/chunks/{transfer_id}/status");
-    let already_received: BTreeSet<u32> = match client
+    let status_info: ChunkStatusResp = match client
         .get(&status_url)
         .header("X-Relay-Ticket", &ticket_hdr)
         .send()
@@ -79,22 +90,52 @@ pub async fn send_chunked_via_relay(
         Ok(resp) if resp.status().is_success() => resp
             .json::<ChunkStatusResp>()
             .await
-            .map(|s| s.received_chunks.into_iter().collect())
             .unwrap_or_default(),
-        _ => BTreeSet::new(),
+        _ => ChunkStatusResp::default(),
     };
+
+    if let Some(remote_bundle) = status_info
+        .bundle_blake3
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !remote_bundle.eq_ignore_ascii_case(&total_blake3)
+    {
+        return Err(P2pError::SyncBundle(format!(
+            "传输批次 `{transfer_id}` 摘要冲突 (remote={remote_bundle}, local={total_blake3})，禁止复用旧 transfer_id 覆盖或混拼分片"
+        )));
+    }
+    if let Some(remote_total) = status_info.total_chunks
+        && remote_total > 0
+        && remote_total != total_chunks
+    {
+        return Err(P2pError::SyncBundle(format!(
+            "传输批次 `{transfer_id}` 分片总数冲突 (remote={remote_total}, local={total_chunks})，拒绝错误续传"
+        )));
+    }
 
     for (idx, chunk) in chunks.iter().enumerate() {
         let idx_u32 = idx as u32;
-        if already_received.contains(&idx_u32) {
-            continue;
-        }
         let chunk_hash = blake3::hash(chunk).to_hex().to_string();
+        if let Some(remote_digest) = status_info.chunk_digests.get(&idx_u32) {
+            if remote_digest.eq_ignore_ascii_case(&chunk_hash) {
+                continue;
+            }
+            return Err(P2pError::SyncBundle(format!(
+                "分片 {idx_u32} 远端 BLAKE3 摘要不匹配 (remote={remote_digest}, local={chunk_hash})，拒绝混拼不同传输"
+            )));
+        }
+        // Never skip blindly based solely on `received_chunks` index when no digest was returned.
+        let _ = &status_info.received_chunks;
+
         let url = format!("{base}/v1/relay/chunks/{transfer_id}/{idx_u32}");
         let resp = client
             .post(&url)
             .header("X-Relay-Ticket", &ticket_hdr)
             .header("X-Chunk-Blake3", &chunk_hash)
+            .header("X-Bundle-Blake3", &total_blake3)
+            .header("X-Total-Chunks", total_chunks.to_string())
+            .header("X-Chunk-Size", effective_chunk_size.to_string())
             .header("Content-Type", "application/octet-stream")
             .body(chunk.clone())
             .send()
@@ -104,6 +145,11 @@ pub async fn send_chunked_via_relay(
         if !resp.status().is_success() {
             let status = resp.status();
             let err_body = resp.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::CONFLICT {
+                return Err(P2pError::SyncBundle(format!(
+                    "中转检测到 transfer_id 冲突 ({status}): {err_body}"
+                )));
+            }
             return Err(P2pError::Transport(format!(
                 "中转拒绝分片 {idx_u32} ({status}): {err_body}"
             )));
@@ -189,6 +235,8 @@ pub fn diff_sync_bundle_against_workspace(
     let mut archive = tar::Archive::new(decoder);
 
     let mut incoming: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut incoming_rel_paths: BTreeSet<String> = BTreeSet::new();
+    let mut sync_manifest: Option<SyncManifest> = None;
     let mut deleted: Vec<String> = Vec::new();
     let mut skipped_protected: Vec<String> = Vec::new();
 
@@ -214,10 +262,13 @@ pub fn diff_sync_bundle_against_workspace(
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf)?;
 
-        if norm == "deleted.json" {
+        if norm == "sync-manifest.json" {
+            sync_manifest = Some(serde_json::from_slice(&buf)?);
+        } else if norm == "deleted.json" {
             deleted = serde_json::from_slice(&buf)?;
         } else if let Some(rel) = norm.strip_prefix("files/") {
             let safe_rel = normalize_safe_rel_path(Path::new(rel))?;
+            incoming_rel_paths.insert(safe_rel.clone());
             if is_protected_sync_target(&safe_rel) {
                 skipped_protected.push(safe_rel);
             } else {
@@ -235,8 +286,11 @@ pub fn diff_sync_bundle_against_workspace(
     for (rel, inc_bytes) in incoming {
         let inc_hash = blake3::hash(&inc_bytes).to_hex().to_string();
         let inc_len = inc_bytes.len().min(u32::MAX as usize) as u32;
-        let local_path = canonical_root.join(&rel);
-        if local_path.is_file() {
+        let local_path = resolve_sandbox_path_no_symlink(&canonical_root, &rel)
+            .map_err(|e| P2pError::Security(e.to_string()))?;
+        if let Ok(meta) = fs::symlink_metadata(&local_path)
+            && meta.is_file()
+        {
             let local_norm = read_normalized_lf(&local_path)?;
             let local_hash = blake3::hash(&local_norm).to_hex().to_string();
             let local_len = local_norm.len().min(u32::MAX as usize) as u32;
@@ -268,15 +322,17 @@ pub fn diff_sync_bundle_against_workspace(
     }
 
     for del_rel in deleted {
-        let Ok(safe_rel) = normalize_safe_rel_path(Path::new(&del_rel)) else {
-            continue;
-        };
+        let safe_rel = normalize_safe_rel_path(Path::new(&del_rel))
+            .map_err(|e| P2pError::Security(e.to_string()))?;
         if is_protected_sync_target(&safe_rel) {
             skipped_protected.push(safe_rel);
             continue;
         }
-        let local_path = canonical_root.join(&safe_rel);
-        if local_path.is_file() {
+        let local_path = resolve_sandbox_path_no_symlink(&canonical_root, &safe_rel)
+            .map_err(|e| P2pError::Security(e.to_string()))?;
+        if let Ok(meta) = fs::symlink_metadata(&local_path)
+            && meta.is_file()
+        {
             let local_norm = read_normalized_lf(&local_path)?;
             let local_hash = blake3::hash(&local_norm).to_hex().to_string();
             let local_len = local_norm.len().min(u32::MAX as usize) as u32;
@@ -293,6 +349,11 @@ pub fn diff_sync_bundle_against_workspace(
             });
         }
     }
+
+    // S-05 dry-run completeness check: verify omitted baseline files exist locally with matching hash.
+    let manifest = sync_manifest
+        .ok_or_else(|| P2pError::SyncBundle("同步包缺少 sync-manifest.json".to_string()))?;
+    verify_omitted_baseline_files(&canonical_root, &manifest, &incoming_rel_paths)?;
 
     Ok(SyncDiffReport {
         bundle_blake3,

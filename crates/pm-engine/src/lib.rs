@@ -17,7 +17,7 @@ pub mod worktree;
 
 use std::fs;
 use std::io::Write;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -157,6 +157,270 @@ pub fn is_secret_env_filename(file_name: &str) -> bool {
         return !(lower.ends_with(".example") || lower.ends_with(".sample"));
     }
     false
+}
+
+/// Parse and strictly validate a sandbox-relative path string into clean path segments.
+/// Rejects empty paths, leading slashes, Windows drive/prefix paths, `..`, `.`, and null bytes.
+fn parse_strict_sandbox_components(rel: &str) -> Result<Vec<String>, PmError> {
+    if rel.is_empty() || rel.contains('\0') {
+        return Err(PmError::SecurityBlocked(
+            "沙箱相对路径不能为空或包含非法空字节".to_string(),
+        ));
+    }
+    if rel.starts_with('/') || rel.starts_with('\\') {
+        return Err(PmError::SecurityBlocked(format!(
+            "拒绝以根目录分隔符开头的路径: {rel}"
+        )));
+    }
+    let bytes = rel.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(PmError::SecurityBlocked(format!(
+            "拒绝包含 Windows 盘符前缀的路径: {rel}"
+        )));
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return Err(PmError::SecurityBlocked(format!("拒绝绝对路径: {rel}")));
+    }
+    for comp in path.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::CurDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(PmError::SecurityBlocked(format!(
+                "拒绝路径越界或非法片段: {rel}"
+            )));
+        }
+    }
+
+    let mut parts = Vec::new();
+    for seg in rel.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(PmError::SecurityBlocked(format!(
+                "拒绝包含 `.`、`..` 或空片段的路径: {rel}"
+            )));
+        }
+        parts.push(seg.to_string());
+    }
+    if parts.is_empty() {
+        return Err(PmError::InvalidParam("相对路径不能为空".to_string()));
+    }
+    Ok(parts)
+}
+
+/// Resolve `rel` strictly inside `root` while rejecting ANY symlink on intermediate directories
+/// or the final target (including dangling symlinks).
+pub fn resolve_sandbox_path_no_symlink(root: &Path, rel: &str) -> Result<PathBuf, PmError> {
+    let canonical_root = fs::canonicalize(root)?;
+    if !canonical_root.is_dir() {
+        return Err(PmError::InvalidParam(format!(
+            "沙箱根目录不存在或不是目录: {}",
+            root.display()
+        )));
+    }
+
+    let parts = parse_strict_sandbox_components(rel)?;
+    let mut cur = canonical_root.clone();
+    let mut deepest_existing = canonical_root.clone();
+    let total = parts.len();
+
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let is_last = idx + 1 == total;
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PmError::SecurityBlocked(format!(
+                        "检测到符号链接逃逸风险，拒绝访问路径 `{rel}`"
+                    )));
+                }
+                if !is_last && !meta.is_dir() {
+                    return Err(PmError::SecurityBlocked(format!(
+                        "路径 `{rel}` 的中间组件 `{part}` 不是目录"
+                    )));
+                }
+                deepest_existing = cur.clone();
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                for rest in &parts[idx + 1..] {
+                    cur.push(rest);
+                }
+                break;
+            }
+            Err(err) => return Err(PmError::Io(err)),
+        }
+    }
+
+    let canonical_ancestor = fs::canonicalize(&deepest_existing)?;
+    if !canonical_ancestor.starts_with(&canonical_root) {
+        return Err(PmError::SecurityBlocked(format!(
+            "检测到路径逃逸出沙箱根目录: {rel}"
+        )));
+    }
+
+    Ok(cur)
+}
+
+/// Safely create missing directories inside `root` one component at a time while checking every
+/// component with `symlink_metadata` to prevent symlink traversal.
+pub fn create_dir_in_sandbox(root: &Path, rel: &str) -> Result<PathBuf, PmError> {
+    let canonical_root = fs::canonicalize(root)?;
+    let target = resolve_sandbox_path_no_symlink(&canonical_root, rel)?;
+    let parts = parse_strict_sandbox_components(rel)?;
+
+    let mut cur = canonical_root.clone();
+    for part in &parts {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(PmError::SecurityBlocked(format!(
+                        "目录创建被拦截：路径组件 `{part}` 为符号链接 ({rel})"
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(PmError::SecurityBlocked(format!(
+                        "目录创建被拦截：路径组件 `{part}` 不是目录 ({rel})"
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&cur)?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(PmError::SecurityBlocked(format!(
+                                "目录创建并发检查失败：`{part}` 为非法文件或符号链接 ({rel})"
+                            )));
+                        }
+                    }
+                    Err(e) => return Err(PmError::Io(e)),
+                }
+            }
+            Err(err) => return Err(PmError::Io(err)),
+        }
+    }
+
+    let canonical_target = fs::canonicalize(&cur)?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(PmError::SecurityBlocked(format!(
+            "目录路径逃逸出沙箱根目录: {rel}"
+        )));
+    }
+    Ok(target)
+}
+
+/// Atomically write raw bytes strictly inside `root` at `rel`, creating missing parent directories
+/// component-by-component with symlink checks and verifying parent + target before atomic rename.
+pub fn atomic_write_bytes_in_sandbox(
+    root: &Path,
+    rel: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, PmError> {
+    let canonical_root = fs::canonicalize(root)?;
+    let target = resolve_sandbox_path_no_symlink(&canonical_root, rel)?;
+    let parts = parse_strict_sandbox_components(rel)?;
+
+    if parts.len() > 1 {
+        let parent_rel = parts[..parts.len() - 1].join("/");
+        create_dir_in_sandbox(&canonical_root, &parent_rel)?;
+    }
+
+    // Re-verify full path after parent creation and before touching the target.
+    let verified_target = resolve_sandbox_path_no_symlink(&canonical_root, rel)?;
+    if let Ok(meta) = fs::symlink_metadata(&verified_target) {
+        if meta.file_type().is_symlink() {
+            return Err(PmError::SecurityBlocked(format!(
+                "拒绝向符号链接目标写入文件: {rel}"
+            )));
+        }
+        if meta.is_dir() {
+            return Err(PmError::SecurityBlocked(format!(
+                "目标路径已存在且为目录，无法作为文件写入: {rel}"
+            )));
+        }
+    }
+
+    let parent = verified_target
+        .parent()
+        .ok_or_else(|| PmError::SecurityBlocked(format!("无法定位父目录: {rel}")))?;
+    let parent_meta = fs::symlink_metadata(parent)?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(PmError::SecurityBlocked(format!(
+            "父目录不是沙箱内普通目录: {rel}"
+        )));
+    }
+    let canonical_parent = fs::canonicalize(parent)?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(PmError::SecurityBlocked(format!(
+            "父目录逃逸出沙箱根目录: {rel}"
+        )));
+    }
+
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        verified_target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("wpmmcc"),
+        Uuid::new_v4()
+    );
+    let tmp_path = canonical_parent.join(tmp_name);
+    {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&verified_target)
+        && meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PmError::SecurityBlocked(format!(
+            "重命名前检测到目标变为符号链接: {rel}"
+        )));
+    }
+
+    fs::rename(&tmp_path, &verified_target)?;
+    Ok(target)
+}
+
+/// Safely remove a regular file strictly inside `root` at `rel`, rejecting symlinks or escapes.
+/// Returns `Ok(true)` if the file existed and was deleted, `Ok(false)` if it did not exist.
+pub fn remove_file_in_sandbox(root: &Path, rel: &str) -> Result<bool, PmError> {
+    let canonical_root = fs::canonicalize(root)?;
+    let target = resolve_sandbox_path_no_symlink(&canonical_root, rel)?;
+
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(PmError::Io(err)),
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err(PmError::SecurityBlocked(format!(
+            "拒绝删除符号链接目标: {rel}"
+        )));
+    }
+    if !meta.is_file() {
+        return Err(PmError::SecurityBlocked(format!(
+            "拒绝删除非普通文件目标: {rel}"
+        )));
+    }
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| PmError::SecurityBlocked(format!("无法定位父目录: {rel}")))?;
+    let canonical_parent = fs::canonicalize(parent)?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(PmError::SecurityBlocked(format!(
+            "删除目标父目录逃逸出沙箱根目录: {rel}"
+        )));
+    }
+
+    fs::remove_file(&target)?;
+    Ok(true)
 }
 
 /// Atomically write raw bytes to `path` via sibling temp file + sync + rename.
@@ -584,10 +848,49 @@ mod tests {
 
     #[test]
     fn official_templates_all_pack_import_and_support_living_upgrade() {
+        use std::collections::HashMap;
+        use walkdir::WalkDir;
+
         let dir = TempDirGuard::new("official-tpls");
         let list = official_templates::list_official_templates();
-        assert_eq!(list.len(), 6);
+        assert_eq!(list.len(), 15);
         assert!(list.iter().all(|t| !t.requires_login));
+        assert!(list.iter().all(|t| !t.category.trim().is_empty()));
+
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for tpl in &list {
+            *counts.entry(tpl.profile.as_str().to_string()).or_default() += 1;
+        }
+        assert_eq!(counts.get("web").copied(), Some(5));
+        assert_eq!(counts.get("script").copied(), Some(2));
+        assert_eq!(counts.get("ai-llm").copied(), Some(2));
+        assert_eq!(counts.get("monorepo").copied(), Some(2));
+        assert_eq!(counts.get("app").copied(), Some(2));
+        assert_eq!(counts.get("hardware").copied(), Some(2));
+
+        let expected_ids = [
+            "official-web-vite-api",
+            "official-web-wordpress-cms",
+            "official-web-headless-cms",
+            "official-web-astro-docs",
+            "official-web-admin-saas",
+            "official-script-python-uv",
+            "official-script-etl-batch",
+            "official-ai-llm-rag",
+            "official-ai-mcp-agent",
+            "official-monorepo-fullstack",
+            "official-monorepo-cms-store",
+            "official-app-flutter",
+            "official-app-tauri-desktop",
+            "official-hardware-pio",
+            "official-hardware-iot-telemetry",
+        ];
+        for expected_id in expected_ids {
+            assert!(
+                list.iter().any(|t| t.template_id == expected_id),
+                "missing official template {expected_id}"
+            );
+        }
 
         for tpl in &list {
             let dest = dir.0.join(&tpl.template_id);
@@ -601,7 +904,170 @@ mod tests {
             assert!(dest.join("wpmmcc.json").is_file());
             assert!(dest.join("workspace.toml").is_file());
             assert!(dest.join("run.json").is_file());
+            assert!(dest.join(".env.prod.example").is_file());
+            assert!(dest.join("AGENTS.md").is_file());
             assert!(dest.join(".template-lock.json").is_file());
+            assert!(!dest.join(".env").exists());
+
+            // Verify zero secret leakage across all generated files
+            for entry in WalkDir::new(&dest).into_iter().filter_map(Result::ok) {
+                if entry.file_type().is_file()
+                    && let Ok(text) = fs::read_to_string(entry.path())
+                {
+                    assert_eq!(
+                        redact_secrets(&text),
+                        text,
+                        "secret pattern leaked in {} ({})",
+                        entry.path().display(),
+                        tpl.template_id
+                    );
+                }
+            }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn iss02_sandbox_blocks_parent_nested_target_and_delete_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDirGuard::new("iss02-sandbox");
+        let root = dir.0.join("workspace");
+        let outside = dir.0.join("outside");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let outside_victim = outside.join("victim.txt");
+        fs::write(&outside_victim, "ORIGINAL_OUTSIDE").unwrap();
+
+        // 1. Pre-existing parent symlink escaping sandbox: linked/marker.txt
+        symlink(&outside, root.join("linked")).unwrap();
+        assert!(matches!(
+            resolve_sandbox_path_no_symlink(&root, "linked/marker.txt"),
+            Err(PmError::SecurityBlocked(_))
+        ));
+        assert!(matches!(
+            atomic_write_bytes_in_sandbox(&root, "linked/marker.txt", b"pwned"),
+            Err(PmError::SecurityBlocked(_))
+        ));
+        assert!(!outside.join("marker.txt").exists());
+
+        // 2. Nested symlink: a/b/linked/file.txt
+        symlink(&outside, root.join("a/b/linked")).unwrap();
+        assert!(matches!(
+            atomic_write_bytes_in_sandbox(&root, "a/b/linked/file.txt", b"pwned"),
+            Err(PmError::SecurityBlocked(_))
+        ));
+        assert!(!outside.join("file.txt").exists());
+
+        // 3. Symlinked target file (live and dangling)
+        symlink(&outside_victim, root.join("sym_live.txt")).unwrap();
+        symlink(outside.join("dangling_new.txt"), root.join("sym_dangling.txt")).unwrap();
+        assert!(matches!(
+            atomic_write_bytes_in_sandbox(&root, "sym_live.txt", b"overwrite"),
+            Err(PmError::SecurityBlocked(_))
+        ));
+        assert!(matches!(
+            atomic_write_bytes_in_sandbox(&root, "sym_dangling.txt", b"create"),
+            Err(PmError::SecurityBlocked(_))
+        ));
+        assert_eq!(fs::read_to_string(&outside_victim).unwrap(), "ORIGINAL_OUTSIDE");
+        assert!(!outside.join("dangling_new.txt").exists());
+
+        // 4. Symlinked deletion target (direct symlink AND via symlinked parent)
+        assert!(matches!(
+            remove_file_in_sandbox(&root, "sym_live.txt"),
+            Err(PmError::SecurityBlocked(_))
+        ));
+        assert!(matches!(
+            remove_file_in_sandbox(&root, "linked/victim.txt"),
+            Err(PmError::SecurityBlocked(_))
+        ));
+        assert_eq!(fs::read_to_string(&outside_victim).unwrap(), "ORIGINAL_OUTSIDE");
+
+        // 5. Template import into directory containing symlink parent MUST fail without writing outside
+        let tpl_src = dir.0.join("tpl-src");
+        fs::create_dir_all(&tpl_src).unwrap();
+        seed_sample_project(&tpl_src, "Symlink Tpl");
+        atomic_write_bytes(&tpl_src.join("linked/marker.txt"), b"from-template").unwrap();
+        let pkg = dir.0.join("sym.tplpkg");
+        template::pack_template(&tpl_src, &pkg, "sym-tpl", "Sym Tpl", "1.0.0", "test").unwrap();
+
+        let imp_dest = dir.0.join("imp-dest");
+        fs::create_dir_all(&imp_dest).unwrap();
+        symlink(&outside, imp_dest.join("linked")).unwrap();
+        assert!(matches!(
+            template::import_template(&pkg, &imp_dest, "Dest"),
+            Err(PmError::SecurityBlocked(_))
+        ));
+        assert!(!outside.join("marker.txt").exists());
+
+        // 6. Checkpoint restore blocked when target path becomes a symlink
+        let cp_proj = dir.0.join("cp-proj");
+        fs::create_dir_all(&cp_proj).unwrap();
+        seed_sample_project(&cp_proj, "CP Sym");
+        atomic_write_bytes(&cp_proj.join("linked/marker.txt"), b"inside-safe").unwrap();
+        let cp = checkpoint::create_checkpoint(&cp_proj, "before-sym").unwrap();
+        fs::remove_dir_all(cp_proj.join("linked")).unwrap();
+        symlink(&outside, cp_proj.join("linked")).unwrap();
+        assert!(matches!(
+            checkpoint::restore_checkpoint(&cp_proj, &cp.checkpoint_id),
+            Err(PmError::SecurityBlocked(_))
+        ));
+        assert!(!outside.join("marker.txt").exists());
+    }
+
+    #[test]
+    fn iss01_l3_tickets_sqlite_single_use_and_strict_binding() {
+        let dir = TempDirGuard::new("l3-tickets");
+        let idx = index::LocalIndex::open(&dir.0.join("index.sqlite")).unwrap();
+
+        idx.insert_l3_ticket("l3t_1", "spec.freeze", "/proj/a", "hash_a", 1000, 5000)
+            .unwrap();
+        assert_eq!(idx.get_l3_ticket_expiry("l3t_1").unwrap(), Some(5000));
+
+        // Wrong command / project / params / expired all fail without consuming!
+        assert!(!idx.consume_l3_ticket("l3t_1", "secret.set", "/proj/a", "hash_a", 2000).unwrap());
+        assert!(!idx.consume_l3_ticket("l3t_1", "spec.freeze", "/proj/b", "hash_a", 2000).unwrap());
+        assert!(!idx.consume_l3_ticket("l3t_1", "spec.freeze", "/proj/a", "hash_b", 2000).unwrap());
+        assert!(!idx.consume_l3_ticket("l3t_1", "spec.freeze", "/proj/a", "hash_a", 5001).unwrap());
+
+        // Valid consume succeeds ONCE
+        assert!(idx.consume_l3_ticket("l3t_1", "spec.freeze", "/proj/a", "hash_a", 2000).unwrap());
+        // Replay MUST fail
+        assert!(!idx.consume_l3_ticket("l3t_1", "spec.freeze", "/proj/a", "hash_a", 2001).unwrap());
+    }
+
+    #[test]
+    fn iss21_allocate_port_with_hint_avoids_leased_and_live_bound_ports() {
+        let dir = TempDirGuard::new("port-hints");
+        let idx = index::LocalIndex::open(&dir.0.join("index.sqlite")).unwrap();
+
+        // Bind a live TCP listener on a port in 18100..=18999
+        let live_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = u32::from(live_listener.local_addr().unwrap().port());
+
+        // Hinting a live-bound port must fall back to a free port in 18100..=18999
+        let p_live_fallback = idx
+            .allocate_port_with_hint("proj_live", "web", Some(live_port))
+            .unwrap();
+        assert_ne!(p_live_fallback, live_port);
+        assert!((18100..=18999).contains(&p_live_fallback));
+
+        // Hinting a free preferred port honors it for Project 1, then allocates a different port for Project 2
+        let free_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pref = u32::from(free_probe.local_addr().unwrap().port());
+        drop(free_probe);
+
+        let p1 = idx
+            .allocate_port_with_hint("proj_1", "db", Some(pref))
+            .unwrap();
+        assert_eq!(p1, pref);
+
+        let p2 = idx
+            .allocate_port_with_hint("proj_2", "db", Some(pref))
+            .unwrap();
+        assert_ne!(p2, pref);
+        assert!((18100..=18999).contains(&p2));
     }
 }

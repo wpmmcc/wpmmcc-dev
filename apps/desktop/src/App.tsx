@@ -11,8 +11,10 @@ import {
   PackageCheck,
   RefreshCw,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Terminal,
+  Trash2,
   Wrench,
   X,
 } from "lucide-react";
@@ -37,8 +39,14 @@ import IssuesAgentsTab from "./components/IssuesAgentsTab";
 import DeliveryTab from "./components/DeliveryTab";
 import WorkspaceSafetyTab from "./components/WorkspaceSafetyTab";
 import CloudCollabTab from "./components/CloudCollabTab";
+import { joinOsPath } from "./utils/paths";
 
 type ViewId = "charter" | "board" | "preview" | "issues" | "safety" | "collab" | "delivery";
+
+function normalizeProjectPath(raw: string): string {
+  const cleaned = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  return /^[A-Za-z]:\//.test(cleaned) ? cleaned.toLowerCase() : cleaned;
+}
 
 export default function App() {
   const { locale, toggleLocale, t } = useI18n();
@@ -53,7 +61,17 @@ export default function App() {
   const [lastBusEvent, setLastBusEvent] = useState<string | null>(null);
   const [diagMessage, setDiagMessage] = useState<string | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
+  const [reindexing, setReindexing] = useState(false);
+  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [purgeFiles, setPurgeFiles] = useState(false);
+  const [deletingProject, setDeletingProject] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  const normalizedProjectDir = normalizeProjectPath(projectDir);
+  const activeProject = normalizedProjectDir
+    ? projects.find((p) => normalizeProjectPath(p.root_path) === normalizedProjectDir) ?? null
+    : null;
 
   const views: Array<{ id: ViewId; label: string; icon: typeof Layers }> = [
     { id: "charter", label: t("navCharter"), icon: Layers },
@@ -133,11 +151,66 @@ export default function App() {
     }
   };
 
+  const handleReindexProjects = async () => {
+    setReindexing(true);
+    try {
+      const res = await dispatch(projectDir.trim() || null, {
+        command: "project_reindex",
+      });
+      await loadProjects();
+      if (res.ok) {
+        const suffix = activeProject ? `: ${activeProject.name}` : "";
+        setDiagMessage(`${t("reindexProjectsDone")}${suffix}`);
+      } else {
+        setDiagMessage(res.error?.message ?? "Reindex failed");
+      }
+    } finally {
+      setReindexing(false);
+    }
+  };
+
+  const handleOpenDeleteModal = () => {
+    if (!activeProject) return;
+    setPurgeFiles(false);
+    setDeleteError(null);
+    setDeleteModalOpen(true);
+  };
+
+  const handleConfirmDeleteProject = async () => {
+    if (!activeProject) return;
+    setDeletingProject(true);
+    setDeleteError(null);
+    try {
+      const targetName = activeProject.name;
+      const shouldPurge = purgeFiles;
+      const res = await dispatch(projectDir, {
+        command: "project_delete",
+        params: {
+          project_id: activeProject.project_id,
+          purge_files: shouldPurge,
+        },
+      });
+      if (res.ok) {
+        setProjectDir("");
+        setDeleteModalOpen(false);
+        setPurgeFiles(false);
+        await loadProjects();
+        setDiagMessage(`${t("deleteProjectDone")}: ${targetName}`);
+      } else {
+        const msg = res.error?.message ?? "Delete failed";
+        setDeleteError(msg);
+        setDiagMessage(msg);
+      }
+    } finally {
+      setDeletingProject(false);
+    }
+  };
+
   const handleExportDiagnostics = async () => {
     setExportingDiag(true);
     try {
-      const logsDir = profileInfo?.logs_dir ?? "/tmp";
-      const outPath = `${logsDir}/wpmmcc-diagnostics-${Date.now()}.tar.gz`;
+      const logsDir = profileInfo?.logs_dir ?? joinOsPath(profileInfo?.data_dir ?? "~/.wpmmcc-dev", "logs");
+      const outPath = joinOsPath(logsDir, `wpmmcc-diagnostics-${Date.now()}.tar.gz`);
       const res = await dispatch(projectDir.trim() || null, {
         command: "diagnostics_export",
         params: { output_path: outPath },
@@ -231,7 +304,8 @@ export default function App() {
                   key={p.project_id}
                   onClick={() => setProjectDir(p.root_path)}
                   className={`block w-full truncate rounded-lg px-2.5 py-1.5 text-left transition ${
-                    projectDir === p.root_path
+                    normalizedProjectDir !== "" &&
+                    normalizedProjectDir === normalizeProjectPath(p.root_path)
                       ? "bg-emerald-50 font-semibold text-emerald-900"
                       : "text-slate-600 hover:bg-slate-100"
                   }`}
@@ -271,31 +345,53 @@ export default function App() {
             {exportingDiag ? t("exportingDiagnostics") : t("exportDiagnostics")}
           </button>
           {diagMessage && (
-            <div className="break-all text-[10px] text-emerald-800">{diagMessage}</div>
+            <div data-testid="diag-message" className="break-all text-[10px] text-emerald-800">
+              {diagMessage}
+            </div>
           )}
         </div>
       </aside>
 
       <main className="flex flex-1 flex-col overflow-hidden">
-        <header className="flex h-14 items-center justify-between gap-3 border-b border-slate-200 bg-white px-6">
-          <div className="flex flex-1 items-center gap-2">
-            <span className="text-xs font-medium text-slate-500">{t("currentProjectDir")}</span>
+        <header className="flex h-14 items-center justify-between gap-2 border-b border-slate-200 bg-white px-5">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <span className="shrink-0 text-xs font-medium text-slate-500">
+              {t("currentProjectDir")}
+            </span>
             <input
               value={projectDir}
               onChange={(e) => setProjectDir(e.target.value)}
               placeholder={t("projectDirPlaceholder")}
-              className="w-64 rounded-lg border border-slate-200 px-2.5 py-1 font-mono text-xs"
+              className="w-48 min-w-0 flex-1 max-w-xs rounded-lg border border-slate-200 px-2.5 py-1 font-mono text-xs"
             />
             <button
               onClick={() => void handleBrowseProject()}
-              className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
               <FolderOpen className="h-3.5 w-3.5" /> {t("browse")}
+            </button>
+            <button
+              data-testid="project-reindex-btn"
+              onClick={() => void handleReindexProjects()}
+              disabled={reindexing}
+              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${reindexing ? "animate-spin" : ""}`} />
+              {t("reindexProjectsBtn")}
+            </button>
+            <button
+              data-testid="project-delete-btn"
+              onClick={handleOpenDeleteModal}
+              disabled={!activeProject}
+              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-rose-200 bg-white px-2 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {t("deleteProjectBtn")}
             </button>
           </div>
 
           {/* Inline FTS5 Search */}
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             <input
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -303,11 +399,11 @@ export default function App() {
                 if (e.key === "Enter") void handleSearch();
               }}
               placeholder={t("ftsPlaceholder")}
-              className="w-48 rounded-lg border border-slate-200 px-2.5 py-1 text-xs"
+              className="w-40 rounded-lg border border-slate-200 px-2.5 py-1 text-xs"
             />
             <button
               onClick={() => void handleSearch()}
-              className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
               <Search className="h-3.5 w-3.5" /> {t("search")}
             </button>
@@ -316,7 +412,7 @@ export default function App() {
           <button
             onClick={() => void loadDiagnostics()}
             disabled={loading}
-            className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             {t("refreshDoctor")}
@@ -364,6 +460,7 @@ export default function App() {
             <OverviewTab
               projectDir={projectDir}
               refreshToken={refreshToken}
+              profileInfo={profileInfo}
               onSelectProjectDir={setProjectDir}
               onProjectsChanged={() => void loadProjects()}
               hwReport={hwReport}
@@ -382,6 +479,7 @@ export default function App() {
             <WorkspaceSafetyTab
               projectDir={projectDir}
               refreshToken={refreshToken}
+              profileInfo={profileInfo}
               onSelectProjectDir={setProjectDir}
               onProjectsChanged={() => void loadProjects()}
             />
@@ -390,12 +488,96 @@ export default function App() {
             <CloudCollabTab
               projectDir={projectDir}
               refreshToken={refreshToken}
+              profileInfo={profileInfo}
               onProjectsChanged={() => void loadProjects()}
             />
           )}
           {activeView === "delivery" && <DeliveryTab projectDir={projectDir} />}
         </div>
       </main>
+
+      {deleteModalOpen && activeProject && (
+        <div
+          data-testid="project-delete-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-100 text-rose-700">
+                  <ShieldAlert className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-amber-700">
+                    {t("confirmL3GateBadge")}
+                  </div>
+                  <h3 className="text-base font-bold text-slate-900">
+                    {t("deleteProjectTitle")}
+                  </h3>
+                </div>
+              </div>
+              <button
+                onClick={() => setDeleteModalOpen(false)}
+                disabled={deletingProject}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                aria-label={t("deleteProjectCancelBtn")}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="mt-3 text-xs leading-relaxed text-slate-600">
+              {t("deleteProjectDesc")}
+            </p>
+
+            <div className="mt-3 space-y-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+              <div className="font-semibold text-slate-900">{activeProject.name}</div>
+              <div className="break-all font-mono text-[11px] text-slate-600">
+                {activeProject.root_path}
+              </div>
+            </div>
+
+            <label className="mt-3 flex cursor-pointer items-start gap-2 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2.5 text-xs text-rose-900">
+              <input
+                type="checkbox"
+                data-testid="project-delete-purge-checkbox"
+                checked={purgeFiles}
+                onChange={(e) => setPurgeFiles(e.target.checked)}
+                disabled={deletingProject}
+                className="mt-0.5 rounded border-rose-300 text-rose-600 focus:ring-rose-500"
+              />
+              <span className="font-medium">{t("deleteProjectPurgeLabel")}</span>
+            </label>
+
+            {deleteError && (
+              <div className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                {deleteError}
+              </div>
+            )}
+
+            <div className="mt-5 flex items-center justify-end gap-2 text-xs">
+              <button
+                data-testid="project-delete-cancel-btn"
+                onClick={() => setDeleteModalOpen(false)}
+                disabled={deletingProject}
+                className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                {t("deleteProjectCancelBtn")}
+              </button>
+              <button
+                data-testid="project-delete-confirm-btn"
+                onClick={() => void handleConfirmDeleteProject()}
+                disabled={deletingProject}
+                className="rounded-lg bg-rose-600 px-4 py-2 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {deletingProject ? "..." : t("deleteProjectConfirmBtn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

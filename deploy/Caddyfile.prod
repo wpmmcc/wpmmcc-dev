@@ -1,0 +1,167 @@
+# Production Caddy v2 configuration for wpmmcc-dev (DOC-08 / DOC-09 / DOC-11)
+{
+	email {$ACME_EMAIL:ops@wpmmcc.dev}
+	servers {
+		protocols h1 h2 h3
+	}
+}
+
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "DENY"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+}
+
+(public_cors) {
+	@cors_preflight method OPTIONS
+	handle @cors_preflight {
+		header Access-Control-Allow-Origin "*"
+		header Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
+		header Access-Control-Allow-Headers "Range, If-None-Match, If-Modified-Since"
+		header Access-Control-Max-Age "86400"
+		respond "" 204
+	}
+	header {
+		Access-Control-Allow-Origin "*"
+		Access-Control-Allow-Methods "GET, HEAD, OPTIONS"
+		Access-Control-Expose-Headers "Content-Length, Content-Range, ETag, X-Checksum-Sha256, X-Content-Sha256, X-Checksum-Algorithm"
+	}
+}
+
+www.wpmmcc.dev {
+	import security_headers
+	redir https://wpmmcc.dev{uri} permanent
+}
+
+wpmmcc.dev {
+	import security_headers
+	encode zstd gzip
+	root * /srv/www/portal
+
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=31536000, immutable"
+
+	@index path / /index.html
+	header @index Cache-Control "no-cache"
+
+	try_files {path} /index.html
+	file_server
+}
+
+api.wpmmcc.dev {
+	import security_headers
+	encode zstd gzip
+
+	request_body {
+		max_size 64MB
+	}
+
+	# Restrict Prometheus /metrics strictly to loopback/private network (or replace with basic_auth)
+	@metrics path /metrics /metrics/*
+	handle @metrics {
+		@internal_metrics remote_ip 127.0.0.1 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+		handle @internal_metrics {
+			reverse_proxy cloud-api:8787
+		}
+		respond "Forbidden" 403
+	}
+
+	handle {
+		reverse_proxy cloud-api:8787 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+}
+
+admin.wpmmcc.dev {
+	import security_headers
+	encode zstd gzip
+
+	header {
+		X-Robots-Tag "noindex, nofollow"
+		Cache-Control "no-store"
+	}
+
+	@metrics path /metrics /metrics/*
+	handle @metrics {
+		respond "Forbidden" 403
+	}
+
+	@api path /v1/* /health
+	handle @api {
+		reverse_proxy cloud-api:8787 {
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle {
+		root * /srv/www/admin
+		try_files {path} /index.html
+		file_server
+	}
+}
+
+mirrors.wpmmcc.dev {
+	import security_headers
+	import public_cors
+	encode zstd gzip
+	root * /srv/mirrors
+
+	header {
+		X-Checksum-Algorithm "SHA-256"
+		X-Checksum-Policy "sha256-sidecar-required"
+	}
+
+	@sha256_sidecar path *.sha256
+	header @sha256_sidecar {
+		Content-Type "text/plain; charset=utf-8"
+		Cache-Control "public, max-age=3600"
+	}
+
+	@mirror_manifest path /registry/mirrors.json /mirrors.json
+	header @mirror_manifest {
+		Content-Type "application/json; charset=utf-8"
+		Cache-Control "public, max-age=300"
+	}
+
+	@archive_blobs path *.tar.gz *.tgz *.zip *.tar.zst *.exe
+	header @archive_blobs {
+		Cache-Control "public, max-age=31536000, immutable"
+	}
+
+	file_server
+}
+
+releases.wpmmcc.dev {
+	import security_headers
+	import public_cors
+	encode zstd gzip
+	root * /srv/releases
+
+	@updater_manifest path /desktop/* /latest.json
+	header @updater_manifest {
+		Cache-Control "no-cache, must-revalidate"
+	}
+
+	@sig_or_sha path *.sig *.sha256
+	header @sig_or_sha {
+		Content-Type "text/plain; charset=utf-8"
+		Cache-Control "public, max-age=3600"
+	}
+
+	@release_binaries path *.dmg *.msi *.exe *.AppImage *.deb *.rpm *.tar.gz *.nsis.zip
+	header @release_binaries {
+		Cache-Control "public, max-age=31536000, immutable"
+	}
+
+	file_server
+}

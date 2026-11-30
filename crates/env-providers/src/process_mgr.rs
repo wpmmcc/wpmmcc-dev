@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Child;
 use tokio::sync::Mutex;
 
-use crate::{CompressedLog, EnvContext, EnvError, ServiceSpec, compress_build_log};
+use crate::{
+    CompressedLog, EnvContext, EnvError, ServiceSpec, compress_build_log,
+    interpolate_service_placeholders, service_port_env_vars,
+};
 
 const PIDS_REL_DIR: &str = ".wpmmcc-dev/pids";
 const LOGS_REL_DIR: &str = ".wpmmcc-dev/logs";
@@ -60,18 +63,41 @@ impl ProcessManager {
         let log_out = File::create(&log_path)?;
         let log_err = log_out.try_clone()?;
 
-        let mut cmd = shell_command(start_cmd);
+        let mut effective_env = ctx.scoped_env.clone();
+        if !effective_env.contains_key("UV_PYTHON_INSTALL_DIR")
+            && let Some(rt_dir) = effective_env.get("WPMMCC_RUNTIMES_DIR").cloned()
+        {
+            effective_env.insert(
+                "UV_PYTHON_INSTALL_DIR".to_string(),
+                Path::new(&rt_dir)
+                    .join("uv-python")
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+        let port_envs = service_port_env_vars(ctx, spec, allocated_port);
+        for (k, v) in port_envs {
+            effective_env.insert(k, v);
+        }
+
+        let mut interpolated = interpolate_service_placeholders(start_cmd, ctx, spec);
+        if let Some(port) = allocated_port
+            && interpolated.contains("{{port}}")
+        {
+            interpolated = interpolated.replace("{{port}}", &port.to_string());
+        }
+        let effective_cmd =
+            rewrite_command_for_managed_runtimes(&interpolated, &effective_env, &spec.runtimes);
+
+        let mut cmd = shell_command(&effective_cmd);
         cmd.current_dir(&workdir)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_out))
             .stderr(Stdio::from(log_err))
             .kill_on_drop(false);
 
-        for (k, v) in &ctx.scoped_env {
+        for (k, v) in &effective_env {
             cmd.env(k, v);
-        }
-        if let Some(port) = allocated_port {
-            cmd.env("PORT", port.to_string());
         }
 
         let child = cmd
@@ -92,7 +118,7 @@ impl ProcessManager {
             .map_err(|e| EnvError::Exec(format!("序列化 PID 记录失败: {e}")))?;
         fs::write(&pid_file, json + "\n")?;
 
-        let key = process_key(&ctx.project_id, &spec.id);
+        let key = process_key(&ctx.project_root, &spec.id);
         self.children.lock().await.insert(key, child);
 
         Ok(rec)
@@ -103,21 +129,11 @@ impl ProcessManager {
         validate_service_id(service_id)?;
 
         let mut stopped = false;
-        let matching_keys: Vec<String> = {
-            let guard = self.children.lock().await;
-            guard
-                .keys()
-                .filter(|k| k.ends_with(&format!(":{service_id}")))
-                .cloned()
-                .collect()
-        };
-
-        for k in matching_keys {
-            if let Some(mut child) = self.children.lock().await.remove(&k) {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                stopped = true;
-            }
+        let target_key = process_key(project_root, service_id);
+        if let Some(mut child) = self.children.lock().await.remove(&target_key) {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stopped = true;
         }
 
         let pid_file = project_root.join(PIDS_REL_DIR).join(format!("{service_id}.json"));
@@ -161,6 +177,552 @@ pub fn read_pid_record(project_root: &Path, service_id: &str) -> Option<ManagedP
     serde_json::from_str(&raw).ok()
 }
 
+/// Pure-safe check whether an OS process ID is currently alive (excluding Unix zombies).
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let trimmed = stat.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('Z') && !trimmed.starts_with('X')
+    }
+    #[cfg(windows)]
+    {
+        let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.contains(&format!(",\"{pid}\","))
+    }
+}
+
+/// Default Windows `PATHEXT` extensions used when `PATHEXT` is unset.
+pub const DEFAULT_WINDOWS_PATHEXT: &[&str] = &[".COM", ".EXE", ".BAT", ".CMD"];
+
+/// Parse `PATHEXT` from `scoped_env` or process environment, falling back to `DEFAULT_WINDOWS_PATHEXT`.
+pub fn parse_pathext(scoped_env: &BTreeMap<String, String>) -> Vec<String> {
+    let raw = scoped_env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATHEXT"))
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var("PATHEXT").ok());
+    let mut exts = Vec::new();
+    if let Some(val) = raw {
+        for part in val.split(';') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = if trimmed.starts_with('.') {
+                trimmed.to_ascii_uppercase()
+            } else {
+                format!(".{}", trimmed.to_ascii_uppercase())
+            };
+            if !exts.contains(&normalized) {
+                exts.push(normalized);
+            }
+        }
+    }
+    if exts.is_empty() {
+        DEFAULT_WINDOWS_PATHEXT
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        exts
+    }
+}
+
+/// Cross-platform binary resolver across ordered search directories, honoring Windows `PATHEXT`
+/// (`.exe`, `.cmd`, `.bat`, `.com`) case-insensitively and skipping Microsoft Store `WindowsApps`
+/// Python aliases on Windows.
+pub fn resolve_binary_in_dirs(
+    name: &str,
+    dirs: &[PathBuf],
+    pathext: &[&str],
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return None;
+    }
+
+    let is_python_alias = clean.eq_ignore_ascii_case("python")
+        || clean.eq_ignore_ascii_case("python3")
+        || clean.eq_ignore_ascii_case("python.exe")
+        || clean.eq_ignore_ascii_case("python3.exe");
+
+    let effective_exts: Vec<String> = if pathext.is_empty() {
+        DEFAULT_WINDOWS_PATHEXT
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        pathext
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if s.starts_with('.') {
+                    s.to_string()
+                } else {
+                    format!(".{s}")
+                }
+            })
+            .collect()
+    };
+
+    for dir in dirs {
+        if dir.as_os_str().is_empty() || !dir.is_dir() {
+            continue;
+        }
+        if is_windows {
+            let lower_dir = dir.to_string_lossy().to_ascii_lowercase();
+            if is_python_alias && lower_dir.contains("windowsapps") {
+                continue;
+            }
+
+            let has_explicit_ext = Path::new(clean).extension().is_some();
+            if has_explicit_ext
+                && let Some(found) = find_file_in_dir_ci(dir, clean)
+            {
+                return Some(found);
+            }
+            for ext in &effective_exts {
+                let target_name = format!("{clean}{ext}");
+                if let Some(found) = find_file_in_dir_ci(dir, &target_name) {
+                    return Some(found);
+                }
+            }
+            if !has_explicit_ext
+                && let Some(found) = find_file_in_dir_ci(dir, clean)
+            {
+                return Some(found);
+            }
+        } else {
+            let candidate = dir.join(clean);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn find_file_in_dir_ci(dir: &Path, filename: &str) -> Option<PathBuf> {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(filename)
+            {
+                return Some(p);
+            }
+        }
+    }
+    let direct = dir.join(filename);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    None
+}
+
+/// Detect a binary in `WPMMCC_BIN_DIR` + effective `PATH` from `scoped_env` (falling back to
+/// process `PATH` only when `scoped_env` does not override `PATH`).
+pub fn detect_binary_in_path(bin: &str, scoped_env: &BTreeMap<String, String>) -> Option<PathBuf> {
+    detect_binary_in_path_os(bin, scoped_env, cfg!(target_os = "windows"))
+}
+
+pub(crate) fn detect_binary_in_path_os(
+    bin: &str,
+    scoped_env: &BTreeMap<String, String>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(bin_dir) = scoped_env
+        .get("WPMMCC_BIN_DIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        dirs.push(PathBuf::from(bin_dir));
+    }
+    let path_override = scoped_env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.clone());
+    match path_override {
+        Some(p) => dirs.extend(std::env::split_paths(&p)),
+        None => {
+            if let Some(sys_path) = std::env::var_os("PATH") {
+                dirs.extend(std::env::split_paths(&sys_path));
+            }
+        }
+    }
+
+    let pathext_owned = parse_pathext(scoped_env);
+    let pathext_refs: Vec<&str> = pathext_owned.iter().map(String::as_str).collect();
+    resolve_binary_in_dirs(bin, &dirs, &pathext_refs, is_windows)
+}
+
+/// Quote a shell argument or executable path safely across Unix (`sh -c`) and Windows (`cmd /C`).
+pub fn quote_shell_arg(arg: &str, is_windows: bool) -> String {
+    if is_windows {
+        if arg.is_empty() {
+            return "\"\"".to_string();
+        }
+        let needs_quote = arg.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '(' | ')' | '%')
+        });
+        if !needs_quote {
+            arg.to_string()
+        } else {
+            format!("\"{}\"", arg.replace('"', "\\\""))
+        }
+    } else {
+        if arg.is_empty() {
+            return "''".to_string();
+        }
+        let safe = arg.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.' | ':' | '@' | '+' | '=')
+        });
+        if safe {
+            arg.to_string()
+        } else {
+            format!("'{}'", arg.replace('\'', "'\\''"))
+        }
+    }
+}
+
+/// Quote an executable path for inclusion in a shell command line.
+pub fn quote_executable_for_shell(path: &Path, is_windows: bool) -> String {
+    quote_shell_arg(&path.to_string_lossy(), is_windows)
+}
+
+/// Rewrite bare `python3` / `python` (and `node`/`npm`/`npx` when declared in `runtimes`)
+/// invocations to route through managed `uv` or `mise` binaries when missing from effective `PATH`.
+pub fn rewrite_command_for_managed_runtimes(
+    command: &str,
+    scoped_env: &BTreeMap<String, String>,
+    runtimes: &BTreeMap<String, String>,
+) -> String {
+    rewrite_command_for_managed_runtimes_os(
+        command,
+        scoped_env,
+        runtimes,
+        cfg!(target_os = "windows"),
+    )
+}
+
+pub(crate) fn rewrite_command_for_managed_runtimes_os(
+    command: &str,
+    scoped_env: &BTreeMap<String, String>,
+    runtimes: &BTreeMap<String, String>,
+    is_windows: bool,
+) -> String {
+    let mut out = String::with_capacity(command.len() + 32);
+    let bytes = command.as_bytes();
+    let mut i = 0usize;
+    let mut at_cmd_start = true;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        if !in_single && !in_double && at_cmd_start {
+            // Consume leading whitespace
+            let ws_start = i;
+            while i < bytes.len() && command[i..].chars().next().is_some_and(char::is_whitespace) {
+                i += command[i..].chars().next().unwrap().len_utf8();
+            }
+            out.push_str(&command[ws_start..i]);
+            if i >= bytes.len() {
+                break;
+            }
+
+            // If starts with quote or separator, let normal scanning handle it
+            let first_ch = command[i..].chars().next().unwrap();
+            if matches!(first_ch, '\'' | '"' | ';' | '&' | '|' | '(' | ')') {
+                at_cmd_start = false;
+                continue;
+            }
+
+            // Read bare command token up to whitespace or shell separator
+            let tok_start = i;
+            while i < bytes.len() {
+                let ch = command[i..].chars().next().unwrap();
+                if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '\'' | '"') {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
+            let token = &command[tok_start..i];
+
+            // Keep `at_cmd_start = true` after leading `ENV_VAR=value` assignments.
+            if is_env_assignment_token(token) {
+                out.push_str(token);
+                continue;
+            }
+
+            let rewritten = rewrite_single_command_token(token, scoped_env, runtimes, is_windows);
+            out.push_str(&rewritten);
+            at_cmd_start = false;
+            continue;
+        }
+
+        let ch = command[i..].chars().next().unwrap();
+        if in_single {
+            out.push(ch);
+            i += ch.len_utf8();
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_double {
+            out.push(ch);
+            i += ch.len_utf8();
+            if ch == '\\' && i < bytes.len() {
+                let next = command[i..].chars().next().unwrap();
+                out.push(next);
+                i += next.len_utf8();
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+
+        if ch == '\'' {
+            in_single = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_double = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if command[i..].starts_with("&&") {
+            out.push_str("&&");
+            i += 2;
+            at_cmd_start = true;
+            continue;
+        }
+        if command[i..].starts_with("||") {
+            out.push_str("||");
+            i += 2;
+            at_cmd_start = true;
+            continue;
+        }
+        if matches!(ch, ';' | '|' | '&') {
+            out.push(ch);
+            i += 1;
+            at_cmd_start = true;
+            continue;
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn is_env_assignment_token(token: &str) -> bool {
+    let Some((lhs, _)) = token.split_once('=') else {
+        return false;
+    };
+    !lhs.is_empty()
+        && lhs
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn probe_host_python_version(bin_path: &Path) -> Option<String> {
+    let out = std::process::Command::new(bin_path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for line in combined.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Python ") {
+            let ver_tok = rest.split_whitespace().next().unwrap_or("").trim();
+            if !ver_tok.is_empty()
+                && ver_tok.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                return Some(ver_tok.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn host_python_is_usable(bin_path: &Path) -> bool {
+    probe_host_python_version(bin_path).is_some()
+}
+
+fn host_python_matches_version(bin_path: &Path, expected_ver: &str) -> bool {
+    let clean_expected = expected_ver.trim().trim_start_matches('v');
+    if clean_expected.is_empty() {
+        return host_python_is_usable(bin_path);
+    }
+    let Some(actual) = probe_host_python_version(bin_path) else {
+        return false;
+    };
+    actual == clean_expected
+        || actual.starts_with(&format!("{clean_expected}."))
+        || actual
+            .strip_prefix(clean_expected)
+            .is_some_and(|rest| rest.starts_with(['+', '-']))
+}
+
+fn rewrite_single_command_token(
+    token: &str,
+    scoped_env: &BTreeMap<String, String>,
+    runtimes: &BTreeMap<String, String>,
+    is_windows: bool,
+) -> String {
+    if token.contains('/') || token.contains('\\') {
+        return token.to_string();
+    }
+
+    if token == "python3" || token == "python" {
+        let py_ver = runtimes
+            .get("python")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(ver) = py_ver {
+            // Project explicitly declared a Python version: always route through managed `uv`
+            // or `mise` first so we never silently run a mismatched host Python or macOS stub.
+            if let Some(uv_path) = detect_binary_in_path_os("uv", scoped_env, is_windows) {
+                let uv_q = quote_executable_for_shell(&uv_path, is_windows);
+                return format!(
+                    "{uv_q} run --python {} python",
+                    quote_shell_arg(ver, is_windows)
+                );
+            }
+            if let Some(mise_path) = detect_binary_in_path_os("mise", scoped_env, is_windows) {
+                let mise_q = quote_executable_for_shell(&mise_path, is_windows);
+                return format!(
+                    "{mise_q} exec python@{} -- {token}",
+                    quote_shell_arg(ver, is_windows)
+                );
+            }
+
+            // No managed `uv`/`mise`: accept host binary only if `--version` matches declared version.
+            if token == "python3" {
+                if detect_binary_in_path_os("python3", scoped_env, is_windows)
+                    .is_some_and(|p| host_python_matches_version(&p, ver))
+                {
+                    return "python3".to_string();
+                }
+                if detect_binary_in_path_os("python", scoped_env, is_windows)
+                    .is_some_and(|p| host_python_matches_version(&p, ver))
+                {
+                    return "python".to_string();
+                }
+            } else {
+                if detect_binary_in_path_os("python", scoped_env, is_windows)
+                    .is_some_and(|p| host_python_matches_version(&p, ver))
+                {
+                    return "python".to_string();
+                }
+                if detect_binary_in_path_os("python3", scoped_env, is_windows)
+                    .is_some_and(|p| host_python_matches_version(&p, ver))
+                {
+                    return "python3".to_string();
+                }
+            }
+            return token.to_string();
+        }
+
+        // No explicit Python version declared: use usable host python3/python if present
+        // (rejecting broken stubs), otherwise fall back to managed `uv` / `mise`.
+        if token == "python3" {
+            if detect_binary_in_path_os("python3", scoped_env, is_windows)
+                .is_some_and(|p| host_python_is_usable(&p))
+            {
+                return token.to_string();
+            }
+            if is_windows
+                && detect_binary_in_path_os("python", scoped_env, is_windows)
+                    .is_some_and(|p| host_python_is_usable(&p))
+            {
+                return "python".to_string();
+            }
+        } else if detect_binary_in_path_os("python", scoped_env, is_windows)
+            .is_some_and(|p| host_python_is_usable(&p))
+        {
+            return token.to_string();
+        }
+
+        if let Some(uv_path) = detect_binary_in_path_os("uv", scoped_env, is_windows) {
+            let uv_q = quote_executable_for_shell(&uv_path, is_windows);
+            return format!("{uv_q} run python");
+        }
+
+        if let Some(mise_path) = detect_binary_in_path_os("mise", scoped_env, is_windows) {
+            let mise_q = quote_executable_for_shell(&mise_path, is_windows);
+            return format!("{mise_q} exec -- {token}");
+        }
+
+        return token.to_string();
+    }
+
+    if matches!(token, "node" | "npm" | "npx")
+        && let Some(node_ver) = runtimes
+            .get("node")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && let Some(mise_path) = detect_binary_in_path_os("mise", scoped_env, is_windows)
+    {
+        let mise_q = quote_executable_for_shell(&mise_path, is_windows);
+        return format!(
+            "{mise_q} exec node@{} -- {token}",
+            quote_shell_arg(node_ver, is_windows)
+        );
+    }
+
+    token.to_string()
+}
+
 /// Read and compress the service's log file while redacting any sensitive tokens.
 pub fn read_service_logs(project_root: &Path, service_id: &str) -> CompressedLog {
     if validate_service_id(service_id).is_err() {
@@ -197,14 +759,80 @@ pub fn read_service_logs(project_root: &Path, service_id: &str) -> CompressedLog
     compressed
 }
 
+/// Rewrite leading or chained `python3` invocations to `python` on Windows when `python3.exe`
+/// is absent outside the Microsoft Store `WindowsApps` stub directory.
+pub fn normalize_cross_os_command(command: &str) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        if !has_real_binary_on_path("python3.exe") && has_real_binary_on_path("python.exe") {
+            return rewrite_python3_token(command);
+        }
+    }
+    command.to_string()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn rewrite_python3_token(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut rest = command;
+    let mut at_cmd_start = true;
+    while !rest.is_empty() {
+        if at_cmd_start {
+            let trimmed = rest.trim_start();
+            let ws_len = rest.len() - trimmed.len();
+            out.push_str(&rest[..ws_len]);
+            rest = trimmed;
+            if let Some(after) = rest.strip_prefix("python3")
+                && (after.is_empty() || after.starts_with(char::is_whitespace))
+            {
+                out.push_str("python");
+                rest = after;
+                at_cmd_start = false;
+                continue;
+            }
+            at_cmd_start = false;
+        }
+        if let Some(after) = rest.strip_prefix("&&") {
+            out.push_str("&&");
+            rest = after;
+            at_cmd_start = true;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+            if ch == ';' || ch == '&' {
+                at_cmd_start = true;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn has_real_binary_on_path(exe_name: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let lower_dir = dir.to_string_lossy().to_ascii_lowercase();
+        if lower_dir.contains("windowsapps") {
+            continue;
+        }
+        if dir.join(exe_name).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn shell_command(command: &str) -> tokio::process::Command {
+    let normalized = normalize_cross_os_command(command);
     if cfg!(target_os = "windows") {
         let mut c = tokio::process::Command::new("cmd");
-        c.args(["/C", command]);
+        c.args(["/C", &normalized]);
         c
     } else {
         let mut c = tokio::process::Command::new("sh");
-        c.args(["-c", command]);
+        c.args(["-c", &normalized]);
         c
     }
 }
@@ -241,8 +869,9 @@ fn validate_service_id(service_id: &str) -> Result<(), EnvError> {
     Ok(())
 }
 
-fn process_key(project_id: &str, service_id: &str) -> String {
-    format!("{project_id}:{service_id}")
+fn process_key(project_root: &Path, service_id: &str) -> String {
+    let norm = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    format!("{}:{service_id}", norm.to_string_lossy())
 }
 
 async fn terminate_pid(pid: u32) -> bool {
@@ -265,5 +894,76 @@ async fn terminate_pid(pid: u32) -> bool {
             .status()
             .await
             .is_ok_and(|s| s.success())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_leading_and_chained_python3_tokens() {
+        assert_eq!(
+            rewrite_python3_token("python3 -m http.server 18310"),
+            "python -m http.server 18310"
+        );
+        assert_eq!(
+            rewrite_python3_token("cd api && python3 server.py --check"),
+            "cd api && python server.py --check"
+        );
+        // Should not clobber identifiers that only happen to contain `python3`
+        assert_eq!(
+            rewrite_python3_token("echo mypython3_helper && uv run app.py"),
+            "echo mypython3_helper && uv run app.py"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_service_substitutes_port_placeholder_and_sets_port_env() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-pm-port-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let pm = ProcessManager::new();
+        let ctx = EnvContext {
+            project_id: "proj_pm_port".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: BTreeMap::new(),
+        };
+        let spec = ServiceSpec {
+            id: "svc".into(),
+            label: "Port Placeholder Svc".into(),
+            provider: "mise".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: None,
+            models: vec![],
+            optional: false,
+            port: Some(18999),
+            runtimes: BTreeMap::new(),
+        };
+        let cmd = if cfg!(target_os = "windows") {
+            "echo arg={{port}} env=%PORT%"
+        } else {
+            "echo \"arg={{port}} env=$PORT\""
+        };
+        let rec = pm.spawn_service(&ctx, &spec, cmd, Some(18999)).await.unwrap();
+        assert_eq!(rec.port, Some(18999));
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let log = read_service_logs(&dir, "svc");
+        assert!(
+            log.excerpt.contains("arg=18999") && log.excerpt.contains("env=18999"),
+            "unexpected log excerpt: {}",
+            log.excerpt
+        );
+
+        let _ = pm.stop_service(&dir, "svc").await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

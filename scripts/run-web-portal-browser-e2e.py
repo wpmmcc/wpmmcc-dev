@@ -1,0 +1,1616 @@
+#!/usr/bin/env python3
+"""
+Zero-dependency Chrome Headless CDP Browser E2E Suite for `apps/web-portal`.
+
+Uses 100% Python 3 standard library + host Chrome/Chromium (via raw RFC 6455
+WebSocket Chrome DevTools Protocol) to drive real browser DOM interactions
+across all 6 Web Portal panels against a live `wpmmcc-cloud-api` backend and
+the compiled static SPA bundle (`apps/web-portal/dist`):
+
+  1. LegalComplianceModal  — open terms modal, verify all 5 compliance tabs, close
+  2. AccountPanel          — configure API Base URL, register account, verify
+                             DeepLink (`wpmmcc-dev://auth/callback`), email
+                             verification token flow, and active device sessions
+  3. BillingPanel          — $15/year Pro checkout, signed webhook settlement,
+                             UI refresh -> Pro badge + 1024 GB (1 TB) quota,
+                             electronic receipt drawer (`RCPT-...`)
+  4. TemplateMarketPanel   — build real `.tplpkg` tar.zst, attach via CDP
+                             `DOM.setFileInputFiles`, upload `designated_paid`
+                             template, verify catalog listing, generate `INV-` code
+  5. SharedProjectsPanel   — create shared project, provision paid collaborator
+                             via API, invite collaborator in UI, inspect member
+                             list, remove member in UI and verify removal
+  6. AdminConsolePanel     — unlock via `X-Admin-Secret` + live RFC 6238 TOTP,
+                             verify non-zero overview KPIs, upload official
+                             system template via `<input type="file">`, verify
+                             audit logs table, assert zero uncaught JS errors
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import io
+import json
+import mimetypes
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+try:
+    from compression import zstd as stdlib_zstd  # Python 3.14+
+except ImportError:
+    stdlib_zstd = None
+
+sys.dont_write_bytecode = True
+
+ROOT = Path(__file__).resolve().parent.parent
+
+ADMIN_SECRET = "portal-e2e-admin"
+ADMIN_TOTP_SECRET = "JBSWY3DPEHPK3PXP"
+ADMIN_ACTOR = "portal-e2e-admin@wpmmcc.dev"
+BILLING_HMAC_SECRET = "portal-e2e-billing"
+
+CREATOR_EMAIL = "creator@portal-e2e.test"
+CREATOR_PASS = "PortalE2E!2026"
+CREATOR_DEVICE = "chrome-e2e-device"
+
+COLLAB_EMAIL = "collab@portal-e2e.test"
+COLLAB_PASS = "CollabE2E!2026"
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def reserve_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def clean_no_proxy_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for var in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ):
+        env.pop(var, None)
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    return env
+
+
+def sign_hmac_b64(secret: str, payload: bytes) -> str:
+    digest = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
+def compute_totp(secret: str, unix_secs: int | None = None) -> str:
+    """Compute 6-digit RFC 6238 TOTP (HMAC-SHA1, 30s period)."""
+    cleaned = "".join(ch for ch in secret.upper() if not ch.isspace() and ch != "=")
+    pad = (-len(cleaned)) % 8
+    key = base64.b32decode(cleaned + ("=" * pad))
+    ts = int(time.time()) if unix_secs is None else int(unix_secs)
+    counter = ts // 30
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    code_int = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return f"{code_int % 1_000_000:06d}"
+
+
+def http_req(
+    url: str,
+    method: str = "GET",
+    json_body: Any = None,
+    raw_body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    token: str | None = None,
+    timeout: float = 20.0,
+) -> tuple[int, dict[str, str], bytes]:
+    hdrs = dict(headers or {})
+    body = raw_body
+    if json_body is not None:
+        body = json.dumps(json_body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    if token:
+        hdrs["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+    try:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, dict(err.headers), err.read()
+
+
+def http_json(
+    url: str,
+    method: str = "GET",
+    json_body: Any = None,
+    raw_body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    token: str | None = None,
+    timeout: float = 20.0,
+) -> tuple[int, Any]:
+    status, _, data = http_req(
+        url,
+        method=method,
+        json_body=json_body,
+        raw_body=raw_body,
+        headers=headers,
+        token=token,
+        timeout=timeout,
+    )
+    if not data:
+        return status, {}
+    try:
+        return status, json.loads(data.decode("utf-8"))
+    except Exception as exc:
+        raise AssertionError(
+            f"Expected JSON from {method} {url} (HTTP {status}), got: {data[:300]!r}"
+        ) from exc
+
+
+def build_tar_zst_bytes(entries: dict[str, bytes]) -> bytes:
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
+        for rel_path, content in entries.items():
+            info = tarfile.TarInfo(name=rel_path)
+            info.size = len(content)
+            info.mode = 0o644
+            tf.addfile(info, io.BytesIO(content))
+    raw_tar = tar_buf.getvalue()
+    if stdlib_zstd is not None:
+        return stdlib_zstd.compress(raw_tar)
+    zstd_bin = shutil.which("zstd")
+    if not zstd_bin:
+        raise RuntimeError(
+            "Neither Python compression.zstd nor `zstd` CLI is available to build .tplpkg archives"
+        )
+    proc = subprocess.run([zstd_bin, "-q", "-c"], input=raw_tar, capture_output=True, check=True)
+    return proc.stdout
+
+
+def create_valid_tplpkg(
+    dest: Path, *, slug: str, name: str, profile: str, version: str = "1.0.0"
+) -> Path:
+    """Create a spec-compliant `.tplpkg` tar.zst archive matching cloud-api scanner rules."""
+    entries = {
+        "template.json": json.dumps(
+            {
+                "id": slug,
+                "slug": slug,
+                "name": name,
+                "profile": profile,
+                "version": version,
+                "license": "Apache-2.0",
+            },
+            indent=2,
+        ).encode("utf-8"),
+        "scaffold/wpmmcc.json": json.dumps(
+            {"name": slug, "profile": profile, "version": version}, indent=2
+        ).encode("utf-8"),
+        "scaffold/workspace.toml": (
+            f'[workspace]\nname = "{slug}"\nprofile = "{profile}"\nversion = "{version}"\n'
+        ).encode("utf-8"),
+        "scaffold/AGENTS.md": (
+            f"# {name}\n\nClean zero-secret template archive for browser E2E verification.\n"
+        ).encode("utf-8"),
+        "scaffold/standards/constitution.md": (
+            "# Constitution\n\nFollow Apache-2.0 and zero-OpenSSL compliance baselines.\n"
+        ).encode("utf-8"),
+        "scaffold/README.md": f"# {name}\n".encode("utf-8"),
+    }
+    dest.write_bytes(build_tar_zst_bytes(entries))
+    return dest
+
+
+def find_chrome_binary(explicit: str | None = None) -> str:
+    if explicit:
+        p = Path(explicit)
+        if p.is_file():
+            return str(p)
+        found = shutil.which(explicit)
+        if found:
+            return found
+        raise FileNotFoundError(f"Configured Chrome binary not found: {explicit}")
+
+    for env_key in ("WPMMCC_CHROME_BIN", "CHROME_BIN"):
+        env_val = os.environ.get(env_key, "").strip()
+        if env_val and Path(env_val).is_file():
+            return env_val
+
+    fixed_candidates: list[str] = []
+    if sys.platform == "darwin":
+        fixed_candidates.extend(
+            [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            ]
+        )
+    elif os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        fixed_candidates.extend(
+            [
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                os.path.join(local_app, r"Google\Chrome\Application\chrome.exe"),
+            ]
+        )
+
+    for cand in fixed_candidates:
+        if cand and Path(cand).is_file():
+            return cand
+
+    for name in (
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "chrome",
+    ):
+        found = shutil.which(name)
+        if found:
+            return found
+
+    raise RuntimeError(
+        "Unable to locate Chrome/Chromium binary. Install Google Chrome or Chromium, "
+        "or pass --chrome-bin / WPMMCC_CHROME_BIN."
+    )
+
+
+def wait_for_health(url: str, proc: subprocess.Popen[bytes], name: str) -> None:
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise RuntimeError(
+                f"{name} exited early (code={proc.returncode}):\n"
+                f"STDOUT:\n{out.decode(errors='replace')}\n"
+                f"STDERR:\n{err.decode(errors='replace')}"
+            )
+        try:
+            status, body = http_json(f"{url}/health", timeout=3.0)
+            if status == 200 and isinstance(body, dict) and body.get("ok"):
+                return
+        except Exception:
+            pass
+        time.sleep(0.15)
+    raise RuntimeError(f"Timed out waiting for {name} /health at {url}")
+
+
+# =============================================================================
+# Static SPA Server (`apps/web-portal/dist`)
+# =============================================================================
+
+
+class StaticSpaServer:
+    def __init__(self, dist_dir: Path, verbose: bool = False) -> None:
+        self.dist_dir = dist_dir.resolve()
+        self.index_html = self.dist_dir / "index.html"
+        if not self.index_html.is_file():
+            raise FileNotFoundError(
+                f"Web portal static bundle missing: {self.index_html} "
+                "(build with `pnpm --filter wpmmcc-web-portal build`)"
+            )
+        self.verbose = verbose
+        self.port = reserve_loopback_port()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        dist_root = self.dist_dir
+        index_file = self.index_html
+        verbose = self.verbose
+
+        mime_overrides = {
+            ".html": "text/html; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".mjs": "application/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".ico": "image/x-icon",
+            ".woff2": "font/woff2",
+        }
+
+        class SpaHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                if verbose:
+                    log(f"[spa] {self.address_string()} - {fmt % args}")
+
+            def _serve_file(self, path: Path, send_body: bool) -> None:
+                data = path.read_bytes()
+                ext = path.suffix.lower()
+                ctype = mime_overrides.get(ext) or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(data)
+
+            def _handle(self, send_body: bool) -> None:
+                raw_path = urllib.parse.urlsplit(self.path).path
+                rel = urllib.parse.unquote(raw_path).lstrip("/")
+                if rel == "favicon.ico" and not (dist_root / "favicon.ico").is_file():
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+
+                candidate = (dist_root / rel).resolve() if rel else index_file
+                try:
+                    candidate.relative_to(dist_root)
+                except ValueError:
+                    self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+
+                if candidate.is_file():
+                    self._serve_file(candidate, send_body)
+                    return
+
+                # SPA fallback for routes without a file extension
+                if "." not in Path(rel).name:
+                    self._serve_file(index_file, send_body)
+                    return
+
+                body = b"Not Found"
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                self._handle(send_body=True)
+
+            def do_HEAD(self) -> None:
+                self._handle(send_body=False)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", self.port), SpaHandler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._server is not None:
+            try:
+                self._server.shutdown()
+                self._server.server_close()
+            except Exception:
+                pass
+            self._server = None
+
+
+# =============================================================================
+# Pure Python 3 Stdlib RFC 6455 WebSocket & Chrome DevTools Protocol Client
+# =============================================================================
+
+
+class RawWebSocket:
+    """Minimal, spec-compliant RFC 6455 WebSocket client built on stdlib `socket`."""
+
+    def __init__(self, ws_url: str, timeout: float = 30.0) -> None:
+        parsed = urllib.parse.urlparse(ws_url)
+        if parsed.scheme != "ws":
+            raise ValueError(f"Unsupported WebSocket scheme: {ws_url}")
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 80
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self._sock.settimeout(timeout)
+        self._buf = bytearray()
+        self._closed = False
+
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n"
+            f"\r\n"
+        ).encode("ascii")
+        self._sock.sendall(handshake)
+
+        header_bytes = self._read_until(b"\r\n\r\n")
+        header_text = header_bytes.decode("iso-8859-1")
+        lines = header_text.split("\r\n")
+        if not lines or " 101 " not in lines[0]:
+            raise RuntimeError(f"WebSocket handshake failed: {lines[0] if lines else header_text!r}")
+
+        resp_headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers[k.strip().lower()] = v.strip()
+
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + _WS_MAGIC_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        actual_accept = resp_headers.get("sec-websocket-accept", "")
+        if actual_accept != expected_accept:
+            raise RuntimeError(
+                f"Invalid Sec-WebSocket-Accept: expected={expected_accept!r} got={actual_accept!r}"
+            )
+
+    def _read_until(self, marker: bytes) -> bytes:
+        while True:
+            idx = self._buf.find(marker)
+            if idx != -1:
+                end = idx + len(marker)
+                out = bytes(self._buf[:end])
+                del self._buf[:end]
+                return out
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("EOF during WebSocket handshake")
+            self._buf.extend(chunk)
+
+    def _recv_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(65536, n - len(self._buf)))
+            if not chunk:
+                raise ConnectionError("WebSocket connection closed unexpectedly")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self._closed:
+            raise ConnectionError("WebSocket is closed")
+        header = bytearray()
+        header.append(0x80 | (opcode & 0x0F))
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length <= 0xFFFF:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+
+        mask_key = os.urandom(4)
+        header.extend(mask_key)
+        masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self, timeout: float | None = None) -> str:
+        prev_timeout = self._sock.gettimeout()
+        if timeout is not None:
+            self._sock.settimeout(timeout)
+        try:
+            fragments: list[bytes] = []
+            msg_opcode: int | None = None
+
+            while True:
+                b1, b2 = self._recv_exact(2)
+                fin = bool(b1 & 0x80)
+                opcode = b1 & 0x0F
+                masked = bool(b2 & 0x80)
+                length = b2 & 0x7F
+
+                if length == 126:
+                    length = struct.unpack("!H", self._recv_exact(2))[0]
+                elif length == 127:
+                    length = struct.unpack("!Q", self._recv_exact(8))[0]
+
+                mask_key = self._recv_exact(4) if masked else None
+                payload = self._recv_exact(length) if length > 0 else b""
+                if mask_key is not None:
+                    payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+                # Handle control frames (may be interleaved inside fragmented messages)
+                if opcode == 0x8:  # Close
+                    if not self._closed:
+                        try:
+                            self._send_frame(0x8, b"")
+                        except Exception:
+                            pass
+                        self._closed = True
+                    raise ConnectionError("WebSocket closed by remote peer")
+                if opcode == 0x9:  # Ping
+                    self._send_frame(0xA, payload)
+                    continue
+                if opcode == 0xA:  # Pong
+                    continue
+
+                if opcode != 0x0:
+                    msg_opcode = opcode
+                    fragments = [payload]
+                else:
+                    if msg_opcode is None:
+                        raise RuntimeError("Received WebSocket continuation frame without initial frame")
+                    fragments.append(payload)
+
+                if fin:
+                    data = b"".join(fragments)
+                    if msg_opcode == 0x1:
+                        return data.decode("utf-8")
+                    if msg_opcode == 0x2:
+                        return data.decode("utf-8", errors="replace")
+                    fragments = []
+                    msg_opcode = None
+        finally:
+            if timeout is not None:
+                self._sock.settimeout(prev_timeout)
+
+    def close(self) -> None:
+        if not self._closed:
+            try:
+                self._send_frame(0x8, b"")
+            except Exception:
+                pass
+            self._closed = True
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+
+
+class CDPClient:
+    """Zero-dependency Chrome DevTools Protocol client over `RawWebSocket`."""
+
+    def __init__(self, ws_url: str, verbose: bool = False) -> None:
+        self.ws = RawWebSocket(ws_url, timeout=30.0)
+        self.verbose = verbose
+        self._next_id = 0
+        self.uncaught_js_errors: list[str] = []
+        self.console_errors: list[str] = []
+        self.network_log_errors: list[str] = []
+        self._load_event_count = 0
+
+        for domain in ("Page", "Runtime", "DOM", "Log", "Network"):
+            self.call(f"{domain}.enable")
+
+    def close(self) -> None:
+        self.ws.close()
+
+    def _format_exception(self, details: dict[str, Any]) -> str:
+        exc = details.get("exception") or {}
+        desc = exc.get("description") or details.get("text") or "Unknown JS exception"
+        url = details.get("url") or ""
+        line = details.get("lineNumber")
+        col = details.get("columnNumber")
+        loc = f" ({url}:{line}:{col})" if url else ""
+        return f"{desc}{loc}"
+
+    def _dispatch_event(self, msg: dict[str, Any]) -> None:
+        method = msg.get("method", "")
+        params = msg.get("params") or {}
+        if method == "Runtime.exceptionThrown":
+            details = params.get("exceptionDetails") or {}
+            formatted = self._format_exception(details)
+            self.uncaught_js_errors.append(formatted)
+            if self.verbose:
+                log(f"[cdp-js-error] {formatted}")
+        elif method == "Runtime.consoleAPICalled":
+            if params.get("type") == "error":
+                args = params.get("args") or []
+                parts = [
+                    str(a.get("value") if "value" in a else a.get("description") or a.get("type"))
+                    for a in args
+                ]
+                text = " ".join(parts)
+                self.console_errors.append(text)
+                if self.verbose:
+                    log(f"[cdp-console-error] {text}")
+        elif method == "Log.entryAdded":
+            entry = params.get("entry") or {}
+            if entry.get("level") == "error":
+                text = f"{entry.get('source', 'log')}: {entry.get('text', '')} ({entry.get('url', '')})"
+                self.network_log_errors.append(text)
+                if self.verbose:
+                    log(f"[cdp-log-error] {text}")
+        elif method == "Page.loadEventFired":
+            self._load_event_count += 1
+
+    def call(self, method: str, params: dict[str, Any] | None = None, timeout: float = 25.0) -> dict[str, Any]:
+        self._next_id += 1
+        req_id = self._next_id
+        payload = {"id": req_id, "method": method, "params": params or {}}
+        self.ws.send_text(json.dumps(payload))
+
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"CDP call timed out after {timeout}s: {method}")
+            raw = self.ws.recv_text(timeout=remaining)
+            msg = json.loads(raw)
+            if "id" not in msg:
+                self._dispatch_event(msg)
+                continue
+            if msg["id"] != req_id:
+                continue
+            if "error" in msg:
+                err = msg["error"]
+                raise RuntimeError(f"CDP error for {method}: {err}")
+            return msg.get("result") or {}
+
+    def navigate(self, url: str, timeout: float = 20.0) -> None:
+        prev_loads = self._load_event_count
+        self.call("Page.navigate", {"url": url}, timeout=timeout)
+        deadline = time.monotonic() + timeout
+        while self._load_event_count <= prev_loads and time.monotonic() < deadline:
+            ready = self.eval_js("document.readyState")
+            if ready == "complete":
+                break
+            time.sleep(0.1)
+
+    def eval_js(self, expr: str, await_promise: bool = True, timeout: float = 25.0) -> Any:
+        res = self.call(
+            "Runtime.evaluate",
+            {
+                "expression": expr,
+                "returnByValue": True,
+                "awaitPromise": await_promise,
+                "userGesture": True,
+            },
+            timeout=timeout,
+        )
+        if "exceptionDetails" in res:
+            formatted = self._format_exception(res["exceptionDetails"])
+            self.uncaught_js_errors.append(formatted)
+            raise RuntimeError(f"JS evaluation exception: {formatted}\nExpr: {expr[:300]}")
+        remote = res.get("result") or {}
+        if remote.get("type") == "undefined":
+            return None
+        return remote.get("value")
+
+    def set_file_input(self, css_selector: str, file_path: str | Path) -> None:
+        abs_path = str(Path(file_path).resolve())
+        doc = self.call("DOM.getDocument", {"depth": -1, "pierce": True})
+        root_node_id = doc["root"]["nodeId"]
+        found = self.call("DOM.querySelector", {"nodeId": root_node_id, "selector": css_selector})
+        node_id = int(found.get("nodeId") or 0)
+        if node_id == 0:
+            raise RuntimeError(f"DOM.querySelector found no element matching: {css_selector}")
+        self.call("DOM.setFileInputFiles", {"nodeId": node_id, "files": [abs_path]})
+
+    def wait_for(
+        self,
+        predicate_js: str,
+        *,
+        timeout: float = 15.0,
+        interval: float = 0.12,
+        desc: str = "condition",
+    ) -> Any:
+        deadline = time.monotonic() + timeout
+        last_val: Any = None
+        while time.monotonic() < deadline:
+            val = self.eval_js(predicate_js)
+            if val:
+                return val
+            last_val = val
+            time.sleep(interval)
+        notice = self.eval_js(
+            "document.querySelector('[aria-live=\"polite\"]')?.innerText || ''"
+        )
+        body_snippet = (self.eval_js("document.body?.innerText || ''") or "")[:600]
+        raise AssertionError(
+            f"Timed out after {timeout:.1f}s waiting for {desc} (last={last_val!r})\n"
+            f"Notice bar: {notice!r}\n"
+            f"JS errors: {self.uncaught_js_errors}\n"
+            f"Console errors: {self.console_errors}\n"
+            f"Body snippet:\n{body_snippet}"
+        )
+
+    def set_input_value(self, css_selector: str, value: str) -> None:
+        js = f"""(() => {{
+            const el = document.querySelector({json.dumps(css_selector)});
+            if (!el) return {{ ok: false, error: "Element not found: " + {json.dumps(css_selector)} }};
+            el.scrollIntoView({{ block: "center" }});
+            el.focus();
+            const proto = el.tagName === "TEXTAREA"
+                ? window.HTMLTextAreaElement.prototype
+                : window.HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
+            setter.call(el, {json.dumps(value)});
+            el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            return {{ ok: true, value: el.value }};
+        }})()"""
+        res = self.eval_js(js)
+        if not res or not res.get("ok"):
+            raise AssertionError(f"Failed to set input {css_selector}: {res}")
+
+    def set_select_value(self, css_selector: str, value: str) -> None:
+        js = f"""(() => {{
+            const el = document.querySelector({json.dumps(css_selector)});
+            if (!el) return {{ ok: false, error: "Select not found: " + {json.dumps(css_selector)} }};
+            el.scrollIntoView({{ block: "center" }});
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value").set;
+            setter.call(el, {json.dumps(value)});
+            el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            return {{ ok: true, value: el.value }};
+        }})()"""
+        res = self.eval_js(js)
+        if not res or not res.get("ok") or res.get("value") != value:
+            raise AssertionError(f"Failed to set select {css_selector} to {value!r}: {res}")
+
+    def click_selector(self, css_selector: str) -> None:
+        js = f"""(() => {{
+            const el = document.querySelector({json.dumps(css_selector)});
+            if (!el) return {{ ok: false, error: "Element not found: " + {json.dumps(css_selector)} }};
+            if (el.disabled) return {{ ok: false, error: "Element is disabled: " + {json.dumps(css_selector)} }};
+            el.scrollIntoView({{ block: "center" }});
+            el.click();
+            return {{ ok: true, text: (el.innerText || "").trim() }};
+        }})()"""
+        res = self.eval_js(js)
+        if not res or not res.get("ok"):
+            raise AssertionError(f"Failed to click {css_selector}: {res}")
+
+    def click_button_text(
+        self,
+        text: str,
+        *,
+        exact: bool = False,
+        container_selector: str = "body",
+        index: int = 0,
+    ) -> str:
+        js = f"""(() => {{
+            const root = document.querySelector({json.dumps(container_selector)});
+            if (!root) return {{ ok: false, error: "Container not found: " + {json.dumps(container_selector)} }};
+            const target = {json.dumps(text)};
+            const exact = {json.dumps(exact)};
+            const matches = Array.from(root.querySelectorAll("button")).filter((btn) => {{
+                const t = (btn.innerText || btn.textContent || "").replace(/\\s+/g, " ").trim();
+                return exact ? t === target : t.includes(target);
+            }});
+            const btn = matches[{index}];
+            if (!btn) {{
+                return {{
+                    ok: false,
+                    error: "Button not found: " + target + " (matches=" + matches.length + ")",
+                }};
+            }}
+            if (btn.disabled) {{
+                return {{ ok: false, error: "Button disabled: " + (btn.innerText || "").trim() }};
+            }}
+            btn.scrollIntoView({{ block: "center" }});
+            btn.click();
+            return {{ ok: true, text: (btn.innerText || "").replace(/\\s+/g, " ").trim() }};
+        }})()"""
+        res = self.eval_js(js)
+        if not res or not res.get("ok"):
+            raise AssertionError(f"Failed to click button {text!r} in {container_selector!r}: {res}")
+        return str(res.get("text", ""))
+
+
+# =============================================================================
+# Full 6-Panel Web Portal Browser E2E Harness
+# =============================================================================
+
+
+class PortalBrowserE2E:
+    def __init__(
+        self,
+        *,
+        target_dir: Path,
+        dist_dir: Path,
+        chrome_bin: str | None = None,
+        keep_temp: bool = False,
+        verbose: bool = False,
+    ) -> None:
+        self.target_dir = target_dir.resolve()
+        self.dist_dir = dist_dir.resolve()
+        self.chrome_bin = find_chrome_binary(chrome_bin)
+        self.keep_temp = keep_temp
+        self.verbose = verbose
+
+        ext = ".exe" if os.name == "nt" else ""
+        self.cloud_bin = self.target_dir / f"wpmmcc-cloud-api{ext}"
+        if not self.cloud_bin.is_file():
+            raise FileNotFoundError(
+                f"Compiled wpmmcc-cloud-api binary missing: {self.cloud_bin} "
+                "(build with `cargo build -p wpmmcc-cloud-api`)"
+            )
+
+        self.tmp_root = Path(tempfile.mkdtemp(prefix="wpmmcc-portal-browser-e2e-"))
+        self.cloud_data_dir = self.tmp_root / "cloud-data"
+        self.chrome_profile_dir = self.tmp_root / "chrome-profile"
+        self.cloud_data_dir.mkdir(parents=True, exist_ok=True)
+        self.chrome_profile_dir.mkdir(parents=True, exist_ok=True)
+
+        self.spa_server = StaticSpaServer(self.dist_dir, verbose=verbose)
+        self.cloud_port = reserve_loopback_port()
+        self.cloud_url = f"http://127.0.0.1:{self.cloud_port}"
+        self.cdp_port = reserve_loopback_port()
+
+        self.cloud_proc: subprocess.Popen[bytes] | None = None
+        self.chrome_proc: subprocess.Popen[bytes] | None = None
+        self.cdp: CDPClient | None = None
+        self.checks_passed = 0
+
+    def assert_true(self, cond: bool, msg: str) -> None:
+        if not cond:
+            raise AssertionError(msg)
+
+    def pass_check(self, label: str) -> None:
+        self.checks_passed += 1
+        log(f"  [PASS #{self.checks_passed:02d}] {label}")
+
+    def start(self) -> None:
+        log(f"Using Chrome binary: {self.chrome_bin}")
+        log(f"Using cloud-api binary: {self.cloud_bin}")
+        log(f"Serving static SPA from: {self.dist_dir}")
+
+        # 1. Start Static SPA Server
+        self.spa_server.start()
+        log(f"Static SPA server listening at {self.spa_server.base_url}")
+
+        # 2. Start live wpmmcc-cloud-api
+        cloud_env = clean_no_proxy_env()
+        cloud_env["WPMMCC_EXPOSE_DEV_TOKENS"] = "1"
+        cloud_env["WPMMCC_ADMIN_TOTP_SECRET"] = ADMIN_TOTP_SECRET
+        cloud_env["WPMMCC_CORS_ORIGINS"] = self.spa_server.base_url
+        cloud_env["WPMMCC_RATE_LIMIT_PER_MIN"] = "600"
+
+        self.cloud_proc = subprocess.Popen(
+            [
+                str(self.cloud_bin),
+                "--listen",
+                f"127.0.0.1:{self.cloud_port}",
+                "--data-dir",
+                str(self.cloud_data_dir),
+                "--admin-secret",
+                ADMIN_SECRET,
+                "--billing-hmac-secret",
+                BILLING_HMAC_SECRET,
+            ],
+            env=cloud_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        wait_for_health(self.cloud_url, self.cloud_proc, "wpmmcc-cloud-api")
+        log(f"Live wpmmcc-cloud-api healthy at {self.cloud_url}")
+
+        # 3. Launch Headless Chrome with Remote Debugging
+        chrome_cmd = [
+            self.chrome_bin,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--no-proxy-server",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--metrics-recording-only",
+            "--mute-audio",
+            "--window-size=1440,960",
+            f"--remote-debugging-port={self.cdp_port}",
+            "--remote-debugging-address=127.0.0.1",
+            f"--user-data-dir={self.chrome_profile_dir}",
+        ]
+        if sys.platform.startswith("linux"):
+            chrome_cmd.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+        chrome_cmd.append("about:blank")
+
+        self.chrome_proc = subprocess.Popen(
+            chrome_cmd,
+            env=clean_no_proxy_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        ws_url = self._discover_page_ws_url()
+        self.cdp = CDPClient(ws_url, verbose=self.verbose)
+        log(f"Connected to Headless Chrome CDP on 127.0.0.1:{self.cdp_port}")
+
+    def _discover_page_ws_url(self) -> str:
+        list_url = f"http://127.0.0.1:{self.cdp_port}/json/list"
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if self.chrome_proc is not None and self.chrome_proc.poll() is not None:
+                out, err = self.chrome_proc.communicate()
+                raise RuntimeError(
+                    f"Chrome exited early (code={self.chrome_proc.returncode}):\n"
+                    f"STDOUT:\n{out.decode(errors='replace')}\n"
+                    f"STDERR:\n{err.decode(errors='replace')}"
+                )
+            try:
+                status, targets = http_json(list_url, timeout=3.0)
+                if status == 200 and isinstance(targets, list):
+                    for target in targets:
+                        if target.get("type") == "page" and target.get("webSocketDebuggerUrl"):
+                            return str(target["webSocketDebuggerUrl"])
+            except Exception:
+                pass
+            time.sleep(0.15)
+        raise RuntimeError(f"Timed out waiting for Chrome CDP target list at {list_url}")
+
+    def _settle_order_webhook(self, order_id: str) -> None:
+        raw_body = json.dumps({"order_id": order_id}).encode("utf-8")
+        sig = sign_hmac_b64(BILLING_HMAC_SECRET, raw_body)
+        status, data = http_json(
+            f"{self.cloud_url}/v1/billing/webhook",
+            method="POST",
+            raw_body=raw_body,
+            headers={"Content-Type": "application/json", "X-Billing-Signature": sig},
+        )
+        self.assert_true(
+            status == 200 and isinstance(data, dict) and data.get("ok") is True,
+            f"Signed billing webhook failed for {order_id}: HTTP {status} {data}",
+        )
+
+    def _provision_paid_user_api(self, email: str, password: str, device_id: str) -> tuple[str, str]:
+        st, reg = http_json(
+            f"{self.cloud_url}/v1/auth/register",
+            method="POST",
+            json_body={"email": email, "password": password, "device_id": device_id},
+        )
+        self.assert_true(
+            st == 200 and reg.get("ok") is True,
+            f"API register {email} failed: HTTP {st} {reg}",
+        )
+        token = str(reg["access_token"])
+        user_id = str(reg["user_id"])
+
+        co_st, co = http_json(
+            f"{self.cloud_url}/v1/billing/checkout",
+            method="POST",
+            token=token,
+            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+        )
+        self.assert_true(
+            co_st == 200 and co.get("ok") is True,
+            f"API checkout for {email} failed: HTTP {co_st} {co}",
+        )
+        self._settle_order_webhook(str(co["order_id"]))
+        return user_id, token
+
+    def run_all_panels(self) -> None:
+        assert self.cdp is not None
+        cdp = self.cdp
+
+        # Navigate Chrome to live Web Portal
+        cdp.navigate(f"{self.spa_server.base_url}/")
+        cdp.wait_for(
+            'document.body.innerText.includes("wpmmcc-dev 官方门户与控制中心")',
+            desc="initial Web Portal shell render",
+        )
+        self.pass_check("Loaded compiled React Web Portal in real Headless Chrome")
+
+        # =====================================================================
+        # Panel 1: LegalComplianceModal
+        # =====================================================================
+        log("\n[Panel 1/6] LegalComplianceModal")
+        cdp.click_button_text("《服务条款》", exact=True, container_selector="footer")
+        legal_dialog = '[role="dialog"][aria-label="法律合规与开源许可声明"]'
+        cdp.wait_for(
+            f'Boolean(document.querySelector({json.dumps(legal_dialog)}))',
+            desc="LegalComplianceModal dialog open",
+        )
+
+        tab_expectations = [
+            ("《服务条款》", ["免费端永久免登录原则", "$15/年 Pro 会员"]),
+            ("《隐私政策》", ["本地代码与密钥绝不上云", "iroh"]),
+            ("《退款与计费政策》", ["$15.00 / 年", "原路退款与权益原子回收"]),
+            ("《创作者模板安全规范》", ["25 MB", "Zip-Slip"]),
+            ("《开源许可合规声明 (零 OpenSSL)》", ["零 OpenSSL 强制约束", "rustls"]),
+        ]
+        for tab_title, expected_phrases in tab_expectations:
+            cdp.click_button_text(tab_title, exact=True, container_selector=legal_dialog)
+            for phrase in expected_phrases:
+                cdp.wait_for(
+                    f'(document.querySelector({json.dumps(legal_dialog)})?.innerText || "").includes({json.dumps(phrase)})',
+                    desc=f"legal tab {tab_title} text {phrase!r}",
+                )
+
+        cdp.click_button_text("我已知悉", exact=True, container_selector=legal_dialog)
+        cdp.wait_for(
+            f'!document.querySelector({json.dumps(legal_dialog)})',
+            desc="LegalComplianceModal closed",
+        )
+        self.pass_check("LegalComplianceModal opened, verified all 5 compliance tabs, and closed")
+
+        # =====================================================================
+        # Panel 2: AccountPanel (API Base URL, Register, DeepLink, Verify, Sessions)
+        # =====================================================================
+        log("\n[Panel 2/6] AccountPanel")
+        cdp.set_input_value('input[aria-label="Cloud API Base URL"]', self.cloud_url)
+        # Clear any pre-configuration network error logged for default :8787
+        cdp.wait_for(
+            """(() => {
+                const btn = Array.from(document.querySelectorAll("header button"))
+                    .find((b) => (b.innerText || "").includes("刷新状态"));
+                return Boolean(btn && !btn.disabled);
+            })()""",
+            desc="portal refresh after configuring live API Base URL",
+        )
+        cdp.network_log_errors.clear()
+
+        # Switch to Register tab and submit registration form
+        cdp.click_button_text("注册", exact=True)
+        cdp.wait_for(
+            'Array.from(document.querySelectorAll("button")).some((b) => (b.innerText || "").trim() === "注册并登录官网")',
+            desc="AccountPanel switched to Register tab",
+        )
+        cdp.set_input_value('input[placeholder="邮箱"]', CREATOR_EMAIL)
+        cdp.set_input_value('input[placeholder="密码 (>=6位)"]', CREATOR_PASS)
+        cdp.set_input_value('input[placeholder="设备标识 (device_id)"]', CREATOR_DEVICE)
+        cdp.click_button_text("注册并登录官网", exact=True)
+
+        # Verify DeepLink & authenticated user state
+        cdp.wait_for(
+            f'document.body.innerText.includes({json.dumps(CREATOR_EMAIL)}) && '
+            'document.body.innerText.includes("wpmmcc-dev://auth/callback")',
+            desc="creator registration & DeepLink rendering",
+        )
+        deeplink_href = cdp.eval_js(
+            'document.querySelector(\'a[href^="wpmmcc-dev://auth/callback"]\')?.getAttribute("href") || ""'
+        )
+        self.assert_true(
+            isinstance(deeplink_href, str)
+            and deeplink_href.startswith("wpmmcc-dev://auth/callback")
+            and "token=" in deeplink_href,
+            f"Missing or malformed DeepLink anchor href: {deeplink_href!r}",
+        )
+        self.pass_check(f"Registered {CREATOR_EMAIL} in UI and verified DeepLink ({deeplink_href[:48]}...)")
+
+        # Trigger email verification & submit dev-exposed verify token
+        cdp.wait_for(
+            'document.body.innerText.includes("待验证")',
+            desc="unverified email badge before verification",
+        )
+        cdp.click_button_text("发送验证令牌", exact=True)
+        verify_tok = cdp.wait_for(
+            '(document.querySelector(\'input[placeholder="输入邮箱验证令牌"]\')?.value || "").trim()',
+            desc="dev verify token auto-filled into verification input",
+        )
+        self.assert_true(
+            isinstance(verify_tok, str) and verify_tok.startswith("emv_"),
+            f"Unexpected verify token value: {verify_tok!r}",
+        )
+        cdp.click_button_text("完成验证", exact=True)
+        cdp.wait_for(
+            'document.body.innerText.includes("已验证") && !document.body.innerText.includes("输入邮箱验证令牌")',
+            desc="email verified state rendered",
+        )
+
+        # Verify active device sessions table shows CREATOR_DEVICE
+        cdp.wait_for(
+            f"""(() => {{
+                const rows = Array.from(document.querySelectorAll("table tbody tr"));
+                return rows.some((r) => {{
+                    const t = r.innerText || "";
+                    return t.includes({json.dumps(CREATOR_DEVICE)}) && t.includes("当前设备");
+                }});
+            }})()""",
+            desc="active device session row rendered",
+        )
+        self.pass_check(f"Completed email verification ({verify_tok[:12]}...) and verified active device session `{CREATOR_DEVICE}`")
+
+        # =====================================================================
+        # Panel 3: BillingPanel ($15/year USD & ¥108/year CNY toggle, webhook settle, 1TB quota, receipt)
+        # =====================================================================
+        log("\n[Panel 3/6] BillingPanel")
+        # Verify R-13 currency switch (Alipay -> ¥108.00 CNY, Stripe -> $15.00 USD)
+        cdp.click_button_text("支付宝 Alipay", exact=False)
+        cdp.wait_for(
+            'document.body.innerText.includes("¥108.00") && document.body.innerText.includes("CNY 计价")',
+            desc="Alipay currency toggle renders ¥108.00 CNY pricing",
+        )
+        cdp.click_button_text("Stripe", exact=True)
+        cdp.wait_for(
+            'document.body.innerText.includes("$15.00") && document.body.innerText.includes("USD 计价")',
+            desc="Stripe currency toggle renders $15.00 USD pricing",
+        )
+        cdp.click_button_text("订阅 $15", exact=False)
+        checkout_dialog = '[role="dialog"][aria-label="收银台支付确认"]'
+        modal_text = cdp.wait_for(
+            f"""(() => {{
+                const d = document.querySelector({json.dumps(checkout_dialog)});
+                if (!d) return "";
+                const t = d.innerText || "";
+                return t.includes("ord_") ? t : "";
+            }})()""",
+            desc="Billing checkout modal with order_id",
+        )
+        m_ord = re.search(r"ord_[A-Za-z0-9_-]+", str(modal_text))
+        self.assert_true(m_ord is not None, f"Could not extract order_id from checkout modal: {modal_text!r}")
+        order_id = m_ord.group(0)
+
+        # Settle order via signed billing webhook
+        self._settle_order_webhook(order_id)
+
+        # Click UI refresh inside checkout modal and close it
+        cdp.click_button_text("我已完成支付，刷新状态", exact=False, container_selector=checkout_dialog)
+        cdp.click_selector(f'{checkout_dialog} button[aria-label="关闭弹窗"]')
+        cdp.wait_for(
+            f'!document.querySelector({json.dumps(checkout_dialog)})',
+            desc="checkout modal closed",
+        )
+
+        # Assert Pro membership badge & 1024.00 GB (1 TB) relay quota rendered in DOM
+        cdp.wait_for(
+            'document.body.innerText.includes("Pro 年费有效") && '
+            'document.body.innerText.includes("1024.00 GB") && '
+            f'document.body.innerText.includes({json.dumps(order_id)})',
+            desc="Pro membership active badge and 1024.00 GB (1 TB) quota rendered",
+        )
+        # Verify order row shows paid and click "电子收据"
+        cdp.wait_for(
+            f"""(() => {{
+                const rows = Array.from(document.querySelectorAll("table tbody tr"));
+                return rows.some((r) => {{
+                    const t = r.innerText || "";
+                    return t.includes({json.dumps(order_id)}) && t.includes("paid");
+                }});
+            }})()""",
+            desc=f"order {order_id} settled to paid in billing table",
+        )
+        clicked_receipt = cdp.eval_js(
+            f"""(() => {{
+                const row = Array.from(document.querySelectorAll("table tbody tr"))
+                    .find((r) => (r.innerText || "").includes({json.dumps(order_id)}));
+                if (!row) return false;
+                const btn = Array.from(row.querySelectorAll("button"))
+                    .find((b) => (b.innerText || "").includes("电子收据"));
+                if (!btn) return false;
+                btn.scrollIntoView({{ block: "center" }});
+                btn.click();
+                return true;
+            }})()"""
+        )
+        self.assert_true(bool(clicked_receipt), f"Failed to click 电子收据 button for {order_id}")
+
+        receipt_dialog = '[role="dialog"][aria-label="电子收据凭证"]'
+        receipt_text = cdp.wait_for(
+            f"""(() => {{
+                const d = document.querySelector({json.dumps(receipt_dialog)});
+                if (!d) return "";
+                const t = d.innerText || "";
+                return t.includes("RCPT-") ? t : "";
+            }})()""",
+            desc="Electronic Receipt Drawer with RCPT- number",
+        )
+        expected_rcpt = f"RCPT-{order_id.upper()}"
+        self.assert_true(
+            expected_rcpt in str(receipt_text)
+            and "$15.00" in str(receipt_text)
+            and "paid" in str(receipt_text),
+            f"Receipt drawer missing expected details ({expected_rcpt}): {receipt_text!r}",
+        )
+        cdp.click_selector(f'{receipt_dialog} button[aria-label="关闭收据抽屉"]')
+        cdp.wait_for(f'!document.querySelector({json.dumps(receipt_dialog)})', desc="receipt drawer closed")
+        self.pass_check(f"Settled Pro checkout ({order_id}), verified 1024.00 GB quota & receipt `{expected_rcpt}`")
+
+        # =====================================================================
+        # Panel 4: TemplateMarketPanel (.tplpkg CDP file upload & INV- code)
+        # =====================================================================
+        log("\n[Panel 4/6] TemplateMarketPanel")
+        paid_slug = "portal-e2e-rag"
+        paid_name = "Portal E2E Paid Kit"
+        paid_pkg = create_valid_tplpkg(
+            self.tmp_root / "portal-e2e-paid.tplpkg",
+            slug=paid_slug,
+            name=paid_name,
+            profile="ai-llm",
+            version="1.0.0",
+        )
+
+        cdp.set_input_value('input[placeholder="模板 Slug (如 ai-rag-pro)"]', paid_slug)
+        cdp.set_input_value('input[placeholder="模板展示名称"]', paid_name)
+        cdp.set_input_value('input[placeholder="版本号 (1.0.0)"]', "1.0.0")
+
+        # Select creator upload Profile ("ai-llm") and Visibility ("designated_paid")
+        sel_res = cdp.eval_js(
+            """(() => {
+                const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value").set;
+                const selects = Array.from(document.querySelectorAll("select"));
+                const profSel = selects.find((s) =>
+                    Array.from(s.options).some((o) => o.text.includes("领域：ai-llm"))
+                );
+                const visSel = selects.find((s) =>
+                    !s.getAttribute("aria-label") &&
+                    Array.from(s.options).some((o) => o.value === "designated_paid")
+                );
+                if (!profSel || !visSel) return { ok: false, profFound: !!profSel, visFound: !!visSel };
+                setter.call(profSel, "ai-llm");
+                profSel.dispatchEvent(new Event("change", { bubbles: true }));
+                setter.call(visSel, "designated_paid");
+                visSel.dispatchEvent(new Event("change", { bubbles: true }));
+                return { ok: true, profile: profSel.value, visibility: visSel.value };
+            })()"""
+        )
+        self.assert_true(
+            isinstance(sel_res, dict)
+            and sel_res.get("ok") is True
+            and sel_res.get("profile") == "ai-llm"
+            and sel_res.get("visibility") == "designated_paid",
+            f"Failed to configure TemplateMarketPanel selects: {sel_res}",
+        )
+        cdp.set_select_value('select[aria-label="创作者模板分类 Category"]', "rag")
+        cdp.set_input_value('input[placeholder="标签（逗号分隔，如 rag,llm）"]', "rag,browser,e2e")
+        cdp.set_input_value('input[placeholder="模板简介"]', "Chrome CDP E2E designated_paid .tplpkg")
+
+        # Attach real `.tplpkg` archive via CDP DOM.setFileInputFiles
+        # Note: first `input[type="file"][accept=".tplpkg,.tar.zst"]` in DOM is creator upload input.
+        cdp.set_file_input('input[type="file"][accept=".tplpkg,.tar.zst"]', paid_pkg)
+        cdp.wait_for(
+            'document.body.innerText.includes("portal-e2e-paid.tplpkg") && '
+            'Array.from(document.querySelectorAll("button")).some((b) => (b.innerText || "").trim() === "上传 .tplpkg 并发布")',
+            desc="CDP file input attached portal-e2e-paid.tplpkg",
+        )
+        cdp.click_button_text("上传 .tplpkg 并发布", exact=True)
+
+        cdp.wait_for(
+            f'document.body.innerText.includes({json.dumps(paid_name)}) && '
+            f'document.body.innerText.includes({json.dumps(paid_slug)}) && '
+            'document.body.innerText.includes("指定付费授权")',
+            desc="uploaded designated_paid template visible in catalog",
+        )
+        tpl_id = cdp.wait_for(
+            """(() => {
+                const inp = document.querySelector('input[placeholder="或手动输入模板 ID (tpl_...)"]');
+                const v = (inp?.value || "").trim();
+                return v.startsWith("tpl_") ? v : "";
+            })()""",
+            desc="uploaded template_id populated into ACL section",
+        )
+        cdp.click_button_text("生成万次兑换码", exact=True)
+        invite_text = cdp.wait_for(
+            """(() => {
+                const text = document.body.innerText || "";
+                const m = text.match(/最新兑换码：(INV-[A-Za-z0-9_-]+)/);
+                return m ? m[1] : "";
+            })()""",
+            desc="INV- invite code rendered in TemplateMarketPanel",
+        )
+        self.pass_check(
+            f"Uploaded binary .tplpkg `{paid_slug}` ({tpl_id}) via CDP file input & generated invite `{invite_text}`"
+        )
+
+        # =====================================================================
+        # Panel 5: SharedProjectsPanel (create, API collab, add, list, remove)
+        # =====================================================================
+        log("\n[Panel 5/6] SharedProjectsPanel")
+        shared_name = "Portal E2E Shared Team"
+        cdp.set_input_value('input[placeholder="新建共享项目名称"]', shared_name)
+        cdp.click_button_text("创建共享项目", exact=True)
+        shared_id = cdp.wait_for(
+            """(() => {
+                const inp = document.querySelector('input[placeholder="共享项目 ID (shr_...)"]');
+                const v = (inp?.value || "").trim();
+                return v.startsWith("shr_") && document.body.innerText.includes("Portal E2E Shared Team") ? v : "";
+            })()""",
+            desc="Shared project created and rendered in SharedProjectsPanel",
+        )
+
+        # Pre-create second paid user via API
+        collab_uid, _ = self._provision_paid_user_api(COLLAB_EMAIL, COLLAB_PASS, "collab-api-dev")
+
+        # Invite collaborator via UI form
+        cdp.set_input_value('input[placeholder="受邀付费成员邮箱或 usr_ ID"]', COLLAB_EMAIL)
+        cdp.click_button_text("邀请成员", exact=True)
+        cdp.wait_for(
+            f'(document.querySelector(\'[aria-live="polite"]\')?.innerText || "").includes({json.dumps(collab_uid)}) || '
+            'document.body.innerText.includes("2/5 成员")',
+            desc="collaborator added to shared project",
+        )
+
+        # Open member management panel for our created project
+        opened_mgr = cdp.eval_js(
+            f"""(() => {{
+                const cards = Array.from(document.querySelectorAll("div")).filter(
+                    (el) => (el.innerText || "").includes({json.dumps(shared_id)})
+                );
+                for (const card of cards.reverse()) {{
+                    const btn = Array.from(card.querySelectorAll("button"))
+                        .find((b) => (b.innerText || "").includes("成员管理"));
+                    if (btn) {{
+                        btn.scrollIntoView({{ block: "center" }});
+                        btn.click();
+                        return true;
+                    }}
+                }}
+                return false;
+            }})()"""
+        )
+        self.assert_true(bool(opened_mgr), f"Failed to open 成员管理 for {shared_id}")
+
+        cdp.wait_for(
+            f"""(() => {{
+                const rows = Array.from(document.querySelectorAll("table tbody tr"));
+                return rows.some((r) => (r.innerText || "").includes({json.dumps(COLLAB_EMAIL)}));
+            }})()""",
+            desc=f"{COLLAB_EMAIL} rendered in shared project member list",
+        )
+
+        # Click "移除成员" on collaborator's row
+        clicked_remove = cdp.eval_js(
+            f"""(() => {{
+                const row = Array.from(document.querySelectorAll("table tbody tr"))
+                    .find((r) => (r.innerText || "").includes({json.dumps(COLLAB_EMAIL)}));
+                if (!row) return false;
+                const btn = Array.from(row.querySelectorAll("button"))
+                    .find((b) => (b.innerText || "").includes("移除成员"));
+                if (!btn) return false;
+                btn.scrollIntoView({{ block: "center" }});
+                btn.click();
+                return true;
+            }})()"""
+        )
+        self.assert_true(bool(clicked_remove), f"Failed to click 移除成员 for {COLLAB_EMAIL}")
+
+        cdp.wait_for(
+            f"""(() => {{
+                const rows = Array.from(document.querySelectorAll("table tbody tr"));
+                const stillThere = rows.some((r) => (r.innerText || "").includes({json.dumps(COLLAB_EMAIL)}));
+                const ownerPresent = rows.some((r) => (r.innerText || "").includes({json.dumps(CREATOR_EMAIL)}));
+                return ownerPresent && !stillThere;
+            }})()""",
+            desc=f"{COLLAB_EMAIL} removed from shared project member list",
+        )
+        self.pass_check(
+            f"Created shared project `{shared_id}`, invited paid member `{COLLAB_EMAIL}`, verified list & removed in UI"
+        )
+
+        # =====================================================================
+        # Panel 6: AdminConsolePanel (Secret + TOTP, Overview, Official Upload, Audit)
+        # =====================================================================
+        log("\n[Panel 6/6] AdminConsolePanel")
+        cdp.click_button_text("官网管理员后台 (admin)", exact=False, container_selector="header")
+        cdp.wait_for(
+            'document.body.innerText.includes("官网管理员后台（Admin Console · RBAC & TOTP MFA）")',
+            desc="AdminConsolePanel rendered",
+        )
+
+        totp_code = compute_totp(ADMIN_TOTP_SECRET)
+        cdp.set_input_value('input[placeholder="X-Admin-Secret（必填）"]', ADMIN_SECRET)
+        cdp.set_input_value('input[placeholder="X-Admin-Totp（可选 6 位 MFA 验证码）"]', totp_code)
+        cdp.set_input_value('input[placeholder="X-Admin-Actor（审计操作人标识）"]', ADMIN_ACTOR)
+        cdp.click_button_text("验证并进入管理后台", exact=True)
+
+        cdp.wait_for(
+            'document.body.innerText.includes("已验证解锁") && '
+            'document.body.innerText.includes("$30.00") && '
+            'document.body.innerText.includes("¥0.00") && '
+            'Boolean(document.querySelector("pre"))',
+            desc="Admin Console unlocked and USD/CNY separated overview KPI cards rendered",
+        )
+        overview_raw = cdp.eval_js('document.querySelector("pre")?.innerText || ""')
+        overview_data = json.loads(str(overview_raw))
+        self.assert_true(
+            int(overview_data.get("users_total", 0)) >= 2
+            and int(overview_data.get("active_paid_memberships", 0)) >= 2
+            and int(overview_data.get("templates_total", 0)) >= 1
+            and int(overview_data.get("orders_paid", 0)) >= 2
+            and int(overview_data.get("total_revenue_cents", 0)) >= 3000
+            and int(overview_data.get("total_revenue_usd_cents", 0)) >= 3000
+            and int(overview_data.get("total_revenue_cny_fen", -1)) == 0
+            and isinstance(overview_data.get("revenue_by_currency"), dict),
+            f"Unexpected Admin Overview metrics: {overview_data}",
+        )
+        self.pass_check(
+            "Unlocked Admin Console with Secret + RFC 6238 TOTP and verified Overview KPIs "
+            f"(users={overview_data['users_total']}, templates={overview_data['templates_total']}, "
+            f"paid_orders={overview_data['orders_paid']}, revenue=${overview_data['total_revenue_cents'] / 100:.2f})"
+        )
+
+        # Switch to Templates tab and upload Official System Template
+        cdp.click_button_text("模板安全审核", exact=False)
+        cdp.wait_for(
+            'document.body.innerText.includes("发布官方免费系统模板")',
+            desc="Admin official template upload form visible",
+        )
+
+        official_slug = "official-portal-e2e-web"
+        official_name = "Official Portal E2E Web Starter"
+        official_pkg = create_valid_tplpkg(
+            self.tmp_root / "official-e2e-web.tplpkg",
+            slug=official_slug,
+            name=official_name,
+            profile="web",
+            version="1.0.0",
+        )
+        # Refresh TOTP in case we crossed a 30-second boundary
+        cdp.set_input_value(
+            'input[placeholder="X-Admin-Totp（可选 6 位 MFA 验证码）"]',
+            compute_totp(ADMIN_TOTP_SECRET),
+        )
+        cdp.set_select_value('select[aria-label="官方模板领域 Profile"]', "web")
+        cdp.set_select_value('select[aria-label="官方模板分类 Category"]', "fullstack")
+        cdp.set_input_value('input[placeholder="模板 Slug (如 official-rag-kit)"]', official_slug)
+        cdp.set_input_value('input[placeholder="官方模板展示名称"]', official_name)
+        cdp.set_input_value('input[placeholder="版本号 (如 1.0.0)"]', "1.0.0")
+        cdp.set_input_value('input[placeholder="标签（逗号分隔，如 rag,nextjs,starter）"]', "official,web,e2e")
+        cdp.set_input_value(
+            'input[placeholder="官方模板详细描述（支持中文说明，自动安全编码请求头）"]',
+            "Browser E2E official free system template",
+        )
+
+        cdp.set_file_input('input[type="file"][accept=".tplpkg,.tar.zst"]', official_pkg)
+        cdp.wait_for(
+            'document.body.innerText.includes("official-e2e-web.tplpkg")',
+            desc="official .tplpkg file attached via CDP",
+        )
+        cdp.click_button_text("发布官方免费系统模板", exact=True)
+        cdp.wait_for(
+            f'document.body.innerText.includes({json.dumps(official_name)}) && '
+            'document.body.innerText.includes("官方系统")',
+            desc="uploaded official system template listed in Admin review queue",
+        )
+        self.pass_check(f"Uploaded Official System Template `{official_slug}` via Admin Console file input")
+
+        # Switch to Audit Logs tab and verify table renders audit entries
+        cdp.click_button_text("审计日志", exact=False)
+        audit_rows_count = cdp.wait_for(
+            f"""(() => {{
+                const rows = Array.from(document.querySelectorAll("table tbody tr"));
+                const hasActor = rows.some((r) => (r.innerText || "").includes({json.dumps(ADMIN_ACTOR)}));
+                return hasActor ? rows.length : 0;
+            }})()""",
+            desc="Admin Audit Logs table populated",
+        )
+        self.pass_check(f"Verified Admin Audit Logs table rendered ({audit_rows_count} entries with actor `{ADMIN_ACTOR}`)")
+
+        # Final zero-error assertions
+        self.assert_true(
+            cdp.uncaught_js_errors == [],
+            f"Expected zero uncaught JS errors, got: {cdp.uncaught_js_errors}",
+        )
+        self.assert_true(
+            cdp.console_errors == [],
+            f"Expected zero browser console.error logs, got: {cdp.console_errors}",
+        )
+        unexpected_log_errors = [
+            err
+            for err in cdp.network_log_errors
+            if not (self.cloud_port != 8787 and "127.0.0.1:8787" in err)
+        ]
+        self.assert_true(
+            unexpected_log_errors == [],
+            f"Expected zero post-config browser log errors, got: {unexpected_log_errors}",
+        )
+        self.pass_check("Verified uncaught_js_errors == [], console_errors == [], and zero post-config log errors")
+
+    def cleanup(self) -> None:
+        if self.cdp is not None:
+            try:
+                self.cdp.close()
+            except Exception:
+                pass
+            self.cdp = None
+
+        for proc in (self.chrome_proc, self.cloud_proc):
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+        self.chrome_proc = None
+        self.cloud_proc = None
+
+        self.spa_server.stop()
+
+        if not self.keep_temp and self.tmp_root.exists():
+            shutil.rmtree(self.tmp_root, ignore_errors=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run zero-dependency Chrome Headless CDP E2E across all 6 Web Portal panels."
+    )
+    parser.add_argument(
+        "--target-dir",
+        type=Path,
+        default=ROOT / "target" / "debug",
+        help="Directory containing compiled wpmmcc-cloud-api binary (default: target/debug)",
+    )
+    parser.add_argument(
+        "--dist-dir",
+        type=Path,
+        default=ROOT / "apps" / "web-portal" / "dist",
+        help="Directory containing compiled Web Portal SPA dist bundle",
+    )
+    parser.add_argument(
+        "--chrome-bin",
+        type=str,
+        default=None,
+        help="Optional explicit path to Chrome/Chromium executable",
+    )
+    parser.add_argument(
+        "--keep-temp",
+        action="store_true",
+        help="Preserve temporary directories for inspection after exit",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Log SPA requests and CDP error events verbosely",
+    )
+    args = parser.parse_args()
+
+    harness = PortalBrowserE2E(
+        target_dir=args.target_dir,
+        dist_dir=args.dist_dir,
+        chrome_bin=args.chrome_bin,
+        keep_temp=args.keep_temp,
+        verbose=args.verbose,
+    )
+    try:
+        harness.start()
+        harness.run_all_panels()
+        log(
+            f"\nALL 6 WEB PORTAL PANELS BROWSER E2E PASSED "
+            f"({harness.checks_passed} assertions verified, 0 uncaught JS errors)!"
+        )
+        return 0
+    except Exception as exc:
+        log(f"\n[FAIL] Web Portal Browser E2E failed: {exc}")
+        if harness.cloud_proc is not None and harness.cloud_proc.poll() is None:
+            harness.cloud_proc.terminate()
+        if harness.cloud_proc is not None:
+            try:
+                _, err = harness.cloud_proc.communicate(timeout=3)
+                if err:
+                    log(f"--- wpmmcc-cloud-api stderr ---\n{err.decode(errors='replace')[-2000:]}")
+            except Exception:
+                pass
+        return 1
+    finally:
+        harness.cleanup()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

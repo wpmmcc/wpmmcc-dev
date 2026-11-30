@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use wpmmcc_protocol::{
     BoardCard, ChangeDeltaCard, DecisionCard, IndexedProject, IssueRecord, PortLease, ProjectMode,
     ProjectProfile, SearchHit, SpecDocument, WpmmccProject,
@@ -18,6 +18,20 @@ use crate::PmError;
 
 const PORT_RANGE_START: u16 = 18100;
 const PORT_RANGE_END: u16 = 18999;
+
+/// Queued CLI L3 command awaiting out-of-band human approval in the desktop UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct L3PendingRequest {
+    pub request_id: String,
+    pub command_id: String,
+    pub project_dir: Option<String>,
+    pub project_scope: String,
+    pub params_sha256: String,
+    pub request_json: String,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub status: String,
+}
 
 /// Thread-safe handle to the profile-scoped SQLite index (`index.sqlite`).
 #[derive(Clone)]
@@ -311,6 +325,17 @@ impl LocalIndex {
 
     /// Allocate (or return an existing) collision-free loopback port in `18100..=18999`.
     pub fn allocate_port(&self, project_id: &str, service_id: &str) -> Result<u32, PmError> {
+        self.allocate_port_with_hint(project_id, service_id, None)
+    }
+
+    /// Allocate (or return an existing) collision-free loopback port, honoring `preferred_port`
+    /// only if no other lease holds it in SQLite AND `127.0.0.1:<port>` is not currently bound.
+    pub fn allocate_port_with_hint(
+        &self,
+        project_id: &str,
+        service_id: &str,
+        preferred_port: Option<u32>,
+    ) -> Result<u32, PmError> {
         let conn = self
             .conn
             .lock()
@@ -334,6 +359,20 @@ impl LocalIndex {
             .filter_map(|p| u16::try_from(p).ok())
             .collect();
 
+        if let Some(pref) = preferred_port
+            && let Ok(pref_u16) = u16::try_from(pref)
+            && pref_u16 >= 1024
+            && !used.contains(&pref_u16)
+            && TcpListener::bind(("127.0.0.1", pref_u16)).is_ok()
+        {
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO port_leases (project_id, service_id, port, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                params![project_id, service_id, u32::from(pref_u16), now],
+            )?;
+            return Ok(u32::from(pref_u16));
+        }
+
         for candidate in PORT_RANGE_START..=PORT_RANGE_END {
             if used.contains(&candidate) {
                 continue;
@@ -351,6 +390,238 @@ impl LocalIndex {
         Err(PmError::LockBusy(format!(
             "本地端口池 {PORT_RANGE_START}-{PORT_RANGE_END} 已耗尽"
         )))
+    }
+
+    /// Look up an existing port lease for `(project_id, service_id)` without allocating a new one.
+    pub fn find_port_lease(
+        &self,
+        project_id: &str,
+        service_id: &str,
+    ) -> Result<Option<u32>, PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let existing: Option<u32> = conn
+            .query_row(
+                "SELECT port FROM port_leases WHERE project_id = ?1 AND service_id = ?2",
+                params![project_id, service_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(existing)
+    }
+
+    /// Release all port leases held under `project_id` (or worktree lease namespace).
+    pub fn release_port_leases(&self, project_id: &str) -> Result<usize, PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let changed = conn.execute(
+            "DELETE FROM port_leases WHERE project_id = ?1",
+            params![project_id],
+        )?;
+        Ok(changed)
+    }
+
+    /// Release a single port lease `(project_id, service_id)`.
+    pub fn release_port_lease(&self, project_id: &str, service_id: &str) -> Result<usize, PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let changed = conn.execute(
+            "DELETE FROM port_leases WHERE project_id = ?1 AND service_id = ?2",
+            params![project_id, service_id],
+        )?;
+        Ok(changed)
+    }
+
+    /// Persist a newly issued single-use L3 UI approval ticket.
+    pub fn insert_l3_ticket(
+        &self,
+        ticket_id: &str,
+        command_id: &str,
+        project_scope: &str,
+        params_sha256: &str,
+        issued_at_ms: i64,
+        expires_at_ms: i64,
+    ) -> Result<(), PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        conn.execute(
+            "INSERT INTO l3_ui_tickets (ticket_id, command_id, project_scope, params_sha256, issued_at_ms, expires_at_ms, consumed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
+            params![
+                ticket_id,
+                command_id,
+                project_scope,
+                params_sha256,
+                issued_at_ms,
+                expires_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Look up `expires_at_ms` for an issued L3 UI ticket (used to reconstruct HMAC input).
+    pub fn get_l3_ticket_expiry(&self, ticket_id: &str) -> Result<Option<i64>, PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let exp: Option<i64> = conn
+            .query_row(
+                "SELECT expires_at_ms FROM l3_ui_tickets WHERE ticket_id = ?1",
+                params![ticket_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(exp)
+    }
+
+    /// Atomically consume a single-use L3 UI approval ticket iff unconsumed, unexpired, and bound
+    /// to exact `(command_id, project_scope, params_sha256)`.
+    pub fn consume_l3_ticket(
+        &self,
+        ticket_id: &str,
+        command_id: &str,
+        project_scope: &str,
+        params_sha256: &str,
+        now_ms: i64,
+    ) -> Result<bool, PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let changed = conn.execute(
+            "UPDATE l3_ui_tickets
+             SET consumed_at_ms = ?1
+             WHERE ticket_id = ?2
+               AND command_id = ?3
+               AND project_scope = ?4
+               AND params_sha256 = ?5
+               AND consumed_at_ms IS NULL
+               AND expires_at_ms >= ?1",
+            params![now_ms, ticket_id, command_id, project_scope, params_sha256],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Record a pending CLI L3 approval request for out-of-band Desktop UI review.
+    pub fn insert_pending_l3_request(&self, req: &L3PendingRequest) -> Result<(), PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let status = if req.status.trim().is_empty() {
+            "pending"
+        } else {
+            req.status.as_str()
+        };
+        conn.execute(
+            "INSERT INTO l3_pending_requests (
+                request_id, command_id, project_dir, project_scope, params_sha256,
+                request_json, created_at_ms, expires_at_ms, status
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                req.request_id,
+                req.command_id,
+                req.project_dir,
+                req.project_scope,
+                req.params_sha256,
+                req.request_json,
+                req.created_at_ms,
+                req.expires_at_ms,
+                status
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List unexpired pending CLI L3 approval requests ordered newest-first.
+    pub fn list_pending_l3_requests(&self, now_ms: i64) -> Result<Vec<L3PendingRequest>, PmError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT request_id, command_id, project_dir, project_scope, params_sha256,
+                    request_json, created_at_ms, expires_at_ms, status
+             FROM l3_pending_requests
+             WHERE status = 'pending' AND expires_at_ms >= ?1
+             ORDER BY created_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![now_ms], |r| {
+            Ok(L3PendingRequest {
+                request_id: r.get(0)?,
+                command_id: r.get(1)?,
+                project_dir: r.get(2)?,
+                project_scope: r.get(3)?,
+                params_sha256: r.get(4)?,
+                request_json: r.get(5)?,
+                created_at_ms: r.get(6)?,
+                expires_at_ms: r.get(7)?,
+                status: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically transition an unexpired pending L3 request from `'pending'` to `'approved'`.
+    /// Returns `Ok(None)` if missing, expired, or already approved/consumed.
+    pub fn consume_pending_l3_request(
+        &self,
+        request_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<L3PendingRequest>, PmError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE l3_pending_requests
+             SET status = 'approved'
+             WHERE request_id = ?1
+               AND status = 'pending'
+               AND expires_at_ms >= ?2",
+            params![request_id, now_ms],
+        )?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        let item: Option<L3PendingRequest> = tx
+            .query_row(
+                "SELECT request_id, command_id, project_dir, project_scope, params_sha256,
+                        request_json, created_at_ms, expires_at_ms, status
+                 FROM l3_pending_requests
+                 WHERE request_id = ?1",
+                params![request_id],
+                |r| {
+                    Ok(L3PendingRequest {
+                        request_id: r.get(0)?,
+                        command_id: r.get(1)?,
+                        project_dir: r.get(2)?,
+                        project_scope: r.get(3)?,
+                        params_sha256: r.get(4)?,
+                        request_json: r.get(5)?,
+                        created_at_ms: r.get(6)?,
+                        expires_at_ms: r.get(7)?,
+                        status: r.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        tx.commit()?;
+        Ok(item)
     }
 
     /// List all port leases recorded for a project.
@@ -407,6 +678,28 @@ fn init_schema(conn: &Connection) -> Result<(), PmError> {
             port INTEGER NOT NULL UNIQUE,
             updated_at TEXT NOT NULL,
             PRIMARY KEY (project_id, service_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS l3_ui_tickets (
+            ticket_id TEXT PRIMARY KEY,
+            command_id TEXT NOT NULL,
+            project_scope TEXT NOT NULL,
+            params_sha256 TEXT NOT NULL,
+            issued_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            consumed_at_ms INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS l3_pending_requests (
+            request_id TEXT PRIMARY KEY,
+            command_id TEXT NOT NULL,
+            project_dir TEXT,
+            project_scope TEXT NOT NULL,
+            params_sha256 TEXT NOT NULL,
+            request_json TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
         );
 
         CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(

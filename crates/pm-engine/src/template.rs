@@ -20,8 +20,9 @@ use wpmmcc_protocol::{
 };
 
 use crate::{
-    PmError, atomic_write_bytes, atomic_write_json, checkpoint, is_workspace_excluded,
-    normalize_safe_rel_path, sha256_hex, slugify_name, validate_safe_id,
+    PmError, atomic_write_bytes_in_sandbox, checkpoint, create_dir_in_sandbox,
+    is_workspace_excluded, normalize_safe_rel_path, resolve_sandbox_path_no_symlink, sha256_hex,
+    slugify_name, validate_safe_id,
 };
 
 const TEMPLATE_LOCK_FILE: &str = ".template-lock.json";
@@ -189,6 +190,14 @@ pub fn import_template(
     let canonical_dest = fs::canonicalize(dest_dir)?;
     let slug = slugify_name(clean_name);
 
+    // Pre-validate every destination path against pre-existing symlinks before writing any file.
+    for (rel_posix, _) in &parsed.scaffold_files {
+        if is_workspace_excluded(rel_posix) {
+            continue;
+        }
+        resolve_sandbox_path_no_symlink(&canonical_dest, rel_posix)?;
+    }
+
     let managed_set: BTreeSet<String> = parsed.report.manifest.managed_paths.iter().cloned().collect();
     let mut managed_hashes = BTreeMap::new();
     let mut imported_files_count = 0u32;
@@ -198,7 +207,7 @@ pub fn import_template(
             continue;
         }
         let rendered = render_placeholders(raw_content, clean_name, &slug);
-        atomic_write_bytes(&canonical_dest.join(rel_posix), &rendered)?;
+        atomic_write_bytes_in_sandbox(&canonical_dest, rel_posix, &rendered)?;
         imported_files_count = imported_files_count.saturating_add(1);
         if managed_set.contains(rel_posix) {
             managed_hashes.insert(rel_posix.clone(), sha256_hex(&rendered));
@@ -220,7 +229,7 @@ pub fn import_template(
         ".wpmmcc-dev/logs",
         ".wpmmcc-dev/artifacts",
     ] {
-        fs::create_dir_all(canonical_dest.join(sub))?;
+        create_dir_in_sandbox(&canonical_dest, sub)?;
     }
 
     let project_id = format!("proj_{}", Uuid::new_v4().simple());
@@ -235,7 +244,8 @@ pub fn import_template(
         created_at: Utc::now().to_rfc3339(),
         spec_frozen: false,
     };
-    if let Ok(existing_raw) = fs::read_to_string(canonical_dest.join("wpmmcc.json"))
+    let proj_json_path = resolve_sandbox_path_no_symlink(&canonical_dest, "wpmmcc.json")?;
+    if let Ok(existing_raw) = fs::read_to_string(&proj_json_path)
         && let Ok(mut existing_proj) = serde_json::from_str::<WpmmccProject>(&existing_raw)
     {
         existing_proj.project_id = project_id;
@@ -244,7 +254,8 @@ pub fn import_template(
         existing_proj.created_at = Utc::now().to_rfc3339();
         project = existing_proj;
     }
-    atomic_write_json(&canonical_dest.join("wpmmcc.json"), &project)?;
+    let proj_bytes = format!("{}\n", serde_json::to_string_pretty(&project)?);
+    atomic_write_bytes_in_sandbox(&canonical_dest, "wpmmcc.json", proj_bytes.as_bytes())?;
 
     let lock = TemplateLock {
         schema_version: "1.0".to_string(),
@@ -254,7 +265,8 @@ pub fn import_template(
         managed_files: managed_hashes,
         updated_at: Utc::now().to_rfc3339(),
     };
-    atomic_write_json(&canonical_dest.join(TEMPLATE_LOCK_FILE), &lock)?;
+    let lock_bytes = format!("{}\n", serde_json::to_string_pretty(&lock)?);
+    atomic_write_bytes_in_sandbox(&canonical_dest, TEMPLATE_LOCK_FILE, lock_bytes.as_bytes())?;
 
     Ok(TemplateImportReport {
         project,
@@ -293,13 +305,21 @@ pub fn upgrade_template(
     let from_version = lock.template_version.clone();
     let to_version = parsed.report.manifest.version.clone();
 
+    let managed_set: BTreeSet<String> = parsed.report.manifest.managed_paths.iter().cloned().collect();
+    // Pre-validate every managed path before creating checkpoint or mutating workspace.
+    for (rel_posix, _) in &parsed.scaffold_files {
+        if !managed_set.contains(rel_posix) || is_workspace_excluded(rel_posix) {
+            continue;
+        }
+        resolve_sandbox_path_no_symlink(&canonical_root, rel_posix)?;
+    }
+
     // Always capture an automatic shadow snapshot first so user customizations remain recoverable.
     let safety_cp = checkpoint::create_checkpoint(
         &canonical_root,
         &format!("Auto checkpoint before template upgrade to {to_version}"),
     )?;
 
-    let managed_set: BTreeSet<String> = parsed.report.manifest.managed_paths.iter().cloned().collect();
     let mut updated_files = Vec::new();
     let mut conflict_warnings = Vec::new();
 
@@ -307,7 +327,7 @@ pub fn upgrade_template(
         if !managed_set.contains(rel_posix) || is_workspace_excluded(rel_posix) {
             continue;
         }
-        let target = canonical_root.join(rel_posix);
+        let target = resolve_sandbox_path_no_symlink(&canonical_root, rel_posix)?;
         if target.is_file()
             && let Some(prev_hash) = lock.managed_files.get(rel_posix)
         {
@@ -320,7 +340,7 @@ pub fn upgrade_template(
             }
         }
         let rendered = render_placeholders(raw_content, &project.name, &project.slug);
-        atomic_write_bytes(&target, &rendered)?;
+        atomic_write_bytes_in_sandbox(&canonical_root, rel_posix, &rendered)?;
         lock.managed_files
             .insert(rel_posix.clone(), sha256_hex(&rendered));
         updated_files.push(rel_posix.clone());
@@ -337,7 +357,8 @@ pub fn upgrade_template(
     lock.template_version = to_version.clone();
     lock.source_path = tplpkg_path.to_string_lossy().to_string();
     lock.updated_at = Utc::now().to_rfc3339();
-    atomic_write_json(&lock_path, &lock)?;
+    let lock_bytes = format!("{}\n", serde_json::to_string_pretty(&lock)?);
+    atomic_write_bytes_in_sandbox(&canonical_root, TEMPLATE_LOCK_FILE, lock_bytes.as_bytes())?;
 
     Ok(TemplateUpgradeReport {
         template_id: lock.template_id,
@@ -456,6 +477,9 @@ fn collect_template_source_files(canonical_root: &Path) -> Result<Vec<(String, P
     for entry in walker.into_iter().filter_entry(|e| {
         if e.depth() == 0 {
             return true;
+        }
+        if e.file_type().is_symlink() {
+            return false;
         }
         let Ok(rel) = e.path().strip_prefix(canonical_root) else {
             return false;

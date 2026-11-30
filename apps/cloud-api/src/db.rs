@@ -1,13 +1,26 @@
-//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql`.
+//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` + `0002_beta1_beta2_admin_audit.sql` + `0003_official_templates_and_versions.sql` + `0004_order_entitlement_batches.sql` + `0005_currency_partial_refund_and_backfill.sql`.
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
+use uuid::Uuid;
 
 use crate::CloudError;
+
+static LEDGER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Generate a strictly monotonically sortable ID (`{prefix}_{millis:013}_{seq:08}_{rand8}`)
+/// so FIFO ordering by `(timestamp, id)` is deterministic even within the same millisecond.
+pub fn next_ledger_id(prefix: &str) -> String {
+    let millis = Utc::now().timestamp_millis().max(0) as u64;
+    let seq = LEDGER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rand8 = &Uuid::new_v4().simple().to_string()[..8];
+    format!("{prefix}_{millis:013}_{seq:08}_{rand8}")
+}
 
 pub const ONE_TB_BYTES: i64 = 1_099_511_627_776;
 pub const MAX_PUBLISHED_TEMPLATES: i64 = 100;
@@ -17,6 +30,10 @@ pub const MAX_ACTIVE_DEVICES_PER_USER: i64 = 5;
 pub const MAX_RELAY_BPS: u64 = 10_000_000;
 pub const PRICE_MEMBERSHIP_CENTS: i64 = 1500;
 pub const PRICE_TOPUP_1TB_CENTS: i64 = 300;
+pub const PRICE_MEMBERSHIP_CNY_FEN: i64 = 10_800;
+pub const PRICE_TOPUP_1TB_CNY_FEN: i64 = 2_200;
+pub const OFFICIAL_SYSTEM_USER_ID: &str = "usr_official_system";
+pub const OFFICIAL_SYSTEM_EMAIL: &str = "official@wpmmcc.dev";
 
 #[derive(Clone)]
 pub struct CloudDb {
@@ -74,6 +91,24 @@ pub fn count_user_shared_projects(conn: &Connection, user_id: &str) -> Result<i6
     Ok(count)
 }
 
+fn ensure_sqlite_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    column_def: &str,
+) -> Result<(), CloudError> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let existing = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !existing.iter().any(|c| c == column) {
+        let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {column_def}");
+        conn.execute(&alter, [])?;
+    }
+    Ok(())
+}
+
 fn init_schema(conn: &Connection) -> Result<(), CloudError> {
     conn.execute_batch(
         "
@@ -86,6 +121,9 @@ fn init_schema(conn: &Connection) -> Result<(), CloudError> {
             id TEXT PRIMARY KEY,
             email TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
+            email_verified INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'active',
+            role TEXT NOT NULL DEFAULT 'user',
             created_at TEXT NOT NULL
         );
 
@@ -96,6 +134,35 @@ fn init_schema(conn: &Connection) -> Result<(), CloudError> {
             created_at TEXT NOT NULL,
             expires_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS email_verifications (
+            token TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id),
+            email TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            verified_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_email_verifications_user ON email_verifications (user_id);
+
+        CREATE TABLE IF NOT EXISTS password_resets (
+            token TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id),
+            expires_at TEXT NOT NULL,
+            used_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets (user_id);
+
+        CREATE TABLE IF NOT EXISTS admin_audit_logs (
+            id TEXT PRIMARY KEY,
+            admin_actor TEXT NOT NULL,
+            action TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            detail_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created ON admin_audit_logs (created_at);
 
         CREATE TABLE IF NOT EXISTS memberships (
             user_id TEXT PRIMARY KEY REFERENCES users(id),
@@ -125,9 +192,57 @@ fn init_schema(conn: &Connection) -> Result<(), CloudError> {
             user_id TEXT NOT NULL REFERENCES users(id),
             sku TEXT NOT NULL,
             amount_cents INTEGER NOT NULL,
+            currency TEXT NOT NULL DEFAULT 'USD',
+            refunded_amount_cents INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL,
+            provider TEXT NOT NULL DEFAULT 'stripe',
+            checkout_url TEXT,
+            qr_code_url TEXT,
+            paid_at TEXT,
+            refunded_at TEXT,
+            provider_trade_no TEXT,
+            refund_request_id TEXT,
+            refund_channel_status TEXT,
+            refund_provider_id TEXT,
             created_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS billing_refund_events (
+            refund_key TEXT PRIMARY KEY,
+            order_id TEXT NOT NULL REFERENCES billing_orders(order_id),
+            amount_cents INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_billing_refund_events_order
+            ON billing_refund_events (order_id);
+
+        CREATE TABLE IF NOT EXISTS membership_grants (
+            grant_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id),
+            order_id TEXT UNIQUE,
+            days INTEGER NOT NULL,
+            included_bytes INTEGER NOT NULL,
+            included_remaining_bytes INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            granted_at TEXT NOT NULL,
+            revoked_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_membership_grants_user
+            ON membership_grants (user_id, status, granted_at);
+
+        CREATE TABLE IF NOT EXISTS quota_topup_batches (
+            batch_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id),
+            order_id TEXT UNIQUE,
+            initial_bytes INTEGER NOT NULL,
+            remaining_bytes INTEGER NOT NULL,
+            consumed_bytes INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            revoked_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_quota_topup_batches_user
+            ON quota_topup_batches (user_id, status, created_at);
 
         CREATE TABLE IF NOT EXISTS templates (
             id TEXT PRIMARY KEY,
@@ -140,10 +255,30 @@ fn init_schema(conn: &Connection) -> Result<(), CloudError> {
             status TEXT NOT NULL,
             file_path TEXT NOT NULL,
             package_sha256 TEXT NOT NULL,
-            description TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            review_status TEXT NOT NULL DEFAULT 'approved',
+            security_scan_json TEXT NOT NULL DEFAULT '{}',
+            rejection_reason TEXT NOT NULL DEFAULT '',
+            is_official INTEGER NOT NULL DEFAULT 0,
+            category TEXT NOT NULL DEFAULT 'general',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            license TEXT NOT NULL DEFAULT 'MIT',
+            upstream_url TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             UNIQUE (owner_user_id, slug)
         );
+
+        CREATE TABLE IF NOT EXISTS template_versions (
+            id TEXT PRIMARY KEY,
+            template_id TEXT NOT NULL REFERENCES templates(id),
+            version TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            package_sha256 TEXT NOT NULL,
+            changelog TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            UNIQUE (template_id, version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_template_versions_tpl ON template_versions (template_id, created_at DESC);
 
         CREATE TABLE IF NOT EXISTS template_grants (
             template_id TEXT NOT NULL REFERENCES templates(id),
@@ -168,6 +303,7 @@ fn init_schema(conn: &Connection) -> Result<(), CloudError> {
             id TEXT PRIMARY KEY,
             owner_user_id TEXT NOT NULL REFERENCES users(id),
             name TEXT NOT NULL,
+            key_epoch INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL
         );
 
@@ -177,10 +313,150 @@ fn init_schema(conn: &Connection) -> Result<(), CloudError> {
             role TEXT NOT NULL,
             node_id TEXT NOT NULL DEFAULT '',
             direct_addrs_json TEXT NOT NULL DEFAULT '[]',
+            public_key_b64 TEXT,
+            workspace_manifest_blake3 TEXT,
             last_seen_at TEXT,
             PRIMARY KEY (shared_project_id, user_id)
         );
         ",
     )?;
+
+    // Idempotently upgrade any pre-existing SQLite files created under 0001-0004 schemas.
+    ensure_sqlite_column(conn, "users", "email_verified", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_sqlite_column(conn, "users", "status", "TEXT NOT NULL DEFAULT 'active'")?;
+    ensure_sqlite_column(conn, "users", "role", "TEXT NOT NULL DEFAULT 'user'")?;
+
+    ensure_sqlite_column(conn, "billing_orders", "currency", "TEXT NOT NULL DEFAULT 'USD'")?;
+    ensure_sqlite_column(
+        conn,
+        "billing_orders",
+        "refunded_amount_cents",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_sqlite_column(conn, "billing_orders", "provider", "TEXT NOT NULL DEFAULT 'stripe'")?;
+    ensure_sqlite_column(conn, "billing_orders", "checkout_url", "TEXT")?;
+    ensure_sqlite_column(conn, "billing_orders", "qr_code_url", "TEXT")?;
+    ensure_sqlite_column(conn, "billing_orders", "paid_at", "TEXT")?;
+    ensure_sqlite_column(conn, "billing_orders", "refunded_at", "TEXT")?;
+    ensure_sqlite_column(conn, "billing_orders", "provider_trade_no", "TEXT")?;
+    ensure_sqlite_column(conn, "billing_orders", "refund_request_id", "TEXT")?;
+    ensure_sqlite_column(conn, "billing_orders", "refund_channel_status", "TEXT")?;
+    ensure_sqlite_column(conn, "billing_orders", "refund_provider_id", "TEXT")?;
+
+    ensure_sqlite_column(conn, "membership_grants", "included_remaining_bytes", "INTEGER NOT NULL DEFAULT 0")?;
+
+    ensure_sqlite_column(conn, "shared_projects", "key_epoch", "INTEGER NOT NULL DEFAULT 1")?;
+    ensure_sqlite_column(conn, "shared_project_members", "public_key_b64", "TEXT")?;
+    ensure_sqlite_column(
+        conn,
+        "shared_project_members",
+        "workspace_manifest_blake3",
+        "TEXT",
+    )?;
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_billing_orders_trade_no ON billing_orders (provider_trade_no);
+         CREATE INDEX IF NOT EXISTS idx_billing_orders_refund_req ON billing_orders (refund_request_id);
+         CREATE INDEX IF NOT EXISTS idx_billing_refund_events_order ON billing_refund_events (order_id);",
+    )?;
+
+    ensure_sqlite_column(conn, "templates", "review_status", "TEXT NOT NULL DEFAULT 'approved'")?;
+    ensure_sqlite_column(conn, "templates", "security_scan_json", "TEXT NOT NULL DEFAULT '{}'")?;
+    ensure_sqlite_column(conn, "templates", "rejection_reason", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_sqlite_column(conn, "templates", "is_official", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_sqlite_column(conn, "templates", "category", "TEXT NOT NULL DEFAULT 'general'")?;
+    ensure_sqlite_column(conn, "templates", "tags_json", "TEXT NOT NULL DEFAULT '[]'")?;
+    ensure_sqlite_column(conn, "templates", "license", "TEXT NOT NULL DEFAULT 'MIT'")?;
+    ensure_sqlite_column(conn, "templates", "upstream_url", "TEXT NOT NULL DEFAULT ''")?;
+
+    // Idempotently seed virtual system owner account for platform official templates.
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    conn.execute(
+        "INSERT OR IGNORE INTO users (id, email, password_hash, email_verified, status, role, created_at)
+         VALUES (?1, ?2, '!SYSTEM_LOCKED!', 1, 'system', 'admin', ?3)",
+        params![OFFICIAL_SYSTEM_USER_ID, OFFICIAL_SYSTEM_EMAIL, now_str],
+    )?;
+
+    // R-10: Idempotently backfill legacy active memberships & top-up balances into order-level ledgers.
+    backfill_legacy_entitlements_sqlite(conn, now)?;
+
+    Ok(())
+}
+
+/// R-10: Startup idempotent backfill for pre-0004 SQLite rows in `memberships` and `relay_quotas`.
+fn backfill_legacy_entitlements_sqlite(
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<(), CloudError> {
+    let now_str = now.to_rfc3339();
+
+    let legacy_members: Vec<(String, String, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT m.user_id, m.expires_at, COALESCE(q.included_remaining_bytes, 0)
+             FROM memberships m
+             LEFT JOIN relay_quotas q ON q.user_id = m.user_id
+             WHERE m.status = 'active'
+               AND NOT EXISTS (
+                   SELECT 1 FROM membership_grants g WHERE g.user_id = m.user_id
+               )",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>();
+        rows?
+    };
+
+    for (user_id, exp_str, inc_rem) in legacy_members {
+        let Ok(exp_dt) = DateTime::parse_from_rfc3339(&exp_str).map(|d| d.with_timezone(&Utc))
+        else {
+            continue;
+        };
+        if exp_dt <= now {
+            continue;
+        }
+        let secs = (exp_dt - now).num_seconds();
+        let rem_days = ((secs + 86_399) / 86_400).max(1);
+        let inc = inc_rem.max(0);
+        let grant_id = format!("mgr_legacy_{user_id}");
+        conn.execute(
+            "INSERT OR IGNORE INTO membership_grants
+             (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?4, 'active', ?5, NULL)",
+            params![grant_id, user_id, rem_days, inc, now_str],
+        )?;
+    }
+
+    let legacy_topups: Vec<(String, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT q.user_id, q.topup_remaining_bytes
+             FROM relay_quotas q
+             WHERE q.topup_remaining_bytes > 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM quota_topup_batches b WHERE b.user_id = q.user_id
+               )",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<Result<Vec<_>, _>>();
+        rows?
+    };
+
+    for (user_id, topup_rem) in legacy_topups {
+        let batch_id = format!("bat_legacy_{user_id}");
+        conn.execute(
+            "INSERT OR IGNORE INTO quota_topup_batches
+             (batch_id, user_id, order_id, initial_bytes, remaining_bytes, consumed_bytes, status, created_at, revoked_at)
+             VALUES (?1, ?2, NULL, ?3, ?3, 0, 'active', ?4, NULL)",
+            params![batch_id, user_id, topup_rem, now_str],
+        )?;
+    }
+
     Ok(())
 }

@@ -266,4 +266,450 @@ mod tests {
             "pub fn v() -> u32 { 1 }\n"
         );
     }
+
+    #[tokio::test]
+    async fn direct_p2p_tcp_transfer_and_metered_relay_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        // 1. Direct P2P TCP delivery with real E2EE SealedEnvelope
+        let peer = transport::DirectPeerServer::bind("127.0.0.1:0").await.unwrap();
+        let sender = identity::DeviceIdentity::generate_ephemeral().unwrap();
+        let recipient = identity::DeviceIdentity::generate_ephemeral().unwrap();
+        let project_key = e2ee::generate_project_e2ee_key().unwrap();
+        let plaintext = b"direct-tcp-and-metered-relay-e2ee-payload";
+        let sealed = e2ee::seal_e2ee_payload(
+            &sender,
+            &project_key,
+            "shr_smart_route",
+            &recipient.node_id,
+            plaintext,
+        )
+        .unwrap();
+
+        let direct_route = transport::send_envelope_smart(Some(&peer.addr), None, None, &sealed)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                direct_route,
+                transport::TransportPath::DirectP2p { ref addr, bytes }
+                    if addr == &peer.addr && bytes > 0
+            ),
+            "expected DirectP2p route, got {direct_route:?}"
+        );
+
+        let mut inbox = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            inbox = peer.drain_inbox().await;
+            if !inbox.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(
+            e2ee::open_e2ee_payload(&project_key, &inbox[0]).unwrap(),
+            plaintext
+        );
+
+        // 2. Automatic metered official relay fallback when direct peer is unreachable
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let relay_url = format!("http://{relay_addr}");
+        let (tx, rx) = oneshot::channel::<(String, Option<String>, Vec<u8>)>();
+
+        let relay_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP request");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+
+            let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let mut lines = header_text.split("\r\n");
+            let request_line = lines.next().unwrap_or_default().to_string();
+            let mut ticket_header = None;
+            let mut content_length: usize = 0;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.eq_ignore_ascii_case("x-relay-ticket") {
+                        ticket_header = Some(v.trim().to_string());
+                    } else if k.eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+
+            while buf.len() < header_end + content_length {
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body = buf[header_end..header_end + content_length].to_vec();
+
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            stream.write_all(resp).await.unwrap();
+            stream.flush().await.unwrap();
+            let _ = stream.shutdown().await;
+            let _ = tx.send((request_line, ticket_header, body));
+        });
+
+        let ticket = transport::RelayTicket {
+            ticket_id: "tkt_fallback_001".to_string(),
+            user_id: "usr_tester".to_string(),
+            shared_project_id: "shr_smart_route".to_string(),
+            node_id: sender.node_id.clone(),
+            max_bps: 10_000_000,
+            remaining_bytes: 1_073_741_824,
+            issued_used_bytes: 0,
+            expires_at: chrono::Utc::now().timestamp() + 300,
+            signature_b64: "mock_ed25519_sig".to_string(),
+        };
+
+        let fallback_route = transport::send_envelope_smart(
+            Some("127.0.0.1:1"),
+            Some(&relay_url),
+            Some(&ticket),
+            &sealed,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                fallback_route,
+                transport::TransportPath::OfficialRelay {
+                    relay_url: ref u,
+                    bytes_relayed
+                } if u == &relay_url && bytes_relayed > 0
+            ),
+            "expected OfficialRelay fallback route, got {fallback_route:?}"
+        );
+
+        let (req_line, ticket_hdr, relayed_body) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            req_line.starts_with("POST /v1/relay/send "),
+            "unexpected relay request line: {req_line}"
+        );
+        let raw_ticket = ticket_hdr.expect("X-Relay-Ticket header must be present");
+        assert!(!raw_ticket.is_empty());
+        assert_eq!(
+            transport::RelayTicket::from_header_b64(&raw_ticket).unwrap(),
+            ticket
+        );
+
+        let relayed_env: e2ee::SealedEnvelope = serde_json::from_slice(&relayed_body).unwrap();
+        assert_eq!(
+            e2ee::open_e2ee_payload(&project_key, &relayed_env).unwrap(),
+            plaintext
+        );
+
+        relay_task.await.unwrap();
+    }
+
+    #[test]
+    fn iss03_e2ee_bundle_seals_verifies_ed25519_and_rejects_plaintext_tamper_wrong_key() {
+        let sender = identity::DeviceIdentity::generate_ephemeral().unwrap();
+        let project_key = e2ee::generate_project_e2ee_key().unwrap();
+        let wrong_key = e2ee::generate_project_e2ee_key().unwrap();
+        let secret_src = b"SENSITIVE_PROPRIETARY_ALGORITHM_998877_TAR_ZST_PAYLOAD";
+
+        let wire = e2ee::seal_e2ee_bundle(
+            secret_src,
+            &project_key,
+            &sender,
+            "shr_proj_alpha",
+            "xfer_001",
+        )
+        .unwrap();
+
+        // Must start with magic and contain ZERO plaintext substring
+        assert!(wire.starts_with(e2ee::E2EE_BUNDLE_MAGIC));
+        assert!(
+            !wire
+                .windows(b"SENSITIVE_PROPRIETARY".len())
+                .any(|w| w == b"SENSITIVE_PROPRIETARY")
+        );
+
+        let opened = e2ee::open_e2ee_bundle(&wire, &project_key, "shr_proj_alpha").unwrap();
+        assert_eq!(opened.plaintext, secret_src);
+        assert_eq!(opened.sender_node_id, sender.node_id);
+        assert_eq!(opened.transfer_id, "xfer_001");
+
+        // Plaintext payload without WPME2EE1 envelope MUST be rejected
+        assert!(e2ee::open_e2ee_bundle(secret_src, &project_key, "shr_proj_alpha").is_err());
+
+        // Wrong key MUST fail AEAD decryption
+        assert!(e2ee::open_e2ee_bundle(&wire, &wrong_key, "shr_proj_alpha").is_err());
+
+        // Swapped shared_project_id MUST be rejected
+        assert!(e2ee::open_e2ee_bundle(&wire, &project_key, "shr_proj_beta").is_err());
+
+        // Tampered ciphertext MUST fail Ed25519 signature verification before decryption
+        let mut tampered_ct = wire.clone();
+        let last_idx = tampered_ct.len() - 1;
+        tampered_ct[last_idx] ^= 0xFF;
+        assert!(matches!(
+            e2ee::open_e2ee_bundle(&tampered_ct, &project_key, "shr_proj_alpha"),
+            Err(P2pError::Security(_))
+        ));
+
+        // Key hex & base64 roundtrip
+        let b64 = e2ee::encode_e2ee_key_b64(&project_key);
+        assert_eq!(e2ee::parse_e2ee_key_str(&b64).unwrap(), project_key);
+        let hex: String = project_key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(e2ee::parse_e2ee_key_str(&hex).unwrap(), project_key);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn iss02_sync_bundle_apply_and_diff_block_symlink_escape_writes_and_deletes() {
+        use std::os::unix::fs::symlink;
+
+        let g = TempGuard::new("iss02-sync");
+        let peer_dir = g.0.join("peer");
+        let target_dir = g.0.join("target");
+        let outside_dir = g.0.join("outside");
+        fs::create_dir_all(peer_dir.join("linked")).unwrap();
+        fs::create_dir_all(peer_dir.join("a/b/linked")).unwrap();
+        fs::create_dir_all(target_dir.join("a/b")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_victim = outside_dir.join("victim.txt");
+        fs::write(&outside_victim, "KEEP_ME_SAFE").unwrap();
+
+        // Peer packs a bundle writing linked/marker.txt and a/b/linked/file.txt
+        fs::write(peer_dir.join("wpmmcc.json"), "{\"project_id\":\"p1\"}\n").unwrap();
+        fs::write(peer_dir.join("linked/marker.txt"), "evil write\n").unwrap();
+        fs::write(peer_dir.join("a/b/linked/file.txt"), "nested evil\n").unwrap();
+        let write_bundle = g.0.join("write-attack.tar.zst");
+        sync_bundle::pack_incremental_sync_bundle(&peer_dir, &write_bundle, None).unwrap();
+
+        // Target workspace has pre-existing symlinks pointing outside
+        fs::write(target_dir.join("wpmmcc.json"), "{\"project_id\":\"p2\"}\n").unwrap();
+        symlink(&outside_dir, target_dir.join("linked")).unwrap();
+        symlink(&outside_dir, target_dir.join("a/b/linked")).unwrap();
+
+        // Both diff AND apply MUST fail with Security error and NEVER write outside!
+        assert!(matches!(
+            chunked::diff_sync_bundle_against_workspace(&target_dir, &write_bundle),
+            Err(P2pError::Security(_))
+        ));
+        assert!(matches!(
+            sync_bundle::apply_sync_bundle_safe(&target_dir, &write_bundle),
+            Err(P2pError::Security(_))
+        ));
+        assert!(!outside_dir.join("marker.txt").exists());
+        assert!(!outside_dir.join("file.txt").exists());
+
+        // Deletion attack: peer deletes linked/victim.txt relative to base manifest
+        let del_peer = g.0.join("del-peer");
+        fs::create_dir_all(del_peer.join("linked")).unwrap();
+        fs::write(del_peer.join("linked/victim.txt"), "base\n").unwrap();
+        let (base_manifest, _) = sync_bundle::build_sync_manifest(&del_peer).unwrap();
+        fs::remove_file(del_peer.join("linked/victim.txt")).unwrap();
+        let del_bundle = g.0.join("del-attack.tar.zst");
+        sync_bundle::pack_incremental_sync_bundle(&del_peer, &del_bundle, Some(&base_manifest))
+            .unwrap();
+
+        assert!(matches!(
+            sync_bundle::apply_sync_bundle_safe(&target_dir, &del_bundle),
+            Err(P2pError::Security(_))
+        ));
+        assert_eq!(fs::read_to_string(&outside_victim).unwrap(), "KEEP_ME_SAFE");
+    }
+
+    #[tokio::test]
+    async fn iss04_direct_sync_listener_pushes_and_pulls_e2ee_bundle_without_relay() {
+        let listener = transport::DirectSyncListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let sender = identity::DeviceIdentity::generate_ephemeral().unwrap();
+        let key = e2ee::generate_project_e2ee_key().unwrap();
+        let plain = b"opaque-tar-zst-direct-transfer-bytes";
+        let wire = e2ee::seal_e2ee_bundle(plain, &key, &sender, "shr_direct", "xfer_d1").unwrap();
+
+        let hash =
+            transport::direct_push_bundle(&listener.addr, "shr_direct", "xfer_d1", 1, &wire)
+                .await
+                .unwrap();
+        assert_eq!(hash, blake3::hash(&wire).to_hex().to_string());
+
+        let inbox = listener.list_inbox("shr_direct").await;
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].transfer_id, "xfer_d1");
+        assert_eq!(inbox[0].sender_node_id, sender.node_id);
+
+        let pulled = transport::direct_pull_bundle(&listener.addr, "shr_direct", "xfer_d1")
+            .await
+            .unwrap();
+        let opened = e2ee::open_e2ee_bundle(&pulled, &key, "shr_direct").unwrap();
+        assert_eq!(opened.plaintext, plain);
+    }
+
+    #[tokio::test]
+    async fn r08_direct_sync_listener_rejects_tampered_sig_and_wrong_aead_before_ok() {
+        use std::sync::Arc;
+
+        let sender = identity::DeviceIdentity::generate_ephemeral().unwrap();
+        let real_key = e2ee::generate_project_e2ee_key().unwrap();
+        let wrong_key = e2ee::generate_project_e2ee_key().unwrap();
+        let plain = b"authentic-sync-payload";
+        let valid_wire =
+            e2ee::seal_e2ee_bundle(plain, &real_key, &sender, "shr_r08", "xfer_r08_1").unwrap();
+
+        // 1. Even without local project key, flipping the last byte MUST fail Ed25519 verification before OK!
+        let listener_no_key = transport::DirectSyncListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let mut flipped = valid_wire.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        let err = transport::direct_push_bundle(
+            &listener_no_key.addr,
+            "shr_r08",
+            "xfer_r08_1",
+            1,
+            &flipped,
+        )
+        .await;
+        assert!(err.is_err(), "flipped last byte MUST NOT receive OK ACK");
+        assert!(
+            listener_no_key.list_inbox("shr_r08").await.is_empty(),
+            "rejected bundle MUST NOT be stored in inbox"
+        );
+
+        // 2. With key_resolver configured, validly-signed bundle using WRONG project E2EE key MUST fail AEAD check!
+        let resolver: transport::ProjectKeyResolver = Arc::new(move |proj_id: &str| {
+            if proj_id == "shr_r08" {
+                Some(real_key)
+            } else {
+                None
+            }
+        });
+        let listener_with_key =
+            transport::DirectSyncListener::bind_with_key_resolver("127.0.0.1:0", Some(resolver))
+                .await
+                .unwrap();
+
+        let wrong_key_wire =
+            e2ee::seal_e2ee_bundle(plain, &wrong_key, &sender, "shr_r08", "xfer_r08_badkey")
+                .unwrap();
+        let err_aead = transport::direct_push_bundle(
+            &listener_with_key.addr,
+            "shr_r08",
+            "xfer_r08_badkey",
+            1,
+            &wrong_key_wire,
+        )
+        .await;
+        assert!(err_aead.is_err(), "wrong-key AEAD bundle MUST NOT receive OK ACK");
+        assert!(listener_with_key.list_inbox("shr_r08").await.is_empty());
+
+        // 3. Validly signed + matching AEAD key succeeds cleanly!
+        let ok_hash = transport::direct_push_bundle(
+            &listener_with_key.addr,
+            "shr_r08",
+            "xfer_r08_1",
+            1,
+            &valid_wire,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_hash, blake3::hash(&valid_wire).to_hex().to_string());
+        assert_eq!(listener_with_key.list_inbox("shr_r08").await.len(), 1);
+    }
+
+    #[test]
+    fn s05_incremental_bundle_fails_before_checkpoint_if_omitted_baseline_missing_or_diverged() {
+        let g = TempGuard::new("s05-guard");
+        let sender = g.0.join("sender");
+        let receiver_missing = g.0.join("receiver-missing");
+        let receiver_diverged = g.0.join("receiver-diverged");
+        let receiver_ok = g.0.join("receiver-ok");
+        for dir in [&sender, &receiver_missing, &receiver_diverged, &receiver_ok] {
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("wpmmcc.json"), "{\"project_id\":\"p\"}\n").unwrap();
+        }
+
+        // v1: sender has unchanged.txt + changed.txt
+        fs::write(sender.join("src/unchanged.txt"), "base-unchanged\n").unwrap();
+        fs::write(sender.join("src/changed.txt"), "v1\n").unwrap();
+        let bundle_v1 = g.0.join("v1.tar.zst");
+        let (_rep_v1, manifest_v1) =
+            sync_bundle::pack_incremental_sync_bundle_with_manifest(&sender, &bundle_v1, None)
+                .unwrap();
+        assert!(manifest_v1.base_manifest_blake3.is_none());
+
+        // v2: sender modifies ONLY changed.txt -> packs incremental bundle omitting unchanged.txt!
+        fs::write(sender.join("src/changed.txt"), "v2\n").unwrap();
+        let bundle_v2 = g.0.join("v2.tar.zst");
+        let (rep_v2, manifest_v2) = sync_bundle::pack_incremental_sync_bundle_with_manifest(
+            &sender,
+            &bundle_v2,
+            Some(&manifest_v1),
+        )
+        .unwrap();
+        assert_eq!(rep_v2.files_packed, 1);
+        assert_eq!(
+            manifest_v2.base_manifest_blake3.as_deref(),
+            Some(sync_bundle::compute_manifest_blake3(&manifest_v1).as_str())
+        );
+
+        // Receiver 1 is missing unchanged.txt -> MUST fail with SYNC_BASELINE_MISMATCH before checkpoint or writes!
+        let diff_missing = chunked::diff_sync_bundle_against_workspace(&receiver_missing, &bundle_v2);
+        assert!(
+            matches!(&diff_missing, Err(P2pError::SyncBundle(m)) if m.contains("SYNC_BASELINE_MISMATCH")),
+            "expected SYNC_BASELINE_MISMATCH in diff, got {diff_missing:?}"
+        );
+        let apply_missing = sync_bundle::apply_sync_bundle_safe(&receiver_missing, &bundle_v2);
+        assert!(
+            matches!(&apply_missing, Err(P2pError::SyncBundle(m)) if m.contains("SYNC_BASELINE_MISMATCH")),
+            "expected SYNC_BASELINE_MISMATCH in apply, got {apply_missing:?}"
+        );
+        assert!(!receiver_missing.join("src/changed.txt").exists());
+        assert!(!receiver_missing.join(".wpmmcc-dev/checkpoints").exists());
+
+        // Receiver 2 has a diverged unchanged.txt -> MUST also fail with SYNC_BASELINE_MISMATCH!
+        fs::write(receiver_diverged.join("src/unchanged.txt"), "locally-mutated\n").unwrap();
+        let apply_diverged = sync_bundle::apply_sync_bundle_safe(&receiver_diverged, &bundle_v2);
+        assert!(
+            matches!(&apply_diverged, Err(P2pError::SyncBundle(m)) if m.contains("SYNC_BASELINE_MISMATCH"))
+        );
+        assert!(!receiver_diverged.join("src/changed.txt").exists());
+
+        // Receiver 3 has exact baseline unchanged.txt (even with CRLF) -> succeeds cleanly!
+        fs::write(receiver_ok.join("src/unchanged.txt"), "base-unchanged\r\n").unwrap();
+        fs::write(receiver_ok.join("src/changed.txt"), "v1\n").unwrap();
+        let apply_ok = sync_bundle::apply_sync_bundle_safe(&receiver_ok, &bundle_v2).unwrap();
+        assert_eq!(apply_ok.applied_files, vec!["src/changed.txt".to_string()]);
+        assert_eq!(
+            fs::read_to_string(receiver_ok.join("src/changed.txt")).unwrap(),
+            "v2\n"
+        );
+    }
+
+    #[test]
+    fn r03_discover_candidate_direct_addrs_returns_loopback_last() {
+        let addrs = transport::discover_candidate_direct_addrs(45123);
+        assert!(!addrs.is_empty());
+        assert_eq!(addrs.last().map(String::as_str), Some("127.0.0.1:45123"));
+        for addr in &addrs {
+            assert!(!addr.starts_with("0.0.0.0:"), "must never advertise 0.0.0.0: {addr}");
+        }
+    }
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use tokio::net::TcpListener;
-use wpmmcc_relay_server::{RelayState, build_router, metering::flush_to_cloud};
+use wpmmcc_relay_server::{RelayState, build_router};
 
 #[derive(Parser)]
 #[command(name = "wpmmcc-relay-server", version)]
@@ -26,6 +26,29 @@ struct RelayCli {
     internal_hmac_secret: String,
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_env_filter("info").init();
@@ -38,25 +61,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.data_dir.as_deref(),
     )?;
 
-    if let Some(cloud_url) = cli.cloud_api_url {
+    let flush_task = if let Some(cloud_url) = cli.cloud_api_url.clone() {
         let meter = state.meter.clone();
-        let secret = cli.internal_hmac_secret;
-        tokio::spawn(async move {
+        let secret = cli.internal_hmac_secret.clone();
+        Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             loop {
                 interval.tick().await;
-                let batch = meter.drain_usage_batch();
-                if !batch.is_empty()
-                    && let Err(err) = flush_to_cloud(&cloud_url, &secret, batch).await
-                {
+                if let Err(err) = meter.flush_pending_to_cloud(&cloud_url, &secret).await {
                     tracing::warn!("relay usage flush warning: {err}");
                 }
             }
-        });
-    }
+        }))
+    } else {
+        None
+    };
 
     let listener = TcpListener::bind(&cli.listen).await?;
     tracing::info!("wpmmcc-relay-server listening on {}", cli.listen);
-    axum::serve(listener, build_router(state)).await?;
+    axum::serve(listener, build_router(state.clone()))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    if let Some(handle) = flush_task {
+        handle.abort();
+    }
+
+    // Final durable outbox flush before exiting so metered bytes are never dropped on shutdown.
+    if let Some(cloud_url) = cli.cloud_api_url {
+        match state
+            .meter
+            .flush_pending_to_cloud(&cloud_url, &cli.internal_hmac_secret)
+            .await
+        {
+            Ok((pending, flushed)) => {
+                tracing::info!(
+                    "graceful shutdown flushed {flushed}/{pending} relay usage outbox rows"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "graceful shutdown flush failed (rows retained in durable SQLite outbox): {err}"
+                );
+            }
+        }
+    }
+
     Ok(())
 }

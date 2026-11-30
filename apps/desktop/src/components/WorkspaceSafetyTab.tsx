@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import {
   Archive,
+  Check,
+  Clock,
+  Copy,
   FolderOpen,
   History,
   KeyRound,
@@ -9,37 +12,74 @@ import {
   RotateCcw,
   ShieldAlert,
   Sparkles,
+  Terminal,
+  X,
 } from "lucide-react";
+import type { ProfileRuntimeInfo } from "../bindings";
 import { useI18n } from "../i18n";
 import {
+  approvePendingL3CliRequest,
   checkDesktopUpdate,
   dispatch,
+  listPendingL3CliRequests,
   pickDirectory,
   type CheckpointDto,
+  type CloudTemplateItemDto,
+  type L3PendingRequestDto,
   type OfficialTemplateSummaryDto,
   type SecretKeyStatusDto,
   type TemplatePreviewDto,
   type TemplateUpgradeDto,
   type UpdateCheckDto,
 } from "../services/bridge";
+import { defaultBaseDir, joinOsPath } from "../utils/paths";
+import ConfirmL3Modal from "./ConfirmL3Modal";
 
 interface Props {
   projectDir: string;
   refreshToken: number;
+  profileInfo: ProfileRuntimeInfo | null;
   onSelectProjectDir: (dir: string) => void;
   onProjectsChanged: () => void;
+}
+
+interface PendingL3Action {
+  title: string;
+  description: string;
+  targetSummary?: string;
+  danger?: boolean;
+  onConfirm: () => Promise<void>;
+}
+
+interface IssuedL3TicketView {
+  requestId: string | null;
+  commandId: string;
+  ticket: string;
+  ttlSecs: number;
+  issuedAtMs: number;
+}
+
+function formatCountdownMs(remainingMs: number, expiredLabel: string): string {
+  if (remainingMs <= 0) return expiredLabel;
+  const totalSecs = Math.ceil(remainingMs / 1000);
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
 }
 
 export default function WorkspaceSafetyTab({
   projectDir,
   refreshToken,
+  profileInfo,
   onSelectProjectDir,
   onProjectsChanged,
 }: Props) {
   const { t } = useI18n();
   // Official built-in free templates
   const [officialTpls, setOfficialTpls] = useState<OfficialTemplateSummaryDto[]>([]);
-  const [officialDestDir, setOfficialDestDir] = useState("/tmp/wpmmcc-official-app");
+  const [officialDestDir, setOfficialDestDir] = useState(() =>
+    defaultBaseDir(profileInfo, "official")
+  );
   const [officialProjName, setOfficialProjName] = useState("官方模板新建项目");
 
   // Checkpoints
@@ -55,17 +95,70 @@ export default function WorkspaceSafetyTab({
   const [secretFeedback, setSecretFeedback] = useState<string | null>(null);
 
   // Living templates
-  const [packOutput, setPackOutput] = useState("/tmp/my-starter.tplpkg");
+  const [packOutput, setPackOutput] = useState(() =>
+    joinOsPath(defaultBaseDir(profileInfo), "my-starter.tplpkg")
+  );
   const [packId, setPackId] = useState("my-starter");
   const [packName, setPackName] = useState("我的标准模板");
   const [packVersion, setPackVersion] = useState("1.0.0");
-  const [templateFile, setTemplateFile] = useState("/tmp/my-starter.tplpkg");
-  const [importDestDir, setImportDestDir] = useState("/tmp/wpmmcc-from-tpl");
+  const [templateFile, setTemplateFile] = useState(() =>
+    joinOsPath(defaultBaseDir(profileInfo), "my-starter.tplpkg")
+  );
+  const [importDestDir, setImportDestDir] = useState(() =>
+    defaultBaseDir(profileInfo, "from-tpl")
+  );
   const [importProjName, setImportProjName] = useState("模板新建项目");
   const [tplPreview, setTplPreview] = useState<TemplatePreviewDto | null>(null);
   const [tplUpgrade, setTplUpgrade] = useState<TemplateUpgradeDto | null>(null);
   const [tplFeedback, setTplFeedback] = useState<string | null>(null);
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckDto | null>(null);
+  const [pendingL3, setPendingL3] = useState<PendingL3Action | null>(null);
+  const [l3Busy, setL3Busy] = useState(false);
+
+  // CLI L3 Pending Approval Queue (--ui-ticket)
+  const [pendingCliL3Reqs, setPendingCliL3Reqs] = useState<L3PendingRequestDto[]>([]);
+  const [pendingCliL3Loading, setPendingCliL3Loading] = useState(false);
+  const [pendingCliL3Error, setPendingCliL3Error] = useState<string | null>(null);
+  const [issuedL3Ticket, setIssuedL3Ticket] = useState<IssuedL3TicketView | null>(null);
+  const [copiedL3Kind, setCopiedL3Kind] = useState<"flag" | "token" | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Cloud Template Marketplace Direct Install
+  const [cloudApiUrl, setCloudApiUrl] = useState("https://api.wpmmcc.dev");
+  const [cloudTemplates, setCloudTemplates] = useState<CloudTemplateItemDto[]>([]);
+  const [cloudLoading, setCloudLoading] = useState(false);
+  const [cloudDestBase, setCloudDestBase] = useState(() =>
+    defaultBaseDir(profileInfo, "cloud")
+  );
+  const [cloudProjName, setCloudProjName] = useState("云端模板项目");
+  const [cloudMsg, setCloudMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!profileInfo) return;
+    setCloudDestBase((prev) =>
+      prev.startsWith("~/wpmmcc-projects") ? defaultBaseDir(profileInfo, "cloud") : prev
+    );
+  }, [profileInfo]);
+
+  useEffect(() => {
+    if (!profileInfo) return;
+    setOfficialDestDir((prev) =>
+      prev.startsWith("~/wpmmcc-projects") ? defaultBaseDir(profileInfo, "official") : prev
+    );
+    setPackOutput((prev) =>
+      prev.startsWith("~/wpmmcc-projects")
+        ? joinOsPath(defaultBaseDir(profileInfo), "my-starter.tplpkg")
+        : prev
+    );
+    setTemplateFile((prev) =>
+      prev.startsWith("~/wpmmcc-projects")
+        ? joinOsPath(defaultBaseDir(profileInfo), "my-starter.tplpkg")
+        : prev
+    );
+    setImportDestDir((prev) =>
+      prev.startsWith("~/wpmmcc-projects") ? defaultBaseDir(profileInfo, "from-tpl") : prev
+    );
+  }, [profileInfo]);
 
   const loadSafetyData = async () => {
     if (!projectDir.trim()) return;
@@ -93,12 +186,99 @@ export default function WorkspaceSafetyTab({
     });
   }, []);
 
+  const loadPendingCliL3 = async () => {
+    setPendingCliL3Loading(true);
+    setPendingCliL3Error(null);
+    try {
+      const items = await listPendingL3CliRequests();
+      setPendingCliL3Reqs(items);
+      setNowMs(Date.now());
+    } catch (err) {
+      setPendingCliL3Error(
+        err instanceof Error ? err.message : "加载终端 L3 待审批队列失败"
+      );
+    } finally {
+      setPendingCliL3Loading(false);
+    }
+  };
+
   useEffect(() => {
     void loadSafetyData();
+    void loadPendingCliL3();
   }, [projectDir, envProfile, refreshToken]);
 
+  useEffect(() => {
+    if (pendingCliL3Reqs.length === 0 && issuedL3Ticket === null) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [pendingCliL3Reqs.length, issuedL3Ticket]);
+
+  const handleApprovePendingCliL3 = (req: L3PendingRequestDto) => {
+    const scopeLabel = req.project_dir || req.project_scope;
+    setPendingL3({
+      title: `${t("l3QueueConfirmTitle")} (${req.request_id})`,
+      description: `${t("l3QueueConfirmDesc")} (${req.command_id})`,
+      targetSummary: `${req.request_id} · ${req.command_id} · ${scopeLabel}`,
+      danger: true,
+      onConfirm: async () => {
+        setPendingCliL3Error(null);
+        try {
+          const minted = await approvePendingL3CliRequest(req.request_id, 60);
+          setIssuedL3Ticket({
+            requestId: minted.request_id ?? req.request_id,
+            commandId: req.command_id,
+            ticket: minted.ticket,
+            ttlSecs: minted.ttl_secs,
+            issuedAtMs: Date.now(),
+          });
+          setCopiedL3Kind(null);
+          await loadPendingCliL3();
+        } catch (err) {
+          setPendingCliL3Error(
+            err instanceof Error ? err.message : "审批并签发 L3 票据失败"
+          );
+          await loadPendingCliL3();
+        }
+      },
+    });
+  };
+
+  const handleCopyL3Ticket = async (kind: "flag" | "token") => {
+    if (!issuedL3Ticket) return;
+    const text =
+      kind === "flag"
+        ? `--ui-ticket ${issuedL3Ticket.ticket}`
+        : issuedL3Ticket.ticket;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedL3Kind(kind);
+      window.setTimeout(() => {
+        setCopiedL3Kind((prev) => (prev === kind ? null : prev));
+      }, 2000);
+    } catch {
+      setPendingCliL3Error("写入剪贴板失败，请手动选中上方票据文本复制。");
+    }
+  };
+
+  const runL3Confirmed = async () => {
+    if (!pendingL3) return;
+    setL3Busy(true);
+    try {
+      await pendingL3.onConfirm();
+    } finally {
+      setL3Busy(false);
+      setPendingL3(null);
+    }
+  };
+
   const handleUseOfficialTemplate = async (templateId: string) => {
-    const target = `${officialDestDir.trim().replace(/\/$/, "")}/${templateId}`;
+    const target = joinOsPath(officialDestDir.trim(), templateId);
     const res = await dispatch(null, {
       command: "template_instantiate_official",
       params: {
@@ -127,21 +307,30 @@ export default function WorkspaceSafetyTab({
     await loadSafetyData();
   };
 
-  const handleRestoreCheckpoint = async (checkpointId: string) => {
-    const res = await dispatch(projectDir, {
-      command: "vcs_checkpoint_restore",
-      params: { checkpoint_id: checkpointId },
+  const handleRestoreCheckpoint = (checkpointId: string) => {
+    setPendingL3({
+      title: `确认还原时光机快照 ${checkpointId}`,
+      description:
+        "恢复历史快照会改写当前工作区受控文件；执行前系统将自动为您另存一份当前态保护快照以供反悔。",
+      targetSummary: `${projectDir} <- ${checkpointId}`,
+      danger: true,
+      onConfirm: async () => {
+        const res = await dispatch(projectDir, {
+          command: "vcs_checkpoint_restore",
+          params: { checkpoint_id: checkpointId },
+        });
+        if (res.ok && res.data && typeof res.data === "object") {
+          const rep = res.data as { safety_checkpoint_id: string; restored_files_count: number };
+          setCpFeedback(
+            `已恢复 ${checkpointId}（${rep.restored_files_count} 个文件），并自动保留恢复前保护快照 ${rep.safety_checkpoint_id}。`
+          );
+          await loadSafetyData();
+          onProjectsChanged();
+        } else {
+          setCpFeedback(`回滚失败：${res.error?.message ?? ""}`);
+        }
+      },
     });
-    if (res.ok && res.data && typeof res.data === "object") {
-      const rep = res.data as { safety_checkpoint_id: string; restored_files_count: number };
-      setCpFeedback(
-        `已恢复 ${checkpointId}（${rep.restored_files_count} 个文件），并自动保留恢复前保护快照 ${rep.safety_checkpoint_id}。`
-      );
-      await loadSafetyData();
-      onProjectsChanged();
-    } else {
-      setCpFeedback(`回滚失败：${res.error?.message ?? ""}`);
-    }
   };
 
   const handleSetSecret = async () => {
@@ -197,36 +386,108 @@ export default function WorkspaceSafetyTab({
     }
   };
 
-  const handleImportTemplate = async () => {
-    const res = await dispatch(null, {
-      command: "template_import",
-      params: {
-        template_path: templateFile.trim(),
-        dest_dir: importDestDir.trim(),
-        project_name: importProjName.trim(),
+  const handleImportTemplate = () => {
+    const tplPath = templateFile.trim();
+    const dest = importDestDir.trim();
+    setPendingL3({
+      title: "确认从 .tplpkg 安全导入新项目",
+      description:
+        "导入前将再次校验归档路径穿越与权限清单，并向目标目录写入项目骨架与受控文件。",
+      targetSummary: `${tplPath} -> ${dest}`,
+      onConfirm: async () => {
+        const res = await dispatch(null, {
+          command: "template_import",
+          params: {
+            template_path: tplPath,
+            dest_dir: dest,
+            project_name: importProjName.trim(),
+          },
+        });
+        if (res.ok) {
+          setTplFeedback(`已通过 L3 安全确认并导入项目至：${dest}`);
+          onSelectProjectDir(dest);
+          onProjectsChanged();
+        } else {
+          setTplFeedback(`导入失败：${res.error?.message ?? ""}`);
+        }
       },
     });
-    if (res.ok) {
-      setTplFeedback(`已通过 L3 安全确认并导入项目至：${importDestDir.trim()}`);
-      onSelectProjectDir(importDestDir.trim());
-      onProjectsChanged();
-    } else {
-      setTplFeedback(`导入失败：${res.error?.message ?? ""}`);
+  };
+
+  const handleUpgradeTemplate = () => {
+    const tplPath = templateFile.trim();
+    setPendingL3({
+      title: "确认活体模板平滑升级",
+      description:
+        "升级将自动生成升级前时光机快照，仅更新模板 managed_paths 骨架文件，严格保留您的业务源码。",
+      targetSummary: `${projectDir} <= ${tplPath}`,
+      onConfirm: async () => {
+        const res = await dispatch(projectDir, {
+          command: "template_upgrade",
+          params: { template_path: tplPath },
+        });
+        if (res.ok && res.data) {
+          setTplUpgrade(res.data as TemplateUpgradeDto);
+          setTplFeedback("平滑升级完成：已更新模板受控骨架并保留全部用户业务代码。");
+          await loadSafetyData();
+        } else {
+          setTplFeedback(`升级失败：${res.error?.message ?? ""}`);
+        }
+      },
+    });
+  };
+
+  const handleLoadCloudTemplates = async () => {
+    setCloudLoading(true);
+    setCloudMsg(null);
+    try {
+      const res = await dispatch(null, {
+        command: "cloud_templates_list",
+        params: {
+          api_base_url: cloudApiUrl.trim() || null,
+          profile: null,
+          category: null,
+          source: null,
+        },
+      });
+      if (res.ok && res.data && typeof res.data === "object" && "templates" in res.data) {
+        const list = (res.data as { templates: CloudTemplateItemDto[] }).templates;
+        setCloudTemplates(list);
+        setCloudMsg(`已拉取云端模板目录（共 ${list.length} 个：公开免费免登录 + 已获授权付费模板）。`);
+      } else {
+        setCloudMsg(`拉取云端模板失败：${res.error?.message ?? "请检查云端 API 地址或网络连接"}`);
+      }
+    } finally {
+      setCloudLoading(false);
     }
   };
 
-  const handleUpgradeTemplate = async () => {
-    const res = await dispatch(projectDir, {
-      command: "template_upgrade",
-      params: { template_path: templateFile.trim() },
+  const handleInstallCloudTemplate = (tpl: CloudTemplateItemDto) => {
+    const dest = joinOsPath(cloudDestBase.trim(), tpl.slug || tpl.id);
+    const projName = cloudProjName.trim() || tpl.name;
+    setPendingL3({
+      title: `从云端模板市场安装「${tpl.name}」 (L3)`,
+      description: `将通过受签发的 CDN/S3 链接下载 .tplpkg（v${tpl.latest_version}）并在完成路径安全校验后实例化到本地目录。`,
+      targetSummary: `${tpl.id} -> ${dest}`,
+      onConfirm: async () => {
+        const res = await dispatch(null, {
+          command: "cloud_template_install",
+          params: {
+            api_base_url: cloudApiUrl.trim() || null,
+            template_id: tpl.id,
+            dest_dir: dest,
+            project_name: projName,
+          },
+        });
+        if (res.ok) {
+          setCloudMsg(`云端模板安装成功：${dest}`);
+          onSelectProjectDir(dest);
+          onProjectsChanged();
+        } else {
+          setCloudMsg(`安装失败：${res.error?.message ?? ""}`);
+        }
+      },
     });
-    if (res.ok && res.data) {
-      setTplUpgrade(res.data as TemplateUpgradeDto);
-      setTplFeedback("平滑升级完成：已更新模板受控骨架并保留全部用户业务代码。");
-      await loadSafetyData();
-    } else {
-      setTplFeedback(`升级失败：${res.error?.message ?? ""}`);
-    }
   };
 
   return (
@@ -287,6 +548,90 @@ export default function WorkspaceSafetyTab({
             </div>
           ))}
         </div>
+      </section>
+
+      {/* Row 0.5: Cloud Template Marketplace One-Click Install */}
+      <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Archive className="h-5 w-5 text-indigo-600" />
+            <h2 className="text-base font-semibold">{t("cloudMarketplaceTitle")}</h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <input
+              value={cloudApiUrl}
+              onChange={(e) => setCloudApiUrl(e.target.value)}
+              placeholder="Cloud API 地址 (如 https://api.wpmmcc.dev)"
+              className="w-56 rounded-lg border border-slate-200 px-2.5 py-1 font-mono"
+            />
+            <button
+              onClick={() => void handleLoadCloudTemplates()}
+              disabled={cloudLoading}
+              className="flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${cloudLoading ? "animate-spin" : ""}`} />
+              拉取云端模板
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <input
+            value={cloudProjName}
+            onChange={(e) => setCloudProjName(e.target.value)}
+            placeholder="新项目名"
+            className="w-40 rounded-lg border border-slate-200 px-2.5 py-1"
+          />
+          <input
+            value={cloudDestBase}
+            onChange={(e) => setCloudDestBase(e.target.value)}
+            placeholder="安装基础父目录"
+            className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1 font-mono"
+          />
+          <button
+            onClick={() =>
+              void pickDirectory().then((p) => {
+                if (p) setCloudDestBase(p);
+              })
+            }
+            className="rounded-lg border border-slate-200 px-2 py-1 hover:bg-slate-50"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {cloudMsg && (
+          <div className="rounded-lg bg-slate-100 p-2.5 text-xs text-slate-800">{cloudMsg}</div>
+        )}
+
+        {cloudTemplates.length > 0 && (
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {cloudTemplates.map((tpl) => (
+              <div
+                key={tpl.id}
+                className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-900">{tpl.name}</span>
+                    <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800">
+                      {tpl.visibility === "free_public" ? "公开免费" : "付费授权"} · {tpl.profile} · v
+                      {tpl.latest_version}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-slate-600">{tpl.description || tpl.slug}</p>
+                  <div className="mt-1 font-mono text-[10px] text-slate-400">{tpl.id}</div>
+                </div>
+                <button
+                  onClick={() => handleInstallCloudTemplate(tpl)}
+                  className="mt-3 w-full rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-700"
+                >
+                  下载并创建项目 (L3)
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
       {/* Row 1: Shadow Time Machine & OS Keyring Secrets */}
@@ -415,6 +760,159 @@ export default function WorkspaceSafetyTab({
           </div>
         </section>
       </div>
+
+      {/* Row 1.5: CLI L3 Pending Approval Queue (--ui-ticket) */}
+      <section
+        data-testid="l3-cli-queue-section"
+        className="space-y-3 rounded-2xl border border-amber-200 bg-white p-5 shadow-sm"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Terminal className="h-5 w-5 text-amber-600" />
+            <h2 className="text-base font-semibold">{t("l3QueueTitle")}</h2>
+            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+              {pendingCliL3Reqs.length}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadPendingCliL3()}
+            disabled={pendingCliL3Loading}
+            className="flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs hover:bg-slate-50 disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${pendingCliL3Loading ? "animate-spin" : ""}`}
+            />{" "}
+            {t("l3QueueRefreshBtn")}
+          </button>
+        </div>
+
+        <p className="text-xs text-slate-600">{t("l3QueueSubtitle")}</p>
+
+        {pendingCliL3Error && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-800">
+            {pendingCliL3Error}
+          </div>
+        )}
+
+        {issuedL3Ticket && (
+          <div
+            data-testid="l3-issued-ticket-banner"
+            className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs text-emerald-950"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="font-semibold">{t("l3QueueTicketBannerTitle")}</div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-emerald-800">
+                  {issuedL3Ticket.requestId && <span>{issuedL3Ticket.requestId}</span>}
+                  <span>cmd: {issuedL3Ticket.commandId}</span>
+                  <span className="inline-flex items-center gap-1 rounded bg-white/80 px-1.5 py-0.5">
+                    <Clock className="h-3 w-3" />
+                    {formatCountdownMs(
+                      issuedL3Ticket.issuedAtMs + issuedL3Ticket.ttlSecs * 1000 - nowMs,
+                      t("l3QueueExpired")
+                    )}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIssuedL3Ticket(null)}
+                className="rounded p-1 text-emerald-700 hover:bg-emerald-100"
+                aria-label={t("close")}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="break-all rounded-lg bg-slate-950 px-3 py-2 font-mono text-[11px] text-emerald-300 select-all">
+              --ui-ticket {issuedL3Ticket.ticket}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void handleCopyL3Ticket("flag")}
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 font-medium text-white hover:bg-emerald-800"
+              >
+                {copiedL3Kind === "flag" ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedL3Kind === "flag" ? t("l3QueueCopied") : t("l3QueueCopyCmdBtn")}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyL3Ticket("token")}
+                className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 font-medium text-emerald-900 hover:bg-emerald-100"
+              >
+                {copiedL3Kind === "token" ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedL3Kind === "token" ? t("l3QueueCopied") : t("l3QueueCopyTokenBtn")}
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="space-y-2 text-xs">
+          {pendingCliL3Reqs.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-3.5 py-3 text-slate-500">
+              {t("l3QueueEmpty")}
+            </p>
+          ) : (
+            pendingCliL3Reqs.map((req) => {
+              const remainingMs = req.expires_at_ms - nowMs;
+              const isExpired = remainingMs <= 0;
+              return (
+                <div
+                  key={req.request_id}
+                  className="flex flex-col justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/50 p-3.5 sm:flex-row sm:items-center"
+                >
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="rounded bg-amber-600 px-2 py-0.5 font-mono text-[10px] font-semibold text-white">
+                        {req.command_id}
+                      </span>
+                      <span className="font-mono font-semibold text-slate-900">
+                        {req.request_id}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                          isExpired
+                            ? "bg-rose-100 text-rose-800"
+                            : "bg-white text-amber-900"
+                        }`}
+                      >
+                        <Clock className="h-2.5 w-2.5" />
+                        {formatCountdownMs(remainingMs, t("l3QueueExpired"))}
+                      </span>
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-slate-600">
+                      作用域：{req.project_dir || req.project_scope}
+                    </div>
+                    <pre className="max-h-24 overflow-auto rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[10px] whitespace-pre-wrap break-all text-slate-700">
+                      {req.request_json}
+                    </pre>
+                  </div>
+                  <div className="shrink-0">
+                    <button
+                      type="button"
+                      disabled={isExpired}
+                      onClick={() => handleApprovePendingCliL3(req)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
+                      {t("l3QueueApproveBtn")}
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
 
       {/* Row 2: .tplpkg Living Templates */}
       <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
@@ -573,6 +1071,17 @@ export default function WorkspaceSafetyTab({
           </div>
         )}
       </section>
+
+      <ConfirmL3Modal
+        open={pendingL3 !== null}
+        title={pendingL3?.title ?? ""}
+        description={pendingL3?.description ?? ""}
+        targetSummary={pendingL3?.targetSummary}
+        danger={pendingL3?.danger}
+        busy={l3Busy}
+        onCancel={() => setPendingL3(null)}
+        onConfirm={() => void runL3Confirmed()}
+      />
     </div>
   );
 }

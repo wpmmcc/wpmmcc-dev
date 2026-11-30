@@ -18,28 +18,36 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             tauri_args: --target x86_64-pc-windows-msvc
+            expected_arch: x64
           - name: win-arm64
-            os: windows-latest
+            os: windows-11-arm
             target: aarch64-pc-windows-msvc
             tauri_args: --target aarch64-pc-windows-msvc
+            expected_arch: arm64
           - name: darwin-x64
-            os: macos-latest
+            os: macos-15-intel
             target: x86_64-apple-darwin
             tauri_args: --target x86_64-apple-darwin
+            expected_arch: x86_64
           - name: darwin-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             tauri_args: --target aarch64-apple-darwin
+            expected_arch: arm64
           - name: linux-x64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             tauri_args: --target x86_64-unknown-linux-gnu
+            expected_arch: amd64
           - name: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             tauri_args: --target aarch64-unknown-linux-gnu
+            expected_arch: arm64
 
     runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -66,40 +74,25 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd
 
       - name: Install frontend deps & build bundle
         run: |
           pnpm install --frozen-lockfile || pnpm install
           pnpm build
 
-      - name: Build CLI & MCP binaries
+      - name: Build CLI, MCP, Desktop & Cloud API release binaries
         run: |
-          cargo build --release --target ${{ matrix.target }} -p wpmmcc-app-cli -p wpmmcc-app-mcp
+          cargo build --release --target ${{ matrix.target }} -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-desktop -p wpmmcc-cloud-api
 
-      - name: Run native smoke tests & L6 upgrade-preserve check
-        if: matrix.name != 'win-arm64' && matrix.name != 'darwin-x64'
-        shell: bash
-        run: |
-          python - <<'PY'
-          import os, pathlib, shutil
-          prof = pathlib.Path.home() / ".wpmmcc-dev-ci-smoke"
-          user_file = prof / "user-work" / "keep.txt"
-          user_file.parent.mkdir(parents=True, exist_ok=True)
-          user_file.write_text("user_project_must_survive_upgrade", encoding="utf-8")
-          PY
-          cargo run --release --target ${{ matrix.target }} -p wpmmcc-app-cli -- --profile ci-smoke doctor --json
-          cargo run --release --target ${{ matrix.target }} -p wpmmcc-app-mcp -- --profile ci-smoke --self-check
-          cargo run --release --target ${{ matrix.target }} -p wpmmcc-desktop -- --profile ci-smoke --smoke-test
-          python - <<'PY'
-          import pathlib, shutil
-          prof = pathlib.Path.home() / ".wpmmcc-dev-ci-smoke"
-          user_file = prof / "user-work" / "keep.txt"
-          assert user_file.read_text(encoding="utf-8") == "user_project_must_survive_upgrade"
-          shutil.rmtree(prof, ignore_errors=True)
-          PY
+      - name: Stage CLI & MCP sidecar binaries for Tauri bundle
+        run: python scripts/stage-sidecars.py --target ${{ matrix.target }}
 
-      - name: Build Tauri 2 Desktop Bundle (with conditional signing/notarization hooks)
+      - name: Run full 6-platform cross-OS verification runner (PLAT-01..PLAT-07) on ALL 6 native runners
+        run: python scripts/verify-6platform-runner.py --bin-dir target/${{ matrix.target }}/release
+
+      - name: Build & Publish Tauri 2 Desktop Release Bundle (tag push)
+        if: startsWith(github.ref, 'refs/tags/')
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -117,4 +110,194 @@ jobs:
           tagName: app-v__VERSION__
           releaseName: "wpmmcc-dev v__VERSION__"
           releaseDraft: true
-          args: ${{ matrix.tauri_args }} ${{ secrets.TAURI_SIGNING_PRIVATE_KEY == '' && '--config ''{"bundle":{"createUpdaterArtifacts":false}}''' || '' }}
+          args: ${{ matrix.tauri_args }} --config src-tauri/tauri.release.conf.json ${{ secrets.TAURI_SIGNING_PRIVATE_KEY == '' && '--config ''{"bundle":{"createUpdaterArtifacts":false}}''' || '' }}
+
+      - name: Build Tauri 2 Desktop Verification Bundle (workflow_dispatch, no draft release)
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        run: |
+          pnpm --dir apps/desktop tauri build ${{ matrix.tauri_args }} --config src-tauri/tauri.release.conf.json --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Post-Build Installer Lifecycle Verification — Windows (NSIS silent install / HKCU deeplink / smoke / uninstall)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $searchDirs = @(
+            "apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/nsis",
+            "target/${{ matrix.target }}/release/bundle/nsis"
+          )
+          $installer = $null
+          foreach ($d in $searchDirs) {
+            if (Test-Path $d) {
+              $found = Get-ChildItem -Path $d -Filter "*-setup.exe" -File | Select-Object -First 1
+              if ($found) { $installer = $found; break }
+            }
+          }
+          if (-not $installer) {
+            throw "NSIS *-setup.exe not found in: $($searchDirs -join ', ')"
+          }
+          Write-Host "Found NSIS installer: $($installer.FullName)"
+
+          $profDir = Join-Path $HOME ".wpmmcc-dev-inst-verify"
+          $sentinel = Join-Path $profDir "user-project\keep-user-data.txt"
+          New-Item -ItemType Directory -Force -Path (Split-Path $sentinel) | Out-Null
+          Set-Content -Path $sentinel -Value "USER_PROJECT_MUST_SURVIVE_INSTALL_UNINSTALL" -NoNewline
+
+          $installProc = Start-Process -FilePath $installer.FullName -ArgumentList "/S" -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) {
+            throw "NSIS silent install exited with code $($installProc.ExitCode)"
+          }
+
+          $exeCandidates = @()
+          foreach ($root in @($env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+            if ($root -and (Test-Path $root)) {
+              $exeCandidates += Get-ChildItem -Path $root -Filter "wpmmcc-desktop.exe" -Recurse -ErrorAction SilentlyContinue
+            }
+          }
+          $installedExe = $exeCandidates | Select-Object -First 1
+          if (-not $installedExe) {
+            throw "Installed wpmmcc-desktop.exe not found after NSIS silent install"
+          }
+          $installDir = $installedExe.DirectoryName
+          Write-Host "Installed wpmmcc-desktop.exe at: $($installedExe.FullName)"
+
+          foreach ($sidecar in @("wpmmcc-dev.exe", "wpmmcc-dev-mcp.exe")) {
+            $sc = Get-ChildItem -Path $installDir -Filter "$($sidecar.Replace('.exe',''))*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $sc) {
+              throw "Bundled sidecar matching $sidecar missing under $installDir"
+            }
+          }
+
+          if (-not (Test-Path "HKCU:\Software\Classes\wpmmcc")) {
+            throw "Expected HKCU:\Software\Classes\wpmmcc URL scheme key missing after NSIS install"
+          }
+
+          & $installedExe.FullName --profile inst-verify --smoke-test
+          if ($LASTEXITCODE -ne 0) {
+            throw "Installed wpmmcc-desktop.exe --smoke-test failed with code $LASTEXITCODE"
+          }
+
+          if ((Get-Content -Path $sentinel -Raw) -ne "USER_PROJECT_MUST_SURVIVE_INSTALL_UNINSTALL") {
+            throw "User sentinel file altered during install/smoke-test!"
+          }
+
+          $uninstaller = Get-ChildItem -Path $installDir -Filter "uninstall.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $uninstaller) {
+            throw "uninstall.exe not found in $installDir"
+          }
+          $uninstProc = Start-Process -FilePath $uninstaller.FullName -ArgumentList "/S" -Wait -PassThru
+          if ($uninstProc.ExitCode -ne 0) {
+            throw "NSIS silent uninstall exited with code $($uninstProc.ExitCode)"
+          }
+
+          if (-not (Test-Path $sentinel) -or ((Get-Content -Path $sentinel -Raw) -ne "USER_PROJECT_MUST_SURVIVE_INSTALL_UNINSTALL")) {
+            throw "User sentinel file was destroyed by NSIS uninstall!"
+          }
+          Remove-Item -Path $profDir -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host "WINDOWS_INSTALLER_LIFECYCLE_PASSED (${{ matrix.name }})"
+
+      - name: Post-Build Installer Lifecycle Verification — Linux (.deb install / sidecars / smoke / remove)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEB_FILE=""
+          for d in "apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/deb" "target/${{ matrix.target }}/release/bundle/deb"; do
+            if [[ -d "$d" ]]; then
+              cand="$(find "$d" -maxdepth 2 -name '*.deb' | head -n 1 || true)"
+              if [[ -n "$cand" ]]; then
+                DEB_FILE="$cand"
+                break
+              fi
+            fi
+          done
+          if [[ -z "$DEB_FILE" ]]; then
+            echo "ERROR: .deb bundle not found" >&2
+            exit 1
+          fi
+          echo "Found .deb package: $DEB_FILE"
+
+          PROF_DIR="$HOME/.wpmmcc-dev-inst-verify"
+          SENTINEL="$PROF_DIR/user-project/keep-user-data.txt"
+          mkdir -p "$(dirname "$SENTINEL")"
+          printf '%s' "USER_PROJECT_MUST_SURVIVE_INSTALL_UNINSTALL" > "$SENTINEL"
+
+          sudo dpkg -i "$DEB_FILE"
+          PKG_NAME="$(dpkg-deb -f "$DEB_FILE" Package)"
+          DESKTOP_BIN="$(command -v wpmmcc-desktop || find /usr/bin /usr/local/bin -name 'wpmmcc-desktop' 2>/dev/null | head -n 1 || true)"
+          if [[ -z "$DESKTOP_BIN" ]]; then
+            echo "ERROR: Installed wpmmcc-desktop binary not found after dpkg -i" >&2
+            exit 1
+          fi
+          for sc in wpmmcc-dev wpmmcc-dev-mcp; do
+            if ! dpkg -L "$PKG_NAME" | grep -q "$sc"; then
+              echo "ERROR: Bundled sidecar $sc missing from dpkg -L $PKG_NAME" >&2
+              exit 1
+            fi
+          done
+
+          "$DESKTOP_BIN" --profile inst-verify --smoke-test
+          test "$(cat "$SENTINEL")" = "USER_PROJECT_MUST_SURVIVE_INSTALL_UNINSTALL"
+
+          sudo dpkg -r "$PKG_NAME"
+          test -f "$SENTINEL"
+          test "$(cat "$SENTINEL")" = "USER_PROJECT_MUST_SURVIVE_INSTALL_UNINSTALL"
+          rm -rf "$PROF_DIR"
+          echo "LINUX_DEB_LIFECYCLE_PASSED (${{ matrix.name }})"
+
+      - name: Post-Build Bundle Lifecycle Verification — macOS (.app Info.plist / sidecars / lipo arch / smoke)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_BUNDLE=""
+          for d in "apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos" "target/${{ matrix.target }}/release/bundle/macos"; do
+            if [[ -d "$d" ]]; then
+              cand="$(find "$d" -maxdepth 2 -name '*.app' -type d | head -n 1 || true)"
+              if [[ -n "$cand" ]]; then
+                APP_BUNDLE="$cand"
+                break
+              fi
+            fi
+          done
+          if [[ -z "$APP_BUNDLE" ]]; then
+            echo "ERROR: macOS .app bundle not found" >&2
+            exit 1
+          fi
+          echo "Found macOS .app bundle: $APP_BUNDLE"
+
+          PROF_DIR="$HOME/.wpmmcc-dev-inst-verify"
+          SENTINEL="$PROF_DIR/user-project/keep-user-data.txt"
+          mkdir -p "$(dirname "$SENTINEL")"
+          printf '%s' "USER_PROJECT_MUST_SURVIVE_INSTALL_UNINSTALL" > "$SENTINEL"
+
+          python3 - "$APP_BUNDLE/Contents/Info.plist" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], "rb") as f:
+              plist = plistlib.load(f)
+          schemes = set()
+          for entry in plist.get("CFBundleURLTypes", []):
+              schemes.update(entry.get("CFBundleURLSchemes", []))
+          assert "wpmmcc" in schemes, f"wpmmcc URL scheme missing from Info.plist: {schemes}"
+          print("INFO_PLIST_SCHEMES_OK:", sorted(schemes))
+          PY
+
+          MACOS_DIR="$APP_BUNDLE/Contents/MacOS"
+          DESKTOP_BIN="$MACOS_DIR/wpmmcc-desktop"
+          test -x "$DESKTOP_BIN"
+          for sc in wpmmcc-dev wpmmcc-dev-mcp; do
+            if ! find "$APP_BUNDLE/Contents" -name "${sc}*" -type f | grep -q .; then
+              echo "ERROR: Bundled sidecar $sc missing inside $APP_BUNDLE" >&2
+              exit 1
+            fi
+          done
+
+          LIPO_OUT="$(lipo -info "$DESKTOP_BIN")"
+          echo "lipo -info: $LIPO_OUT"
+          echo "$LIPO_OUT" | grep -q "${{ matrix.expected_arch }}"
+
+          "$DESKTOP_BIN" --profile inst-verify --smoke-test
+          test -f "$SENTINEL"
+          test "$(cat "$SENTINEL")" = "USER_PROJECT_MUST_SURVIVE_INSTALL_UNINSTALL"
+          rm -rf "$PROF_DIR"
+          echo "MACOS_BUNDLE_LIFECYCLE_PASSED (${{ matrix.name }})"

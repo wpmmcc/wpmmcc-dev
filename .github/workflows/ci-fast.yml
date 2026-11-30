@@ -8,6 +8,20 @@ on:
 jobs:
   license-and-rust-tests:
     runs-on: ubuntu-22.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: wpmmcc
+          POSTGRES_PASSWORD: ci_fast_password
+          POSTGRES_DB: wpmmcc_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U wpmmcc -d wpmmcc_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v4
 
@@ -21,10 +35,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Linux Tauri & keyring deps
+      - name: Install Linux Tauri, keyring, psql & zstd deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd postgresql-client
 
       - name: Install cargo-deny & verify commercial license firewall
         uses: taiki-e/install-action@cargo-deny
@@ -71,6 +85,35 @@ jobs:
       - name: Run full Rust workspace tests (L3 firewall, sandbox, MCP tool audit)
         run: cargo test --workspace
 
+      - name: Build workspace binaries for fast containerless E2E gates
+        run: cargo build --bins
+
+      - name: Run Web Portal API unit tests
+        run: node --test apps/web-portal/tests/api.test.mjs
+
+      - name: Verify THIRD_PARTY_LICENSES.md parity & zero-OpenSSL/GPL compliance
+        run: python3 scripts/generate-third-party-licenses.py --check
+
+      - name: Run Public Beta Go/No-Go gate checks
+        run: python3 scripts/public-beta-go-nogo.py
+
+      - name: Run 6-platform cross-OS verification runner (Linux x64)
+        run: python3 scripts/verify-6platform-runner.py --bin-dir target/debug
+
+      - name: Run R-01..R-17 adversarial review verification (SQLite + PostgreSQL 16)
+        env:
+          WPMMCC_TEST_DATABASE_URL: postgres://wpmmcc:ci_fast_password@127.0.0.1:5432/wpmmcc_ci?sslmode=disable
+        run: python3 scripts/verify-fix-review-r01-17.py
+
+      - name: Run local mock commercial E2E suite
+        run: python3 scripts/run-local-mock-e2e.py --skip-build
+
+      - name: Run 8-provider external API protocol mock E2E suite
+        run: python3 scripts/run-external-api-mock-e2e.py
+
+      - name: Run full MCP JSON-RPC 2.0 E2E suite
+        run: python3 scripts/run-mcp-full-e2e.py
+
   docs-cross-ref-check:
     runs-on: ubuntu-22.04
     steps:
@@ -85,7 +128,7 @@ jobs:
           import os, re, sys
           docs_dir = "docs"
           expected = sorted(f for f in os.listdir(docs_dir) if re.match(r"^\d{2}-.*\.md$", f))
-          assert len(expected) == 11, f"Expected 11 numbered docs, got {len(expected)}"
+          assert len(expected) == 12, f"Expected 12 numbered docs, got {len(expected)}"
           up_map, down_map = {}, {}
           for name in expected:
               num = name[:2]

@@ -77,8 +77,18 @@ pub fn verify_signed_envelope(
 fn validate_asset_payload(asset_kind: &str, payload_json: &str) -> Result<String, RuntimeError> {
     match asset_kind.trim() {
         "mirrors" | "mirrors.json" => {
-            let _: MirrorsManifest = serde_json::from_str(payload_json)
+            let manifest: MirrorsManifest = serde_json::from_str(payload_json)
                 .map_err(|e| RuntimeError::Manifest(format!("mirrors.json 架构无效: {e}")))?;
+            for entry in &manifest.catalog {
+                for (plat, spec) in &entry.platforms {
+                    if !crate::is_valid_sha256_hex(&spec.sha256) {
+                        return Err(RuntimeError::Manifest(format!(
+                            "mirrors.json 中 `{}` 平台 `{plat}` 缺少有效 64 位 SHA256 校验值",
+                            entry.tool_id
+                        )));
+                    }
+                }
+            }
             Ok("mirrors.json".to_string())
         }
         "agent-adapters" | "agent-adapters.json" => {

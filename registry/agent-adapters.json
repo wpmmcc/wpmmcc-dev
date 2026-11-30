@@ -71,6 +71,26 @@
       "skills_dir": ".agents/skills/wpmmcc-dev"
     },
     {
+      "id": "antigravity",
+      "name": "Google Antigravity (agy)",
+      "region": "global",
+      "cli_names": ["agy"],
+      "config_dirs": ["~/.gemini/config", "~/.gemini/antigravity-cli"],
+      "desktop_paths": {
+        "macos": ["/Applications/Antigravity.app"],
+        "windows": ["%LOCALAPPDATA%\\Programs\\Antigravity\\Antigravity.exe"]
+      },
+      "mcp": {
+        "scope": "global_and_project",
+        "global_path": "~/.gemini/config/mcp_config.json",
+        "project_path": ".agents/plugins/wpmmcc-dev/mcp_config.json",
+        "format": "json",
+        "root_key": "mcpServers",
+        "install_mode": "surgical_merge"
+      },
+      "skills_dir": "~/.gemini/config/skills/wpmmcc-dev"
+    },
+    {
       "id": "claude-code",
       "name": "Claude Code",
       "region": "global",

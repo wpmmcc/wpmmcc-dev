@@ -1,0 +1,489 @@
+import { useState } from "react";
+import {
+  Check,
+  Copy,
+  PlusCircle,
+  RefreshCw,
+  Share2,
+  UserMinus,
+  Users,
+  X,
+} from "lucide-react";
+import {
+  apiRequest,
+  fetchSharedProjectMembers,
+  removeSharedProjectMember,
+  type PortalMe,
+  type PortalSharedProject,
+  type SharedProjectMemberItem,
+} from "../api";
+
+interface Props {
+  apiBase: string;
+  token: string | null;
+  me: PortalMe | null;
+  sharedProjects: PortalSharedProject[];
+  onRefreshProjects: () => Promise<void>;
+  onNotify: (message: string, tone?: "success" | "error" | "info") => void;
+}
+
+export default function SharedProjectsPanel({
+  apiBase,
+  token,
+  me,
+  sharedProjects,
+  onRefreshProjects,
+  onNotify,
+}: Props) {
+  const [sharedName, setSharedName] = useState("电商项目协同组");
+  const [selectedSharedId, setSelectedSharedId] = useState("");
+  const [inviteMemberEmail, setInviteMemberEmail] = useState("");
+  const [busyCreate, setBusyCreate] = useState(false);
+  const [busyInvite, setBusyInvite] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Member list & removal state
+  const [managingProjectId, setManagingProjectId] = useState<string | null>(null);
+  const [membersByProject, setMembersByProject] = useState<
+    Record<string, SharedProjectMemberItem[]>
+  >({});
+  const [loadingMembers, setLoadingMembers] = useState(false);
+  const [removingUserId, setRemovingUserId] = useState<string | null>(null);
+
+  const effectiveProjectId =
+    selectedSharedId.trim() || sharedProjects[0]?.shared_project_id || "";
+
+  const managedProject =
+    sharedProjects.find((p) => p.shared_project_id === managingProjectId) ?? null;
+
+  const loadProjectMembers = async (projectId: string) => {
+    if (!token) {
+      onNotify("请先登录账号后再查看共享项目成员。", "error");
+      return;
+    }
+    setLoadingMembers(true);
+    try {
+      const resp = await fetchSharedProjectMembers(apiBase, token, projectId);
+      setMembersByProject((prev) => ({
+        ...prev,
+        [projectId]: resp.members,
+      }));
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : "加载共享项目成员列表失败",
+        "error"
+      );
+    } finally {
+      setLoadingMembers(false);
+    }
+  };
+
+  const handleToggleManageMembers = async (sp: PortalSharedProject) => {
+    const projectId = sp.shared_project_id;
+    if (managingProjectId === projectId) {
+      setManagingProjectId(null);
+      return;
+    }
+    setSelectedSharedId(projectId);
+    setManagingProjectId(projectId);
+    await loadProjectMembers(projectId);
+  };
+
+  const handleRemoveMember = async (
+    projectId: string,
+    member: SharedProjectMemberItem
+  ) => {
+    if (!token) {
+      onNotify("请先登录账号后再管理共享项目成员。", "error");
+      return;
+    }
+    setRemovingUserId(member.user_id);
+    try {
+      await removeSharedProjectMember(apiBase, token, projectId, member.user_id);
+      onNotify(
+        `已将成员 ${member.email || member.user_id} 移出共享项目 ${projectId}。`,
+        "success"
+      );
+      await Promise.all([loadProjectMembers(projectId), onRefreshProjects()]);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "移除项目成员失败", "error");
+    } finally {
+      setRemovingUserId(null);
+    }
+  };
+
+  const handleCreateShared = async () => {
+    if (!token) {
+      onNotify("请先登录 $15/年 Pro 付费会员账号后再创建共享协同项目。", "error");
+      return;
+    }
+    if (!sharedName.trim()) {
+      onNotify("共享项目名称不能为空。", "error");
+      return;
+    }
+    setBusyCreate(true);
+    try {
+      const resp = await apiRequest<{
+        ok: boolean;
+        shared_project_id: string;
+        name: string;
+        max_members: number;
+      }>(apiBase, "/v1/shared-projects", token, {
+        method: "POST",
+        body: JSON.stringify({ name: sharedName.trim() }),
+      });
+      setSelectedSharedId(resp.shared_project_id);
+      onNotify(
+        `已创建共享协同项目 ${resp.shared_project_id}（成员上限 ${resp.max_members} 人）`,
+        "success"
+      );
+      await onRefreshProjects();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "创建共享项目失败", "error");
+    } finally {
+      setBusyCreate(false);
+    }
+  };
+
+  const handleAddMember = async () => {
+    if (!token) {
+      onNotify("请先登录账号后再邀请共享协作成员。", "error");
+      return;
+    }
+    if (!effectiveProjectId || !inviteMemberEmail.trim()) {
+      onNotify("请选择共享项目并输入受邀付费成员邮箱或 usr_ ID。", "error");
+      return;
+    }
+    setBusyInvite(true);
+    try {
+      const resp = await apiRequest<{
+        ok: boolean;
+        shared_project_id: string;
+        member_user_id: string;
+      }>(
+        apiBase,
+        `/v1/shared-projects/${encodeURIComponent(effectiveProjectId)}/members`,
+        token,
+        {
+          method: "POST",
+          body: JSON.stringify({ email_or_id: inviteMemberEmail.trim() }),
+        }
+      );
+      setInviteMemberEmail("");
+      onNotify(
+        `已将成员 ${resp.member_user_id} 加入项目 ${resp.shared_project_id}（每项目上限 5 人，须为有效 Pro 会员）。`,
+        "success"
+      );
+      await onRefreshProjects();
+      if (managingProjectId === resp.shared_project_id) {
+        await loadProjectMembers(resp.shared_project_id);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "邀请成员失败", "error");
+    } finally {
+      setBusyInvite(false);
+    }
+  };
+
+  const copyProjectId = async (projectId: string) => {
+    try {
+      await navigator.clipboard.writeText(projectId);
+      setCopiedId(projectId);
+      setTimeout(() => setCopiedId((prev) => (prev === projectId ? null : prev)), 1800);
+      onNotify(`已复制共享项目 ID：${projectId}，可直接在桌面端配对使用。`, "info");
+    } catch {
+      onNotify("剪贴板写入受限，请手动复制共享项目 ID。", "info");
+    }
+  };
+
+  return (
+    <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+            <Share2 className="h-4 w-4 text-emerald-600" />
+            <span>P2P 共享协同项目管理（100 项目 × 5 成员）</span>
+          </div>
+          <p className="mt-0.5 text-[11px] text-slate-500">
+            云端仅保存成员授权与 P2P 节点信令目录，项目源码永不上云；优先 iroh QUIC 直连不限速，对称 NAT 自动回落 10 Mbps 计量中转。
+          </p>
+        </div>
+        {me && (
+          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700">
+            当前配额：{me.shared_projects_count} / {me.shared_projects_limit} 项目（上限{" "}
+            {me.max_members_per_project} 人/项目）
+          </div>
+        )}
+      </div>
+
+      {/* Create & Invite Controls */}
+      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-100 bg-slate-50 p-3">
+          <input
+            value={sharedName}
+            onChange={(e) => setSharedName(e.target.value)}
+            placeholder="新建共享项目名称"
+            className="min-w-44 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5"
+          />
+          <button
+            type="button"
+            disabled={busyCreate}
+            onClick={() => void handleCreateShared()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+          >
+            <PlusCircle className="h-3.5 w-3.5" />
+            {busyCreate ? "创建中..." : "创建共享项目"}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-100 bg-slate-50 p-3">
+          <input
+            value={effectiveProjectId}
+            onChange={(e) => setSelectedSharedId(e.target.value)}
+            placeholder="共享项目 ID (shr_...)"
+            className="w-36 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
+          />
+          <input
+            value={inviteMemberEmail}
+            onChange={(e) => setInviteMemberEmail(e.target.value)}
+            placeholder="受邀付费成员邮箱或 usr_ ID"
+            className="min-w-40 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+          />
+          <button
+            type="button"
+            disabled={busyInvite}
+            onClick={() => void handleAddMember()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 font-semibold text-slate-900 hover:bg-slate-100 disabled:opacity-50"
+          >
+            <Users className="h-3.5 w-3.5" />
+            {busyInvite ? "邀请中..." : "邀请成员"}
+          </button>
+        </div>
+      </div>
+
+      {/* Shared Projects Grid */}
+      {!token ? (
+        <p className="text-slate-500">
+          登录后可查看已创建或加入的共享协同项目，并一键复制 `shared_project_id` 至桌面端使用。
+        </p>
+      ) : sharedProjects.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-center text-slate-500">
+          暂无共享项目，可通过上方“创建共享项目”新建最多 100 个协同空间。
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          {sharedProjects.map((sp) => {
+            const isSelected = sp.shared_project_id === effectiveProjectId;
+            const isCopied = copiedId === sp.shared_project_id;
+            return (
+              <div
+                key={sp.shared_project_id}
+                onClick={() => setSelectedSharedId(sp.shared_project_id)}
+                className={`cursor-pointer rounded-xl border p-3.5 transition ${
+                  isSelected
+                    ? "border-emerald-500 bg-emerald-50/40"
+                    : "border-slate-200 bg-slate-50/70 hover:border-slate-300"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="font-semibold text-slate-900">{sp.name}</div>
+                  <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-700 shadow-sm">
+                    {sp.my_role}
+                  </span>
+                </div>
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <span className="truncate font-mono text-[11px] text-slate-600">
+                    {sp.shared_project_id}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void copyProjectId(sp.shared_project_id);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      {isCopied ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-600" /> 已复制
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" /> 复制 ID
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleToggleManageMembers(sp);
+                      }}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                        managingProjectId === sp.shared_project_id
+                          ? "border-emerald-300 bg-emerald-600 text-white"
+                          : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      <Users className="h-3 w-3" /> 成员管理
+                    </button>
+                  </div>
+                </div>
+                <div className="mt-1.5 text-[10px] text-slate-500">
+                  创建于 {new Date(sp.created_at).toLocaleString()}
+                  {sp.member_count !== undefined && ` · ${sp.member_count}/5 成员`}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Member List & Removal Panel */}
+      {token && managedProject && (
+        <div className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/30 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                <Users className="h-4 w-4 text-emerald-600" />
+                <span>
+                  成员管理 · {managedProject.name} (
+                  <span className="font-mono">{managedProject.shared_project_id}</span>)
+                </span>
+                <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-700 shadow-sm">
+                  我的角色：{managedProject.my_role}
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                查看已加入的协作成员与在线 P2P Node ID；项目所有者 (`owner`) 可移除非所有者成员。
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={loadingMembers}
+                onClick={() => void loadProjectMembers(managedProject.shared_project_id)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${loadingMembers ? "animate-spin" : ""}`}
+                />
+                刷新成员
+              </button>
+              <button
+                type="button"
+                onClick={() => setManagingProjectId(null)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100"
+                aria-label="关闭成员管理面板"
+              >
+                <X className="h-3 w-3" /> 关闭
+              </button>
+            </div>
+          </div>
+
+          {(() => {
+            const members =
+              membersByProject[managedProject.shared_project_id] ?? [];
+            const isOwner =
+              managedProject.my_role === "owner" ||
+              (!!me?.user_id && managedProject.owner_user_id === me.user_id);
+
+            if (loadingMembers && members.length === 0) {
+              return (
+                <div className="rounded-lg border border-slate-200 bg-white p-4 text-center text-slate-500">
+                  正在加载共享项目成员列表...
+                </div>
+              );
+            }
+            if (members.length === 0) {
+              return (
+                <div className="rounded-lg border border-dashed border-slate-200 bg-white p-4 text-center text-slate-500">
+                  暂无已加入成员记录。
+                </div>
+              );
+            }
+            return (
+              <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                <table className="w-full border-collapse text-left">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-[11px] text-slate-500">
+                      <th className="px-3 py-2 font-medium">成员邮箱 / Email</th>
+                      <th className="px-3 py-2 font-medium">用户 ID</th>
+                      <th className="px-3 py-2 font-medium">角色</th>
+                      <th className="px-3 py-2 font-medium">P2P Node ID</th>
+                      <th className="px-3 py-2 text-right font-medium">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {members.map((member) => {
+                      const canRemove =
+                        isOwner &&
+                        member.role !== "owner" &&
+                        member.user_id !== managedProject.owner_user_id;
+                      const isRemoving = removingUserId === member.user_id;
+                      return (
+                        <tr key={member.user_id} className="hover:bg-slate-50">
+                          <td className="px-3 py-2 font-medium text-slate-900">
+                            {member.email || "-"}
+                          </td>
+                          <td className="px-3 py-2 font-mono text-[11px] text-slate-600">
+                            {member.user_id}
+                          </td>
+                          <td className="px-3 py-2">
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                member.role === "owner"
+                                  ? "bg-amber-100 text-amber-800"
+                                  : "bg-slate-100 text-slate-700"
+                              }`}
+                            >
+                              {member.role}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2 font-mono text-[11px] text-slate-600">
+                            <div>{member.node_id || "未上报节点"}</div>
+                            {member.last_seen_at && (
+                              <div className="text-[10px] text-slate-400">
+                                最近活跃：
+                                {new Date(member.last_seen_at).toLocaleString()}
+                              </div>
+                            )}
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            {canRemove ? (
+                              <button
+                                type="button"
+                                disabled={isRemoving}
+                                onClick={() =>
+                                  void handleRemoveMember(
+                                    managedProject.shared_project_id,
+                                    member
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                              >
+                                <UserMinus className="h-3 w-3" />
+                                {isRemoving ? "移除中..." : "移除成员"}
+                              </button>
+                            ) : (
+                              <span className="text-[11px] text-slate-400">
+                                {member.role === "owner"
+                                  ? "项目所有者"
+                                  : "仅所有者可管理"}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            );
+          })()}
+        </div>
+      )}
+    </section>
+  );
+}

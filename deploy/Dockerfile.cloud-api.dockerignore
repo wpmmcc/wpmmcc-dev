@@ -1,0 +1,16 @@
+.git/
+target/
+**/target/
+node_modules/
+**/node_modules/
+**/dist/
+apps/desktop/src-tauri/binaries/
+.cloud-data/
+.relay-data/
+.wpmmcc-dev/
+*.sqlite
+*.sqlite3
+*.sqlite-*
+.env
+.env.*
+!.env.prod.example

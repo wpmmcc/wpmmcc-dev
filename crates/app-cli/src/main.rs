@@ -31,8 +31,8 @@ struct Cli {
     #[arg(long, global = true)]
     project_dir: Option<PathBuf>,
 
-    /// Optional short-lived human confirmation nonce issued by desktop UI.
-    #[arg(long, global = true)]
+    /// Short-lived single-use human approval ticket issued by desktop UI.
+    #[arg(long = "ui-nonce", visible_alias = "ui-ticket", global = true)]
     ui_nonce: Option<String>,
 
     #[command(subcommand)]
@@ -280,6 +280,7 @@ enum BoardSub {
 
 #[derive(Subcommand)]
 enum DecisionSub {
+    List,
     Create {
         #[arg(long)]
         question: String,
@@ -340,7 +341,13 @@ enum IssueSub {
     Verify {
         #[arg(long)]
         id: String,
-        #[arg(long, default_value_t = true)]
+        #[arg(
+            long,
+            default_value_t = true,
+            default_missing_value = "true",
+            num_args = 0..=1,
+            action = clap::ArgAction::Set
+        )]
         approved: bool,
     },
 }
@@ -415,6 +422,10 @@ enum EnvSub {
         #[arg(long)]
         service: Option<String>,
     },
+    Prepare {
+        #[arg(long)]
+        service: Option<String>,
+    },
     Up {
         #[arg(long)]
         service: Option<String>,
@@ -467,6 +478,13 @@ enum ProjectsSub {
     Search {
         #[arg(long)]
         query: String,
+    },
+    /// Remove a project from the local workbench index, optionally purging its disk directory (L3).
+    Delete {
+        #[arg(long = "project-id")]
+        project_id: String,
+        #[arg(long, default_value_t = false)]
+        purge_files: bool,
     },
 }
 
@@ -623,6 +641,27 @@ enum CloudSub {
         token: String,
     },
     Logout,
+    Templates {
+        #[arg(long)]
+        api_base_url: Option<String>,
+        #[arg(long = "project-type")]
+        project_type: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        source: Option<String>,
+    },
+    InstallTemplate {
+        #[arg(long)]
+        api_base_url: Option<String>,
+        #[arg(long)]
+        template_id: String,
+        #[arg(long)]
+        dest: String,
+        #[arg(long)]
+        name: String,
+    },
+    SharedProjects,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -674,6 +713,42 @@ enum P2pSub {
         id: String,
         #[arg(long, default_value_t = true)]
         approved: bool,
+    },
+    Push {
+        #[arg(long)]
+        shared_project_id: String,
+        #[arg(long)]
+        relay_url: String,
+        #[arg(long)]
+        transfer_id: Option<String>,
+        #[arg(long = "e2ee-key")]
+        e2ee_key: Option<String>,
+        #[arg(long, default_value_t = false)]
+        full: bool,
+    },
+    Pull {
+        #[arg(long)]
+        shared_project_id: String,
+        #[arg(long)]
+        relay_url: String,
+        #[arg(long)]
+        transfer_id: String,
+        #[arg(long, default_value_t = 1)]
+        total_chunks: u32,
+        #[arg(long, default_value = "")]
+        expected_blake3: String,
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+        #[arg(long = "e2ee-key")]
+        e2ee_key: Option<String>,
+        #[arg(long = "direct-addr")]
+        direct_addr: Option<String>,
+    },
+    SyncInbox {
+        #[arg(long)]
+        shared_project_id: String,
+        #[arg(long, default_value = "")]
+        relay_url: String,
     },
 }
 
@@ -760,6 +835,7 @@ async fn main() {
             },
         },
         Commands::Decision { action } => match action {
+            DecisionSub::List => CommandRequest::DecisionList,
             DecisionSub::Create {
                 question,
                 context,
@@ -853,6 +929,11 @@ async fn main() {
                 action: EnvAction::Status,
                 command: None,
             },
+            EnvSub::Prepare { service } => CommandRequest::EnvControl {
+                target_service: service,
+                action: EnvAction::Prepare,
+                command: None,
+            },
             EnvSub::Up { service } => CommandRequest::EnvControl {
                 target_service: service,
                 action: EnvAction::Up,
@@ -896,6 +977,13 @@ async fn main() {
             ProjectsSub::List => CommandRequest::ProjectList,
             ProjectsSub::Reindex => CommandRequest::ProjectReindex,
             ProjectsSub::Search { query } => CommandRequest::ProjectSearch { query },
+            ProjectsSub::Delete {
+                project_id,
+                purge_files,
+            } => CommandRequest::ProjectDelete {
+                project_id,
+                purge_files,
+            },
         },
         Commands::Change { action } => match action {
             ChangeSub::List => CommandRequest::ChangeDeltaList,
@@ -1009,6 +1097,29 @@ async fn main() {
                 access_token: token,
             },
             CloudSub::Logout => CommandRequest::CloudLogout,
+            CloudSub::Templates {
+                api_base_url,
+                project_type,
+                category,
+                source,
+            } => CommandRequest::CloudTemplatesList {
+                api_base_url,
+                profile: project_type,
+                category,
+                source,
+            },
+            CloudSub::InstallTemplate {
+                api_base_url,
+                template_id,
+                dest,
+                name,
+            } => CommandRequest::CloudTemplateInstall {
+                api_base_url,
+                template_id,
+                dest_dir: dest,
+                project_name: name,
+            },
+            CloudSub::SharedProjects => CommandRequest::CloudSharedProjectsList,
         },
         Commands::P2p { action } => match action {
             P2pSub::Identity => CommandRequest::P2pIdentity,
@@ -1039,6 +1150,45 @@ async fn main() {
             P2pSub::AssistApprove { id, approved } => CommandRequest::P2pAssistApprove {
                 request_id: id,
                 approved,
+            },
+            P2pSub::Push {
+                shared_project_id,
+                relay_url,
+                transfer_id,
+                e2ee_key,
+                full,
+            } => CommandRequest::P2pNetPush {
+                shared_project_id,
+                relay_url,
+                transfer_id,
+                e2ee_key,
+                force_full: full,
+            },
+            P2pSub::Pull {
+                shared_project_id,
+                relay_url,
+                transfer_id,
+                total_chunks,
+                expected_blake3,
+                apply,
+                e2ee_key,
+                direct_addr,
+            } => CommandRequest::P2pNetPull {
+                shared_project_id,
+                relay_url,
+                transfer_id,
+                total_chunks,
+                expected_blake3,
+                apply_now: apply,
+                e2ee_key,
+                direct_addr,
+            },
+            P2pSub::SyncInbox {
+                shared_project_id,
+                relay_url,
+            } => CommandRequest::P2pSyncInbox {
+                shared_project_id,
+                relay_url,
             },
         },
     };
@@ -1077,5 +1227,172 @@ fn print_envelope(env: &CommandEnvelope<serde_json::Value>, emit_json: bool) {
     } else if let Some(err) = &env.error {
         eprintln!("[ERR {:?}] {}", err.code, err.message);
         eprintln!("  建议: {}", err.hint);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_beta1_cloud_and_p2p_network_subcommands() {
+        let c1 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "--profile",
+            "dev-isolation",
+            "cloud",
+            "templates",
+            "--api-base-url",
+            "http://127.0.0.1:8787",
+            "--project-type",
+            "web",
+            "--category",
+            "cms",
+            "--source",
+            "official",
+        ])
+        .unwrap();
+        assert_eq!(c1.profile.as_deref(), Some("dev-isolation"));
+        assert!(matches!(
+            c1.command,
+            Commands::Cloud {
+                action: CloudSub::Templates {
+                    api_base_url: Some(_),
+                    project_type: Some(_),
+                    category: Some(_),
+                    source: Some(_),
+                }
+            }
+        ));
+
+        let c1_min = Cli::try_parse_from(["wpmmcc-dev", "cloud", "templates"]).unwrap();
+        assert!(matches!(
+            c1_min.command,
+            Commands::Cloud {
+                action: CloudSub::Templates {
+                    api_base_url: None,
+                    project_type: None,
+                    category: None,
+                    source: None,
+                }
+            }
+        ));
+
+        let c2 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "cloud",
+            "install-template",
+            "--template-id",
+            "tpl_123",
+            "--dest",
+            "/tmp/dest",
+            "--name",
+            "MyApp",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c2.command,
+            Commands::Cloud {
+                action: CloudSub::InstallTemplate { .. }
+            }
+        ));
+
+        let c3 = Cli::try_parse_from(["wpmmcc-dev", "cloud", "shared-projects"]).unwrap();
+        assert!(matches!(
+            c3.command,
+            Commands::Cloud {
+                action: CloudSub::SharedProjects
+            }
+        ));
+
+        let c4 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "p2p",
+            "push",
+            "--shared-project-id",
+            "shr_1",
+            "--relay-url",
+            "http://127.0.0.1:8788",
+            "--transfer-id",
+            "xfer_1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c4.command,
+            Commands::P2p {
+                action: P2pSub::Push { .. }
+            }
+        ));
+
+        let c5 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "p2p",
+            "pull",
+            "--shared-project-id",
+            "shr_1",
+            "--relay-url",
+            "http://127.0.0.1:8788",
+            "--transfer-id",
+            "xfer_1",
+            "--total-chunks",
+            "2",
+            "--expected-blake3",
+            "deadbeef",
+            "--e2ee-key",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--direct-addr",
+            "127.0.0.1:19000",
+            "--apply",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c5.command,
+            Commands::P2p {
+                action: P2pSub::Pull {
+                    apply: true,
+                    e2ee_key: Some(_),
+                    direct_addr: Some(_),
+                    ..
+                }
+            }
+        ));
+
+        let c6 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "p2p",
+            "sync-inbox",
+            "--shared-project-id",
+            "shr_1",
+            "--relay-url",
+            "http://127.0.0.1:8788",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c6.command,
+            Commands::P2p {
+                action: P2pSub::SyncInbox { .. }
+            }
+        ));
+
+        let c7 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "--ui-ticket",
+            "l3t_abc.sig",
+            "p2p",
+            "push",
+            "--shared-project-id",
+            "shr_1",
+            "--relay-url",
+            "http://127.0.0.1:8788",
+            "--full",
+        ])
+        .unwrap();
+        assert_eq!(c7.ui_nonce.as_deref(), Some("l3t_abc.sig"));
+        assert!(matches!(
+            c7.command,
+            Commands::P2p {
+                action: P2pSub::Push { full: true, .. }
+            }
+        ));
     }
 }

@@ -10,8 +10,9 @@ use walkdir::WalkDir;
 use wpmmcc_protocol::{CheckpointRestoreReport, VcsCheckpointRecord};
 
 use crate::{
-    PmError, atomic_write_bytes, atomic_write_json, is_workspace_excluded,
-    normalize_safe_rel_path, sha256_hex, validate_safe_id,
+    PmError, atomic_write_bytes_in_sandbox, atomic_write_json, create_dir_in_sandbox,
+    is_workspace_excluded, normalize_safe_rel_path, resolve_sandbox_path_no_symlink, sha256_hex,
+    validate_safe_id,
 };
 
 const CHECKPOINTS_REL_DIR: &str = ".wpmmcc-dev/checkpoints";
@@ -126,8 +127,14 @@ pub fn restore_checkpoint(
         }
     }
 
-    // Pre-validate every archive entry in memory before mutating the workspace.
+    // Pre-validate every archive entry in memory and against existing symlinks before mutating disk.
     let extracted_entries = read_and_validate_archive(&archive_bytes)?;
+    for (rel_posix, _) in &extracted_entries {
+        if is_workspace_excluded(rel_posix) {
+            continue;
+        }
+        resolve_sandbox_path_no_symlink(&canonical_root, rel_posix)?;
+    }
 
     // Capture a pre-restore safety snapshot before changing workspace files.
     let safety = create_checkpoint(
@@ -142,11 +149,12 @@ pub fn restore_checkpoint(
         if is_workspace_excluded(&rel_posix) {
             continue;
         }
-        let target = canonical_root.join(&rel_posix);
         match data_opt {
-            None => fs::create_dir_all(&target)?,
+            None => {
+                create_dir_in_sandbox(&canonical_root, &rel_posix)?;
+            }
             Some(bytes) => {
-                atomic_write_bytes(&target, &bytes)?;
+                atomic_write_bytes_in_sandbox(&canonical_root, &rel_posix, &bytes)?;
                 restored_files_count = restored_files_count.saturating_add(1);
             }
         }
@@ -165,6 +173,9 @@ fn collect_snapshot_files(canonical_root: &Path) -> Result<Vec<(String, PathBuf)
     for entry in walker.into_iter().filter_entry(|e| {
         if e.depth() == 0 {
             return true;
+        }
+        if e.file_type().is_symlink() {
+            return false;
         }
         let Ok(rel) = e.path().strip_prefix(canonical_root) else {
             return false;

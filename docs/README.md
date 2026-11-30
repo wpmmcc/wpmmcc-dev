@@ -19,6 +19,7 @@ flowchart LR
     D08["DOC-08\nP2P 协同与计量中转"]
     D09["DOC-09\n交付打包与触发器"]
     D10["DOC-10\nQA/SRE 自举与路线"]
+    D11["DOC-11\n公测成熟度与迭代计划"]
 
     D00 --> D01
     D00 --> D02
@@ -66,6 +67,7 @@ flowchart LR
 
     D08 --> D10
     D09 --> D10
+    D10 --> D11
 ```
 
 ---
@@ -86,7 +88,8 @@ flowchart LR
 | **DOC-07** | [07-ui-ux-and-domain-adaptive-interaction.md](./07-ui-ux-and-domain-adaptive-interaction.md)<br/>桌面端 UI/UX 交互规范与分类型动态适配设计 | `01`, `02`, `03`, `04`, `05`, `06` | `08`, `09`, `10` | `apps/desktop`, `crates/preview-proxy` |
 | **DOC-08** | [08-p2p-collaboration-cloud-and-billing.md](./08-p2p-collaboration-cloud-and-billing.md)<br/>P2P 共享协同、轻云端控制面与计量中转架构 | `01`, `02`, `04`, `05`, `07` | `10` | `crates/p2p-sync`, `apps/cloud-api`, `apps/relay-server`, `apps/web-portal` |
 | **DOC-09** | [09-delivery-packaging-and-external-triggers.md](./09-delivery-packaging-and-external-triggers.md)<br/>标准化交付打包、密钥安全与外部部署触发器规范 | `01`, `02`, `03`, `04`, `05`, `07` | `10` | `crates/delivery`, `registry/deploy-triggers/` |
-| **DOC-10** | [10-qa-sre-dogfooding-and-roadmap.md](./10-qa-sre-dogfooding-and-roadmap.md)<br/>六平台测试体系、发布运维、自举验证与实施路线图 | `01`, `02`, `03`, `04`, `05`, `06`, `07`, `08`, `09` | 无（验证闭环终点） | `.github/workflows/`, `tests/`, 全仓发布与自举体系 |
+| **DOC-10** | [10-qa-sre-dogfooding-and-roadmap.md](./10-qa-sre-dogfooding-and-roadmap.md)<br/>六平台测试体系、发布运维、自举验证与实施路线图 | `01`, `02`, `03`, `04`, `05`, `06`, `07`, `08`, `09` | `11` | `.github/workflows/`, `tests/`, 全仓发布与自举体系 |
+| **DOC-11** | [11-public-beta-readiness-and-iteration-plan.md](./11-public-beta-readiness-and-iteration-plan.md)<br/>公测可用性、商业化成熟度评估与全量迭代上线计划 | `10` | 无（公测与商业化上线总路线） | 全仓（`crates/*`, `apps/*`, `registry/*`, `scripts/*`, `.github/workflows/`） |
 
 ---
 

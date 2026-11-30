@@ -1,0 +1,171 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-wpmmcc}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-replace_me_in_env_prod}
+      POSTGRES_DB: ${POSTGRES_DB:-wpmmcc_cloud}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wpmmcc} -d ${POSTGRES_DB:-wpmmcc_cloud}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - internal
+
+  cloud-api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.cloud-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      WPMMCC_CLOUD_LISTEN: 0.0.0.0:8787
+      WPMMCC_CLOUD_DATA_DIR: /var/lib/wpmmcc-cloud
+      WPMMCC_DATABASE_URL: postgres://${POSTGRES_USER:-wpmmcc}:${POSTGRES_PASSWORD:-replace_me_in_env_prod}@postgres:5432/${POSTGRES_DB:-wpmmcc_cloud}?sslmode=disable
+      WPMMCC_BILLING_HMAC_SECRET: ${WPMMCC_BILLING_HMAC_SECRET:-}
+      WPMMCC_INTERNAL_HMAC_SECRET: ${WPMMCC_INTERNAL_HMAC_SECRET:-}
+      WPMMCC_CDN_HMAC_SECRET: ${WPMMCC_CDN_HMAC_SECRET:-}
+      WPMMCC_ADMIN_SECRET: ${WPMMCC_ADMIN_SECRET:-}
+      WPMMCC_ADMIN_TOTP_SECRET: ${WPMMCC_ADMIN_TOTP_SECRET:-}
+      WPMMCC_CORS_ORIGINS: ${WPMMCC_CORS_ORIGINS:-https://wpmmcc.dev,https://admin.wpmmcc.dev}
+      WPMMCC_RATE_LIMIT_PER_MIN: ${WPMMCC_RATE_LIMIT_PER_MIN:-60}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      WPMMCC_S3_ENDPOINT: ${CLOUD_S3_ENDPOINT:-}
+      WPMMCC_S3_BUCKET: ${CLOUD_S3_BUCKET:-}
+      WPMMCC_S3_ACCESS_KEY: ${CLOUD_S3_ACCESS_KEY:-}
+      WPMMCC_S3_SECRET_KEY: ${CLOUD_S3_SECRET_KEY:-}
+      WPMMCC_S3_REGION: ${CLOUD_S3_REGION:-auto}
+      WPMMCC_S3_PUBLIC_BASE_URL: ${CLOUD_S3_PUBLIC_BASE_URL:-}
+      CLOUD_S3_ENDPOINT: ${CLOUD_S3_ENDPOINT:-}
+      CLOUD_S3_BUCKET: ${CLOUD_S3_BUCKET:-}
+      CLOUD_S3_ACCESS_KEY: ${CLOUD_S3_ACCESS_KEY:-}
+      CLOUD_S3_SECRET_KEY: ${CLOUD_S3_SECRET_KEY:-}
+    volumes:
+      - cloud_data:/var/lib/wpmmcc-cloud
+    expose:
+      - "8787"
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8787 && printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - internal
+
+  relay-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.relay-server
+    restart: unless-stopped
+    depends_on:
+      cloud-api:
+        condition: service_healthy
+    environment:
+      WPMMCC_RELAY_LISTEN: 0.0.0.0:8788
+      WPMMCC_RELAY_DATA_DIR: /var/lib/wpmmcc-relay
+      WPMMCC_CLOUD_API_URL: http://cloud-api:8787
+      WPMMCC_CLOUD_PUB_B64: ${WPMMCC_CLOUD_PUB_B64:-}
+      WPMMCC_INTERNAL_HMAC_SECRET: ${WPMMCC_INTERNAL_HMAC_SECRET:-}
+    volumes:
+      - relay_data:/var/lib/wpmmcc-relay
+    ports:
+      - "8788:8788"
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8788 && printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - internal
+      - edge
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      cloud-api:
+        condition: service_healthy
+      relay-server:
+        condition: service_healthy
+    environment:
+      ACME_EMAIL: ${ACME_EMAIL:-ops@wpmmcc.dev}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile.prod:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+      - portal_dist:/srv/www/portal:ro
+      - admin_dist:/srv/www/admin:ro
+      - mirrors_data:/srv/mirrors:ro
+      - releases_data:/srv/releases:ro
+    networks:
+      - internal
+      - edge
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    depends_on:
+      cloud-api:
+        condition: service_healthy
+      relay-server:
+        condition: service_healthy
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    expose:
+      - "9090"
+    networks:
+      - internal
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-replace_me_grafana_password}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana-provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks:
+      - internal
+
+networks:
+  internal:
+    driver: bridge
+  edge:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  cloud_data:
+  relay_data:
+  caddy_data:
+  caddy_config:
+  portal_dist:
+  admin_dist:
+  mirrors_data:
+  releases_data:
+  prometheus_data:
+  grafana_data:

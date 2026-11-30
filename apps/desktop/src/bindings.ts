@@ -5,7 +5,7 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 
 /** Commands */
 export const commands = {
-	getProfileInfo: (options?: InvokeOptions) => __TAURI_INVOKE<ProfileRuntimeInfo>("get_profile_info", undefined, options),
+	getProfileInfo: (options?: InvokeOptions) => __TAURI_INVOKE<ProfileRuntimeInfo_Serialize>("get_profile_info", undefined, options),
 	runHardwareDoctor: (options?: InvokeOptions) => __TAURI_INVOKE<HardwareDoctorResponse_Serialize>("run_hardware_doctor", undefined, options),
 	dispatchCommand: (projectDir: string | null, request: CommandRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<DynamicCommandResponse_Serialize>("dispatch_command", { projectDir, request }, options),
 	listRunTargets: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<RunTargetDef_Serialize[]>("list_run_targets", { projectDir }, options),
@@ -20,6 +20,9 @@ export const commands = {
 	getServicePreviewTelemetry: (serviceId: string, options?: InvokeOptions) => __TAURI_INVOKE<PreviewTelemetryEvent_Serialize[]>("get_service_preview_telemetry", { serviceId }, options),
 	watchProject: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("watch_project", { projectDir }, options),
 	checkDesktopUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckDto_Serialize>("check_desktop_update", undefined, options),
+	finishUiE2e: (report: JsonPayload, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("finish_ui_e2e", { report }, options),
+	listPendingL3CliRequests: (options?: InvokeOptions) => __TAURI_INVOKE<L3PendingRequestDto_Serialize[]>("list_pending_l3_cli_requests", undefined, options),
+	approvePendingL3CliRequest: (requestId: string, ttlSecs: number | null, options?: InvokeOptions) => __TAURI_INVOKE<L3ApprovalTicketDto_Serialize>("approve_pending_l3_cli_request", { requestId, ttlSecs }, options),
 };
 
 /* Types */
@@ -77,7 +80,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	title: string,
 	summary_plain: string,
 	acceptance_criteria: string[],
-} } | { command: "spec_freeze" } | { command: "decision_create"; params: {
+} } | { command: "spec_freeze" } | { command: "decision_list" } | { command: "decision_create"; params: {
 	question_plain: string,
 	context_plain: string,
 	options: DecisionOption_Deserialize[],
@@ -139,6 +142,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	dry_run?: boolean,
 } } | { command: "project_delete"; params: {
 	project_id: string,
+	purge_files?: boolean,
 } } | { command: "project_list" } | { command: "project_reindex" } | { command: "project_search"; params: {
 	query: string,
 } } | { command: "change_delta_list" } | { command: "change_delta_create"; params: {
@@ -214,6 +218,34 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "worktree_remove"; params: {
 	card_id: string,
 	force?: boolean,
+} } | { command: "cloud_templates_list"; params: {
+	api_base_url?: string | null,
+	profile?: string | null,
+	category?: string | null,
+	source?: string | null,
+} } | { command: "cloud_template_install"; params: {
+	api_base_url?: string | null,
+	template_id: string,
+	dest_dir: string,
+	project_name: string,
+} } | { command: "cloud_shared_projects_list" } | { command: "p2p_net_push"; params: {
+	shared_project_id: string,
+	relay_url: string,
+	transfer_id?: string | null,
+	e2ee_key?: string | null,
+	force_full?: boolean,
+} } | { command: "p2p_net_pull"; params: {
+	shared_project_id: string,
+	relay_url: string,
+	transfer_id: string,
+	total_chunks: number,
+	expected_blake3: string,
+	apply_now: boolean,
+	e2ee_key?: string | null,
+	direct_addr?: string | null,
+} } | { command: "p2p_sync_inbox"; params: {
+	shared_project_id: string,
+	relay_url?: string,
 } };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
@@ -236,7 +268,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	title: string,
 	summary_plain: string,
 	acceptance_criteria: string[],
-} } | { command: "spec_freeze" } | { command: "decision_create"; params: {
+} } | { command: "spec_freeze" } | { command: "decision_list" } | { command: "decision_create"; params: {
 	question_plain: string,
 	context_plain: string,
 	options: DecisionOption_Serialize[],
@@ -298,6 +330,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	dry_run: boolean,
 } } | { command: "project_delete"; params: {
 	project_id: string,
+	purge_files: boolean,
 } } | { command: "project_list" } | { command: "project_reindex" } | { command: "project_search"; params: {
 	query: string,
 } } | { command: "change_delta_list" } | { command: "change_delta_create"; params: {
@@ -373,6 +406,34 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "worktree_remove"; params: {
 	card_id: string,
 	force: boolean,
+} } | { command: "cloud_templates_list"; params: {
+	api_base_url: string | null,
+	profile: string | null,
+	category: string | null,
+	source: string | null,
+} } | { command: "cloud_template_install"; params: {
+	api_base_url: string | null,
+	template_id: string,
+	dest_dir: string,
+	project_name: string,
+} } | { command: "cloud_shared_projects_list" } | { command: "p2p_net_push"; params: {
+	shared_project_id: string,
+	relay_url: string,
+	transfer_id: string | null,
+	e2ee_key: string | null,
+	force_full: boolean,
+} } | { command: "p2p_net_pull"; params: {
+	shared_project_id: string,
+	relay_url: string,
+	transfer_id: string,
+	total_chunks: number,
+	expected_blake3: string,
+	apply_now: boolean,
+	e2ee_key: string | null,
+	direct_addr: string | null,
+} } | { command: "p2p_sync_inbox"; params: {
+	shared_project_id: string,
+	relay_url: string,
 } };
 
 /**  Human-in-the-loop clarification or architecture choice option. */
@@ -435,7 +496,7 @@ export type DynamicCommandResponse_Serialize = {
 };
 
 /**  Environment provider action (`env.control`). */
-export type EnvAction = "status" | "up" | "down" | "exec" | "logs";
+export type EnvAction = "status" | "prepare" | "up" | "down" | "exec" | "logs";
 
 /**  Standardized machine-readable error codes for frontend i18n and Agent self-healing. */
 export type ErrorCode = "AUTH_SCOPE_VIOLATION" | "AUTH_HUMAN_APPROVAL_REQUIRED" | "GUARDRAIL_PATH_OUT_OF_SANDBOX" | "GUARDRAIL_READ_ONLY_ASSET" | "GUARDRAIL_SECRET_DETECTED" | "PROJECT_NOT_FOUND" | "INVALID_PARAMS" | "ENV_UNAVAILABLE" | "INTERNAL_ERROR";
@@ -521,6 +582,48 @@ export type IssueStatus = "open" | "in_progress" | "ready_for_retest" | "closed"
 
 export type JsonPayload = unknown;
 
+export type L3ApprovalTicketDto = L3ApprovalTicketDto_Serialize | L3ApprovalTicketDto_Deserialize;
+
+export type L3ApprovalTicketDto_Deserialize = {
+	ok: boolean,
+	request_id?: string | null,
+	ticket: string,
+	ttl_secs: number,
+};
+
+export type L3ApprovalTicketDto_Serialize = {
+	ok: boolean,
+	request_id: string | null,
+	ticket: string,
+	ttl_secs: number,
+};
+
+export type L3PendingRequestDto = L3PendingRequestDto_Serialize | L3PendingRequestDto_Deserialize;
+
+export type L3PendingRequestDto_Deserialize = {
+	request_id: string,
+	command_id: string,
+	project_dir?: string | null,
+	project_scope: string,
+	params_sha256: string,
+	request_json: string,
+	created_at_ms: number,
+	expires_at_ms: number,
+	status: string,
+};
+
+export type L3PendingRequestDto_Serialize = {
+	request_id: string,
+	command_id: string,
+	project_dir: string | null,
+	project_scope: string,
+	params_sha256: string,
+	request_json: string,
+	created_at_ms: number,
+	expires_at_ms: number,
+	status: string,
+};
+
 /**  Live status of the local Axum reverse-proxy preview server. */
 export type PreviewProxyInfo = PreviewProxyInfo_Serialize | PreviewProxyInfo_Deserialize;
 
@@ -562,7 +665,10 @@ export type PreviewTelemetryEvent_Serialize = {
 };
 
 /**  Resolved runtime profile & isolated path summary (`--profile <name>`). */
-export type ProfileRuntimeInfo = {
+export type ProfileRuntimeInfo = ProfileRuntimeInfo_Serialize | ProfileRuntimeInfo_Deserialize;
+
+/**  Resolved runtime profile & isolated path summary (`--profile <name>`). */
+export type ProfileRuntimeInfo_Deserialize = {
 	profile_name: string,
 	instance_id: string,
 	data_dir: string,
@@ -571,6 +677,20 @@ export type ProfileRuntimeInfo = {
 	logs_dir: string,
 	daemon_file: string,
 	app_version: string,
+	default_projects_dir?: string,
+};
+
+/**  Resolved runtime profile & isolated path summary (`--profile <name>`). */
+export type ProfileRuntimeInfo_Serialize = {
+	profile_name: string,
+	instance_id: string,
+	data_dir: string,
+	bin_dir: string,
+	runtimes_dir: string,
+	logs_dir: string,
+	daemon_file: string,
+	app_version: string,
+	default_projects_dir: string,
 };
 
 /**  Supported project domain profiles (DOC-04 / DOC-07). */

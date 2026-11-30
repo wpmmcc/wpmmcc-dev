@@ -8,8 +8,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 use wpmmcc_pm_engine::{
-    atomic_write_bytes, checkpoint, is_secret_env_filename, is_workspace_excluded,
-    normalize_safe_rel_path,
+    atomic_write_bytes_in_sandbox, checkpoint, is_secret_env_filename, is_workspace_excluded,
+    normalize_safe_rel_path, remove_file_in_sandbox, resolve_sandbox_path_no_symlink,
 };
 use wpmmcc_protocol::{SyncApplyReport, SyncFileEntry, SyncPackReport};
 
@@ -19,6 +19,99 @@ use crate::P2pError;
 pub struct SyncManifest {
     pub schema_version: String,
     pub files: BTreeMap<String, SyncFileEntry>,
+    #[serde(default)]
+    pub base_manifest_blake3: Option<String>,
+}
+
+/// Compute a deterministic BLAKE3 hex digest over sorted `(rel, entry.blake3, entry.bytes)` entries.
+pub fn compute_manifest_blake3(manifest: &SyncManifest) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"wpmmcc-sync-manifest-v1\n");
+    for (rel, entry) in &manifest.files {
+        hasher.update(&(rel.len() as u32).to_be_bytes());
+        hasher.update(rel.as_bytes());
+        hasher.update(b":");
+        hasher.update(entry.blake3.as_bytes());
+        hasher.update(b":");
+        hasher.update(&entry.bytes.to_be_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Extract `sync-manifest.json` from raw `.tar.zst` sync bundle bytes without writing to disk.
+pub fn extract_sync_manifest_from_bytes(bundle_bytes: &[u8]) -> Result<SyncManifest, P2pError> {
+    let decoder = zstd::stream::Decoder::new(bundle_bytes)
+        .map_err(|e| P2pError::SyncBundle(format!("解压 zstd 同步包失败: {e}")))?;
+    let mut archive = tar::Archive::new(decoder);
+    for entry_res in archive
+        .entries()
+        .map_err(|e| P2pError::SyncBundle(format!("读取同步归档条目失败: {e}")))?
+    {
+        let mut entry = entry_res
+            .map_err(|e| P2pError::SyncBundle(format!("读取同步归档成员失败: {e}")))?;
+        let kind = entry.header().entry_type();
+        if kind.is_symlink() || kind.is_hard_link() || (!kind.is_file() && !kind.is_dir()) {
+            return Err(P2pError::Security(
+                "同步包包含禁止的符号链接、硬链接或特殊文件类型".to_string(),
+            ));
+        }
+        let raw_path = entry
+            .path()
+            .map_err(|e| P2pError::SyncBundle(format!("读取归档路径失败: {e}")))?;
+        let norm = normalize_safe_rel_path(&raw_path)?;
+        if kind.is_file() && norm == "sync-manifest.json" {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            let manifest: SyncManifest = serde_json::from_slice(&buf)?;
+            return Ok(manifest);
+        }
+    }
+    Err(P2pError::SyncBundle(
+        "同步包缺少 sync-manifest.json".to_string(),
+    ))
+}
+
+/// Verify that every non-protected file listed in `manifest.files` but omitted from `incoming_rel_paths`
+/// already exists in `canonical_root` with an identical LF-normalized BLAKE3 digest.
+pub(crate) fn verify_omitted_baseline_files(
+    canonical_root: &Path,
+    manifest: &SyncManifest,
+    incoming_rel_paths: &BTreeSet<String>,
+) -> Result<(), P2pError> {
+    for (rel, expected_entry) in &manifest.files {
+        let safe_rel = normalize_safe_rel_path(Path::new(rel))
+            .map_err(|e| P2pError::Security(e.to_string()))?;
+        if incoming_rel_paths.contains(&safe_rel) || is_protected_sync_target(&safe_rel) {
+            continue;
+        }
+        let local_path = resolve_sandbox_path_no_symlink(canonical_root, &safe_rel)
+            .map_err(|e| P2pError::Security(e.to_string()))?;
+        let is_file = fs::symlink_metadata(&local_path)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if !is_file {
+            return Err(P2pError::SyncBundle(format!(
+                "SYNC_BASELINE_MISMATCH: 本地缺少或偏离基线文件 `{safe_rel}`，请要求发送方执行全量同步 (--full)"
+            )));
+        }
+        let raw = fs::read(&local_path)?;
+        let normalized = normalize_lf_bytes(raw);
+        let actual_blake3 = blake3::hash(&normalized).to_hex().to_string();
+        if !actual_blake3.eq_ignore_ascii_case(&expected_entry.blake3) {
+            return Err(P2pError::SyncBundle(format!(
+                "SYNC_BASELINE_MISMATCH: 本地缺少或偏离基线文件 `{safe_rel}`，请要求发送方执行全量同步 (--full)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_lf_bytes(raw: Vec<u8>) -> Vec<u8> {
+    match std::str::from_utf8(&raw) {
+        Ok(text) if text.contains("\r\n") => text.replace("\r\n", "\n").into_bytes(),
+        _ => raw,
+    }
 }
 
 struct WalkSummary {
@@ -40,7 +133,21 @@ pub fn pack_incremental_sync_bundle(
     output_path: &Path,
     base_manifest: Option<&SyncManifest>,
 ) -> Result<SyncPackReport, P2pError> {
-    let summary = scan_syncable_workspace(root)?;
+    let (report, _) = pack_incremental_sync_bundle_with_manifest(root, output_path, base_manifest)?;
+    Ok(report)
+}
+
+/// Pack incremental changed/added files (normalized to LF) + deleted list into a `.tar.zst` bundle
+/// and return the resulting workspace `SyncManifest` for incremental baseline persistence.
+pub fn pack_incremental_sync_bundle_with_manifest(
+    root: &Path,
+    output_path: &Path,
+    base_manifest: Option<&SyncManifest>,
+) -> Result<(SyncPackReport, SyncManifest), P2pError> {
+    let mut summary = scan_syncable_workspace(root)?;
+    if let Some(base) = base_manifest {
+        summary.manifest.base_manifest_blake3 = Some(compute_manifest_blake3(base));
+    }
     let mut changed_files: Vec<(String, Vec<u8>)> = Vec::new();
 
     for (rel, entry) in &summary.manifest.files {
@@ -95,7 +202,7 @@ pub fn pack_incremental_sync_bundle(
     let bundle_bytes = bundle_bytes_vec.len().min(u32::MAX as usize) as u32;
     fs::rename(&tmp_path, output_path)?;
 
-    Ok(SyncPackReport {
+    let report = SyncPackReport {
         bundle_path: output_path.to_string_lossy().to_string(),
         bundle_blake3,
         files_packed: changed_files.len().min(u32::MAX as usize) as u32,
@@ -103,7 +210,8 @@ pub fn pack_incremental_sync_bundle(
         bundle_bytes,
         lf_normalized_files: summary.lf_normalized_files,
         ignored_count: summary.ignored_count,
-    })
+    };
+    Ok((report, summary.manifest))
 }
 
 /// Safely apply an incoming `.tar.zst` sync bundle after automatically saving a shadow checkpoint.
@@ -122,6 +230,8 @@ pub fn apply_sync_bundle_safe(root: &Path, bundle_path: &Path) -> Result<SyncApp
     let mut archive = tar::Archive::new(decoder);
 
     let mut incoming_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut incoming_rel_paths: BTreeSet<String> = BTreeSet::new();
+    let mut sync_manifest: Option<SyncManifest> = None;
     let mut deleted_candidates: Vec<String> = Vec::new();
     let mut skipped_protected: Vec<String> = Vec::new();
 
@@ -147,10 +257,13 @@ pub fn apply_sync_bundle_safe(root: &Path, bundle_path: &Path) -> Result<SyncApp
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf)?;
 
-        if norm == "deleted.json" {
+        if norm == "sync-manifest.json" {
+            sync_manifest = Some(serde_json::from_slice(&buf)?);
+        } else if norm == "deleted.json" {
             deleted_candidates = serde_json::from_slice(&buf)?;
         } else if let Some(rel) = norm.strip_prefix("files/") {
             let safe_rel = normalize_safe_rel_path(Path::new(rel))?;
+            incoming_rel_paths.insert(safe_rel.clone());
             if is_protected_sync_target(&safe_rel) {
                 skipped_protected.push(safe_rel);
             } else {
@@ -158,6 +271,30 @@ pub fn apply_sync_bundle_safe(root: &Path, bundle_path: &Path) -> Result<SyncApp
             }
         }
     }
+
+    // Pre-validate every target write and deletion path against symlink escapes BEFORE mutating disk.
+    for (rel, _) in &incoming_files {
+        resolve_sandbox_path_no_symlink(&canonical_root, rel)
+            .map_err(|e| P2pError::Security(e.to_string()))?;
+    }
+    let mut validated_deletes: Vec<String> = Vec::new();
+    for rel in deleted_candidates {
+        let safe_rel = normalize_safe_rel_path(Path::new(&rel))
+            .map_err(|e| P2pError::Security(e.to_string()))?;
+        if is_protected_sync_target(&safe_rel) {
+            skipped_protected.push(safe_rel);
+            continue;
+        }
+        resolve_sandbox_path_no_symlink(&canonical_root, &safe_rel)
+            .map_err(|e| P2pError::Security(e.to_string()))?;
+        validated_deletes.push(safe_rel);
+    }
+
+    // S-05 receiver completeness guard: verify all omitted baseline files exist locally with matching
+    // BLAKE3 digests BEFORE creating any checkpoint or mutating any file on disk.
+    let manifest = sync_manifest
+        .ok_or_else(|| P2pError::SyncBundle("同步包缺少 sync-manifest.json".to_string()))?;
+    verify_omitted_baseline_files(&canonical_root, &manifest, &incoming_rel_paths)?;
 
     // Always snapshot local state BEFORE applying remote peer changes.
     let safety = checkpoint::create_checkpoint(
@@ -167,21 +304,16 @@ pub fn apply_sync_bundle_safe(root: &Path, bundle_path: &Path) -> Result<SyncApp
 
     let mut applied_files = Vec::new();
     for (rel, bytes) in incoming_files {
-        atomic_write_bytes(&canonical_root.join(&rel), &bytes)?;
+        atomic_write_bytes_in_sandbox(&canonical_root, &rel, &bytes)
+            .map_err(|e| P2pError::Security(e.to_string()))?;
         applied_files.push(rel);
     }
 
     let mut deleted_files = Vec::new();
-    for rel in deleted_candidates {
-        let Ok(safe_rel) = normalize_safe_rel_path(Path::new(&rel)) else {
-            continue;
-        };
-        if is_protected_sync_target(&safe_rel) {
-            skipped_protected.push(safe_rel);
-            continue;
-        }
-        let target = canonical_root.join(&safe_rel);
-        if target.is_file() && fs::remove_file(&target).is_ok() {
+    for safe_rel in validated_deletes {
+        if remove_file_in_sandbox(&canonical_root, &safe_rel)
+            .map_err(|e| P2pError::Security(e.to_string()))?
+        {
             deleted_files.push(safe_rel);
         }
     }
@@ -203,7 +335,11 @@ fn scan_syncable_workspace(root: &Path) -> Result<WalkSummary, P2pError> {
     let mut ignored_count = 0u32;
 
     let mut collected: Vec<(String, std::path::PathBuf)> = Vec::new();
-    for entry_res in WalkDir::new(&canonical_root).follow_links(false) {
+    for entry_res in WalkDir::new(&canonical_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !e.file_type().is_symlink())
+    {
         let entry = entry_res.map_err(|e| P2pError::SyncBundle(e.to_string()))?;
         if entry.depth() == 0 || entry.file_type().is_symlink() {
             continue;
@@ -218,7 +354,9 @@ fn scan_syncable_workspace(root: &Path) -> Result<WalkSummary, P2pError> {
         }
         if entry.file_type().is_file() {
             let safe_rel = normalize_safe_rel_path(rel)?;
-            collected.push((safe_rel, entry.path().to_path_buf()));
+            let verified = resolve_sandbox_path_no_symlink(&canonical_root, &safe_rel)
+                .map_err(|e| P2pError::Security(e.to_string()))?;
+            collected.push((safe_rel, verified));
         }
     }
 
@@ -254,6 +392,7 @@ fn scan_syncable_workspace(root: &Path) -> Result<WalkSummary, P2pError> {
         manifest: SyncManifest {
             schema_version: "1.0".to_string(),
             files,
+            base_manifest_blake3: None,
         },
         contents,
         lf_normalized_files,

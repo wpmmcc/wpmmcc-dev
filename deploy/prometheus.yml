@@ -1,0 +1,24 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: wpmmcc-cloud-api
+    metrics_path: /metrics
+    scrape_interval: 15s
+    static_configs:
+      - targets:
+          - cloud-api:8787
+        labels:
+          service: cloud-api
+          environment: production
+
+  - job_name: wpmmcc-relay-server
+    metrics_path: /metrics
+    scrape_interval: 15s
+    static_configs:
+      - targets:
+          - relay-server:8788
+        labels:
+          service: relay-server
+          environment: production

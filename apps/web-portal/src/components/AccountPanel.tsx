@@ -1,0 +1,689 @@
+import { useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  Laptop,
+  LogOut,
+  MailCheck,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
+import {
+  apiRequest,
+  buildEffectiveDeeplink,
+  type AuthResponse,
+  type EmailVerifyRequestResp,
+  type PasswordResetRequestResp,
+  type PortalMe,
+  type PortalSessionItem,
+} from "../api";
+
+interface Props {
+  apiBase: string;
+  token: string | null;
+  me: PortalMe | null;
+  deeplinkUrl: string | null;
+  onAuthSuccess: (resp: AuthResponse, mode: "login" | "register") => Promise<void>;
+  onLogout: () => void;
+  onRefreshMe: () => Promise<void>;
+  onNotify: (message: string, tone?: "success" | "error" | "info") => void;
+}
+
+type AuthSubView = "login" | "register" | "reset";
+
+export default function AccountPanel({
+  apiBase,
+  token,
+  me,
+  deeplinkUrl,
+  onAuthSuccess,
+  onLogout,
+  onRefreshMe,
+  onNotify,
+}: Props) {
+  const [authTab, setAuthTab] = useState<AuthSubView>("login");
+  const [email, setEmail] = useState("creator@example.com");
+  const [password, setPassword] = useState("password123");
+  const [deviceId, setDeviceId] = useState("web-portal");
+  const [busyAuth, setBusyAuth] = useState(false);
+
+  // Email verification
+  const [verifyTokenInput, setVerifyTokenInput] = useState("");
+  const [devVerifyHint, setDevVerifyHint] = useState<string | null>(null);
+  const [busyVerify, setBusyVerify] = useState(false);
+
+  // Password reset
+  const [resetEmail, setResetEmail] = useState("creator@example.com");
+  const [resetTokenInput, setResetTokenInput] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [devResetHint, setDevResetHint] = useState<string | null>(null);
+  const [busyReset, setBusyReset] = useState(false);
+
+  // Active sessions
+  const [sessions, setSessions] = useState<PortalSessionItem[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  const effectiveDeeplink = buildEffectiveDeeplink(
+    deeplinkUrl,
+    apiBase,
+    me?.email,
+    token ?? undefined
+  );
+
+  const loadSessions = async (activeTok: string | null = token) => {
+    if (!activeTok) {
+      setSessions([]);
+      return;
+    }
+    setLoadingSessions(true);
+    try {
+      const resp = await apiRequest<{ ok: boolean; sessions: PortalSessionItem[] }>(
+        apiBase,
+        "/v1/auth/sessions",
+        activeTok
+      );
+      setSessions(Array.isArray(resp.sessions) ? resp.sessions : []);
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? `加载设备会话失败：${err.message}` : "加载设备会话失败",
+        "error"
+      );
+    } finally {
+      setLoadingSessions(false);
+    }
+  };
+
+  useEffect(() => {
+    if (token) {
+      void loadSessions(token);
+    } else {
+      setSessions([]);
+    }
+  }, [apiBase, token]);
+
+  const handleAuthSubmit = async (mode: "login" | "register") => {
+    if (!email.trim() || password.length < 6) {
+      onNotify("请输入有效邮箱及至少 6 位密码。", "error");
+      return;
+    }
+    setBusyAuth(true);
+    try {
+      const resp = await apiRequest<AuthResponse>(
+        apiBase,
+        `/v1/auth/${mode}`,
+        null,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            email: email.trim(),
+            password,
+            device_id: deviceId.trim() || "web-portal",
+          }),
+        }
+      );
+      await onAuthSuccess(resp, mode);
+      setResetEmail(resp.email);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "认证失败", "error");
+    } finally {
+      setBusyAuth(false);
+    }
+  };
+
+  const handleRequestEmailVerify = async () => {
+    if (!token) {
+      onNotify("请先登录账号后再请求邮箱验证。", "error");
+      return;
+    }
+    setBusyVerify(true);
+    try {
+      const resp = await apiRequest<EmailVerifyRequestResp>(
+        apiBase,
+        "/v1/auth/request-email-verify",
+        token,
+        {
+          method: "POST",
+          body: JSON.stringify({ email: me?.email ?? email.trim() }),
+        }
+      );
+      const devTok = resp.verify_token || resp.token || null;
+      setDevVerifyHint(devTok);
+      if (devTok) {
+        setVerifyTokenInput(devTok);
+      }
+      onNotify(
+        resp.message ||
+          (devTok
+            ? `验证令牌已签发（沙箱回显：${devTok}），请点击核验完成绑定。`
+            : "邮箱验证邮件已发送，请查收并输入验证令牌。"),
+        "success"
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "请求邮箱验证失败", "error");
+    } finally {
+      setBusyVerify(false);
+    }
+  };
+
+  const handleConfirmEmailVerify = async () => {
+    if (!verifyTokenInput.trim()) {
+      onNotify("请输入邮箱验证令牌。", "error");
+      return;
+    }
+    setBusyVerify(true);
+    try {
+      await apiRequest<{ ok: boolean; email_verified?: boolean }>(
+        apiBase,
+        "/v1/auth/verify-email",
+        token,
+        {
+          method: "POST",
+          body: JSON.stringify({ token: verifyTokenInput.trim() }),
+        }
+      );
+      setVerifyTokenInput("");
+      setDevVerifyHint(null);
+      if (token) {
+        await onRefreshMe();
+      }
+      onNotify("邮箱验证成功。", "success");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "邮箱验证失败", "error");
+    } finally {
+      setBusyVerify(false);
+    }
+  };
+
+  const handleRequestPasswordReset = async () => {
+    if (!resetEmail.trim()) {
+      onNotify("请输入需要找回密码的注册邮箱。", "error");
+      return;
+    }
+    setBusyReset(true);
+    try {
+      const resp = await apiRequest<PasswordResetRequestResp>(
+        apiBase,
+        "/v1/auth/password-reset/request",
+        null,
+        {
+          method: "POST",
+          body: JSON.stringify({ email: resetEmail.trim() }),
+        }
+      );
+      const devTok = resp.reset_token || resp.token || null;
+      setDevResetHint(devTok);
+      if (devTok) {
+        setResetTokenInput(devTok);
+      }
+      onNotify(
+        resp.message ||
+          (devTok
+            ? `重置令牌已生成（沙箱回显：${devTok}），请设置新密码。`
+            : "若邮箱已注册，重置密码指令已发送至您的收件箱。"),
+        "success"
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "申请重置密码失败", "error");
+    } finally {
+      setBusyReset(false);
+    }
+  };
+
+  const handleConfirmPasswordReset = async () => {
+    if (!resetTokenInput.trim() || newPassword.length < 6) {
+      onNotify("请填写重置令牌及至少 6 位新密码。", "error");
+      return;
+    }
+    setBusyReset(true);
+    try {
+      await apiRequest<{ ok: boolean }>(
+        apiBase,
+        "/v1/auth/password-reset/confirm",
+        null,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            token: resetTokenInput.trim(),
+            new_password: newPassword,
+          }),
+        }
+      );
+      setResetTokenInput("");
+      setNewPassword("");
+      setDevResetHint(null);
+      setAuthTab("login");
+      setEmail(resetEmail.trim());
+      onNotify("密码重置成功，请使用新密码重新登录（旧设备会话已安全吊销）。", "success");
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "重置密码失败", "error");
+    } finally {
+      setBusyReset(false);
+    }
+  };
+
+  const handleRevokeSession = async (targetDeviceId: string, isCurrent?: boolean) => {
+    if (!token) return;
+    try {
+      await apiRequest<{ ok: boolean }>(
+        apiBase,
+        `/v1/auth/sessions/${encodeURIComponent(targetDeviceId)}`,
+        token,
+        { method: "DELETE" }
+      );
+      if (isCurrent || targetDeviceId === deviceId.trim()) {
+        onNotify(`已注销设备 ${targetDeviceId} 并退出当前会话。`, "info");
+        onLogout();
+      } else {
+        onNotify(`已下线设备会话：${targetDeviceId}`, "success");
+        await loadSessions(token);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "注销设备会话失败", "error");
+    }
+  };
+
+  const copyDeeplink = async () => {
+    if (!effectiveDeeplink) return;
+    try {
+      await navigator.clipboard.writeText(effectiveDeeplink);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2000);
+    } catch {
+      onNotify("剪贴板写入受限，请手动复制 DeepLink。", "info");
+    }
+  };
+
+  return (
+    <section className="space-y-6">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        {/* Auth Card */}
+        <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-slate-900">
+              <KeyRound className="h-4 w-4 text-emerald-600" />
+              <span>账号认证 & 桌面端 DeepLink 授权</span>
+            </div>
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setAuthTab("login")}
+                className={`rounded-md px-2.5 py-1 font-medium transition ${
+                  authTab === "login"
+                    ? "bg-white text-slate-900 shadow-sm"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                登录
+              </button>
+              <button
+                type="button"
+                onClick={() => setAuthTab("register")}
+                className={`rounded-md px-2.5 py-1 font-medium transition ${
+                  authTab === "register"
+                    ? "bg-white text-slate-900 shadow-sm"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                注册
+              </button>
+              <button
+                type="button"
+                onClick={() => setAuthTab("reset")}
+                className={`rounded-md px-2.5 py-1 font-medium transition ${
+                  authTab === "reset"
+                    ? "bg-white text-slate-900 shadow-sm"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                找回密码
+              </button>
+            </div>
+          </div>
+
+          {authTab !== "reset" ? (
+            <div className="space-y-3 text-xs">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <input
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="邮箱"
+                  className="rounded-lg border border-slate-200 px-3 py-2 focus:border-emerald-500 focus:outline-none"
+                />
+                <input
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="密码 (>=6位)"
+                  className="rounded-lg border border-slate-200 px-3 py-2 focus:border-emerald-500 focus:outline-none"
+                />
+                <input
+                  value={deviceId}
+                  onChange={(e) => setDeviceId(e.target.value)}
+                  placeholder="设备标识 (device_id)"
+                  className="rounded-lg border border-slate-200 px-3 py-2 font-mono focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busyAuth}
+                  onClick={() =>
+                    void handleAuthSubmit(authTab === "register" ? "register" : "login")
+                  }
+                  className="rounded-lg bg-slate-900 px-4 py-2 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {busyAuth
+                    ? "处理中..."
+                    : authTab === "register"
+                    ? "注册并登录官网"
+                    : "登录官网"}
+                </button>
+                {token && (
+                  <button
+                    type="button"
+                    onClick={onLogout}
+                    className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-200 px-3 py-2 text-rose-600 hover:bg-rose-50"
+                  >
+                    <LogOut className="h-3.5 w-3.5" /> 退出登录
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3 text-xs">
+              <div className="flex items-center gap-1.5 text-slate-600">
+                <RotateCcw className="h-3.5 w-3.5 text-emerald-600" />
+                <span>通过注册邮箱获取一次性密码重置令牌</span>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  value={resetEmail}
+                  onChange={(e) => setResetEmail(e.target.value)}
+                  placeholder="注册邮箱"
+                  className="flex-1 rounded-lg border border-slate-200 px-3 py-2 focus:border-emerald-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={busyReset}
+                  onClick={() => void handleRequestPasswordReset()}
+                  className="rounded-lg border border-slate-200 px-3 py-2 font-medium hover:bg-slate-50 disabled:opacity-50"
+                >
+                  发送重置令牌
+                </button>
+              </div>
+              {devResetHint && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 font-mono text-[11px] text-amber-900">
+                  沙箱重置令牌：{devResetHint}
+                </div>
+              )}
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  value={resetTokenInput}
+                  onChange={(e) => setResetTokenInput(e.target.value)}
+                  placeholder="输入重置令牌 token"
+                  className="rounded-lg border border-slate-200 px-3 py-2 font-mono focus:border-emerald-500 focus:outline-none"
+                />
+                <input
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="设置新密码 (>=6位)"
+                  className="rounded-lg border border-slate-200 px-3 py-2 focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={busyReset}
+                onClick={() => void handleConfirmPasswordReset()}
+                className="rounded-lg bg-emerald-600 px-4 py-2 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+              >
+                确认重置密码
+              </button>
+            </div>
+          )}
+
+          {effectiveDeeplink && (
+            <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-900 p-3 text-xs text-slate-100">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-emerald-300">
+                  桌面端快捷授权通道（DeepLink）
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void copyDeeplink()}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+                  >
+                    <Copy className="h-3 w-3" />
+                    {copiedLink ? "已复制" : "复制链接"}
+                  </button>
+                  <a
+                    href={effectiveDeeplink}
+                    className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
+                  >
+                    <ExternalLink className="h-3 w-3" /> 一键登录桌面端
+                  </a>
+                </div>
+              </div>
+              <div className="break-all font-mono text-[11px] text-emerald-300/90">
+                {effectiveDeeplink}
+              </div>
+            </div>
+          )}
+
+          {/* Email verification flow */}
+          {token && (
+            <div className="space-y-2 border-t border-slate-100 pt-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
+                  <MailCheck className="h-4 w-4 text-emerald-600" />
+                  邮箱安全验证
+                </span>
+                {me?.email_verified ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700">
+                    <CheckCircle2 className="h-3 w-3" /> 已验证
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-700">
+                    待验证
+                  </span>
+                )}
+              </div>
+              {!me?.email_verified && (
+                <>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={busyVerify}
+                      onClick={() => void handleRequestEmailVerify()}
+                      className="rounded-lg border border-slate-200 px-3 py-1.5 font-medium hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      发送验证令牌
+                    </button>
+                    <input
+                      value={verifyTokenInput}
+                      onChange={(e) => setVerifyTokenInput(e.target.value)}
+                      placeholder="输入邮箱验证令牌"
+                      className="min-w-40 flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
+                    />
+                    <button
+                      type="button"
+                      disabled={busyVerify}
+                      onClick={() => void handleConfirmEmailVerify()}
+                      className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      完成验证
+                    </button>
+                  </div>
+                  {devVerifyHint && (
+                    <div className="rounded bg-amber-50 px-2.5 py-1 font-mono text-[11px] text-amber-900">
+                      沙箱验证令牌：{devVerifyHint}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Account Quota & Relay Balance */}
+        <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+              <ShieldCheck className="h-4 w-4 text-emerald-600" />
+              <span>账号实时配额与中转流量账本</span>
+            </div>
+            {token && (
+              <button
+                type="button"
+                onClick={() => void onRefreshMe()}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-50"
+              >
+                <RefreshCw className="h-3 w-3" /> 刷新配额
+              </button>
+            )}
+          </div>
+
+          {me ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2 rounded-xl bg-slate-50 px-3 py-2">
+                <span className="font-semibold text-slate-900">{me.email}</span>
+                <span className="font-mono text-[11px] text-slate-500">{me.user_id}</span>
+                <span
+                  className={`ml-auto rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                    me.is_paid_member
+                      ? "bg-emerald-100 text-emerald-800"
+                      : "bg-slate-200 text-slate-700"
+                  }`}
+                >
+                  {me.is_paid_member ? "Pro 年费有效" : "免费用户"}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+                  <div className="text-[11px] text-slate-500">会员到期时间</div>
+                  <div className="mt-0.5 font-medium text-slate-900">
+                    {me.membership_expires_at
+                      ? new Date(me.membership_expires_at).toLocaleDateString()
+                      : "未开通"}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+                  <div className="text-[11px] text-slate-500">已发布模板配额</div>
+                  <div className="mt-0.5 font-semibold text-slate-900">
+                    {me.published_templates_count} / {me.published_templates_limit}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+                  <div className="text-[11px] text-slate-500">共享项目配额 (100×5)</div>
+                  <div className="mt-0.5 font-semibold text-slate-900">
+                    {me.shared_projects_count} / {me.shared_projects_limit}（上限{" "}
+                    {me.max_members_per_project} 人/项目）
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
+                  <div className="text-[11px] text-slate-500">
+                    中转总余额（含增值 {me.relay_topup_gb.toFixed(2)} GB）
+                  </div>
+                  <div className="mt-0.5 font-semibold text-emerald-700">
+                    {me.relay_remaining_gb.toFixed(2)} GB · {me.relay_max_mbps} Mbps
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-slate-600">
+              当前未登录。免费端核心功能（硬件体检、多引擎环境、CLI/MCP、公开免费模板导入）永久免登录直接可用；如需发布模板、开通万级 ACL、100×5 共享协同或购买 $15/年 Pro 会员，请先在左侧登录或注册。
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Active Sessions Table */}
+      <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+            <Laptop className="h-4 w-4 text-emerald-600" />
+            <span>活跃设备会话管理（单账号最多同时在线 5 台设备）</span>
+          </div>
+          {token && (
+            <button
+              type="button"
+              disabled={loadingSessions}
+              onClick={() => void loadSessions(token)}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 font-medium hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingSessions ? "animate-spin" : ""}`} />
+              刷新会话
+            </button>
+          )}
+        </div>
+
+        {!token ? (
+          <p className="text-slate-500">登录后可查看并远程注销名下各桌面端/网页端活跃会话。</p>
+        ) : sessions.length === 0 ? (
+          <p className="text-slate-500">
+            {loadingSessions ? "正在获取活跃会话..." : "暂无活跃设备会话记录。"}
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left">
+              <thead>
+                <tr className="border-b border-slate-200 text-[11px] text-slate-500">
+                  <th className="py-2 pr-3 font-medium">设备标识 (device_id)</th>
+                  <th className="py-2 pr-3 font-medium">签发时间</th>
+                  <th className="py-2 pr-3 font-medium">过期时间</th>
+                  <th className="py-2 pr-3 font-medium">状态</th>
+                  <th className="py-2 text-right font-medium">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {sessions.map((sess) => (
+                  <tr key={`${sess.device_id}-${sess.created_at}`} className="hover:bg-slate-50">
+                    <td className="py-2.5 pr-3 font-mono font-medium text-slate-900">
+                      {sess.device_id}
+                    </td>
+                    <td className="py-2.5 pr-3 text-slate-600">
+                      {new Date(sess.created_at).toLocaleString()}
+                    </td>
+                    <td className="py-2.5 pr-3 text-slate-600">
+                      {new Date(sess.expires_at).toLocaleString()}
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      {sess.is_current || sess.device_id === deviceId.trim() ? (
+                        <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                          当前设备
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
+                          在线
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleRevokeSession(sess.device_id, sess.is_current)
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-rose-200 px-2.5 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-50"
+                      >
+                        <Trash2 className="h-3 w-3" /> 踢出下线
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

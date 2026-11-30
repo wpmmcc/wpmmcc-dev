@@ -6,6 +6,7 @@ import {
   type IssueSyncReportDto,
   type WorktreeInfoDto,
 } from "../services/bridge";
+import ConfirmL3Modal from "./ConfirmL3Modal";
 
 interface Props {
   projectDir: string;
@@ -34,6 +35,12 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
   const [wtCardId, setWtCardId] = useState("");
   const [wtBranch, setWtBranch] = useState("");
   const [wtNotice, setWtNotice] = useState<string | null>(null);
+  const [pendingWtRemove, setPendingWtRemove] = useState<{
+    cardId: string;
+    force: boolean;
+    path: string;
+  } | null>(null);
+  const [wtBusy, setWtBusy] = useState(false);
 
   const loadCards = async () => {
     if (!projectDir.trim()) return;
@@ -108,17 +115,28 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
     }
   };
 
-  const handleRemoveWorktree = async (cid: string, force: boolean) => {
+  const handleRemoveWorktree = (wt: WorktreeInfoDto) => {
+    setPendingWtRemove({ cardId: wt.card_id, force: wt.dirty, path: wt.path });
+  };
+
+  const confirmRemoveWorktree = async () => {
+    if (!pendingWtRemove) return;
+    setWtBusy(true);
     setWtNotice(null);
-    const res = await dispatch(projectDir, {
-      command: "worktree_remove",
-      params: { card_id: cid, force },
-    });
-    if (res.ok) {
-      setWtNotice(`已安全回收 ${cid} Worktree`);
-      await loadCards();
-    } else {
-      setWtNotice(res.error?.message ?? "回收 Worktree 失败");
+    try {
+      const res = await dispatch(projectDir, {
+        command: "worktree_remove",
+        params: { card_id: pendingWtRemove.cardId, force: pendingWtRemove.force },
+      });
+      if (res.ok) {
+        setWtNotice(`已安全回收 ${pendingWtRemove.cardId} Worktree`);
+        await loadCards();
+      } else {
+        setWtNotice(res.error?.message ?? "回收 Worktree 失败");
+      }
+    } finally {
+      setWtBusy(false);
+      setPendingWtRemove(null);
     }
   };
 
@@ -299,15 +317,22 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                 className="flex items-center justify-between rounded-xl border border-slate-100 bg-slate-50 px-3 py-2"
               >
                 <div>
-                  <div className="font-mono font-medium text-slate-800">
-                    {w.card_id} · {w.branch}
+                  <div className="flex items-center gap-1.5 font-mono font-medium text-slate-800">
+                    <span>
+                      {w.card_id} · {w.branch}
+                    </span>
+                    {w.allocated_port_base && (
+                      <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] text-emerald-800">
+                        PORT :{w.allocated_port_base}
+                      </span>
+                    )}
                   </div>
                   <div className="text-[10px] text-slate-500">
                     {w.path} · {w.dirty ? "有未提交修改" : "工作树干净"}
                   </div>
                 </div>
                 <button
-                  onClick={() => void handleRemoveWorktree(w.card_id, w.dirty)}
+                  onClick={() => handleRemoveWorktree(w)}
                   className="flex items-center gap-1 rounded border border-rose-200 bg-white px-2 py-1 text-[11px] text-rose-700 hover:bg-rose-50"
                 >
                   <Trash2 className="h-3 w-3" /> {w.dirty ? "强制回收" : "回收"}
@@ -317,6 +342,21 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
           </div>
         )}
       </section>
+
+      <ConfirmL3Modal
+        open={pendingWtRemove !== null}
+        title={`确认${pendingWtRemove?.force ? "强制" : ""}回收隔离 Worktree`}
+        description={
+          pendingWtRemove?.force
+            ? "该 Worktree 内仍有未提交修改，强制回收将清理该工作树目录（主仓库源码不受影响）。"
+            : "确认移除该任务对应的 Git Worktree 工作树目录？"
+        }
+        targetSummary={pendingWtRemove ? `${pendingWtRemove.cardId}: ${pendingWtRemove.path}` : undefined}
+        danger={Boolean(pendingWtRemove?.force)}
+        busy={wtBusy}
+        onCancel={() => setPendingWtRemove(null)}
+        onConfirm={() => void confirmRemoveWorktree()}
+      />
     </div>
   );
 }

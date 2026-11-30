@@ -424,4 +424,138 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn executes_real_in_process_russh_deploy_with_ed25519_pubkey() {
+        use russh::keys::ssh_key::{LineEnding, private::Ed25519Keypair};
+        use russh::keys::{PrivateKey, PublicKey};
+        use russh::{Channel, ChannelId, server};
+
+        struct MockDeploySshHandler {
+            expected_user: String,
+            expected_pubkey: PublicKey,
+            captured_cmd: Arc<Mutex<Option<String>>>,
+        }
+
+        impl server::Handler for MockDeploySshHandler {
+            type Error = russh::Error;
+
+            async fn auth_publickey(
+                &mut self,
+                user: &str,
+                key: server::VerifiedPublicKey<'_>,
+            ) -> Result<server::Auth, Self::Error> {
+                if user == self.expected_user && key.public_key == &self.expected_pubkey {
+                    Ok(server::Auth::Accept)
+                } else {
+                    Ok(server::Auth::reject())
+                }
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn exec_request(
+                &mut self,
+                channel: ChannelId,
+                data: &[u8],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                let cmd = String::from_utf8_lossy(data).to_string();
+                *self.captured_cmd.lock().unwrap() = Some(cmd);
+                session.channel_success(channel)?;
+                session.data(channel, b"DEPLOY_SSH_OK\n".to_vec())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                Ok(())
+            }
+        }
+
+        let make_seed = || -> [u8; 32] {
+            let mut seed = [0u8; 32];
+            seed[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+            seed[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+            seed
+        };
+
+        let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&make_seed()));
+        let client_key = PrivateKey::from(Ed25519Keypair::from_seed(&make_seed()));
+        let expected_pubkey = client_key.public_key().clone();
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wpmmcc-ssh-deploy-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let key_path = tmp_dir.join("deploy_ed25519.key");
+        let pem = client_key.to_openssh(LineEnding::LF).unwrap();
+        std::fs::write(&key_path, pem.as_bytes()).unwrap();
+
+        let server_cfg = Arc::new(server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::from_millis(50),
+            inactivity_timeout: Some(Duration::from_secs(10)),
+            ..Default::default()
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured_cmd: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let captured_for_srv = captured_cmd.clone();
+
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cfg = server_cfg.clone();
+                let handler = MockDeploySshHandler {
+                    expected_user: "deploy".to_string(),
+                    expected_pubkey: expected_pubkey.clone(),
+                    captured_cmd: captured_for_srv.clone(),
+                };
+                tokio::spawn(async move {
+                    if let Ok(running) = server::run_stream(cfg, stream, handler).await {
+                        let _ = running.await;
+                    }
+                });
+            }
+        });
+
+        let report = trigger_external_deploy(
+            &tmp_dir,
+            "shop-web",
+            "ssh",
+            "1.0.0",
+            Some(&format!("ssh://deploy@127.0.0.1:{port}")),
+            Some(key_path.to_str().unwrap()),
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(!report.dry_run);
+        assert!(report.triggered);
+        assert!(report.token_configured);
+        assert_eq!(report.http_status, Some(0));
+        assert!(
+            report.response_excerpt.contains("DEPLOY_SSH_OK"),
+            "unexpected ssh excerpt: {}",
+            report.response_excerpt
+        );
+
+        let executed = captured_cmd.lock().unwrap().clone().unwrap_or_default();
+        assert_eq!(
+            executed,
+            "cd /srv/shop-web && docker compose -f releases/v1.0.0/deploy/docker-compose.prod.yml up -d"
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

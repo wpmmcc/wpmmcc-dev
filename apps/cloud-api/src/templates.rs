@@ -1,6 +1,8 @@
-//! Cloud template registry (max 100 per paid member), 10,000+ ACL grants, invite codes, webhooks & signed CDN download.
+//! Cloud template registry (max 100 per paid member), official templates, multi-version history, security & spec scanning, binary upload, 10,000+ ACL grants & signed CDN download.
 
+use std::collections::HashSet;
 use std::fs;
+use std::sync::OnceLock;
 
 use axum::{
     Json,
@@ -11,17 +13,23 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::{Duration, Utc};
-use rusqlite::{OptionalExtension, params};
+use regex::Regex;
+use rusqlite::{ErrorCode, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    CloudError, CloudState, auth,
-    db::{MAX_PUBLISHED_TEMPLATES, count_user_published_templates, is_user_active_paid_member},
-    sign_hmac_b64, verify_hmac_b64,
+    CloudError, CloudState, admin, auth,
+    db::{
+        MAX_PUBLISHED_TEMPLATES, OFFICIAL_SYSTEM_USER_ID, count_user_published_templates,
+        is_user_active_paid_member,
+    },
+    sign_hmac_b64,
+    template_scan::{scan_tplpkg_bytes_with_spec, validate_profile_slug},
+    verify_hmac_b64,
 };
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TemplateCatalogItem {
     pub id: String,
     pub owner_user_id: String,
@@ -33,6 +41,29 @@ pub struct TemplateCatalogItem {
     pub status: String,
     pub description: String,
     pub created_at: String,
+    pub is_official: bool,
+    pub category: String,
+    pub tags: Vec<String>,
+    pub license: String,
+    pub upstream_url: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TemplateListQuery {
+    pub profile: Option<String>,
+    pub category: Option<String>,
+    pub source: Option<String>,
+    pub visibility: Option<String>,
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TemplateListFilters {
+    pub profile: Option<String>,
+    pub category: Option<String>,
+    pub is_official: Option<bool>,
+    pub visibility: Option<String>,
+    pub q_like: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +76,102 @@ pub struct PublishTemplateReq {
     #[serde(default)]
     pub description: String,
     pub tplpkg_b64: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub upstream_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminPublishOfficialReq {
+    pub slug: String,
+    pub name: String,
+    pub profile: String,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    pub tplpkg_b64: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub upstream_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PublishVersionReq {
+    pub version: String,
+    #[serde(default)]
+    pub changelog: String,
+    pub tplpkg_b64: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TemplateVersionTarget {
+    pub id: String,
+    pub owner_user_id: String,
+    pub profile: String,
+    pub visibility: String,
+    pub is_official: bool,
+    pub category: String,
+    pub tags: Vec<String>,
+    pub latest_version: String,
+    pub status: String,
+}
+
+pub struct NewTemplateRecord<'a> {
+    pub tpl_id: &'a str,
+    pub version_id: &'a str,
+    pub owner_user_id: &'a str,
+    pub slug: &'a str,
+    pub name: &'a str,
+    pub profile: &'a str,
+    pub visibility: &'a str,
+    pub version: &'a str,
+    pub status: &'a str,
+    pub file_path: &'a str,
+    pub package_sha256: &'a str,
+    pub description: &'a str,
+    pub review_status: &'a str,
+    pub security_scan_json: &'a str,
+    pub is_official: bool,
+    pub category: &'a str,
+    pub tags_json: &'a str,
+    pub license: &'a str,
+    pub upstream_url: &'a str,
+    pub created_at: &'a str,
+    pub admin_actor: Option<&'a str>,
+}
+
+pub struct NewTemplateVersionRecord<'a> {
+    pub version_id: &'a str,
+    pub tpl_id: &'a str,
+    pub version: &'a str,
+    pub file_path: &'a str,
+    pub package_sha256: &'a str,
+    pub changelog: &'a str,
+    pub status: &'a str,
+    pub review_status: &'a str,
+    pub security_scan_json: &'a str,
+    pub created_at: &'a str,
+    pub admin_actor: Option<&'a str>,
+}
+
+struct NormalizedTemplateMeta {
+    category: String,
+    tags: Vec<String>,
+    tags_json: String,
+    license: String,
+    upstream_url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,36 +209,68 @@ pub struct CdnQuery {
 pub async fn list_templates(
     State(state): State<CloudState>,
     headers: HeaderMap,
+    Query(q): Query<TemplateListQuery>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let authed = auth::authenticate_optional(&state, &headers);
-    let conn = state.db.conn.lock().expect("db lock");
+    let authed = auth::authenticate_optional(&state, &headers).await?;
+    let filters = build_list_filters(&q)?;
 
-    let mut out = Vec::new();
-    if let Some(user) = authed {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT t.id, t.owner_user_id, t.slug, t.name, t.profile, t.visibility, t.latest_version, t.status, t.description, t.created_at
-             FROM templates t
-             LEFT JOIN template_grants g ON g.template_id = t.id AND g.grantee_user_id = ?1 AND g.revoked_at IS NULL
-             WHERE t.status = 'active'
-               AND (t.visibility = 'free_public' OR t.owner_user_id = ?1 OR g.grantee_user_id IS NOT NULL)
-             ORDER BY t.created_at DESC",
-        )?;
-        let rows = stmt.query_map(params![user.user_id], map_template_row)?;
-        for r in rows {
-            out.push(r?);
-        }
+    let out = if let Some(pg) = &state.pg_store {
+        pg.list_templates(authed.as_ref().map(|u| u.user_id.as_str()), &filters)
+            .await?
     } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        let uid_param = authed.as_ref().map(|u| u.user_id.as_str());
+        let is_official_param = filters.is_official.map(|b| if b { 1i64 } else { 0i64 });
+        let q_like_lower = filters
+            .q_like
+            .as_deref()
+            .map(|s| s.to_lowercase());
+
         let mut stmt = conn.prepare(
-            "SELECT id, owner_user_id, slug, name, profile, visibility, latest_version, status, description, created_at
-             FROM templates
-             WHERE status = 'active' AND visibility = 'free_public'
-             ORDER BY created_at DESC",
+            "SELECT t.id, t.owner_user_id, t.slug, t.name, t.profile, t.visibility,
+                    t.latest_version, t.status, t.description, t.created_at,
+                    t.is_official, t.category, t.tags_json, t.license, t.upstream_url
+             FROM templates t
+             WHERE t.status = 'active'
+               AND (
+                 t.visibility = 'free_public'
+                 OR (?1 IS NOT NULL AND (
+                      t.owner_user_id = ?1
+                      OR EXISTS (
+                          SELECT 1 FROM template_grants g
+                          WHERE g.template_id = t.id AND g.grantee_user_id = ?1 AND g.revoked_at IS NULL
+                      )
+                 ))
+               )
+               AND (?2 IS NULL OR t.profile = ?2)
+               AND (?3 IS NULL OR t.category = ?3)
+               AND (?4 IS NULL OR t.is_official = ?4)
+               AND (?5 IS NULL OR t.visibility = ?5)
+               AND (?6 IS NULL OR (
+                    LOWER(t.name) LIKE ?6 ESCAPE '\\'
+                    OR LOWER(t.slug) LIKE ?6 ESCAPE '\\'
+                    OR LOWER(t.description) LIKE ?6 ESCAPE '\\'
+                    OR LOWER(t.tags_json) LIKE ?6 ESCAPE '\\'
+               ))
+             ORDER BY t.is_official DESC, t.created_at DESC",
         )?;
-        let rows = stmt.query_map([], map_template_row)?;
+        let rows = stmt.query_map(
+            params![
+                uid_param,
+                filters.profile.as_deref(),
+                filters.category.as_deref(),
+                is_official_param,
+                filters.visibility.as_deref(),
+                q_like_lower.as_deref(),
+            ],
+            map_template_row,
+        )?;
+        let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
-    }
+        out
+    };
 
     Ok(Json(serde_json::json!({ "ok": true, "templates": out })))
 }
@@ -121,70 +280,755 @@ pub async fn publish_template(
     headers: HeaderMap,
     Json(req): Json<PublishTemplateReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let authed = auth::authenticate_required(&state, &headers)?;
-    if !matches!(req.visibility.as_str(), "free_public" | "designated_paid") {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+    let pkg_bytes = B64
+        .decode(req.tplpkg_b64.as_bytes())
+        .map_err(|e| CloudError::BadRequest(format!("tplpkg_b64 Base64 解码失败: {e}")))?;
+
+    let meta = normalize_template_meta(
+        req.category.as_deref(),
+        req.tags,
+        req.license.as_deref(),
+        req.upstream_url.as_deref(),
+    )?;
+
+    publish_template_bytes(
+        &state,
+        &authed,
+        &req.slug,
+        &req.name,
+        &req.profile,
+        &req.visibility,
+        &req.version,
+        &req.description,
+        meta,
+        &pkg_bytes,
+    )
+    .await
+}
+
+pub async fn upload_template(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+
+    let slug = header_decoded(&headers, "X-Template-Slug")
+        .ok_or_else(|| CloudError::BadRequest("缺少 X-Template-Slug 请求头".to_string()))?;
+    let name = header_decoded(&headers, "X-Template-Name").unwrap_or_else(|| slug.clone());
+    let profile = header_decoded(&headers, "X-Template-Profile").unwrap_or_else(|| "web".to_string());
+    let visibility = header_decoded(&headers, "X-Template-Visibility")
+        .unwrap_or_else(|| "free_public".to_string());
+    let version = header_decoded(&headers, "X-Template-Version").unwrap_or_else(|| "1.0.0".to_string());
+    let description = header_decoded(&headers, "X-Template-Description").unwrap_or_default();
+    let meta = extract_meta_from_headers(&headers)?;
+
+    publish_template_bytes(
+        &state,
+        &authed,
+        &slug,
+        &name,
+        &profile,
+        &visibility,
+        &version,
+        &description,
+        meta,
+        &body,
+    )
+    .await
+}
+
+pub async fn admin_publish_official_template(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminPublishOfficialReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let actor = admin::verify_admin_auth(&state, &headers)?;
+    let _ = req.visibility;
+    let pkg_bytes = B64
+        .decode(req.tplpkg_b64.as_bytes())
+        .map_err(|e| CloudError::BadRequest(format!("tplpkg_b64 Base64 解码失败: {e}")))?;
+
+    let meta = normalize_template_meta(
+        req.category.as_deref(),
+        req.tags,
+        req.license.as_deref(),
+        req.upstream_url.as_deref(),
+    )?;
+
+    publish_official_template_bytes(
+        &state,
+        &actor,
+        &req.slug,
+        &req.name,
+        &req.profile,
+        &req.version,
+        &req.description,
+        meta,
+        &pkg_bytes,
+    )
+    .await
+}
+
+pub async fn admin_upload_official_template(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, CloudError> {
+    let actor = admin::verify_admin_auth(&state, &headers)?;
+
+    let slug = header_decoded(&headers, "X-Template-Slug")
+        .ok_or_else(|| CloudError::BadRequest("缺少 X-Template-Slug 请求头".to_string()))?;
+    let name = header_decoded(&headers, "X-Template-Name").unwrap_or_else(|| slug.clone());
+    let profile = header_decoded(&headers, "X-Template-Profile").unwrap_or_else(|| "web".to_string());
+    let version = header_decoded(&headers, "X-Template-Version").unwrap_or_else(|| "1.0.0".to_string());
+    let description = header_decoded(&headers, "X-Template-Description").unwrap_or_default();
+    let meta = extract_meta_from_headers(&headers)?;
+
+    publish_official_template_bytes(
+        &state,
+        &actor,
+        &slug,
+        &name,
+        &profile,
+        &version,
+        &description,
+        meta,
+        &body,
+    )
+    .await
+}
+
+pub async fn admin_publish_official_version(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(tpl_id): AxumPath<String>,
+    body: Bytes,
+) -> Result<impl IntoResponse, CloudError> {
+    let actor = admin::verify_admin_auth(&state, &headers)?;
+    let (raw_version, raw_changelog, pkg_bytes) =
+        extract_version_upload_payload(&headers, &body)?;
+    let version = raw_version.trim();
+    let changelog = raw_changelog.trim();
+    if version.is_empty() {
+        return Err(CloudError::BadRequest("模板版本号不能为空".to_string()));
+    }
+    validate_semver(version)?;
+
+    let target = load_template_for_version(&state, &tpl_id).await?;
+    if !target.is_official {
+        return Err(CloudError::BadRequest(
+            "仅官方模板可通过管理员版本发布接口升级".to_string(),
+        ));
+    }
+    ensure_version_not_duplicate(&state, &tpl_id, version, &target.latest_version).await?;
+
+    let scan_report = scan_tplpkg_bytes_with_spec(&pkg_bytes, Some(&target.profile), true)?;
+    if scan_report.flagged_for_review {
+        return Err(CloudError::BadRequest(format!(
+            "官方模板安全扫描发现可疑脚本或高危命令，禁止上架: {}",
+            scan_report.warnings.join("; ")
+        )));
+    }
+    let scan_json = serde_json::to_string(&scan_report)?;
+
+    let pkg_sha = blake3::hash(&pkg_bytes).to_hex().to_string();
+    let obj_key = build_immutable_template_object_key(&tpl_id, &pkg_sha);
+    let stored_ref = state.object_store.put_object(&obj_key, &pkg_bytes).await?;
+    let version_id = format!("ver_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now = Utc::now().to_rfc3339();
+
+    let rec = NewTemplateVersionRecord {
+        version_id: &version_id,
+        tpl_id: &tpl_id,
+        version,
+        file_path: &stored_ref,
+        package_sha256: &pkg_sha,
+        changelog,
+        status: "active",
+        review_status: "approved",
+        security_scan_json: &scan_json,
+        created_at: &now,
+        admin_actor: Some(&actor),
+    };
+
+    if let Err(err) = persist_new_template_version(&state, &rec).await {
+        let _ = fs::remove_file(state.storage_dir.join(&obj_key));
+        return Err(err);
+    }
+
+    state.metrics.inc_templates_uploaded();
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "template_id": tpl_id,
+        "is_official": true,
+        "visibility": target.visibility,
+        "category": target.category,
+        "tags": target.tags,
+        "latest_version": version,
+        "version": version,
+        "changelog": changelog,
+        "package_sha256": pkg_sha,
+        "status": "active",
+        "review_status": "approved",
+        "scan_report": scan_report
+    })))
+}
+
+pub async fn publish_template_version(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(tpl_id): AxumPath<String>,
+    body: Bytes,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+    let (raw_version, raw_changelog, pkg_bytes) =
+        extract_version_upload_payload(&headers, &body)?;
+    let version = raw_version.trim();
+    let changelog = raw_changelog.trim();
+    if version.is_empty() {
+        return Err(CloudError::BadRequest("模板版本号不能为空".to_string()));
+    }
+    validate_semver(version)?;
+
+    let is_paid = if let Some(pg) = &state.pg_store {
+        pg.is_active_paid_member(&authed.user_id).await?
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        is_user_active_paid_member(&conn, &authed.user_id)?
+    };
+    if !is_paid {
+        return Err(CloudError::ForbiddenQuota(
+            "仅限 $15/年 有效付费会员发布模板新版本".to_string(),
+        ));
+    }
+
+    let target = load_template_for_version(&state, &tpl_id).await?;
+    if target.owner_user_id != authed.user_id {
+        return Err(CloudError::Unauthorized(
+            "仅模板发布者可发布新版本".to_string(),
+        ));
+    }
+    if matches!(target.status.as_str(), "suspended" | "banned") {
+        return Err(CloudError::ForbiddenQuota(
+            "该模板已被平台管理员下架封禁，作者无法通过发布新版本自行恢复，请联系管理员申诉解封。"
+                .to_string(),
+        ));
+    }
+    ensure_version_not_duplicate(&state, &tpl_id, version, &target.latest_version).await?;
+
+    let scan_report = scan_tplpkg_bytes_with_spec(&pkg_bytes, Some(&target.profile), true)?;
+    let scan_json = serde_json::to_string(&scan_report)?;
+    let (status, review_status) = if scan_report.flagged_for_review {
+        ("pending_review", "pending_review")
+    } else {
+        ("active", "approved")
+    };
+
+    let pkg_sha = blake3::hash(&pkg_bytes).to_hex().to_string();
+    let obj_key = build_immutable_template_object_key(&tpl_id, &pkg_sha);
+    let stored_ref = state.object_store.put_object(&obj_key, &pkg_bytes).await?;
+    let version_id = format!("ver_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now = Utc::now().to_rfc3339();
+
+    let rec = NewTemplateVersionRecord {
+        version_id: &version_id,
+        tpl_id: &tpl_id,
+        version,
+        file_path: &stored_ref,
+        package_sha256: &pkg_sha,
+        changelog,
+        status,
+        review_status,
+        security_scan_json: &scan_json,
+        created_at: &now,
+        admin_actor: None,
+    };
+
+    if let Err(err) = persist_new_template_version(&state, &rec).await {
+        let _ = fs::remove_file(state.storage_dir.join(&obj_key));
+        return Err(err);
+    }
+
+    state.metrics.inc_templates_uploaded();
+    if scan_report.flagged_for_review {
+        state.metrics.inc_templates_quarantined();
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "template_id": tpl_id,
+        "version": version,
+        "latest_version": version,
+        "changelog": changelog,
+        "package_sha256": pkg_sha,
+        "status": status,
+        "review_status": review_status,
+        "flagged_for_review": scan_report.flagged_for_review,
+        "scan_report": scan_report
+    })))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_template_bytes(
+    state: &CloudState,
+    authed: &auth::AuthedUser,
+    slug: &str,
+    name: &str,
+    profile: &str,
+    visibility: &str,
+    version: &str,
+    description: &str,
+    meta: NormalizedTemplateMeta,
+    pkg_bytes: &[u8],
+) -> Result<Json<serde_json::Value>, CloudError> {
+    let slug = slug.trim();
+    let name = name.trim();
+    let profile = profile.trim();
+    let version = version.trim();
+    let description = description.trim();
+
+    if !matches!(visibility, "free_public" | "designated_paid") {
         return Err(CloudError::BadRequest(
             "visibility 仅支持 free_public 或 designated_paid".to_string(),
         ));
     }
-    if req.slug.trim().is_empty() || req.name.trim().is_empty() || req.version.trim().is_empty() {
-        return Err(CloudError::BadRequest("模板 slug/名称/版本不能为空".to_string()));
+    if slug.is_empty() || name.is_empty() || version.is_empty() || profile.is_empty() {
+        return Err(CloudError::BadRequest(
+            "模板 slug/名称/画像/版本不能为空".to_string(),
+        ));
     }
+    validate_semver(version)?;
+    validate_profile_slug(profile)?;
 
-    let pkg_bytes = B64
-        .decode(req.tplpkg_b64.as_bytes())
-        .map_err(|e| CloudError::BadRequest(format!("tplpkg_b64 Base64 解码失败: {e}")))?;
-    if pkg_bytes.is_empty() || pkg_bytes.len() > 25 * 1024 * 1024 {
-        return Err(CloudError::BadRequest("模板包体积须在 1B~25MB 之间".to_string()));
-    }
+    let scan_report = scan_tplpkg_bytes_with_spec(pkg_bytes, Some(profile), true)?;
+    let scan_json = serde_json::to_string(&scan_report)?;
+    let (status, review_status) = if scan_report.flagged_for_review {
+        ("pending_review", "pending_review")
+    } else {
+        ("active", "approved")
+    };
 
-    let tpl_id = format!("tpl_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let obj_key = format!("templates/{tpl_id}.tplpkg");
-    let stored_ref = state.object_store.put_object(&obj_key, &pkg_bytes).await?;
-    let pkg_sha = blake3::hash(&pkg_bytes).to_hex().to_string();
-    let now = Utc::now().to_rfc3339();
-
-    {
+    // Enforce paid membership and 100-template ceiling before persisting object bytes.
+    if let Some(pg) = &state.pg_store {
+        pg.check_can_publish_template(&authed.user_id).await?;
+    } else {
         let conn = state.db.conn.lock().expect("db lock");
         if !is_user_active_paid_member(&conn, &authed.user_id)? {
-            let _ = fs::remove_file(state.storage_dir.join(&obj_key));
             return Err(CloudError::ForbiddenQuota(
                 "仅限 $15/年 有效付费会员发布云端模板".to_string(),
             ));
         }
         let cur_count = count_user_published_templates(&conn, &authed.user_id)?;
         if cur_count >= MAX_PUBLISHED_TEMPLATES {
-            let _ = fs::remove_file(state.storage_dir.join(&obj_key));
             return Err(CloudError::ForbiddenQuota(format!(
                 "已达到每个付费会员最多发布 {MAX_PUBLISHED_TEMPLATES} 个模板上限"
             )));
         }
-        conn.execute(
-            "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10, ?11)",
-            params![
-                tpl_id,
-                authed.user_id,
-                req.slug.trim(),
-                req.name.trim(),
-                req.profile.trim(),
-                req.visibility,
-                req.version.trim(),
-                stored_ref,
-                pkg_sha,
-                req.description.trim(),
-                now
-            ],
-        )?;
+    }
+
+    let tpl_id = format!("tpl_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let version_id = format!("ver_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let pkg_sha = blake3::hash(pkg_bytes).to_hex().to_string();
+    let obj_key = build_immutable_template_object_key(&tpl_id, &pkg_sha);
+    let stored_ref = state.object_store.put_object(&obj_key, pkg_bytes).await?;
+    let now = Utc::now().to_rfc3339();
+
+    let rec = NewTemplateRecord {
+        tpl_id: &tpl_id,
+        version_id: &version_id,
+        owner_user_id: &authed.user_id,
+        slug,
+        name,
+        profile,
+        visibility,
+        version,
+        status,
+        file_path: &stored_ref,
+        package_sha256: &pkg_sha,
+        description,
+        review_status,
+        security_scan_json: &scan_json,
+        is_official: false,
+        category: &meta.category,
+        tags_json: &meta.tags_json,
+        license: &meta.license,
+        upstream_url: &meta.upstream_url,
+        created_at: &now,
+        admin_actor: None,
+    };
+
+    if let Err(err) = insert_template_and_version(state, &rec).await {
+        let _ = fs::remove_file(state.storage_dir.join(&obj_key));
+        return Err(err);
+    }
+
+    state.metrics.inc_templates_uploaded();
+    if scan_report.flagged_for_review {
+        state.metrics.inc_templates_quarantined();
     }
 
     Ok(Json(serde_json::json!({
         "ok": true,
         "template_id": tpl_id,
-        "visibility": req.visibility,
-        "latest_version": req.version.trim(),
-        "package_sha256": pkg_sha
+        "is_official": false,
+        "visibility": visibility,
+        "category": meta.category,
+        "tags": meta.tags,
+        "license": meta.license,
+        "upstream_url": meta.upstream_url,
+        "latest_version": version,
+        "package_sha256": pkg_sha,
+        "status": status,
+        "review_status": review_status,
+        "flagged_for_review": scan_report.flagged_for_review,
+        "scan_report": scan_report
     })))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_official_template_bytes(
+    state: &CloudState,
+    actor: &str,
+    slug: &str,
+    name: &str,
+    profile: &str,
+    version: &str,
+    description: &str,
+    meta: NormalizedTemplateMeta,
+    pkg_bytes: &[u8],
+) -> Result<Json<serde_json::Value>, CloudError> {
+    let slug = slug.trim();
+    let name = name.trim();
+    let profile = profile.trim();
+    let version = version.trim();
+    let description = description.trim();
+
+    if slug.is_empty() || name.is_empty() || version.is_empty() || profile.is_empty() {
+        return Err(CloudError::BadRequest(
+            "模板 slug/名称/画像/版本不能为空".to_string(),
+        ));
+    }
+    validate_semver(version)?;
+    validate_profile_slug(profile)?;
+
+    let scan_report = scan_tplpkg_bytes_with_spec(pkg_bytes, Some(profile), true)?;
+    if scan_report.flagged_for_review {
+        return Err(CloudError::BadRequest(format!(
+            "官方模板安全扫描发现可疑脚本或高危命令，禁止上架: {}",
+            scan_report.warnings.join("; ")
+        )));
+    }
+    let scan_json = serde_json::to_string(&scan_report)?;
+
+    let tpl_id = format!("tpl_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let version_id = format!("ver_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let pkg_sha = blake3::hash(pkg_bytes).to_hex().to_string();
+    let obj_key = build_immutable_template_object_key(&tpl_id, &pkg_sha);
+    let stored_ref = state.object_store.put_object(&obj_key, pkg_bytes).await?;
+    let now = Utc::now().to_rfc3339();
+
+    let rec = NewTemplateRecord {
+        tpl_id: &tpl_id,
+        version_id: &version_id,
+        owner_user_id: OFFICIAL_SYSTEM_USER_ID,
+        slug,
+        name,
+        profile,
+        visibility: "free_public",
+        version,
+        status: "active",
+        file_path: &stored_ref,
+        package_sha256: &pkg_sha,
+        description,
+        review_status: "approved",
+        security_scan_json: &scan_json,
+        is_official: true,
+        category: &meta.category,
+        tags_json: &meta.tags_json,
+        license: &meta.license,
+        upstream_url: &meta.upstream_url,
+        created_at: &now,
+        admin_actor: Some(actor),
+    };
+
+    if let Err(err) = insert_template_and_version(state, &rec).await {
+        let _ = fs::remove_file(state.storage_dir.join(&obj_key));
+        return Err(err);
+    }
+
+    state.metrics.inc_templates_uploaded();
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "template_id": tpl_id,
+        "is_official": true,
+        "visibility": "free_public",
+        "category": meta.category,
+        "tags": meta.tags,
+        "license": meta.license,
+        "upstream_url": meta.upstream_url,
+        "latest_version": version,
+        "package_sha256": pkg_sha,
+        "status": "active",
+        "review_status": "approved",
+        "scan_report": scan_report
+    })))
+}
+
+async fn insert_template_and_version(
+    state: &CloudState,
+    rec: &NewTemplateRecord<'_>,
+) -> Result<(), CloudError> {
+    if let Some(pg) = &state.pg_store {
+        return pg.insert_template(rec).await;
+    }
+
+    let mut conn = state.db.conn.lock().expect("db lock");
+    let tx = conn.transaction()?;
+    if !rec.is_official {
+        if !is_user_active_paid_member(&tx, rec.owner_user_id)? {
+            return Err(CloudError::ForbiddenQuota(
+                "仅限 $15/年 有效付费会员发布云端模板".to_string(),
+            ));
+        }
+        let cur_count = count_user_published_templates(&tx, rec.owner_user_id)?;
+        if cur_count >= MAX_PUBLISHED_TEMPLATES {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "已达到每个付费会员最多发布 {MAX_PUBLISHED_TEMPLATES} 个模板上限"
+            )));
+        }
+    }
+    let is_official_int: i64 = if rec.is_official { 1 } else { 0 };
+    tx.execute(
+        "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, category, tags_json, license, upstream_url, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '', ?14, ?15, ?16, ?17, ?18, ?19)",
+        params![
+            rec.tpl_id,
+            rec.owner_user_id,
+            rec.slug,
+            rec.name,
+            rec.profile,
+            rec.visibility,
+            rec.version,
+            rec.status,
+            rec.file_path,
+            rec.package_sha256,
+            rec.description,
+            rec.review_status,
+            rec.security_scan_json,
+            is_official_int,
+            rec.category,
+            rec.tags_json,
+            rec.license,
+            rec.upstream_url,
+            rec.created_at,
+        ],
+    )
+    .map_err(|e| match e {
+        rusqlite::Error::SqliteFailure(err, _) if err.code == ErrorCode::ConstraintViolation => {
+            CloudError::Conflict(format!("同一账号下模板 slug `{}` 已存在", rec.slug))
+        }
+        other => CloudError::Db(other),
+    })?;
+
+    tx.execute(
+        "INSERT INTO template_versions (id, template_id, version, file_path, package_sha256, changelog, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, '', ?6)",
+        params![
+            rec.version_id,
+            rec.tpl_id,
+            rec.version,
+            rec.file_path,
+            rec.package_sha256,
+            rec.created_at,
+        ],
+    )?;
+
+    if let Some(actor) = rec.admin_actor {
+        admin::insert_sqlite_audit_log(
+            &tx,
+            actor,
+            "template.official_publish",
+            rec.tpl_id,
+            &serde_json::json!({
+                "slug": rec.slug,
+                "profile": rec.profile,
+                "version": rec.version,
+                "category": rec.category,
+                "license": rec.license,
+                "upstream_url": rec.upstream_url,
+                "package_sha256": rec.package_sha256
+            }),
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+async fn load_template_for_version(
+    state: &CloudState,
+    tpl_id: &str,
+) -> Result<TemplateVersionTarget, CloudError> {
+    if let Some(pg) = &state.pg_store {
+        return pg
+            .get_template_for_version_publish(tpl_id)
+            .await?
+            .ok_or_else(|| CloudError::NotFound("模板不存在".to_string()));
+    }
+
+    let conn = state.db.conn.lock().expect("db lock");
+    let row: Option<TemplateVersionTarget> = conn
+        .query_row(
+            "SELECT id, owner_user_id, profile, visibility, is_official, category, tags_json, latest_version, status
+             FROM templates
+             WHERE id = ?1 AND status != 'deleted'",
+            params![tpl_id],
+            |r| {
+                let tags_json: String = r.get(6)?;
+                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                Ok(TemplateVersionTarget {
+                    id: r.get(0)?,
+                    owner_user_id: r.get(1)?,
+                    profile: r.get(2)?,
+                    visibility: r.get(3)?,
+                    is_official: r.get::<_, i64>(4)? != 0,
+                    category: r.get(5)?,
+                    tags,
+                    latest_version: r.get(7)?,
+                    status: r.get(8)?,
+                })
+            },
+        )
+        .optional()?;
+    row.ok_or_else(|| CloudError::NotFound("模板不存在".to_string()))
+}
+
+async fn ensure_version_not_duplicate(
+    state: &CloudState,
+    tpl_id: &str,
+    version: &str,
+    latest_version: &str,
+) -> Result<(), CloudError> {
+    if latest_version == version {
+        return Err(CloudError::Conflict(format!("模板版本 `{version}` 已存在")));
+    }
+
+    let exists = if let Some(pg) = &state.pg_store {
+        pg.template_version_exists(tpl_id, version).await?
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM template_versions WHERE template_id = ?1 AND version = ?2",
+                params![tpl_id, version],
+                |r| r.get(0),
+            )
+            .optional()?;
+        found.is_some()
+    };
+
+    if exists {
+        return Err(CloudError::Conflict(format!("模板版本 `{version}` 已存在")));
+    }
+    Ok(())
+}
+
+async fn persist_new_template_version(
+    state: &CloudState,
+    rec: &NewTemplateVersionRecord<'_>,
+) -> Result<(), CloudError> {
+    if let Some(pg) = &state.pg_store {
+        return pg.publish_template_version(rec).await;
+    }
+
+    let mut conn = state.db.conn.lock().expect("db lock");
+    let tx = conn.transaction()?;
+
+    let cur_status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM templates WHERE id = ?1 AND status != 'deleted'",
+            params![rec.tpl_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(cur_status) = cur_status else {
+        return Err(CloudError::NotFound("模板不存在".to_string()));
+    };
+    if rec.admin_actor.is_none() && matches!(cur_status.as_str(), "suspended" | "banned") {
+        return Err(CloudError::ForbiddenQuota(
+            "该模板已被平台管理员下架封禁，作者无法通过发布新版本自行恢复，请联系管理员申诉解封。"
+                .to_string(),
+        ));
+    }
+
+    tx.execute(
+        "INSERT INTO template_versions (id, template_id, version, file_path, package_sha256, changelog, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            rec.version_id,
+            rec.tpl_id,
+            rec.version,
+            rec.file_path,
+            rec.package_sha256,
+            rec.changelog,
+            rec.created_at,
+        ],
+    )
+    .map_err(|e| match e {
+        rusqlite::Error::SqliteFailure(err, _) if err.code == ErrorCode::ConstraintViolation => {
+            CloudError::Conflict(format!("模板版本 `{}` 已存在", rec.version))
+        }
+        other => CloudError::Db(other),
+    })?;
+
+    let is_admin_update: i64 = if rec.admin_actor.is_some() { 1 } else { 0 };
+    let changed = tx.execute(
+        "UPDATE templates
+         SET latest_version = ?2,
+             file_path = ?3,
+             package_sha256 = ?4,
+             security_scan_json = ?5,
+             status = CASE WHEN ?8 = 1 THEN ?6 WHEN status IN ('suspended', 'banned') THEN status ELSE ?6 END,
+             review_status = ?7,
+             rejection_reason = ''
+         WHERE id = ?1 AND (?8 = 1 OR status NOT IN ('suspended', 'banned'))",
+        params![
+            rec.tpl_id,
+            rec.version,
+            rec.file_path,
+            rec.package_sha256,
+            rec.security_scan_json,
+            rec.status,
+            rec.review_status,
+            is_admin_update,
+        ],
+    )?;
+    if changed == 0 {
+        return Err(CloudError::ForbiddenQuota(
+            "该模板已被平台管理员下架封禁，无法发布新版本".to_string(),
+        ));
+    }
+
+    if let Some(actor) = rec.admin_actor {
+        admin::insert_sqlite_audit_log(
+            &tx,
+            actor,
+            "template.official_version",
+            rec.tpl_id,
+            &serde_json::json!({
+                "version": rec.version,
+                "changelog": rec.changelog,
+                "package_sha256": rec.package_sha256
+            }),
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(())
 }
 
 pub async fn grant_csv(
@@ -193,68 +1037,75 @@ pub async fn grant_csv(
     AxumPath(tpl_id): AxumPath<String>,
     Json(req): Json<CsvGrantsReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let authed = auth::authenticate_required(&state, &headers)?;
-    let mut conn = state.db.conn.lock().expect("db lock");
-    ensure_template_owner(&conn, &tpl_id, &authed.user_id)?;
+    let authed = auth::authenticate_required(&state, &headers).await?;
 
-    let now = Utc::now().to_rfc3339();
-    let tx = conn.transaction()?;
+    let (granted_count, skipped_unregistered, skipped_unpaid) = if let Some(pg) = &state.pg_store {
+        pg.grant_csv(&tpl_id, &authed.user_id, &req.csv_text).await?
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        ensure_template_owner(&conn, &tpl_id, &authed.user_id)?;
 
-    let mut granted_count = 0u32;
-    let mut skipped_unregistered = 0u32;
-    let mut skipped_unpaid = 0u32;
+        let now = Utc::now().to_rfc3339();
+        let tx = conn.transaction()?;
 
-    for raw_line in req.csv_text.lines() {
-        let token = raw_line
-            .split([',', ';'])
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_matches('"');
-        if token.is_empty()
-            || token.eq_ignore_ascii_case("email")
-            || token.eq_ignore_ascii_case("user_id")
-        {
-            continue;
+        let mut granted_count = 0u32;
+        let mut skipped_unregistered = 0u32;
+        let mut skipped_unpaid = 0u32;
+
+        for raw_line in req.csv_text.lines() {
+            let token = raw_line
+                .split([',', ';'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"');
+            if token.is_empty()
+                || token.eq_ignore_ascii_case("email")
+                || token.eq_ignore_ascii_case("user_id")
+            {
+                continue;
+            }
+            let target_uid: Option<String> = if token.contains('@') {
+                tx.query_row(
+                    "SELECT id FROM users WHERE email = ?1",
+                    params![token.to_ascii_lowercase()],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                tx.query_row(
+                    "SELECT id FROM users WHERE id = ?1",
+                    params![token],
+                    |r| r.get(0),
+                )
+                .optional()?
+            };
+
+            let Some(uid) = target_uid else {
+                skipped_unregistered = skipped_unregistered.saturating_add(1);
+                continue;
+            };
+            if !is_user_active_paid_member(&tx, &uid)? {
+                skipped_unpaid = skipped_unpaid.saturating_add(1);
+                continue;
+            }
+
+            tx.execute(
+                "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
+                 VALUES (?1, ?2, 'csv_batch', ?3, NULL)
+                 ON CONFLICT(template_id, grantee_user_id) DO UPDATE SET
+                   grant_source = 'csv_batch',
+                   granted_at = excluded.granted_at,
+                   revoked_at = NULL",
+                params![tpl_id, uid, now],
+            )?;
+            granted_count = granted_count.saturating_add(1);
         }
-        let target_uid: Option<String> = if token.contains('@') {
-            tx.query_row(
-                "SELECT id FROM users WHERE email = ?1",
-                params![token.to_ascii_lowercase()],
-                |r| r.get(0),
-            )
-            .optional()?
-        } else {
-            tx.query_row(
-                "SELECT id FROM users WHERE id = ?1",
-                params![token],
-                |r| r.get(0),
-            )
-            .optional()?
-        };
 
-        let Some(uid) = target_uid else {
-            skipped_unregistered = skipped_unregistered.saturating_add(1);
-            continue;
-        };
-        if !is_user_active_paid_member(&tx, &uid)? {
-            skipped_unpaid = skipped_unpaid.saturating_add(1);
-            continue;
-        }
+        tx.commit()?;
+        (granted_count, skipped_unregistered, skipped_unpaid)
+    };
 
-        tx.execute(
-            "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
-             VALUES (?1, ?2, 'csv_batch', ?3, NULL)
-             ON CONFLICT(template_id, grantee_user_id) DO UPDATE SET
-               grant_source = 'csv_batch',
-               granted_at = excluded.granted_at,
-               revoked_at = NULL",
-            params![tpl_id, uid, now],
-        )?;
-        granted_count = granted_count.saturating_add(1);
-    }
-
-    tx.commit()?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "template_id": tpl_id,
@@ -270,29 +1121,47 @@ pub async fn create_invite_code(
     AxumPath(tpl_id): AxumPath<String>,
     Json(req): Json<CreateInviteCodeReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let authed = auth::authenticate_required(&state, &headers)?;
-    let conn = state.db.conn.lock().expect("db lock");
-    ensure_template_owner(&conn, &tpl_id, &authed.user_id)?;
-
+    let authed = auth::authenticate_required(&state, &headers).await?;
     let raw_code = req
         .code
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("INV-{}", Uuid::new_v4().simple().to_string()[..10].to_uppercase()));
-    let code_hash = blake3::hash(raw_code.trim().as_bytes()).to_hex().to_string();
+        .unwrap_or_else(|| {
+            format!(
+                "INV-{}",
+                Uuid::new_v4().simple().to_string()[..10].to_uppercase()
+            )
+        });
+    let trimmed_code = raw_code.trim().to_string();
+    let code_hash = blake3::hash(trimmed_code.as_bytes()).to_hex().to_string();
     let max_uses = req.max_uses.max(1);
     let now = Utc::now();
+    let now_str = now.to_rfc3339();
     let exp = (now + Duration::days(180)).to_rfc3339();
 
-    conn.execute(
-        "INSERT INTO template_invite_codes (code_hash, template_id, max_uses, used_count, expires_at, created_at)
-         VALUES (?1, ?2, ?3, 0, ?4, ?5)",
-        params![code_hash, tpl_id, max_uses, exp, now.to_rfc3339()],
-    )?;
+    if let Some(pg) = &state.pg_store {
+        pg.create_invite_code(
+            &tpl_id,
+            &authed.user_id,
+            &code_hash,
+            max_uses,
+            &now_str,
+            &exp,
+        )
+        .await?;
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        ensure_template_owner(&conn, &tpl_id, &authed.user_id)?;
+        conn.execute(
+            "INSERT INTO template_invite_codes (code_hash, template_id, max_uses, used_count, expires_at, created_at)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+            params![code_hash, tpl_id, max_uses, exp, now_str],
+        )?;
+    }
 
     Ok(Json(serde_json::json!({
         "ok": true,
         "template_id": tpl_id,
-        "invite_code": raw_code.trim(),
+        "invite_code": trimmed_code,
         "max_uses": max_uses
     })))
 }
@@ -302,49 +1171,54 @@ pub async fn redeem_invite_code(
     headers: HeaderMap,
     Json(req): Json<RedeemCodeReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let authed = auth::authenticate_required(&state, &headers)?;
+    let authed = auth::authenticate_required(&state, &headers).await?;
     let code_hash = blake3::hash(req.code.trim().as_bytes()).to_hex().to_string();
-    let now = Utc::now().to_rfc3339();
 
-    let mut conn = state.db.conn.lock().expect("db lock");
-    if !is_user_active_paid_member(&conn, &authed.user_id)? {
-        return Err(CloudError::ForbiddenQuota(
-            "使用受邀兑换码领取指定模板权限前，请先开通 $15/年 付费会员".to_string(),
-        ));
-    }
+    let tpl_id = if let Some(pg) = &state.pg_store {
+        pg.redeem_invite_code(&authed.user_id, &code_hash).await?
+    } else {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = state.db.conn.lock().expect("db lock");
+        if !is_user_active_paid_member(&conn, &authed.user_id)? {
+            return Err(CloudError::ForbiddenQuota(
+                "使用受邀兑换码领取指定模板权限前，请先开通 $15/年 付费会员".to_string(),
+            ));
+        }
 
-    let tx = conn.transaction()?;
-    let row: Option<(String, i64, i64, Option<String>)> = tx
-        .query_row(
-            "SELECT template_id, max_uses, used_count, expires_at FROM template_invite_codes WHERE code_hash = ?1",
+        let tx = conn.transaction()?;
+        let row: Option<(String, i64, i64, Option<String>)> = tx
+            .query_row(
+                "SELECT template_id, max_uses, used_count, expires_at FROM template_invite_codes WHERE code_hash = ?1",
+                params![code_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((tpl_id, max_uses, used_count, exp)) = row else {
+            return Err(CloudError::NotFound("兑换码无效".to_string()));
+        };
+        if exp.as_ref().is_some_and(|e| e < &now) {
+            return Err(CloudError::BadRequest("兑换码已过期".to_string()));
+        }
+        if used_count >= max_uses {
+            return Err(CloudError::ForbiddenQuota("兑换码领取人数已满".to_string()));
+        }
+
+        tx.execute(
+            "UPDATE template_invite_codes SET used_count = used_count + 1 WHERE code_hash = ?1",
             params![code_hash],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((tpl_id, max_uses, used_count, exp)) = row else {
-        return Err(CloudError::NotFound("兑换码无效".to_string()));
+        )?;
+        tx.execute(
+            "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
+             VALUES (?1, ?2, 'invite_code', ?3, NULL)
+             ON CONFLICT(template_id, grantee_user_id) DO UPDATE SET
+               grant_source = 'invite_code',
+               granted_at = excluded.granted_at,
+               revoked_at = NULL",
+            params![tpl_id, authed.user_id, now],
+        )?;
+        tx.commit()?;
+        tpl_id
     };
-    if exp.as_ref().is_some_and(|e| e < &now) {
-        return Err(CloudError::BadRequest("兑换码已过期".to_string()));
-    }
-    if used_count >= max_uses {
-        return Err(CloudError::ForbiddenQuota("兑换码领取人数已满".to_string()));
-    }
-
-    tx.execute(
-        "UPDATE template_invite_codes SET used_count = used_count + 1 WHERE code_hash = ?1",
-        params![code_hash],
-    )?;
-    tx.execute(
-        "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
-         VALUES (?1, ?2, 'invite_code', ?3, NULL)
-         ON CONFLICT(template_id, grantee_user_id) DO UPDATE SET
-           grant_source = 'invite_code',
-           granted_at = excluded.granted_at,
-           revoked_at = NULL",
-        params![tpl_id, authed.user_id, now],
-    )?;
-    tx.commit()?;
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -368,30 +1242,47 @@ pub async fn grant_webhook(
 
     let payload: WebhookGrantPayload = serde_json::from_slice(&body)?;
     let target = payload.grantee_email_or_id.trim();
-    let now = Utc::now().to_rfc3339();
 
-    let conn = state.db.conn.lock().expect("db lock");
-    let uid: String = conn
-        .query_row(
-            "SELECT id FROM users WHERE email = ?1 OR id = ?2",
-            params![target.to_ascii_lowercase(), target],
-            |r| r.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| CloudError::NotFound("目标用户未注册".to_string()))?;
+    let uid = if let Some(pg) = &state.pg_store {
+        pg.grant_webhook(&tpl_id, target).await?
+    } else {
+        let now = Utc::now().to_rfc3339();
+        let conn = state.db.conn.lock().expect("db lock");
+        let tpl_exists: Option<String> = conn
+            .query_row(
+                "SELECT id FROM templates WHERE id = ?1 AND status != 'deleted'",
+                params![tpl_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if tpl_exists.is_none() {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        }
+        let uid: String = conn
+            .query_row(
+                "SELECT id FROM users WHERE email = ?1 OR id = ?2",
+                params![target.to_ascii_lowercase(), target],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| CloudError::NotFound("目标用户未注册".to_string()))?;
 
-    if !is_user_active_paid_member(&conn, &uid)? {
-        return Err(CloudError::ForbiddenQuota("被授权用户须为有效付费会员".to_string()));
-    }
-    conn.execute(
-        "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
-         VALUES (?1, ?2, 'webhook', ?3, NULL)
-         ON CONFLICT(template_id, grantee_user_id) DO UPDATE SET
-           grant_source = 'webhook',
-           granted_at = excluded.granted_at,
-           revoked_at = NULL",
-        params![tpl_id, uid, now],
-    )?;
+        if !is_user_active_paid_member(&conn, &uid)? {
+            return Err(CloudError::ForbiddenQuota(
+                "被授权用户须为有效付费会员".to_string(),
+            ));
+        }
+        conn.execute(
+            "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
+             VALUES (?1, ?2, 'webhook', ?3, NULL)
+             ON CONFLICT(template_id, grantee_user_id) DO UPDATE SET
+               grant_source = 'webhook',
+               granted_at = excluded.granted_at,
+               revoked_at = NULL",
+            params![tpl_id, uid, now],
+        )?;
+        uid
+    };
 
     Ok(Json(serde_json::json!({ "ok": true, "grantee_user_id": uid })))
 }
@@ -401,55 +1292,77 @@ pub async fn acquire_template(
     headers: HeaderMap,
     AxumPath(tpl_id): AxumPath<String>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let authed = auth::authenticate_optional(&state, &headers);
-    let conn = state.db.conn.lock().expect("db lock");
+    let authed = auth::authenticate_optional(&state, &headers).await?;
 
-    let row: Option<(String, String, String, String, String)> = conn
-        .query_row(
-            "SELECT owner_user_id, visibility, latest_version, status, package_sha256
-             FROM templates WHERE id = ?1",
-            params![tpl_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .optional()?;
-    let Some((owner_id, visibility, version, status, pkg_sha)) = row else {
-        return Err(CloudError::NotFound("模板不存在".to_string()));
-    };
-    if status != "active" {
-        return Err(CloudError::ForbiddenQuota("该模板已被平台下架或暂停分发".to_string()));
-    }
-
-    if visibility != "free_public" {
-        let user = authed.ok_or_else(|| {
-            CloudError::Unauthorized("付费/指定用户模板需登录后验证会员及授权资格".to_string())
-        })?;
-        if !is_user_active_paid_member(&conn, &user.user_id)? {
+    let (version, pkg_sha, file_path) = if let Some(pg) = &state.pg_store {
+        pg.acquire_template(&tpl_id, authed.as_ref().map(|u| u.user_id.as_str()))
+            .await?
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        let row: Option<(String, String, String, String, String, String)> = conn
+            .query_row(
+                "SELECT owner_user_id, visibility, latest_version, status, package_sha256, file_path
+                 FROM templates WHERE id = ?1",
+                params![tpl_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((owner_id, visibility, version, status, pkg_sha, file_path)) = row else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        if status != "active" {
             return Err(CloudError::ForbiddenQuota(
-                "仅限有效付费会员获取该指定模板".to_string(),
+                "该模板已被平台下架或处于待审核状态".to_string(),
             ));
         }
-        if owner_id != user.user_id {
-            let granted: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM template_grants WHERE template_id = ?1 AND grantee_user_id = ?2 AND revoked_at IS NULL",
-                    params![tpl_id, user.user_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if granted.is_none() {
-                return Err(CloudError::ForbiddenQuota("当前账号未获得该指定模板授权".to_string()));
+
+        if visibility != "free_public" {
+            let user = authed.ok_or_else(|| {
+                CloudError::Unauthorized("付费/指定用户模板需登录后验证会员及授权资格".to_string())
+            })?;
+            if !is_user_active_paid_member(&conn, &user.user_id)? {
+                return Err(CloudError::ForbiddenQuota(
+                    "仅限有效付费会员获取该指定模板".to_string(),
+                ));
+            }
+            if owner_id != user.user_id {
+                let granted: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM template_grants WHERE template_id = ?1 AND grantee_user_id = ?2 AND revoked_at IS NULL",
+                        params![tpl_id, user.user_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if granted.is_none() {
+                    return Err(CloudError::ForbiddenQuota(
+                        "当前账号未获得该指定模板授权".to_string(),
+                    ));
+                }
             }
         }
-    }
+        (version, pkg_sha, file_path)
+    };
 
     let exp = (Utc::now() + Duration::minutes(5)).timestamp();
     let msg = format!("{tpl_id}|{version}|{exp}");
     let sig_b64 = sign_hmac_b64(&state.cdn_hmac_secret, msg.as_bytes());
     let sig_url = base64_url_encode(sig_b64.as_bytes());
     let local_url = format!("/v1/cdn/templates/{tpl_id}/{version}?exp={exp}&sig={sig_url}");
+    let object_key = derive_object_key(&file_path, &tpl_id, &version);
     let download_url = state
         .object_store
-        .presign_get_url(&format!("templates/{tpl_id}.tplpkg"), 300, local_url);
+        .presign_get_url(&object_key, 300, local_url);
+
+    state.metrics.inc_templates_acquired();
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -478,25 +1391,50 @@ pub async fn cdn_download(
         return Err(CloudError::Unauthorized("CDN 签名校验失败".to_string()));
     }
 
-    let file_path: String = {
+    let (status, file_path) = if let Some(pg) = &state.pg_store {
+        pg.get_template_download_info(&tpl_id, &version).await?
+    } else {
         let conn = state.db.conn.lock().expect("db lock");
-        let row: Option<(String, String)> = conn
+        let versioned: Option<(String, String)> = conn
             .query_row(
-                "SELECT status, file_path FROM templates WHERE id = ?1 AND latest_version = ?2",
+                "SELECT t.status, tv.file_path
+                 FROM template_versions tv
+                 JOIN templates t ON t.id = tv.template_id
+                 WHERE tv.template_id = ?1 AND tv.version = ?2",
                 params![tpl_id, version],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some((status, path)) = row else {
-            return Err(CloudError::NotFound("模板版本不存在".to_string()));
+        let row = match versioned {
+            Some(found) => Some(found),
+            None => conn
+                .query_row(
+                    "SELECT status, file_path FROM templates WHERE id = ?1 AND latest_version = ?2",
+                    params![tpl_id, version],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?,
         };
-        if status != "active" {
-            return Err(CloudError::ForbiddenQuota("模板已暂停分发".to_string()));
-        }
-        path
+        row.ok_or_else(|| CloudError::NotFound("模板版本不存在".to_string()))?
     };
 
-    let bytes = fs::read(&file_path)?;
+    if status != "active" {
+        return Err(CloudError::ForbiddenQuota("模板已暂停分发".to_string()));
+    }
+    if file_path.starts_with("s3://") {
+        return Err(CloudError::BadRequest(
+            "S3 对象存储模板请通过预签名 CDN URL 下载".to_string(),
+        ));
+    }
+
+    let bytes = fs::read(&file_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CloudError::NotFound("模板文件不存在".to_string())
+        } else {
+            CloudError::Io(e)
+        }
+    })?;
+
     Ok((
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/zstd")],
@@ -510,22 +1448,273 @@ pub async fn admin_suspend_template(
     headers: HeaderMap,
     AxumPath(tpl_id): AxumPath<String>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let secret = headers
-        .get("X-Admin-Secret")
+    let actor = admin::verify_admin_auth(&state, &headers)?;
+    if let Some(pg) = &state.pg_store {
+        pg.admin_review_template(
+            &tpl_id,
+            "suspend",
+            "suspended",
+            "suspended",
+            "管理员紧急下架",
+            &actor,
+        )
+        .await?;
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE templates SET status = 'suspended', review_status = 'suspended' WHERE id = ?1",
+            params![tpl_id],
+        )?;
+        if changed == 0 {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        }
+        admin::insert_sqlite_audit_log(
+            &tx,
+            &actor,
+            "template.suspend",
+            &tpl_id,
+            &serde_json::json!({ "status": "suspended" }),
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "template_id": tpl_id,
+        "status": "suspended"
+    })))
+}
+
+pub(crate) fn decode_header_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.as_bytes().contains(&b'%') {
+        return trimmed.to_string();
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut decoded_any = false;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            decoded_any = true;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    if decoded_any && let Ok(s) = String::from_utf8(out) {
+        return s.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn header_decoded(headers: &HeaderMap, key: &str) -> Option<String> {
+    headers
+        .get(key)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if secret != state.admin_secret {
-        return Err(CloudError::Unauthorized("管理员密钥无效".to_string()));
+        .map(decode_header_value)
+        .filter(|s| !s.is_empty())
+}
+
+fn build_list_filters(q: &TemplateListQuery) -> Result<TemplateListFilters, CloudError> {
+    let profile = clean_filter(q.profile.as_deref());
+    let category = clean_filter(q.category.as_deref());
+    let visibility = clean_filter(q.visibility.as_deref());
+    let is_official = match q
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("all") => None,
+        Some("official") => Some(true),
+        Some("community") => Some(false),
+        Some(other) => {
+            return Err(CloudError::BadRequest(format!(
+                "无效的 source 过滤参数 `{other}`（仅支持 official / community / all）"
+            )));
+        }
+    };
+    let q_like = q
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", escape_like_pattern(s)));
+
+    Ok(TemplateListFilters {
+        profile,
+        category,
+        is_official,
+        visibility,
+        q_like,
+    })
+}
+
+fn clean_filter(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+        .map(ToString::to_string)
+}
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c => out.push(c),
+        }
     }
-    let conn = state.db.conn.lock().expect("db lock");
-    let changed = conn.execute(
-        "UPDATE templates SET status = 'suspended' WHERE id = ?1",
-        params![tpl_id],
-    )?;
-    if changed == 0 {
-        return Err(CloudError::NotFound("模板不存在".to_string()));
+    out
+}
+
+fn normalize_template_meta(
+    category: Option<&str>,
+    tags: Option<Vec<String>>,
+    license: Option<&str>,
+    upstream_url: Option<&str>,
+) -> Result<NormalizedTemplateMeta, CloudError> {
+    let clean_category = category
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("general")
+        .to_string();
+    let clean_tags = normalize_tags(tags);
+    let tags_json = serde_json::to_string(&clean_tags)?;
+    let clean_license = license
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("MIT")
+        .to_string();
+    let clean_upstream = upstream_url.map(str::trim).unwrap_or("").to_string();
+
+    Ok(NormalizedTemplateMeta {
+        category: clean_category,
+        tags: clean_tags,
+        tags_json,
+        license: clean_license,
+        upstream_url: clean_upstream,
+    })
+}
+
+fn normalize_tags(raw: Option<Vec<String>>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if let Some(items) = raw {
+        for item in items {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
     }
-    Ok(Json(serde_json::json!({ "ok": true, "template_id": tpl_id, "status": "suspended" })))
+    out
+}
+
+fn parse_tags_header(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[')
+        && let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed)
+    {
+        return normalize_tags(Some(parsed));
+    }
+    let items: Vec<String> = trimmed
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .collect();
+    normalize_tags(Some(items))
+}
+
+fn extract_meta_from_headers(headers: &HeaderMap) -> Result<NormalizedTemplateMeta, CloudError> {
+    let category = header_decoded(headers, "X-Template-Category");
+    let tags = header_decoded(headers, "X-Template-Tags").map(|s| parse_tags_header(&s));
+    let license = header_decoded(headers, "X-Template-License");
+    let upstream_url = header_decoded(headers, "X-Template-Upstream-Url");
+    normalize_template_meta(
+        category.as_deref(),
+        tags,
+        license.as_deref(),
+        upstream_url.as_deref(),
+    )
+}
+
+fn extract_version_upload_payload(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(String, String, Vec<u8>), CloudError> {
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if content_type.contains("application/json") {
+        let req: PublishVersionReq = serde_json::from_slice(body)?;
+        let pkg_bytes = B64
+            .decode(req.tplpkg_b64.as_bytes())
+            .map_err(|e| CloudError::BadRequest(format!("tplpkg_b64 Base64 解码失败: {e}")))?;
+        Ok((req.version, req.changelog, pkg_bytes))
+    } else {
+        let version = header_decoded(headers, "X-Template-Version")
+            .ok_or_else(|| CloudError::BadRequest("缺少 X-Template-Version 请求头".to_string()))?;
+        let changelog = header_decoded(headers, "X-Template-Changelog").unwrap_or_default();
+        Ok((version, changelog, body.to_vec()))
+    }
+}
+
+pub fn validate_semver(version: &str) -> Result<(), CloudError> {
+    static SEMVER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SEMVER_RE.get_or_init(|| {
+        Regex::new(
+            r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$",
+        )
+        .expect("valid semver regex")
+    });
+    if !re.is_match(version) {
+        return Err(CloudError::BadRequest(format!(
+            "模板版本号 `{version}` 不符合严格 SemVer 2.0 规范（示例: 1.0.0、1.2.0-beta.1、1.0.0+build.1）"
+        )));
+    }
+    Ok(())
+}
+
+/// Build an immutable content-addressed object key that NEVER collides across SemVer build metadata or concurrent uploads.
+pub fn build_immutable_template_object_key(tpl_id: &str, pkg_sha256: &str) -> String {
+    let version_uuid = Uuid::new_v4();
+    let sha16 = &pkg_sha256[..pkg_sha256.len().min(16)];
+    format!("templates/{tpl_id}/ver_{version_uuid}_{sha16}.tplpkg")
+}
+
+fn derive_object_key(file_path: &str, tpl_id: &str, version: &str) -> String {
+    if let Some(rest) = file_path.strip_prefix("s3://")
+        && let Some((_bucket, key)) = rest.split_once('/')
+        && !key.is_empty()
+    {
+        return key.to_string();
+    }
+    if let Some(idx) = file_path.find("templates/") {
+        return file_path[idx..].to_string();
+    }
+    let fallback_hash = blake3::hash(version.as_bytes()).to_hex().to_string();
+    format!("templates/{tpl_id}/legacy_{}.tplpkg", &fallback_hash[..16])
 }
 
 fn ensure_template_owner(
@@ -550,6 +1739,8 @@ fn ensure_template_owner(
 }
 
 fn map_template_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TemplateCatalogItem> {
+    let tags_json: String = row.get(12)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
     Ok(TemplateCatalogItem {
         id: row.get(0)?,
         owner_user_id: row.get(1)?,
@@ -561,6 +1752,11 @@ fn map_template_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TemplateCatalog
         status: row.get(7)?,
         description: row.get(8)?,
         created_at: row.get(9)?,
+        is_official: row.get::<_, i64>(10)? != 0,
+        category: row.get(11)?,
+        tags,
+        license: row.get(13)?,
+        upstream_url: row.get(14)?,
     })
 }
 

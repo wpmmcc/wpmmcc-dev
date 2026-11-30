@@ -25,6 +25,7 @@ pub struct ProfileConfig {
     pub logs_dir: PathBuf,
     pub backups_dir: PathBuf,
     pub daemon_file: PathBuf,
+    pub projects_dir: PathBuf,
 }
 
 impl ProfileConfig {
@@ -37,15 +38,17 @@ impl ProfileConfig {
     /// Resolve isolated paths relative to an explicit base home directory (used in tests).
     pub fn resolve_with_home(home: &Path, profile: Option<&str>) -> Self {
         let clean = sanitize_profile(profile);
-        let (profile_name, folder, instance_id) = match clean.as_deref() {
+        let (profile_name, folder, projects_folder, instance_id) = match clean.as_deref() {
             None | Some("default") => (
                 "default".to_string(),
                 ".wpmmcc-dev".to_string(),
+                "wpmmcc-projects".to_string(),
                 "dev.wpmmcc.app".to_string(),
             ),
             Some(name) => (
                 name.to_string(),
                 format!(".wpmmcc-dev-{name}"),
+                format!("wpmmcc-projects-{name}"),
                 format!("dev.wpmmcc.app.{name}"),
             ),
         };
@@ -57,6 +60,7 @@ impl ProfileConfig {
         let logs_dir = data_dir.join("logs");
         let backups_dir = data_dir.join("backups");
         let daemon_file = data_dir.join("daemon.json");
+        let projects_dir = home.join(projects_folder);
 
         Self {
             profile_name,
@@ -67,7 +71,105 @@ impl ProfileConfig {
             logs_dir,
             backups_dir,
             daemon_file,
+            projects_dir,
         }
+    }
+
+    /// Cross-OS path to the managed `wpmmcc-dev-mcp` executable inside `bin_dir`.
+    pub fn mcp_binary_path(&self) -> PathBuf {
+        self.bin_dir
+            .join(format!("wpmmcc-dev-mcp{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    /// Cross-OS path to the managed `wpmmcc-dev` CLI executable inside `bin_dir`.
+    pub fn cli_binary_path(&self) -> PathBuf {
+        self.bin_dir
+            .join(format!("wpmmcc-dev{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    /// Stage bundled CLI & MCP sidecar binaries sitting alongside the running executable into `bin_dir`.
+    pub fn stage_bundled_binaries(&self) -> Vec<String> {
+        let Ok(exe) = std::env::current_exe() else {
+            return vec![];
+        };
+        let Some(exe_dir) = exe.parent() else {
+            return vec![];
+        };
+        self.stage_binaries_from_dir(exe_dir)
+    }
+
+    /// Stage CLI & MCP binaries (direct names or Tauri target-triple sidecars) from `source_dir` into `bin_dir`.
+    pub fn stage_binaries_from_dir(&self, source_dir: &Path) -> Vec<String> {
+        if fs::create_dir_all(&self.bin_dir).is_err() {
+            return vec![];
+        }
+        let Ok(entries) = fs::read_dir(source_dir) else {
+            return vec![];
+        };
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+
+        let mut staged = Vec::new();
+        for (base_name, dest_path) in [
+            ("wpmmcc-dev-mcp", self.mcp_binary_path()),
+            ("wpmmcc-dev", self.cli_binary_path()),
+        ] {
+            let exact_name = format!("{base_name}{suffix}");
+            let exact_match = files
+                .iter()
+                .find(|p| p.file_name().and_then(|s| s.to_str()) == Some(exact_name.as_str()));
+
+            let chosen = exact_match.or_else(|| {
+                let prefix = format!("{base_name}-");
+                files.iter().find(|p| {
+                    let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                        return false;
+                    };
+                    if !fname.starts_with(&prefix) {
+                        return false;
+                    }
+                    if !suffix.is_empty() && !fname.ends_with(suffix) {
+                        return false;
+                    }
+                    // Ensure `wpmmcc-dev-` never accidentally matches `wpmmcc-dev-mcp*`
+                    !(base_name == "wpmmcc-dev" && fname.starts_with("wpmmcc-dev-mcp"))
+                })
+            });
+
+            let Some(src) = chosen else {
+                continue;
+            };
+            let Ok(src_meta) = fs::metadata(src) else {
+                continue;
+            };
+            let needs_copy = match fs::metadata(&dest_path) {
+                Ok(dst_meta) => dst_meta.len() != src_meta.len(),
+                Err(_) => true,
+            };
+            if !needs_copy {
+                continue;
+            }
+            let tmp = dest_path.with_extension("stage.tmp");
+            if fs::copy(src, &tmp).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+                }
+                if fs::rename(&tmp, &dest_path).is_ok()
+                    && let Some(name) = dest_path.file_name().and_then(|s| s.to_str())
+                {
+                    staged.push(name.to_string());
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        }
+        staged
     }
 
     /// Ensure runtime directories exist on disk when needed.
@@ -154,6 +256,7 @@ impl ProfileConfig {
             logs_dir: self.logs_dir.to_string_lossy().to_string(),
             daemon_file: self.daemon_file.to_string_lossy().to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
+            default_projects_dir: self.projects_dir.to_string_lossy().to_string(),
         }
     }
 }
@@ -241,5 +344,43 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn stages_sidecar_binaries_and_resolves_default_projects_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-prof-stage-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = root.join("home");
+        let src = root.join("bundle");
+        fs::create_dir_all(&src).unwrap();
+
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let cli_sidecar = src.join(format!("wpmmcc-dev-x86_64-pc-target{suffix}"));
+        let mcp_sidecar = src.join(format!("wpmmcc-dev-mcp-x86_64-pc-target{suffix}"));
+        fs::write(&cli_sidecar, b"cli-payload-bytes").unwrap();
+        fs::write(&mcp_sidecar, b"mcp-payload-bytes-longer").unwrap();
+
+        let cfg = ProfileConfig::resolve_with_home(&home, Some("beta0"));
+        assert_eq!(cfg.projects_dir, home.join("wpmmcc-projects-beta0"));
+        let info = cfg.to_runtime_info();
+        assert_eq!(
+            info.default_projects_dir,
+            home.join("wpmmcc-projects-beta0").to_string_lossy()
+        );
+
+        let staged = cfg.stage_binaries_from_dir(&src);
+        assert_eq!(staged.len(), 2);
+        assert_eq!(fs::read(cfg.cli_binary_path()).unwrap(), b"cli-payload-bytes");
+        assert_eq!(
+            fs::read(cfg.mcp_binary_path()).unwrap(),
+            b"mcp-payload-bytes-longer"
+        );
+
+        // Second run is idempotent when sizes match
+        assert!(cfg.stage_binaries_from_dir(&src).is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

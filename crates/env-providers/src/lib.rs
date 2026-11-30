@@ -12,7 +12,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use process_mgr::{ProcessManager, read_pid_record, read_service_logs, resolve_workdir_in_project, shell_command};
+pub use process_mgr::{
+    detect_binary_in_path, is_pid_alive, quote_executable_for_shell, quote_shell_arg,
+    resolve_binary_in_dirs, rewrite_command_for_managed_runtimes,
+};
+use process_mgr::{
+    ProcessManager, read_pid_record, read_service_logs, resolve_workdir_in_project, shell_command,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -47,6 +53,8 @@ pub struct ServiceSpec {
     #[serde(default = "default_workdir")]
     pub workdir: String,
     #[serde(default)]
+    pub prepare_cmd: Option<String>,
+    #[serde(default)]
     pub start_cmd: Option<String>,
     #[serde(default)]
     pub health_url: Option<String>,
@@ -58,6 +66,8 @@ pub struct ServiceSpec {
     pub optional: bool,
     #[serde(default)]
     pub port: Option<u32>,
+    #[serde(default)]
+    pub runtimes: BTreeMap<String, String>,
 }
 
 fn default_workdir() -> String {
@@ -121,6 +131,24 @@ pub trait EnvironmentProvider: Send + Sync {
 pub fn load_workspace_recipe(project_root: &Path) -> Result<WorkspaceRecipe, EnvError> {
     let raw = fs::read_to_string(project_root.join("workspace.toml"))?;
     toml::from_str(&raw).map_err(|e| EnvError::Recipe(e.to_string()))
+}
+
+/// Extract unique required environment variable names from `${VAR:?...}` interpolation patterns
+/// in Docker/Podman Compose files.
+pub fn extract_required_compose_vars(compose_text: &str) -> Vec<String> {
+    static REQ_VAR_RE: OnceLock<Regex> = OnceLock::new();
+    let re = REQ_VAR_RE
+        .get_or_init(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*):\?[^}]*\}").unwrap());
+    let mut vars = Vec::new();
+    for cap in re.captures_iter(compose_text) {
+        if let Some(m) = cap.get(1) {
+            let name = m.as_str().to_string();
+            if !vars.contains(&name) {
+                vars.push(name);
+            }
+        }
+    }
+    vars
 }
 
 /// Scrub API keys, tokens, and password pairs before logs leave local storage.
@@ -266,23 +294,98 @@ impl Default for OllamaProvider {
     }
 }
 
+/// Resolve the effective listening port for `spec`:
+/// Priority 1: dynamically leased conflict-free port from `ctx.allocated_ports`.
+/// Priority 2: static fallback `spec.port` declared in `workspace.toml`.
+pub fn effective_service_port(ctx: &EnvContext, spec: &ServiceSpec) -> Option<u32> {
+    ctx.allocated_ports.get(&spec.id).copied().or(spec.port)
+}
+
+fn sanitize_env_ident(service_id: &str) -> String {
+    service_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Build `PORT`, `WPMMCC_PORT`, and `WPMMCC_PORT_<UPPER_SVC_ID>` environment overrides for a service.
+pub fn service_port_env_vars(
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+    override_port: Option<u32>,
+) -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    for (sid, port) in &ctx.allocated_ports {
+        vars.insert(
+            format!("WPMMCC_PORT_{}", sanitize_env_ident(sid)),
+            port.to_string(),
+        );
+    }
+    if let Some(port) = override_port.or_else(|| effective_service_port(ctx, spec)) {
+        let port_str = port.to_string();
+        vars.insert("PORT".to_string(), port_str.clone());
+        vars.insert("WPMMCC_PORT".to_string(), port_str.clone());
+        vars.insert(
+            format!("WPMMCC_PORT_{}", sanitize_env_ident(&spec.id)),
+            port_str,
+        );
+    }
+    vars
+}
+
+/// Interpolate `{{port}}` (current service's effective port) and `{{port:<other_svc_id>}}`
+/// (another service's leased port from `ctx.allocated_ports`) inside commands or health URLs.
+pub fn interpolate_service_placeholders(raw: &str, ctx: &EnvContext, spec: &ServiceSpec) -> String {
+    static OTHER_PORT_RE: OnceLock<Regex> = OnceLock::new();
+    let mut out = if let Some(port) = effective_service_port(ctx, spec) {
+        raw.replace("{{port}}", &port.to_string())
+    } else {
+        raw.to_string()
+    };
+
+    if out.contains("{{port:") {
+        let re = OTHER_PORT_RE
+            .get_or_init(|| Regex::new(r"\{\{port:([A-Za-z0-9_-]+)\}\}").unwrap());
+        out = re
+            .replace_all(&out, |caps: &regex::Captures<'_>| {
+                let target_id = &caps[1];
+                if let Some(p) = ctx.allocated_ports.get(target_id) {
+                    p.to_string()
+                } else if target_id == spec.id
+                    && let Some(p) = spec.port
+                {
+                    p.to_string()
+                } else {
+                    caps[0].to_string()
+                }
+            })
+            .into_owned();
+    }
+
+    out
+}
+
 pub(crate) async fn start_managed_provider(
     pm: &ProcessManager,
     ctx: &EnvContext,
     spec: &ServiceSpec,
     label: &str,
 ) -> Result<String, EnvError> {
-    let port = spec
-        .port
-        .or_else(|| ctx.allocated_ports.get(&spec.id).copied());
+    let port = effective_service_port(ctx, spec);
     if let Some(cmd) = spec.start_cmd.as_deref().filter(|s| !s.trim().is_empty()) {
-        let rec = pm.spawn_service(ctx, spec, cmd, port).await?;
+        let interpolated = interpolate_service_placeholders(cmd, ctx, spec);
+        let rec = pm.spawn_service(ctx, spec, &interpolated, port).await?;
         Ok(format!(
-            "{label} `{}` 已启动 (PID {}{}{})",
+            "{label} `{}` 已启动 (PID {}{})",
             spec.id,
             rec.pid,
             rec.port.map(|p| format!(", PORT {p}")).unwrap_or_default(),
-            ""
         ))
     } else {
         Ok(format!(
@@ -405,7 +508,7 @@ impl EnvironmentProvider for PodmanComposeProvider {
         run_shell_in_service(ctx, spec, command).await
     }
     async fn health(&self, ctx: &EnvContext, spec: &ServiceSpec) -> ServiceHealth {
-        http_or_ready_health(self.id(), ctx, spec).await
+        compose_service_health(self.id(), ctx, spec).await
     }
 }
 
@@ -418,13 +521,11 @@ impl EnvironmentProvider for CaddyProvider {
         detect_binary("caddy", ctx)
     }
     async fn up(&self, ctx: &EnvContext, spec: &ServiceSpec) -> Result<String, EnvError> {
-        let port = spec
-            .port
-            .or_else(|| ctx.allocated_ports.get(&spec.id).copied())
-            .unwrap_or(18080);
+        let port = effective_service_port(ctx, spec).unwrap_or(18080);
 
         if let Some(cmd) = spec.start_cmd.as_deref().filter(|s| !s.trim().is_empty()) {
-            let rec = self.pm.spawn_service(ctx, spec, cmd, Some(port)).await?;
+            let interpolated = interpolate_service_placeholders(cmd, ctx, spec);
+            let rec = self.pm.spawn_service(ctx, spec, &interpolated, Some(port)).await?;
             return Ok(format!(
                 "Caddy edge proxy `{}` 已启动 (PID {}, PORT {port})",
                 spec.id, rec.pid
@@ -442,8 +543,11 @@ impl EnvironmentProvider for CaddyProvider {
         let runtime_dir = ctx.project_root.join(".wpmmcc-dev/runtime");
         fs::create_dir_all(&runtime_dir)?;
         let caddyfile_path = runtime_dir.join(format!("Caddyfile.{}", spec.id));
-        let upstream = spec
+        let interpolated_health = spec
             .health_url
+            .as_deref()
+            .map(|u| interpolate_service_placeholders(u, ctx, spec));
+        let upstream = interpolated_health
             .as_deref()
             .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
         let caddyfile_body = match upstream {
@@ -458,9 +562,9 @@ impl EnvironmentProvider for CaddyProvider {
         fs::write(&caddyfile_path, caddyfile_body)?;
 
         let launch_cmd = format!(
-            "\"{}\" run --config \"{}\" --adapter caddyfile",
-            caddy_det.detail,
-            caddyfile_path.display()
+            "{} run --config {} --adapter caddyfile",
+            quote_executable_for_shell(Path::new(&caddy_det.detail), cfg!(target_os = "windows")),
+            quote_executable_for_shell(&caddyfile_path, cfg!(target_os = "windows")),
         );
         let rec = self.pm.spawn_service(ctx, spec, &launch_cmd, Some(port)).await?;
         Ok(format!(
@@ -510,7 +614,8 @@ impl EnvironmentProvider for OllamaProvider {
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or("ollama serve");
-            let _ = self.pm.spawn_service(ctx, spec, cmd, spec.port).await?;
+            let eff_port = effective_service_port(ctx, spec);
+            let _ = self.pm.spawn_service(ctx, spec, cmd, eff_port).await?;
             for _ in 0..8 {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 tags_resp = client.get(&tags_url).send().await;
@@ -611,7 +716,7 @@ impl EnvironmentProvider for OllamaProvider {
             provider: self.id().to_string(),
             healthy: ok,
             detail,
-            port: spec.port.or_else(|| ctx.allocated_ports.get(&spec.id).copied()),
+            port: effective_service_port(ctx, spec),
         }
     }
 }
@@ -648,10 +753,11 @@ impl Default for EnvOrchestrator {
 impl EnvOrchestrator {
     pub fn resolve(&self, provider_name: &str) -> &dyn EnvironmentProvider {
         let normalized = match provider_name {
-            "pixi" => "uv",
+            "pixi" | "conda" => "uv",
+            "local-process" => "mise",
             "fvm" => "flutter",
             "gradle" | "android" => "gradle-android",
-            "pio" => "platformio",
+            "pio" | "embedded-hw" => "platformio",
             "arduino" => "arduino-cli",
             other => other,
         };
@@ -695,15 +801,91 @@ impl EnvOrchestrator {
                 label: "默认工作区".to_string(),
                 provider: "mise".to_string(),
                 workdir: ".".to_string(),
+                prepare_cmd: None,
                 start_cmd: None,
                 health_url: None,
                 compose_file: None,
                 models: vec![],
                 optional: false,
                 port: None,
+                runtimes: BTreeMap::new(),
             }),
         };
         self.resolve(&spec.provider).exec(ctx, &spec, command).await
+    }
+
+    /// Run `prepare_cmd` or infer safe dependency installation for a service (or all services).
+    pub async fn prepare_service(
+        &self,
+        ctx: &EnvContext,
+        recipe: &WorkspaceRecipe,
+        target_service: Option<&str>,
+    ) -> Result<serde_json::Value, EnvError> {
+        let targets: Vec<&ServiceSpec> = match target_service.map(str::trim).filter(|s| !s.is_empty()) {
+            Some("all") => recipe.services.iter().collect(),
+            Some(id) => {
+                let svc = recipe
+                    .services
+                    .iter()
+                    .find(|s| s.id == id)
+                    .ok_or_else(|| EnvError::Recipe(format!("未找到服务 `{id}`")))?;
+                vec![svc]
+            }
+            None => recipe.services.iter().take(1).collect(),
+        };
+        if targets.is_empty() {
+            return Err(EnvError::Recipe("workspace.toml 中未声明任何服务".to_string()));
+        }
+
+        let mut results = Vec::with_capacity(targets.len());
+        for svc in targets {
+            let inferred_cmd = infer_prepare_command(ctx, svc)?;
+            let Some(cmd) = inferred_cmd else {
+                results.push(serde_json::json!({
+                    "service_id": svc.id,
+                    "provider": svc.provider,
+                    "prepared": false,
+                    "skipped": true,
+                    "exit_code": 0,
+                    "message": "未检测到需安装的依赖清单或构建工具尚未安装，已跳过预装步骤。",
+                }));
+                continue;
+            };
+            let res = self.resolve(&svc.provider).exec(ctx, svc, &cmd).await?;
+            let ok = res.exit_code == 0;
+            results.push(serde_json::json!({
+                "service_id": svc.id,
+                "provider": svc.provider,
+                "prepared": ok,
+                "skipped": false,
+                "command": cmd,
+                "exit_code": res.exit_code,
+                "stdout": res.stdout,
+                "stderr": res.stderr,
+                "message": if ok {
+                    format!("服务 `{}` 依赖预装完成 ({cmd})", svc.id)
+                } else {
+                    format!("服务 `{}` 依赖预装返回退出码 {}", svc.id, res.exit_code)
+                },
+            }));
+            if !ok {
+                return Err(EnvError::Exec(format!(
+                    "服务 `{}` 依赖预装失败 ({cmd})",
+                    svc.id
+                )));
+            }
+        }
+
+        let summary = results
+            .iter()
+            .filter_map(|r| r.get("message").and_then(|m| m.as_str()))
+            .collect::<Vec<_>>()
+            .join("；");
+        Ok(serde_json::json!({
+            "service_id": target_service.unwrap_or_else(|| recipe.services.first().map(|s| s.id.as_str()).unwrap_or("default")),
+            "results": results,
+            "message": summary,
+        }))
     }
 
     /// Read compressed, secret-redacted logs for `service_id` (or first declared service).
@@ -711,12 +893,483 @@ impl EnvOrchestrator {
         let sid = service_id
             .or_else(|| recipe.services.first().map(|s| s.id.as_str()))
             .unwrap_or("default");
+        if let Some(spec) = recipe.services.iter().find(|s| s.id == sid)
+            && spec.provider == "podman-compose"
+            && let Some(compose_rel) = spec
+                .compose_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Some((_engine_name, bin_path)) = resolve_compose_engine(ctx)
+            && let Ok(workdir) = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)
+            && let Ok(canonical_root) = fs::canonicalize(&ctx.project_root)
+            && let Ok(compose_path) = fs::canonicalize(workdir.join(compose_rel))
+            && compose_path.starts_with(&canonical_root)
+        {
+            let mut cmd = std::process::Command::new(&bin_path);
+            let project_slug = format!("wpmmcc-{}", ctx.project_id);
+            cmd.arg("compose")
+                .arg("-f")
+                .arg(&compose_path)
+                .arg("-p")
+                .arg(&project_slug)
+                .args(["logs", "--no-color", "--tail", "80"])
+                .current_dir(&workdir);
+            for (k, v) in &ctx.scoped_env {
+                cmd.env(k, v);
+            }
+            if let Some(p) = effective_service_port(ctx, spec) {
+                let port_str = p.to_string();
+                if !ctx.scoped_env.contains_key("PORT") {
+                    cmd.env("PORT", &port_str);
+                }
+                if !ctx.scoped_env.contains_key("APP_PORT") {
+                    cmd.env("APP_PORT", &port_str);
+                }
+            }
+            for (k, v) in service_port_env_vars(ctx, spec, None) {
+                if !ctx.scoped_env.contains_key(&k) {
+                    cmd.env(k, v);
+                }
+            }
+            if let Ok(raw) = fs::read_to_string(&compose_path) {
+                for var in extract_required_compose_vars(&raw) {
+                    if !ctx.scoped_env.contains_key(&var) {
+                        cmd.env(&var, "__wpmmcc_logs__");
+                    }
+                }
+            }
+            let log_dest = ctx
+                .project_root
+                .join(".wpmmcc-dev/logs")
+                .join(format!("{}.log", spec.id));
+            return match cmd.output() {
+                Ok(out) => {
+                    let combined = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    compress_build_log(&combined, Some(&log_dest))
+                }
+                Err(e) => compress_build_log(&format!("获取容器日志失败: {e}"), Some(&log_dest)),
+            };
+        }
         read_service_logs(&ctx.project_root, sid)
     }
 
     /// Stop all background processes held by this orchestrator instance.
     pub async fn stop_all(&self) {
         self.pm.stop_all().await;
+    }
+}
+
+fn infer_prepare_command(ctx: &EnvContext, spec: &ServiceSpec) -> Result<Option<String>, EnvError> {
+    if let Some(explicit) = spec.prepare_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(interpolate_service_placeholders(explicit, ctx, spec)));
+    }
+    let workdir = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)?;
+    let is_windows = cfg!(target_os = "windows");
+    let cmd = match spec.provider.as_str() {
+        "uv" | "pixi" | "conda" => {
+            let uv = detect_binary("uv", ctx);
+            if !uv.available {
+                None
+            } else {
+                let uv_bin = quote_executable_for_shell(Path::new(&uv.detail), is_windows);
+                if workdir.join("pyproject.toml").is_file() {
+                    Some(format!("{uv_bin} sync"))
+                } else if workdir.join("requirements.txt").is_file() {
+                    Some(format!("{uv_bin} pip install -r requirements.txt"))
+                } else {
+                    None
+                }
+            }
+        }
+        "mise" | "local-process" => {
+            if !workdir.join("package.json").is_file() {
+                None
+            } else {
+                let pnpm = detect_binary("pnpm", ctx);
+                if pnpm.available {
+                    let pnpm_bin = quote_executable_for_shell(Path::new(&pnpm.detail), is_windows);
+                    Some(format!("{pnpm_bin} install"))
+                } else {
+                    let npm = detect_binary("npm", ctx);
+                    if npm.available {
+                        let npm_bin = quote_executable_for_shell(Path::new(&npm.detail), is_windows);
+                        Some(format!("{npm_bin} install"))
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+        "flutter" | "fvm" => {
+            let fl = detect_binary("flutter", ctx);
+            if workdir.join("pubspec.yaml").is_file() && fl.available {
+                let fl_bin = quote_executable_for_shell(Path::new(&fl.detail), is_windows);
+                Some(format!("{fl_bin} pub get"))
+            } else {
+                None
+            }
+        }
+        "platformio" | "pio" | "embedded-hw" => {
+            let pio = detect_binary("pio", ctx);
+            if workdir.join("platformio.ini").is_file() && pio.available {
+                let pio_bin = quote_executable_for_shell(Path::new(&pio.detail), is_windows);
+                Some(format!("{pio_bin} pkg install"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    Ok(cmd)
+}
+
+fn resolve_compose_engine(ctx: &EnvContext) -> Option<(&'static str, PathBuf)> {
+    let podman = detect_binary("podman", ctx);
+    if podman.available {
+        return Some(("podman", PathBuf::from(podman.detail)));
+    }
+    let docker = detect_binary("docker", ctx);
+    if docker.available {
+        return Some(("docker", PathBuf::from(docker.detail)));
+    }
+    None
+}
+
+fn parse_compose_ps_json(raw: &str) -> Result<Vec<serde_json::Value>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    let mut parse_err: Option<String> = None;
+    for item in serde_json::Deserializer::from_str(trimmed).into_iter::<serde_json::Value>() {
+        match item {
+            Ok(serde_json::Value::Array(arr)) => entries.extend(arr),
+            Ok(val @ serde_json::Value::Object(_)) => entries.push(val),
+            Ok(_) => {}
+            Err(e) => {
+                parse_err = Some(format!("解析 compose ps JSON 失败: {e}"));
+                break;
+            }
+        }
+    }
+    if parse_err.is_none() {
+        return Ok(entries);
+    }
+
+    // Fallback: scan line-by-line for JSON objects/arrays in case non-JSON lines appeared.
+    let mut fallback_entries = Vec::new();
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if !l.starts_with('{') && !l.starts_with('[') {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(l) {
+            match val {
+                serde_json::Value::Array(arr) => fallback_entries.extend(arr),
+                obj @ serde_json::Value::Object(_) => fallback_entries.push(obj),
+                _ => {}
+            }
+        }
+    }
+    if !fallback_entries.is_empty() {
+        Ok(fallback_entries)
+    } else {
+        Err(parse_err.unwrap_or_else(|| "无法解析 compose ps 输出".to_string()))
+    }
+}
+
+fn json_field_ci<'a>(val: &'a serde_json::Value, key: &str) -> &'a str {
+    val.as_object()
+        .and_then(|map| {
+            map.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .and_then(|(_, v)| v.as_str())
+        })
+        .unwrap_or("")
+        .trim()
+}
+
+async fn compose_service_health(
+    provider: &str,
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+) -> ServiceHealth {
+    let port = effective_service_port(ctx, spec);
+    let Some(compose_rel) = spec
+        .compose_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return check_service_health(provider, ctx, spec).await;
+    };
+
+    let workdir = match resolve_workdir_in_project(&ctx.project_root, &spec.workdir) {
+        Ok(w) => w,
+        Err(e) => {
+            return ServiceHealth {
+                service_id: spec.id.clone(),
+                provider: provider.to_string(),
+                healthy: false,
+                detail: e.to_string(),
+                port,
+            };
+        }
+    };
+    let canonical_root = match fs::canonicalize(&ctx.project_root) {
+        Ok(r) => r,
+        Err(e) => {
+            return ServiceHealth {
+                service_id: spec.id.clone(),
+                provider: provider.to_string(),
+                healthy: false,
+                detail: format!("无法解析项目根目录: {e}"),
+                port,
+            };
+        }
+    };
+    let compose_path = match fs::canonicalize(workdir.join(compose_rel)) {
+        Ok(p) if p.starts_with(&canonical_root) => p,
+        _ => {
+            return ServiceHealth {
+                service_id: spec.id.clone(),
+                provider: provider.to_string(),
+                healthy: false,
+                detail: format!("Compose 文件不存在或越出沙箱: {compose_rel}"),
+                port,
+            };
+        }
+    };
+
+    let Some((engine_name, bin_path)) = resolve_compose_engine(ctx) else {
+        return ServiceHealth {
+            service_id: spec.id.clone(),
+            provider: provider.to_string(),
+            healthy: false,
+            detail: "未检测到 podman 或 docker CLI".to_string(),
+            port,
+        };
+    };
+
+    let mut cmd = tokio::process::Command::new(&bin_path);
+    let project_slug = format!("wpmmcc-{}", ctx.project_id);
+    cmd.arg("compose")
+        .arg("-f")
+        .arg(&compose_path)
+        .arg("-p")
+        .arg(&project_slug)
+        .args(["ps", "--format", "json"])
+        .current_dir(&workdir);
+    for (k, v) in &ctx.scoped_env {
+        cmd.env(k, v);
+    }
+    if let Some(p) = port {
+        let port_str = p.to_string();
+        if !ctx.scoped_env.contains_key("PORT") {
+            cmd.env("PORT", &port_str);
+        }
+        if !ctx.scoped_env.contains_key("APP_PORT") {
+            cmd.env("APP_PORT", &port_str);
+        }
+    }
+    for (k, v) in service_port_env_vars(ctx, spec, port) {
+        if !ctx.scoped_env.contains_key(&k) {
+            cmd.env(k, v);
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(&compose_path) {
+        for var in extract_required_compose_vars(&raw) {
+            if !ctx.scoped_env.contains_key(&var) {
+                cmd.env(&var, "__wpmmcc_ps__");
+            }
+        }
+    }
+
+    let out = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            return ServiceHealth {
+                service_id: spec.id.clone(),
+                provider: provider.to_string(),
+                healthy: false,
+                detail: format!("执行 {engine_name} compose ps 失败: {e}"),
+                port,
+            };
+        }
+        Err(_) => {
+            return ServiceHealth {
+                service_id: spec.id.clone(),
+                provider: provider.to_string(),
+                healthy: false,
+                detail: format!("{engine_name} compose ps 超时 (10s)"),
+                port,
+            };
+        }
+    };
+
+    if !out.status.success() {
+        let err_raw = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let log = compress_build_log(&err_raw, None);
+        return ServiceHealth {
+            service_id: spec.id.clone(),
+            provider: provider.to_string(),
+            healthy: false,
+            detail: format!("{engine_name} compose ps 失败: {}", log.excerpt.trim()),
+            port,
+        };
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let entries = match parse_compose_ps_json(&stdout) {
+        Ok(list) => list,
+        Err(msg) => {
+            return ServiceHealth {
+                service_id: spec.id.clone(),
+                provider: provider.to_string(),
+                healthy: false,
+                detail: msg,
+                port,
+            };
+        }
+    };
+
+    if entries.is_empty() {
+        return ServiceHealth {
+            service_id: spec.id.clone(),
+            provider: provider.to_string(),
+            healthy: false,
+            detail: "容器未启动".to_string(),
+            port,
+        };
+    }
+
+    let mut running_count = 0usize;
+    let mut non_running_summaries = Vec::new();
+    let mut unhealthy_detail: Option<String> = None;
+    let mut starting_detail: Option<String> = None;
+
+    for entry in &entries {
+        let name = {
+            let svc = json_field_ci(entry, "Service");
+            if !svc.is_empty() {
+                svc
+            } else {
+                let n = json_field_ci(entry, "Name");
+                if !n.is_empty() { n } else { &spec.id }
+            }
+        };
+        let state = json_field_ci(entry, "State").to_ascii_lowercase();
+        let status = json_field_ci(entry, "Status");
+        let status_lower = status.to_ascii_lowercase();
+        let mut health = json_field_ci(entry, "Health").to_ascii_lowercase();
+        if health.is_empty() {
+            if status_lower.contains("unhealthy") {
+                health = "unhealthy".to_string();
+            } else if status_lower.contains("health: starting") || status_lower.contains("(starting)") {
+                health = "starting".to_string();
+            } else if status_lower.contains("(healthy)") {
+                health = "healthy".to_string();
+            }
+        }
+
+        if state != "running" {
+            let desc = if !status.is_empty() {
+                format!("{name}: {status}")
+            } else if !state.is_empty() {
+                format!("{name}: {state}")
+            } else {
+                format!("{name}: not running")
+            };
+            non_running_summaries.push(desc);
+            continue;
+        }
+
+        running_count += 1;
+        if health == "unhealthy" {
+            unhealthy_detail = Some(format!("容器健康检查未通过 (unhealthy): {name}"));
+        } else if health == "starting" {
+            starting_detail = Some(format!("容器启动自检中 (starting): {name}"));
+        }
+    }
+
+    if running_count == 0 {
+        let detail = if non_running_summaries.is_empty() {
+            "容器未启动".to_string()
+        } else {
+            format!("容器未启动 ({})", non_running_summaries.join("; "))
+        };
+        return ServiceHealth {
+            service_id: spec.id.clone(),
+            provider: provider.to_string(),
+            healthy: false,
+            detail,
+            port,
+        };
+    }
+
+    if !non_running_summaries.is_empty() {
+        return ServiceHealth {
+            service_id: spec.id.clone(),
+            provider: provider.to_string(),
+            healthy: false,
+            detail: format!("容器状态异常 ({})", non_running_summaries.join("; ")),
+            port,
+        };
+    }
+
+    if let Some(detail) = unhealthy_detail {
+        return ServiceHealth {
+            service_id: spec.id.clone(),
+            provider: provider.to_string(),
+            healthy: false,
+            detail,
+            port,
+        };
+    }
+
+    if let Some(detail) = starting_detail {
+        return ServiceHealth {
+            service_id: spec.id.clone(),
+            provider: provider.to_string(),
+            healthy: false,
+            detail,
+            port,
+        };
+    }
+
+    if let Some(url) = spec
+        .health_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let resolved_url = interpolate_service_placeholders(url, ctx, spec);
+        let (healthy, detail) = probe_http_health(&resolved_url, 2500).await;
+        return ServiceHealth {
+            service_id: spec.id.clone(),
+            provider: provider.to_string(),
+            healthy,
+            detail,
+            port,
+        };
+    }
+
+    ServiceHealth {
+        service_id: spec.id.clone(),
+        provider: provider.to_string(),
+        healthy: true,
+        detail: "OCI 容器运行健康".to_string(),
+        port,
     }
 }
 
@@ -740,22 +1393,14 @@ async fn run_compose_subcommand(
         return Err(EnvError::Recipe("Compose 文件越出项目沙箱范围".to_string()));
     }
 
-    let engine = if detect_binary("podman", ctx).available {
-        Some("podman")
-    } else if detect_binary("docker", ctx).available {
-        Some("docker")
-    } else {
-        None
-    };
-
-    let Some(bin) = engine else {
+    let Some((engine_name, bin_path)) = resolve_compose_engine(ctx) else {
         return Ok(format!(
             "OCI Compose `{}` 配置已就绪，但本机尚未检测到 podman 或 docker CLI",
             spec.id
         ));
     };
 
-    let mut cmd = tokio::process::Command::new(bin);
+    let mut cmd = tokio::process::Command::new(&bin_path);
     let project_slug = format!("wpmmcc-{}", ctx.project_id);
     cmd.arg("compose")
         .arg("-f")
@@ -771,10 +1416,35 @@ async fn run_compose_subcommand(
     for (k, v) in &ctx.scoped_env {
         cmd.env(k, v);
     }
+    let port = effective_service_port(ctx, spec);
+    if let Some(p) = port {
+        let port_str = p.to_string();
+        if !ctx.scoped_env.contains_key("PORT") {
+            cmd.env("PORT", &port_str);
+        }
+        if !ctx.scoped_env.contains_key("APP_PORT") {
+            cmd.env("APP_PORT", &port_str);
+        }
+    }
+    for (k, v) in service_port_env_vars(ctx, spec, port) {
+        if !ctx.scoped_env.contains_key(&k) {
+            cmd.env(k, v);
+        }
+    }
+    if !up
+        && let Ok(raw) = fs::read_to_string(&compose_path)
+    {
+        for var in extract_required_compose_vars(&raw) {
+            if !ctx.scoped_env.contains_key(&var) {
+                cmd.env(&var, "__wpmmcc_down__");
+            }
+        }
+    }
 
-    let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+    let timeout_secs = if up { 240 } else { 60 };
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
-        .map_err(|_| EnvError::Exec("Compose 命令超时 (60s)".to_string()))??;
+        .map_err(|_| EnvError::Exec(format!("Compose 命令超时 ({timeout_secs}s)")))??;
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -790,9 +1460,83 @@ async fn run_compose_subcommand(
         ))
     } else {
         Err(EnvError::Exec(format!(
-            "{bin} compose 执行失败: {}",
+            "{engine_name} compose 执行失败: {}",
             log.excerpt.trim()
         )))
+    }
+}
+
+/// PID-verified health check for managed local process services.
+/// Always verifies the service's own managed PID is alive FIRST before probing `health_url`,
+/// preventing false positives when an unrelated process happens to listen on the same port.
+pub async fn check_service_health(
+    provider: &str,
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+) -> ServiceHealth {
+    let port = effective_service_port(ctx, spec);
+    let has_start_cmd = spec
+        .start_cmd
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_health_url = spec
+        .health_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let pid_rec = read_pid_record(&ctx.project_root, &spec.id);
+    let requires_pid = has_start_cmd || has_health_url || provider == "caddy" || pid_rec.is_some();
+
+    if requires_pid {
+        let Some(rec) = pid_rec else {
+            return ServiceHealth {
+                service_id: spec.id.clone(),
+                provider: provider.to_string(),
+                healthy: false,
+                detail: "受管服务进程未启动".to_string(),
+                port,
+            };
+        };
+        if !is_pid_alive(rec.pid) {
+            return ServiceHealth {
+                service_id: spec.id.clone(),
+                provider: provider.to_string(),
+                healthy: false,
+                detail: format!("受管服务进程已退出 (PID {})", rec.pid),
+                port: rec.port.or(port),
+            };
+        }
+        let effective_port = rec.port.or(port);
+        if let Some(url) = spec
+            .health_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let resolved_url = interpolate_service_placeholders(url, ctx, spec);
+            let (healthy, detail) = probe_http_health(&resolved_url, 2500).await;
+            return ServiceHealth {
+                service_id: spec.id.clone(),
+                provider: provider.to_string(),
+                healthy,
+                detail,
+                port: effective_port,
+            };
+        }
+        return ServiceHealth {
+            service_id: spec.id.clone(),
+            provider: provider.to_string(),
+            healthy: true,
+            detail: format!("受管进程运行中 (PID {})", rec.pid),
+            port: effective_port,
+        };
+    }
+
+    ServiceHealth {
+        service_id: spec.id.clone(),
+        provider: provider.to_string(),
+        healthy: true,
+        detail: "配方就绪（未配置常驻进程或 HTTP 探针）".to_string(),
+        port,
     }
 }
 
@@ -801,57 +1545,16 @@ pub(crate) async fn http_or_ready_health(
     ctx: &EnvContext,
     spec: &ServiceSpec,
 ) -> ServiceHealth {
-    let port = spec
-        .port
-        .or_else(|| ctx.allocated_ports.get(&spec.id).copied());
-    if let Some(url) = &spec.health_url {
-        let (healthy, detail) = probe_http_health(url, 1200).await;
-        ServiceHealth {
-            service_id: spec.id.clone(),
-            provider: provider.to_string(),
-            healthy,
-            detail,
-            port,
-        }
-    } else if let Some(pid_rec) = read_pid_record(&ctx.project_root, &spec.id) {
-        ServiceHealth {
-            service_id: spec.id.clone(),
-            provider: provider.to_string(),
-            healthy: true,
-            detail: format!("受管进程运行中 (PID {})", pid_rec.pid),
-            port: pid_rec.port.or(port),
-        }
-    } else {
-        ServiceHealth {
-            service_id: spec.id.clone(),
-            provider: provider.to_string(),
-            healthy: true,
-            detail: "配方就绪（未配置 HTTP 探针）".to_string(),
-            port,
-        }
-    }
+    check_service_health(provider, ctx, spec).await
 }
 
 pub(crate) fn detect_binary(bin: &str, ctx: &EnvContext) -> ProviderStatus {
-    let path_str = ctx
-        .scoped_env
-        .get("PATH")
-        .cloned()
-        .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_default();
-
-    for dir in std::env::split_paths(&path_str) {
-        #[cfg(target_os = "windows")]
-        let candidate = dir.join(format!("{bin}.exe"));
-        #[cfg(not(target_os = "windows"))]
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return ProviderStatus {
-                provider_id: bin.to_string(),
-                available: true,
-                detail: candidate.to_string_lossy().to_string(),
-            };
-        }
+    if let Some(candidate) = detect_binary_in_path(bin, &ctx.scoped_env) {
+        return ProviderStatus {
+            provider_id: bin.to_string(),
+            available: true,
+            detail: candidate.to_string_lossy().to_string(),
+        };
     }
 
     ProviderStatus {
@@ -867,10 +1570,29 @@ pub(crate) async fn run_shell_in_service(
     command: &str,
 ) -> Result<ExecResult, EnvError> {
     let workdir = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)?;
-    let mut cmd = shell_command(command);
+    let mut effective_env = ctx.scoped_env.clone();
+    if !effective_env.contains_key("UV_PYTHON_INSTALL_DIR")
+        && let Some(rt_dir) = effective_env.get("WPMMCC_RUNTIMES_DIR").cloned()
+    {
+        effective_env.insert(
+            "UV_PYTHON_INSTALL_DIR".to_string(),
+            Path::new(&rt_dir)
+                .join("uv-python")
+                .to_string_lossy()
+                .to_string(),
+        );
+    }
+    for (k, v) in service_port_env_vars(ctx, spec, None) {
+        effective_env.entry(k).or_insert(v);
+    }
+
+    let interpolated = interpolate_service_placeholders(command, ctx, spec);
+    let effective_cmd =
+        rewrite_command_for_managed_runtimes(&interpolated, &effective_env, &spec.runtimes);
+    let mut cmd = shell_command(&effective_cmd);
 
     cmd.current_dir(&workdir);
-    for (k, v) in &ctx.scoped_env {
+    for (k, v) in &effective_env {
         cmd.env(k, v);
     }
 
@@ -987,12 +1709,14 @@ provider = "podman-compose"
             label: "Ollama".into(),
             provider: "ollama".into(),
             workdir: ".".into(),
+            prepare_cmd: None,
             start_cmd: None,
             health_url: None,
             compose_file: None,
             models: vec![],
             optional: true,
             port: None,
+            runtimes: BTreeMap::new(),
         };
         let health = provider.health(&ctx, &spec).await;
         assert!(health.healthy);
@@ -1042,12 +1766,14 @@ provider = "podman-compose"
             label: "Managed API".into(),
             provider: "mise".into(),
             workdir: ".".into(),
+            prepare_cmd: None,
             start_cmd: Some(start_cmd.to_string()),
             health_url: None,
             compose_file: None,
             models: vec![],
             optional: false,
             port: None,
+            runtimes: BTreeMap::new(),
         };
         let recipe = WorkspaceRecipe {
             schema_version: "1.0".into(),
@@ -1123,6 +1849,7 @@ provider = "podman-compose"
             label: "Caddy Edge".into(),
             provider: "caddy".into(),
             workdir: ".".into(),
+            prepare_cmd: None,
             start_cmd: if cfg!(target_os = "windows") {
                 Some("ping -n 10 127.0.0.1 >nul".into())
             } else {
@@ -1133,6 +1860,7 @@ provider = "podman-compose"
             models: vec![],
             optional: false,
             port: None,
+            runtimes: BTreeMap::new(),
         };
         let ctx = EnvContext {
             project_id: "proj_caddy".into(),
@@ -1202,18 +1930,751 @@ provider = "podman-compose"
             label: "Ollama".into(),
             provider: "ollama".into(),
             workdir: ".".into(),
+            prepare_cmd: None,
             start_cmd: None,
             health_url: None,
             compose_file: None,
             models: vec!["llama3.2:3b".into(), "qwen2.5-coder:7b".into()],
             optional: false,
             port: None,
+            runtimes: BTreeMap::new(),
         };
 
         let msg = provider.up(&ctx, &spec).await.unwrap();
         assert!(msg.contains("qwen2.5-coder:7b"));
         let pulled = pulled_models.lock().unwrap().clone();
         assert_eq!(pulled, vec!["qwen2.5-coder:7b".to_string()]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn prepare_service_executes_explicit_prepare_cmd_and_skips_cleanly_when_empty() {
+        let dir = temp_dir("prepare");
+        fs::write(
+            dir.join("workspace.toml"),
+            r#"schema_version = "1.0"
+profile = "web"
+
+[[services]]
+id = "web"
+label = "Web"
+provider = "mise"
+workdir = "."
+prepare_cmd = "echo deps-installed"
+"#,
+        )
+        .unwrap();
+        let recipe = load_workspace_recipe(&dir).unwrap();
+        let ctx = EnvContext {
+            project_id: "proj_prep".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: BTreeMap::new(),
+        };
+        let orch = EnvOrchestrator::default();
+        let res = orch.prepare_service(&ctx, &recipe, Some("web")).await.unwrap();
+        assert!(res["message"].as_str().unwrap().contains("依赖预装完成"));
+        assert_eq!(res["results"][0]["prepared"], true);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn http_or_ready_health_substitutes_dynamic_port_placeholder() {
+        let app = Router::new().route("/health", get(|| async { "{\"ok\":true}" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = u32::from(listener.local_addr().unwrap().port());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = temp_dir("dyn-port");
+        let mut allocated_ports = BTreeMap::new();
+        allocated_ports.insert("theme-dev".to_string(), port);
+        let ctx = EnvContext {
+            project_id: "proj_dyn".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports,
+        };
+        let spec_allocated = ServiceSpec {
+            id: "theme-dev".into(),
+            label: "Theme Dev".into(),
+            provider: "mise".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: Some("http://127.0.0.1:{{port}}/health".into()),
+            compose_file: None,
+            models: vec![],
+            optional: false,
+            port: None,
+            runtimes: BTreeMap::new(),
+        };
+
+        // Without a live PID record, managed local service MUST report unhealthy even if port responds!
+        let h_no_pid = http_or_ready_health("mise", &ctx, &spec_allocated).await;
+        assert!(!h_no_pid.healthy, "must not report healthy without own PID: {:?}", h_no_pid);
+
+        // Write a live PID record (current test process PID) -> now probes dynamic {{port}}!
+        let pids_dir = dir.join(".wpmmcc-dev/pids");
+        fs::create_dir_all(&pids_dir).unwrap();
+        let rec = process_mgr::ManagedProcessRecord {
+            service_id: "theme-dev".into(),
+            pid: std::process::id(),
+            port: Some(port),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            log_path: String::new(),
+        };
+        fs::write(
+            pids_dir.join("theme-dev.json"),
+            serde_json::to_string(&rec).unwrap(),
+        )
+        .unwrap();
+
+        let h1 = http_or_ready_health("mise", &ctx, &spec_allocated).await;
+        assert!(h1.healthy, "expected healthy via allocated_ports: {:?}", h1);
+        assert_eq!(h1.port, Some(port));
+        assert_eq!(h1.detail, "HTTP 200");
+
+        let mut spec_explicit = spec_allocated;
+        spec_explicit.id = "other".into();
+        spec_explicit.port = Some(port);
+        let rec2 = process_mgr::ManagedProcessRecord {
+            service_id: "other".into(),
+            pid: std::process::id(),
+            port: Some(port),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            log_path: String::new(),
+        };
+        fs::write(
+            pids_dir.join("other.json"),
+            serde_json::to_string(&rec2).unwrap(),
+        )
+        .unwrap();
+        let h2 = http_or_ready_health("mise", &ctx, &spec_explicit).await;
+        assert!(h2.healthy, "expected healthy via spec.port: {:?}", h2);
+        assert_eq!(h2.port, Some(port));
+
+        srv.abort();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn extract_required_compose_vars_deduplicates_and_ignores_defaults() {
+        let compose = r#"
+services:
+  wp:
+    environment:
+      WORDPRESS_DB_NAME: ${WORDPRESS_DB_NAME:-wpmmcc_wp}
+      WORDPRESS_DB_PASSWORD: ${WP_DB_PASS:?configure WP_DB_PASS in OS Keyring}
+  db:
+    environment:
+      MARIADB_PASSWORD: ${WP_DB_PASS:?configure WP_DB_PASS in OS Keyring}
+      MARIADB_ROOT_PASSWORD: ${WP_DB_ROOT_PASS:?configure WP_DB_ROOT_PASS in OS Keyring}
+      OPTIONAL_VAR: ${OPT_VAR:-fallback}
+"#;
+        let vars = extract_required_compose_vars(compose);
+        assert_eq!(vars, vec!["WP_DB_PASS".to_string(), "WP_DB_ROOT_PASS".to_string()]);
+    }
+
+    #[test]
+    fn parse_compose_ps_json_handles_array_ndjson_and_empty() {
+        assert!(parse_compose_ps_json("").unwrap().is_empty());
+        assert!(parse_compose_ps_json("   \n  ").unwrap().is_empty());
+        assert!(parse_compose_ps_json("[]").unwrap().is_empty());
+
+        let arr = parse_compose_ps_json(
+            r#"[{"Service":"db","State":"running","Health":"healthy","Status":"Up 10s (healthy)"}]"#,
+        )
+        .unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(json_field_ci(&arr[0], "state"), "running");
+
+        let ndjson = parse_compose_ps_json(
+            "{\"Service\":\"db\",\"State\":\"running\",\"Health\":\"healthy\"}\n{\"Service\":\"web\",\"State\":\"running\",\"Health\":\"starting\"}\n",
+        )
+        .unwrap();
+        assert_eq!(ndjson.len(), 2);
+        assert_eq!(json_field_ci(&ndjson[1], "Health"), "starting");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn podman_compose_up_down_health_and_logs_integration_with_mock_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("compose-mock");
+        fs::create_dir_all(dir.join("deploy")).unwrap();
+        fs::write(
+            dir.join("deploy/docker-compose.yml"),
+            r#"services:
+  db:
+    image: docker.io/library/postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: ${PG_PASS:?missing PG_PASS}
+    ports:
+      - "${APP_PORT:-18332}:5432"
+"#,
+        )
+        .unwrap();
+
+        let fake_bin = dir.join("fakebin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let state_file = dir.join("mock_ps_state.json");
+        let env_capture = dir.join("mock_env.log");
+
+        let podman_script = format!(
+            r#"#!/bin/sh
+echo "ARGS=$* PORT=$PORT APP_PORT=$APP_PORT PG_PASS=$PG_PASS" >> "{}"
+for arg in "$@"; do
+  if [ "$arg" = "ps" ]; then
+    cat "{}" 2>/dev/null || true
+    exit 0
+  fi
+  if [ "$arg" = "logs" ]; then
+    echo "db-1 | ready with PG_PASS=$PG_PASS token=sk-secretlog1234567890"
+    exit 0
+  fi
+done
+echo "compose-ok"
+"#,
+            env_capture.display(),
+            state_file.display()
+        );
+        let podman_bin = fake_bin.join("podman");
+        fs::write(&podman_bin, podman_script).unwrap();
+        fs::set_permissions(&podman_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut path_entries = vec![fake_bin.clone()];
+        if let Some(sys_path) = std::env::var_os("PATH") {
+            path_entries.extend(std::env::split_paths(&sys_path));
+        }
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert(
+            "PATH".to_string(),
+            std::env::join_paths(path_entries)
+                .unwrap()
+                .to_string_lossy()
+                .to_string(),
+        );
+
+        let spec = ServiceSpec {
+            id: "db".into(),
+            label: "Postgres".into(),
+            provider: "podman-compose".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: Some("deploy/docker-compose.yml".into()),
+            models: vec![],
+            optional: true,
+            port: Some(18332),
+            runtimes: BTreeMap::new(),
+        };
+        let recipe = WorkspaceRecipe {
+            schema_version: "1.0".into(),
+            profile: ProjectProfile::Monorepo,
+            services: vec![spec.clone()],
+        };
+        let ctx = EnvContext {
+            project_id: "proj_compose".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports: BTreeMap::new(),
+        };
+
+        let orch = EnvOrchestrator::default();
+        let prov = orch.resolve("podman-compose");
+
+        // 1. Empty ps output => unhealthy ("容器未启动")
+        fs::write(&state_file, "").unwrap();
+        let h_empty = prov.health(&ctx, &spec).await;
+        assert!(!h_empty.healthy);
+        assert!(h_empty.detail.contains("容器未启动"));
+
+        // 2. Starting healthcheck => unhealthy
+        fs::write(
+            &state_file,
+            r#"{"Service":"db","State":"running","Health":"starting","Status":"Up 2s (health: starting)"}"#,
+        )
+        .unwrap();
+        let h_start = prov.health(&ctx, &spec).await;
+        assert!(!h_start.healthy);
+        assert!(h_start.detail.contains("starting"));
+
+        // 3. Unhealthy container => unhealthy
+        fs::write(
+            &state_file,
+            r#"[{"Service":"db","State":"running","Health":"unhealthy","Status":"Up 8s (unhealthy)"}]"#,
+        )
+        .unwrap();
+        let h_bad = prov.health(&ctx, &spec).await;
+        assert!(!h_bad.healthy);
+        assert!(h_bad.detail.contains("unhealthy"));
+
+        // 4. Exited container => unhealthy
+        fs::write(
+            &state_file,
+            r#"{"Service":"db","State":"exited","Health":"","Status":"Exited (1) 2 seconds ago"}"#,
+        )
+        .unwrap();
+        let h_exit = prov.health(&ctx, &spec).await;
+        assert!(!h_exit.healthy);
+
+        // 5. Running + healthy (no health_url) => healthy
+        fs::write(
+            &state_file,
+            "{\"Service\":\"db\",\"State\":\"running\",\"Health\":\"healthy\",\"Status\":\"Up 15s (healthy)\"}\n",
+        )
+        .unwrap();
+        let h_ok = prov.health(&ctx, &spec).await;
+        assert!(h_ok.healthy, "expected healthy: {:?}", h_ok);
+        assert_eq!(h_ok.detail, "OCI 容器运行健康");
+        assert_eq!(h_ok.port, Some(18332));
+
+        // 6. Running + health_url => verifies HTTP endpoint too!
+        let app = Router::new().route("/healthz", get(|| async { "ok" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = u32::from(listener.local_addr().unwrap().port());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut spec_http = spec.clone();
+        spec_http.port = Some(http_port);
+        spec_http.health_url = Some("http://127.0.0.1:{{port}}/healthz".into());
+        let h_http = prov.health(&ctx, &spec_http).await;
+        assert!(h_http.healthy, "expected HTTP healthy: {:?}", h_http);
+        assert_eq!(h_http.detail, "HTTP 200");
+        srv.abort();
+
+        // 7. Logs uses compose logs, injects dummy PG_PASS, redacts secrets, and writes .wpmmcc-dev/logs/db.log
+        let logs = orch.logs(&ctx, &recipe, Some("db"));
+        assert!(logs.excerpt.contains("PG_PASS=__wpmmcc_logs__"));
+        assert!(!logs.excerpt.contains("sk-secretlog1234567890"));
+        assert!(logs.excerpt.contains("***REDACTED***"));
+        assert!(dir.join(".wpmmcc-dev/logs/db.log").is_file());
+
+        // 8. Down injects PORT, APP_PORT, and dummy __wpmmcc_down__
+        let down_msg = prov.down(&ctx, &spec).await.unwrap();
+        assert!(down_msg.contains("down"));
+        let captured = fs::read_to_string(&env_capture).unwrap();
+        assert!(captured.contains("PORT=18332 APP_PORT=18332 PG_PASS=__wpmmcc_down__"));
+        assert!(captured.contains("PORT=18332 APP_PORT=18332 PG_PASS=__wpmmcc_ps__"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn allocated_ports_override_fixed_spec_port_across_two_contexts_without_collision() {
+        let dir_a = temp_dir("port-iso-a");
+        let dir_b = temp_dir("port-iso-b");
+
+        let spec = ServiceSpec {
+            id: "app".into(),
+            label: "Web App".into(),
+            provider: "mise".into(),
+            workdir: ".".into(),
+            prepare_cmd: Some("echo prep={{port}} api={{port:api}}".into()),
+            start_cmd: Some(if cfg!(target_os = "windows") {
+                "echo started={{port}} env=%PORT% wpmmcc=%WPMMCC_PORT_APP% & ping -n 5 127.0.0.1 >nul".into()
+            } else {
+                "echo \"started={{port}} env=$PORT wpmmcc=$WPMMCC_PORT_APP other={{port:api}}\"; sleep 5".into()
+            }),
+            health_url: Some("http://127.0.0.1:{{port}}/health".into()),
+            compose_file: None,
+            models: vec![],
+            optional: false,
+            port: Some(8080),
+            runtimes: BTreeMap::new(),
+        };
+
+        let mut ports_a = BTreeMap::new();
+        ports_a.insert("app".to_string(), 18201);
+        ports_a.insert("api".to_string(), 18211);
+        let ctx_a = EnvContext {
+            project_id: "proj_a".into(),
+            project_root: dir_a.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: ports_a,
+        };
+
+        let mut ports_b = BTreeMap::new();
+        ports_b.insert("app".to_string(), 18202);
+        ports_b.insert("api".to_string(), 18212);
+        let ctx_b = EnvContext {
+            project_id: "proj_b".into(),
+            project_root: dir_b.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: ports_b,
+        };
+
+        assert_eq!(effective_service_port(&ctx_a, &spec), Some(18201));
+        assert_eq!(effective_service_port(&ctx_b, &spec), Some(18202));
+        assert_eq!(
+            interpolate_service_placeholders(spec.health_url.as_deref().unwrap(), &ctx_a, &spec),
+            "http://127.0.0.1:18201/health"
+        );
+        assert_eq!(
+            interpolate_service_placeholders(spec.health_url.as_deref().unwrap(), &ctx_b, &spec),
+            "http://127.0.0.1:18202/health"
+        );
+        assert_eq!(
+            infer_prepare_command(&ctx_a, &spec).unwrap().as_deref(),
+            Some("echo prep=18201 api=18211")
+        );
+
+        let orch = EnvOrchestrator::default();
+        let prov = orch.resolve("mise");
+        let up_a = prov.up(&ctx_a, &spec).await.unwrap();
+        let up_b = prov.up(&ctx_b, &spec).await.unwrap();
+        assert!(up_a.contains("PORT 18201"), "up_a={up_a}");
+        assert!(up_b.contains("PORT 18202"), "up_b={up_b}");
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let log_a = read_service_logs(&dir_a, "app");
+        let log_b = read_service_logs(&dir_b, "app");
+        assert!(log_a.excerpt.contains("started=18201"), "log_a={}", log_a.excerpt);
+        assert!(log_a.excerpt.contains("wpmmcc=18201"), "log_a={}", log_a.excerpt);
+        assert!(log_b.excerpt.contains("started=18202"), "log_b={}", log_b.excerpt);
+        assert!(log_b.excerpt.contains("wpmmcc=18202"), "log_b={}", log_b.excerpt);
+
+        let _ = prov.down(&ctx_a, &spec).await;
+        let _ = prov.down(&ctx_b, &spec).await;
+        let _ = fs::remove_dir_all(dir_a);
+        let _ = fs::remove_dir_all(dir_b);
+    }
+
+    #[tokio::test]
+    async fn stopping_service_pid_flips_health_false_even_when_other_server_listens_on_spec_port() {
+        // Start an unrelated Axum server on an ephemeral port to simulate another process occupying spec.port.
+        let app = Router::new().route("/health", get(|| async { "unrelated-server-ok" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_port = u32::from(listener.local_addr().unwrap().port());
+        let unrelated_srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = temp_dir("pid-health");
+        let start_cmd = if cfg!(target_os = "windows") {
+            "ping -n 15 127.0.0.1 >nul"
+        } else {
+            "sleep 15"
+        };
+        let spec = ServiceSpec {
+            id: "svc-a".into(),
+            label: "Service A".into(),
+            provider: "mise".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: Some(start_cmd.into()),
+            health_url: Some("http://127.0.0.1:{{port}}/health".into()),
+            compose_file: None,
+            models: vec![],
+            optional: false,
+            port: Some(occupied_port),
+            runtimes: BTreeMap::new(),
+        };
+        let ctx = EnvContext {
+            project_id: "proj_pid".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: BTreeMap::new(),
+        };
+
+        let orch = EnvOrchestrator::default();
+        let prov = orch.resolve("mise");
+
+        // Before `up`, even though unrelated server answers 200 on occupied_port, health MUST be false!
+        let h_before = prov.health(&ctx, &spec).await;
+        assert!(!h_before.healthy, "expected false before up: {:?}", h_before);
+
+        // Start service A -> PID is alive and HTTP responds -> healthy: true
+        prov.up(&ctx, &spec).await.unwrap();
+        let h_running = prov.health(&ctx, &spec).await;
+        assert!(h_running.healthy, "expected true while PID alive: {:?}", h_running);
+
+        // Stop service A -> PID removed -> health MUST immediately flip to false even though unrelated server still listens!
+        prov.down(&ctx, &spec).await.unwrap();
+        let h_stopped = prov.health(&ctx, &spec).await;
+        assert!(!h_stopped.healthy, "expected false after down: {:?}", h_stopped);
+
+        unrelated_srv.abort();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn scrubbed_path_routes_python3_through_managed_uv_stub_in_wpmmcc_bin_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("uv-rewrite");
+        let managed_bin = dir.join("managed bin");
+        fs::create_dir_all(&managed_bin).unwrap();
+        let uv_stub = managed_bin.join("uv");
+        fs::write(
+            &uv_stub,
+            "#!/bin/sh\necho \"UV_ROUTED UV_PYTHON_INSTALL_DIR=$UV_PYTHON_INSTALL_DIR ARGS=$*\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&uv_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Hermetic PATH with ONLY `sh -> /bin/sh` so even Ubuntu/Debian usrmerge runners
+        // (`/bin -> /usr/bin`) have zero host `python3` visible on PATH.
+        let sh_only_dir = dir.join("sh-only-path");
+        fs::create_dir_all(&sh_only_dir).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", sh_only_dir.join("sh")).unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert(
+            "PATH".to_string(),
+            sh_only_dir.to_string_lossy().to_string(),
+        );
+        scoped_env.insert(
+            "WPMMCC_BIN_DIR".to_string(),
+            managed_bin.to_string_lossy().to_string(),
+        );
+        scoped_env.insert(
+            "WPMMCC_RUNTIMES_DIR".to_string(),
+            dir.join("runtimes").to_string_lossy().to_string(),
+        );
+        assert!(
+            detect_binary_in_path("python3", &scoped_env).is_none(),
+            "hermetic sh-only PATH must not expose host python3"
+        );
+
+        let mut runtimes = BTreeMap::new();
+        runtimes.insert("python".to_string(), "3.12".to_string());
+
+        let spec = ServiceSpec {
+            id: "worker".into(),
+            label: "Worker".into(),
+            provider: "uv".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: None,
+            models: vec![],
+            optional: false,
+            port: None,
+            runtimes,
+        };
+        let recipe = WorkspaceRecipe {
+            schema_version: "1.0".into(),
+            profile: ProjectProfile::Script,
+            services: vec![spec],
+        };
+        let ctx = EnvContext {
+            project_id: "proj_uv_rt".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports: BTreeMap::new(),
+        };
+
+        let orch = EnvOrchestrator::default();
+        let res = orch
+            .exec_service(&ctx, &recipe, Some("worker"), "python3 src/main.py --check")
+            .await
+            .unwrap();
+        assert_eq!(res.exit_code, 0, "stderr={}", res.stderr.excerpt);
+        assert!(
+            res.stdout
+                .excerpt
+                .contains("ARGS=run --python 3.12 python src/main.py --check"),
+            "stdout={}",
+            res.stdout.excerpt
+        );
+        assert!(
+            res.stdout.excerpt.contains("uv-python"),
+            "missing UV_PYTHON_INSTALL_DIR in stdout={}",
+            res.stdout.excerpt
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn r17_declared_runtime_versions_route_through_managed_uv_and_mise_over_mismatched_host() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("r17-runtime-ver");
+        let host_bin = dir.join("host-bin");
+        let managed_bin = dir.join("managed-bin");
+        fs::create_dir_all(&host_bin).unwrap();
+        fs::create_dir_all(&managed_bin).unwrap();
+
+        // Host has Python 3.9.18 and Node 18 on PATH.
+        let host_py3 = host_bin.join("python3");
+        fs::write(&host_py3, "#!/bin/sh\necho \"Python 3.9.18\"\n").unwrap();
+        fs::set_permissions(&host_py3, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host_node = host_bin.join("node");
+        fs::write(&host_node, "#!/bin/sh\necho \"v18.20.0\"\n").unwrap();
+        fs::set_permissions(&host_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let host_npm = host_bin.join("npm");
+        fs::write(&host_npm, "#!/bin/sh\necho \"9.0.0\"\n").unwrap();
+        fs::set_permissions(&host_npm, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Managed bin dir has uv stub.
+        let uv_stub = managed_bin.join("uv");
+        fs::write(&uv_stub, "#!/bin/sh\necho uv\n").unwrap();
+        fs::set_permissions(&uv_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert("PATH".to_string(), host_bin.to_string_lossy().to_string());
+        scoped_env.insert(
+            "WPMMCC_BIN_DIR".to_string(),
+            managed_bin.to_string_lossy().to_string(),
+        );
+
+        let mut runtimes = BTreeMap::new();
+        runtimes.insert("python".to_string(), "3.12".to_string());
+
+        // 1. Declared python = "3.12" MUST route through `uv run --python 3.12 python` even when host python3 (3.9.18) exists!
+        let rewritten_uv =
+            rewrite_command_for_managed_runtimes("python3 app.py", &scoped_env, &runtimes);
+        let expected_uv = format!(
+            "{} run --python 3.12 python app.py",
+            quote_executable_for_shell(&uv_stub, false)
+        );
+        assert_eq!(rewritten_uv, expected_uv);
+
+        // 2. Without uv, with managed mise -> MUST route Python 3.12 & Node 22 through mise even when host node/npm/python3 exist!
+        fs::remove_file(&uv_stub).unwrap();
+        let mise_stub = managed_bin.join("mise");
+        fs::write(&mise_stub, "#!/bin/sh\necho mise\n").unwrap();
+        fs::set_permissions(&mise_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        runtimes.insert("node".to_string(), "22".to_string());
+
+        let mise_q = quote_executable_for_shell(&mise_stub, false);
+        let rewritten_py_mise =
+            rewrite_command_for_managed_runtimes("python3 app.py", &scoped_env, &runtimes);
+        assert_eq!(
+            rewritten_py_mise,
+            format!("{mise_q} exec python@3.12 -- python3 app.py")
+        );
+
+        let rewritten_node_mise = rewrite_command_for_managed_runtimes(
+            "node server.js && npm run build",
+            &scoped_env,
+            &runtimes,
+        );
+        assert_eq!(
+            rewritten_node_mise,
+            format!("{mise_q} exec node@22 -- node server.js && {mise_q} exec node@22 -- npm run build")
+        );
+
+        // 3. Without uv or mise: mismatched host python3 (3.9.18) is rejected in favor of matching host python (3.12.7).
+        fs::remove_file(&mise_stub).unwrap();
+        let host_py = host_bin.join("python");
+        fs::write(&host_py, "#!/bin/sh\necho \"Python 3.12.7\"\n").unwrap();
+        fs::set_permissions(&host_py, fs::Permissions::from_mode(0o755)).unwrap();
+        let rewritten_host_match =
+            rewrite_command_for_managed_runtimes("python3 app.py", &scoped_env, &runtimes);
+        assert_eq!(rewritten_host_match, "python app.py");
+
+        // 4. With no declared python version, a broken host stub (exiting 1 like macOS Xcode shim) falls back to managed uv.
+        fs::write(&uv_stub, "#!/bin/sh\necho uv\n").unwrap();
+        fs::set_permissions(&uv_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&host_py3, "#!/bin/sh\necho \"xcode-select: error\" >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&host_py3, fs::Permissions::from_mode(0o755)).unwrap();
+        let empty_runtimes = BTreeMap::new();
+        let rewritten_broken_stub =
+            rewrite_command_for_managed_runtimes("python3 app.py", &scoped_env, &empty_runtimes);
+        assert_eq!(
+            rewritten_broken_stub,
+            format!("{} run python app.py", quote_executable_for_shell(&uv_stub, false))
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn windows_pathext_and_spaced_program_files_binary_resolution() {
+        let dir = temp_dir("win-pathext");
+        let nodejs_dir = dir.join("Program Files").join("nodejs");
+        let tools_dir = dir.join("Tools With Spaces");
+        fs::create_dir_all(&nodejs_dir).unwrap();
+        fs::create_dir_all(&tools_dir).unwrap();
+
+        fs::write(nodejs_dir.join("node.exe"), b"stub").unwrap();
+        fs::write(nodejs_dir.join("npm.cmd"), b"@echo off").unwrap();
+        fs::write(nodejs_dir.join("pnpm.CMD"), b"@echo off").unwrap();
+        fs::write(tools_dir.join("helper.bat"), b"@echo off").unwrap();
+
+        let search_dirs = vec![nodejs_dir.clone(), tools_dir.clone()];
+        let pathext = [".COM", ".EXE", ".BAT", ".CMD"];
+
+        let node = resolve_binary_in_dirs("node", &search_dirs, &pathext, true).unwrap();
+        assert_eq!(node.file_name().unwrap().to_string_lossy(), "node.exe");
+
+        let npm = resolve_binary_in_dirs("npm", &search_dirs, &pathext, true).unwrap();
+        assert_eq!(npm.file_name().unwrap().to_string_lossy(), "npm.cmd");
+        assert!(npm.to_string_lossy().contains("Program Files"));
+
+        let pnpm = resolve_binary_in_dirs("pnpm", &search_dirs, &pathext, true).unwrap();
+        assert_eq!(
+            pnpm.file_name().unwrap().to_string_lossy().to_ascii_lowercase(),
+            "pnpm.cmd"
+        );
+
+        let helper = resolve_binary_in_dirs("helper", &search_dirs, &pathext, true).unwrap();
+        assert_eq!(helper.file_name().unwrap().to_string_lossy(), "helper.bat");
+
+        // Verify quoting handles spaced Windows and Unix paths cleanly.
+        let win_quoted = quote_executable_for_shell(&npm, true);
+        assert!(win_quoted.starts_with('"') && win_quoted.ends_with('"'));
+        let unix_quoted = quote_executable_for_shell(&npm, false);
+        assert!(unix_quoted.starts_with('\'') && unix_quoted.ends_with('\''));
+
+        // Verify WindowsApps stub directory is ignored for Python resolution on Windows.
+        let stub_dir = dir.join("AppData/Local/Microsoft/WindowsApps");
+        fs::create_dir_all(&stub_dir).unwrap();
+        fs::write(stub_dir.join("python3.exe"), b"store-stub").unwrap();
+        assert!(resolve_binary_in_dirs("python3", &[stub_dir], &pathext, true).is_none());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn infer_prepare_command_uses_exact_resolved_binary_path_with_spaces() {
+        let dir = temp_dir("prep-spaced");
+        let bin_dir = dir.join("Program Files/nodejs");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("pnpm"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(dir.join("package.json"), "{\"name\":\"demo\"}").unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert("PATH".to_string(), bin_dir.to_string_lossy().to_string());
+        let ctx = EnvContext {
+            project_id: "proj_prep_path".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports: BTreeMap::new(),
+        };
+        let spec = ServiceSpec {
+            id: "web".into(),
+            label: "Web".into(),
+            provider: "mise".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: None,
+            models: vec![],
+            optional: false,
+            port: None,
+            runtimes: BTreeMap::new(),
+        };
+
+        let inferred = infer_prepare_command(&ctx, &spec).unwrap().unwrap();
+        let expected_bin = bin_dir.join("pnpm");
+        assert_eq!(inferred, format!("'{}' install", expected_bin.display()));
+
         let _ = fs::remove_dir_all(dir);
     }
 }

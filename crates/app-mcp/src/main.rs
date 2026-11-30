@@ -196,7 +196,7 @@ impl WpmmccMcpServer {
         .await
     }
 
-    #[tool(description = "4. Inspect or operate multi-engine project environment providers (status/up/down/exec/logs).")]
+    #[tool(description = "4. Inspect or operate multi-engine project environment providers (status/prepare/up/down/exec/logs).")]
     async fn env_control(&self, Parameters(p): Parameters<EnvControlParams>) -> String {
         self.dispatch_json(CommandRequest::EnvControl {
             target_service: p.target_service,

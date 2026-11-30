@@ -5,27 +5,32 @@ pub mod metering;
 pub mod store;
 pub mod ticket;
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path as AxumPath, State},
-    http::{HeaderMap, StatusCode},
+    extract::{Path as AxumPath, Query, State},
+    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use chrono::Utc;
+use serde::Deserialize;
 use thiserror::Error;
 use wpmmcc_p2p_sync::{e2ee::SealedEnvelope, transport::RelayTicket};
 
 use crate::{
     limiter::TokenBucketRegistry,
-    metering::{UsageMeter, flush_to_cloud},
+    metering::UsageMeter,
     store::RelayStore,
     ticket::verify_relay_ticket,
 };
+
+const DEFAULT_MAILBOX_LEASE_MS: i64 = 30_000;
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -35,6 +40,8 @@ pub enum RelayError {
     QuotaExhausted(String),
     #[error("请求参数错误: {0}")]
     BadRequest(String),
+    #[error("资源状态冲突: {0}")]
+    Conflict(String),
     #[error("内部服务错误: {0}")]
     Internal(String),
 }
@@ -45,6 +52,7 @@ impl IntoResponse for RelayError {
             Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "RELAY_TICKET_INVALID"),
             Self::QuotaExhausted(_) => (StatusCode::PAYMENT_REQUIRED, "RELAY_QUOTA_EXHAUSTED"),
             Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "RELAY_BAD_REQUEST"),
+            Self::Conflict(_) => (StatusCode::CONFLICT, "RELAY_TRANSFER_CONFLICT"),
             Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "RELAY_INTERNAL_ERROR"),
         };
         let body = serde_json::json!({
@@ -56,6 +64,19 @@ impl IntoResponse for RelayError {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct RelayMetrics {
+    pub envelopes_relayed_total: AtomicU64,
+    pub envelopes_polled_total: AtomicU64,
+    pub chunks_uploaded_total: AtomicU64,
+    pub chunks_downloaded_total: AtomicU64,
+    pub ticket_rejections_total: AtomicU64,
+    pub quota_rejections_total: AtomicU64,
+    pub flushes_total: AtomicU64,
+}
+
+type PollLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+
 #[derive(Clone)]
 pub struct RelayState {
     pub cloud_pub_b64: String,
@@ -64,6 +85,9 @@ pub struct RelayState {
     pub limiter: Arc<TokenBucketRegistry>,
     pub meter: Arc<UsageMeter>,
     pub store: Arc<RelayStore>,
+    pub metrics: Arc<RelayMetrics>,
+    pub lease_duration_ms: i64,
+    pub poll_locks: Arc<StdMutex<PollLockMap>>,
 }
 
 impl RelayState {
@@ -82,18 +106,30 @@ impl RelayState {
         internal_hmac_secret: String,
         data_dir: Option<&Path>,
     ) -> Result<Self, RelayError> {
-        let store = match data_dir {
+        let store = Arc::new(match data_dir {
             Some(dir) => RelayStore::open(&dir.join("relay.sqlite"))?,
             None => RelayStore::open_in_memory()?,
-        };
+        });
+        let meter = Arc::new(UsageMeter::with_store(store.clone()));
         Ok(Self {
             cloud_pub_b64,
             cloud_api_url,
             internal_hmac_secret,
             limiter: Arc::new(TokenBucketRegistry::new()),
-            meter: Arc::new(UsageMeter::new()),
-            store: Arc::new(store),
+            meter,
+            store,
+            metrics: Arc::new(RelayMetrics::default()),
+            lease_duration_ms: DEFAULT_MAILBOX_LEASE_MS,
+            poll_locks: Arc::new(StdMutex::new(HashMap::new())),
         })
+    }
+
+    fn poll_lock_for(&self, shared_project_id: &str, node_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.poll_locks.lock().expect("poll_locks mutex");
+        guard
+            .entry((shared_project_id.to_string(), node_id.to_string()))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 }
 
@@ -101,12 +137,16 @@ impl RelayState {
 pub fn build_router(state: RelayState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(prometheus_metrics))
+        .route("/v1/relay/stats", get(relay_stats))
         .route("/v1/relay/send", post(relay_send))
         .route("/v1/relay/poll", get(relay_poll))
+        .route("/v1/relay/poll/{node_id}", get(relay_poll_node))
+        .route("/v1/relay/ack", post(relay_ack))
         .route("/v1/relay/chunks/{transfer_id}/status", get(chunk_status))
         .route(
             "/v1/relay/chunks/{transfer_id}/{chunk_index}",
-            post(chunk_upload).get(chunk_download),
+            post(chunk_upload).put(chunk_upload).get(chunk_download),
         )
         .route("/v1/relay/flush", post(relay_flush))
         .with_state(state)
@@ -118,6 +158,135 @@ async fn health() -> impl IntoResponse {
         "service": "wpmmcc-relay-server",
         "max_bps": 10_000_000u64
     }))
+}
+
+struct RelayStatsSnapshot {
+    envelopes_relayed_total: u64,
+    envelopes_polled_total: u64,
+    chunks_uploaded_total: u64,
+    chunks_downloaded_total: u64,
+    bytes_metered_total: u64,
+    pending_flush_bytes: u64,
+    pending_flush_reports: usize,
+    active_users: usize,
+    mailbox_depth: u64,
+    stored_chunks: u64,
+    ticket_rejections_total: u64,
+    quota_rejections_total: u64,
+    flushes_total: u64,
+}
+
+fn collect_stats_snapshot(state: &RelayState) -> Result<RelayStatsSnapshot, RelayError> {
+    let (mailbox_depth, stored_chunks) = state.store.stats_counts()?;
+    Ok(RelayStatsSnapshot {
+        envelopes_relayed_total: state
+            .metrics
+            .envelopes_relayed_total
+            .load(Ordering::Relaxed),
+        envelopes_polled_total: state.metrics.envelopes_polled_total.load(Ordering::Relaxed),
+        chunks_uploaded_total: state.metrics.chunks_uploaded_total.load(Ordering::Relaxed),
+        chunks_downloaded_total: state
+            .metrics
+            .chunks_downloaded_total
+            .load(Ordering::Relaxed),
+        bytes_metered_total: state.meter.total_metered_bytes(),
+        pending_flush_bytes: state.meter.pending_bytes(),
+        pending_flush_reports: state.meter.pending_report_count(),
+        active_users: state.meter.active_user_count(),
+        mailbox_depth,
+        stored_chunks,
+        ticket_rejections_total: state
+            .metrics
+            .ticket_rejections_total
+            .load(Ordering::Relaxed),
+        quota_rejections_total: state.metrics.quota_rejections_total.load(Ordering::Relaxed),
+        flushes_total: state.metrics.flushes_total.load(Ordering::Relaxed),
+    })
+}
+
+async fn relay_stats(State(state): State<RelayState>) -> Result<impl IntoResponse, RelayError> {
+    let s = collect_stats_snapshot(&state)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "service": "wpmmcc-relay-server",
+        "max_bps": 10_000_000u64,
+        "envelopes_relayed_total": s.envelopes_relayed_total,
+        "envelopes_polled_total": s.envelopes_polled_total,
+        "chunks_uploaded_total": s.chunks_uploaded_total,
+        "chunks_downloaded_total": s.chunks_downloaded_total,
+        "bytes_metered_total": s.bytes_metered_total,
+        "pending_flush_bytes": s.pending_flush_bytes,
+        "pending_flush_reports": s.pending_flush_reports,
+        "active_users": s.active_users,
+        "mailbox_depth": s.mailbox_depth,
+        "stored_chunks": s.stored_chunks,
+        "ticket_rejections_total": s.ticket_rejections_total,
+        "quota_rejections_total": s.quota_rejections_total,
+        "flushes_total": s.flushes_total
+    })))
+}
+
+async fn prometheus_metrics(State(state): State<RelayState>) -> Result<impl IntoResponse, RelayError> {
+    let s = collect_stats_snapshot(&state)?;
+    let body = format!(
+        "# HELP wpmmcc_relay_envelopes_relayed_total Total E2EE envelopes relayed\n\
+# TYPE wpmmcc_relay_envelopes_relayed_total counter\n\
+wpmmcc_relay_envelopes_relayed_total {}\n\
+# HELP wpmmcc_relay_envelopes_polled_total Total E2EE envelopes drained by recipients\n\
+# TYPE wpmmcc_relay_envelopes_polled_total counter\n\
+wpmmcc_relay_envelopes_polled_total {}\n\
+# HELP wpmmcc_relay_chunks_uploaded_total Total encrypted chunks uploaded\n\
+# TYPE wpmmcc_relay_chunks_uploaded_total counter\n\
+wpmmcc_relay_chunks_uploaded_total {}\n\
+# HELP wpmmcc_relay_chunks_downloaded_total Total encrypted chunks downloaded\n\
+# TYPE wpmmcc_relay_chunks_downloaded_total counter\n\
+wpmmcc_relay_chunks_downloaded_total {}\n\
+# HELP wpmmcc_relay_bytes_metered_total Cumulative bytes metered across all relay transfers\n\
+# TYPE wpmmcc_relay_bytes_metered_total counter\n\
+wpmmcc_relay_bytes_metered_total {}\n\
+# HELP wpmmcc_relay_pending_flush_bytes Pending metered bytes not yet flushed to cloud-api\n\
+# TYPE wpmmcc_relay_pending_flush_bytes gauge\n\
+wpmmcc_relay_pending_flush_bytes {}\n\
+# HELP wpmmcc_relay_pending_flush_reports Pending usage report buckets waiting flush\n\
+# TYPE wpmmcc_relay_pending_flush_reports gauge\n\
+wpmmcc_relay_pending_flush_reports {}\n\
+# HELP wpmmcc_relay_active_users Distinct metered relay users\n\
+# TYPE wpmmcc_relay_active_users gauge\n\
+wpmmcc_relay_active_users {}\n\
+# HELP wpmmcc_relay_mailbox_depth Pending mailbox messages in relay SQLite store\n\
+# TYPE wpmmcc_relay_mailbox_depth gauge\n\
+wpmmcc_relay_mailbox_depth {}\n\
+# HELP wpmmcc_relay_stored_chunks Stored resumable chunks in relay SQLite store\n\
+# TYPE wpmmcc_relay_stored_chunks gauge\n\
+wpmmcc_relay_stored_chunks {}\n\
+# HELP wpmmcc_relay_ticket_rejections_total Rejected RelayTicket auth attempts\n\
+# TYPE wpmmcc_relay_ticket_rejections_total counter\n\
+wpmmcc_relay_ticket_rejections_total {}\n\
+# HELP wpmmcc_relay_quota_rejections_total Transfers rejected due to exhausted relay quota\n\
+# TYPE wpmmcc_relay_quota_rejections_total counter\n\
+wpmmcc_relay_quota_rejections_total {}\n\
+# HELP wpmmcc_relay_flushes_total Total usage flush calls\n\
+# TYPE wpmmcc_relay_flushes_total counter\n\
+wpmmcc_relay_flushes_total {}\n",
+        s.envelopes_relayed_total,
+        s.envelopes_polled_total,
+        s.chunks_uploaded_total,
+        s.chunks_downloaded_total,
+        s.bytes_metered_total,
+        s.pending_flush_bytes,
+        s.pending_flush_reports,
+        s.active_users,
+        s.mailbox_depth,
+        s.stored_chunks,
+        s.ticket_rejections_total,
+        s.quota_rejections_total,
+        s.flushes_total,
+    );
+    Ok((
+        StatusCode::OK,
+        [(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    ))
 }
 
 async fn relay_send(
@@ -140,19 +309,21 @@ async fn relay_send(
         .limiter
         .consume(&ticket.user_id, ticket.max_bps, payload_bytes)
         .await;
-    state.meter.record(
-        &ticket.user_id,
-        &ticket.shared_project_id,
-        payload_bytes,
-        ticket.remaining_bytes,
-    )?;
+    record_metered_usage(&state, &ticket, payload_bytes)?;
 
+    let envelope_id = state.store.push_envelope(
+        &env.shared_project_id,
+        &env.recipient_node_id,
+        &env,
+    )?;
     state
-        .store
-        .push_envelope(&env.shared_project_id, &env.recipient_node_id, &env)?;
+        .metrics
+        .envelopes_relayed_total
+        .fetch_add(1, Ordering::Relaxed);
 
     Ok(Json(serde_json::json!({
         "ok": true,
+        "envelope_id": envelope_id,
         "bytes_metered": payload_bytes
     })))
 }
@@ -162,28 +333,85 @@ async fn relay_poll(
     headers: HeaderMap,
 ) -> Result<Response, RelayError> {
     let ticket = extract_and_verify_ticket(&state, &headers)?;
-    let envelopes = state
-        .store
-        .drain_envelopes(&ticket.shared_project_id, &ticket.node_id)?;
+    relay_poll_inner(state, ticket).await
+}
 
-    if envelopes.is_empty() {
-        return Ok(Json(serde_json::json!({ "envelopes": envelopes })).into_response());
+async fn relay_poll_node(
+    State(state): State<RelayState>,
+    headers: HeaderMap,
+    AxumPath(node_id): AxumPath<String>,
+) -> Result<Response, RelayError> {
+    let ticket = extract_and_verify_ticket(&state, &headers)?;
+    if node_id != ticket.node_id {
+        return Err(RelayError::Unauthorized(
+            "拉取节点 ID 与 RelayTicket 绑定节点不一致".to_string(),
+        ));
+    }
+    relay_poll_inner(state, ticket).await
+}
+
+async fn relay_poll_inner(state: RelayState, ticket: RelayTicket) -> Result<Response, RelayError> {
+    // ISS-09: Serialize concurrent polls per `(shared_project_id, node_id)` across
+    // `peek_available_envelopes -> limiter.consume -> record_metered_usage -> lease_envelopes`
+    // so concurrent polls NEVER duplicate delivery or double-bill bytes.
+    let poll_mutex = state.poll_lock_for(&ticket.shared_project_id, &ticket.node_id);
+    let _poll_guard = poll_mutex.lock().await;
+
+    let now_ms = Utc::now().timestamp_millis();
+    // 1. Peek available (unleased / lease-expired) envelopes WITHOUT mutating or deleting rows.
+    let leased_items = state.store.peek_available_envelopes(
+        &ticket.shared_project_id,
+        &ticket.node_id,
+        now_ms,
+    )?;
+
+    if leased_items.is_empty() {
+        return Ok(Json(serde_json::json!({
+            "envelopes": Vec::<SealedEnvelope>::new(),
+            "items": Vec::<serde_json::Value>::new(),
+            "envelope_ids": Vec::<String>::new()
+        }))
+        .into_response());
     }
 
-    let raw_bytes = serde_json::to_vec(&serde_json::json!({ "envelopes": envelopes }))
-        .map_err(|e| RelayError::Internal(e.to_string()))?;
+    let envelope_ids: Vec<String> = leased_items.iter().map(|i| i.envelope_id.clone()).collect();
+    let envelopes: Vec<SealedEnvelope> = leased_items.iter().map(|i| i.envelope.clone()).collect();
+    let items_json: Vec<serde_json::Value> = leased_items
+        .iter()
+        .map(|i| {
+            serde_json::json!({
+                "envelope_id": i.envelope_id,
+                "envelope": i.envelope
+            })
+        })
+        .collect();
+    let raw_bytes = serde_json::to_vec(&serde_json::json!({
+        "envelopes": envelopes,
+        "items": items_json,
+        "envelope_ids": envelope_ids
+    }))
+    .map_err(|e| RelayError::Internal(e.to_string()))?;
     let resp_len = raw_bytes.len() as u64;
 
+    // 2. Check & reserve quota BEFORE acquiring leases or touching rows so 402 NEVER loses messages.
     state
         .limiter
         .consume(&ticket.user_id, ticket.max_bps, resp_len)
         .await;
-    state.meter.record(
-        &ticket.user_id,
+    record_metered_usage(&state, &ticket, resp_len)?;
+
+    // 3. Only after quota succeeds, acquire a timed lease; deletion happens only on explicit POST /v1/relay/ack.
+    let leased_count = state.store.lease_envelopes(
         &ticket.shared_project_id,
-        resp_len,
-        ticket.remaining_bytes,
+        &ticket.node_id,
+        &envelope_ids,
+        now_ms,
+        state.lease_duration_ms,
     )?;
+    state
+        .metrics
+        .envelopes_polled_total
+        .fetch_add(leased_count as u64, Ordering::Relaxed);
 
     Ok((
         StatusCode::OK,
@@ -193,26 +421,61 @@ async fn relay_poll(
         .into_response())
 }
 
+#[derive(Debug, Deserialize)]
+struct AckReq {
+    envelope_ids: Vec<String>,
+}
+
+async fn relay_ack(
+    State(state): State<RelayState>,
+    headers: HeaderMap,
+    Json(req): Json<AckReq>,
+) -> Result<impl IntoResponse, RelayError> {
+    let ticket = extract_and_verify_ticket(&state, &headers)?;
+    let acked = state.store.ack_envelopes(
+        &ticket.shared_project_id,
+        &ticket.node_id,
+        &req.envelope_ids,
+    )?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "acked_count": acked
+    })))
+}
+
 async fn chunk_status(
     State(state): State<RelayState>,
     headers: HeaderMap,
     AxumPath(transfer_id): AxumPath<String>,
 ) -> Result<impl IntoResponse, RelayError> {
     let ticket = extract_and_verify_ticket(&state, &headers)?;
-    let received_chunks = state
+    let status = state
         .store
-        .list_chunk_indices(&transfer_id, &ticket.shared_project_id)?;
+        .get_transfer_status(&transfer_id, &ticket.shared_project_id)?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "transfer_id": transfer_id,
-        "received_chunks": received_chunks
+        "shared_project_id": ticket.shared_project_id,
+        "bundle_blake3": status.bundle_blake3,
+        "total_chunks": status.total_chunks,
+        "chunk_size": status.chunk_size,
+        "received_chunks": status.received_chunks,
+        "chunk_digests": status.chunk_digests
     })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ChunkUploadQuery {
+    bundle_blake3: Option<String>,
+    total_chunks: Option<u32>,
+    chunk_size: Option<u32>,
 }
 
 async fn chunk_upload(
     State(state): State<RelayState>,
     headers: HeaderMap,
     AxumPath((transfer_id, chunk_index)): AxumPath<(String, u32)>,
+    Query(query): Query<ChunkUploadQuery>,
     body: Bytes,
 ) -> Result<impl IntoResponse, RelayError> {
     let ticket = extract_and_verify_ticket(&state, &headers)?;
@@ -227,29 +490,63 @@ async fn chunk_upload(
         )));
     }
 
+    let bundle_blake3 = headers
+        .get("X-Bundle-Blake3")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(query.bundle_blake3);
+    let total_chunks = headers
+        .get("X-Total-Chunks")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .or(query.total_chunks);
+    let chunk_size = headers
+        .get("X-Chunk-Size")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .or(query.chunk_size);
+
+    // Register / validate transfer ownership & digest BEFORE metering or persisting.
+    state.store.ensure_or_register_transfer(
+        &ticket.shared_project_id,
+        &transfer_id,
+        &ticket.user_id,
+        bundle_blake3.as_deref(),
+        total_chunks,
+        chunk_size,
+    )?;
+    state.store.check_chunk_conflict(
+        &ticket.shared_project_id,
+        &transfer_id,
+        chunk_index,
+        &computed_hash,
+    )?;
+
     let wire_bytes = body.len() as u64;
     state
         .limiter
         .consume(&ticket.user_id, ticket.max_bps, wire_bytes)
         .await;
-    state.meter.record(
-        &ticket.user_id,
-        &ticket.shared_project_id,
-        wire_bytes,
-        ticket.remaining_bytes,
-    )?;
+    record_metered_usage(&state, &ticket, wire_bytes)?;
 
-    state.store.put_chunk(
+    state.store.put_chunk_owned(
         &transfer_id,
         chunk_index,
         &ticket.shared_project_id,
+        &ticket.user_id,
         &computed_hash,
         &body,
     )?;
+    state
+        .metrics
+        .chunks_uploaded_total
+        .fetch_add(1, Ordering::Relaxed);
 
     Ok(Json(serde_json::json!({
         "ok": true,
         "transfer_id": transfer_id,
+        "shared_project_id": ticket.shared_project_id,
         "chunk_index": chunk_index,
         "chunk_blake3": computed_hash,
         "bytes_metered": wire_bytes
@@ -277,12 +574,11 @@ async fn chunk_download(
         .limiter
         .consume(&ticket.user_id, ticket.max_bps, wire_bytes)
         .await;
-    state.meter.record(
-        &ticket.user_id,
-        &ticket.shared_project_id,
-        wire_bytes,
-        ticket.remaining_bytes,
-    )?;
+    record_metered_usage(&state, &ticket, wire_bytes)?;
+    state
+        .metrics
+        .chunks_downloaded_total
+        .fetch_add(1, Ordering::Relaxed);
 
     Ok((
         StatusCode::OK,
@@ -299,13 +595,15 @@ async fn chunk_download(
 }
 
 async fn relay_flush(State(state): State<RelayState>) -> Result<impl IntoResponse, RelayError> {
-    let reports = state.meter.drain_usage_batch();
-    let drained_count = reports.len() as u32;
-    let flushed_count = if let Some(url) = &state.cloud_api_url {
-        flush_to_cloud(url, &state.internal_hmac_secret, reports).await?
+    let (drained_count, flushed_count) = if let Some(url) = &state.cloud_api_url {
+        state
+            .meter
+            .flush_pending_to_cloud(url, &state.internal_hmac_secret)
+            .await?
     } else {
-        0
+        (state.meter.pending_report_count() as u32, 0)
     };
+    state.metrics.flushes_total.fetch_add(1, Ordering::Relaxed);
     Ok(Json(serde_json::json!({
         "ok": true,
         "drained_reports": drained_count,
@@ -313,17 +611,64 @@ async fn relay_flush(State(state): State<RelayState>) -> Result<impl IntoRespons
     })))
 }
 
+fn record_metered_usage(
+    state: &RelayState,
+    ticket: &RelayTicket,
+    bytes: u64,
+) -> Result<(), RelayError> {
+    let res = state.meter.record_ticket_usage(ticket, bytes);
+    if matches!(res, Err(RelayError::QuotaExhausted(_))) {
+        state
+            .metrics
+            .quota_rejections_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    res
+}
+
 fn extract_and_verify_ticket(
     state: &RelayState,
     headers: &HeaderMap,
 ) -> Result<RelayTicket, RelayError> {
-    let raw = headers
-        .get("X-Relay-Ticket")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| RelayError::Unauthorized("缺少 X-Relay-Ticket 鉴权头".to_string()))?;
-    let ticket = RelayTicket::from_header_b64(raw)
-        .map_err(|e| RelayError::Unauthorized(e.to_string()))?;
-    verify_relay_ticket(&state.cloud_pub_b64, &ticket, Utc::now().timestamp())?;
+    let raw = match headers.get("X-Relay-Ticket").and_then(|v| v.to_str().ok()) {
+        Some(v) => v,
+        None => {
+            state
+                .metrics
+                .ticket_rejections_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(RelayError::Unauthorized(
+                "缺少 X-Relay-Ticket 鉴权头".to_string(),
+            ));
+        }
+    };
+    let ticket = match RelayTicket::from_header_b64(raw) {
+        Ok(t) => t,
+        Err(e) => {
+            state
+                .metrics
+                .ticket_rejections_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(RelayError::Unauthorized(e.to_string()));
+        }
+    };
+    if let Err(err) = verify_relay_ticket(&state.cloud_pub_b64, &ticket, Utc::now().timestamp()) {
+        match &err {
+            RelayError::QuotaExhausted(_) => {
+                state
+                    .metrics
+                    .quota_rejections_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                state
+                    .metrics
+                    .ticket_rejections_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        return Err(err);
+    }
     Ok(ticket)
 }
 
@@ -364,6 +709,7 @@ mod tests {
             node_id: node_id.into(),
             max_bps,
             remaining_bytes,
+            issued_used_bytes: 0,
             expires_at,
             signature_b64: String::new(),
         };
@@ -575,5 +921,922 @@ mod tests {
 
         srv_handle.abort();
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn relay_metrics_and_stats_endpoints_report_live_counters() {
+        let (kp, pub_b64) = test_signing_key();
+        let state = RelayState::new(pub_b64, None, "internal_sec".into());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+        let relay_url = format!("http://{addr}");
+
+        let sender = DeviceIdentity::generate_ephemeral().unwrap();
+        let receiver = DeviceIdentity::generate_ephemeral().unwrap();
+        let proj_key = generate_project_e2ee_key().unwrap();
+        let sealed =
+            seal_e2ee_payload(&sender, &proj_key, "shr_metrics", &receiver.node_id, b"ping")
+                .unwrap();
+
+        let now = Utc::now().timestamp();
+        let sender_ticket = sign_ticket(
+            &kp,
+            "usr_m1",
+            "shr_metrics",
+            &sender.node_id,
+            10_000_000,
+            1_000_000,
+            now + 600,
+        );
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // Unauthorized probe increments ticket_rejections_total
+        let unauth = client
+            .get(format!("{relay_url}/v1/relay/poll"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        send_envelope_smart(None, Some(&relay_url), Some(&sender_ticket), &sealed)
+            .await
+            .unwrap();
+
+        let stats: serde_json::Value = client
+            .get(format!("{relay_url}/v1/relay/stats"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stats["ok"], true);
+        assert_eq!(stats["envelopes_relayed_total"], 1);
+        assert_eq!(stats["mailbox_depth"], 1);
+        assert_eq!(stats["ticket_rejections_total"], 1);
+        assert!(stats["bytes_metered_total"].as_u64().unwrap() > 0);
+
+        let metrics_resp = client
+            .get(format!("{relay_url}/metrics"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(metrics_resp.status(), StatusCode::OK);
+        let ct = metrics_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.starts_with("text/plain; version=0.0.4"));
+        let metrics_text = metrics_resp.text().await.unwrap();
+        assert!(metrics_text.contains("wpmmcc_relay_envelopes_relayed_total 1"));
+        assert!(metrics_text.contains("wpmmcc_relay_mailbox_depth 1"));
+        assert!(metrics_text.contains("wpmmcc_relay_ticket_rejections_total 1"));
+
+        srv_handle.abort();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_ticket_full(
+        kp: &Ed25519KeyPair,
+        ticket_id: &str,
+        user_id: &str,
+        proj: &str,
+        node_id: &str,
+        max_bps: u64,
+        remaining_bytes: u64,
+        issued_used_bytes: u64,
+        expires_at: i64,
+    ) -> RelayTicket {
+        let mut t = RelayTicket {
+            ticket_id: ticket_id.into(),
+            user_id: user_id.into(),
+            shared_project_id: proj.into(),
+            node_id: node_id.into(),
+            max_bps,
+            remaining_bytes,
+            issued_used_bytes,
+            expires_at,
+            signature_b64: String::new(),
+        };
+        let sig = kp.sign(t.canonical_signing_message().as_bytes());
+        t.signature_b64 = B64.encode(sig.as_ref());
+        t
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_ticket_with_id(
+        kp: &Ed25519KeyPair,
+        ticket_id: &str,
+        user_id: &str,
+        proj: &str,
+        node_id: &str,
+        max_bps: u64,
+        remaining_bytes: u64,
+        expires_at: i64,
+    ) -> RelayTicket {
+        sign_ticket_full(
+            kp,
+            ticket_id,
+            user_id,
+            proj,
+            node_id,
+            max_bps,
+            remaining_bytes,
+            0,
+            expires_at,
+        )
+    }
+
+    #[tokio::test]
+    async fn iss06_per_ticket_and_unsettled_outbox_quota_avoids_lifetime_double_counting() {
+        use std::sync::atomic::AtomicU64;
+
+        let (kp, pub_b64) = test_signing_key();
+        let cloud_remaining = Arc::new(AtomicU64::new(1000));
+        let cloud_rem_srv = cloud_remaining.clone();
+
+        // Mock cloud-api that deducts reported bytes and returns 200 OK
+        let cloud_router = Router::new().route(
+            "/v1/internal/relay/usage",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let rem = cloud_rem_srv.clone();
+                async move {
+                    if let Some(arr) = body["reports"].as_array() {
+                        for r in arr {
+                            let b = r["bytes"].as_u64().unwrap_or(0);
+                            rem.fetch_sub(b.min(rem.load(Ordering::SeqCst)), Ordering::SeqCst);
+                        }
+                    }
+                    Json(serde_json::json!({ "ok": true }))
+                }
+            }),
+        );
+        let cloud_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", cloud_listener.local_addr().unwrap());
+        let cloud_task = tokio::spawn(async move {
+            let _ = axum::serve(cloud_listener, cloud_router).await;
+        });
+
+        let state = RelayState::new(pub_b64, Some(cloud_url), "sec".into());
+        let state_ref = state.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let now = Utc::now().timestamp();
+
+        // Ticket 1: remaining = 1000. Upload 600 bytes -> succeeds.
+        let tkt1 = sign_ticket_with_id(
+            &kp,
+            "tkt_q1",
+            "usr_q",
+            "shr_q",
+            "nd_q",
+            10_000_000,
+            1000,
+            now + 600,
+        );
+        let r1 = client
+            .post(format!("{relay_url}/v1/relay/chunks/x1/0"))
+            .header("X-Relay-Ticket", tkt1.to_header_b64().unwrap())
+            .body(vec![b'a'; 600])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        // Flush to cloud -> outbox becomes 0, cloud remaining drops from 1000 to 400!
+        let fl = client
+            .post(format!("{relay_url}/v1/relay/flush"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fl.status(), StatusCode::OK);
+        assert_eq!(state_ref.meter.pending_bytes(), 0);
+        assert_eq!(cloud_remaining.load(Ordering::SeqCst), 400);
+
+        // Ticket 2: fresh ticket issued by cloud after flush (`issued_used=600, remaining=400`).
+        // Upload 300 bytes MUST SUCCEED (no lifetime double-counting)!
+        let tkt2 = sign_ticket_full(
+            &kp,
+            "tkt_q2",
+            "usr_q",
+            "shr_q",
+            "nd_q",
+            10_000_000,
+            400,
+            600,
+            now + 600,
+        );
+        let r2 = client
+            .post(format!("{relay_url}/v1/relay/chunks/x2/0"))
+            .header("X-Relay-Ticket", tkt2.to_header_b64().unwrap())
+            .body(vec![b'b'; 300])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        // Another 200 bytes on Ticket 2 (300 + 200 > 400) MUST fail with 402!
+        let r3 = client
+            .post(format!("{relay_url}/v1/relay/chunks/x3/0"))
+            .header("X-Relay-Ticket", tkt2.to_header_b64().unwrap())
+            .body(vec![b'c'; 200])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::PAYMENT_REQUIRED);
+
+        // Even a fresh Ticket 3 before flush (`issued_used=600, remaining=400`) MUST see 300 unsettled
+        // outbox bytes (effective_used=900) and reject 200 bytes with 402!
+        let tkt3 = sign_ticket_full(
+            &kp,
+            "tkt_q3",
+            "usr_q",
+            "shr_q",
+            "nd_q",
+            10_000_000,
+            400,
+            600,
+            now + 600,
+        );
+        let r4 = client
+            .post(format!("{relay_url}/v1/relay/chunks/x4/0"))
+            .header("X-Relay-Ticket", tkt3.to_header_b64().unwrap())
+            .body(vec![b'd'; 200])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::PAYMENT_REQUIRED);
+
+        srv_task.abort();
+        cloud_task.abort();
+    }
+
+    #[tokio::test]
+    async fn iss07_durable_outbox_survives_500_and_restart_with_same_event_id() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Mutex;
+
+        let (kp, pub_b64) = test_signing_key();
+        let data_dir = std::env::temp_dir().join(format!(
+            "wpmmcc-relay-outbox-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        let fail_mode = Arc::new(AtomicBool::new(true));
+        let seen_event_ids: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail_srv = fail_mode.clone();
+        let seen_srv = seen_event_ids.clone();
+
+        let cloud_router = Router::new().route(
+            "/v1/internal/relay/usage",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let f = fail_srv.clone();
+                let s = seen_srv.clone();
+                async move {
+                    let ids: Vec<String> = body["reports"]
+                        .as_array()
+                        .unwrap_or(&vec![])
+                        .iter()
+                        .filter_map(|r| r["event_id"].as_str().map(ToString::to_string))
+                        .collect();
+                    s.lock().await.push(ids);
+                    if f.load(Ordering::SeqCst) {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "cloud temporarily down")
+                            .into_response();
+                    }
+                    Json(serde_json::json!({ "ok": true })).into_response()
+                }
+            }),
+        );
+        let cloud_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", cloud_listener.local_addr().unwrap());
+        let cloud_task = tokio::spawn(async move {
+            let _ = axum::serve(cloud_listener, cloud_router).await;
+        });
+
+        // Instance 1: record usage, fail flush on HTTP 500, then drop instance (simulating crash/restart)
+        let state_a = RelayState::new_with_data_dir(
+            pub_b64.clone(),
+            Some(cloud_url.clone()),
+            "sec".into(),
+            Some(&data_dir),
+        )
+        .unwrap();
+        let tkt = sign_ticket_with_id(
+            &kp,
+            "tkt_ob1",
+            "usr_ob",
+            "shr_ob",
+            "nd_ob",
+            10_000_000,
+            100_000,
+            Utc::now().timestamp() + 600,
+        );
+        state_a
+            .meter
+            .record_for_ticket(&tkt.ticket_id, &tkt.user_id, &tkt.shared_project_id, 4096, 100_000)
+            .unwrap();
+        assert_eq!(state_a.meter.pending_bytes(), 4096);
+        assert!(
+            state_a
+                .meter
+                .flush_pending_to_cloud(&cloud_url, "sec")
+                .await
+                .is_err()
+        );
+        // Row MUST still exist after 500!
+        assert_eq!(state_a.meter.pending_bytes(), 4096);
+        assert_eq!(state_a.store.peek_usage_outbox().unwrap()[0].attempts, 1);
+        drop(state_a);
+
+        // Instance 2: reopen same relay.sqlite after restart -> row is STILL pending!
+        let state_b = RelayState::new_with_data_dir(
+            pub_b64,
+            Some(cloud_url.clone()),
+            "sec".into(),
+            Some(&data_dir),
+        )
+        .unwrap();
+        assert_eq!(state_b.meter.pending_bytes(), 4096);
+
+        // Cloud recovers -> retry flush succeeds and uses the EXACT SAME event_id!
+        fail_mode.store(false, Ordering::SeqCst);
+        let (pending, flushed) = state_b
+            .meter
+            .flush_pending_to_cloud(&cloud_url, "sec")
+            .await
+            .unwrap();
+        assert_eq!(pending, 1);
+        assert_eq!(flushed, 1);
+        assert_eq!(state_b.meter.pending_bytes(), 0);
+
+        let seen = seen_event_ids.lock().await;
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], seen[1], "retry MUST reuse exact persisted event_id");
+
+        cloud_task.abort();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn iss08_namespaced_chunks_isolate_projects_and_reject_transfer_conflicts() {
+        let (kp, pub_b64) = test_signing_key();
+        let state = RelayState::new(pub_b64, None, "sec".into());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let now = Utc::now().timestamp();
+        let tkt_proj_a = sign_ticket_with_id(
+            &kp,
+            "tkt_a",
+            "usr_a",
+            "shr_proj_a",
+            "nd_a",
+            10_000_000,
+            10_000_000,
+            now + 600,
+        );
+        let tkt_proj_b = sign_ticket_with_id(
+            &kp,
+            "tkt_b",
+            "usr_b",
+            "shr_proj_b",
+            "nd_b",
+            10_000_000,
+            10_000_000,
+            now + 600,
+        );
+
+        let data_a = vec![b'A'; 6000];
+        let data_b = vec![b'B'; 6000];
+        let hash_a = blake3::hash(&data_a).to_hex().to_string();
+        let hash_b = blake3::hash(&data_b).to_hex().to_string();
+
+        // Both Project A and Project B use the EXACT SAME transfer_id `xfer_shared`!
+        let (c_a, h_a) = wpmmcc_p2p_sync::chunked::send_chunked_via_relay(
+            &relay_url,
+            &tkt_proj_a,
+            "xfer_shared",
+            &data_a,
+            4096,
+        )
+        .await
+        .unwrap();
+        assert_eq!(h_a, hash_a);
+
+        let (c_b, h_b) = wpmmcc_p2p_sync::chunked::send_chunked_via_relay(
+            &relay_url,
+            &tkt_proj_b,
+            "xfer_shared",
+            &data_b,
+            4096,
+        )
+        .await
+        .unwrap();
+        assert_eq!(h_b, hash_b);
+
+        // Downloads strictly stay isolated by shared_project_id!
+        let got_a = wpmmcc_p2p_sync::chunked::download_chunked_via_relay(
+            &relay_url,
+            &tkt_proj_a,
+            "xfer_shared",
+            c_a,
+            &hash_a,
+        )
+        .await
+        .unwrap();
+        let got_b = wpmmcc_p2p_sync::chunked::download_chunked_via_relay(
+            &relay_url,
+            &tkt_proj_b,
+            "xfer_shared",
+            c_b,
+            &hash_b,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_a, data_a);
+        assert_eq!(got_b, data_b);
+
+        // Reusing `xfer_shared` in Project A with DIFFERENT payload MUST fail (conflict)!
+        let data_a2 = vec![b'Z'; 6000];
+        let conflict_client = wpmmcc_p2p_sync::chunked::send_chunked_via_relay(
+            &relay_url,
+            &tkt_proj_a,
+            "xfer_shared",
+            &data_a2,
+            4096,
+        )
+        .await;
+        assert!(conflict_client.is_err());
+
+        // Direct HTTP upload with conflicting bundle_blake3 or chunk data MUST return 409 Conflict!
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let conflict_http = client
+            .put(format!("{relay_url}/v1/relay/chunks/xfer_shared/0"))
+            .header("X-Relay-Ticket", tkt_proj_a.to_header_b64().unwrap())
+            .header("X-Bundle-Blake3", blake3::hash(&data_a2).to_hex().to_string())
+            .header("X-Total-Chunks", "2")
+            .body(vec![b'Z'; 4096])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict_http.status(), StatusCode::CONFLICT);
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn iss09_mailbox_checks_quota_before_lease_redelivers_on_expiry_and_deletes_on_ack() {
+        let (kp, pub_b64) = test_signing_key();
+        let mut state = RelayState::new(pub_b64, None, "sec".into());
+        // Short lease for deterministic expiry test
+        state.lease_duration_ms = 120;
+        let state_ref = state.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let sender = DeviceIdentity::generate_ephemeral().unwrap();
+        let receiver = DeviceIdentity::generate_ephemeral().unwrap();
+        let proj_key = generate_project_e2ee_key().unwrap();
+        let sealed = seal_e2ee_payload(
+            &sender,
+            &proj_key,
+            "shr_mb",
+            &receiver.node_id,
+            b"do-not-lose-me-on-402",
+        )
+        .unwrap();
+
+        let now = Utc::now().timestamp();
+        let sender_tkt = sign_ticket_with_id(
+            &kp,
+            "tkt_mb_s",
+            "usr_mb_s",
+            "shr_mb",
+            &sender.node_id,
+            10_000_000,
+            10_000_000,
+            now + 600,
+        );
+        send_envelope_smart(None, Some(&relay_url), Some(&sender_tkt), &sealed)
+            .await
+            .unwrap();
+        assert_eq!(state_ref.store.stats_counts().unwrap().0, 1);
+
+        // 1. Poll with insufficient quota (10 bytes remaining) -> 402 AND message MUST remain intact!
+        let tiny_recv_tkt = sign_ticket_with_id(
+            &kp,
+            "tkt_mb_tiny",
+            "usr_mb_r",
+            "shr_mb",
+            &receiver.node_id,
+            10_000_000,
+            10,
+            now + 600,
+        );
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r402 = client
+            .get(format!("{relay_url}/v1/relay/poll/{}", receiver.node_id))
+            .header("X-Relay-Ticket", tiny_recv_tkt.to_header_b64().unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r402.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(
+            state_ref.store.stats_counts().unwrap().0,
+            1,
+            "402 MUST NOT delete mailbox envelope"
+        );
+
+        // 2. Top up & poll with valid quota -> returns leased item; immediate second poll returns empty!
+        let good_recv_tkt = sign_ticket_with_id(
+            &kp,
+            "tkt_mb_good",
+            "usr_mb_r",
+            "shr_mb",
+            &receiver.node_id,
+            10_000_000,
+            10_000_000,
+            now + 600,
+        );
+        let first_poll =
+            wpmmcc_p2p_sync::transport::poll_relay_inbox_leased(&relay_url, &good_recv_tkt)
+                .await
+                .unwrap();
+        assert_eq!(first_poll.len(), 1);
+        assert!(!first_poll[0].envelope_id.is_empty());
+
+        let while_leased =
+            wpmmcc_p2p_sync::transport::poll_relay_inbox_leased(&relay_url, &good_recv_tkt)
+                .await
+                .unwrap();
+        assert!(while_leased.is_empty(), "leased envelope must be hidden until lease expires");
+
+        // 3. Simulate client disconnect without ACK -> after lease expiry, envelope is redelivered!
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+        let redelivered =
+            wpmmcc_p2p_sync::transport::poll_relay_inbox_leased(&relay_url, &good_recv_tkt)
+                .await
+                .unwrap();
+        assert_eq!(redelivered.len(), 1);
+        assert_eq!(redelivered[0].envelope_id, first_poll[0].envelope_id);
+
+        // 4. Explicit POST /v1/relay/ack permanently deletes the envelope!
+        let acked = wpmmcc_p2p_sync::transport::ack_relay_envelopes(
+            &relay_url,
+            &good_recv_tkt,
+            &[redelivered[0].envelope_id.clone()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(acked, 1);
+        assert_eq!(state_ref.store.stats_counts().unwrap().0, 0);
+
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+        let after_ack =
+            wpmmcc_p2p_sync::transport::poll_relay_inbox_leased(&relay_url, &good_recv_tkt)
+                .await
+                .unwrap();
+        assert!(after_ack.is_empty());
+
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn r04_stale_ticket_b_rejected_after_ticket_a_used_80_and_flushed_while_20_accepted() {
+        let (kp, pub_b64) = test_signing_key();
+        let cloud_used = Arc::new(AtomicU64::new(0));
+        let cloud_used_srv = cloud_used.clone();
+
+        let cloud_router = Router::new().route(
+            "/v1/internal/relay/usage",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let used = cloud_used_srv.clone();
+                async move {
+                    if let Some(arr) = body["reports"].as_array() {
+                        for r in arr {
+                            let b = r["bytes"].as_u64().unwrap_or(0);
+                            used.fetch_add(b, Ordering::SeqCst);
+                        }
+                    }
+                    let total = used.load(Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "user_balances": {
+                            "usr_r04": { "total_used_bytes": total }
+                        }
+                    }))
+                }
+            }),
+        );
+        let cloud_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", cloud_listener.local_addr().unwrap());
+        let cloud_task = tokio::spawn(async move {
+            let _ = axum::serve(cloud_listener, cloud_router).await;
+        });
+
+        let state = RelayState::new(pub_b64, Some(cloud_url), "sec".into());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let now = Utc::now().timestamp();
+
+        // Ticket A (`issued_used=0, rem=100`) and pre-minted stale Ticket B (`issued_used=0, rem=100`)
+        let tkt_a = sign_ticket_full(&kp, "tkt_a", "usr_r04", "shr_r04", "nd_1", 10_000_000, 100, 0, now + 600);
+        let tkt_b = sign_ticket_full(&kp, "tkt_b", "usr_r04", "shr_r04", "nd_1", 10_000_000, 100, 0, now + 600);
+
+        // Ticket A uses 80 bytes and flushes to cloud.
+        let r_a = client
+            .post(format!("{relay_url}/v1/relay/chunks/xa/0"))
+            .header("X-Relay-Ticket", tkt_a.to_header_b64().unwrap())
+            .body(vec![b'A'; 80])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_a.status(), StatusCode::OK);
+
+        let fl = client
+            .post(format!("{relay_url}/v1/relay/flush"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fl.status(), StatusCode::OK);
+        assert_eq!(cloud_used.load(Ordering::SeqCst), 80);
+
+        // Stale Ticket B requesting 80 bytes MUST be rejected with 402 (80 settled + 80 > 100)!
+        let r_b_80 = client
+            .post(format!("{relay_url}/v1/relay/chunks/xb80/0"))
+            .header("X-Relay-Ticket", tkt_b.to_header_b64().unwrap())
+            .body(vec![b'B'; 80])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_b_80.status(), StatusCode::PAYMENT_REQUIRED);
+
+        // Stale Ticket B requesting exact remaining 20 bytes MUST be accepted (80 + 20 <= 100)!
+        let r_b_20 = client
+            .post(format!("{relay_url}/v1/relay/chunks/xb20/0"))
+            .header("X-Relay-Ticket", tkt_b.to_header_b64().unwrap())
+            .body(vec![b'B'; 20])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_b_20.status(), StatusCode::OK);
+
+        // Any extra 1 byte MUST now be rejected with 402!
+        let r_b_1 = client
+            .post(format!("{relay_url}/v1/relay/chunks/xb1/0"))
+            .header("X-Relay-Ticket", tkt_b.to_header_b64().unwrap())
+            .body(vec![b'B'; 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_b_1.status(), StatusCode::PAYMENT_REQUIRED);
+
+        srv_task.abort();
+        cloud_task.abort();
+    }
+
+    #[tokio::test]
+    async fn r04_ticket_usage_persists_across_relay_restart() {
+        let (kp, pub_b64) = test_signing_key();
+        let data_dir = std::env::temp_dir().join(format!(
+            "wpmmcc-relay-r04-restart-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let now = Utc::now().timestamp();
+        let tkt_a = sign_ticket_full(&kp, "tkt_persist_a", "usr_p", "shr_p", "nd_p", 10_000_000, 100, 0, now + 600);
+
+        // Instance 1: Ticket A uses 80 bytes, then relay restarts (drop state_1).
+        let state_1 =
+            RelayState::new_with_data_dir(pub_b64.clone(), None, "sec".into(), Some(&data_dir))
+                .unwrap();
+        state_1.meter.record_ticket_usage(&tkt_a, 80).unwrap();
+        drop(state_1);
+
+        // Instance 2: Recreate RelayState on same `relay.sqlite`.
+        let state_2 =
+            RelayState::new_with_data_dir(pub_b64, None, "sec".into(), Some(&data_dir)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state_2)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        // Ticket A requesting 80 (or 100) bytes MUST fail with 402 after restart!
+        let r80 = client
+            .post(format!("{relay_url}/v1/relay/chunks/xr80/0"))
+            .header("X-Relay-Ticket", tkt_a.to_header_b64().unwrap())
+            .body(vec![b'X'; 80])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r80.status(), StatusCode::PAYMENT_REQUIRED);
+
+        let r100 = client
+            .post(format!("{relay_url}/v1/relay/chunks/xr100/0"))
+            .header("X-Relay-Ticket", tkt_a.to_header_b64().unwrap())
+            .body(vec![b'X'; 100])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r100.status(), StatusCode::PAYMENT_REQUIRED);
+
+        // Remaining 20 bytes still succeeds!
+        let r20 = client
+            .post(format!("{relay_url}/v1/relay/chunks/xr20/0"))
+            .header("X-Relay-Ticket", tkt_a.to_header_b64().unwrap())
+            .body(vec![b'X'; 20])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r20.status(), StatusCode::OK);
+
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn iss06_fresh_ticket_c_with_issued_used_80_rem_20_accepted_after_ticket_a_flushed() {
+        let (kp, pub_b64) = test_signing_key();
+        let cloud_router = Router::new().route(
+            "/v1/internal/relay/usage",
+            post(|| async {
+                Json(serde_json::json!({
+                    "ok": true,
+                    "user_balances": { "usr_c": { "total_used_bytes": 80 } }
+                }))
+            }),
+        );
+        let cloud_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", cloud_listener.local_addr().unwrap());
+        let cloud_task = tokio::spawn(async move {
+            let _ = axum::serve(cloud_listener, cloud_router).await;
+        });
+
+        let state = RelayState::new(pub_b64, Some(cloud_url), "sec".into());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let now = Utc::now().timestamp();
+
+        let tkt_a = sign_ticket_full(&kp, "tkt_ca", "usr_c", "shr_c", "nd_c", 10_000_000, 100, 0, now + 600);
+        let r1 = client
+            .post(format!("{relay_url}/v1/relay/chunks/xc1/0"))
+            .header("X-Relay-Ticket", tkt_a.to_header_b64().unwrap())
+            .body(vec![b'a'; 80])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+
+        let fl = client
+            .post(format!("{relay_url}/v1/relay/flush"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fl.status(), StatusCode::OK);
+
+        // Fresh Ticket C issued after flush (`issued_used=80, rem=20`) requesting 20 bytes MUST succeed!
+        let tkt_c = sign_ticket_full(&kp, "tkt_cc", "usr_c", "shr_c", "nd_c", 10_000_000, 20, 80, now + 600);
+        let r2 = client
+            .post(format!("{relay_url}/v1/relay/chunks/xc2/0"))
+            .header("X-Relay-Ticket", tkt_c.to_header_b64().unwrap())
+            .body(vec![b'c'; 20])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        srv_task.abort();
+        cloud_task.abort();
+    }
+
+    #[tokio::test]
+    async fn iss09_concurrent_poll_barrier_delivers_and_bills_strictly_once() {
+        use tokio::sync::Barrier;
+
+        let (kp, pub_b64) = test_signing_key();
+        let state = RelayState::new(pub_b64, None, "sec".into());
+        let state_ref = state.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let sender = DeviceIdentity::generate_ephemeral().unwrap();
+        let receiver = DeviceIdentity::generate_ephemeral().unwrap();
+        let proj_key = generate_project_e2ee_key().unwrap();
+        let sealed = seal_e2ee_payload(
+            &sender,
+            &proj_key,
+            "shr_race",
+            &receiver.node_id,
+            &vec![b'R'; 2048],
+        )
+        .unwrap();
+
+        let now = Utc::now().timestamp();
+        let sender_tkt = sign_ticket_full(
+            &kp,
+            "tkt_race_s",
+            "usr_race_s",
+            "shr_race",
+            &sender.node_id,
+            10_000_000,
+            10_000_000,
+            0,
+            now + 600,
+        );
+        send_envelope_smart(None, Some(&relay_url), Some(&sender_tkt), &sealed)
+            .await
+            .unwrap();
+
+        let recv_tkt = sign_ticket_full(
+            &kp,
+            "tkt_race_r",
+            "usr_race_r",
+            "shr_race",
+            &receiver.node_id,
+            10_000_000,
+            10_000_000,
+            0,
+            now + 600,
+        );
+        let recv_hdr = recv_tkt.to_header_b64().unwrap();
+        let poll_url = format!("{relay_url}/v1/relay/poll/{}", receiver.node_id);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let b = barrier.clone();
+            let url = poll_url.clone();
+            let hdr = recv_hdr.clone();
+            handles.push(tokio::spawn(async move {
+                let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                b.wait().await;
+                let resp = client
+                    .get(&url)
+                    .header("X-Relay-Ticket", &hdr)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = resp.bytes().await.unwrap();
+                let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let count = val["items"].as_array().map(|a| a.len()).unwrap_or(0);
+                (count, body.len() as u64)
+            }));
+        }
+
+        let (c1, len1) = handles.remove(0).await.unwrap();
+        let (c2, len2) = handles.remove(0).await.unwrap();
+        assert_eq!(c1 + c2, 1, "strictly 1 concurrent poll must receive the envelope");
+        assert!(
+            (c1 == 1 && c2 == 0) || (c1 == 0 && c2 == 1),
+            "expected (1, 0) or (0, 1), got ({c1}, {c2})"
+        );
+        let expected_billed = if c1 == 1 { len1 } else { len2 };
+        assert_eq!(
+            state_ref.meter.total_for_user("usr_race_r"),
+            expected_billed,
+            "receiver must be billed strictly once for the single delivered poll"
+        );
+        assert_eq!(
+            state_ref
+                .metrics
+                .envelopes_polled_total
+                .load(Ordering::Relaxed),
+            1
+        );
+
+        srv_task.abort();
     }
 }
