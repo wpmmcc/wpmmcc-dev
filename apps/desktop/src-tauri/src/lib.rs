@@ -1498,7 +1498,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       const hasBus =
         asideText.includes("e2e.native.ping") || asideText.includes("native-window-ok");
       return hasDeep && hasBus;
-    }, 3000, 100);
+    }, 8000, 120);
     const asideSnapshot = document.querySelector("aside")?.innerText || "";
     report.bus_event_received =
       asideSnapshot.includes("e2e.native.ping") || asideSnapshot.includes("native-window-ok");
@@ -2154,7 +2154,9 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                 let driver_app = app.handle().clone();
                 let driver_path = report_path;
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    // Wait 4s so cold macOS CI WKWebView + React `useEffect` event listeners
+                    // are fully mounted before emitting one-shot deeplink & bus-event probes.
+                    tokio::time::sleep(std::time::Duration::from_millis(4000)).await;
                     if let Some(window) = driver_app.get_webview_window("main") {
                         let _ = window.show();
                         let meta = capture_native_window_meta(&window);
@@ -2173,7 +2175,7 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                             token: "wpt_native_e2e_tok".to_string(),
                         },
                     );
-                    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     let _ = driver_app.emit(
                         "wpmmcc://bus-event",
                         BusEvent {
@@ -2182,7 +2184,7 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                             detail: "native-window-ok".to_string(),
                         },
                     );
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
                     if let Some(window) = driver_app.get_webview_window("main") {
                         let eval_script = build_native_ui_e2e_script();

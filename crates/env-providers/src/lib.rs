@@ -1026,12 +1026,25 @@ fn infer_prepare_command(ctx: &EnvContext, spec: &ServiceSpec) -> Result<Option<
     Ok(cmd)
 }
 
+fn compose_subcommand_supported(bin: &Path) -> bool {
+    std::process::Command::new(bin)
+        .args(["compose", "version"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn resolve_compose_engine(ctx: &EnvContext) -> Option<(&'static str, PathBuf)> {
     let podman = detect_binary("podman", ctx);
-    if podman.available {
-        return Some(("podman", PathBuf::from(podman.detail)));
-    }
     let docker = detect_binary("docker", ctx);
+    if podman.available {
+        let p = PathBuf::from(&podman.detail);
+        if compose_subcommand_supported(&p) || !docker.available {
+            return Some(("podman", p));
+        }
+    }
     if docker.available {
         return Some(("docker", PathBuf::from(docker.detail)));
     }

@@ -108,7 +108,7 @@ impl ProcessManager {
             let mut std_cmd = std::process::Command::new("cmd");
             std_cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
             std_cmd.arg("/C");
-            std_cmd.raw_arg(format!("\"{normalized} > \"{log_p}\" 2>&1 < NUL\""));
+            std_cmd.raw_arg(format!("\"({normalized}) > \"{log_p}\" 2>&1 < NUL\""));
             let mut tc = tokio::process::Command::from(std_cmd);
             tc.current_dir(&workdir).kill_on_drop(false);
             tc

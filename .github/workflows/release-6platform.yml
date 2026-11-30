@@ -115,7 +115,9 @@ jobs:
       - name: Build Tauri 2 Desktop Verification Bundle (workflow_dispatch, no draft release)
         if: "!startsWith(github.ref, 'refs/tags/')"
         run: |
-          pnpm --dir apps/desktop tauri build ${{ matrix.tauri_args }} --config src-tauri/tauri.release.conf.json --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          python -c "import json, pathlib; pathlib.Path('apps/desktop/src-tauri/tauri.verify.conf.json').write_text(json.dumps(dict(bundle=dict(createUpdaterArtifacts=False))) + chr(10), encoding='utf-8')"
+          pnpm --dir apps/desktop tauri build ${{ matrix.tauri_args }} --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.verify.conf.json
+          python -c "import pathlib; pathlib.Path('apps/desktop/src-tauri/tauri.verify.conf.json').unlink(missing_ok=True)"
 
       - name: Post-Build Installer Lifecycle Verification — Windows (NSIS silent install / HKCU deeplink / smoke / uninstall)
         if: runner.os == 'Windows'
