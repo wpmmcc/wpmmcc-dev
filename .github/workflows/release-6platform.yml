@@ -189,9 +189,9 @@ jobs:
             throw "Expected HKCU:\Software\Classes\wpmmcc URL scheme key missing after NSIS install"
           }
 
-          & $installedExe.FullName --profile inst-verify --smoke-test
-          if ($LASTEXITCODE -ne 0) {
-            throw "Installed wpmmcc-desktop.exe --smoke-test failed with code $LASTEXITCODE"
+          $smokeProc = Start-Process -FilePath $installedExe.FullName -ArgumentList @("--profile", "inst-verify", "--smoke-test") -Wait -PassThru
+          if ($smokeProc.ExitCode -ne 0) {
+            throw "Installed wpmmcc-desktop.exe --smoke-test failed with code $($smokeProc.ExitCode)"
           }
 
           if ((Get-Content -Path $sentinel -Raw).Trim() -ne "USER_PROJECT_MUST_SURVIVE_INSTALL_UNINSTALL") {

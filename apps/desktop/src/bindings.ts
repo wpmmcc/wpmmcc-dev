@@ -21,6 +21,7 @@ export const commands = {
 	watchProject: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("watch_project", { projectDir }, options),
 	checkDesktopUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckDto_Serialize>("check_desktop_update", undefined, options),
 	finishUiE2e: (report: JsonPayload, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("finish_ui_e2e", { report }, options),
+	emitE2eNativeProbes: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("emit_e2e_native_probes", undefined, options),
 	listPendingL3CliRequests: (options?: InvokeOptions) => __TAURI_INVOKE<L3PendingRequestDto_Serialize[]>("list_pending_l3_cli_requests", undefined, options),
 	approvePendingL3CliRequest: (requestId: string, ttlSecs: number | null, options?: InvokeOptions) => __TAURI_INVOKE<L3ApprovalTicketDto_Serialize>("approve_pending_l3_cli_request", { requestId, ttlSecs }, options),
 };

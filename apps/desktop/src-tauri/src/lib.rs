@@ -577,6 +577,37 @@ fn approve_pending_l3_cli_request(
     })
 }
 
+#[tauri::command]
+#[specta::specta]
+async fn emit_e2e_native_probes(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    if state.ui_e2e_report_path.is_none() {
+        return Ok(false);
+    }
+    let _ = app.emit(
+        "wpmmcc://deeplink-auth",
+        DeeplinkAuthPayload {
+            api_url: "http://127.0.0.1:18999".to_string(),
+            email: "native-e2e@example.com".to_string(),
+            token: "wpt_native_e2e_tok".to_string(),
+        },
+    );
+    // Let the frontend's `cloud_login` dispatch (and its `cloud.login.completed` bus event)
+    // finish BEFORE emitting `e2e.native.ping` so `lastBusEvent` is not overwritten.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let _ = app.emit(
+        "wpmmcc://bus-event",
+        BusEvent {
+            event: "e2e.native.ping".to_string(),
+            project_id: None,
+            detail: "native-window-ok".to_string(),
+        },
+    );
+    Ok(true)
+}
+
 fn create_specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new().commands(collect_commands![
         get_profile_info,
@@ -595,6 +626,7 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         watch_project,
         check_desktop_update,
         finish_ui_e2e,
+        emit_e2e_native_probes,
         list_pending_l3_cli_requests,
         approve_pending_l3_cli_request
     ])
@@ -1491,14 +1523,26 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     const updateCheck = await invoke("check_desktop_update");
     report.updater_check = updateCheck ?? null;
 
-    // 3. Verify emitted wpmmcc://deeplink-auth & wpmmcc://bus-event
-    await waitUntil(() => {
+    // 3. Emit & verify wpmmcc://deeplink-auth & wpmmcc://bus-event AFTER React mount so headless CI VMs never miss them
+    await sleep(350);
+    await invoke("emit_e2e_native_probes");
+    let probesReady = await waitUntil(() => {
       const asideText = document.querySelector("aside")?.innerText || "";
       const hasDeep = asideText.includes("DeepLink native-e2e@example.com");
       const hasBus =
         asideText.includes("e2e.native.ping") || asideText.includes("native-window-ok");
       return hasDeep && hasBus;
-    }, 8000, 120);
+    }, 3000, 120);
+    if (!probesReady) {
+      await invoke("emit_e2e_native_probes");
+      await waitUntil(() => {
+        const asideText = document.querySelector("aside")?.innerText || "";
+        const hasDeep = asideText.includes("DeepLink native-e2e@example.com");
+        const hasBus =
+          asideText.includes("e2e.native.ping") || asideText.includes("native-window-ok");
+        return hasDeep && hasBus;
+      }, 4000, 120);
+    }
     const asideSnapshot = document.querySelector("aside")?.innerText || "";
     report.bus_event_received =
       asideSnapshot.includes("e2e.native.ping") || asideSnapshot.includes("native-window-ok");
@@ -2154,9 +2198,7 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                 let driver_app = app.handle().clone();
                 let driver_path = report_path;
                 tauri::async_runtime::spawn(async move {
-                    // Wait 4s so cold macOS CI WKWebView + React `useEffect` event listeners
-                    // are fully mounted before emitting one-shot deeplink & bus-event probes.
-                    tokio::time::sleep(std::time::Duration::from_millis(4000)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                     if let Some(window) = driver_app.get_webview_window("main") {
                         let _ = window.show();
                         let meta = capture_native_window_meta(&window);
@@ -2166,25 +2208,6 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                             *guard = Some(meta);
                         }
                     }
-
-                    let _ = driver_app.emit(
-                        "wpmmcc://deeplink-auth",
-                        DeeplinkAuthPayload {
-                            api_url: "http://127.0.0.1:18999".to_string(),
-                            email: "native-e2e@example.com".to_string(),
-                            token: "wpt_native_e2e_tok".to_string(),
-                        },
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    let _ = driver_app.emit(
-                        "wpmmcc://bus-event",
-                        BusEvent {
-                            event: "e2e.native.ping".to_string(),
-                            project_id: None,
-                            detail: "native-window-ok".to_string(),
-                        },
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
                     if let Some(window) = driver_app.get_webview_window("main") {
                         let eval_script = build_native_ui_e2e_script();
