@@ -1068,17 +1068,34 @@ class SixPlatformRunner:
 
             lan_ip = discover_non_loopback_ipv4()
             non_lo = [a for a in b_addrs if not a.startswith("127.") and not a.startswith("localhost:")]
-            target_addr = non_lo[0] if non_lo else b_addrs[0]
-            if lan_ip and any(a.startswith(f"{lan_ip}:") for a in non_lo):
-                target_addr = next(a for a in non_lo if a.startswith(f"{lan_ip}:"))
-            thost, tport_s = target_addr.rsplit(":", 1)
+            ordered_addrs: list[str] = []
+            if lan_ip:
+                for a in non_lo:
+                    if a.startswith(f"{lan_ip}:") and a not in ordered_addrs:
+                        ordered_addrs.append(a)
+            for a in non_lo + b_addrs:
+                if a not in ordered_addrs:
+                    ordered_addrs.append(a)
 
             # R-08: Raw TCP tampered PUSH MUST be rejected BEFORE ACK with ERR AUTH_FAILED
-            with socket.create_connection((thost, int(tport_s)), timeout=5) as sock:
-                bad = b"WPME2EE1" + b"\x00" * 40
-                sock.sendall(f"PUSH {shr_id} xfer_plat6_bad 1 {len(bad)}\n".encode("ascii") + bad)
-                reply = sock.recv(256).decode("utf-8", errors="replace").strip()
-            assert_true(reply == "ERR AUTH_FAILED", f"PLAT-06 expected ERR AUTH_FAILED on tampered PUSH, got {reply!r}")
+            # Iterate candidates (LAN IP first, falling back to loopback if OS firewall blocks non-loopback)
+            reply = ""
+            last_sock_err: Exception | None = None
+            for cand_addr in ordered_addrs:
+                thost, tport_s = cand_addr.rsplit(":", 1)
+                try:
+                    with socket.create_connection((thost, int(tport_s)), timeout=2.5) as sock:
+                        bad = b"WPME2EE1" + b"\x00" * 40
+                        sock.sendall(f"PUSH {shr_id} xfer_plat6_bad 1 {len(bad)}\n".encode("ascii") + bad)
+                        reply = sock.recv(256).decode("utf-8", errors="replace").strip()
+                    break
+                except OSError as exc:
+                    last_sock_err = exc
+                    continue
+            assert_true(
+                reply == "ERR AUTH_FAILED",
+                f"PLAT-06 expected ERR AUTH_FAILED on tampered PUSH across {ordered_addrs}, got {reply!r} (last_err={last_sock_err})",
+            )
 
             # R-03: Peer A direct push (`--relay-url direct://`) succeeds over Peer B's DirectSyncListener!
             rc_dp, env_dp, _ = self.run_cli(

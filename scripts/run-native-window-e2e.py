@@ -75,10 +75,36 @@ BUGGY_APP_HTML = """<!doctype html>
 """
 
 
+def resolve_openssl_bin() -> str:
+    candidates: list[str] = [
+        "/opt/homebrew/opt/openssl@3/bin/openssl",
+        "/usr/local/opt/openssl@3/bin/openssl",
+        "/opt/homebrew/opt/openssl@1.1/bin/openssl",
+        "/usr/local/opt/openssl@1.1/bin/openssl",
+    ]
+    which_bin = shutil.which("openssl")
+    if which_bin and which_bin not in candidates:
+        candidates.append(which_bin)
+    fallback: str | None = None
+    for cand in candidates:
+        if not cand or not pathlib.Path(cand).is_file():
+            continue
+        if fallback is None:
+            fallback = cand
+        try:
+            ver = subprocess.run([cand, "version"], capture_output=True, text=True, timeout=5)
+            out = (ver.stdout or "") + (ver.stderr or "")
+            if "OpenSSL 3." in out or "OpenSSL 1.1.1" in out:
+                return cand
+        except Exception:
+            continue
+    if fallback:
+        return fallback
+    raise RuntimeError("openssl CLI is required for Ed25519 registry signing in E2E tests")
+
+
 def generate_ed25519_keypair(tmp_dir: pathlib.Path) -> tuple[pathlib.Path, str]:
-    openssl_bin = shutil.which("openssl")
-    if not openssl_bin:
-        raise RuntimeError("openssl CLI is required for Ed25519 registry signing in E2E tests")
+    openssl_bin = resolve_openssl_bin()
     priv_pem = tmp_dir / "trackb-ed25519.pem"
     pub_der = tmp_dir / "trackb-ed25519.pub.der"
     subprocess.run(
@@ -115,9 +141,7 @@ def sign_ed25519_registry_envelope(
     asset_kind: str,
     payload_json: str,
 ) -> dict[str, str]:
-    openssl_bin = shutil.which("openssl")
-    if not openssl_bin:
-        raise RuntimeError("openssl CLI not found")
+    openssl_bin = resolve_openssl_bin()
     canonical = f"wpmmcc-registry-v1\n{version}\n{asset_kind}\n{payload_json}".encode("utf-8")
     msg_file = tmp_dir / "registry-sign-msg.bin"
     sig_file = tmp_dir / "registry-sign-sig.bin"

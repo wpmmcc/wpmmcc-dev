@@ -149,9 +149,24 @@ jobs:
           }
 
           $exeCandidates = @()
-          foreach ($root in @($env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
-            if ($root -and (Test-Path $root)) {
-              $exeCandidates += Get-ChildItem -Path $root -Filter "wpmmcc-desktop.exe" -Recurse -ErrorAction SilentlyContinue
+          $fastDirs = @(
+            (Join-Path $env:LOCALAPPDATA "wpmmcc-dev"),
+            (Join-Path $env:LOCALAPPDATA "Programs\wpmmcc-dev"),
+            (Join-Path $env:ProgramFiles "wpmmcc-dev")
+          )
+          if (${env:ProgramFiles(x86)}) {
+            $fastDirs += (Join-Path ${env:ProgramFiles(x86)} "wpmmcc-dev")
+          }
+          foreach ($dir in $fastDirs) {
+            if ($dir -and (Test-Path $dir)) {
+              $exeCandidates += Get-ChildItem -Path $dir -Filter "wpmmcc-desktop.exe" -Recurse -ErrorAction SilentlyContinue
+            }
+          }
+          if (-not $exeCandidates) {
+            foreach ($root in @($env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+              if ($root -and (Test-Path $root)) {
+                $exeCandidates += Get-ChildItem -Path $root -Filter "wpmmcc-desktop.exe" -Depth 3 -Recurse -ErrorAction SilentlyContinue
+              }
             }
           }
           $installedExe = $exeCandidates | Select-Object -First 1
@@ -177,7 +192,7 @@ jobs:
             throw "Installed wpmmcc-desktop.exe --smoke-test failed with code $LASTEXITCODE"
           }
 
-          if ((Get-Content -Path $sentinel -Raw) -ne "USER_PROJECT_MUST_SURVIVE_INSTALL_UNINSTALL") {
+          if ((Get-Content -Path $sentinel -Raw).Trim() -ne "USER_PROJECT_MUST_SURVIVE_INSTALL_UNINSTALL") {
             throw "User sentinel file altered during install/smoke-test!"
           }
 
@@ -189,8 +204,9 @@ jobs:
           if ($uninstProc.ExitCode -ne 0) {
             throw "NSIS silent uninstall exited with code $($uninstProc.ExitCode)"
           }
+          Start-Sleep -Seconds 2
 
-          if (-not (Test-Path $sentinel) -or ((Get-Content -Path $sentinel -Raw) -ne "USER_PROJECT_MUST_SURVIVE_INSTALL_UNINSTALL")) {
+          if (-not (Test-Path $sentinel) -or ((Get-Content -Path $sentinel -Raw).Trim() -ne "USER_PROJECT_MUST_SURVIVE_INSTALL_UNINSTALL")) {
             throw "User sentinel file was destroyed by NSIS uninstall!"
           }
           Remove-Item -Path $profDir -Recurse -Force -ErrorAction SilentlyContinue

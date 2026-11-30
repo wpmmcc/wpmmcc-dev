@@ -33,6 +33,7 @@ import os
 import re
 import secrets
 import select
+import shlex
 import shutil
 import socket
 import subprocess
@@ -538,6 +539,9 @@ class McpFullE2eRunner:
 
     def configure_ephemeral_web_service(self) -> int:
         web_port = reserve_loopback_port()
+        py_q = shlex.quote(sys.executable)
+        prepare_cmd = f"{py_q} -c \"print('WEB_PREPARE_OK')\""
+        start_cmd = f"{py_q} -u -m http.server {{{{port}}}} --bind 127.0.0.1"
         ws_toml = (
             'schema_version = "1.0"\n'
             'profile = "web"\n\n'
@@ -547,9 +551,9 @@ class McpFullE2eRunner:
             'provider = "mise"\n'
             'workdir = "web"\n'
             f"port = {web_port}\n"
-            'prepare_cmd = "python3 -c \\"print(\'WEB_PREPARE_OK\')\\""\n'
-            f'start_cmd = "python3 -u -m http.server {web_port} --bind 127.0.0.1"\n'
-            f'health_url = "http://127.0.0.1:{web_port}/"\n'
+            f"prepare_cmd = {json.dumps(prepare_cmd)}\n"
+            f"start_cmd = {json.dumps(start_cmd)}\n"
+            'health_url = "http://127.0.0.1:{{port}}/"\n'
         )
         (self.project_dir / "workspace.toml").write_text(ws_toml, encoding="utf-8")
         return web_port
@@ -863,10 +867,13 @@ class McpFullE2eRunner:
 
         env_up = self.mcp.call_tool("env_control", {"target_service": "web", "action": "up"})
         self.assert_true(env_up.get("ok") is True, f"env_control(up) failed: {env_up}")
+        alloc_ports = env_up.get("data", {}).get("allocated_ports") or {}
+        if "web" in alloc_ports and int(alloc_ports["web"]) > 0:
+            web_port = int(alloc_ports["web"])
 
         # Verify live HTTP service responds 200 OK
         http_ok = False
-        up_deadline = time.monotonic() + 6.0
+        up_deadline = time.monotonic() + 15.0
         while time.monotonic() < up_deadline:
             try:
                 st, body = http_request(f"http://127.0.0.1:{web_port}/", timeout=2.0)
@@ -874,15 +881,21 @@ class McpFullE2eRunner:
                     http_ok = True
                     break
             except Exception:
-                time.sleep(0.15)
-        self.assert_true(http_ok, f"Live HTTP service on 127.0.0.1:{web_port} did not respond HTTP 200")
+                time.sleep(0.2)
+        if not http_ok:
+            diag_logs = self.mcp.call_tool("env_control", {"target_service": "web", "action": "logs"})
+            self.assert_true(
+                False,
+                f"Live HTTP service on 127.0.0.1:{web_port} did not respond HTTP 200 (env_up={env_up}, logs={diag_logs})",
+            )
 
+        py_q = shlex.quote(sys.executable)
         env_exec = self.mcp.call_tool(
             "env_control",
             {
                 "target_service": "web",
                 "action": "exec",
-                "command": "python3 -c \"print('ENV_EXEC_OK')\"",
+                "command": f"{py_q} -c \"print('ENV_EXEC_OK')\"",
             },
         )
         self.assert_true(

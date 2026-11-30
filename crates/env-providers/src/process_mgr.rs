@@ -95,6 +95,8 @@ impl ProcessManager {
             .stdout(Stdio::from(log_out))
             .stderr(Stdio::from(log_err))
             .kill_on_drop(false);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         for (k, v) in &effective_env {
             cmd.env(k, v);
@@ -131,6 +133,11 @@ impl ProcessManager {
         let mut stopped = false;
         let target_key = process_key(project_root, service_id);
         if let Some(mut child) = self.children.lock().await.remove(&target_key) {
+            if let Some(pid) = child.id()
+                && pid > 0
+            {
+                let _ = terminate_pid(pid).await;
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             stopped = true;
@@ -163,6 +170,11 @@ impl ProcessManager {
             }
         }
         for mut child in drained {
+            if let Some(pid) = child.id()
+                && pid > 0
+            {
+                let _ = terminate_pid(pid).await;
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
@@ -824,13 +836,20 @@ fn has_real_binary_on_path(exe_name: &str) -> bool {
     false
 }
 
-pub(crate) fn shell_command(command: &str) -> tokio::process::Command {
+/// Build a cross-OS shell `Command` without Windows CRT backslash-escaping inner quotes.
+pub fn shell_command(command: &str) -> tokio::process::Command {
     let normalized = normalize_cross_os_command(command);
-    if cfg!(target_os = "windows") {
-        let mut c = tokio::process::Command::new("cmd");
-        c.args(["/C", &normalized]);
-        c
-    } else {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let mut std_cmd = std::process::Command::new("cmd");
+        std_cmd.arg("/C");
+        std_cmd.raw_arg(format!("\"{normalized}\""));
+        tokio::process::Command::from(std_cmd)
+    }
+    #[cfg(not(windows))]
+    {
         let mut c = tokio::process::Command::new("sh");
         c.args(["-c", &normalized]);
         c
@@ -877,13 +896,46 @@ fn process_key(project_root: &Path, service_id: &str) -> String {
 async fn terminate_pid(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        tokio::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
+        let pgid_target = format!("-{pid}");
+        let pid_str = pid.to_string();
+        let pg_ok = tokio::process::Command::new("kill")
+            .args(["-TERM", "--", &pgid_target])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .await
-            .is_ok_and(|s| s.success())
+            .is_ok_and(|s| s.success());
+        let p_ok = tokio::process::Command::new("kill")
+            .args(["-TERM", &pid_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+
+        for _ in 0..6 {
+            if !is_pid_alive(pid) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        // Always issue SIGKILL to the dedicated process group so any lingering forked
+        // children (e.g. Ubuntu `dash` -> `python3` / `node`) release listening ports immediately.
+        let _ = tokio::process::Command::new("kill")
+            .args(["-KILL", "--", &pgid_target])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        let _ = tokio::process::Command::new("kill")
+            .args(["-KILL", &pid_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+
+        pg_ok || p_ok
     }
     #[cfg(windows)]
     {

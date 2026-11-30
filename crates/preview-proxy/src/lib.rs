@@ -295,17 +295,9 @@ pub async fn execute_run_target(
         &effective_env,
         &declared_runtimes,
     );
-    let normalized_cmd =
-        wpmmcc_env_providers::process_mgr::normalize_cross_os_command(&rewritten_cmd);
-    let mut cmd = if cfg!(target_os = "windows") {
-        let mut c = tokio::process::Command::new("cmd");
-        c.args(["/C", &normalized_cmd]);
-        c
-    } else {
-        let mut c = tokio::process::Command::new("sh");
-        c.args(["-c", &normalized_cmd]);
-        c
-    };
+    let mut cmd = wpmmcc_env_providers::shell_command(&rewritten_cmd);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     cmd.current_dir(project_root);
     for (k, v) in &effective_env {

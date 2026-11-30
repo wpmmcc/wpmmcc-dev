@@ -14,11 +14,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 pub use process_mgr::{
     detect_binary_in_path, is_pid_alive, quote_executable_for_shell, quote_shell_arg,
-    resolve_binary_in_dirs, rewrite_command_for_managed_runtimes,
+    resolve_binary_in_dirs, rewrite_command_for_managed_runtimes, shell_command,
 };
-use process_mgr::{
-    ProcessManager, read_pid_record, read_service_logs, resolve_workdir_in_project, shell_command,
-};
+use process_mgr::{ProcessManager, read_pid_record, read_service_logs, resolve_workdir_in_project};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
