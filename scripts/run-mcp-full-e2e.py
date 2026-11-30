@@ -541,7 +541,14 @@ class McpFullE2eRunner:
         web_port = reserve_loopback_port()
         py_q = shlex.quote(sys.executable)
         prepare_cmd = f"{py_q} -c \"print('WEB_PREPARE_OK')\""
-        start_cmd = f"{py_q} -u -m http.server {{{{port}}}} --bind 127.0.0.1"
+        # Use TCPServer directly so HTTPServer.server_bind never calls socket.getfqdn() (30s mDNSResponder stall on macOS CI)
+        start_cmd = (
+            f"{py_q} -u -c "
+            '"import http.server,socketserver; '
+            "socketserver.TCPServer.allow_reuse_address=True; "
+            "socketserver.TCPServer(('127.0.0.1', {{port}}), "
+            'http.server.SimpleHTTPRequestHandler).serve_forever()"'
+        )
         ws_toml = (
             'schema_version = "1.0"\n'
             'profile = "web"\n\n'

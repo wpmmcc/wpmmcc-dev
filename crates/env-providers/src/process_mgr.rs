@@ -60,8 +60,12 @@ impl ProcessManager {
         fs::create_dir_all(&logs_dir)?;
 
         let log_path = logs_dir.join(format!("{}.log", spec.id));
-        let log_out = File::create(&log_path)?;
-        let log_err = log_out.try_clone()?;
+        #[cfg(windows)]
+        {
+            // Touch/truncate the log file and close the handle BEFORE spawning `cmd.exe`
+            // so `cmd.exe` can open it for redirection without sharing violations.
+            let _ = File::create(&log_path)?;
+        }
 
         let mut effective_env = ctx.scoped_env.clone();
         if !effective_env.contains_key("UV_PYTHON_INSTALL_DIR")
@@ -89,14 +93,41 @@ impl ProcessManager {
         let effective_cmd =
             rewrite_command_for_managed_runtimes(&interpolated, &effective_env, &spec.runtimes);
 
-        let mut cmd = shell_command(&effective_cmd);
-        cmd.current_dir(&workdir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_out))
-            .stderr(Stdio::from(log_err))
-            .kill_on_drop(false);
-        #[cfg(unix)]
-        cmd.process_group(0);
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+            let normalized = normalize_cross_os_command(&effective_cmd);
+            let log_p = log_path.to_string_lossy();
+            // Do NOT customize stdin/stdout/stderr on Windows so Rust sets `bInheritHandles=FALSE`
+            // in `CreateProcessW`: background daemons will never inherit parent CLI stdout/stderr
+            // pipes and stall `subprocess.communicate()` callers.
+            let mut std_cmd = std::process::Command::new("cmd");
+            std_cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+            std_cmd.arg("/C");
+            std_cmd.raw_arg(format!("\"{normalized} > \"{log_p}\" 2>&1 < NUL\""));
+            let mut tc = tokio::process::Command::from(std_cmd);
+            tc.current_dir(&workdir).kill_on_drop(false);
+            tc
+        };
+
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let log_out = File::create(&log_path)?;
+            let log_err = log_out.try_clone()?;
+            let mut tc = shell_command(&effective_cmd);
+            tc.current_dir(&workdir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log_out))
+                .stderr(Stdio::from(log_err))
+                .kill_on_drop(false);
+            #[cfg(unix)]
+            tc.process_group(0);
+            tc
+        };
 
         for (k, v) in &effective_env {
             cmd.env(k, v);

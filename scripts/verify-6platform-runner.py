@@ -504,15 +504,20 @@ class SixPlatformRunner:
         if ui_ticket:
             cmd.extend(["--ui-ticket", ui_ticket])
         cmd.extend(args)
-        proc = subprocess.run(
-            cmd,
-            env=clean_env(),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        return proc.returncode, extract_json_envelope(proc.stdout), proc.stderr
+        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+            proc = subprocess.run(
+                cmd,
+                env=clean_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=out_f,
+                stderr=err_f,
+                timeout=timeout,
+            )
+            out_f.seek(0)
+            err_f.seek(0)
+            stdout_txt = out_f.read().decode("utf-8", errors="replace")
+            stderr_txt = err_f.read().decode("utf-8", errors="replace")
+        return proc.returncode, extract_json_envelope(stdout_txt), stderr_txt
 
     def run_cli_l3(
         self,
@@ -838,7 +843,14 @@ class SixPlatformRunner:
     # PLAT-05 (ISS-21): Multi-project + Git Worktree concurrent live HTTP allocation (3 distinct ports)
     # ------------------------------------------------------------------
     def test_plat05_multiproject_and_worktree_ports(self) -> None:
-        start_cmd_raw = f'"{sys.executable}" -u -m http.server {{{{port}}}} --bind 127.0.0.1'
+        # Use TCPServer directly (avoids HTTPServer.server_bind -> socket.getfqdn() mDNS stall on macOS CI)
+        start_cmd_raw = (
+            f'"{sys.executable}" -u -c '
+            '"import http.server,socketserver; '
+            "socketserver.TCPServer.allow_reuse_address=True; "
+            "socketserver.TCPServer(('127.0.0.1', {{port}}), "
+            'http.server.SimpleHTTPRequestHandler).serve_forever()"'
+        )
         start_cmd_toml = json.dumps(start_cmd_raw)
 
         def setup_http_project(d: Path, name: str, tag: str) -> None:

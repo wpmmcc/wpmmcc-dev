@@ -59,6 +59,13 @@ if ! command -v pg_dump >/dev/null 2>&1; then
     echo "ERROR: required command 'pg_dump' not found in PATH (and 'docker' fallback is unavailable)." >&2
     exit 1
   fi
+else
+  # Ubuntu 22.04 ships pg_dump 14.x by default, which aborts against PostgreSQL 16 servers.
+  # Automatically fall back to the postgres:16-alpine Docker image when host pg_dump < 16.
+  pg_dump_major="$(pg_dump --version 2>/dev/null | sed -nE 's/.* ([0-9]+)\.[0-9]+.*/\1/p' | head -n 1 || true)"
+  if [[ -n "$pg_dump_major" && "$pg_dump_major" -lt 16 ]] && command -v docker >/dev/null 2>&1; then
+    USE_DOCKER_PG_DUMP=1
+  fi
 fi
 
 rewrite_docker_host_url() {
