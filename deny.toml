@@ -9,7 +9,9 @@ all-features = true
 db-path = "~/.cargo/advisory-dbs"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Transitive dependency required by tauri v2, specta, and sqlx; unmaintained notice only (zero CVE/unsoundness) with no upstream replacement yet" },
+]
 
 [licenses]
 confidence-threshold = 0.8

@@ -6,8 +6,8 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 
 | Check | Result | Policy |
 | --- | --- | --- |
-| Total Resolved Third-Party Rust Crates | `731` | Workspace members excluded |
-| Unique SPDX License Expressions | `39` | Verified against `deny.toml` permissive allowlist |
+| Total Resolved Third-Party Rust Crates | `729` | Workspace members excluded |
+| Unique SPDX License Expressions | `38` | Verified against `deny.toml` permissive allowlist |
 | Banned OpenSSL Crates (`openssl`, `openssl-sys`) | `0` | Must equal `0` (pure `rustls` + `ring`) |
 | Banned Copyleft Dependencies (`GPL` / `AGPL` / `SSPL` required) | `0` | Must equal `0` |
 
@@ -15,8 +15,8 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 
 | License Expression | Crate Count |
 | --- | ---: |
-| `MIT OR Apache-2.0` | 332 |
-| `MIT` | 150 |
+| `MIT OR Apache-2.0` | 330 |
+| `MIT` | 152 |
 | `Apache-2.0 OR MIT` | 98 |
 | `MIT/Apache-2.0` | 22 |
 | `Zlib OR Apache-2.0 OR MIT` | 21 |
@@ -31,7 +31,6 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `Apache-2.0 OR ISC OR MIT` | 3 |
 | `Apache-2.0/MIT` | 3 |
 | `MIT OR Apache-2.0 OR Zlib` | 3 |
-| `BSD-2-Clause OR Apache-2.0 OR MIT` | 2 |
 | `BSD-3-Clause OR MIT OR Apache-2.0` | 2 |
 | `CC0-1.0 OR MIT-0 OR Apache-2.0` | 2 |
 | `CDLA-Permissive-2.0` | 2 |
@@ -63,7 +62,6 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `aead` | `0.6.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `aes` | `0.9.4` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/block-ciphers |
 | `aes-gcm` | `0.11.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/AEADs |
-| `ahash` | `0.8.15` | `MIT OR Apache-2.0` | https://github.com/tkaitchuck/ahash |
 | `aho-corasick` | `1.1.5` | `Unlicense OR MIT` | https://github.com/BurntSushi/aho-corasick |
 | `alloc-no-stdlib` | `3.0.0` | `BSD-3-Clause` | https://github.com/dropbox/rust-alloc-no-stdlib |
 | `alloc-stdlib` | `0.3.0` | `BSD-3-Clause` | https://github.com/dropbox/rust-alloc-no-stdlib |
@@ -271,11 +269,10 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `gtk-sys` | `0.18.2` | `MIT` | https://github.com/gtk-rs/gtk3-rs |
 | `gtk3-macros` | `0.18.2` | `MIT` | https://github.com/gtk-rs/gtk3-rs |
 | `hashbrown` | `0.12.3` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
-| `hashbrown` | `0.14.5` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
 | `hashbrown` | `0.16.1` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
 | `hashbrown` | `0.17.2` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
 | `hashlink` | `0.11.1` | `MIT OR Apache-2.0` | https://github.com/djc/hashlink |
-| `hashlink` | `0.9.1` | `MIT OR Apache-2.0` | https://github.com/kyren/hashlink |
+| `hashlink` | `0.12.2` | `MIT OR Apache-2.0` | https://github.com/djc/hashlink |
 | `heck` | `0.4.1` | `MIT OR Apache-2.0` | https://github.com/withoutboats/heck |
 | `heck` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/withoutboats/heck |
 | `hermit-abi` | `0.5.3` | `MIT OR Apache-2.0` | https://github.com/hermit-os/hermit-rs |
@@ -354,7 +351,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `libdbus-sys` | `0.2.7` | `Apache-2.0/MIT` | https://github.com/diwic/dbus-rs |
 | `libloading` | `0.7.4` | `ISC` | https://github.com/nagisa/rust_libloading/ |
 | `libredox` | `0.1.25` | `MIT` | https://gitlab.redox-os.org/redox-os/libredox.git |
-| `libsqlite3-sys` | `0.30.1` | `MIT` | https://github.com/rusqlite/rusqlite |
+| `libsqlite3-sys` | `0.40.0` | `MIT` | https://github.com/rusqlite/rusqlite |
 | `link-section` | `0.19.4` | `Apache-2.0 OR MIT` | https://github.com/mmastrac/linktime |
 | `linux-keyutils` | `0.2.5` | `Apache-2.0 OR MIT` | https://github.com/landhb/linux-keyutils |
 | `linux-raw-sys` | `0.12.1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/sunfishcode/linux-raw-sys |
@@ -497,7 +494,8 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `rmcp` | `3.12.0` | `Apache-2.0` | https://github.com/modelcontextprotocol/rust-sdk/ |
 | `rmcp-macros` | `3.12.0` | `Apache-2.0` | https://github.com/modelcontextprotocol/rust-sdk/ |
 | `rsa` | `0.10.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/RSA |
-| `rusqlite` | `0.32.1` | `MIT` | https://github.com/rusqlite/rusqlite |
+| `rsqlite-vfs` | `0.2.0` | `MIT` | https://github.com/Spxg/sqlite-wasm-rs |
+| `rusqlite` | `0.43.0` | `MIT` | https://github.com/rusqlite/rusqlite |
 | `russh` | `0.65.4` | `Apache-2.0` | https://github.com/warp-tech/russh |
 | `russh-cryptovec` | `0.62.0` | `Apache-2.0` | https://github.com/warp-tech/russh |
 | `russh-util` | `0.52.0` | `Apache-2.0` | https://github.com/warp-tech/russh |
@@ -574,6 +572,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `specta-util` | `0.0.15` | `MIT` | https://github.com/specta-rs/specta |
 | `spki` | `0.8.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
 | `sponge-cursor` | `0.1.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
+| `sqlite-wasm-rs` | `0.6.3` | `MIT` | https://github.com/Spxg/sqlite-wasm-rs |
 | `sqlx` | `0.9.0` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
 | `sqlx-core` | `0.9.0` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
 | `sqlx-macros` | `0.9.0` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
@@ -772,8 +771,6 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `zbus_macros` | `5.19.0` | `MIT` | https://github.com/z-galaxy/zbus/ |
 | `zbus_names` | `4.3.5` | `MIT` | https://github.com/z-galaxy/zbus/ |
 | `zcheapstr` | `1.4.0` | `MIT` | https://github.com/z-galaxy/zcheapstr/ |
-| `zerocopy` | `0.8.66` | `BSD-2-Clause OR Apache-2.0 OR MIT` | https://github.com/google/zerocopy |
-| `zerocopy-derive` | `0.8.66` | `BSD-2-Clause OR Apache-2.0 OR MIT` | https://github.com/google/zerocopy |
 | `zerofrom` | `0.1.8` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `zerofrom-derive` | `0.1.8` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `zeroize` | `1.9.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/utils |

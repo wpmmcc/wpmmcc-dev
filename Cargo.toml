@@ -72,7 +72,7 @@ flate2 = "1"
 tar = "0.4"
 zstd = "0.14"
 walkdir = "2.5"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres"] }
 keyring = { version = "3.6", features = ["apple-native", "windows-native", "linux-native"] }
 notify = "8.2"
