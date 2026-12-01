@@ -2,17 +2,28 @@ import { listen } from "@tauri-apps/api/event";
 import {
   commands,
   type AdvisoryWarning,
+  type BusEvent_Serialize,
+  type CommandDescriptorDto_Serialize,
+  type CommandError,
   type CommandRequest_Deserialize,
+  type CommandSurface,
   type DeeplinkAuthPayload,
   type DynamicCommandResponse_Serialize,
+  type ErrorCode,
+  type EventsPollResponse_Serialize,
+  type ExecutionRecord_Serialize,
   type GpuSummary,
   type HardwareDoctorResponse_Serialize,
   type HardwareReport_Serialize,
+  type IdempotencyMode,
   type L3ApprovalTicketDto_Serialize,
   type L3PendingRequestDto_Serialize,
+  type OperationRecord_Serialize,
+  type OperationState,
   type PreviewProxyInfo_Serialize,
   type PreviewTelemetryEvent_Serialize,
   type ProfileRuntimeInfo,
+  type ProtocolHandshake,
   type RunTargetDef_Serialize,
   type UpdateCheckDto,
   type UpdateInstallDto_Serialize,
@@ -21,10 +32,21 @@ import {
 
 export type {
   AdvisoryWarning,
+  BusEvent_Serialize as BusEvent,
+  CommandDescriptorDto_Serialize as CommandDescriptorDto,
+  CommandError,
+  CommandSurface,
   DeeplinkAuthPayload,
+  ErrorCode,
+  EventsPollResponse_Serialize as EventsPollResponse,
+  ExecutionRecord_Serialize as ExecutionRecord,
   GpuSummary,
+  IdempotencyMode,
   L3ApprovalTicketDto_Serialize as L3ApprovalTicketDto,
   L3PendingRequestDto_Serialize as L3PendingRequestDto,
+  OperationRecord_Serialize as OperationRecord,
+  OperationState,
+  ProtocolHandshake,
   UpdateCheckDto,
   UpdateInstallDto_Serialize as UpdateInstallDto,
   WorkspaceServiceBrief_Serialize,
@@ -240,10 +262,37 @@ export interface TemplateUpgradeDto {
 
 export type TemplateUpgradeReportDto = TemplateUpgradeDto;
 
-export interface BusEventDto {
-  event: string;
-  project_id: string | null;
-  detail: string;
+export type BusEventDto = BusEvent_Serialize;
+
+export interface BridgeError extends Error {
+  code?: ErrorCode | string;
+  hint?: string;
+  retryable?: boolean;
+  status?: number;
+}
+
+export function formatBusEventDetail(detail: unknown): string {
+  if (typeof detail === "string") return detail;
+  if (detail === null || detail === undefined) return "";
+  try {
+    return JSON.stringify(detail);
+  } catch {
+    return String(detail);
+  }
+}
+
+export function extractErrorCode(err: unknown): ErrorCode | string | null {
+  if (err && typeof err === "object" && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string" && code.trim()) {
+      return code.trim();
+    }
+  }
+  const msg = err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
+  const match = msg.match(
+    /\b(OWNER_UNAVAILABLE|UNSUPPORTED_PROTOCOL_VERSION|VERSION_CONFLICT|LEASE_CONFLICT|RESOURCE_BUSY|AUTH_HUMAN_APPROVAL_REQUIRED|AUTH_SCOPE_VIOLATION)\b/
+  );
+  return match ? match[1] : null;
 }
 
 export interface CloudSessionInfoDto {
@@ -601,26 +650,103 @@ async function uiBridgeFetch<T>(
   const resp = await fetch(path, init);
   if (!resp.ok) {
     let detail = "";
+    let code: ErrorCode | string | undefined;
+    let hint: string | undefined;
+    let retryable: boolean | undefined;
     try {
       const errBody = (await resp.json()) as {
-        error?: { message?: string } | string;
+        error?: { code?: string; message?: string; hint?: string; retryable?: boolean } | string;
       };
       if (typeof errBody?.error === "string" && errBody.error.trim()) {
         detail = `: ${errBody.error.trim()}`;
-      } else if (
-        errBody?.error &&
-        typeof errBody.error === "object" &&
-        typeof errBody.error.message === "string" &&
-        errBody.error.message.trim()
-      ) {
-        detail = `: ${errBody.error.message.trim()}`;
+      } else if (errBody?.error && typeof errBody.error === "object") {
+        if (typeof errBody.error.code === "string" && errBody.error.code.trim()) {
+          code = errBody.error.code.trim();
+        }
+        if (typeof errBody.error.hint === "string" && errBody.error.hint.trim()) {
+          hint = errBody.error.hint.trim();
+        }
+        if (typeof errBody.error.retryable === "boolean") {
+          retryable = errBody.error.retryable;
+        }
+        const msg =
+          typeof errBody.error.message === "string" && errBody.error.message.trim()
+            ? errBody.error.message.trim()
+            : "";
+        if (code && msg) {
+          detail = `: [${code}] ${msg}`;
+        } else if (msg) {
+          detail = `: ${msg}`;
+        } else if (code) {
+          detail = `: [${code}]`;
+        }
       }
     } catch {
       // Ignore non-JSON error payloads.
     }
-    throw new Error(`UI bridge ${method} ${path} failed with HTTP ${resp.status}${detail}`);
+    const err = new Error(
+      `UI bridge ${method} ${path} failed with HTTP ${resp.status}${detail}`
+    ) as BridgeError;
+    if (code) err.code = code;
+    if (hint) err.hint = hint;
+    if (retryable !== undefined) err.retryable = retryable;
+    err.status = resp.status;
+    throw err;
   }
   return (await resp.json()) as T;
+}
+
+export async function getOwnerHandshake(): Promise<ProtocolHandshake> {
+  if (isTauriRuntime()) {
+    return commands.getOwnerHandshake();
+  }
+  if (hasUiBridge()) {
+    return uiBridgeFetch<ProtocolHandshake>("/api/ui/handshake", "GET");
+  }
+  return {
+    protocol_version: "2.0",
+    min_supported_version: "2.0",
+    capabilities: ["browser-preview"],
+    owner_instance_id: "browser-preview",
+    epoch: "browser-preview",
+    pid: 0,
+    profile: "browser-preview",
+    active_operations: 0,
+  };
+}
+
+export async function listOperations(
+  projectDir?: string | null,
+  activeOnly = true
+): Promise<OperationRecord_Serialize[]> {
+  const normalizedDir = projectDir?.trim() ? projectDir.trim() : null;
+  if (isTauriRuntime()) {
+    return commands.listOperations(normalizedDir, activeOnly);
+  }
+  if (hasUiBridge()) {
+    const query = new URLSearchParams();
+    if (normalizedDir) query.set("project_dir", normalizedDir);
+    query.set("active_only", String(activeOnly));
+    return uiBridgeFetch<OperationRecord_Serialize[]>(
+      `/api/ui/operations?${query.toString()}`,
+      "GET"
+    );
+  }
+  return [];
+}
+
+export async function cancelOperation(
+  operationId: string
+): Promise<OperationRecord_Serialize> {
+  if (isTauriRuntime()) {
+    return commands.cancelOperation(operationId);
+  }
+  if (hasUiBridge()) {
+    return uiBridgeFetch<OperationRecord_Serialize>("/api/ui/operations/cancel", "POST", {
+      operation_id: operationId,
+    });
+  }
+  throw new Error("Operation cancellation is unavailable in browser preview mode");
 }
 
 export async function getProfileInfo(): Promise<ProfileRuntimeInfo> {
@@ -947,50 +1073,182 @@ export async function installDesktopUpdate(): Promise<UpdateInstallDto_Serialize
   return commands.installDesktopUpdate();
 }
 
-export async function subscribeBusEvents(
+export function createBusEventCursorHandler(
   onEvent: (evt: BusEventDto) => void
+): (payload: BusEventDto) => void {
+  let lastEpoch: string | null = null;
+  let lastSeq = 0;
+
+  return (payload: BusEventDto) => {
+    const seq = typeof payload.seq === "number" ? payload.seq : 0;
+    const epoch = typeof payload.epoch === "string" ? payload.epoch : "";
+
+    // Local sideband events (seq === 0: e2e.native.ping, fs.changed, sidecar.staging_failed)
+    // must pass straight through without disrupting the owner event stream cursor.
+    if (seq <= 0) {
+      onEvent(payload);
+      return;
+    }
+
+    if (payload.resync_required || payload.event === "bus.resync_required") {
+      if (epoch) lastEpoch = epoch;
+      lastSeq = Math.max(lastSeq, seq);
+      onEvent(payload);
+      return;
+    }
+
+    if (lastEpoch !== null && epoch && epoch !== lastEpoch) {
+      onEvent({
+        event_id: `resync_${epoch}_${seq}`,
+        epoch,
+        seq,
+        event: "bus.resync_required",
+        project_id: payload.project_id ?? null,
+        env_id: payload.env_id ?? null,
+        execution_id: payload.execution_id ?? null,
+        detail: {
+          reason: "owner_epoch_changed",
+          prev_epoch: lastEpoch,
+          epoch,
+        },
+        resync_required: true,
+      });
+      lastEpoch = epoch;
+      lastSeq = seq;
+      onEvent(payload);
+      return;
+    }
+
+    if (lastEpoch !== null && seq > lastSeq + 1) {
+      onEvent({
+        event_id: `resync_${epoch || lastEpoch}_${seq}`,
+        epoch: epoch || lastEpoch,
+        seq,
+        event: "bus.resync_required",
+        project_id: payload.project_id ?? null,
+        env_id: payload.env_id ?? null,
+        execution_id: payload.execution_id ?? null,
+        detail: {
+          reason: "sequence_gap",
+          expected_seq: lastSeq + 1,
+          actual_seq: seq,
+        },
+        resync_required: true,
+      });
+      lastSeq = seq;
+      onEvent(payload);
+      return;
+    }
+
+    if (epoch) lastEpoch = epoch;
+    lastSeq = seq;
+    onEvent(payload);
+  };
+}
+
+export async function subscribeBusEvents(
+  onEvent: (evt: BusEventDto) => void,
+  options?: { pollIntervalMs?: number }
 ): Promise<() => void> {
   if (isTauriRuntime()) {
+    const handleEvent = createBusEventCursorHandler(onEvent);
     return listen<BusEventDto>("wpmmcc://bus-event", (event) => {
-      onEvent(event.payload);
+      handleEvent(event.payload);
     });
   }
   if (hasUiBridge()) {
     let stopped = false;
-    let seenTotal: number | null = null;
+    let lastEpoch: string | null = null;
+    let lastSeq: number | null = null;
+    const pollIntervalMs =
+      typeof options?.pollIntervalMs === "number" && options.pollIntervalMs > 0
+        ? options.pollIntervalMs
+        : 1500;
+
     const poll = async () => {
       if (stopped) return;
       try {
+        const isInitial = lastSeq === null;
+        let path = "/api/ui/events";
+        if (!isInitial && lastSeq !== null) {
+          const query = new URLSearchParams();
+          query.set("since_seq", String(lastSeq));
+          if (lastEpoch) query.set("epoch", lastEpoch);
+          path = `/api/ui/events?${query.toString()}`;
+        }
         const res = await uiBridgeFetch<{
           ok: boolean;
+          epoch?: string;
+          current_seq?: number | null;
+          oldest_seq?: number | null;
+          resync_required?: boolean;
           events: BusEventDto[];
           total_count?: number;
-        }>("/api/ui/events", "GET");
+        }>(path, "GET");
         if (stopped || !res.ok || !Array.isArray(res.events)) return;
-        const total = typeof res.total_count === "number" ? res.total_count : res.events.length;
-        if (seenTotal === null) {
-          seenTotal = total;
+
+        const nextEpoch =
+          typeof res.epoch === "string" && res.epoch.trim().length > 0 ? res.epoch.trim() : null;
+        const currentSeq =
+          typeof res.current_seq === "number"
+            ? res.current_seq
+            : typeof res.total_count === "number"
+              ? res.total_count
+              : 0;
+
+        if (isInitial) {
+          lastEpoch = nextEpoch;
+          lastSeq = currentSeq;
           return;
         }
-        if (total > seenTotal) {
-          const delta = Math.min(total - seenTotal, res.events.length);
-          const fresh = res.events.slice(res.events.length - delta);
-          seenTotal = total;
-          for (const evt of fresh) {
-            onEvent(evt);
+
+        const epochChanged =
+          lastEpoch !== null && nextEpoch !== null && nextEpoch !== lastEpoch;
+        const needResync = Boolean(res.resync_required) || epochChanged;
+        const alreadyHasResyncEvent = res.events.some(
+          (evt) => evt.resync_required || evt.event === "bus.resync_required"
+        );
+
+        if (needResync && !alreadyHasResyncEvent) {
+          onEvent({
+            event_id: `resync_${nextEpoch ?? lastEpoch ?? "unknown"}_${currentSeq}`,
+            epoch: nextEpoch ?? lastEpoch ?? "",
+            seq: currentSeq,
+            event: "bus.resync_required",
+            project_id: null,
+            env_id: null,
+            execution_id: null,
+            detail: {
+              reason: epochChanged ? "owner_epoch_changed" : "event_stream_resync_required",
+              prev_epoch: lastEpoch,
+              epoch: nextEpoch,
+            },
+            resync_required: true,
+          });
+        }
+
+        if (nextEpoch !== null) {
+          lastEpoch = nextEpoch;
+        }
+        lastSeq = currentSeq;
+
+        for (const evt of res.events) {
+          if (typeof evt.seq === "number" && evt.seq > 0) {
+            lastSeq = Math.max(lastSeq ?? 0, evt.seq);
           }
+          onEvent(evt);
         }
       } catch {
         // Ignore transient poll errors while server shuts down.
       }
     };
     void poll();
-    const timer = window.setInterval(() => {
+    const timer = globalThis.setInterval(() => {
       void poll();
-    }, 1500);
+    }, pollIntervalMs);
     return () => {
       stopped = true;
-      window.clearInterval(timer);
+      globalThis.clearInterval(timer);
     };
   }
   return () => {};

@@ -8,8 +8,61 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-/// Protocol version emitted by every `CommandEnvelope`.
-pub const PROTOCOL_VERSION: &str = "1.0";
+/// Protocol version emitted by every `CommandEnvelope` and owner handshake.
+pub const PROTOCOL_VERSION: &str = "2.0";
+
+/// Minimum protocol version accepted by the runtime execution owner.
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: &str = "1.0";
+
+/// Handshake payload advertised by the runtime execution owner on `/health` and `/v1/handshake`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ProtocolHandshake {
+    pub protocol_version: String,
+    pub min_supported_version: String,
+    pub capabilities: Vec<String>,
+    pub owner_instance_id: String,
+    pub epoch: String,
+    pub pid: u32,
+    pub profile: String,
+    pub active_operations: u32,
+}
+
+fn parse_major_minor_version(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    let (major_s, minor_s) = trimmed.split_once('.')?;
+    if major_s.is_empty()
+        || minor_s.is_empty()
+        || !major_s.bytes().all(|b| b.is_ascii_digit())
+        || !minor_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let major = major_s.parse::<u32>().ok()?;
+    let minor = minor_s.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// Validate a client protocol version against `MIN_SUPPORTED_PROTOCOL_VERSION..=2.x`.
+/// Accepts `1.x` and `2.x` (`1.0`..=`2.*`); rejects `0.*`, `>=3.*`, and malformed strings.
+pub fn validate_protocol_version(client_ver: &str) -> Result<(), CommandError> {
+    let min = parse_major_minor_version(MIN_SUPPORTED_PROTOCOL_VERSION).unwrap_or((1, 0));
+    let max_major = parse_major_minor_version(PROTOCOL_VERSION)
+        .map(|(m, _)| m)
+        .unwrap_or(2);
+    match parse_major_minor_version(client_ver) {
+        Some((major, minor)) if (major, minor) >= min && major <= max_major => Ok(()),
+        _ => Err(CommandError {
+            code: ErrorCode::UnsupportedProtocolVersion,
+            message: format!(
+                "不支持的协议版本 `{client_ver}`（当前支持 {MIN_SUPPORTED_PROTOCOL_VERSION}..={max_major}.x）"
+            ),
+            hint: format!(
+                "请升级或切换客户端协议版本至 {MIN_SUPPORTED_PROTOCOL_VERSION}..={PROTOCOL_VERSION}。"
+            ),
+            retryable: false,
+        }),
+    }
+}
 
 /// L0-L3 access control tier enforced uniformly by `CommandBus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -73,6 +126,13 @@ pub enum ErrorCode {
     InvalidParams,
     EnvUnavailable,
     InternalError,
+    VersionConflict,
+    LeaseConflict,
+    ResourceBusy,
+    OwnerUnavailable,
+    UnsupportedProtocolVersion,
+    CorruptTrustStore,
+    ValidationFailed,
 }
 
 /// Non-blocking soft governance warning emitted by `CommandBus` (DOC-01 / DOC-05).
@@ -152,6 +212,115 @@ impl<T> CommandEnvelope<T> {
             meta,
         }
     }
+}
+
+/// Typed live control-plane event emitted by `CommandBus` / `OwnerServer` with monotonic sequence cursor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct BusEvent {
+    pub event_id: String,
+    pub epoch: String,
+    #[specta(type = f64)]
+    pub seq: u64,
+    pub event: String,
+    pub project_id: Option<String>,
+    pub env_id: Option<String>,
+    pub execution_id: Option<String>,
+    pub detail: serde_json::Value,
+    #[serde(default)]
+    pub resync_required: bool,
+}
+
+/// Cursor-based event polling response returned by `GET /v1/events` and `/api/ui/events`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct EventsPollResponse {
+    pub epoch: String,
+    #[specta(type = f64)]
+    pub current_seq: u64,
+    #[specta(type = f64)]
+    pub oldest_seq: u64,
+    pub resync_required: bool,
+    pub events: Vec<BusEvent>,
+}
+
+/// Lifecycle state of a tracked runtime operation or child execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Unknown,
+}
+
+impl OperationState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "queued" => Self::Queued,
+            "running" => Self::Running,
+            "succeeded" => Self::Succeeded,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::Unknown
+        )
+    }
+}
+
+/// Persistent operation tracking record stored in `control.sqlite` (`A-01`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OperationRecord {
+    pub operation_id: String,
+    pub idempotency_key: Option<String>,
+    pub owner_instance_id: String,
+    pub caller_kind: String,
+    pub caller_id: String,
+    pub command_id: String,
+    pub project_id: Option<String>,
+    pub env_project_id: Option<String>,
+    pub resource_scope: String,
+    pub state: OperationState,
+    pub result_json: Option<serde_json::Value>,
+    pub error: Option<CommandError>,
+    #[specta(type = f64)]
+    pub created_at_ms: i64,
+    #[specta(type = f64)]
+    pub updated_at_ms: i64,
+}
+
+/// Persistent child process / compose execution record linked to an operation (`A-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ExecutionRecord {
+    pub execution_id: String,
+    pub operation_id: String,
+    pub env_project_id: String,
+    pub command_label: String,
+    pub pid: Option<u32>,
+    pub compose_project_name: Option<String>,
+    pub state: OperationState,
+    pub exit_code: Option<i32>,
+    #[specta(type = f64)]
+    pub started_at_ms: i64,
+    #[specta(type = f64)]
+    pub ended_at_ms: Option<i64>,
 }
 
 /// Per-disk capacity summary collected by `hw-advisor`.
@@ -1553,175 +1722,336 @@ pub enum CommandRequest {
     },
 }
 
+/// Idempotency classification for runtime operation deduplication (`A-01` / `A-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IdempotencyMode {
+    PureRead,
+    IdempotentWithKey,
+    NonIdempotent,
+}
+
+/// Client invocation surfaces supported by a command (`A-02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandSurface {
+    Ui,
+    Cli,
+    Mcp,
+}
+
+pub const SURFACES_UI_ONLY: &[CommandSurface] = &[CommandSurface::Ui];
+pub const SURFACES_UI_CLI: &[CommandSurface] = &[CommandSurface::Ui, CommandSurface::Cli];
+pub const SURFACES_UI_CLI_MCP: &[CommandSurface] =
+    &[CommandSurface::Ui, CommandSurface::Cli, CommandSurface::Mcp];
+
 /// Static descriptor for exhaustive L0-L3 security and contract audits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CommandDescriptor {
     pub command_id: &'static str,
     pub permission: PermissionLevel,
     pub mcp_tool_name: Option<&'static str>,
+    pub input_schema_id: &'static str,
+    pub output_schema_id: &'static str,
+    pub idempotency_mode: IdempotencyMode,
+    pub cancellable: bool,
+    pub supported_surfaces: &'static [CommandSurface],
 }
+
+/// Serializable / `tauri-specta` TypeScript DTO view of `CommandDescriptor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CommandDescriptorDto {
+    pub command_id: String,
+    pub permission: PermissionLevel,
+    pub mcp_tool_name: Option<String>,
+    pub input_schema_id: String,
+    pub output_schema_id: String,
+    pub idempotency_mode: IdempotencyMode,
+    pub cancellable: bool,
+    pub supported_surfaces: Vec<CommandSurface>,
+}
+
+impl From<&CommandDescriptor> for CommandDescriptorDto {
+    fn from(d: &CommandDescriptor) -> Self {
+        Self {
+            command_id: d.command_id.to_string(),
+            permission: d.permission,
+            mcp_tool_name: d.mcp_tool_name.map(str::to_string),
+            input_schema_id: d.input_schema_id.to_string(),
+            output_schema_id: d.output_schema_id.to_string(),
+            idempotency_mode: d.idempotency_mode,
+            cancellable: d.cancellable,
+            supported_surfaces: d.supported_surfaces.to_vec(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn desc(
+    command_id: &'static str,
+    permission: PermissionLevel,
+    mcp_tool_name: Option<&'static str>,
+    input_schema_id: &'static str,
+    output_schema_id: &'static str,
+    idempotency_mode: IdempotencyMode,
+    cancellable: bool,
+    supported_surfaces: &'static [CommandSurface],
+) -> CommandDescriptor {
+    CommandDescriptor {
+        command_id,
+        permission,
+        mcp_tool_name,
+        input_schema_id,
+        output_schema_id,
+        idempotency_mode,
+        cancellable,
+        supported_surfaces,
+    }
+}
+
+const DESC_HW_DOCTOR: CommandDescriptor = desc("hw.doctor", PermissionLevel::L0Read, None, "wpmmcc.cmd.hw_doctor.v2", "wpmmcc.res.hardware_report.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_MIRROR_RACE: CommandDescriptor = desc("runtime.mirror_race", PermissionLevel::L0Read, None, "wpmmcc.cmd.mirror_race.v2", "wpmmcc.res.mirror_race.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_AGENT_SCAN: CommandDescriptor = desc("adapter.scan", PermissionLevel::L0Read, None, "wpmmcc.cmd.agent_scan.v2", "wpmmcc.res.agent_adapter_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_AGENT_INSTALL: CommandDescriptor = desc("adapter.install", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.agent_install.v2", "wpmmcc.res.agent_adapter.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_AGENT_UNINSTALL: CommandDescriptor = desc("adapter.uninstall", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.agent_uninstall.v2", "wpmmcc.res.agent_adapter.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_PROJECT_INIT: CommandDescriptor = desc("project.init", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.project_init.v2", "wpmmcc.res.project.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_BRIEF_GET: CommandDescriptor = desc("brief.get", PermissionLevel::L0Read, Some("get_project_brief"), "wpmmcc.cmd.brief_get.v2", "wpmmcc.res.project_brief.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI_MCP);
+const DESC_SPEC_GET: CommandDescriptor = desc("spec.get", PermissionLevel::L0Read, Some("manage_spec"), "wpmmcc.cmd.spec_get.v2", "wpmmcc.res.spec_document.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI_MCP);
+const DESC_SPEC_PROPOSE: CommandDescriptor = desc("spec.propose", PermissionLevel::L1LocalSoftWrite, Some("manage_spec"), "wpmmcc.cmd.spec_propose.v2", "wpmmcc.res.spec_document.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_SPEC_FREEZE: CommandDescriptor = desc("spec.freeze", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.spec_freeze.v2", "wpmmcc.res.spec_document.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_DECISION_LIST: CommandDescriptor = desc("decision.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.decision_list.v2", "wpmmcc.res.decision_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_DECISION_CREATE: CommandDescriptor = desc("decision.create", PermissionLevel::L1LocalSoftWrite, Some("request_user_decision"), "wpmmcc.cmd.decision_create.v2", "wpmmcc.res.decision_card.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_DECISION_RESOLVE: CommandDescriptor = desc("decision.resolve", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.decision_resolve.v2", "wpmmcc.res.decision_card.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_ENV_CONTROL: CommandDescriptor = desc("env.control", PermissionLevel::L2ControlledEnv, Some("env_control"), "wpmmcc.cmd.env_control.v2", "wpmmcc.res.env_status.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI_MCP);
+const DESC_BOARD_LIST: CommandDescriptor = desc("board.list", PermissionLevel::L0Read, Some("update_board_card"), "wpmmcc.cmd.board_list.v2", "wpmmcc.res.board_card_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI_MCP);
+const DESC_BOARD_UPSERT: CommandDescriptor = desc("board.upsert", PermissionLevel::L1LocalSoftWrite, Some("update_board_card"), "wpmmcc.cmd.board_upsert.v2", "wpmmcc.res.board_card.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_BOARD_COMPLETE: CommandDescriptor = desc("board.complete", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.board_complete.v2", "wpmmcc.res.board_card.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEST_SUBMIT: CommandDescriptor = desc("test.submit", PermissionLevel::L1LocalSoftWrite, Some("submit_for_testing"), "wpmmcc.cmd.test_submit.v2", "wpmmcc.res.board_card.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_TEST_RUN: CommandDescriptor = desc("test.run", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.test_run.v2", "wpmmcc.res.run_execution.v2", IdempotencyMode::NonIdempotent, true, SURFACES_UI_CLI);
+const DESC_ISSUE_LIST: CommandDescriptor = desc("issue.list", PermissionLevel::L0Read, Some("manage_issues"), "wpmmcc.cmd.issue_list.v2", "wpmmcc.res.issue_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI_MCP);
+const DESC_ISSUE_CREATE: CommandDescriptor = desc("issue.create", PermissionLevel::L1LocalSoftWrite, Some("manage_issues"), "wpmmcc.cmd.issue_create.v2", "wpmmcc.res.issue_record.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_ISSUE_RESOLVE: CommandDescriptor = desc("issue.resolve", PermissionLevel::L1LocalSoftWrite, Some("manage_issues"), "wpmmcc.cmd.issue_resolve.v2", "wpmmcc.res.issue_record.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_ISSUE_VERIFY: CommandDescriptor = desc("issue.verify", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.issue_verify.v2", "wpmmcc.res.issue_record.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_ASSET_UPSERT: CommandDescriptor = desc("asset.upsert", PermissionLevel::L1LocalSoftWrite, Some("sync_project_assets"), "wpmmcc.cmd.asset_upsert.v2", "wpmmcc.res.asset_upsert.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_SECRET_SET: CommandDescriptor = desc("secret.set", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.secret_set.v2", "wpmmcc.res.secret_key_status.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_VCS_CHECKPOINT_STATUS: CommandDescriptor = desc("vcs.checkpoint.status", PermissionLevel::L0Read, Some("vcs_checkpoint"), "wpmmcc.cmd.vcs_checkpoint_status.v2", "wpmmcc.res.vcs_checkpoint_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI_MCP);
+const DESC_VCS_CHECKPOINT_CREATE: CommandDescriptor = desc("vcs.checkpoint.create", PermissionLevel::L1LocalSoftWrite, Some("vcs_checkpoint"), "wpmmcc.cmd.vcs_checkpoint_create.v2", "wpmmcc.res.vcs_checkpoint.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_VCS_CHECKPOINT_RESTORE: CommandDescriptor = desc("vcs.checkpoint.restore", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.vcs_checkpoint_restore.v2", "wpmmcc.res.checkpoint_restore.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_RELEASE_PREFLIGHT: CommandDescriptor = desc("release.preflight", PermissionLevel::L0Read, None, "wpmmcc.cmd.release_preflight.v2", "wpmmcc.res.release_preflight.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_RELEASE_PREPARE: CommandDescriptor = desc("release.prepare", PermissionLevel::L2ControlledEnv, Some("prepare_release_artifacts"), "wpmmcc.cmd.release_prepare.v2", "wpmmcc.res.release_prepare.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI_MCP);
+const DESC_RELEASE_EXPORT: CommandDescriptor = desc("release.export", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.release_export.v2", "wpmmcc.res.release_export.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_DEPLOY_HISTORY_LIST: CommandDescriptor = desc("deploy.history.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.deploy_history_list.v2", "wpmmcc.res.deploy_history.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_PROJECT_DELETE: CommandDescriptor = desc("project.delete", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.project_delete.v2", "wpmmcc.res.project_delete.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_PROJECT_LIST: CommandDescriptor = desc("project.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_list.v2", "wpmmcc.res.indexed_project_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_PROJECT_REINDEX: CommandDescriptor = desc("project.reindex", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.project_reindex.v2", "wpmmcc.res.indexed_project.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_PROJECT_SEARCH: CommandDescriptor = desc("project.search", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_search.v2", "wpmmcc.res.search_hit_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CHANGE_DELTA_LIST: CommandDescriptor = desc("change.delta.list", PermissionLevel::L0Read, Some("manage_spec"), "wpmmcc.cmd.change_delta_list.v2", "wpmmcc.res.change_delta_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI_MCP);
+const DESC_CHANGE_DELTA_CREATE: CommandDescriptor = desc("change.delta.create", PermissionLevel::L1LocalSoftWrite, Some("manage_spec"), "wpmmcc.cmd.change_delta_create.v2", "wpmmcc.res.change_delta.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_SECRET_LIST_KEYS: CommandDescriptor = desc("secret.list_keys", PermissionLevel::L0Read, Some("get_project_brief"), "wpmmcc.cmd.secret_list_keys.v2", "wpmmcc.res.secret_key_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI_MCP);
+const DESC_TEMPLATE_PACK: CommandDescriptor = desc("template.pack", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.template_pack.v2", "wpmmcc.res.template_manifest.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_PREVIEW: CommandDescriptor = desc("template.preview", PermissionLevel::L0Read, None, "wpmmcc.cmd.template_preview.v2", "wpmmcc.res.template_preview.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_IMPORT: CommandDescriptor = desc("template.import", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_import.v2", "wpmmcc.res.template_import.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_TEMPLATE_UPGRADE: CommandDescriptor = desc("template.upgrade", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_upgrade.v2", "wpmmcc.res.template_upgrade.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_CLOUD_SESSION_STATUS: CommandDescriptor = desc("cloud.session.status", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_session_status.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CLOUD_LOGIN: CommandDescriptor = desc("cloud.login", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_login.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_CLOUD_LOGOUT: CommandDescriptor = desc("cloud.logout", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_logout.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_P2P_IDENTITY: CommandDescriptor = desc("p2p.identity", PermissionLevel::L0Read, None, "wpmmcc.cmd.p2p_identity.v2", "wpmmcc.res.p2p_identity.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_P2P_SYNC_PACK: CommandDescriptor = desc("p2p.sync.pack", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.p2p_sync_pack.v2", "wpmmcc.res.sync_pack.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_P2P_SYNC_APPLY: CommandDescriptor = desc("p2p.sync.apply", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.p2p_sync_apply.v2", "wpmmcc.res.sync_apply.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_P2P_SYNC_DIFF: CommandDescriptor = desc("p2p.sync.diff", PermissionLevel::L0Read, None, "wpmmcc.cmd.p2p_sync_diff.v2", "wpmmcc.res.sync_diff.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_P2P_ASSIST_PROPOSE: CommandDescriptor = desc("p2p.assist.propose", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.p2p_assist_propose.v2", "wpmmcc.res.assist_approval.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_P2P_ASSIST_APPROVE: CommandDescriptor = desc("p2p.assist.approve", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.p2p_assist_approve.v2", "wpmmcc.res.assist_approval.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_HW_STORAGE_MIGRATE: CommandDescriptor = desc("hw.storage.migrate", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.hw_storage_migrate.v2", "wpmmcc.res.storage_migration.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_HW_WSL_ASSIST: CommandDescriptor = desc("hw.wsl.assist", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.hw_wsl_assist.v2", "wpmmcc.res.wsl_assist.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_RUNTIME_CATALOG_LIST: CommandDescriptor = desc("runtime.catalog.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.runtime_catalog_list.v2", "wpmmcc.res.runtime_catalog.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_RUNTIME_INSTALL: CommandDescriptor = desc("runtime.install", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.runtime_install.v2", "wpmmcc.res.runtime_install.v2", IdempotencyMode::NonIdempotent, true, SURFACES_UI_CLI);
+const DESC_TEMPLATE_CATALOG_OFFICIAL: CommandDescriptor = desc("template.catalog.official", PermissionLevel::L0Read, None, "wpmmcc.cmd.template_catalog_official.v2", "wpmmcc.res.official_template_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_INSTANTIATE_OFFICIAL: CommandDescriptor = desc("template.instantiate.official", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_instantiate_official.v2", "wpmmcc.res.template_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_DIAGNOSTICS_EXPORT: CommandDescriptor = desc("diagnostics.export", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.diagnostics_export.v2", "wpmmcc.res.diagnostic_bundle.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_REGISTRY_REFRESH: CommandDescriptor = desc("registry.refresh", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.registry_refresh.v2", "wpmmcc.res.registry_refresh.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_HW_SERIAL_LIST: CommandDescriptor = desc("hw.serial.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.hw_serial_list.v2", "wpmmcc.res.serial_port_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_HW_SERIAL_READ: CommandDescriptor = desc("hw.serial.read", PermissionLevel::L0Read, None, "wpmmcc.cmd.hw_serial_read.v2", "wpmmcc.res.serial_read.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_BOARD_SYNC_EXTERNAL: CommandDescriptor = desc("board.sync.external", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.board_sync_external.v2", "wpmmcc.res.issue_sync.v2", IdempotencyMode::NonIdempotent, true, SURFACES_UI_CLI);
+const DESC_WORKTREE_LIST: CommandDescriptor = desc("worktree.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.worktree_list.v2", "wpmmcc.res.worktree_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_WORKTREE_CREATE: CommandDescriptor = desc("worktree.create", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.worktree_create.v2", "wpmmcc.res.worktree_info.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_WORKTREE_REMOVE: CommandDescriptor = desc("worktree.remove", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.worktree_remove.v2", "wpmmcc.res.worktree_remove.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CLOUD_TEMPLATES_LIST: CommandDescriptor = desc("cloud.templates.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_templates_list.v2", "wpmmcc.res.cloud_template_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CLOUD_TEMPLATE_INSTALL: CommandDescriptor = desc("cloud.template.install", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_template_install.v2", "wpmmcc.res.template_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CLOUD_SHARED_PROJECTS_LIST: CommandDescriptor = desc("cloud.shared_projects.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_shared_projects_list.v2", "wpmmcc.res.cloud_shared_project_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_P2P_NET_PUSH: CommandDescriptor = desc("p2p.net.push", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.p2p_net_push.v2", "wpmmcc.res.cloud_p2p_sync.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_P2P_NET_PULL: CommandDescriptor = desc("p2p.net.pull", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.p2p_net_pull.v2", "wpmmcc.res.cloud_p2p_sync.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_P2P_SYNC_INBOX: CommandDescriptor = desc("p2p.sync.inbox", PermissionLevel::L0Read, None, "wpmmcc.cmd.p2p_sync_inbox.v2", "wpmmcc.res.p2p_inbox.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_BOARD_CHECKLIST_TOGGLE: CommandDescriptor = desc("board.checklist.toggle", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.board_checklist_toggle.v2", "wpmmcc.res.board_card.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_AUDIT_LOG_LIST: CommandDescriptor = desc("audit.log.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.audit_log_list.v2", "wpmmcc.res.audit_log_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_ISSUE_CLAIM: CommandDescriptor = desc("issue.claim", PermissionLevel::L1LocalSoftWrite, Some("manage_issues"), "wpmmcc.cmd.issue_claim.v2", "wpmmcc.res.issue_record.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_BOARD_RELEASE_LEASE: CommandDescriptor = desc("board.release_lease", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.board_release_lease.v2", "wpmmcc.res.board_card.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
-    CommandDescriptor { command_id: "hw.doctor", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "runtime.mirror_race", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "adapter.scan", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "adapter.install", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "adapter.uninstall", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "project.init", permission: PermissionLevel::L2ControlledEnv, mcp_tool_name: None },
-    CommandDescriptor { command_id: "brief.get", permission: PermissionLevel::L0Read, mcp_tool_name: Some("get_project_brief") },
-    CommandDescriptor { command_id: "spec.get", permission: PermissionLevel::L0Read, mcp_tool_name: Some("manage_spec") },
-    CommandDescriptor { command_id: "spec.propose", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("manage_spec") },
-    CommandDescriptor { command_id: "spec.freeze", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "decision.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "decision.create", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("request_user_decision") },
-    CommandDescriptor { command_id: "decision.resolve", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "env.control", permission: PermissionLevel::L2ControlledEnv, mcp_tool_name: Some("env_control") },
-    CommandDescriptor { command_id: "board.list", permission: PermissionLevel::L0Read, mcp_tool_name: Some("update_board_card") },
-    CommandDescriptor { command_id: "board.upsert", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("update_board_card") },
-    CommandDescriptor { command_id: "board.complete", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "test.submit", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("submit_for_testing") },
-    CommandDescriptor { command_id: "test.run", permission: PermissionLevel::L2ControlledEnv, mcp_tool_name: None },
-    CommandDescriptor { command_id: "issue.list", permission: PermissionLevel::L0Read, mcp_tool_name: Some("manage_issues") },
-    CommandDescriptor { command_id: "issue.create", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("manage_issues") },
-    CommandDescriptor { command_id: "issue.resolve", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("manage_issues") },
-    CommandDescriptor { command_id: "issue.verify", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "asset.upsert", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("sync_project_assets") },
-    CommandDescriptor { command_id: "secret.set", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "vcs.checkpoint.status", permission: PermissionLevel::L0Read, mcp_tool_name: Some("vcs_checkpoint") },
-    CommandDescriptor { command_id: "vcs.checkpoint.create", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("vcs_checkpoint") },
-    CommandDescriptor { command_id: "vcs.checkpoint.restore", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "release.preflight", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "release.prepare", permission: PermissionLevel::L2ControlledEnv, mcp_tool_name: Some("prepare_release_artifacts") },
-    CommandDescriptor { command_id: "release.export", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "deploy.history.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "project.delete", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "project.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "project.reindex", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: None },
-    CommandDescriptor { command_id: "project.search", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "change.delta.list", permission: PermissionLevel::L0Read, mcp_tool_name: Some("manage_spec") },
-    CommandDescriptor { command_id: "change.delta.create", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("manage_spec") },
-    CommandDescriptor { command_id: "secret.list_keys", permission: PermissionLevel::L0Read, mcp_tool_name: Some("get_project_brief") },
-    CommandDescriptor { command_id: "template.pack", permission: PermissionLevel::L2ControlledEnv, mcp_tool_name: None },
-    CommandDescriptor { command_id: "template.preview", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "template.import", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "template.upgrade", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "cloud.session.status", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "cloud.login", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "cloud.logout", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "p2p.identity", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "p2p.sync.pack", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: None },
-    CommandDescriptor { command_id: "p2p.sync.apply", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "p2p.sync.diff", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "p2p.assist.propose", permission: PermissionLevel::L2ControlledEnv, mcp_tool_name: None },
-    CommandDescriptor { command_id: "p2p.assist.approve", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "hw.storage.migrate", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "hw.wsl.assist", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "runtime.catalog.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "runtime.install", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "template.catalog.official", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "template.instantiate.official", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "diagnostics.export", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: None },
-    CommandDescriptor { command_id: "registry.refresh", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "hw.serial.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "hw.serial.read", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "board.sync.external", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "worktree.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "worktree.create", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "worktree.remove", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "cloud.templates.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "cloud.template.install", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "cloud.shared_projects.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "p2p.net.push", permission: PermissionLevel::L2ControlledEnv, mcp_tool_name: None },
-    CommandDescriptor { command_id: "p2p.net.pull", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "p2p.sync.inbox", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "board.checklist.toggle", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "audit.log.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
-    CommandDescriptor { command_id: "issue.claim", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("manage_issues") },
-    CommandDescriptor { command_id: "board.release_lease", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: None },
+    DESC_HW_DOCTOR,
+    DESC_MIRROR_RACE,
+    DESC_AGENT_SCAN,
+    DESC_AGENT_INSTALL,
+    DESC_AGENT_UNINSTALL,
+    DESC_PROJECT_INIT,
+    DESC_BRIEF_GET,
+    DESC_SPEC_GET,
+    DESC_SPEC_PROPOSE,
+    DESC_SPEC_FREEZE,
+    DESC_DECISION_LIST,
+    DESC_DECISION_CREATE,
+    DESC_DECISION_RESOLVE,
+    DESC_ENV_CONTROL,
+    DESC_BOARD_LIST,
+    DESC_BOARD_UPSERT,
+    DESC_BOARD_COMPLETE,
+    DESC_TEST_SUBMIT,
+    DESC_TEST_RUN,
+    DESC_ISSUE_LIST,
+    DESC_ISSUE_CREATE,
+    DESC_ISSUE_RESOLVE,
+    DESC_ISSUE_VERIFY,
+    DESC_ASSET_UPSERT,
+    DESC_SECRET_SET,
+    DESC_VCS_CHECKPOINT_STATUS,
+    DESC_VCS_CHECKPOINT_CREATE,
+    DESC_VCS_CHECKPOINT_RESTORE,
+    DESC_RELEASE_PREFLIGHT,
+    DESC_RELEASE_PREPARE,
+    DESC_RELEASE_EXPORT,
+    DESC_DEPLOY_HISTORY_LIST,
+    DESC_PROJECT_DELETE,
+    DESC_PROJECT_LIST,
+    DESC_PROJECT_REINDEX,
+    DESC_PROJECT_SEARCH,
+    DESC_CHANGE_DELTA_LIST,
+    DESC_CHANGE_DELTA_CREATE,
+    DESC_SECRET_LIST_KEYS,
+    DESC_TEMPLATE_PACK,
+    DESC_TEMPLATE_PREVIEW,
+    DESC_TEMPLATE_IMPORT,
+    DESC_TEMPLATE_UPGRADE,
+    DESC_CLOUD_SESSION_STATUS,
+    DESC_CLOUD_LOGIN,
+    DESC_CLOUD_LOGOUT,
+    DESC_P2P_IDENTITY,
+    DESC_P2P_SYNC_PACK,
+    DESC_P2P_SYNC_APPLY,
+    DESC_P2P_SYNC_DIFF,
+    DESC_P2P_ASSIST_PROPOSE,
+    DESC_P2P_ASSIST_APPROVE,
+    DESC_HW_STORAGE_MIGRATE,
+    DESC_HW_WSL_ASSIST,
+    DESC_RUNTIME_CATALOG_LIST,
+    DESC_RUNTIME_INSTALL,
+    DESC_TEMPLATE_CATALOG_OFFICIAL,
+    DESC_TEMPLATE_INSTANTIATE_OFFICIAL,
+    DESC_DIAGNOSTICS_EXPORT,
+    DESC_REGISTRY_REFRESH,
+    DESC_HW_SERIAL_LIST,
+    DESC_HW_SERIAL_READ,
+    DESC_BOARD_SYNC_EXTERNAL,
+    DESC_WORKTREE_LIST,
+    DESC_WORKTREE_CREATE,
+    DESC_WORKTREE_REMOVE,
+    DESC_CLOUD_TEMPLATES_LIST,
+    DESC_CLOUD_TEMPLATE_INSTALL,
+    DESC_CLOUD_SHARED_PROJECTS_LIST,
+    DESC_P2P_NET_PUSH,
+    DESC_P2P_NET_PULL,
+    DESC_P2P_SYNC_INBOX,
+    DESC_BOARD_CHECKLIST_TOGGLE,
+    DESC_AUDIT_LOG_LIST,
+    DESC_ISSUE_CLAIM,
+    DESC_BOARD_RELEASE_LEASE,
 ];
 
 impl CommandRequest {
+    /// Compile-time exhaustive static descriptor lookup for this command variant.
+    pub fn descriptor(&self) -> &'static CommandDescriptor {
+        match self {
+            Self::HwDoctor => &DESC_HW_DOCTOR,
+            Self::MirrorRace { .. } => &DESC_MIRROR_RACE,
+            Self::AgentScan => &DESC_AGENT_SCAN,
+            Self::AgentInstall { .. } => &DESC_AGENT_INSTALL,
+            Self::AgentUninstall { .. } => &DESC_AGENT_UNINSTALL,
+            Self::ProjectInit { .. } => &DESC_PROJECT_INIT,
+            Self::BriefGet { .. } => &DESC_BRIEF_GET,
+            Self::SpecGet => &DESC_SPEC_GET,
+            Self::SpecPropose { .. } => &DESC_SPEC_PROPOSE,
+            Self::SpecFreeze => &DESC_SPEC_FREEZE,
+            Self::DecisionList => &DESC_DECISION_LIST,
+            Self::DecisionCreate { .. } => &DESC_DECISION_CREATE,
+            Self::DecisionResolve { .. } => &DESC_DECISION_RESOLVE,
+            Self::EnvControl { .. } => &DESC_ENV_CONTROL,
+            Self::BoardList => &DESC_BOARD_LIST,
+            Self::BoardUpsert { .. } => &DESC_BOARD_UPSERT,
+            Self::BoardComplete { .. } => &DESC_BOARD_COMPLETE,
+            Self::TestSubmit { .. } => &DESC_TEST_SUBMIT,
+            Self::TestRun { .. } => &DESC_TEST_RUN,
+            Self::IssueList { .. } => &DESC_ISSUE_LIST,
+            Self::IssueCreate { .. } => &DESC_ISSUE_CREATE,
+            Self::IssueResolve { .. } => &DESC_ISSUE_RESOLVE,
+            Self::IssueVerify { .. } => &DESC_ISSUE_VERIFY,
+            Self::AssetUpsert { .. } => &DESC_ASSET_UPSERT,
+            Self::SecretSet { .. } => &DESC_SECRET_SET,
+            Self::VcsCheckpointStatus => &DESC_VCS_CHECKPOINT_STATUS,
+            Self::VcsCheckpointCreate { .. } => &DESC_VCS_CHECKPOINT_CREATE,
+            Self::VcsCheckpointRestore { .. } => &DESC_VCS_CHECKPOINT_RESTORE,
+            Self::ReleasePreflight => &DESC_RELEASE_PREFLIGHT,
+            Self::ReleasePrepare { .. } => &DESC_RELEASE_PREPARE,
+            Self::ReleaseExport { .. } => &DESC_RELEASE_EXPORT,
+            Self::DeployHistoryList => &DESC_DEPLOY_HISTORY_LIST,
+            Self::ProjectDelete { .. } => &DESC_PROJECT_DELETE,
+            Self::ProjectList => &DESC_PROJECT_LIST,
+            Self::ProjectReindex => &DESC_PROJECT_REINDEX,
+            Self::ProjectSearch { .. } => &DESC_PROJECT_SEARCH,
+            Self::ChangeDeltaList => &DESC_CHANGE_DELTA_LIST,
+            Self::ChangeDeltaCreate { .. } => &DESC_CHANGE_DELTA_CREATE,
+            Self::SecretListKeys { .. } => &DESC_SECRET_LIST_KEYS,
+            Self::TemplatePack { .. } => &DESC_TEMPLATE_PACK,
+            Self::TemplatePreview { .. } => &DESC_TEMPLATE_PREVIEW,
+            Self::TemplateImport { .. } => &DESC_TEMPLATE_IMPORT,
+            Self::TemplateUpgrade { .. } => &DESC_TEMPLATE_UPGRADE,
+            Self::CloudSessionStatus => &DESC_CLOUD_SESSION_STATUS,
+            Self::CloudLogin { .. } => &DESC_CLOUD_LOGIN,
+            Self::CloudLogout => &DESC_CLOUD_LOGOUT,
+            Self::P2pIdentity => &DESC_P2P_IDENTITY,
+            Self::P2pSyncPack { .. } => &DESC_P2P_SYNC_PACK,
+            Self::P2pSyncApply { .. } => &DESC_P2P_SYNC_APPLY,
+            Self::P2pSyncDiff { .. } => &DESC_P2P_SYNC_DIFF,
+            Self::P2pAssistPropose { .. } => &DESC_P2P_ASSIST_PROPOSE,
+            Self::P2pAssistApprove { .. } => &DESC_P2P_ASSIST_APPROVE,
+            Self::HwMigrateStorage { .. } => &DESC_HW_STORAGE_MIGRATE,
+            Self::HwWslAssist { .. } => &DESC_HW_WSL_ASSIST,
+            Self::RuntimeCatalogList => &DESC_RUNTIME_CATALOG_LIST,
+            Self::RuntimeInstall { .. } => &DESC_RUNTIME_INSTALL,
+            Self::TemplateCatalogOfficial => &DESC_TEMPLATE_CATALOG_OFFICIAL,
+            Self::TemplateInstantiateOfficial { .. } => &DESC_TEMPLATE_INSTANTIATE_OFFICIAL,
+            Self::DiagnosticsExport { .. } => &DESC_DIAGNOSTICS_EXPORT,
+            Self::RegistryRefresh { .. } => &DESC_REGISTRY_REFRESH,
+            Self::HardwareSerialList => &DESC_HW_SERIAL_LIST,
+            Self::HardwareSerialRead { .. } => &DESC_HW_SERIAL_READ,
+            Self::BoardSyncExternal { .. } => &DESC_BOARD_SYNC_EXTERNAL,
+            Self::WorktreeList => &DESC_WORKTREE_LIST,
+            Self::WorktreeCreate { .. } => &DESC_WORKTREE_CREATE,
+            Self::WorktreeRemove { .. } => &DESC_WORKTREE_REMOVE,
+            Self::CloudTemplatesList { .. } => &DESC_CLOUD_TEMPLATES_LIST,
+            Self::CloudTemplateInstall { .. } => &DESC_CLOUD_TEMPLATE_INSTALL,
+            Self::CloudSharedProjectsList => &DESC_CLOUD_SHARED_PROJECTS_LIST,
+            Self::P2pNetPush { .. } => &DESC_P2P_NET_PUSH,
+            Self::P2pNetPull { .. } => &DESC_P2P_NET_PULL,
+            Self::P2pSyncInbox { .. } => &DESC_P2P_SYNC_INBOX,
+            Self::BoardChecklistToggle { .. } => &DESC_BOARD_CHECKLIST_TOGGLE,
+            Self::AuditLogList { .. } => &DESC_AUDIT_LOG_LIST,
+            Self::IssueClaim { .. } => &DESC_ISSUE_CLAIM,
+            Self::BoardReleaseLease { .. } => &DESC_BOARD_RELEASE_LEASE,
+        }
+    }
+
     /// Canonical dot-separated command identifier.
     pub fn command_id(&self) -> &'static str {
-        match self {
-            Self::HwDoctor => "hw.doctor",
-            Self::MirrorRace { .. } => "runtime.mirror_race",
-            Self::AgentScan => "adapter.scan",
-            Self::AgentInstall { .. } => "adapter.install",
-            Self::AgentUninstall { .. } => "adapter.uninstall",
-            Self::ProjectInit { .. } => "project.init",
-            Self::BriefGet { .. } => "brief.get",
-            Self::SpecGet => "spec.get",
-            Self::SpecPropose { .. } => "spec.propose",
-            Self::SpecFreeze => "spec.freeze",
-            Self::DecisionList => "decision.list",
-            Self::DecisionCreate { .. } => "decision.create",
-            Self::DecisionResolve { .. } => "decision.resolve",
-            Self::EnvControl { .. } => "env.control",
-            Self::BoardList => "board.list",
-            Self::BoardUpsert { .. } => "board.upsert",
-            Self::BoardComplete { .. } => "board.complete",
-            Self::TestSubmit { .. } => "test.submit",
-            Self::TestRun { .. } => "test.run",
-            Self::IssueList { .. } => "issue.list",
-            Self::IssueCreate { .. } => "issue.create",
-            Self::IssueResolve { .. } => "issue.resolve",
-            Self::IssueVerify { .. } => "issue.verify",
-            Self::AssetUpsert { .. } => "asset.upsert",
-            Self::SecretSet { .. } => "secret.set",
-            Self::VcsCheckpointStatus => "vcs.checkpoint.status",
-            Self::VcsCheckpointCreate { .. } => "vcs.checkpoint.create",
-            Self::VcsCheckpointRestore { .. } => "vcs.checkpoint.restore",
-            Self::ReleasePreflight => "release.preflight",
-            Self::ReleasePrepare { .. } => "release.prepare",
-            Self::ReleaseExport { .. } => "release.export",
-            Self::DeployHistoryList => "deploy.history.list",
-            Self::ProjectDelete { .. } => "project.delete",
-            Self::ProjectList => "project.list",
-            Self::ProjectReindex => "project.reindex",
-            Self::ProjectSearch { .. } => "project.search",
-            Self::ChangeDeltaList => "change.delta.list",
-            Self::ChangeDeltaCreate { .. } => "change.delta.create",
-            Self::SecretListKeys { .. } => "secret.list_keys",
-            Self::TemplatePack { .. } => "template.pack",
-            Self::TemplatePreview { .. } => "template.preview",
-            Self::TemplateImport { .. } => "template.import",
-            Self::TemplateUpgrade { .. } => "template.upgrade",
-            Self::CloudSessionStatus => "cloud.session.status",
-            Self::CloudLogin { .. } => "cloud.login",
-            Self::CloudLogout => "cloud.logout",
-            Self::P2pIdentity => "p2p.identity",
-            Self::P2pSyncPack { .. } => "p2p.sync.pack",
-            Self::P2pSyncApply { .. } => "p2p.sync.apply",
-            Self::P2pSyncDiff { .. } => "p2p.sync.diff",
-            Self::P2pAssistPropose { .. } => "p2p.assist.propose",
-            Self::P2pAssistApprove { .. } => "p2p.assist.approve",
-            Self::HwMigrateStorage { .. } => "hw.storage.migrate",
-            Self::HwWslAssist { .. } => "hw.wsl.assist",
-            Self::RuntimeCatalogList => "runtime.catalog.list",
-            Self::RuntimeInstall { .. } => "runtime.install",
-            Self::TemplateCatalogOfficial => "template.catalog.official",
-            Self::TemplateInstantiateOfficial { .. } => "template.instantiate.official",
-            Self::DiagnosticsExport { .. } => "diagnostics.export",
-            Self::RegistryRefresh { .. } => "registry.refresh",
-            Self::HardwareSerialList => "hw.serial.list",
-            Self::HardwareSerialRead { .. } => "hw.serial.read",
-            Self::BoardSyncExternal { .. } => "board.sync.external",
-            Self::WorktreeList => "worktree.list",
-            Self::WorktreeCreate { .. } => "worktree.create",
-            Self::WorktreeRemove { .. } => "worktree.remove",
-            Self::CloudTemplatesList { .. } => "cloud.templates.list",
-            Self::CloudTemplateInstall { .. } => "cloud.template.install",
-            Self::CloudSharedProjectsList => "cloud.shared_projects.list",
-            Self::P2pNetPush { .. } => "p2p.net.push",
-            Self::P2pNetPull { .. } => "p2p.net.pull",
-            Self::P2pSyncInbox { .. } => "p2p.sync.inbox",
-            Self::BoardChecklistToggle { .. } => "board.checklist.toggle",
-            Self::AuditLogList { .. } => "audit.log.list",
-            Self::IssueClaim { .. } => "issue.claim",
-            Self::BoardReleaseLease { .. } => "board.release_lease",
-        }
+        self.descriptor().command_id
     }
 
     /// Required L0-L3 authorization tier for this command.
@@ -2055,5 +2385,388 @@ mod tests {
         assert_eq!(ok_ext.len(), 1);
         assert_eq!(ok_ext[0].workdir.as_deref(), Some("sub"));
         assert_eq!(ok_ext[0].service_id.as_deref(), Some("api"));
+    }
+
+    #[test]
+    fn a02_protocol_version_negotiation_and_new_error_codes() {
+        assert_eq!(PROTOCOL_VERSION, "2.0");
+        assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, "1.0");
+
+        for valid in ["1.0", "1.1", "1.99", "2.0", "2.5", " 2.0 "] {
+            assert!(
+                validate_protocol_version(valid).is_ok(),
+                "expected `{valid}` to be accepted"
+            );
+        }
+
+        for invalid in ["0.9", "0.0", "3.0", "3.1", "99.0", "", "2", "v2.0", "2.0.1", "1.-1", "abc"] {
+            let err = validate_protocol_version(invalid)
+                .expect_err(&format!("expected `{invalid}` to be rejected"));
+            assert_eq!(err.code, ErrorCode::UnsupportedProtocolVersion);
+            assert!(!err.retryable);
+        }
+
+        let cases = [
+            (ErrorCode::VersionConflict, "\"VERSION_CONFLICT\""),
+            (ErrorCode::LeaseConflict, "\"LEASE_CONFLICT\""),
+            (ErrorCode::ResourceBusy, "\"RESOURCE_BUSY\""),
+            (ErrorCode::OwnerUnavailable, "\"OWNER_UNAVAILABLE\""),
+            (
+                ErrorCode::UnsupportedProtocolVersion,
+                "\"UNSUPPORTED_PROTOCOL_VERSION\"",
+            ),
+            (ErrorCode::CorruptTrustStore, "\"CORRUPT_TRUST_STORE\""),
+            (ErrorCode::ValidationFailed, "\"VALIDATION_FAILED\""),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(serde_json::to_string(&code).unwrap(), expected);
+            assert_eq!(serde_json::from_str::<ErrorCode>(expected).unwrap(), code);
+        }
+    }
+
+    #[test]
+    fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 76);
+
+        let mut seen_ids = BTreeSet::new();
+        for desc in ALL_COMMAND_DESCRIPTORS {
+            assert!(
+                seen_ids.insert(desc.command_id),
+                "duplicate command_id {}",
+                desc.command_id
+            );
+            assert!(!desc.input_schema_id.trim().is_empty());
+            assert!(!desc.output_schema_id.trim().is_empty());
+            assert!(!desc.supported_surfaces.is_empty());
+
+            let has_mcp_surface = desc.supported_surfaces.contains(&CommandSurface::Mcp);
+            assert_eq!(
+                has_mcp_surface,
+                desc.mcp_tool_name.is_some(),
+                "descriptor {} MCP surface mismatch with mcp_tool_name",
+                desc.command_id
+            );
+
+            if desc.permission == PermissionLevel::L3HumanOnly {
+                assert!(
+                    !has_mcp_surface,
+                    "L3HumanOnly command {} MUST NEVER include CommandSurface::Mcp",
+                    desc.command_id
+                );
+                assert!(desc.mcp_tool_name.is_none());
+            }
+            if desc.permission == PermissionLevel::L0Read {
+                assert_eq!(
+                    desc.idempotency_mode,
+                    IdempotencyMode::PureRead,
+                    "L0Read command {} must be PureRead",
+                    desc.command_id
+                );
+            }
+
+            let dto = CommandDescriptorDto::from(desc);
+            let round: CommandDescriptorDto =
+                serde_json::from_str(&serde_json::to_string(&dto).unwrap()).unwrap();
+            assert_eq!(dto, round);
+        }
+
+        // Verify 1:1 coverage with every variant of CommandRequest
+        let all_requests = vec![
+            CommandRequest::HwDoctor,
+            CommandRequest::MirrorRace { preset: "cn".into() },
+            CommandRequest::AgentScan,
+            CommandRequest::AgentInstall { agent_id: "a".into(), scope: "user".into() },
+            CommandRequest::AgentUninstall { agent_id: "a".into(), scope: "user".into() },
+            CommandRequest::ProjectInit {
+                dir: ".".into(),
+                name: "n".into(),
+                profile: ProjectProfile::Web,
+                overwrite: false,
+            },
+            CommandRequest::BriefGet { include_standards: true, include_open_issues: true },
+            CommandRequest::SpecGet,
+            CommandRequest::SpecPropose {
+                title: "t".into(),
+                summary_plain: "s".into(),
+                acceptance_criteria: vec![],
+            },
+            CommandRequest::SpecFreeze,
+            CommandRequest::DecisionList,
+            CommandRequest::DecisionCreate {
+                question_plain: "q".into(),
+                context_plain: "c".into(),
+                options: vec![],
+            },
+            CommandRequest::DecisionResolve { decision_id: "d".into(), option_id: "o".into() },
+            CommandRequest::EnvControl { target_service: None, action: EnvAction::Up, command: None },
+            CommandRequest::BoardList,
+            CommandRequest::BoardUpsert {
+                card_id: None,
+                title: "t".into(),
+                column: BoardColumn::Todo,
+                note: None,
+                expected_revision: None,
+                claimed_by: None,
+            },
+            CommandRequest::BoardComplete { card_id: "c".into(), force: false, expected_revision: None },
+            CommandRequest::TestSubmit {
+                card_id: "c".into(),
+                summary_plain: "s".into(),
+                checklist: vec![],
+                expected_revision: None,
+            },
+            CommandRequest::TestRun { target_id: "t".into(), inputs: BTreeMap::new() },
+            CommandRequest::IssueList { status: None },
+            CommandRequest::IssueCreate {
+                title: "t".into(),
+                description: "d".into(),
+                target_id: None,
+                target_inputs: BTreeMap::new(),
+                page_url: None,
+                expected_behavior: None,
+                repro_steps: None,
+            },
+            CommandRequest::IssueResolve {
+                issue_id: "i".into(),
+                fix_summary_plain: "f".into(),
+                knowledge_note: None,
+                agent_id: None,
+            },
+            CommandRequest::IssueVerify { issue_id: "i".into(), approved: true },
+            CommandRequest::AssetUpsert {
+                asset_type: AssetType::Doc,
+                id: "id".into(),
+                title: "t".into(),
+                content: "c".into(),
+            },
+            CommandRequest::SecretSet { key: "k".into(), value: "v".into(), env_profile: "dev".into() },
+            CommandRequest::VcsCheckpointStatus,
+            CommandRequest::VcsCheckpointCreate { note: "n".into() },
+            CommandRequest::VcsCheckpointRestore { checkpoint_id: "cp".into() },
+            CommandRequest::ReleasePreflight,
+            CommandRequest::ReleasePrepare { version: "1.0.0".into(), strict: false },
+            CommandRequest::ReleaseExport { version: "1.0.0".into(), strict: false },
+            CommandRequest::DeployHistoryList,
+            CommandRequest::ProjectDelete { project_id: "p".into(), purge_files: false },
+            CommandRequest::ProjectList,
+            CommandRequest::ProjectReindex,
+            CommandRequest::ProjectSearch { query: "q".into() },
+            CommandRequest::ChangeDeltaList,
+            CommandRequest::ChangeDeltaCreate {
+                title: "t".into(),
+                summary_plain: "s".into(),
+                impacted_specs: vec![],
+            },
+            CommandRequest::SecretListKeys { env_profile: None },
+            CommandRequest::TemplatePack {
+                output_path: "o".into(),
+                template_id: "t".into(),
+                name: "n".into(),
+                version: "1".into(),
+                description: "d".into(),
+                clean_skeleton: true,
+                extra_managed_paths: vec![],
+            },
+            CommandRequest::TemplatePreview { template_path: "p".into() },
+            CommandRequest::TemplateImport {
+                template_path: "p".into(),
+                dest_dir: "d".into(),
+                project_name: "n".into(),
+                overwrite: false,
+                allow_unsigned: false,
+                wizard_answers: BTreeMap::new(),
+            },
+            CommandRequest::TemplateUpgrade {
+                template_path: "p".into(),
+                accept_conflicts: vec![],
+                accept_new_managed_paths: vec![],
+                wizard_answers: BTreeMap::new(),
+            },
+            CommandRequest::CloudSessionStatus,
+            CommandRequest::CloudLogin {
+                api_base_url: "http://127.0.0.1".into(),
+                email: "a@b.c".into(),
+                access_token: "tok".into(),
+            },
+            CommandRequest::CloudLogout,
+            CommandRequest::P2pIdentity,
+            CommandRequest::P2pSyncPack { output_path: "o".into(), base_manifest_path: None },
+            CommandRequest::P2pSyncApply { bundle_path: "b".into() },
+            CommandRequest::P2pSyncDiff { bundle_path: "b".into() },
+            CommandRequest::P2pAssistPropose {
+                peer_node_id: "n".into(),
+                tier: AssistPermissionTier::ReadOnlyDiag,
+                summary_plain: "s".into(),
+                proposed_command: None,
+            },
+            CommandRequest::P2pAssistApprove { request_id: "r".into(), approved: true },
+            CommandRequest::HwMigrateStorage { target_dir: "d".into() },
+            CommandRequest::HwWslAssist { execute: false },
+            CommandRequest::RuntimeCatalogList,
+            CommandRequest::RuntimeInstall {
+                tool_id: "t".into(),
+                preset: "cn".into(),
+                source_url: None,
+                expected_sha256: None,
+                offline_archive: None,
+            },
+            CommandRequest::TemplateCatalogOfficial,
+            CommandRequest::TemplateInstantiateOfficial {
+                template_id: "t".into(),
+                dest_dir: "d".into(),
+                project_name: "n".into(),
+                overwrite: false,
+            },
+            CommandRequest::DiagnosticsExport { output_path: "o".into() },
+            CommandRequest::RegistryRefresh { url: "u".into(), public_key_b64: "k".into() },
+            CommandRequest::HardwareSerialList,
+            CommandRequest::HardwareSerialRead { port: "/dev/null".into(), max_lines: None },
+            CommandRequest::BoardSyncExternal {
+                provider: "github".into(),
+                api_base: "https://api.github.com".into(),
+                repo_or_workspace: "a/b".into(),
+                token: "t".into(),
+                direction: "pull".into(),
+            },
+            CommandRequest::WorktreeList,
+            CommandRequest::WorktreeCreate { card_id: "c".into(), branch_name: None },
+            CommandRequest::WorktreeRemove { card_id: "c".into(), force: false },
+            CommandRequest::CloudTemplatesList {
+                api_base_url: None,
+                profile: None,
+                category: None,
+                source: None,
+            },
+            CommandRequest::CloudTemplateInstall {
+                api_base_url: None,
+                template_id: "t".into(),
+                dest_dir: "d".into(),
+                project_name: "n".into(),
+                overwrite: false,
+            },
+            CommandRequest::CloudSharedProjectsList,
+            CommandRequest::P2pNetPush {
+                shared_project_id: "s".into(),
+                relay_url: "r".into(),
+                transfer_id: None,
+                e2ee_key: None,
+                force_full: false,
+            },
+            CommandRequest::P2pNetPull {
+                shared_project_id: "s".into(),
+                relay_url: "r".into(),
+                transfer_id: "t".into(),
+                total_chunks: 1,
+                expected_blake3: "b".into(),
+                apply_now: false,
+                e2ee_key: None,
+                direct_addr: None,
+            },
+            CommandRequest::P2pSyncInbox {
+                shared_project_id: "s".into(),
+                relay_url: "r".into(),
+            },
+            CommandRequest::BoardChecklistToggle {
+                card_id: "c".into(),
+                step: 1,
+                passed: true,
+                expected_revision: None,
+            },
+            CommandRequest::AuditLogList { limit: None },
+            CommandRequest::IssueClaim { issue_id: "i".into(), agent_id: None },
+            CommandRequest::BoardReleaseLease { card_id: "c".into() },
+        ];
+
+        assert_eq!(all_requests.len(), ALL_COMMAND_DESCRIPTORS.len());
+        let mut covered = BTreeSet::new();
+        for req in &all_requests {
+            let desc = req.descriptor();
+            assert!(ALL_COMMAND_DESCRIPTORS.contains(desc));
+            assert_eq!(desc.command_id, req.command_id());
+            assert_eq!(desc.permission, req.permission_level());
+            assert_eq!(
+                desc.supported_surfaces.contains(&CommandSurface::Mcp),
+                req.is_mcp_exposed(),
+                "MCP surface mismatch for {}",
+                desc.command_id
+            );
+            assert!(covered.insert(desc.command_id));
+        }
+        assert_eq!(covered, seen_ids);
+    }
+
+    #[test]
+    fn a02_handshake_events_and_operation_dtos_roundtrip() {
+        let hs = ProtocolHandshake {
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            min_supported_version: MIN_SUPPORTED_PROTOCOL_VERSION.to_string(),
+            capabilities: vec!["single_owner".into(), "event_resync".into()],
+            owner_instance_id: "own_1".into(),
+            epoch: "ep_1".into(),
+            pid: 4242,
+            profile: "default".into(),
+            active_operations: 2,
+        };
+        let hs_round: ProtocolHandshake =
+            serde_json::from_str(&serde_json::to_string(&hs).unwrap()).unwrap();
+        assert_eq!(hs, hs_round);
+
+        let ev = BusEvent {
+            event_id: "ev_1".into(),
+            epoch: "ep_1".into(),
+            seq: 7,
+            event: "operation.updated".into(),
+            project_id: Some("proj_1".into()),
+            env_id: Some("proj_1::wt::TASK-1".into()),
+            execution_id: Some("exec_1".into()),
+            detail: serde_json::json!({"state": "running"}),
+            resync_required: false,
+        };
+        let poll = EventsPollResponse {
+            epoch: "ep_1".into(),
+            current_seq: 7,
+            oldest_seq: 1,
+            resync_required: false,
+            events: vec![ev.clone()],
+        };
+        let poll_round: EventsPollResponse =
+            serde_json::from_str(&serde_json::to_string(&poll).unwrap()).unwrap();
+        assert_eq!(poll, poll_round);
+
+        let op = OperationRecord {
+            operation_id: "op_1".into(),
+            idempotency_key: Some("idem_1".into()),
+            owner_instance_id: "own_1".into(),
+            caller_kind: "local_cli".into(),
+            caller_id: "cli".into(),
+            command_id: "env.control".into(),
+            project_id: Some("proj_1".into()),
+            env_project_id: Some("proj_1".into()),
+            resource_scope: "env".into(),
+            state: OperationState::Running,
+            result_json: None,
+            error: None,
+            created_at_ms: 1700000000000,
+            updated_at_ms: 1700000001000,
+        };
+        let op_round: OperationRecord =
+            serde_json::from_str(&serde_json::to_string(&op).unwrap()).unwrap();
+        assert_eq!(op, op_round);
+
+        let exec = ExecutionRecord {
+            execution_id: "exec_1".into(),
+            operation_id: "op_1".into(),
+            env_project_id: "proj_1".into(),
+            command_label: "up:web".into(),
+            pid: Some(12345),
+            compose_project_name: Some("wpmmcc-demo".into()),
+            state: OperationState::Running,
+            exit_code: None,
+            started_at_ms: 1700000000500,
+            ended_at_ms: None,
+        };
+        let exec_round: ExecutionRecord =
+            serde_json::from_str(&serde_json::to_string(&exec).unwrap()).unwrap();
+        assert_eq!(exec, exec_round);
     }
 }

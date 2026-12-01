@@ -58,6 +58,9 @@ pub struct ProfileConfig {
     pub logs_dir: PathBuf,
     pub backups_dir: PathBuf,
     pub daemon_file: PathBuf,
+    pub index_db_file: PathBuf,
+    pub control_db_file: PathBuf,
+    pub owner_lock_file: PathBuf,
     pub projects_dir: PathBuf,
 }
 
@@ -93,6 +96,9 @@ impl ProfileConfig {
         let logs_dir = data_dir.join("logs");
         let backups_dir = data_dir.join("backups");
         let daemon_file = data_dir.join("daemon.json");
+        let index_db_file = data_dir.join("index.sqlite");
+        let control_db_file = data_dir.join("control.sqlite");
+        let owner_lock_file = data_dir.join("owner.lock");
         let projects_dir = home.join(projects_folder);
 
         Self {
@@ -104,6 +110,9 @@ impl ProfileConfig {
             logs_dir,
             backups_dir,
             daemon_file,
+            index_db_file,
+            control_db_file,
+            owner_lock_file,
             projects_dir,
         }
     }
@@ -202,6 +211,7 @@ impl ProfileConfig {
             .map(|e| e.path())
             .filter(|p| p.is_file())
             .collect();
+        let is_cargo_deps_dir = source_dir.file_name() == Some(std::ffi::OsStr::new("deps"));
 
         let mut failures = Vec::new();
         for (base_name, dest_path) in [
@@ -214,6 +224,9 @@ impl ProfileConfig {
                 .find(|p| p.file_name().and_then(|s| s.to_str()) == Some(exact_name.as_str()));
 
             let chosen = exact_match.or_else(|| {
+                if is_cargo_deps_dir {
+                    return None;
+                }
                 let prefix = format!("{base_name}-");
                 files.iter().find(|p| {
                     let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
@@ -226,7 +239,11 @@ impl ProfileConfig {
                         return false;
                     }
                     // Ensure `wpmmcc-dev-` never accidentally matches `wpmmcc-dev-mcp*`
-                    !(base_name == "wpmmcc-dev" && fname.starts_with("wpmmcc-dev-mcp"))
+                    if base_name == "wpmmcc-dev" && fname.starts_with("wpmmcc-dev-mcp") {
+                        return false;
+                    }
+                    // Skip Cargo's `*-<16hex>` hashed test-runner / artifact executables
+                    !is_cargo_hashed_binary(fname, suffix)
                 })
             });
 
@@ -544,6 +561,18 @@ fn sanitize_profile(profile: Option<&str>) -> Option<String> {
     }
 }
 
+fn is_cargo_hashed_binary(fname: &str, suffix: &str) -> bool {
+    let stem = if !suffix.is_empty() {
+        fname.strip_suffix(suffix).unwrap_or(fname)
+    } else {
+        fname
+    };
+    let Some((_, tail)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    tail.len() == 16 && tail.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,6 +623,9 @@ mod tests {
 
         let cfg = ProfileConfig::resolve_with_home(&home, Some("beta0"));
         assert_eq!(cfg.projects_dir, home.join("wpmmcc-projects-beta0"));
+        assert_eq!(cfg.index_db_file, cfg.data_dir.join("index.sqlite"));
+        assert_eq!(cfg.control_db_file, cfg.data_dir.join("control.sqlite"));
+        assert_eq!(cfg.owner_lock_file, cfg.data_dir.join("owner.lock"));
         let info = cfg.to_runtime_info();
         assert_eq!(
             info.default_projects_dir,
@@ -695,6 +727,76 @@ mod tests {
                 ro_err.failures[0].message
             );
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_binaries_skips_cargo_deps_and_hashed_test_executables_while_keeping_sidecars() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-profile-deps-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let suffix = std::env::consts::EXE_SUFFIX;
+
+        // 1. Source dir named `deps` with hashed Cargo binaries MUST be skipped (neither staged nor errored)
+        let deps_dir = root.join("target/debug/deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::write(
+            deps_dir.join(format!("wpmmcc-dev-0123456789abcdef{suffix}")),
+            b"hashed-cli-runner",
+        )
+        .unwrap();
+        fs::write(
+            deps_dir.join(format!("wpmmcc-dev-mcp-fedcba9876543210{suffix}")),
+            b"hashed-mcp-runner",
+        )
+        .unwrap();
+
+        let cfg_deps = ProfileConfig::resolve_with_home(&root.join("home_deps"), Some("deps-skip"));
+        let deps_out = cfg_deps.stage_binaries_from_dir(&deps_dir).unwrap();
+        assert!(deps_out.staged.is_empty(), "deps/ prefix binaries must not be staged: {deps_out:?}");
+        assert_eq!(deps_out.not_bundled.len(), 2);
+        assert!(!cfg_deps.cli_binary_path().exists());
+        assert!(!cfg_deps.mcp_binary_path().exists());
+
+        // 2. Non-deps bundle dir containing both hashed Cargo binaries and real target-triple sidecars:
+        //    hashed Cargo binaries are skipped, while target-triple sidecars ARE staged.
+        let bundle_dir = root.join("bundle");
+        fs::create_dir_all(&bundle_dir).unwrap();
+        fs::write(
+            bundle_dir.join(format!("wpmmcc-dev-0123456789abcdef{suffix}")),
+            b"hashed-cli-runner",
+        )
+        .unwrap();
+        fs::write(
+            bundle_dir.join(format!("wpmmcc-dev-mcp-fedcba9876543210{suffix}")),
+            b"hashed-mcp-runner",
+        )
+        .unwrap();
+        fs::write(
+            bundle_dir.join(format!("wpmmcc-dev-x86_64-pc-target{suffix}")),
+            b"real-cli-sidecar",
+        )
+        .unwrap();
+        fs::write(
+            bundle_dir.join(format!("wpmmcc-dev-mcp-x86_64-pc-target{suffix}")),
+            b"real-mcp-sidecar",
+        )
+        .unwrap();
+
+        let cfg_bundle =
+            ProfileConfig::resolve_with_home(&root.join("home_bundle"), Some("bundle-ok"));
+        let bundle_out = cfg_bundle.stage_binaries_from_dir(&bundle_dir).unwrap();
+        assert_eq!(bundle_out.staged.len(), 2);
+        assert_eq!(
+            fs::read(cfg_bundle.cli_binary_path()).unwrap(),
+            b"real-cli-sidecar"
+        );
+        assert_eq!(
+            fs::read(cfg_bundle.mcp_binary_path()).unwrap(),
+            b"real-mcp-sidecar"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -195,8 +195,8 @@ export default function LegalComplianceModal({
                   核心桌面端、CLI/MCP、内核与云端服务仅允许 MIT、MIT-0、Apache-2.0、Apache-2.0 WITH LLVM-exception、BSD-2-Clause、BSD-3-Clause、ISC、Zlib、Unicode-3.0、BSL-1.0、CC0-1.0、0BSD、Unlicense、CDLA-Permissive-2.0（MPL-2.0 仅严格隔离用于平台/UI 传递依赖及可选串口边界）。
                 </li>
                 <li>
-                  <strong>零 GPL / AGPL 源码捆绑：</strong>
-                  外部独立运维系统（如 1Panel、Komodo、Forgejo、Plane）绝不嵌入源码或随客户端捆绑分发，仅在用户自行部署后通过标准 HTTP REST / Webhook 协议解耦触发。
+                  <strong>零 GPL / AGPL 源码捆绑与纯离线交付边界：</strong>
+                  外部开源或独立系统（如 Forgejo、Plane 等任务协同平台，以及 1Panel、Komodo、Coolify 等用户自有部署面板）绝不嵌入源码或随客户端捆绑分发；其中 Forgejo / Plane 仅在用户主动配置时通过标准 HTTP REST API 进行需求与 Issue 同步，而生产部署仅在本地导出标准离线交付包与 DEPLOY.md 指引，绝不连接用户生产服务器或发起远程面板部署触发。
                 </li>
               </ul>
             </div>

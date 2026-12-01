@@ -817,12 +817,12 @@ def main() -> int:
             f"ISS-01 replayed UI ticket was NOT rejected: rc={rc_rep} env={env_rep}",
         )
 
-        idx_db = home_dir / ".wpmmcc-dev-iss01-prof" / "index.sqlite"
-        if not idx_db.is_file():
-            found = list(home_dir.rglob("index.sqlite"))
-            assert_true(bool(found), f"Could not find index.sqlite under {home_dir}")
-            idx_db = found[0]
-        con = sqlite3.connect(str(idx_db))
+        ctrl_db = home_dir / ".wpmmcc-dev-iss01-prof" / "control.sqlite"
+        if not ctrl_db.is_file():
+            found = list(home_dir.rglob("control.sqlite"))
+            assert_true(bool(found), f"Could not find control.sqlite under {home_dir}")
+            ctrl_db = found[0]
+        con = sqlite3.connect(str(ctrl_db))
         rows = con.execute("SELECT ticket_id, command_id, consumed_at_ms FROM l3_ui_tickets").fetchall()
         con.close()
         assert_true(

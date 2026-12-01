@@ -11971,4 +11971,891 @@ mod tests {
         h_proxy.abort();
         cloud_handle.abort();
     }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum YamlVal {
+        Null,
+        Bool(bool),
+        Int(i64),
+        Str(String),
+        Seq(Vec<YamlVal>),
+        Map(BTreeMap<String, YamlVal>),
+    }
+
+    impl YamlVal {
+        fn as_str(&self) -> Option<&str> {
+            match self {
+                Self::Str(s) => Some(s.as_str()),
+                _ => None,
+            }
+        }
+
+        fn as_seq(&self) -> Option<&[YamlVal]> {
+            match self {
+                Self::Seq(s) => Some(s.as_slice()),
+                _ => None,
+            }
+        }
+
+        fn as_map(&self) -> Option<&BTreeMap<String, YamlVal>> {
+            match self {
+                Self::Map(m) => Some(m),
+                _ => None,
+            }
+        }
+
+        fn get(&self, key: &str) -> Option<&YamlVal> {
+            self.as_map()?.get(key)
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct YamlLine<'a> {
+        line_no: usize,
+        indent: usize,
+        content: &'a str,
+    }
+
+    fn strip_yaml_comment(raw: &str) -> &str {
+        let bytes = raw.as_bytes();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_single {
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+            } else if in_double {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_double = false;
+                }
+            } else {
+                if b == b'\'' {
+                    in_single = true;
+                } else if b == b'"' {
+                    in_double = true;
+                } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                    return raw[..i].trim_end();
+                }
+            }
+            i += 1;
+        }
+        raw.trim_end()
+    }
+
+    fn tokenize_yaml_lines(src: &str) -> Result<Vec<YamlLine<'_>>, String> {
+        let mut out = Vec::new();
+        for (idx, raw_line) in src.lines().enumerate() {
+            let line_no = idx + 1;
+            let no_cr = raw_line.trim_end_matches('\r');
+            if no_cr.starts_with('\t') || no_cr.chars().take_while(|c| *c != '#' && c.is_whitespace()).any(|c| c == '\t') {
+                return Err(format!("YAML line {line_no} uses tab indentation"));
+            }
+            let stripped = strip_yaml_comment(no_cr);
+            let indent = stripped.bytes().take_while(|b| *b == b' ').count();
+            let content = stripped[indent..].trim();
+            if content.is_empty() || content == "---" {
+                continue;
+            }
+            out.push(YamlLine {
+                line_no,
+                indent,
+                content,
+            });
+        }
+        Ok(out)
+    }
+
+    fn split_yaml_key_val(content: &str) -> Option<(String, &str)> {
+        let bytes = content.as_bytes();
+        if bytes.is_empty() || bytes[0] == b'[' || bytes[0] == b'{' {
+            return None;
+        }
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_single {
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+            } else if in_double {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_double = false;
+                }
+            } else {
+                if b == b'\'' && i == 0 {
+                    in_single = true;
+                } else if b == b'"' && i == 0 {
+                    in_double = true;
+                } else if b == b':' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) {
+                    let raw_key = content[..i].trim();
+                    let val_part = content[i + 1..].trim();
+                    let key = unquote_yaml_scalar(raw_key);
+                    return Some((key, val_part));
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn unquote_yaml_scalar(s: &str) -> String {
+        let t = s.trim();
+        if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+            let inner = &t[1..t.len() - 1];
+            let mut out = String::with_capacity(inner.len());
+            let mut chars = inner.chars();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    match chars.next() {
+                        Some('n') => out.push('\n'),
+                        Some('t') => out.push('\t'),
+                        Some('"') => out.push('"'),
+                        Some('\\') => out.push('\\'),
+                        Some(other) => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                        None => out.push('\\'),
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            return out;
+        }
+        if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+            return t[1..t.len() - 1].replace("''", "'");
+        }
+        t.to_string()
+    }
+
+    fn parse_inline_yaml_val(raw: &str) -> Result<YamlVal, String> {
+        let t = raw.trim();
+        if t.is_empty() || t == "null" || t == "~" {
+            return Ok(YamlVal::Null);
+        }
+        if t == "{}" {
+            return Ok(YamlVal::Map(BTreeMap::new()));
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            let inner = t[1..t.len() - 1].trim();
+            if inner.is_empty() {
+                return Ok(YamlVal::Seq(Vec::new()));
+            }
+            let mut items = Vec::new();
+            let mut start = 0usize;
+            let mut in_single = false;
+            let mut in_double = false;
+            let bytes = inner.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_single {
+                    if b == b'\'' {
+                        in_single = false;
+                    }
+                } else if in_double {
+                    if b == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_double = false;
+                    }
+                } else {
+                    if b == b'\'' {
+                        in_single = true;
+                    } else if b == b'"' {
+                        in_double = true;
+                    } else if b == b',' {
+                        items.push(parse_inline_yaml_val(&inner[start..i])?);
+                        start = i + 1;
+                    }
+                }
+                i += 1;
+            }
+            items.push(parse_inline_yaml_val(&inner[start..])?);
+            return Ok(YamlVal::Seq(items));
+        }
+        if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
+            return Ok(YamlVal::Str(unquote_yaml_scalar(t)));
+        }
+        if t == "true" {
+            return Ok(YamlVal::Bool(true));
+        }
+        if t == "false" {
+            return Ok(YamlVal::Bool(false));
+        }
+        if let Ok(n) = t.parse::<i64>() {
+            return Ok(YamlVal::Int(n));
+        }
+        Ok(YamlVal::Str(t.to_string()))
+    }
+
+    fn parse_yaml_block_scalar(
+        lines: &[YamlLine<'_>],
+        idx: &mut usize,
+        parent_indent: usize,
+        folded: bool,
+    ) -> YamlVal {
+        let mut parts = Vec::new();
+        while *idx < lines.len() && lines[*idx].indent > parent_indent {
+            parts.push(lines[*idx].content);
+            *idx += 1;
+        }
+        let joined = if folded {
+            parts.join(" ")
+        } else {
+            parts.join("\n")
+        };
+        YamlVal::Str(joined)
+    }
+
+    fn parse_yaml_value_after_key(
+        val_part: &str,
+        lines: &[YamlLine<'_>],
+        idx: &mut usize,
+        parent_indent: usize,
+    ) -> Result<YamlVal, String> {
+        if val_part == ">" || val_part == ">-" {
+            return Ok(parse_yaml_block_scalar(lines, idx, parent_indent, true));
+        }
+        if val_part == "|" || val_part == "|-" {
+            return Ok(parse_yaml_block_scalar(lines, idx, parent_indent, false));
+        }
+        if !val_part.is_empty() {
+            return parse_inline_yaml_val(val_part);
+        }
+        if *idx < lines.len() {
+            let next = &lines[*idx];
+            if next.indent > parent_indent {
+                return parse_yaml_block(lines, idx, next.indent);
+            }
+            if next.indent == parent_indent
+                && (next.content.starts_with("- ") || next.content == "-")
+            {
+                return parse_yaml_block(lines, idx, parent_indent);
+            }
+        }
+        Ok(YamlVal::Null)
+    }
+
+    fn is_seq_line(content: &str) -> bool {
+        content == "-" || content.starts_with("- ")
+    }
+
+    fn parse_yaml_block(
+        lines: &[YamlLine<'_>],
+        idx: &mut usize,
+        expected_indent: usize,
+    ) -> Result<YamlVal, String> {
+        if *idx >= lines.len() {
+            return Ok(YamlVal::Null);
+        }
+        if is_seq_line(lines[*idx].content) {
+            let mut seq = Vec::new();
+            while *idx < lines.len()
+                && lines[*idx].indent == expected_indent
+                && is_seq_line(lines[*idx].content)
+            {
+                let item_line = &lines[*idx];
+                let after_dash = item_line.content[1..].trim_start();
+                let spaces_after_dash = item_line.content[1..].len() - after_dash.len();
+                let item_col = expected_indent + 1 + spaces_after_dash;
+                *idx += 1;
+
+                if after_dash.is_empty() {
+                    if *idx < lines.len() && lines[*idx].indent > expected_indent {
+                        let child_indent = lines[*idx].indent;
+                        seq.push(parse_yaml_block(lines, idx, child_indent)?);
+                    } else {
+                        seq.push(YamlVal::Null);
+                    }
+                } else if let Some((first_key, first_val_part)) = split_yaml_key_val(after_dash) {
+                    let mut map = BTreeMap::new();
+                    let first_val =
+                        parse_yaml_value_after_key(first_val_part, lines, idx, item_col)?;
+                    map.insert(first_key, first_val);
+
+                    while *idx < lines.len()
+                        && lines[*idx].indent == item_col
+                        && !is_seq_line(lines[*idx].content)
+                    {
+                        let l = &lines[*idx];
+                        let (k, vp) = split_yaml_key_val(l.content).ok_or_else(|| {
+                            format!("YAML line {}: expected key: val in sequence map", l.line_no)
+                        })?;
+                        if map.contains_key(&k) {
+                            return Err(format!(
+                                "YAML line {}: duplicate key `{k}` in sequence map",
+                                l.line_no
+                            ));
+                        }
+                        *idx += 1;
+                        let v = parse_yaml_value_after_key(vp, lines, idx, item_col)?;
+                        map.insert(k, v);
+                    }
+                    seq.push(YamlVal::Map(map));
+                } else {
+                    seq.push(parse_inline_yaml_val(after_dash)?);
+                }
+            }
+            Ok(YamlVal::Seq(seq))
+        } else {
+            let mut map = BTreeMap::new();
+            while *idx < lines.len()
+                && lines[*idx].indent == expected_indent
+                && !is_seq_line(lines[*idx].content)
+            {
+                let l = &lines[*idx];
+                let (k, vp) = split_yaml_key_val(l.content).ok_or_else(|| {
+                    format!(
+                        "YAML line {} (indent {}): expected key: val, got `{}`",
+                        l.line_no, l.indent, l.content
+                    )
+                })?;
+                if map.contains_key(&k) {
+                    return Err(format!("YAML line {}: duplicate key `{k}`", l.line_no));
+                }
+                *idx += 1;
+                let v = parse_yaml_value_after_key(vp, lines, idx, expected_indent)?;
+                map.insert(k, v);
+            }
+            Ok(YamlVal::Map(map))
+        }
+    }
+
+    fn parse_yaml_document(src: &str) -> Result<YamlVal, String> {
+        let lines = tokenize_yaml_lines(src)?;
+        if lines.is_empty() {
+            return Ok(YamlVal::Null);
+        }
+        let mut idx = 0;
+        let root_indent = lines[0].indent;
+        let val = parse_yaml_block(&lines, &mut idx, root_indent)?;
+        if idx != lines.len() {
+            return Err(format!(
+                "YAML parser stopped early at line {} (indent {}): `{}`",
+                lines[idx].line_no, lines[idx].indent, lines[idx].content
+            ));
+        }
+        Ok(val)
+    }
+
+    fn extract_rust_fn_body<'a>(src: &'a str, signature_prefix: &str) -> &'a str {
+        let start = src
+            .find(signature_prefix)
+            .unwrap_or_else(|| panic!("missing signature `{signature_prefix}`"));
+        let rest = &src[start..];
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        let mut depth = 0usize;
+        let mut body_start = None;
+        let mut in_str = false;
+        let mut in_line_comment = false;
+        let mut in_block_comment = false;
+
+        while i < bytes.len() {
+            if in_line_comment {
+                if bytes[i] == b'\n' {
+                    in_line_comment = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_block_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if in_str {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = true;
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'{' {
+                if body_start.is_none() {
+                    body_start = Some(i);
+                }
+                depth += 1;
+            } else if bytes[i] == b'}' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && let Some(bs) = body_start {
+                    return &rest[bs..=i];
+                }
+            }
+            i += 1;
+        }
+        panic!("unterminated brace block for `{signature_prefix}`");
+    }
+
+    fn extract_axum_router_operations(lib_src: &str) -> std::collections::BTreeSet<(String, String)> {
+        let body = extract_rust_fn_body(lib_src, "pub fn build_router(");
+        let bytes = body.as_bytes();
+        let mut ops = std::collections::BTreeSet::new();
+        let mut cursor = 0usize;
+
+        while let Some(rel) = body[cursor..].find(".route(") {
+            let call_start = cursor + rel + ".route(".len();
+            let mut i = call_start;
+            let mut depth = 1usize;
+            let mut in_str = false;
+            let mut in_line_comment = false;
+            while i < bytes.len() && depth > 0 {
+                if in_line_comment {
+                    if bytes[i] == b'\n' {
+                        in_line_comment = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if in_str {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        in_str = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    in_line_comment = true;
+                    i += 2;
+                    continue;
+                }
+                match bytes[i] {
+                    b'"' => in_str = true,
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            assert_eq!(depth, 0, "unclosed .route(...) call");
+            let args = &body[call_start..i - 1];
+            let first_quote = args.find('"').expect("route path opening quote");
+            let rest_after_open = &args[first_quote + 1..];
+            let end_quote = rest_after_open.find('"').expect("route path closing quote");
+            let path = rest_after_open[..end_quote].to_string();
+            let handler_expr = &rest_after_open[end_quote + 1..];
+
+            let mut matched_any = false;
+            for (kw, http_method) in [
+                ("get", "GET"),
+                ("post", "POST"),
+                ("put", "PUT"),
+                ("delete", "DELETE"),
+                ("patch", "PATCH"),
+            ] {
+                let mut pos = 0usize;
+                while let Some(hit) = handler_expr[pos..].find(kw) {
+                    let abs = pos + hit;
+                    let prev_ok = abs == 0 || {
+                        let prev = handler_expr.as_bytes()[abs - 1];
+                        !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b':'
+                    };
+                    let after_kw = handler_expr[abs + kw.len()..].trim_start();
+                    if prev_ok && after_kw.starts_with('(') {
+                        ops.insert((http_method.to_string(), path.clone()));
+                        matched_any = true;
+                    }
+                    pos = abs + kw.len();
+                }
+            }
+            assert!(
+                matched_any,
+                "failed to extract any HTTP method from .route({path:?}, ...)"
+            );
+            cursor = i;
+        }
+
+        ops
+    }
+
+    fn extract_emitted_error_codes(
+        lib_src: &str,
+        sec_src: &str,
+    ) -> std::collections::BTreeSet<String> {
+        let mut codes = std::collections::BTreeSet::new();
+
+        let into_resp_impl = extract_rust_fn_body(lib_src, "impl IntoResponse for CloudError");
+        let mut pos = 0usize;
+        while let Some(hit) = into_resp_impl[pos..].find("StatusCode::") {
+            let after_status = &into_resp_impl[pos + hit..];
+            if let Some(q1) = after_status.find('"') {
+                let tail = &after_status[q1 + 1..];
+                if let Some(q2) = tail.find('"') {
+                    let code = &tail[..q2];
+                    if !code.is_empty()
+                        && code
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b == b'_' || b.is_ascii_digit())
+                    {
+                        codes.insert(code.to_string());
+                    }
+                }
+            }
+            pos += hit + "StatusCode::".len();
+        }
+
+        let rate_mw = extract_rust_fn_body(sec_src, "pub async fn rate_limit_middleware(");
+        if let Some(code_idx) = rate_mw.find("\"code\"") {
+            let after_key = &rate_mw[code_idx + "\"code\"".len()..];
+            if let Some(q1) = after_key.find('"') {
+                let tail = &after_key[q1 + 1..];
+                if let Some(q2) = tail.find('"') {
+                    let code = &tail[..q2];
+                    if !code.is_empty() {
+                        codes.insert(code.to_string());
+                    }
+                }
+            }
+        }
+
+        codes
+    }
+
+    fn collect_yaml_refs<'a>(val: &'a YamlVal, out: &mut Vec<&'a str>) {
+        match val {
+            YamlVal::Seq(items) => {
+                for item in items {
+                    collect_yaml_refs(item, out);
+                }
+            }
+            YamlVal::Map(map) => {
+                for (k, v) in map {
+                    if k == "$ref"
+                        && let Some(target) = v.as_str()
+                    {
+                        out.push(target);
+                    }
+                    collect_yaml_refs(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_yaml_pointer<'a>(root: &'a YamlVal, pointer: &str) -> Option<&'a YamlVal> {
+        let path = pointer.strip_prefix("#/")?;
+        let mut cur = root;
+        for seg in path.split('/') {
+            let unescaped = seg.replace("~1", "/").replace("~0", "~");
+            cur = cur.get(&unescaped)?;
+        }
+        Some(cur)
+    }
+
+    fn extract_path_placeholders(path: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = path;
+        while let Some(open) = rest.find('{') {
+            let after = &rest[open + 1..];
+            let close = after.find('}').expect("closing brace in route path");
+            out.push(after[..close].to_string());
+            rest = &after[close + 1..];
+        }
+        out
+    }
+
+    #[test]
+    fn openapi_matches_router_routes_and_error_codes() {
+        let lib_src = include_str!("lib.rs");
+        let sec_src = include_str!("security.rs");
+        let yaml_src = include_str!("../openapi.yaml");
+
+        // Ensure YAML parser rejects malformed inputs rather than silently succeeding.
+        assert!(parse_yaml_document("a: 1\na: 2\n").is_err());
+        assert!(parse_yaml_document("\ta: 1\n").is_err());
+
+        let doc = parse_yaml_document(yaml_src).expect("parse apps/cloud-api/openapi.yaml");
+        assert_eq!(doc.get("openapi").and_then(YamlVal::as_str), Some("3.0.3"));
+        assert!(
+            doc.get("info")
+                .and_then(|v| v.get("title"))
+                .and_then(YamlVal::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            "openapi.yaml must declare non-empty info.title"
+        );
+
+        let router_ops = extract_axum_router_operations(lib_src);
+        let router_paths: std::collections::BTreeSet<String> =
+            router_ops.iter().map(|(_, p)| p.clone()).collect();
+        assert_eq!(router_paths.len(), 49, "expected 49 Axum route paths");
+        assert_eq!(router_ops.len(), 53, "expected 53 Axum HTTP operations");
+
+        let paths_map = doc
+            .get("paths")
+            .and_then(YamlVal::as_map)
+            .expect("openapi.yaml paths mapping");
+        let mut spec_ops = std::collections::BTreeSet::new();
+        let mut operation_ids = std::collections::BTreeSet::new();
+
+        let security_schemes = doc
+            .get("components")
+            .and_then(|c| c.get("securitySchemes"))
+            .and_then(YamlVal::as_map)
+            .expect("components.securitySchemes mapping");
+        for required_scheme in [
+            "BearerAuth",
+            "AdminSecretAuth",
+            "AdminTotpAuth",
+            "BillingSignatureAuth",
+            "RelaySignatureAuth",
+            "GrantSignatureAuth",
+        ] {
+            assert!(
+                security_schemes.contains_key(required_scheme),
+                "missing securityScheme `{required_scheme}`"
+            );
+        }
+
+        for (path, path_item) in paths_map {
+            let path_obj = path_item.as_map().expect("path item mapping");
+            let expected_path_params = extract_path_placeholders(path);
+
+            for (method_key, op_val) in path_obj {
+                let method_upper = method_key.to_ascii_uppercase();
+                if !matches!(
+                    method_upper.as_str(),
+                    "GET" | "POST" | "PUT" | "DELETE" | "PATCH"
+                ) {
+                    continue;
+                }
+                assert!(
+                    spec_ops.insert((method_upper.clone(), path.clone())),
+                    "duplicate OpenAPI operation {method_upper} {path}"
+                );
+
+                let op = op_val.as_map().expect("operation mapping");
+                let op_id = op
+                    .get("operationId")
+                    .and_then(YamlVal::as_str)
+                    .unwrap_or_else(|| panic!("missing operationId for {method_upper} {path}"));
+                assert!(
+                    operation_ids.insert(op_id.to_string()),
+                    "duplicate operationId `{op_id}`"
+                );
+
+                // Verify every `{param}` placeholder is declared as a required path parameter.
+                let mut declared_path_params = std::collections::BTreeSet::new();
+                if let Some(params_seq) = op.get("parameters").and_then(YamlVal::as_seq) {
+                    for p in params_seq {
+                        let p_map = p.as_map().expect("parameter object");
+                        assert!(
+                            p_map.contains_key("schema"),
+                            "parameter missing schema on {method_upper} {path}"
+                        );
+                        if p_map.get("in").and_then(YamlVal::as_str) == Some("path") {
+                            assert_eq!(
+                                p_map.get("required"),
+                                Some(&YamlVal::Bool(true)),
+                                "path parameter must be required=true on {method_upper} {path}"
+                            );
+                            if let Some(name) = p_map.get("name").and_then(YamlVal::as_str) {
+                                declared_path_params.insert(name.to_string());
+                            }
+                        }
+                    }
+                }
+                for expected_param in &expected_path_params {
+                    assert!(
+                        declared_path_params.contains(expected_param),
+                        "missing path parameter `{expected_param}` on {method_upper} {path}"
+                    );
+                }
+
+                // Verify operation security requirements reference declared securitySchemes.
+                if let Some(sec_seq) = op.get("security").and_then(YamlVal::as_seq) {
+                    for sec_req in sec_seq {
+                        let sec_map = sec_req.as_map().expect("security requirement object");
+                        for scheme_name in sec_map.keys() {
+                            assert!(
+                                security_schemes.contains_key(scheme_name),
+                                "unknown security scheme `{scheme_name}` on {method_upper} {path}"
+                            );
+                        }
+                    }
+                }
+
+                // Verify requestBody (when present) has content + schema.
+                if let Some(rb) = op.get("requestBody") {
+                    let rb_content = rb
+                        .get("content")
+                        .and_then(YamlVal::as_map)
+                        .unwrap_or_else(|| {
+                            panic!("requestBody missing content on {method_upper} {path}")
+                        });
+                    assert!(
+                        !rb_content.is_empty(),
+                        "empty requestBody content on {method_upper} {path}"
+                    );
+                    for (ct, media) in rb_content {
+                        assert!(
+                            media.get("schema").is_some(),
+                            "requestBody `{ct}` missing schema on {method_upper} {path}"
+                        );
+                    }
+                }
+
+                // Verify responses has at least one 2xx entry with content schema.
+                let responses = op
+                    .get("responses")
+                    .and_then(YamlVal::as_map)
+                    .unwrap_or_else(|| panic!("missing responses on {method_upper} {path}"));
+                let mut has_2xx = false;
+                for (status, resp_val) in responses {
+                    if status.starts_with('2') {
+                        has_2xx = true;
+                        let content = resp_val
+                            .get("content")
+                            .and_then(YamlVal::as_map)
+                            .unwrap_or_else(|| {
+                                panic!("2xx response `{status}` missing content on {method_upper} {path}")
+                            });
+                        assert!(
+                            !content.is_empty(),
+                            "empty 2xx response content on {method_upper} {path}"
+                        );
+                        for (ct, media) in content {
+                            assert!(
+                                media.get("schema").is_some(),
+                                "response `{status}` `{ct}` missing schema on {method_upper} {path}"
+                            );
+                        }
+                    }
+                }
+                assert!(
+                    has_2xx,
+                    "operation {method_upper} {path} must define at least one 2xx response"
+                );
+            }
+        }
+
+        let missing_in_spec: Vec<_> = router_ops.difference(&spec_ops).collect();
+        let extra_in_spec: Vec<_> = spec_ops.difference(&router_ops).collect();
+        assert!(
+            missing_in_spec.is_empty() && extra_in_spec.is_empty(),
+            "OpenAPI route+method mismatch! missing_in_spec={missing_in_spec:?}, extra_in_spec={extra_in_spec:?}"
+        );
+
+        // Verify 1:1 parity of emitted error codes against components.schemas.ErrorCode.enum.
+        let actual_error_codes = extract_emitted_error_codes(lib_src, sec_src);
+        assert_eq!(actual_error_codes.len(), 10, "expected 10 emitted error codes");
+
+        let schemas = doc
+            .get("components")
+            .and_then(|c| c.get("schemas"))
+            .and_then(YamlVal::as_map)
+            .expect("components.schemas mapping");
+
+        let spec_error_codes: std::collections::BTreeSet<String> = schemas
+            .get("ErrorCode")
+            .and_then(|s| s.get("enum"))
+            .and_then(YamlVal::as_seq)
+            .expect("components.schemas.ErrorCode.enum")
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .expect("ErrorCode enum element must be string")
+                    .to_string()
+            })
+            .collect();
+
+        let missing_err: Vec<_> = actual_error_codes.difference(&spec_error_codes).collect();
+        let extra_err: Vec<_> = spec_error_codes.difference(&actual_error_codes).collect();
+        assert!(
+            missing_err.is_empty() && extra_err.is_empty(),
+            "OpenAPI ErrorCode mismatch! missing_err={missing_err:?}, extra_err={extra_err:?}"
+        );
+
+        // Verify ErrorResponse schema structure.
+        let err_resp = schemas
+            .get("ErrorResponse")
+            .expect("components.schemas.ErrorResponse");
+        assert_eq!(
+            err_resp.get("type").and_then(YamlVal::as_str),
+            Some("object")
+        );
+        let err_required: std::collections::BTreeSet<&str> = err_resp
+            .get("required")
+            .and_then(YamlVal::as_seq)
+            .expect("ErrorResponse.required")
+            .iter()
+            .filter_map(YamlVal::as_str)
+            .collect();
+        for field in ["ok", "code", "error"] {
+            assert!(
+                err_required.contains(field),
+                "ErrorResponse.required missing `{field}`"
+            );
+        }
+        assert_eq!(
+            err_resp
+                .get("properties")
+                .and_then(|p| p.get("code"))
+                .and_then(|c| c.get("$ref"))
+                .and_then(YamlVal::as_str),
+            Some("#/components/schemas/ErrorCode")
+        );
+
+        // Verify every `$ref` in openapi.yaml resolves to an existing component.
+        let mut refs = Vec::new();
+        collect_yaml_refs(&doc, &mut refs);
+        assert!(!refs.is_empty(), "expected $ref links in openapi.yaml");
+        for r in refs {
+            assert!(
+                resolve_yaml_pointer(&doc, r).is_some(),
+                "dangling OpenAPI $ref `{r}`"
+            );
+        }
+    }
 }

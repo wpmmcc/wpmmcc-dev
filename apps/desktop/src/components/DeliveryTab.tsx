@@ -12,6 +12,10 @@ import {
 } from "lucide-react";
 import { useI18n } from "../i18n";
 import {
+  buildOfflineDeployCommands,
+  resolveComposeProjectName,
+} from "../controllers/deliveryController";
+import {
   dispatch,
   type DeployHistoryRecordDto,
   type DeployHistoryReportDto,
@@ -79,6 +83,7 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
   const [existingVersions, setExistingVersions] = useState<string[]>([]);
   const [suggestedNextVersion, setSuggestedNextVersion] = useState("1.0.0");
   const [lastExportedVersion, setLastExportedVersion] = useState<string | null>(null);
+  const [preparedComposeProjectName, setPreparedComposeProjectName] = useState<string | null>(null);
   const [bundleOutput, setBundleOutput] = useState<string | null>(null);
   const [mirrorResult, setMirrorResult] = useState<MirrorRaceDto | null>(null);
   const [registryUrl, setRegistryUrl] = useState("");
@@ -130,6 +135,7 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
     setPreflight(null);
     setBundleOutput(null);
     setLastExportedVersion(null);
+    setPreparedComposeProjectName(null);
     setDeployHistory([]);
     setCorruptHistoryWarning(null);
     setExistingVersions([]);
@@ -167,6 +173,12 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
       if (isPreflightReport(payload.preflight)) {
         setPreflight(payload.preflight);
       }
+      if (
+        typeof payload.compose_project_name === "string" &&
+        payload.compose_project_name.trim().length > 0
+      ) {
+        setPreparedComposeProjectName(payload.compose_project_name.trim());
+      }
     }
     setBundleOutput(
       res.ok
@@ -192,6 +204,12 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
         const payload = res.data as Record<string, unknown>;
         if (isPreflightReport(payload.preflight)) {
           setPreflight(payload.preflight);
+        }
+        if (
+          typeof payload.compose_project_name === "string" &&
+          payload.compose_project_name.trim().length > 0
+        ) {
+          setPreparedComposeProjectName(payload.compose_project_name.trim());
         }
         const archivePath =
           (typeof payload.archive_path === "string" && payload.archive_path) ||
@@ -302,43 +320,22 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
       ? fileBasename(matchedHistoryRecord.archive_path)
       : `release-v${guideVersion}.tar.gz`;
   const targetDirName = `release-v${guideVersion}`;
+  const composeProjectName = resolveComposeProjectName({
+    matchedHistoryComposeProjectName: matchedHistoryRecord?.compose_project_name,
+    preparedComposeProjectName,
+  });
 
-  const standardComposeCmd = [
-    `mkdir -p ${targetDirName}`,
-    `tar -xzf ${archiveName} -C ${targetDirName}`,
-    `cd ${targetDirName}`,
-    `sh deploy/init-env.sh`,
-    `docker compose -f deploy/docker-compose.prod.yml --env-file .env up -d --build`,
-  ].join("\n");
-
-  const onePanelCmd = [
-    `# 1. 在 1Panel「文件」中上传并解压 ${archiveName} 至 /opt/apps/${targetDirName}`,
-    `cd /opt/apps/${targetDirName}`,
-    `sh deploy/init-env.sh`,
-    `# 2. 进入 1Panel「容器 -> 编排 -> 创建编排」，选择路径模式指向:`,
-    `#    /opt/apps/${targetDirName}/deploy/docker-compose.prod.yml`,
-    `#    并加载同级 .env 后点击确认启动`,
-  ].join("\n");
-
-  const baotaCmd = [
-    `# 1. 在宝塔面板「文件」上传 ${archiveName} 并解压至 /www/wwwroot/${targetDirName}`,
-    `cd /www/wwwroot/${targetDirName}`,
-    `sh deploy/init-env.sh`,
-    `# 2. 进入宝塔「Docker -> Compose -> 添加 Compose 项目」`,
-    `#    选择 /www/wwwroot/${targetDirName}/deploy/docker-compose.prod.yml 并启动`,
-    `#    或直接在终端运行:`,
-    `docker compose -f deploy/docker-compose.prod.yml --env-file .env up -d --build`,
-  ].join("\n");
-
-  const coolifyDokployCmd = [
-    `# 1. 先在本机或目标机解压并生成安全随机密钥模板:`,
-    `tar -xzf ${archiveName} -C ${targetDirName} && cd ${targetDirName}`,
-    `sh deploy/init-env.sh`,
-    `# 2. 在 Coolify / Dokploy 新建 Docker Compose 应用:`,
-    `#    - Compose 文件路径填写: deploy/docker-compose.prod.yml`,
-    `#    - 将 .env 中生成的环境变量复制粘贴到面板 Environment Variables`,
-    `#    - 点击 Deploy 启动（全程无需向 wpmmcc-dev 提供任何服务器地址或凭据）`,
-  ].join("\n");
+  const {
+    standardComposeCmd,
+    onePanelCmd,
+    baotaCmd,
+    coolifyDokployCmd,
+    rollbackCmd,
+  } = buildOfflineDeployCommands({
+    archiveName,
+    targetDirName,
+    composeProjectName,
+  });
 
   const guideTabs: Array<{
     id: OfflineGuideTab;
@@ -788,7 +785,7 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
           <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-600">
             <span className="font-semibold text-slate-700">发版回滚指引：</span>
             若上线后发现异常，可直接使用上一个稳定版本的交付目录执行{" "}
-            <code>docker compose -f deploy/docker-compose.prod.yml --env-file .env up -d</code>{" "}
+            <code>{rollbackCmd}</code>{" "}
             快速回滚，并可在本机「安全与模板」页还原发版前的影子时光机快照。
           </div>
         </div>

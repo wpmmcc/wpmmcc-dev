@@ -51,7 +51,7 @@
 
 ### 2. 双轨热更新与灰度止损机制
 * **轨道 A（核心本体）**：`tauri-plugin-updater` + **Ed25519 公钥强验签** + GitHub Releases 与国内高速镜像双源回退；支持按客户端版本哈希分批灰度放量（`5% → 20% → 100%`）与分钟级撤回止损。
-* **轨道 B（易变资产）**：`mirrors.json`、`agent-adapters.json`、官方免费模板列表、`deploy-triggers` 配方全部采用带签名 JSON 在应用内异步热更新，国内外某个镜像源故障时 10 分钟内全网无感切换。
+* **轨道 B（易变资产）**：`mirrors.json`、`agent-adapters.json` 与官方免费模板列表全部采用带签名 JSON 在应用内异步热更新，国内外某个镜像源故障时 10 分钟内全网无感切换。
 
 ### 3. 三层可观测性与隐私安全诊断
 * 桌面端按体积滚动写入脱敏本地日志（`~/.wpmmcc-dev/logs/`）；
@@ -89,6 +89,6 @@ flowchart LR
 | 阶段 | 核心交付里程碑 (Definition of Done) |
 |---|---|
 | **Phase 0：底座与门禁先行** | 初始化全新 Monorepo；跑通 `protocol -> core-bus -> app-cli + app-mcp(rmcp) + Tauri 2 (tauri-specta)` 四端薄壳与 `--profile` 隔离；立起 `cargo-deny` 许可证门禁、L3 越权门禁及 **6 平台** GitHub Actions 打包框架 |
-| **Phase 1：免费版 MVP（免登录上线）** | 完成 `hw-advisor`（含 GPU/WSL2/C 盘搬家）、`Podman + Mise + uv + Pixi + Caddy + Ollama` 组合编排、`mirrors.json` 四层加速；上线零内置 LLM 共创、软规范看板、Axum 反代 Web 抓错 & `run.json` 表单、国内外 10+ Agent 一键配置、标准交付包与外部面板触发器；**开启内部自举开发** |
+| **Phase 1：免费版 MVP（免登录上线）** | 完成 `hw-advisor`（含 GPU/WSL2/C 盘搬家）、`Podman + Mise + uv + Pixi + Caddy + Ollama` 组合编排、`mirrors.json` 四层加速；上线零内置 LLM 共创、软规范看板、Axum 反代 Web 抓错 & `run.json` 表单、国内外 10+ Agent 一键配置、标准离线交付包与多平台 `DEPLOY.md` 指引；**开启内部自举开发** |
 | **Phase 2：商业化与共享协同闭环** | 上线官网与 `$15/年` 会员 + `$3/1TB` 支付（Stripe + 支付宝 RSA2 + 微信支付 v3 RSA2048/AEAD）、`100 模板` 发布与活模板升级、万级指定用户 ACL（CSV/兑换码/Webhook）+ CDN 签名分发；上线**自研纯 Rust Ed25519 + ChaCha20-Poly1305 E2EE + TCP/UDP 直连与自建 `app-relay` 分片中继协议**（当前实现未采用第三方 `iroh` 栈，支持 `100 共享项目 × 5 人`、远程协助 L3 现场授权、拉取同步回传与 `relay_usage_outbox` 10Mbps/1TB 持久化计量） |
 | **Phase 3：全领域与开放生态** | 接入二期 `app`（FVM/Android/桌面打包）与三期 `hardware`（PlatformIO/Arduino CLI/`serialport` 串口测试台）；开放 GitHub/Gitee/Forgejo/Plane 双向同步适配器与多 Agent 并行 Git Worktree |

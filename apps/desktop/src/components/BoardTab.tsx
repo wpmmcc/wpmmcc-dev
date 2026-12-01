@@ -14,6 +14,10 @@ import {
 } from "lucide-react";
 import { useI18n, type Locale, type MessageKey } from "../i18n";
 import {
+  formatBoardErrorMessage,
+  isStaleRevisionError,
+} from "../controllers/boardController";
+import {
   dispatch,
   type AuditLogEntryDto,
   type BoardCardDto,
@@ -177,17 +181,6 @@ function permissionBadgeClass(level: string): string {
     return "bg-sky-100 text-sky-800 border-sky-200";
   }
   return "bg-slate-100 text-slate-700 border-slate-200";
-}
-
-function isStaleRevisionError(err?: { code?: string; message?: string } | null): boolean {
-  if (!err) return false;
-  const msg = err.message ?? "";
-  return (
-    err.code === "INVALID_PARAMS" &&
-    (msg.includes("已在后台更新") ||
-      msg.includes("expected_revision") ||
-      msg.includes("当前版本"))
-  );
 }
 
 function formatElapsedDuration(
@@ -363,9 +356,12 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
     });
     if (activeProjectRef.current !== targetDir) return;
     if (!res.ok) {
-      setBoardError(
-        res.error?.message ?? (lang === "en" ? "Failed to create card" : "新建卡片失败")
+      const formatted = formatBoardErrorMessage(
+        res.error,
+        lang === "en" ? "Failed to create card" : "新建卡片失败",
+        t
       );
+      setBoardError(formatted.message);
     } else if (res.advisory_warnings.length > 0) {
       setAdvisory(res.advisory_warnings.map((w) => w.message).join(lang === "en" ? "; " : "；"));
     }
@@ -384,12 +380,14 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
       });
       if (activeProjectRef.current !== targetDir) return;
       if (!res.ok) {
-        setBoardError(
-          res.error?.message ??
-            (lang === "en"
-              ? `Failed to release agent lease for ${card.card_id}`
-              : `释放卡片 ${card.card_id} 的 Agent 占用失败`)
+        const formatted = formatBoardErrorMessage(
+          res.error,
+          lang === "en"
+            ? `Failed to release agent lease for ${card.card_id}`
+            : `释放卡片 ${card.card_id} 的 Agent 占用失败`,
+          t
         );
+        setBoardError(formatted.message);
       } else {
         setAdvisory(
           lang === "en"
@@ -424,20 +422,14 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
       });
       if (activeProjectRef.current !== targetDir) return;
       if (!res.ok) {
-        if (isStaleRevisionError(res.error)) {
-          setBoardError(
-            lang === "en"
-              ? `Task card "${card.title}" was updated in the background. Refreshed latest version; please review and try again. (${res.error?.message ?? ""})`
-              : `任务卡片「${card.title}」已在后台更新，已为您刷新最新内容，请核对后再重新勾选。（${res.error?.message ?? ""}）`
-          );
-        } else {
-          setBoardError(
-            res.error?.message ??
-              (lang === "en"
-                ? `Failed to update checklist step #${step}`
-                : `更新验收步骤 #${step} 失败`)
-          );
-        }
+        const formatted = formatBoardErrorMessage(
+          res.error,
+          lang === "en"
+            ? `Failed to update checklist step #${step}`
+            : `更新验收步骤 #${step} 失败`,
+          t
+        );
+        setBoardError(formatted.message);
       }
       await loadCards(targetDir);
     } finally {
@@ -474,20 +466,17 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
       });
       if (activeProjectRef.current !== targetDir) return;
       if (!res.ok) {
-        if (isStaleRevisionError(res.error)) {
+        const formatted = formatBoardErrorMessage(
+          res.error,
+          lang === "en" ? "Failed to approve card" : "验收通过操作失败",
+          t
+        );
+        if (formatted.closeCompleteModal || isStaleRevisionError(res.error)) {
           setPendingCompleteCard(null);
           setPendingCompleteForce(false);
           setForceCompleteChecked(false);
-          setBoardError(
-            lang === "en"
-              ? `Task card "${card.title}" changed while you were confirming. Closed modal and refreshed; please re-check. (${res.error?.message ?? ""})`
-              : `任务卡片「${card.title}」在您确认期间已在后台更新，已关闭确认框并自动刷新最新卡片内容，请核对无误后再重新确认。（${res.error?.message ?? ""}）`
-          );
-        } else {
-          setBoardError(
-            res.error?.message ?? (lang === "en" ? "Failed to approve card" : "验收通过操作失败")
-          );
         }
+        setBoardError(formatted.message);
       } else if (res.advisory_warnings.length > 0) {
         setAdvisory(res.advisory_warnings.map((w) => w.message).join(lang === "en" ? "; " : "；"));
       }

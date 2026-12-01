@@ -29,7 +29,7 @@ flowchart TB
         PM["pm-engine\n(FS+gix 真源 / SQLite FTS5 / 模板引擎)"]
         Preview["preview-proxy\n(Axum 本地反代抓错 / 表单测试 / 串口)"]
         P2P["p2p-sync\n(iroh QUIC E2EE + 远程协助 + 增量同步)"]
-        Delivery["delivery\n(Gitleaks 规则扫描 / 标准包 / 面板触发器)"]
+        Delivery["delivery\n(Gitleaks 规则扫描 / 离线交付包 / DEPLOY.md)"]
     end
 
     subgraph L3["3. 私有化运行时与环境编排层"]
@@ -47,7 +47,7 @@ flowchart TB
     subgraph L5["5. 轻云端商业服务与外部独立系统"]
         Cloud["cloud-api (Rust Axum + PG + Redis) + R2/OSS CDN"]
         Relay["relay-server (基于 MIT/Apache iroh-relay 定制限速计量)"]
-        Ext["外部独立面板 API：1Panel / Coolify / Komodo / GitHub / Gitee / Forgejo"]
+        Ext["外部 Git 与看板同步 API：GitHub / Gitee / Forgejo / Plane"]
     end
 
     UI --> Bus
@@ -67,7 +67,7 @@ flowchart TB
     P2P <--> Relay
     PM <--> Cloud
     Portal <--> Cloud
-    Delivery -.->|"外部 HTTP API / Webhook"| Ext
+    PM -.->|"board.sync.external (L3 显式授权)"| Ext
 ```
 
 ---
@@ -80,7 +80,7 @@ flowchart TB
 |---|---|---|---|
 | **核心安全区（可闭源商用）** | **MIT / Apache-2.0 / BSD-2 / BSD-3 / ISC** | `apps/desktop`、`crates/*`、`apps/cloud-api`、`apps/relay-server`、`apps/web-portal` | 可自由修改、静态编译并闭源商业分发；CI 自动通过 `cargo-deny` 校验依赖许可证 |
 | **独立文件隔离区（谨慎使用）** | **MPL-2.0** | 如三期可选的串口 crate `serialport` 或可选的外部 `DevPod` 调用 | 仅在独立文件/进程边界使用；若修改了 MPL-2.0 源文件须保留其文件级开源声明，不传染其余闭源模块 |
-| **外部进程/API 隔离区** | **GPLv3 / AGPLv3** | `1Panel` (GPLv3)、`Komodo` (GPLv3)、`Forgejo` (GPLv3)、`Plane` (AGPLv3) | **零源码嵌入、零随包捆绑**！仅允许用户自行部署或连接外部地址，通过 HTTP REST API / Webhook 通信 |
+| **外部进程/API 隔离区** | **GPLv3 / AGPLv3** | `Forgejo` (GPLv3)、`Plane` (AGPLv3)、`1Panel` (GPLv3)、`Komodo` (GPLv3) | **零源码嵌入、零随包捆绑**！`Forgejo / Plane` 仅允许用户自行部署并在显式 L3 确认后通过 HTTP REST API 同步看板（`board.sync.external`）；`1Panel / Komodo` 仅通过离线交付包与 `DEPLOY.md` 由用户手动导入（零服务器直连/零面板 API 触发） |
 | **严禁进入选型黑名单** | **GPLv2-only / BSL / SSPL / 商业收费软件** | Docker Desktop、OrbStack 闭源本体、Dokploy 商业版、n8n SUL 等 | **绝不捆绑、绝不内置**；仅限 `hw-advisor` 探测用户电脑上自己是否已经安装，如已安装则礼貌兼容复用 |
 
 ---
@@ -122,7 +122,7 @@ wpmmcc-dev/
 │   ├── pm-engine/                    # FS/gix 真源、SQLite FTS5、软规范引擎、.tplpkg 活模板引擎
 │   ├── p2p-sync/                     # iroh P2P 打洞、远程协助 RPC、增量同步与 E2EE 密钥隔离
 │   ├── preview-proxy/                # Axum 本地反代 Web 探针、run.json 表单运行器、串口桥
-│   ├── delivery/                     # 密钥扫描、标准交付包生成器、1Panel/Coolify/Komodo 极薄触发器
+│   ├── delivery/                     # 密钥扫描、标准离线交付包生成器与多平台 DEPLOY.md 渲染
 │   ├── agent-adapters/               # 声明式热更扫描与 TOML/JSONC 无损配置注入
 │   ├── app-cli/                      # 纯薄壳 CLI 二进制 (wpmmcc-dev)
 │   └── app-mcp/                      # 纯薄壳 MCP 二进制 (wpmmcc-dev-mcp, 基于 rmcp)

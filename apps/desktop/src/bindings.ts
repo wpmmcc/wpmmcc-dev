@@ -6,6 +6,9 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 /** Commands */
 export const commands = {
 	getProfileInfo: (options?: InvokeOptions) => __TAURI_INVOKE<ProfileRuntimeInfo_Serialize>("get_profile_info", undefined, options),
+	getOwnerHandshake: (options?: InvokeOptions) => __TAURI_INVOKE<ProtocolHandshake>("get_owner_handshake", undefined, options),
+	listOperations: (projectDir: string | null, activeOnly: boolean, options?: InvokeOptions) => __TAURI_INVOKE<OperationRecord_Serialize[]>("list_operations", { projectDir, activeOnly }, options),
+	cancelOperation: (operationId: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationRecord_Serialize>("cancel_operation", { operationId }, options),
 	runHardwareDoctor: (options?: InvokeOptions) => __TAURI_INVOKE<HardwareDoctorResponse_Serialize>("run_hardware_doctor", undefined, options),
 	dispatchCommand: (projectDir: string | null, request: CommandRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<DynamicCommandResponse_Serialize>("dispatch_command", { projectDir, request }, options),
 	listRunTargets: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<RunTargetDef_Serialize[]>("list_run_targets", { projectDir }, options),
@@ -43,12 +46,68 @@ export type AssistPermissionTier = "read_only_diag" | "config_assist" | "control
 /**  Kanban column state (strictly 4 columns for non-technical clarity). */
 export type BoardColumn = "todo" | "doing" | "testing" | "done";
 
+/**  Typed live control-plane event emitted by `CommandBus` / `OwnerServer` with monotonic sequence cursor. */
+export type BusEvent = BusEvent_Serialize | BusEvent_Deserialize;
+
+/**  Typed live control-plane event emitted by `CommandBus` / `OwnerServer` with monotonic sequence cursor. */
+export type BusEvent_Deserialize = {
+	event_id: string,
+	epoch: string,
+	seq: number | null,
+	event: string,
+	project_id?: string | null,
+	env_id?: string | null,
+	execution_id?: string | null,
+	detail: unknown,
+	resync_required?: boolean,
+};
+
+/**  Typed live control-plane event emitted by `CommandBus` / `OwnerServer` with monotonic sequence cursor. */
+export type BusEvent_Serialize = {
+	event_id: string,
+	epoch: string,
+	seq: number | null,
+	event: string,
+	project_id: string | null,
+	env_id: string | null,
+	execution_id: string | null,
+	detail: unknown,
+	resync_required: boolean,
+};
+
 /**  Plain acceptance step attached to a testing submission. */
 export type ChecklistItem = {
 	step: number,
 	action: string,
 	expected: string,
 	passed: boolean,
+};
+
+/**  Serializable / `tauri-specta` TypeScript DTO view of `CommandDescriptor`. */
+export type CommandDescriptorDto = CommandDescriptorDto_Serialize | CommandDescriptorDto_Deserialize;
+
+/**  Serializable / `tauri-specta` TypeScript DTO view of `CommandDescriptor`. */
+export type CommandDescriptorDto_Deserialize = {
+	command_id: string,
+	permission: PermissionLevel,
+	mcp_tool_name?: string | null,
+	input_schema_id: string,
+	output_schema_id: string,
+	idempotency_mode: IdempotencyMode,
+	cancellable: boolean,
+	supported_surfaces: CommandSurface[],
+};
+
+/**  Serializable / `tauri-specta` TypeScript DTO view of `CommandDescriptor`. */
+export type CommandDescriptorDto_Serialize = {
+	command_id: string,
+	permission: PermissionLevel,
+	mcp_tool_name: string | null,
+	input_schema_id: string,
+	output_schema_id: string,
+	idempotency_mode: IdempotencyMode,
+	cancellable: boolean,
+	supported_surfaces: CommandSurface[],
 };
 
 /**  Structured command failure payload. */
@@ -498,6 +557,9 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	card_id: string,
 } };
 
+/**  Client invocation surfaces supported by a command (`A-02`). */
+export type CommandSurface = "ui" | "cli" | "mcp";
+
 /**  Human-in-the-loop clarification or architecture choice option. */
 export type DecisionOption = DecisionOption_Serialize | DecisionOption_Deserialize;
 
@@ -561,7 +623,59 @@ export type DynamicCommandResponse_Serialize = {
 export type EnvAction = "status" | "prepare" | "up" | "down" | "exec" | "logs";
 
 /**  Standardized machine-readable error codes for frontend i18n and Agent self-healing. */
-export type ErrorCode = "AUTH_SCOPE_VIOLATION" | "AUTH_HUMAN_APPROVAL_REQUIRED" | "GUARDRAIL_PATH_OUT_OF_SANDBOX" | "GUARDRAIL_READ_ONLY_ASSET" | "GUARDRAIL_SECRET_DETECTED" | "PROJECT_NOT_FOUND" | "INVALID_PARAMS" | "ENV_UNAVAILABLE" | "INTERNAL_ERROR";
+export type ErrorCode = "AUTH_SCOPE_VIOLATION" | "AUTH_HUMAN_APPROVAL_REQUIRED" | "GUARDRAIL_PATH_OUT_OF_SANDBOX" | "GUARDRAIL_READ_ONLY_ASSET" | "GUARDRAIL_SECRET_DETECTED" | "PROJECT_NOT_FOUND" | "INVALID_PARAMS" | "ENV_UNAVAILABLE" | "INTERNAL_ERROR" | "VERSION_CONFLICT" | "LEASE_CONFLICT" | "RESOURCE_BUSY" | "OWNER_UNAVAILABLE" | "UNSUPPORTED_PROTOCOL_VERSION" | "CORRUPT_TRUST_STORE" | "VALIDATION_FAILED";
+
+/**  Cursor-based event polling response returned by `GET /v1/events` and `/api/ui/events`. */
+export type EventsPollResponse = EventsPollResponse_Serialize | EventsPollResponse_Deserialize;
+
+/**  Cursor-based event polling response returned by `GET /v1/events` and `/api/ui/events`. */
+export type EventsPollResponse_Deserialize = {
+	epoch: string,
+	current_seq: number | null,
+	oldest_seq: number | null,
+	resync_required: boolean,
+	events: BusEvent_Deserialize[],
+};
+
+/**  Cursor-based event polling response returned by `GET /v1/events` and `/api/ui/events`. */
+export type EventsPollResponse_Serialize = {
+	epoch: string,
+	current_seq: number | null,
+	oldest_seq: number | null,
+	resync_required: boolean,
+	events: BusEvent_Serialize[],
+};
+
+/**  Persistent child process / compose execution record linked to an operation (`A-01`). */
+export type ExecutionRecord = ExecutionRecord_Serialize | ExecutionRecord_Deserialize;
+
+/**  Persistent child process / compose execution record linked to an operation (`A-01`). */
+export type ExecutionRecord_Deserialize = {
+	execution_id: string,
+	operation_id: string,
+	env_project_id: string,
+	command_label: string,
+	pid?: number | null,
+	compose_project_name?: string | null,
+	state: OperationState,
+	exit_code?: number | null,
+	started_at_ms: number | null,
+	ended_at_ms?: number | null,
+};
+
+/**  Persistent child process / compose execution record linked to an operation (`A-01`). */
+export type ExecutionRecord_Serialize = {
+	execution_id: string,
+	operation_id: string,
+	env_project_id: string,
+	command_label: string,
+	pid: number | null,
+	compose_project_name: string | null,
+	state: OperationState,
+	exit_code: number | null,
+	started_at_ms: number | null,
+	ended_at_ms: number | null,
+};
 
 /**  Detected local GPU or unified-memory compute accelerator (`hw-advisor`). */
 export type GpuSummary = {
@@ -639,6 +753,9 @@ export type HardwareReport_Serialize = {
 	recommendations: string[],
 };
 
+/**  Idempotency classification for runtime operation deduplication (`A-01` / `A-02`). */
+export type IdempotencyMode = "pure_read" | "idempotent_with_key" | "non_idempotent";
+
 /**  Issue lifecycle state (`DOC-05`). */
 export type IssueStatus = "open" | "in_progress" | "ready_for_retest" | "closed" | "reopened";
 
@@ -685,6 +802,59 @@ export type L3PendingRequestDto_Serialize = {
 	expires_at_ms: number,
 	status: string,
 };
+
+/**  Persistent operation tracking record stored in `control.sqlite` (`A-01`). */
+export type OperationRecord = OperationRecord_Serialize | OperationRecord_Deserialize;
+
+/**  Persistent operation tracking record stored in `control.sqlite` (`A-01`). */
+export type OperationRecord_Deserialize = {
+	operation_id: string,
+	idempotency_key?: string | null,
+	owner_instance_id: string,
+	caller_kind: string,
+	caller_id: string,
+	command_id: string,
+	project_id?: string | null,
+	env_project_id?: string | null,
+	resource_scope: string,
+	state: OperationState,
+	result_json?: unknown | null,
+	error?: CommandError | null,
+	created_at_ms: number | null,
+	updated_at_ms: number | null,
+};
+
+/**  Persistent operation tracking record stored in `control.sqlite` (`A-01`). */
+export type OperationRecord_Serialize = {
+	operation_id: string,
+	idempotency_key: string | null,
+	owner_instance_id: string,
+	caller_kind: string,
+	caller_id: string,
+	command_id: string,
+	project_id: string | null,
+	env_project_id: string | null,
+	resource_scope: string,
+	state: OperationState,
+	result_json: unknown | null,
+	error: CommandError | null,
+	created_at_ms: number | null,
+	updated_at_ms: number | null,
+};
+
+/**  Lifecycle state of a tracked runtime operation or child execution. */
+export type OperationState = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "unknown";
+
+/**  L0-L3 access control tier enforced uniformly by `CommandBus`. */
+export type PermissionLevel = 
+/**  Read-only query. Safe for UI, CLI, and MCP without interactive confirmation. */
+"l0_read" | 
+/**  Local soft-governed write inside project sandbox. Allowed for UI, CLI, and MCP. */
+"l1_local_soft_write" | 
+/**  Controlled environment/runtime operation inside project scope. Allowed for UI, CLI, and MCP. */
+"l2_controlled_env" | 
+/**  Human-only high-risk action. NEVER exposed in MCP; blocked for non-interactive CLI. */
+"l3_human_only";
 
 /**  Live status of the local Axum reverse-proxy preview server. */
 export type PreviewProxyInfo = PreviewProxyInfo_Serialize | PreviewProxyInfo_Deserialize;
@@ -757,6 +927,18 @@ export type ProfileRuntimeInfo_Serialize = {
 
 /**  Supported project domain profiles (DOC-04 / DOC-07). */
 export type ProjectProfile = "web" | "script" | "ai-llm" | "app" | "hardware" | "monorepo";
+
+/**  Handshake payload advertised by the runtime execution owner on `/health` and `/v1/handshake`. */
+export type ProtocolHandshake = {
+	protocol_version: string,
+	min_supported_version: string,
+	capabilities: string[],
+	owner_instance_id: string,
+	epoch: string,
+	pid: number,
+	profile: string,
+	active_operations: number,
+};
 
 /**  Active proxy environment variables detected on the host. */
 export type ProxySummary = ProxySummary_Serialize | ProxySummary_Deserialize;
@@ -895,6 +1077,8 @@ export type UpdateInstallDto_Serialize = {
 	version: string | null,
 	detail: string,
 };
+
+export type Value = unknown;
 
 export type WorkspaceServiceBrief = WorkspaceServiceBrief_Serialize | WorkspaceServiceBrief_Deserialize;
 

@@ -1431,6 +1431,68 @@ fn is_unix_process_group_leader(pid: u32) -> bool {
     unix_pgid_of(pid).is_some_and(|pgid| pgid == pid)
 }
 
+/// Outcome of waiting for a child process with timeout and optional cancellation signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildWaitOutcome {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Cancelled,
+}
+
+/// Wait for a spawned child process with a hard timeout and optional `watch::Receiver<bool>` cancellation.
+/// On timeout or cancellation, terminates the child's entire process group immediately.
+pub async fn wait_child_with_cancel(
+    child: &mut Child,
+    timeout_dur: std::time::Duration,
+    mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<ChildWaitOutcome, std::io::Error> {
+    let child_pid = child.id();
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        if let Some(pid) = child_pid {
+            kill_process_group_force(pid).await;
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return Ok(ChildWaitOutcome::Cancelled);
+    }
+
+    let sleep = tokio::time::sleep(timeout_dur);
+    tokio::pin!(sleep);
+
+    tokio::select! {
+        res = child.wait() => {
+            res.map(ChildWaitOutcome::Exited)
+        }
+        _ = &mut sleep => {
+            if let Some(pid) = child_pid {
+                kill_process_group_force(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Ok(ChildWaitOutcome::TimedOut)
+        }
+        _ = async {
+            match cancel_rx.as_mut() {
+                Some(rx) => {
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            if let Some(pid) = child_pid {
+                kill_process_group_force(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Ok(ChildWaitOutcome::Cancelled)
+        }
+    }
+}
+
 /// Forcefully kill a spawned process group (Unix) or process tree (Windows).
 /// On Unix, signals `-pid` when `pid` is its own process group leader OR when `pid` has already
 /// exited (e.g. shell exited leaving background grandchildren in group `pid`) while never
@@ -1962,5 +2024,56 @@ mod tests {
             !windows_image_matches_record("powershell.exe", &rec),
             "unrelated powershell.exe must NOT match a python3 service record"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a01_wait_child_with_cancel_terminates_process_group_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-pm-cancel-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+
+        let mut cmd = shell_command(&format!(
+            "sleep 30 & echo $! > '{}' ; wait",
+            pid_file.display()
+        ));
+        cmd.process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        for _ in 0..40 {
+            if pid_file.is_file() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            let _ = tx.send(true);
+        });
+
+        let outcome = wait_child_with_cancel(&mut child, std::time::Duration::from_secs(30), Some(rx))
+            .await
+            .unwrap();
+        assert_eq!(outcome, ChildWaitOutcome::Cancelled);
+        cancel_task.await.unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        if let Ok(pid_str) = fs::read_to_string(&pid_file)
+            && let Ok(gpid) = pid_str.trim().parse::<u32>()
+        {
+            assert!(
+                !is_pid_alive(gpid),
+                "grandchild PID {gpid} must be terminated on cancellation"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

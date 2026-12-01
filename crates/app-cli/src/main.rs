@@ -1,15 +1,19 @@
-//! Thin async CLI adapter (`wpmmcc-dev`) delegating 100% of logic to `wpmmcc_core_bus::CommandBus`.
+//! Thin async CLI adapter (`wpmmcc-dev`) routed through the single per-profile runtime execution owner (`OwnerClient`).
 
 use std::collections::BTreeMap;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::process;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use wpmmcc_core_bus::{CallerContext, CommandBus, ProfileConfig};
+use wpmmcc_core_bus::{
+    CallerContext, ProfileConfig,
+    owner::{OwnerClient, OwnerServer},
+};
 use wpmmcc_protocol::{
-    AssetType, AssistPermissionTier, BoardColumn, ChecklistItem, CommandEnvelope, CommandRequest,
-    DecisionOption, EnvAction, IssueStatus, ProjectProfile,
+    AssetType, AssistPermissionTier, BoardColumn, ChecklistItem, CommandEnvelope, CommandError,
+    CommandRequest, DecisionOption, EnvAction, ErrorCode, IssueStatus, ProjectProfile,
+    ResponseMeta,
 };
 
 #[derive(Parser)]
@@ -166,6 +170,12 @@ enum Commands {
     Audit {
         #[command(subcommand)]
         action: AuditSub,
+    },
+    /// Internal single runtime execution owner daemon (`A-01`).
+    #[command(name = "__owner", hide = true)]
+    Owner {
+        #[arg(long)]
+        ui_secret_stdin: bool,
     },
 }
 
@@ -841,7 +851,11 @@ async fn main() {
     let emit_json = cli.json || !std::io::stdout().is_terminal();
 
     let profile_cfg = ProfileConfig::resolve(cli.profile.as_deref());
-    let bus = CommandBus::new(profile_cfg);
+
+    if let Commands::Owner { ui_secret_stdin } = cli.command {
+        let code = run_owner_server(profile_cfg, ui_secret_stdin, emit_json).await;
+        process::exit(code);
+    }
 
     let caller = CallerContext::LocalCli {
         interactive_tty: is_tty,
@@ -852,6 +866,7 @@ async fn main() {
     let project_dir = cli.project_dir.as_deref().unwrap_or(&cwd);
 
     let req = match cli.command {
+        Commands::Owner { .. } => unreachable!(),
         Commands::Doctor => CommandRequest::HwDoctor,
         Commands::MirrorTest { preset } => CommandRequest::MirrorRace { preset },
         Commands::Agents { action } => match action {
@@ -1347,11 +1362,120 @@ async fn main() {
         },
     };
 
-    let envelope = bus.dispatch(&caller, Some(project_dir), req).await;
-    bus.notify_daemon_for_envelope(&envelope).await;
+    let command_id = req.command_id().to_string();
+    let client = match OwnerClient::connect_or_spawn(&profile_cfg, None, None).await {
+        Ok(c) => c,
+        Err(err) => {
+            let env = CommandEnvelope::<serde_json::Value>::failure(
+                command_id,
+                None,
+                err,
+                ResponseMeta::default(),
+            );
+            print_envelope(&env, emit_json);
+            process::exit(1);
+        }
+    };
+
+    let envelope = match client.dispatch(&caller, Some(project_dir), req).await {
+        Ok(env) => env,
+        Err(err) => CommandEnvelope::<serde_json::Value>::failure(
+            command_id,
+            None,
+            err,
+            ResponseMeta::default(),
+        ),
+    };
     let exit_code = i32::from(!envelope.ok);
     print_envelope(&envelope, emit_json);
     process::exit(exit_code);
+}
+
+async fn run_owner_server(profile_cfg: ProfileConfig, ui_secret_stdin: bool, emit_json: bool) -> i32 {
+    let ui_secret = if ui_secret_stdin {
+        let mut raw = String::new();
+        if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
+            let env = CommandEnvelope::<serde_json::Value>::failure(
+                "__owner",
+                None,
+                CommandError {
+                    code: ErrorCode::InvalidParams,
+                    message: format!("读取 --ui-secret-stdin 失败: {e}"),
+                    hint: "请通过标准输入管道传入非空 owner_ui_secret。".to_string(),
+                    retryable: false,
+                },
+                ResponseMeta::default(),
+            );
+            print_envelope(&env, emit_json);
+            return 1;
+        }
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            let env = CommandEnvelope::<serde_json::Value>::failure(
+                "__owner",
+                None,
+                CommandError {
+                    code: ErrorCode::InvalidParams,
+                    message: "--ui-secret-stdin 传入的密钥为空".to_string(),
+                    hint: "请通过标准输入管道传入非空 owner_ui_secret。".to_string(),
+                    retryable: false,
+                },
+                ResponseMeta::default(),
+            );
+            print_envelope(&env, emit_json);
+            return 1;
+        }
+        Some(trimmed)
+    } else {
+        None
+    };
+
+    let mut handle = match OwnerServer::start(profile_cfg, ui_secret) {
+        Ok(h) => h,
+        Err(err) => {
+            let env = CommandEnvelope::<serde_json::Value>::failure(
+                "__owner",
+                None,
+                err,
+                ResponseMeta::default(),
+            );
+            print_envelope(&env, emit_json);
+            return 1;
+        }
+    };
+
+    tokio::select! {
+        _ = owner_shutdown_signal() => {
+            handle.shutdown().await;
+        }
+        _ = handle.wait_for_shutdown() => {}
+    }
+    0
+}
+
+async fn owner_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 fn parse_kv_params(items: &[String]) -> BTreeMap<String, String> {
@@ -1867,6 +1991,80 @@ mod tests {
             } if accept_conflicts == &vec!["workspace.toml".to_string()]
                 && accept_new_paths == &vec!["deploy/Caddyfile".to_string()]
                 && answers == &vec!["db=mysql".to_string()]
+        ));
+    }
+
+    #[test]
+    fn cli_help_and_release_subcommands_omit_retired_remote_deploy_promises() {
+        use clap::CommandFactory;
+
+        let mut cmd = Cli::command();
+        let root_help = cmd.render_long_help().to_string().to_lowercase();
+        let release_cmd = cmd
+            .find_subcommand_mut("release")
+            .expect("release subcommand must exist");
+        let release_sub_names: Vec<String> = release_cmd
+            .get_subcommands()
+            .map(|s| s.get_name().to_string())
+            .collect();
+        assert_eq!(
+            release_sub_names,
+            vec!["preflight", "prepare", "export", "history"]
+        );
+        let release_help = release_cmd.render_long_help().to_string().to_lowercase();
+
+        let forbidden_phrases = [
+            "panel deployment",
+            "deployment trigger",
+            "deploy trigger",
+            "release.trigger",
+            "release trigger",
+            "1panel",
+            "komodo",
+            "coolify",
+            "dokploy",
+            "russh",
+            "remote deploy",
+            "panel",
+        ];
+        for (surface, text) in [("root --help", &root_help), ("release --help", &release_help)] {
+            for phrase in forbidden_phrases {
+                assert!(
+                    !text.contains(phrase),
+                    "{surface} contains retired remote-deploy phrase `{phrase}`:\n{text}"
+                );
+            }
+        }
+        assert!(
+            !root_help.contains("__owner"),
+            "root --help must keep hidden __owner subcommand hidden"
+        );
+    }
+
+    #[test]
+    fn parses_hidden_owner_subcommand() {
+        let c1 = Cli::try_parse_from(["wpmmcc-dev", "--profile", "p1", "__owner"]).unwrap();
+        assert_eq!(c1.profile.as_deref(), Some("p1"));
+        assert!(matches!(
+            c1.command,
+            Commands::Owner {
+                ui_secret_stdin: false
+            }
+        ));
+
+        let c2 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "--profile",
+            "p1",
+            "__owner",
+            "--ui-secret-stdin",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c2.command,
+            Commands::Owner {
+                ui_secret_stdin: true
+            }
         ));
     }
 }

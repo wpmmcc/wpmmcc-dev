@@ -109,85 +109,85 @@ def http_request(
         return err.code, err.read()
 
 
-class FallbackDaemonServer:
-    """Lightweight loopback HTTP daemon matching `crates/core-bus/src/daemon.rs`."""
+class OwnerCliDaemon:
+    """Spawns `wpmmcc-dev __owner --profile mcp-full-e2e` when `wpmmcc-desktop` is absent."""
 
-    def __init__(self, profile_dir: Path) -> None:
+    def __init__(self, cli_bin: Path, profile_dir: Path) -> None:
+        self.cli_bin = cli_bin
         self.profile_dir = profile_dir
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        self.token = f"tok_{int(time.time() * 1000)}_{os.getpid()}"
-        self.events: list[dict[str, Any]] = []
-        self._lock = threading.Lock()
-        self._server: http.server.ThreadingHTTPServer | None = None
-        self._thread: threading.Thread | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.listen_addr = ""
+        self.token = ""
 
     def start(self) -> None:
-        parent = self
+        env = os.environ.copy()
+        env["HOME"] = str(self.profile_dir.parent)
+        env["WPMMCC_SECRET_BACKEND"] = "file"
+        self.proc = subprocess.Popen(
+            [str(self.cli_bin), "__owner", "--profile", PROFILE_NAME],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        assert self.proc.stderr is not None
+        threading.Thread(target=lambda s=self.proc.stderr: s.read(), daemon=True).start()
 
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                return
-
-            def do_GET(self) -> None:  # noqa: N802
-                if self.path == "/health":
-                    payload = b'{"ok":true}'
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                    return
-                self.send_response(404)
-                self.end_headers()
-
-            def do_POST(self) -> None:  # noqa: N802
-                if self.path != "/notify":
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                if self.headers.get("X-Wpmmcc-Token") != parent.token:
-                    self.send_response(401)
-                    self.end_headers()
-                    return
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length) if length > 0 else b"{}"
-                try:
-                    evt = json.loads(raw.decode("utf-8"))
-                except Exception:
-                    self.send_response(400)
-                    self.end_headers()
-                    return
-                with parent._lock:
-                    parent.events.append(evt)
-                self.send_response(200)
-                self.end_headers()
-
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        port = int(self._server.server_address[1])
-        daemon_info = {
-            "pid": os.getpid(),
-            "profile": PROFILE_NAME,
-            "listen_addr": f"127.0.0.1:{port}",
-            "token": self.token,
-            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        }
+        deadline = time.monotonic() + 10.0
         daemon_file = self.profile_dir / "daemon.json"
-        daemon_file.write_text(json.dumps(daemon_info, indent=2) + "\n", encoding="utf-8")
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"wpmmcc-dev __owner exited early (rc={self.proc.returncode})"
+                )
+            if daemon_file.is_file():
+                try:
+                    info = json.loads(daemon_file.read_text(encoding="utf-8"))
+                    listen_addr = str(info.get("listen_addr", "")).strip()
+                    token = str(info.get("token", "")).strip()
+                    if listen_addr and token:
+                        status, _ = http_request(f"http://{listen_addr}/health", timeout=1.0)
+                        if status == 200:
+                            self.listen_addr = listen_addr
+                            self.token = token
+                            return
+                except Exception:
+                    pass
+            time.sleep(0.1)
+        raise RuntimeError("Timed out waiting for wpmmcc-dev __owner /health & daemon.json")
 
     def get_events(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return list(self.events)
+        if not self.listen_addr or not self.token:
+            return []
+        status, raw = http_request(
+            f"http://{self.listen_addr}/v1/events",
+            headers={"Authorization": f"Bearer {self.token}"},
+            timeout=5.0,
+        )
+        if status != 200:
+            raise RuntimeError(f"GET /v1/events failed (HTTP {status}): {raw!r}")
+        payload = json.loads(raw.decode("utf-8"))
+        return list(payload.get("events", []))
 
     def stop(self) -> None:
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
-            self._server = None
-        if self._thread is not None:
-            self._thread.join(timeout=3)
-            self._thread = None
+        if self.listen_addr and self.token:
+            try:
+                http_request(
+                    f"http://{self.listen_addr}/v1/owner/shutdown",
+                    method="POST",
+                    headers={"Authorization": f"Bearer {self.token}"},
+                    timeout=2.0,
+                )
+            except Exception:
+                pass
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+        self.proc = None
 
 
 class DesktopUiBridgeDaemon:
@@ -439,6 +439,7 @@ class McpStdioClient:
 
 class McpFullE2eRunner:
     def __init__(self, target_dir: Path, keep_temp: bool = False) -> None:
+        target_dir = target_dir.resolve()
         self.target_dir = target_dir
         self.keep_temp = keep_temp
         self.cli_bin = target_dir / "wpmmcc-dev"
@@ -448,7 +449,7 @@ class McpFullE2eRunner:
         self.tmp_root = Path(tempfile.mkdtemp(prefix="wpmmcc-mcp-full-e2e-"))
         self.project_dir = self.tmp_root / "workspace-demo"
         self.desktop_daemon: DesktopUiBridgeDaemon | None = None
-        self.fallback_daemon: FallbackDaemonServer | None = None
+        self.owner_daemon: OwnerCliDaemon | None = None
         self.mcp: McpStdioClient | None = None
         self.checks = 0
 
@@ -533,8 +534,8 @@ class McpFullE2eRunner:
     def get_daemon_events(self) -> list[dict[str, Any]]:
         if self.desktop_daemon is not None:
             return self.desktop_daemon.get_events()
-        if self.fallback_daemon is not None:
-            return self.fallback_daemon.get_events()
+        if self.owner_daemon is not None:
+            return self.owner_daemon.get_events()
         return []
 
     def configure_ephemeral_web_service(self) -> int:
@@ -580,10 +581,10 @@ class McpFullE2eRunner:
             self.desktop_daemon.start()
             self.pass_check("Live desktop daemon notifier started (`wpmmcc-desktop --ui-bridge`)")
         else:
-            log("[INFO] wpmmcc-desktop binary not found; starting fallback HTTP daemon notifier")
-            self.fallback_daemon = FallbackDaemonServer(self.profile_dir)
-            self.fallback_daemon.start()
-            self.pass_check("Fallback loopback HTTP daemon notifier started")
+            log("[INFO] wpmmcc-desktop binary not found; starting `wpmmcc-dev __owner --profile mcp-full-e2e`")
+            self.owner_daemon = OwnerCliDaemon(self.cli_bin, self.profile_dir)
+            self.owner_daemon.start()
+            self.pass_check("Single runtime owner started (`wpmmcc-dev __owner --profile mcp-full-e2e`)")
 
         # 2. Initialize project from official-web-vite-api (L3 PTY CLI)
         rc, env, _ = self.run_cli(
@@ -785,6 +786,7 @@ class McpFullE2eRunner:
         )
         self.assert_true(card_doing.get("ok") is True, f"update_board_card(doing) failed: {card_doing}")
         self.assert_true(card_doing["data"]["column"] == "doing", f"Expected doing column: {card_doing}")
+        task1_rev = int(card_doing["data"]["revision"])
 
         card_done_blocked = self.mcp.call_tool(
             "update_board_card",
@@ -1100,8 +1102,8 @@ class McpFullE2eRunner:
             )
             self.assert_true(
                 iss_claim_beta.get("ok") is False
-                and (iss_claim_beta.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
-                f"P0 #8 manage_issues(claim) lock conflict by second MCP session MUST fail, got: {iss_claim_beta}",
+                and (iss_claim_beta.get("error") or {}).get("code") == "LEASE_CONFLICT",
+                f"P0 #8 manage_issues(claim) lock conflict by second MCP session MUST fail with LEASE_CONFLICT, got: {iss_claim_beta}",
             )
         finally:
             mcp_beta.stop()
@@ -1185,6 +1187,7 @@ class McpFullE2eRunner:
             {
                 "card_id": "TASK-1",
                 "summary_plain": "Homepage metrics and export ready for user acceptance",
+                "expected_revision": task1_rev,
                 "checklist": [
                     {
                         "step": 1,
@@ -1336,37 +1339,43 @@ class McpFullE2eRunner:
         )
         self.pass_check("MCP `prepare_release_artifacts` + L3 `release export` + `diagnostics export` + L3 `hw migrate-storage`")
 
-        # 14. Verify live daemon received real-time `.completed` notifications pushed by wpmmcc-dev-mcp
-        expected_mcp_events = {
-            "vcs.checkpoint.create.completed",
-            "decision.create.completed",
-            "spec.propose.completed",
-            "board.upsert.completed",
-            "asset.upsert.completed",
-            "issue.create.completed",
-            "issue.resolve.completed",
-            "test.submit.completed",
-            "release.prepare.completed",
+        # 14. Verify live daemon received real-time operation/command completion events from wpmmcc-dev-mcp
+        expected_mcp_commands = {
+            "vcs.checkpoint.create",
+            "decision.create",
+            "spec.propose",
+            "board.upsert",
+            "asset.upsert",
+            "issue.create",
+            "issue.resolve",
+            "test.submit",
+            "release.prepare",
         }
-        observed_events: set[str] = set()
+        observed_cmds: set[str] = set()
         evt_deadline = time.monotonic() + 4.0
         while time.monotonic() < evt_deadline:
             events = self.get_daemon_events()
-            observed_events = {
-                str(e.get("event", ""))
-                for e in events
-                if isinstance(e, dict) and str(e.get("event", "")).endswith(".completed")
-            }
-            if expected_mcp_events.issubset(observed_events):
+            observed_cmds = set()
+            for e in events:
+                if not isinstance(e, dict):
+                    continue
+                ev_name = str(e.get("event", ""))
+                if ev_name == "operation.completed":
+                    detail = e.get("detail")
+                    if isinstance(detail, dict) and detail.get("command_id"):
+                        observed_cmds.add(str(detail["command_id"]))
+                elif ev_name.endswith(".completed"):
+                    observed_cmds.add(ev_name[: -len(".completed")])
+            if expected_mcp_commands.issubset(observed_cmds):
                 break
             time.sleep(0.15)
-        missing_events = expected_mcp_events - observed_events
+        missing_events = sorted(f"{c}.completed" for c in (expected_mcp_commands - observed_cmds))
         self.assert_true(
             not missing_events,
-            f"Live daemon missed expected MCP `.completed` events: {sorted(missing_events)} (observed: {sorted(observed_events)})",
+            f"Live daemon missed expected MCP completion events: {missing_events} (observed: {sorted(observed_cmds)})",
         )
         self.pass_check(
-            f"Live daemon received real-time `.completed` events from `wpmmcc-dev-mcp` ({len(observed_events)} distinct)"
+            f"Live daemon received real-time completion events from `wpmmcc-dev-mcp` ({len(observed_cmds)} distinct)"
         )
 
         # Close MCP server cleanly before purging its cwd project directory
@@ -1419,9 +1428,9 @@ class McpFullE2eRunner:
         if self.desktop_daemon is not None:
             self.desktop_daemon.stop()
             self.desktop_daemon = None
-        if self.fallback_daemon is not None:
-            self.fallback_daemon.stop()
-            self.fallback_daemon = None
+        if self.owner_daemon is not None:
+            self.owner_daemon.stop()
+            self.owner_daemon = None
         if self.profile_dir.exists():
             shutil.rmtree(self.profile_dir, ignore_errors=True)
         if not self.keep_temp and self.tmp_root.exists():

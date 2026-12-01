@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   adminRefundOrder,
   adminUnsuspendTemplate,
@@ -975,4 +976,15 @@ test("S4 isCurrentAccountRequest prevents cross-account stale export race", asyn
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("A-04 LegalComplianceModal clarifies Forgejo/Plane issue sync and omits retired remote panel triggers", () => {
+  const modalSrc = readFileSync(
+    new URL("../src/components/LegalComplianceModal.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.doesNotMatch(modalSrc, /通过标准 HTTP REST \/ Webhook 协议解耦触发/);
+  assert.doesNotMatch(modalSrc, /解耦触发/);
+  assert.match(modalSrc, /Forgejo.*Plane[\s\S]*Issue 同步/);
+  assert.match(modalSrc, /绝不连接用户生产服务器或发起远程面板部署触发/);
 });

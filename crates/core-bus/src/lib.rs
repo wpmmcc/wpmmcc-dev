@@ -2,13 +2,15 @@
 //! shadow checkpoints, OS Keyring secrets, `.tplpkg` templates, and EventBus.
 
 pub mod daemon;
+pub mod owner;
 pub mod profile;
 pub mod sandbox;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -55,7 +57,7 @@ use wpmmcc_p2p_sync::{
 use wpmmcc_pm_engine::{
     PmError,
     checkpoint::{create_checkpoint, list_checkpoints, restore_checkpoint},
-    index::LocalIndex,
+    index::{EnvironmentInstanceRecord, LocalIndex},
     lock::ProjectWriteLock,
     official_templates::{instantiate_official_template_with_options, list_official_templates},
     secrets::{SecretBackend, list_secret_keys, resolve_runtime_secrets, set_secret},
@@ -66,20 +68,35 @@ use wpmmcc_pm_engine::{
     },
     watcher::EchoSuppressor,
 };
+use wpmmcc_preview_proxy::PreviewProxyServer;
 use wpmmcc_protocol::{
     AdvisoryWarning, AgentAdapterStatus, AssetType, BoardCard, BoardColumn, ChangeDeltaCard,
     ChecklistItem, CloudP2pSyncReport, CloudSessionInfo, CloudSharedProjectItem, CloudTemplateItem,
     CommandEnvelope, CommandError, CommandRequest, DecisionCard, DecisionOption,
-    DiagnosticBundleReport, EnvAction, ErrorCode, IssueRecord, IssueStatus, P2pInboxItem,
-    PermissionLevel, ProjectBriefData, ProjectMode, ProjectProfile, ResponseMeta, SpecDocument,
-    TemplateImportReport, WpmmccProject,
+    DiagnosticBundleReport, EnvAction, ErrorCode, EventsPollResponse, ExecutionRecord, IssueRecord,
+    IssueStatus, OperationState, P2pInboxItem, PermissionLevel, PreviewProxyInfo,
+    PreviewTelemetryEvent, ProjectBriefData, ProjectMode, ProjectProfile, ResponseMeta,
+    RunTargetDef, SpecDocument, TemplateImportReport, WpmmccProject,
 };
 
 pub use profile::{ProfileConfig, StagingError, StagingFailure, StagingOutcome};
 pub use wpmmcc_pm_engine::index::L3PendingRequest;
+pub use wpmmcc_protocol::{BusEvent, EventsPollResponse as BusEventsPollResponse};
+
+const EVENT_RING_CAPACITY: usize = 2048;
+
+/// Lightweight summary of a declared `workspace.toml` service for owner/UI queries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceServiceSummary {
+    pub id: String,
+    pub label: String,
+    pub provider: String,
+    pub port: Option<u32>,
+    pub health_url: Option<String>,
+}
 
 /// Caller identity passed to `CommandBus::dispatch`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CallerContext {
     /// Local desktop GUI user (authorized for L0-L3).
     HumanUi,
@@ -95,18 +112,13 @@ pub enum CallerContext {
     },
 }
 
-/// Lightweight real-time change notification emitted to UI subscribers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BusEvent {
-    pub event: String,
-    pub project_id: Option<String>,
-    pub detail: String,
-}
-
 /// Single authoritative execution bus for UI, CLI, and MCP adapters.
 #[derive(Clone)]
 pub struct CommandBus {
     pub profile: ProfileConfig,
+    epoch: String,
+    event_seq: Arc<AtomicU64>,
+    event_ring: Arc<std::sync::Mutex<VecDeque<BusEvent>>>,
     events: broadcast::Sender<BusEvent>,
     index: Arc<LocalIndex>,
     secrets: Arc<SecretBackend>,
@@ -115,6 +127,9 @@ pub struct CommandBus {
     identity: Arc<DeviceIdentity>,
     l3_fallback_key: [u8; 32],
     direct_listener: Arc<tokio::sync::Mutex<Option<Arc<DirectSyncListener>>>>,
+    preview_proxies: Arc<tokio::sync::Mutex<BTreeMap<String, PreviewProxyServer>>>,
+    active_cancellations: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+    resource_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     hw_cache: Arc<std::sync::Mutex<Option<(Instant, wpmmcc_protocol::HardwareReport)>>>,
     storage_init_error: Option<String>,
     staging_error: Option<String>,
@@ -150,8 +165,8 @@ impl CommandBus {
                 Some(err.to_string())
             }
         };
-        let (tx, _) = broadcast::channel(128);
-        let index = match LocalIndex::open(&profile.data_dir.join("index.sqlite")) {
+        let (tx, _) = broadcast::channel(512);
+        let index = match LocalIndex::open_split(&profile.index_db_file, &profile.control_db_file) {
             Ok(idx) => idx,
             Err(err) => {
                 tracing::error!(
@@ -176,6 +191,11 @@ impl CommandBus {
         let l3_fallback_key = load_or_create_l3_key_file(&profile.data_dir).unwrap_or(fallback_key);
         Self {
             profile,
+            epoch: Uuid::new_v4().simple().to_string(),
+            event_seq: Arc::new(AtomicU64::new(0)),
+            event_ring: Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
+                EVENT_RING_CAPACITY,
+            ))),
             events: tx,
             index: Arc::new(index),
             secrets: Arc::new(secrets),
@@ -184,10 +204,28 @@ impl CommandBus {
             identity: Arc::new(identity),
             l3_fallback_key,
             direct_listener: Arc::new(tokio::sync::Mutex::new(None)),
+            preview_proxies: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+            active_cancellations: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            resource_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             hw_cache: Arc::new(std::sync::Mutex::new(None)),
             storage_init_error,
             staging_error,
         }
+    }
+
+    /// Return the owner/bus boot epoch identifier used for event stream resync checks.
+    pub fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
+    /// Access the split `LocalIndex` (`index.sqlite` + `control.sqlite`).
+    pub fn index(&self) -> &Arc<LocalIndex> {
+        &self.index
+    }
+
+    /// Return whether persistent SQLite initialization failed.
+    pub fn has_storage_init_error(&self) -> bool {
+        self.storage_init_error.is_some()
     }
 
     /// Return the sidecar staging diagnostic error captured during `CommandBus::new`, if any.
@@ -677,15 +715,22 @@ impl CommandBus {
             return;
         }
         let evt = BusEvent {
+            event_id: format!("evt_{}", Uuid::new_v4().simple()),
+            epoch: self.epoch.clone(),
+            seq: 0,
             event: format!("{}.completed", env.command_id),
             project_id: env.project_id.clone(),
-            detail: env.command_id.clone(),
+            env_id: None,
+            execution_id: None,
+            detail: serde_json::Value::String(env.command_id.clone()),
+            resync_required: false,
         };
         daemon::notify_daemon_best_effort(&self.profile, &evt).await;
     }
 
-    /// Stop all background service processes managed by this bus instance.
+    /// Stop all background service processes and preview proxies managed by this bus instance.
     pub async fn shutdown_managed_services(&self) {
+        self.stop_all_preview_proxies().await;
         self.orchestrator.stop_all().await;
     }
 
@@ -694,12 +739,379 @@ impl CommandBus {
         self.events.subscribe()
     }
 
+    /// Emit a typed `BusEvent` with monotonic sequence cursor into the 2048-entry ring buffer and broadcast channel.
+    pub fn emit_scoped(
+        &self,
+        event: &str,
+        project_id: Option<&str>,
+        env_id: Option<&str>,
+        execution_id: Option<&str>,
+        detail: serde_json::Value,
+    ) -> BusEvent {
+        let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let evt = BusEvent {
+            event_id: format!("evt_{}", Uuid::new_v4().simple()),
+            epoch: self.epoch.clone(),
+            seq,
+            event: event.to_string(),
+            project_id: project_id.map(ToString::to_string),
+            env_id: env_id.map(ToString::to_string),
+            execution_id: execution_id.map(ToString::to_string),
+            detail,
+            resync_required: false,
+        };
+        if let Ok(mut ring) = self.event_ring.lock() {
+            if ring.len() >= EVENT_RING_CAPACITY {
+                ring.pop_front();
+            }
+            ring.push_back(evt.clone());
+        }
+        let _ = self.events.send(evt.clone());
+        evt
+    }
+
+    /// Ingest an externally pushed `BusEvent` (e.g. `POST /notify`), assigning this owner's `epoch` and next `seq`.
+    pub fn push_external_event(&self, mut evt: BusEvent) -> BusEvent {
+        let seq = self.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if evt.event_id.trim().is_empty() {
+            evt.event_id = format!("evt_{}", Uuid::new_v4().simple());
+        }
+        evt.epoch = self.epoch.clone();
+        evt.seq = seq;
+        evt.resync_required = false;
+        if let Ok(mut ring) = self.event_ring.lock() {
+            if ring.len() >= EVENT_RING_CAPACITY {
+                ring.pop_front();
+            }
+            ring.push_back(evt.clone());
+        }
+        let _ = self.events.send(evt.clone());
+        evt
+    }
+
+    /// Poll buffered events since `since_seq` for `client_epoch`, signalling `resync_required` on gap or epoch change.
+    pub fn poll_events(
+        &self,
+        since_seq: Option<u64>,
+        client_epoch: Option<&str>,
+    ) -> EventsPollResponse {
+        let current_seq = self.event_seq.load(Ordering::SeqCst);
+        let ring = self
+            .event_ring
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let oldest_seq = ring.front().map(|e| e.seq).unwrap_or(0);
+
+        if let Some(ce) = client_epoch.map(str::trim).filter(|s| !s.is_empty())
+            && ce != self.epoch
+        {
+            return EventsPollResponse {
+                epoch: self.epoch.clone(),
+                current_seq,
+                oldest_seq,
+                resync_required: true,
+                events: vec![],
+            };
+        }
+
+        if let Some(since) = since_seq {
+            let has_gap = if ring.is_empty() {
+                since > current_seq
+            } else {
+                since < oldest_seq.saturating_sub(1) || since > current_seq
+            };
+            if has_gap {
+                return EventsPollResponse {
+                    epoch: self.epoch.clone(),
+                    current_seq,
+                    oldest_seq,
+                    resync_required: true,
+                    events: vec![],
+                };
+            }
+            let events = ring
+                .into_iter()
+                .filter(|e| e.seq > since)
+                .collect();
+            return EventsPollResponse {
+                epoch: self.epoch.clone(),
+                current_seq,
+                oldest_seq,
+                resync_required: false,
+                events,
+            };
+        }
+
+        EventsPollResponse {
+            epoch: self.epoch.clone(),
+            current_seq,
+            oldest_seq,
+            resync_required: false,
+            events: ring.into_iter().collect(),
+        }
+    }
+
+    /// List declarative `run.json` targets for a validated project directory.
+    pub fn list_run_targets_for_project(&self, project_dir: &str) -> Vec<RunTargetDef> {
+        let Some(root) = validate_registered_or_valid_project_dir(project_dir) else {
+            return vec![];
+        };
+        wpmmcc_preview_proxy::load_run_targets(&root).unwrap_or_default()
+    }
+
+    /// List declared `workspace.toml` services for a validated project directory.
+    pub fn list_workspace_services_for_project(
+        &self,
+        project_dir: &str,
+    ) -> Vec<WorkspaceServiceSummary> {
+        let Some(root) = validate_registered_or_valid_project_dir(project_dir) else {
+            return vec![];
+        };
+        let Ok(recipe) = load_workspace_recipe(&root) else {
+            return vec![];
+        };
+        recipe
+            .services
+            .into_iter()
+            .map(|s| WorkspaceServiceSummary {
+                id: s.id,
+                label: s.label,
+                provider: s.provider,
+                port: s.port,
+                health_url: s.health_url,
+            })
+            .collect()
+    }
+
+    /// Start (or restart) an owner-managed `PreviewProxyServer` for `(project_dir, service_id)`.
+    pub async fn start_service_preview_proxy(
+        &self,
+        service_id: &str,
+        upstream_url: String,
+        project_dir: Option<&str>,
+    ) -> PreviewProxyInfo {
+        let key = normalize_preview_key(project_dir, service_id);
+        let mut guard = self.preview_proxies.lock().await;
+        if let Some(prev) = guard.remove(&key) {
+            prev.shutdown();
+        }
+        match PreviewProxyServer::start(upstream_url).await {
+            Ok(srv) => {
+                let info = srv.info();
+                guard.insert(key, srv);
+                let pid = project_dir
+                    .and_then(|d| sandbox::find_project_root(Path::new(d)))
+                    .and_then(|r| load_project(&r).ok())
+                    .map(|p| p.project_id);
+                self.emit_scoped(
+                    "preview.started",
+                    pid.as_deref(),
+                    None,
+                    None,
+                    serde_json::json!({
+                        "service_id": service_id,
+                        "proxy_url": info.proxy_url,
+                        "upstream_url": info.upstream_url,
+                    }),
+                );
+                info
+            }
+            Err(_) => PreviewProxyInfo {
+                running: false,
+                proxy_url: None,
+                upstream_url: None,
+                telemetry_count: 0,
+            },
+        }
+    }
+
+    /// Stop an owner-managed `PreviewProxyServer` for `(project_dir, service_id)`.
+    pub async fn stop_service_preview_proxy(
+        &self,
+        service_id: &str,
+        project_dir: Option<&str>,
+    ) -> PreviewProxyInfo {
+        let key = normalize_preview_key(project_dir, service_id);
+        let mut guard = self.preview_proxies.lock().await;
+        if let Some(prev) = guard.remove(&key) {
+            prev.shutdown();
+            let pid = project_dir
+                .and_then(|d| sandbox::find_project_root(Path::new(d)))
+                .and_then(|r| load_project(&r).ok())
+                .map(|p| p.project_id);
+            self.emit_scoped(
+                "preview.stopped",
+                pid.as_deref(),
+                None,
+                None,
+                serde_json::json!({ "service_id": service_id }),
+            );
+        }
+        PreviewProxyInfo {
+            running: false,
+            proxy_url: None,
+            upstream_url: None,
+            telemetry_count: 0,
+        }
+    }
+
+    /// Read buffered telemetry events from an owner-managed `PreviewProxyServer`.
+    pub async fn get_service_preview_telemetry(
+        &self,
+        service_id: &str,
+        project_dir: Option<&str>,
+    ) -> Vec<PreviewTelemetryEvent> {
+        let key = normalize_preview_key(project_dir, service_id);
+        let guard = self.preview_proxies.lock().await;
+        guard
+            .get(&key)
+            .map(PreviewProxyServer::recent_events)
+            .unwrap_or_default()
+    }
+
+    /// Tear down any preview proxies bound to `project_root` (called on `env down` and `project.delete`).
+    pub async fn stop_project_preview_proxies(&self, project_root: &Path) {
+        let canon = fs::canonicalize(project_root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| project_root.to_string_lossy().into_owned());
+        let prefix = format!("{canon}::");
+        let mut guard = self.preview_proxies.lock().await;
+        let keys: Vec<String> = guard
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(srv) = guard.remove(&key) {
+                srv.shutdown();
+            }
+        }
+    }
+
+    /// Tear down all active preview proxies held by this bus/owner.
+    pub async fn stop_all_preview_proxies(&self) {
+        let mut guard = self.preview_proxies.lock().await;
+        let keys: Vec<String> = guard.keys().cloned().collect();
+        for key in keys {
+            if let Some(srv) = guard.remove(&key) {
+                srv.shutdown();
+            }
+        }
+    }
+
+    /// Compute `(project_id, env_project_id, resource_scope)` for operation serialization and tracking.
+    pub fn resolve_operation_scope(
+        &self,
+        project_dir: Option<&Path>,
+        req: &CommandRequest,
+    ) -> (Option<String>, Option<String>, String) {
+        let project_root = project_dir.and_then(sandbox::find_project_root);
+        let project = project_root
+            .as_deref()
+            .and_then(|root| load_project(root).ok());
+        let project_id = project.as_ref().map(|p| p.project_id.clone());
+        let env_project_id = match (project_root.as_deref(), project.as_ref()) {
+            (Some(root), Some(proj)) => {
+                let wt = detect_card_worktree_context(root);
+                Some(derive_env_project_id(
+                    &proj.project_id,
+                    wt.as_ref().map(|(card_id, _)| card_id.as_str()),
+                ))
+            }
+            _ => None,
+        };
+        let resource_scope = if req.permission_level() == PermissionLevel::L0Read {
+            "read".to_string()
+        } else {
+            match req {
+                CommandRequest::EnvControl { .. }
+                | CommandRequest::TestRun { .. }
+                | CommandRequest::WorktreeCreate { .. }
+                | CommandRequest::WorktreeRemove { .. } => "env".to_string(),
+                CommandRequest::BoardUpsert { card_id, .. } => format!(
+                    "board:{}",
+                    card_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("_new")
+                ),
+                CommandRequest::BoardComplete { card_id, .. }
+                | CommandRequest::BoardChecklistToggle { card_id, .. }
+                | CommandRequest::BoardReleaseLease { card_id }
+                | CommandRequest::TestSubmit { card_id, .. } => {
+                    format!("board:{}", card_id.trim())
+                }
+                CommandRequest::IssueClaim { issue_id, .. }
+                | CommandRequest::IssueResolve { issue_id, .. }
+                | CommandRequest::IssueVerify { issue_id, .. } => {
+                    format!("issue:{}", issue_id.trim())
+                }
+                CommandRequest::ProjectDelete { project_id, .. } => {
+                    format!("project:{}", project_id.trim())
+                }
+                _ if project_id.is_some() => "project".to_string(),
+                _ => "global".to_string(),
+            }
+        };
+        (project_id, env_project_id, resource_scope)
+    }
+
+    pub(crate) async fn acquire_resource_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.resource_locks.lock().await;
+        guard
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub(crate) fn register_cancellation(
+        &self,
+        operation_id: &str,
+    ) -> tokio::sync::watch::Receiver<bool> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        if let Ok(mut guard) = self.active_cancellations.lock() {
+            guard.insert(operation_id.to_string(), tx);
+        }
+        rx
+    }
+
+    pub(crate) fn unregister_cancellation(&self, operation_id: &str) {
+        if let Ok(mut guard) = self.active_cancellations.lock() {
+            guard.remove(operation_id);
+        }
+    }
+
+    pub(crate) fn trigger_cancellation(&self, operation_id: &str) -> bool {
+        if let Ok(guard) = self.active_cancellations.lock()
+            && let Some(tx) = guard.get(operation_id)
+        {
+            let _ = tx.send(true);
+            return true;
+        }
+        false
+    }
+
     /// Execute any control-plane command through unified security & governance middlewares.
     pub async fn dispatch(
         &self,
         caller: &CallerContext,
         project_dir: Option<&Path>,
         req: CommandRequest,
+    ) -> CommandEnvelope<serde_json::Value> {
+        self.dispatch_with_cancel(caller, project_dir, req, None, None)
+            .await
+    }
+
+    /// Execute any control-plane command with optional owner `operation_id` and cancellation receiver.
+    pub async fn dispatch_with_cancel(
+        &self,
+        caller: &CallerContext,
+        project_dir: Option<&Path>,
+        req: CommandRequest,
+        operation_id: Option<&str>,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> CommandEnvelope<serde_json::Value> {
         let started = Instant::now();
         let command_id = req.command_id();
@@ -738,7 +1150,9 @@ impl CommandBus {
             String::new()
         };
 
-        let mut env = self.dispatch_inner(caller, project_dir, req, started).await;
+        let mut env = self
+            .dispatch_inner_with_cancel(caller, project_dir, req, started, operation_id, cancel_rx)
+            .await;
 
         if should_audit && self.storage_init_error.is_none() {
             let (caller_kind, caller_id) = caller_audit_identity(caller);
@@ -787,12 +1201,14 @@ impl CommandBus {
         env
     }
 
-    async fn dispatch_inner(
+    async fn dispatch_inner_with_cancel(
         &self,
         caller: &CallerContext,
         project_dir: Option<&Path>,
         req: CommandRequest,
         started: Instant,
+        operation_id: Option<&str>,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> CommandEnvelope<serde_json::Value> {
         let command_id = req.command_id();
 
@@ -1313,22 +1729,42 @@ impl CommandBus {
 
         // Scope Jail: MCP sessions are locked to their startup project_id.
         if let CallerContext::AgentMcp {
-            session_project_id: Some(bound_id),
-            ..
+            session_project_id, ..
         } = caller
-            && bound_id != &project.project_id
         {
-            return CommandEnvelope::failure(
-                command_id,
-                Some(project.project_id),
-                CommandError {
-                    code: ErrorCode::AuthScopeViolation,
-                    message: "跨项目越权访问被拦截：会话绑定项目与目标目录不一致".to_string(),
-                    hint: "请在对应项目的终端窗口中操作，禁止跨项目调用。".to_string(),
-                    retryable: false,
-                },
-                meta_elapsed(started),
-            );
+            match session_project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => {
+                    return CommandEnvelope::failure(
+                        command_id,
+                        Some(project.project_id),
+                        CommandError {
+                            code: ErrorCode::AuthScopeViolation,
+                            message: "MCP 会话未绑定有效项目 (session_project_id=None)，已拒绝项目级操作".to_string(),
+                            hint: "请在包含有效 wpmmcc.json 的项目目录中启动 wpmmcc-dev-mcp。".to_string(),
+                            retryable: false,
+                        },
+                        meta_elapsed(started),
+                    );
+                }
+                Some(bound_id) if bound_id != project.project_id => {
+                    return CommandEnvelope::failure(
+                        command_id,
+                        Some(project.project_id),
+                        CommandError {
+                            code: ErrorCode::AuthScopeViolation,
+                            message: "跨项目越权访问被拦截：会话绑定项目与目标目录不一致".to_string(),
+                            hint: "请在对应项目的终端窗口中操作，禁止跨项目调用。".to_string(),
+                            retryable: false,
+                        },
+                        meta_elapsed(started),
+                    );
+                }
+                _ => {}
+            }
         }
 
         let pid = Some(project.project_id.clone());
@@ -1372,13 +1808,15 @@ impl CommandBus {
                 action,
                 command,
             } => {
-                self.handle_env_control(
+                self.handle_env_control_with_cancel(
                     &project_root,
                     &project,
                     caller,
                     target_service,
                     action,
                     command,
+                    operation_id,
+                    cancel_rx,
                 )
                 .await
             }
@@ -1492,6 +1930,21 @@ impl CommandBus {
                             info.allocated_port_base = Some(port_base);
                         }
                     }
+                    if self.storage_init_error.is_none() {
+                        let wt_env_id = derive_env_project_id(&project.project_id, Some(&info.card_id));
+                        let wt_canon = fs::canonicalize(&info.path)
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|_| info.path.clone());
+                        let _ = self.index.upsert_environment_instance(&EnvironmentInstanceRecord {
+                            env_project_id: wt_env_id.clone(),
+                            project_id: project.project_id.clone(),
+                            worktree_id: Some(info.card_id.clone()),
+                            canonical_root_path: wt_canon,
+                            compose_project_name: format!("wpmmcc-{wt_env_id}"),
+                            lease_namespace: format!("{}::wt::{}", project.project_id, info.card_id),
+                            updated_at_ms: Utc::now().timestamp_millis(),
+                        });
+                    }
                     self.emit("worktree.created", Some(&project.project_id), &info.card_id);
                     Ok((serde_json::to_value(info).unwrap(), vec![]))
                 }
@@ -1510,6 +1963,8 @@ impl CommandBus {
                         let _ = self
                             .index
                             .release_port_lease(&project.project_id, &format!("wt:{}", info.card_id));
+                        let wt_env_id = derive_env_project_id(&project.project_id, Some(&info.card_id));
+                        let _ = self.index.remove_environment_instance(&wt_env_id);
                         self.emit("worktree.removed", Some(&project.project_id), &info.card_id);
                         Ok((serde_json::to_value(info).unwrap(), vec![]))
                     }
@@ -1534,8 +1989,15 @@ impl CommandBus {
                 .await
             }
             CommandRequest::TestRun { target_id, inputs } => {
-                self.handle_test_run(&project_root, &project, &target_id, &inputs)
-                    .await
+                self.handle_test_run_with_cancel(
+                    &project_root,
+                    &project,
+                    &target_id,
+                    &inputs,
+                    operation_id,
+                    cancel_rx,
+                )
+                .await
             }
             CommandRequest::IssueList { status } => self.handle_issue_list(&project_root, status),
             CommandRequest::IssueCreate {
@@ -1960,11 +2422,13 @@ impl CommandBus {
     }
 
     fn emit(&self, event: &str, project_id: Option<&str>, detail: impl Into<String>) {
-        let _ = self.events.send(BusEvent {
-            event: event.to_string(),
-            project_id: project_id.map(ToString::to_string),
-            detail: detail.into(),
-        });
+        let _ = self.emit_scoped(
+            event,
+            project_id,
+            None,
+            None,
+            serde_json::Value::String(detail.into()),
+        );
     }
 
     fn handle_project_init(
@@ -2198,6 +2662,19 @@ impl CommandBus {
             }
         }
 
+        if let Some(ref root) = target_root {
+            self.stop_project_preview_proxies(root).await;
+            if let Ok(wts) = wpmmcc_pm_engine::worktree::list_card_worktrees(root) {
+                for wt in wts {
+                    let wt_ns = format!("{clean_id}::wt::{}", wt.card_id);
+                    let _ = self.index.release_port_leases(&wt_ns);
+                    let wt_env_id = derive_env_project_id(clean_id, Some(&wt.card_id));
+                    let _ = self.index.remove_environment_instance(&wt_env_id);
+                }
+            }
+        }
+        let _ = self.index.remove_environment_instance(clean_id);
+        let _ = self.index.release_port_leases(clean_id);
         let _ = self.index.remove_project(clean_id);
 
         if purge_files {
@@ -2624,6 +3101,21 @@ impl CommandBus {
             None => project.project_id.clone(),
         };
 
+        if self.storage_init_error.is_none() {
+            let canon_root = fs::canonicalize(root)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| root.to_string_lossy().into_owned());
+            let _ = self.index.upsert_environment_instance(&EnvironmentInstanceRecord {
+                env_project_id: env_project_id.clone(),
+                project_id: project.project_id.clone(),
+                worktree_id: wt_ctx.as_ref().map(|(c, _)| c.clone()),
+                canonical_root_path: canon_root,
+                compose_project_name: format!("wpmmcc-{env_project_id}"),
+                lease_namespace: effective_lease_ns.clone(),
+                updated_at_ms: Utc::now().timestamp_millis(),
+            });
+        }
+
         if let Some(recipe) = recipe {
             for (idx, svc) in recipe.services.iter().enumerate() {
                 let port_res = match &wt_ctx {
@@ -2755,7 +3247,7 @@ impl CommandBus {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn handle_env_control(
+    async fn handle_env_control_with_cancel(
         &self,
         root: &Path,
         project: &WpmmccProject,
@@ -2763,9 +3255,18 @@ impl CommandBus {
         target_service: Option<String>,
         action: EnvAction,
         command: Option<String>,
+        operation_id: Option<&str>,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
-        let recipe = load_workspace_recipe(root)
-            .map_err(|e| invalid_params(&format!("读取 workspace.toml 失败: {e}")))?;
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(cancelled_cmd_err("环境操作已取消"));
+        }
+        let recipe = load_workspace_recipe(root).map_err(|e| CommandError {
+            code: ErrorCode::ValidationFailed,
+            message: format!("读取 workspace.toml 失败: {e}"),
+            hint: "请检查 workspace.toml 的语法、schema_version、provider 与服务字段。".to_string(),
+            retryable: false,
+        })?;
 
         let target_trimmed = target_service
             .as_deref()
@@ -2861,11 +3362,48 @@ impl CommandBus {
                 ))
             }
             EnvAction::Prepare => {
+                let exec_id = operation_id.map(|op_id| {
+                    let eid = format!("exec_{}", Uuid::new_v4().simple());
+                    let _ = self.index.insert_execution(&ExecutionRecord {
+                        execution_id: eid.clone(),
+                        operation_id: op_id.to_string(),
+                        env_project_id: ctx.project_id.clone(),
+                        command_label: format!(
+                            "env.prepare:{}",
+                            target_trimmed.unwrap_or("default")
+                        ),
+                        pid: None,
+                        compose_project_name: None,
+                        state: OperationState::Running,
+                        exit_code: None,
+                        started_at_ms: Utc::now().timestamp_millis(),
+                        ended_at_ms: None,
+                    });
+                    eid
+                });
                 let res = self
                     .orchestrator
-                    .prepare_service(&ctx, &recipe, target_trimmed)
+                    .prepare_service_with_cancel(&ctx, &recipe, target_trimmed, cancel_rx)
                     .await
-                    .map_err(env_err_to_cmd_err)?;
+                    .map_err(env_err_to_cmd_err);
+                if let Some(eid) = exec_id {
+                    let (st, ec) = match &res {
+                        Ok(_) => (OperationState::Succeeded, Some(0)),
+                        Err(e) if e.message.contains("取消") || e.message.contains("cancelled") => {
+                            (OperationState::Cancelled, None)
+                        }
+                        Err(_) => (OperationState::Failed, None),
+                    };
+                    let _ = self.index.update_execution(
+                        &eid,
+                        st,
+                        None,
+                        None,
+                        ec,
+                        Some(Utc::now().timestamp_millis()),
+                    );
+                }
+                let res = res?;
                 let detail = res
                     .get("service_id")
                     .and_then(|v| v.as_str())
@@ -2877,11 +3415,45 @@ impl CommandBus {
                 let cmd = command
                     .filter(|c| !c.trim().is_empty())
                     .ok_or_else(|| invalid_params("env exec 需要传入 command 参数"))?;
+                let exec_id = operation_id.map(|op_id| {
+                    let eid = format!("exec_{}", Uuid::new_v4().simple());
+                    let _ = self.index.insert_execution(&ExecutionRecord {
+                        execution_id: eid.clone(),
+                        operation_id: op_id.to_string(),
+                        env_project_id: ctx.project_id.clone(),
+                        command_label: format!("env.exec:{}", target_trimmed.unwrap_or("default")),
+                        pid: None,
+                        compose_project_name: None,
+                        state: OperationState::Running,
+                        exit_code: None,
+                        started_at_ms: Utc::now().timestamp_millis(),
+                        ended_at_ms: None,
+                    });
+                    eid
+                });
                 let res = self
                     .orchestrator
-                    .exec_service(&ctx, &recipe, target_trimmed, &cmd)
+                    .exec_service_with_cancel(&ctx, &recipe, target_trimmed, &cmd, cancel_rx)
                     .await
-                    .map_err(env_err_to_cmd_err)?;
+                    .map_err(env_err_to_cmd_err);
+                if let Some(eid) = exec_id {
+                    let (st, ec) = match &res {
+                        Ok(r) => (OperationState::Succeeded, Some(r.exit_code)),
+                        Err(e) if e.message.contains("取消") || e.message.contains("cancelled") => {
+                            (OperationState::Cancelled, None)
+                        }
+                        Err(_) => (OperationState::Failed, None),
+                    };
+                    let _ = self.index.update_execution(
+                        &eid,
+                        st,
+                        None,
+                        None,
+                        ec,
+                        Some(Utc::now().timestamp_millis()),
+                    );
+                }
+                let res = res?;
                 Ok((serde_json::to_value(res).unwrap(), vec![]))
             }
             EnvAction::Logs => {
@@ -2930,6 +3502,29 @@ impl CommandBus {
                 }
             }
             EnvAction::Up | EnvAction::Down => {
+                if action == EnvAction::Down {
+                    self.stop_project_preview_proxies(root).await;
+                }
+                let exec_id = operation_id.map(|op_id| {
+                    let eid = format!("exec_{}", Uuid::new_v4().simple());
+                    let has_compose = recipe.services.iter().any(|s| is_compose_provider(&s.provider));
+                    let _ = self.index.insert_execution(&ExecutionRecord {
+                        execution_id: eid.clone(),
+                        operation_id: op_id.to_string(),
+                        env_project_id: ctx.project_id.clone(),
+                        command_label: format!(
+                            "env.{}",
+                            if action == EnvAction::Up { "up" } else { "down" }
+                        ),
+                        pid: None,
+                        compose_project_name: has_compose.then(|| format!("wpmmcc-{}", ctx.project_id)),
+                        state: OperationState::Running,
+                        exit_code: None,
+                        started_at_ms: Utc::now().timestamp_millis(),
+                        ended_at_ms: None,
+                    });
+                    eid
+                });
                 let mut warnings = Vec::new();
                 if target_trimmed.is_some_and(|raw| raw.eq_ignore_ascii_case("all")) {
                     let action_str = if action == EnvAction::Up { "up" } else { "down" };
@@ -2938,6 +3533,19 @@ impl CommandBus {
                     let mut seen_whole_compose_down: BTreeSet<(String, String)> = BTreeSet::new();
 
                     for svc in &recipe.services {
+                        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                            if let Some(ref eid) = exec_id {
+                                let _ = self.index.update_execution(
+                                    eid,
+                                    OperationState::Cancelled,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(Utc::now().timestamp_millis()),
+                                );
+                            }
+                            return Err(cancelled_cmd_err("环境启停操作已取消"));
+                        }
                         let port_opt = ctx.allocated_ports.get(&svc.id).copied().or(svc.port);
                         if action == EnvAction::Up {
                             self.provision_compose_dev_secrets_if_needed(
@@ -3030,6 +3638,16 @@ impl CommandBus {
                     }
 
                     if !required_failures.is_empty() {
+                        if let Some(ref eid) = exec_id {
+                            let _ = self.index.update_execution(
+                                eid,
+                                OperationState::Failed,
+                                None,
+                                None,
+                                None,
+                                Some(Utc::now().timestamp_millis()),
+                            );
+                        }
                         let first_err = required_failures[0].1.clone();
                         let details = required_failures
                             .iter()
@@ -3047,6 +3665,16 @@ impl CommandBus {
                         });
                     }
 
+                    if let Some(ref eid) = exec_id {
+                        let _ = self.index.update_execution(
+                            eid,
+                            OperationState::Succeeded,
+                            None,
+                            None,
+                            Some(0),
+                            Some(Utc::now().timestamp_millis()),
+                        );
+                    }
                     let all_succeeded = service_results
                         .iter()
                         .all(|r| r["ok"].as_bool() == Some(true));
@@ -3096,10 +3724,26 @@ impl CommandBus {
                     .try_resolve(&svc.provider)
                     .map_err(env_err_to_cmd_err)?;
                 let msg = match action {
-                    EnvAction::Up => prov.up(&svc_ctx, svc).await.map_err(env_err_to_cmd_err)?,
-                    EnvAction::Down => prov.down(&svc_ctx, svc).await.map_err(env_err_to_cmd_err)?,
+                    EnvAction::Up => prov.up(&svc_ctx, svc).await.map_err(env_err_to_cmd_err),
+                    EnvAction::Down => prov.down(&svc_ctx, svc).await.map_err(env_err_to_cmd_err),
                     _ => unreachable!(),
                 };
+                if let Some(ref eid) = exec_id {
+                    let st = if msg.is_ok() {
+                        OperationState::Succeeded
+                    } else {
+                        OperationState::Failed
+                    };
+                    let _ = self.index.update_execution(
+                        eid,
+                        st,
+                        None,
+                        None,
+                        msg.is_ok().then_some(0),
+                        Some(Utc::now().timestamp_millis()),
+                    );
+                }
+                let msg = msg?;
                 self.emit("env.updated", Some(&project.project_id), &svc.id);
                 Ok((
                     serde_json::json!({
@@ -3192,7 +3836,7 @@ impl CommandBus {
                 });
             }
             if matches!(caller, CallerContext::AgentMcp { .. }) && expected_revision.is_none() {
-                return Err(invalid_params(&format!(
+                return Err(version_conflict_err(&format!(
                     "更新已有任务卡片 `{cid}` 必须传入当前版本号 expected_revision={} 以防止并发覆盖",
                     prev.revision
                 )));
@@ -3200,7 +3844,7 @@ impl CommandBus {
             if let Some(exp) = expected_revision
                 && prev.revision != exp
             {
-                return Err(invalid_params(&format!(
+                return Err(version_conflict_err(&format!(
                     "看板卡片 `{cid}` 发生并发版本冲突：期望版本 revision={exp}，当前磁盘版本 revision={}，请刷新看板后重试",
                     prev.revision
                 )));
@@ -3216,7 +3860,7 @@ impl CommandBus {
                     && is_board_card_lease_active(prev, now)
                 {
                     return Err(CommandError {
-                        code: ErrorCode::AuthScopeViolation,
+                        code: ErrorCode::LeaseConflict,
                         message: format!(
                             "看板卡片 `{cid}` 正由其他 Agent 会话 `{owner}` 持有活跃租约，当前会话 `{sid}` 不能越权修改"
                         ),
@@ -3228,7 +3872,7 @@ impl CommandBus {
         } else if let Some(exp) = expected_revision
             && exp != 0
         {
-            return Err(invalid_params(&format!(
+            return Err(version_conflict_err(&format!(
                 "看板卡片 `{cid}` 发生并发版本冲突：期望版本 revision={exp}，当前磁盘版本 revision=0，请刷新看板后重试"
             )));
         }
@@ -3350,7 +3994,7 @@ impl CommandBus {
         if let Some(exp) = expected_revision
             && card.revision != exp
         {
-            return Err(invalid_params(&format!(
+            return Err(version_conflict_err(&format!(
                 "任务卡片已在后台更新（确认时版本 v{exp}，当前版本 v{}），请刷新核对后再操作",
                 card.revision
             )));
@@ -3400,7 +4044,7 @@ impl CommandBus {
         if let Some(exp) = expected_revision
             && card.revision != exp
         {
-            return Err(invalid_params(&format!(
+            return Err(version_conflict_err(&format!(
                 "任务卡片已在后台更新（确认时版本 v{exp}，当前版本 v{}），请刷新核对后再操作",
                 card.revision
             )));
@@ -3551,7 +4195,7 @@ impl CommandBus {
                 });
             }
             if matches!(caller, CallerContext::AgentMcp { .. }) && expected_revision.is_none() {
-                return Err(invalid_params(&format!(
+                return Err(version_conflict_err(&format!(
                     "提交已有任务卡片 `{card_id}` 提测必须传入当前版本号 expected_revision={} 以防止并发覆盖",
                     prev.revision
                 )));
@@ -3559,7 +4203,7 @@ impl CommandBus {
             if let Some(exp) = expected_revision
                 && prev.revision != exp
             {
-                return Err(invalid_params(&format!(
+                return Err(version_conflict_err(&format!(
                     "看板卡片 `{card_id}` 发生并发版本冲突：期望版本 revision={exp}，当前磁盘版本 revision={}，请刷新看板后重试",
                     prev.revision
                 )));
@@ -3575,7 +4219,7 @@ impl CommandBus {
                     && is_board_card_lease_active(prev, now)
                 {
                     return Err(CommandError {
-                        code: ErrorCode::AuthScopeViolation,
+                        code: ErrorCode::LeaseConflict,
                         message: format!(
                             "看板卡片 `{card_id}` 正由其他 Agent 会话 `{owner}` 持有活跃租约，当前会话 `{sid}` 不能越权提交提测"
                         ),
@@ -3587,7 +4231,7 @@ impl CommandBus {
         } else if let Some(exp) = expected_revision
             && exp != 0
         {
-            return Err(invalid_params(&format!(
+            return Err(version_conflict_err(&format!(
                 "看板卡片 `{card_id}` 尚未创建，期望版本 revision={exp} 与当前版本 revision=0 不一致"
             )));
         }
@@ -3692,22 +4336,33 @@ impl CommandBus {
         Ok((serde_json::to_value(&card).unwrap(), warnings))
     }
 
-    async fn handle_test_run(
+    async fn handle_test_run_with_cancel(
         &self,
         root: &Path,
         project: &WpmmccProject,
         target_id: &str,
         inputs: &BTreeMap<String, String>,
+        operation_id: Option<&str>,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Err(cancelled_cmd_err("测试运行已取消"));
+        }
+        let targets = if root.join("run.json").is_file() {
+            wpmmcc_preview_proxy::load_run_targets(root).map_err(|e| CommandError {
+                code: ErrorCode::ValidationFailed,
+                message: format!("run.json 校验失败: {e}"),
+                hint: "请检查 run.json 格式、targets 定义及未知字段后重试。".to_string(),
+                retryable: false,
+            })?
+        } else {
+            return Err(invalid_params("项目缺少 run.json"));
+        };
         let recipe = load_workspace_recipe(root).ok();
-        let bound_service_id = wpmmcc_preview_proxy::load_run_targets(root)
-            .ok()
-            .and_then(|targets| {
-                targets
-                    .into_iter()
-                    .find(|t| t.id == target_id)
-                    .and_then(|t| t.service_id)
-            })
+        let bound_service_id = targets
+            .into_iter()
+            .find(|t| t.id == target_id)
+            .and_then(|t| t.service_id)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         let env_ctx = self.build_env_context(
@@ -3716,16 +4371,57 @@ impl CommandBus {
             recipe.as_ref(),
             bound_service_id.as_deref(),
         );
+        let exec_id = operation_id.map(|op_id| {
+            let eid = format!("exec_{}", Uuid::new_v4().simple());
+            let _ = self.index.insert_execution(&ExecutionRecord {
+                execution_id: eid.clone(),
+                operation_id: op_id.to_string(),
+                env_project_id: env_ctx.project_id.clone(),
+                command_label: format!("test.run:{target_id}"),
+                pid: None,
+                compose_project_name: None,
+                state: OperationState::Running,
+                exit_code: None,
+                started_at_ms: Utc::now().timestamp_millis(),
+                ended_at_ms: None,
+            });
+            eid
+        });
         let empty_overrides = BTreeMap::new();
-        let res = wpmmcc_preview_proxy::execute_run_target_in_context(
+        let res = wpmmcc_preview_proxy::execute_run_target_in_context_with_timeout_and_cancel(
             root,
             target_id,
             inputs,
             &empty_overrides,
             Some(&env_ctx),
+            Duration::from_secs(30),
+            cancel_rx,
         )
-        .await
-        .map_err(|e| invalid_params(&e))?;
+        .await;
+        if let Some(eid) = exec_id {
+            let (st, ec) = match &res {
+                Ok(r) => (OperationState::Succeeded, Some(r.exit_code)),
+                Err(e) if e.contains("cancelled") || e.contains("取消") => {
+                    (OperationState::Cancelled, None)
+                }
+                Err(_) => (OperationState::Failed, None),
+            };
+            let _ = self.index.update_execution(
+                &eid,
+                st,
+                None,
+                None,
+                ec,
+                Some(Utc::now().timestamp_millis()),
+            );
+        }
+        let res = res.map_err(|e| {
+            if e.contains("cancelled") || e.contains("取消") {
+                cancelled_cmd_err(&e)
+            } else {
+                invalid_params(&e)
+            }
+        })?;
         self.emit("test.executed", Some(&project.project_id), target_id);
         Ok((serde_json::to_value(res).unwrap(), vec![]))
     }
@@ -3840,7 +4536,7 @@ impl CommandBus {
             && issue_claim_owner_key(&rec) != Some(auth_key.as_str())
         {
             return Err(CommandError {
-                code: ErrorCode::AuthScopeViolation,
+                code: ErrorCode::LeaseConflict,
                 message: format!(
                     "该 Issue 已被其他会话 `{}` 认领锁定（状态={:?}），当前会话 `{auth_key}` 不可抢占",
                     rec.claimed_by.as_deref().unwrap_or(""),
@@ -3900,7 +4596,7 @@ impl CommandBus {
             let lease_active = is_claim_lease_active(&rec, now);
             if lease_active && issue_claim_owner_key(&rec) != Some(auth_key.as_str()) {
                 return Err(CommandError {
-                    code: ErrorCode::AuthScopeViolation,
+                    code: ErrorCode::LeaseConflict,
                     message: format!(
                         "该 Issue 正在由 `{}` 认领处理中（状态={:?}），当前会话 `{auth_key}` 不能越权标记已解决",
                         rec.claimed_by.as_deref().unwrap_or(""),
@@ -3994,6 +4690,18 @@ impl CommandBus {
         let safe_id = id.trim_matches('/');
         if safe_id.is_empty() {
             return Err(invalid_params("资产 ID 不能为空"));
+        }
+
+        if matches!(asset_type, AssetType::RunManifest) {
+            wpmmcc_protocol::parse_and_validate_run_manifest(content).map_err(|msg| {
+                CommandError {
+                    code: ErrorCode::ValidationFailed,
+                    message: format!("run.json 校验失败: {msg}"),
+                    hint: "请修正 run.json 中的 targets、inputs、service_id、workdir 或未知字段后重试。"
+                        .to_string(),
+                    retryable: false,
+                }
+            })?;
         }
 
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
@@ -4665,7 +5373,7 @@ impl CommandBus {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(e) => {
                 return Err(CommandError {
-                    code: ErrorCode::AuthScopeViolation,
+                    code: ErrorCode::CorruptTrustStore,
                     message: format!(
                         "无法读取模板注册表 TOFU 公钥缓存 `{path_disp}` ({e})，出于安全已阻断回退到自动信任"
                     ),
@@ -4677,7 +5385,7 @@ impl CommandBus {
 
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(CommandError {
-                code: ErrorCode::AuthScopeViolation,
+                code: ErrorCode::CorruptTrustStore,
                 message: format!(
                     "模板注册表 TOFU 公钥缓存 `{path_disp}` 不是常规文件（检测到符号链接或目录），出于安全已阻断安装"
                 ),
@@ -4687,7 +5395,7 @@ impl CommandBus {
         }
 
         let raw = fs::read_to_string(&path).map_err(|e| CommandError {
-            code: ErrorCode::AuthScopeViolation,
+            code: ErrorCode::CorruptTrustStore,
             message: format!(
                 "读取模板注册表 TOFU 公钥缓存 `{path_disp}` 失败 ({e})，出于安全已阻断回退到自动信任"
             ),
@@ -4697,7 +5405,7 @@ impl CommandBus {
 
         if raw.trim().is_empty() {
             return Err(CommandError {
-                code: ErrorCode::AuthScopeViolation,
+                code: ErrorCode::CorruptTrustStore,
                 message: format!(
                     "模板注册表 TOFU 公钥缓存 `{path_disp}` 为空或已截断，出于安全已阻断回退到自动信任"
                 ),
@@ -4707,7 +5415,7 @@ impl CommandBus {
         }
 
         let pins: BTreeMap<String, String> = serde_json::from_str(&raw).map_err(|e| CommandError {
-            code: ErrorCode::AuthScopeViolation,
+            code: ErrorCode::CorruptTrustStore,
             message: format!(
                 "模板注册表 TOFU 公钥缓存 `{path_disp}` 格式损坏或 JSON 类型无效 ({e})，出于安全已阻断回退到自动信任"
             ),
@@ -4720,7 +5428,7 @@ impl CommandBus {
             .any(|(k, v)| k.trim().is_empty() || v.trim().is_empty())
         {
             return Err(CommandError {
-                code: ErrorCode::AuthScopeViolation,
+                code: ErrorCode::CorruptTrustStore,
                 message: format!(
                     "模板注册表 TOFU 公钥缓存 `{path_disp}` 包含空的仓库地址或公钥条目，出于安全已阻断安装"
                 ),
@@ -6643,14 +7351,14 @@ fn load_project(root: &Path) -> Result<WpmmccProject, CommandError> {
         retryable: false,
     })?;
     let project: WpmmccProject = serde_json::from_str(&raw).map_err(|e| CommandError {
-        code: ErrorCode::InvalidParams,
+        code: ErrorCode::ValidationFailed,
         message: format!("解析 wpmmcc.json 失败: {e}"),
         hint: "请检查 wpmmcc.json JSON 格式。".to_string(),
         retryable: false,
     })?;
     if project.schema_version.trim() != "1.0" {
         return Err(CommandError {
-            code: ErrorCode::InvalidParams,
+            code: ErrorCode::ValidationFailed,
             message: format!(
                 "不支持的 wpmmcc.json schema_version `{}`，当前仅支持 \"1.0\"",
                 project.schema_version
@@ -7784,12 +8492,19 @@ fn pm_err_to_cmd_err(err: PmError) -> CommandError {
             retryable: false,
         },
         PmError::InvalidParam(msg) | PmError::NotFound(msg) => invalid_params(&msg),
-        PmError::LockBusy(msg) => CommandError {
-            code: ErrorCode::EnvUnavailable,
-            message: msg,
-            hint: "请稍候重试。".to_string(),
-            retryable: true,
-        },
+        PmError::LockBusy(msg) => {
+            let code = if msg.contains("端口") {
+                ErrorCode::LeaseConflict
+            } else {
+                ErrorCode::ResourceBusy
+            };
+            CommandError {
+                code,
+                message: msg,
+                hint: "请稍候重试。".to_string(),
+                retryable: true,
+            }
+        }
         other => internal_err(&other.to_string()),
     }
 }
@@ -8663,6 +9378,7 @@ fn env_err_to_cmd_err(err: wpmmcc_env_providers::EnvError) -> CommandError {
                 retryable: true,
             }
         }
+        wpmmcc_env_providers::EnvError::Cancelled(msg) => cancelled_cmd_err(&msg),
         wpmmcc_env_providers::EnvError::Exec(_) | wpmmcc_env_providers::EnvError::Io(_) => {
             internal_err(&msg)
         }
@@ -8733,7 +9449,65 @@ fn error_code_str(code: ErrorCode) -> &'static str {
         ErrorCode::InvalidParams => "INVALID_PARAMS",
         ErrorCode::EnvUnavailable => "ENV_UNAVAILABLE",
         ErrorCode::InternalError => "INTERNAL_ERROR",
+        ErrorCode::VersionConflict => "VERSION_CONFLICT",
+        ErrorCode::LeaseConflict => "LEASE_CONFLICT",
+        ErrorCode::ResourceBusy => "RESOURCE_BUSY",
+        ErrorCode::OwnerUnavailable => "OWNER_UNAVAILABLE",
+        ErrorCode::UnsupportedProtocolVersion => "UNSUPPORTED_PROTOCOL_VERSION",
+        ErrorCode::CorruptTrustStore => "CORRUPT_TRUST_STORE",
+        ErrorCode::ValidationFailed => "VALIDATION_FAILED",
     }
+}
+
+fn version_conflict_err(msg: &str) -> CommandError {
+    CommandError {
+        code: ErrorCode::VersionConflict,
+        message: msg.to_string(),
+        hint: "请刷新最新看板卡片版本号 expected_revision 后重试。".to_string(),
+        retryable: true,
+    }
+}
+
+fn cancelled_cmd_err(msg: &str) -> CommandError {
+    CommandError {
+        code: ErrorCode::InternalError,
+        message: msg.to_string(),
+        hint: "操作已被用户主动取消。".to_string(),
+        retryable: false,
+    }
+}
+
+/// Validate that `project_dir` points to a real directory containing a non-escaping `wpmmcc.json`.
+pub fn validate_registered_or_valid_project_dir(project_dir: &str) -> Option<PathBuf> {
+    let trimmed = project_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let canon = fs::canonicalize(Path::new(trimmed)).ok()?;
+    if !canon.is_dir() {
+        return None;
+    }
+    let manifest = canon.join("wpmmcc.json");
+    if !manifest.is_file() {
+        return None;
+    }
+    let canon_manifest = fs::canonicalize(&manifest).ok()?;
+    if !canon_manifest.starts_with(&canon) || !canon_manifest.is_file() {
+        return None;
+    }
+    Some(canon)
+}
+
+fn normalize_preview_key(project_dir: Option<&str>, raw: &str) -> String {
+    let t = raw.trim();
+    let svc = if t.is_empty() { "default" } else { t };
+    let Some(raw_proj) = project_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return svc.to_string();
+    };
+    let normalized_proj = fs::canonicalize(Path::new(raw_proj))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| raw_proj.to_string());
+    format!("{normalized_proj}::{svc}")
 }
 
 fn invalid_params(msg: &str) -> CommandError {
@@ -8973,8 +9747,8 @@ mod tests {
         let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("test")));
         let proj = temp_dir("sandbox-proj");
 
-        assert!(
-            bus.dispatch(
+        let init = bus
+            .dispatch(
                 &CallerContext::HumanUi,
                 None,
                 CommandRequest::ProjectInit {
@@ -8984,12 +9758,12 @@ mod tests {
                     overwrite: false,
                 },
             )
-            .await
-            .ok
-        );
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.unwrap();
 
         let mcp = CallerContext::AgentMcp {
-            session_project_id: None,
+            session_project_id: Some(pid),
             session_id: "test-mcp-session".to_string(),
         };
 
@@ -9202,6 +9976,7 @@ mod tests {
             )
             .await;
         assert!(init.ok);
+        let pid = init.project_id.unwrap();
 
         // Listed in SQLite LocalIndex
         let listed = bus
@@ -9259,8 +10034,8 @@ mod tests {
         let keys_res = bus
             .dispatch(
                 &CallerContext::AgentMcp {
-                    session_project_id: None,
-            session_id: "test-mcp-session".to_string(),
+                    session_project_id: Some(pid.clone()),
+                    session_id: "test-mcp-session".to_string(),
                 },
                 Some(&proj),
                 CommandRequest::SecretListKeys {
@@ -9278,8 +10053,8 @@ mod tests {
         let cp = bus
             .dispatch(
                 &CallerContext::AgentMcp {
-                    session_project_id: None,
-            session_id: "test-mcp-session".to_string(),
+                    session_project_id: Some(pid),
+                    session_id: "test-mcp-session".to_string(),
                 },
                 Some(&proj),
                 CommandRequest::VcsCheckpointCreate {
@@ -9375,9 +10150,15 @@ mod tests {
         daemon::notify_daemon_best_effort(
             &bus.profile,
             &BusEvent {
+                event_id: "evt-cli-ping".into(),
+                epoch: bus.epoch().to_string(),
+                seq: 0,
                 event: "cli.external.ping".into(),
                 project_id: None,
-                detail: "ok".into(),
+                env_id: None,
+                execution_id: None,
+                detail: serde_json::Value::String("ok".into()),
+                resync_required: false,
             },
         )
         .await;
@@ -9505,11 +10286,12 @@ mod tests {
 
         // Test DecisionList + EnvAction::Prepare on project 0
         let proj = home.join("p-0");
+        let proj_pid = load_project(&proj).unwrap().project_id;
         let created = bus
             .dispatch(
                 &CallerContext::AgentMcp {
-                    session_project_id: None,
-            session_id: "test-mcp-session".to_string(),
+                    session_project_id: Some(proj_pid),
+                    session_id: "test-mcp-session".to_string(),
                 },
                 Some(&proj),
                 CommandRequest::DecisionCreate {
@@ -13079,7 +13861,7 @@ mod tests {
         );
         assert_eq!(claim_a_data["claimed_session_id"], "test-mcp-session");
 
-        // Second distinct MCP session MUST be rejected with AuthScopeViolation (even if spoofing agent_id)
+        // Second distinct MCP session MUST be rejected with LeaseConflict (even if spoofing agent_id)
         let mcp_other = CallerContext::AgentMcp {
             session_project_id: Some(pid.clone()),
             session_id: "other-mcp-session".to_string(),
@@ -13097,7 +13879,7 @@ mod tests {
         assert!(!claim_b.ok);
         assert_eq!(
             claim_b.error.unwrap().code,
-            ErrorCode::AuthScopeViolation
+            ErrorCode::LeaseConflict
         );
 
         // Same agent session re-claiming is idempotent
@@ -13820,7 +14602,7 @@ mod tests {
             )
             .await;
         assert!(!stale.ok);
-        assert_eq!(stale.error.unwrap().code, ErrorCode::InvalidParams);
+        assert_eq!(stale.error.unwrap().code, ErrorCode::VersionConflict);
 
         // Matching expected_revision succeeds and preserves claimed_by when omitted
         let c2 = bus
@@ -14304,7 +15086,7 @@ mod tests {
         assert_eq!(claimed_rec.claimed_by.as_deref(), Some("sess-alpha"));
         assert!(claimed_rec.claimed_at.is_some());
 
-        // F2: mcp_b CANNOT resolve an active issue claimed by sess-alpha -> AuthScopeViolation
+        // F2: mcp_b CANNOT resolve an active issue claimed by sess-alpha -> LeaseConflict
         let hijack_resolve = bus
             .dispatch(
                 &mcp_b,
@@ -14320,7 +15102,7 @@ mod tests {
         assert!(!hijack_resolve.ok);
         assert_eq!(
             hijack_resolve.error.unwrap().code,
-            ErrorCode::AuthScopeViolation
+            ErrorCode::LeaseConflict
         );
 
         // F1: Backdate claimed_at by 40 minutes (beyond 30min lease) -> mcp_b can take over!
@@ -14695,7 +15477,7 @@ mod tests {
             Some("claude-code [sess-owner-1]")
         );
 
-        // mcp_b attempts to spoof mcp_a's agent_id AND session_id string in agent_id -> MUST be blocked with AuthScopeViolation!
+        // mcp_b attempts to spoof mcp_a's agent_id AND session_id string in agent_id -> MUST be blocked with LeaseConflict!
         for spoof in [
             Some("claude-code".to_string()),
             Some("sess-owner-1234567890".to_string()),
@@ -14714,7 +15496,7 @@ mod tests {
             assert!(!hijack_claim.ok);
             assert_eq!(
                 hijack_claim.error.unwrap().code,
-                ErrorCode::AuthScopeViolation
+                ErrorCode::LeaseConflict
             );
 
             let hijack_resolve = bus
@@ -14732,7 +15514,7 @@ mod tests {
             assert!(!hijack_resolve.ok);
             assert_eq!(
                 hijack_resolve.error.unwrap().code,
-                ErrorCode::AuthScopeViolation
+                ErrorCode::LeaseConflict
             );
         }
 
@@ -14774,7 +15556,7 @@ mod tests {
         assert!(!hijack_retest.ok);
         assert_eq!(
             hijack_retest.error.unwrap().code,
-            ErrorCode::AuthScopeViolation
+            ErrorCode::LeaseConflict
         );
 
         // Human rejects verification -> Reopened AND clears claimed_by, claimed_session_id, claimed_at
@@ -14893,7 +15675,7 @@ mod tests {
         fs::create_dir_all(proj.join("src")).unwrap();
         fs::write(proj.join("src/feature.py"), "print('hi')\n").unwrap();
 
-        // N-02: Agent updating existing card WITHOUT expected_revision MUST be rejected with InvalidParams
+        // N-02: Agent updating existing card WITHOUT expected_revision MUST be rejected with VersionConflict
         let no_rev = bus
             .dispatch(
                 &mcp_a,
@@ -14910,10 +15692,10 @@ mod tests {
             .await;
         assert!(!no_rev.ok);
         let no_rev_err = no_rev.error.unwrap();
-        assert_eq!(no_rev_err.code, ErrorCode::InvalidParams);
+        assert_eq!(no_rev_err.code, ErrorCode::VersionConflict);
         assert!(no_rev_err.message.contains("expected_revision=1"));
 
-        // N-02: Distinct session mcp_b with matching expected_revision MUST be rejected with AuthScopeViolation (active owner lease)
+        // N-02: Distinct session mcp_b with matching expected_revision MUST be rejected with LeaseConflict (active owner lease)
         let cross_sess = bus
             .dispatch(
                 &mcp_b,
@@ -14929,9 +15711,9 @@ mod tests {
             )
             .await;
         assert!(!cross_sess.ok);
-        assert_eq!(cross_sess.error.unwrap().code, ErrorCode::AuthScopeViolation);
+        assert_eq!(cross_sess.error.unwrap().code, ErrorCode::LeaseConflict);
 
-        // N-02: Distinct session mcp_b calling TestSubmit on mcp_a's active card -> AuthScopeViolation
+        // N-02: Distinct session mcp_b calling TestSubmit on mcp_a's active card -> LeaseConflict
         let cross_sub = bus
             .dispatch(
                 &mcp_b,
@@ -14945,7 +15727,7 @@ mod tests {
             )
             .await;
         assert!(!cross_sub.ok);
-        assert_eq!(cross_sub.error.unwrap().code, ErrorCode::AuthScopeViolation);
+        assert_eq!(cross_sub.error.unwrap().code, ErrorCode::LeaseConflict);
 
         // Owner mcp_a submits for testing with matching expected_revision -> succeeds, preserves created_at, records changed_files
         let sub_a = bus
@@ -14981,7 +15763,7 @@ mod tests {
                 .all(|f| !f.starts_with("board/") && !f.starts_with("issues/"))
         );
 
-        // N-20: Stale expected_revision on BoardChecklistToggle & BoardComplete rejected with InvalidParams
+        // N-20: Stale expected_revision on BoardChecklistToggle & BoardComplete rejected with VersionConflict
         let stale_toggle = bus
             .dispatch(
                 &CallerContext::HumanUi,
@@ -14995,7 +15777,7 @@ mod tests {
             )
             .await;
         assert!(!stale_toggle.ok);
-        assert_eq!(stale_toggle.error.unwrap().code, ErrorCode::InvalidParams);
+        assert_eq!(stale_toggle.error.unwrap().code, ErrorCode::VersionConflict);
 
         let ok_toggle = bus
             .dispatch(
@@ -15023,7 +15805,7 @@ mod tests {
             )
             .await;
         assert!(!stale_complete.ok);
-        assert_eq!(stale_complete.error.unwrap().code, ErrorCode::InvalidParams);
+        assert_eq!(stale_complete.error.unwrap().code, ErrorCode::VersionConflict);
 
         let ok_complete = bus
             .dispatch(
@@ -15865,7 +16647,7 @@ mod tests {
         .unwrap();
 
         let err = load_project(&proj).expect_err("future schema_version 99.0 must be rejected");
-        assert_eq!(err.code, ErrorCode::InvalidParams);
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
         assert!(err.message.contains("99.0"));
 
         let res = bus
@@ -15876,7 +16658,7 @@ mod tests {
             )
             .await;
         assert!(!res.ok);
-        assert_eq!(res.error.unwrap().code, ErrorCode::InvalidParams);
+        assert_eq!(res.error.unwrap().code, ErrorCode::ValidationFailed);
 
         let _ = fs::remove_dir_all(home);
     }
@@ -16419,8 +17201,8 @@ mod tests {
         let home = temp_dir("r4-07-08");
         let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("r407")));
         let proj = home.join("proj");
-        assert!(
-            bus.dispatch(
+        let init = bus
+            .dispatch(
                 &CallerContext::HumanUi,
                 None,
                 CommandRequest::ProjectInit {
@@ -16430,9 +17212,9 @@ mod tests {
                     overwrite: false,
                 },
             )
-            .await
-            .ok
-        );
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.unwrap();
 
         for args in [
             vec!["init"],
@@ -16462,7 +17244,7 @@ mod tests {
         }
 
         let mcp = CallerContext::AgentMcp {
-            session_project_id: None,
+            session_project_id: Some(pid),
             session_id: "sess-r407".into(),
         };
         let c1 = bus
@@ -16562,8 +17344,8 @@ mod tests {
         let home = temp_dir("r4-11-lease");
         let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("r411")));
         let proj = home.join("proj");
-        assert!(
-            bus.dispatch(
+        let init = bus
+            .dispatch(
                 &CallerContext::HumanUi,
                 None,
                 CommandRequest::ProjectInit {
@@ -16573,16 +17355,16 @@ mod tests {
                     overwrite: false,
                 },
             )
-            .await
-            .ok
-        );
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.unwrap();
 
         let mcp_a = CallerContext::AgentMcp {
-            session_project_id: None,
+            session_project_id: Some(pid.clone()),
             session_id: "sess-lease-a".into(),
         };
         let mcp_b = CallerContext::AgentMcp {
-            session_project_id: None,
+            session_project_id: Some(pid),
             session_id: "sess-lease-b".into(),
         };
 
@@ -16692,7 +17474,7 @@ mod tests {
             )
             .await;
         assert!(!blocked.ok);
-        assert_eq!(blocked.error.unwrap().code, ErrorCode::AuthScopeViolation);
+        assert_eq!(blocked.error.unwrap().code, ErrorCode::LeaseConflict);
 
         // 4. BoardReleaseLease is blocked for AgentMcp
         let mcp_rel = bus
@@ -17233,7 +18015,7 @@ mod tests {
                 .expect_err(&format!(
                     "M-04 breach: {label} trust store silently fell back to TOFU!"
                 ));
-            assert_eq!(err.code, ErrorCode::AuthScopeViolation);
+            assert_eq!(err.code, ErrorCode::CorruptTrustStore);
             assert!(
                 err.message.contains("trusted-template-registries.json"),
                 "diagnostic should name file path: {}",
@@ -17249,7 +18031,7 @@ mod tests {
             let pin_err = bus
                 .pin_template_registry_pubkey("https://api.example.test", "NEW_KEY_B64")
                 .expect_err("pin_template_registry_pubkey must fail closed on corrupt store");
-            assert_eq!(pin_err.code, ErrorCode::AuthScopeViolation);
+            assert_eq!(pin_err.code, ErrorCode::CorruptTrustStore);
             assert_eq!(fs::read_to_string(&trust_path).unwrap(), raw);
         }
 
@@ -17313,7 +18095,7 @@ mod tests {
                     None,
                 )
                 .unwrap_err();
-            assert_eq!(sym_err.code, ErrorCode::AuthScopeViolation);
+            assert_eq!(sym_err.code, ErrorCode::CorruptTrustStore);
             let _ = fs::remove_file(&trust_path);
 
             // Permission denied (0o000) rejection when not running as root
@@ -17328,7 +18110,7 @@ mod tests {
                         None,
                     )
                     .unwrap_err();
-                assert_eq!(perm_err.code, ErrorCode::AuthScopeViolation);
+                assert_eq!(perm_err.code, ErrorCode::CorruptTrustStore);
             }
             let _ = fs::set_permissions(&trust_path, fs::Permissions::from_mode(0o600));
         }
@@ -17852,7 +18634,7 @@ prepare_cmd = "echo \"web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
             "AgentMcp TestSubmit with expected_revision: None on existing card must fail!"
         );
         let err = missing_rev.error.unwrap();
-        assert_eq!(err.code, ErrorCode::InvalidParams);
+        assert_eq!(err.code, ErrorCode::VersionConflict);
         assert!(err.message.contains("expected_revision=2"), "msg={}", err.message);
 
         // Disk remains at rev=2
@@ -17874,9 +18656,9 @@ prepare_cmd = "echo \"web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
             )
             .await;
         assert!(!stale.ok);
-        assert_eq!(stale.error.unwrap().code, ErrorCode::InvalidParams);
+        assert_eq!(stale.error.unwrap().code, ErrorCode::VersionConflict);
 
-        // 5. Cross-session mcp_b rejected with AuthScopeViolation even with expected_revision: Some(2)
+        // 5. Cross-session mcp_b rejected with LeaseConflict even with expected_revision: Some(2)
         let cross = bus
             .dispatch(
                 &mcp_b,
@@ -17890,7 +18672,7 @@ prepare_cmd = "echo \"web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
             )
             .await;
         assert!(!cross.ok);
-        assert_eq!(cross.error.unwrap().code, ErrorCode::AuthScopeViolation);
+        assert_eq!(cross.error.unwrap().code, ErrorCode::LeaseConflict);
 
         // 6. Correct expected_revision: Some(2) by mcp_a succeeds (rev=3)
         let ok_sub = bus
@@ -17922,7 +18704,7 @@ prepare_cmd = "echo \"web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
             )
             .await;
         assert!(!bad_new.ok);
-        assert_eq!(bad_new.error.unwrap().code, ErrorCode::InvalidParams);
+        assert_eq!(bad_new.error.unwrap().code, ErrorCode::VersionConflict);
 
         let ok_new = bus
             .dispatch(
@@ -17954,6 +18736,146 @@ prepare_cmd = "echo \"web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
             .await;
         assert!(human_sub.ok);
         assert_eq!(human_sub.data.unwrap()["revision"], 4);
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn a01_a02_a03_scope_jail_run_manifest_validation_env_instances_preview_and_delete_leases()
+    {
+        let home = temp_dir("a01-a02-a03-bus");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("buscov"));
+        let bus = CommandBus::new(profile.clone());
+        let proj = home.join("proj");
+
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Bus Coverage".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.unwrap();
+        assert!(!bus.index().list_port_leases(&pid).unwrap().is_empty());
+        assert!(profile.index_db_file.is_file());
+        assert!(profile.control_db_file.is_file());
+
+        // 1. AgentMcp { session_project_id: None } MUST reject project-scoped read & mutating commands.
+        let unbound = CallerContext::AgentMcp {
+            session_project_id: None,
+            session_id: "sess-unbound".into(),
+        };
+        for req in [
+            CommandRequest::BoardList,
+            CommandRequest::BoardUpsert {
+                card_id: Some("TASK-UNBOUND".into()),
+                title: "Blocked".into(),
+                column: BoardColumn::Doing,
+                note: None,
+                expected_revision: None,
+                claimed_by: None,
+            },
+        ] {
+            let res = bus.dispatch(&unbound, Some(&proj), req).await;
+            assert!(!res.ok);
+            assert_eq!(res.error.unwrap().code, ErrorCode::AuthScopeViolation);
+        }
+
+        // 2. asset.upsert(RunManifest) rejects invalid run.json with ValidationFailed before writing disk.
+        let orig_run = fs::read_to_string(proj.join("run.json")).unwrap();
+        let bad_run = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::AssetUpsert {
+                    asset_type: AssetType::RunManifest,
+                    id: "run.json".into(),
+                    title: "Invalid Run".into(),
+                    content: r#"{"schema_version":"1.0","targets":[{"id":"x","label":"X","command":"echo 1","service_idd":"web"}]}"#.into(),
+                },
+            )
+            .await;
+        assert!(!bad_run.ok);
+        assert_eq!(bad_run.error.unwrap().code, ErrorCode::ValidationFailed);
+        assert_eq!(fs::read_to_string(proj.join("run.json")).unwrap(), orig_run);
+
+        // 3. EnvControl(Status) persists environment_instances in control.sqlite.
+        let status = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    target_service: None,
+                    action: EnvAction::Status,
+                    command: None,
+                },
+            )
+            .await;
+        assert!(status.ok);
+        let env_inst = bus.index().get_environment_instance(&pid).unwrap().unwrap();
+        assert_eq!(env_inst.project_id, pid);
+        assert_eq!(env_inst.compose_project_name, format!("wpmmcc-{pid}"));
+
+        // 4. PreviewProxyServer lifecycle + env down tears down project proxies.
+        let upstream = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async { "<html><body>ok</body></html>" }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+        let pinfo = bus
+            .start_service_preview_proxy(
+                "web",
+                format!("http://{addr}"),
+                Some(&proj.to_string_lossy()),
+            )
+            .await;
+        assert!(pinfo.running);
+        let proxy_url = pinfo.proxy_url.unwrap();
+
+        let down = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    target_service: Some("all".into()),
+                    action: EnvAction::Down,
+                    command: None,
+                },
+            )
+            .await;
+        assert!(down.ok, "env down failed: {:?}", down.error);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            client.get(&proxy_url).send().await.is_err(),
+            "env down must tear down project preview proxies"
+        );
+        srv_task.abort();
+
+        // 5. project.delete explicitly releases port_leases and environment_instances in control.sqlite.
+        let del = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::ProjectDelete {
+                    project_id: pid.clone(),
+                    purge_files: false,
+                },
+            )
+            .await;
+        assert!(del.ok);
+        assert!(bus.index().list_port_leases(&pid).unwrap().is_empty());
+        assert!(bus.index().get_environment_instance(&pid).unwrap().is_none());
 
         let _ = fs::remove_dir_all(home);
     }

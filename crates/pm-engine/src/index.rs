@@ -1,17 +1,20 @@
-//! Reconstructible SQLite WAL + FTS5 local index and port lease manager.
+//! Reconstructible SQLite WAL + FTS5 local query index (`index.sqlite`)
+//! and authoritative runtime control store (`control.sqlite`).
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use wpmmcc_protocol::{
-    AuditLogEntry, BoardCard, ChangeDeltaCard, DecisionCard, IndexedProject, IssueRecord,
-    PortLease, ProjectMode, ProjectProfile, SearchHit, SpecDocument, WpmmccProject,
+    AuditLogEntry, BoardCard, ChangeDeltaCard, CommandError, DecisionCard, ExecutionRecord,
+    IndexedProject, IssueRecord, OperationRecord, OperationState, PortLease, ProjectMode,
+    ProjectProfile, SearchHit, SpecDocument, WpmmccProject,
 };
 
 use crate::PmError;
@@ -33,10 +36,24 @@ pub struct L3PendingRequest {
     pub status: String,
 }
 
-/// Thread-safe handle to the profile-scoped SQLite index (`index.sqlite`).
+/// Persisted project/worktree environment binding stored in `control.sqlite` (`A-03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentInstanceRecord {
+    pub env_project_id: String,
+    pub project_id: String,
+    pub worktree_id: Option<String>,
+    pub canonical_root_path: String,
+    pub compose_project_name: String,
+    pub lease_namespace: String,
+    pub updated_at_ms: i64,
+}
+
+/// Thread-safe handle to the profile-scoped query index (`index.sqlite`)
+/// and authoritative control-state store (`control.sqlite`).
 #[derive(Clone)]
 pub struct LocalIndex {
-    conn: Arc<Mutex<Connection>>,
+    index_conn: Arc<Mutex<Connection>>,
+    control_conn: Arc<Mutex<Connection>>,
 }
 
 struct FtsItem {
@@ -47,31 +64,48 @@ struct FtsItem {
 }
 
 impl LocalIndex {
-    /// Open (or initialize) a WAL+FTS5 SQLite database at `db_path`.
-    pub fn open(db_path: &Path) -> Result<Self, PmError> {
-        if let Some(parent) = db_path.parent() {
+    /// Open (or initialize) split `index.sqlite` and sibling `control.sqlite` in the same directory.
+    pub fn open(index_path: &Path) -> Result<Self, PmError> {
+        let control_path = index_path.with_file_name("control.sqlite");
+        Self::open_split(index_path, &control_path)
+    }
+
+    /// Open (or initialize) split query index (`index_path`) and control store (`control_path`).
+    pub fn open_split(index_path: &Path, control_path: &Path) -> Result<Self, PmError> {
+        if let Some(parent) = index_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)?;
         }
-        let conn = Connection::open(db_path)?;
-        init_schema(&conn)?;
+        if let Some(parent) = control_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut index_conn = Connection::open(index_path)?;
+        let mut control_conn = Connection::open(control_path)?;
+        init_split_schemas(&mut index_conn, &mut control_conn, Some(index_path))?;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            index_conn: Arc::new(Mutex::new(index_conn)),
+            control_conn: Arc::new(Mutex::new(control_conn)),
         })
     }
 
-    /// Open an isolated in-memory WAL/FTS5 SQLite database (fallback for restricted environments).
+    /// Open isolated in-memory query index and control store databases (fallback for restricted environments).
     pub fn open_in_memory() -> Result<Self, PmError> {
-        let conn = Connection::open_in_memory()?;
-        init_schema(&conn)?;
+        let mut index_conn = Connection::open_in_memory()?;
+        let mut control_conn = Connection::open_in_memory()?;
+        init_split_schemas(&mut index_conn, &mut control_conn, None)?;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            index_conn: Arc::new(Mutex::new(index_conn)),
+            control_conn: Arc::new(Mutex::new(control_conn)),
         })
     }
 
-    /// Insert or update a project's metadata row without wiping FTS rows.
+    /// Insert or update a project's metadata row in `index.sqlite` without touching `control.sqlite`.
     pub fn upsert_project(&self, project: &WpmmccProject, root: &Path) -> Result<(), PmError> {
         let mut conn = self
-            .conn
+            .index_conn
             .lock()
             .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
         let root_str = canonical_or_raw(root);
@@ -80,13 +114,6 @@ impl LocalIndex {
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM assets_fts
-             WHERE project_id IN (
-                 SELECT project_id FROM projects WHERE root_path = ?1 AND project_id != ?2
-             )",
-            params![root_str, project.project_id],
-        )?;
-        tx.execute(
-            "DELETE FROM port_leases
              WHERE project_id IN (
                  SELECT project_id FROM projects WHERE root_path = ?1 AND project_id != ?2
              )",
@@ -123,19 +150,15 @@ impl LocalIndex {
         Ok(())
     }
 
-    /// Remove a project and its leases / FTS entries from the local index.
+    /// Remove a project and its FTS entries from `index.sqlite` without touching `control.sqlite`.
     pub fn remove_project(&self, project_id: &str) -> Result<(), PmError> {
         let mut conn = self
-            .conn
+            .index_conn
             .lock()
             .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
         let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM assets_fts WHERE project_id = ?1",
-            params![project_id],
-        )?;
-        tx.execute(
-            "DELETE FROM port_leases WHERE project_id = ?1",
             params![project_id],
         )?;
         tx.execute(
@@ -149,7 +172,7 @@ impl LocalIndex {
     /// List all indexed projects ordered by recent update timestamp.
     pub fn list_projects(&self) -> Result<Vec<IndexedProject>, PmError> {
         let conn = self
-            .conn
+            .index_conn
             .lock()
             .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
         let mut stmt = conn.prepare(
@@ -182,6 +205,7 @@ impl LocalIndex {
     }
 
     /// Rebuild a project's index and FTS5 documents completely from filesystem truth.
+    /// Never touches `control.sqlite` (`port_leases`, `l3_ui_tickets`, `command_audit_logs`, etc.).
     pub fn reindex_project_from_fs(&self, root: &Path) -> Result<IndexedProject, PmError> {
         let proj_path = root.join("wpmmcc.json");
         let raw = fs::read_to_string(&proj_path).map_err(|e| {
@@ -195,19 +219,12 @@ impl LocalIndex {
 
         {
             let mut conn = self
-                .conn
+                .index_conn
                 .lock()
                 .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
             let tx = conn.transaction()?;
             tx.execute(
                 "DELETE FROM assets_fts
-                 WHERE project_id IN (
-                     SELECT project_id FROM projects WHERE root_path = ?1 AND project_id != ?2
-                 )",
-                params![root_str, project.project_id],
-            )?;
-            tx.execute(
-                "DELETE FROM port_leases
                  WHERE project_id IN (
                      SELECT project_id FROM projects WHERE root_path = ?1 AND project_id != ?2
                  )",
@@ -283,7 +300,7 @@ impl LocalIndex {
         }
 
         let conn = self
-            .conn
+            .index_conn
             .lock()
             .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
         let cap = limit.clamp(1, 100) as i64;
@@ -375,9 +392,9 @@ impl LocalIndex {
         preferred_port: Option<u32>,
     ) -> Result<u32, PmError> {
         let conn = self
-            .conn
+            .control_conn
             .lock()
-            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
 
         let existing: Option<u32> = conn
             .query_row(
@@ -437,9 +454,9 @@ impl LocalIndex {
         service_id: &str,
     ) -> Result<Option<u32>, PmError> {
         let conn = self
-            .conn
+            .control_conn
             .lock()
-            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         let existing: Option<u32> = conn
             .query_row(
                 "SELECT port FROM port_leases WHERE project_id = ?1 AND service_id = ?2",
@@ -453,9 +470,9 @@ impl LocalIndex {
     /// Release all port leases held under `project_id` (or worktree lease namespace).
     pub fn release_port_leases(&self, project_id: &str) -> Result<usize, PmError> {
         let conn = self
-            .conn
+            .control_conn
             .lock()
-            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         let changed = conn.execute(
             "DELETE FROM port_leases WHERE project_id = ?1",
             params![project_id],
@@ -466,9 +483,9 @@ impl LocalIndex {
     /// Release a single port lease `(project_id, service_id)`.
     pub fn release_port_lease(&self, project_id: &str, service_id: &str) -> Result<usize, PmError> {
         let conn = self
-            .conn
+            .control_conn
             .lock()
-            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         let changed = conn.execute(
             "DELETE FROM port_leases WHERE project_id = ?1 AND service_id = ?2",
             params![project_id, service_id],
@@ -487,9 +504,9 @@ impl LocalIndex {
         expires_at_ms: i64,
     ) -> Result<(), PmError> {
         let conn = self
-            .conn
+            .control_conn
             .lock()
-            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         conn.execute(
             "INSERT INTO l3_ui_tickets (ticket_id, command_id, project_scope, params_sha256, issued_at_ms, expires_at_ms, consumed_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)",
@@ -508,9 +525,9 @@ impl LocalIndex {
     /// Look up `expires_at_ms` for an issued L3 UI ticket (used to reconstruct HMAC input).
     pub fn get_l3_ticket_expiry(&self, ticket_id: &str) -> Result<Option<i64>, PmError> {
         let conn = self
-            .conn
+            .control_conn
             .lock()
-            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         let exp: Option<i64> = conn
             .query_row(
                 "SELECT expires_at_ms FROM l3_ui_tickets WHERE ticket_id = ?1",
@@ -532,9 +549,9 @@ impl LocalIndex {
         now_ms: i64,
     ) -> Result<bool, PmError> {
         let conn = self
-            .conn
+            .control_conn
             .lock()
-            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         let changed = conn.execute(
             "UPDATE l3_ui_tickets
              SET consumed_at_ms = ?1
@@ -552,9 +569,9 @@ impl LocalIndex {
     /// Record a pending CLI L3 approval request for out-of-band Desktop UI review.
     pub fn insert_pending_l3_request(&self, req: &L3PendingRequest) -> Result<(), PmError> {
         let conn = self
-            .conn
+            .control_conn
             .lock()
-            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         let status = if req.status.trim().is_empty() {
             "pending"
         } else {
@@ -583,9 +600,9 @@ impl LocalIndex {
     /// List unexpired pending CLI L3 approval requests ordered newest-first.
     pub fn list_pending_l3_requests(&self, now_ms: i64) -> Result<Vec<L3PendingRequest>, PmError> {
         let conn = self
-            .conn
+            .control_conn
             .lock()
-            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         let mut stmt = conn.prepare(
             "SELECT request_id, command_id, project_dir, project_scope, params_sha256,
                     request_json, created_at_ms, expires_at_ms, status
@@ -621,9 +638,9 @@ impl LocalIndex {
         now_ms: i64,
     ) -> Result<Option<L3PendingRequest>, PmError> {
         let mut conn = self
-            .conn
+            .control_conn
             .lock()
-            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         let tx = conn.transaction()?;
         let changed = tx.execute(
             "UPDATE l3_pending_requests
@@ -665,9 +682,9 @@ impl LocalIndex {
     /// List all port leases recorded for a project.
     pub fn list_port_leases(&self, project_id: &str) -> Result<Vec<PortLease>, PmError> {
         let conn = self
-            .conn
+            .control_conn
             .lock()
-            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         let mut stmt = conn.prepare(
             "SELECT project_id, service_id, port, updated_at
              FROM port_leases
@@ -689,12 +706,27 @@ impl LocalIndex {
         Ok(out)
     }
 
-    /// Return the current SQLite `PRAGMA user_version` schema revision.
+    /// Return the current `index.sqlite` `PRAGMA user_version` schema revision.
     pub fn schema_version(&self) -> Result<i32, PmError> {
+        self.index_schema_version()
+    }
+
+    /// Return the current `index.sqlite` `PRAGMA user_version` schema revision.
+    pub fn index_schema_version(&self) -> Result<i32, PmError> {
         let conn = self
-            .conn
+            .index_conn
             .lock()
             .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        Ok(ver)
+    }
+
+    /// Return the current `control.sqlite` `PRAGMA user_version` schema revision.
+    pub fn control_schema_version(&self) -> Result<i32, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         Ok(ver)
     }
@@ -714,9 +746,9 @@ impl LocalIndex {
         duration_ms: u32,
     ) -> Result<(), PmError> {
         let mut conn = self
-            .conn
+            .control_conn
             .lock()
-            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         let tx = conn.transaction()?;
         let timestamp_ms = Utc::now().timestamp_millis();
         tx.execute(
@@ -757,9 +789,9 @@ impl LocalIndex {
         limit: u32,
     ) -> Result<Vec<AuditLogEntry>, PmError> {
         let conn = self
-            .conn
+            .control_conn
             .lock()
-            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         let cap = i64::from(limit.clamp(1, 500));
         let mut out = Vec::new();
         if let Some(scope) = project_scope.map(str::trim).filter(|s| !s.is_empty()) {
@@ -790,9 +822,429 @@ impl LocalIndex {
         }
         Ok(out)
     }
+
+    // -------------------------------------------------------------------------
+    // A-01 / A-03 Control-Plane Operations, Executions, and Environment Instances
+    // -------------------------------------------------------------------------
+
+    /// Insert a new runtime operation record into `control.sqlite`.
+    pub fn insert_operation(&self, op: &OperationRecord) -> Result<(), PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let result_str = op
+            .result_json
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let error_str = op.error.as_ref().map(serde_json::to_string).transpose()?;
+        conn.execute(
+            "INSERT INTO operations (
+                operation_id, idempotency_key, owner_instance_id, caller_kind, caller_id,
+                command_id, project_id, env_project_id, resource_scope, state,
+                result_json, error_json, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                op.operation_id,
+                op.idempotency_key,
+                op.owner_instance_id,
+                op.caller_kind,
+                op.caller_id,
+                op.command_id,
+                op.project_id,
+                op.env_project_id,
+                op.resource_scope,
+                op.state.as_str(),
+                result_str,
+                error_str,
+                op.created_at_ms,
+                op.updated_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Look up an operation by `operation_id`.
+    pub fn get_operation(&self, operation_id: &str) -> Result<Option<OperationRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let item = conn
+            .query_row(
+                "SELECT operation_id, idempotency_key, owner_instance_id, caller_kind, caller_id,
+                        command_id, project_id, env_project_id, resource_scope, state,
+                        result_json, error_json, created_at_ms, updated_at_ms
+                 FROM operations
+                 WHERE operation_id = ?1",
+                params![operation_id],
+                map_operation_row,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    /// Look up an operation by client `idempotency_key`.
+    pub fn get_operation_by_idempotency_key(
+        &self,
+        key: &str,
+    ) -> Result<Option<OperationRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let item = conn
+            .query_row(
+                "SELECT operation_id, idempotency_key, owner_instance_id, caller_kind, caller_id,
+                        command_id, project_id, env_project_id, resource_scope, state,
+                        result_json, error_json, created_at_ms, updated_at_ms
+                 FROM operations
+                 WHERE idempotency_key = ?1",
+                params![key],
+                map_operation_row,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    /// Update an operation's lifecycle state, optional result JSON, and optional error payload.
+    pub fn update_operation_state(
+        &self,
+        operation_id: &str,
+        state: OperationState,
+        result_json: Option<&serde_json::Value>,
+        error: Option<&CommandError>,
+        updated_at_ms: i64,
+    ) -> Result<bool, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let result_str = result_json.map(serde_json::to_string).transpose()?;
+        let error_str = error.map(serde_json::to_string).transpose()?;
+        let changed = conn.execute(
+            "UPDATE operations
+             SET state = ?1,
+                 result_json = ?2,
+                 error_json = ?3,
+                 updated_at_ms = ?4
+             WHERE operation_id = ?5",
+            params![
+                state.as_str(),
+                result_str,
+                error_str,
+                updated_at_ms,
+                operation_id
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// List operations (optionally scoped to `project_id`) ordered newest-first.
+    pub fn list_operations(
+        &self,
+        project_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<OperationRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let cap = i64::from(limit.clamp(1, 500));
+        let mut out = Vec::new();
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT operation_id, idempotency_key, owner_instance_id, caller_kind, caller_id,
+                        command_id, project_id, env_project_id, resource_scope, state,
+                        result_json, error_json, created_at_ms, updated_at_ms
+                 FROM operations
+                 WHERE project_id = ?1
+                 ORDER BY created_at_ms DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pid, cap], map_operation_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT operation_id, idempotency_key, owner_instance_id, caller_kind, caller_id,
+                        command_id, project_id, env_project_id, resource_scope, state,
+                        result_json, error_json, created_at_ms, updated_at_ms
+                 FROM operations
+                 ORDER BY created_at_ms DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![cap], map_operation_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// List all non-terminal (`queued` or `running`) operations.
+    pub fn list_active_operations(&self) -> Result<Vec<OperationRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT operation_id, idempotency_key, owner_instance_id, caller_kind, caller_id,
+                    command_id, project_id, env_project_id, resource_scope, state,
+                    result_json, error_json, created_at_ms, updated_at_ms
+             FROM operations
+             WHERE state IN ('queued', 'running')
+             ORDER BY created_at_ms ASC",
+        )?;
+        let rows = stmt.query_map([], map_operation_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Reconcile orphaned `queued`/`running` operations from prior `owner_instance_id`s to `Unknown`.
+    /// Also transitions any linked active `executions` to `Unknown`.
+    pub fn reconcile_orphaned_operations(
+        &self,
+        current_owner_instance_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<String>, PmError> {
+        let mut conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let tx = conn.transaction()?;
+        let mut orphan_ids = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT operation_id
+                 FROM operations
+                 WHERE state IN ('queued', 'running')
+                   AND owner_instance_id != ?1",
+            )?;
+            let rows = stmt.query_map(params![current_owner_instance_id], |r| {
+                r.get::<_, String>(0)
+            })?;
+            for r in rows {
+                orphan_ids.push(r?);
+            }
+        }
+        if !orphan_ids.is_empty() {
+            tx.execute(
+                "UPDATE executions
+                 SET state = 'unknown',
+                     ended_at_ms = COALESCE(ended_at_ms, ?2)
+                 WHERE state IN ('queued', 'running')
+                   AND operation_id IN (
+                       SELECT operation_id
+                       FROM operations
+                       WHERE state IN ('queued', 'running')
+                         AND owner_instance_id != ?1
+                   )",
+                params![current_owner_instance_id, now_ms],
+            )?;
+            tx.execute(
+                "UPDATE operations
+                 SET state = 'unknown',
+                     updated_at_ms = ?2
+                 WHERE state IN ('queued', 'running')
+                   AND owner_instance_id != ?1",
+                params![current_owner_instance_id, now_ms],
+            )?;
+        }
+        tx.commit()?;
+        Ok(orphan_ids)
+    }
+
+    /// Insert a child process / compose execution record into `control.sqlite`.
+    pub fn insert_execution(&self, exec: &ExecutionRecord) -> Result<(), PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        conn.execute(
+            "INSERT INTO executions (
+                execution_id, operation_id, env_project_id, command_label, pid,
+                compose_project_name, state, exit_code, started_at_ms, ended_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                exec.execution_id,
+                exec.operation_id,
+                exec.env_project_id,
+                exec.command_label,
+                exec.pid.map(i64::from),
+                exec.compose_project_name,
+                exec.state.as_str(),
+                exec.exit_code,
+                exec.started_at_ms,
+                exec.ended_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Update an execution record's state and optional PID / compose name / exit code / end timestamp.
+    pub fn update_execution(
+        &self,
+        execution_id: &str,
+        state: OperationState,
+        pid: Option<u32>,
+        compose_project_name: Option<&str>,
+        exit_code: Option<i32>,
+        ended_at_ms: Option<i64>,
+    ) -> Result<bool, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let changed = conn.execute(
+            "UPDATE executions
+             SET state = ?1,
+                 pid = COALESCE(?2, pid),
+                 compose_project_name = COALESCE(?3, compose_project_name),
+                 exit_code = COALESCE(?4, exit_code),
+                 ended_at_ms = COALESCE(?5, ended_at_ms)
+             WHERE execution_id = ?6",
+            params![
+                state.as_str(),
+                pid.map(i64::from),
+                compose_project_name,
+                exit_code,
+                ended_at_ms,
+                execution_id
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// List all execution records linked to `operation_id` ordered by start time.
+    pub fn list_executions_for_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Vec<ExecutionRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT execution_id, operation_id, env_project_id, command_label, pid,
+                    compose_project_name, state, exit_code, started_at_ms, ended_at_ms
+             FROM executions
+             WHERE operation_id = ?1
+             ORDER BY started_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![operation_id], map_execution_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Persist or update a project/worktree environment binding in `control.sqlite`.
+    pub fn upsert_environment_instance(
+        &self,
+        inst: &EnvironmentInstanceRecord,
+    ) -> Result<(), PmError> {
+        let mut conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM environment_instances
+             WHERE canonical_root_path = ?1 AND env_project_id != ?2",
+            params![inst.canonical_root_path, inst.env_project_id],
+        )?;
+        tx.execute(
+            "INSERT INTO environment_instances (
+                env_project_id, project_id, worktree_id, canonical_root_path,
+                compose_project_name, lease_namespace, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(env_project_id) DO UPDATE SET
+               project_id = excluded.project_id,
+               worktree_id = excluded.worktree_id,
+               canonical_root_path = excluded.canonical_root_path,
+               compose_project_name = excluded.compose_project_name,
+               lease_namespace = excluded.lease_namespace,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                inst.env_project_id,
+                inst.project_id,
+                inst.worktree_id,
+                inst.canonical_root_path,
+                inst.compose_project_name,
+                inst.lease_namespace,
+                inst.updated_at_ms
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Look up an environment instance binding by `env_project_id`.
+    pub fn get_environment_instance(
+        &self,
+        env_project_id: &str,
+    ) -> Result<Option<EnvironmentInstanceRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let item = conn
+            .query_row(
+                "SELECT env_project_id, project_id, worktree_id, canonical_root_path,
+                        compose_project_name, lease_namespace, updated_at_ms
+                 FROM environment_instances
+                 WHERE env_project_id = ?1",
+                params![env_project_id],
+                map_env_instance_row,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    /// Look up an environment instance binding by canonical root path.
+    pub fn get_environment_instance_by_root(
+        &self,
+        canonical_root_path: &str,
+    ) -> Result<Option<EnvironmentInstanceRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let item = conn
+            .query_row(
+                "SELECT env_project_id, project_id, worktree_id, canonical_root_path,
+                        compose_project_name, lease_namespace, updated_at_ms
+                 FROM environment_instances
+                 WHERE canonical_root_path = ?1",
+                params![canonical_root_path],
+                map_env_instance_row,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    /// Remove an environment instance binding by `env_project_id`.
+    pub fn remove_environment_instance(&self, env_project_id: &str) -> Result<usize, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let changed = conn.execute(
+            "DELETE FROM environment_instances WHERE env_project_id = ?1",
+            params![env_project_id],
+        )?;
+        Ok(changed)
+    }
 }
 
-fn init_schema(conn: &Connection) -> Result<(), PmError> {
+fn configure_pragmas(conn: &Connection) -> Result<(), PmError> {
     conn.execute_batch(
         "
         PRAGMA journal_mode = WAL;
@@ -801,7 +1253,21 @@ fn init_schema(conn: &Connection) -> Result<(), PmError> {
         PRAGMA foreign_keys = ON;
         ",
     )?;
+    Ok(())
+}
 
+fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, PmError> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1",
+            params![table_name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn ensure_index_v3(conn: &Connection) -> Result<i32, PmError> {
     let mut version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
 
     if version < 1 {
@@ -915,9 +1381,507 @@ fn init_schema(conn: &Connection) -> Result<(), PmError> {
             )?;
         }
         conn.execute_batch("PRAGMA user_version = 3;")?;
+        version = 3;
     }
 
+    Ok(version)
+}
+
+fn create_atomic_pre_v4_backup(index_conn: &Connection, index_path: &Path) -> Result<(), PmError> {
+    let bak_path = index_path.with_file_name("index.sqlite.pre-v4.bak");
+    if bak_path.exists() {
+        return Ok(());
+    }
+    index_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    let tmp_path = index_path.with_file_name("index.sqlite.pre-v4.bak.tmp");
+    {
+        let mut src = File::open(index_path)?;
+        let mut dst = File::create(&tmp_path)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+        }
+        dst.sync_all()?;
+    }
+    fs::rename(&tmp_path, &bak_path)?;
     Ok(())
+}
+
+struct LegacyPortLeaseRow {
+    project_id: String,
+    service_id: String,
+    port: i64,
+    updated_at: String,
+}
+
+struct LegacyL3TicketRow {
+    ticket_id: String,
+    command_id: String,
+    project_scope: String,
+    params_sha256: String,
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+    consumed_at_ms: Option<i64>,
+}
+
+struct LegacyAuditRow {
+    id: i64,
+    timestamp_ms: i64,
+    caller_kind: String,
+    caller_id: String,
+    command_id: String,
+    permission_level: String,
+    project_scope: String,
+    ok: i32,
+    error_code: Option<String>,
+    detail_summary: String,
+    duration_ms: i64,
+}
+
+fn ensure_control_v4_tables(conn: &Connection) -> Result<(), PmError> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            checksum TEXT NOT NULL,
+            applied_at_ms INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS port_leases (
+            project_id TEXT NOT NULL,
+            service_id TEXT NOT NULL,
+            port INTEGER NOT NULL UNIQUE,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, service_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS l3_ui_tickets (
+            ticket_id TEXT PRIMARY KEY,
+            command_id TEXT NOT NULL,
+            project_scope TEXT NOT NULL,
+            params_sha256 TEXT NOT NULL,
+            issued_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            consumed_at_ms INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS l3_pending_requests (
+            request_id TEXT PRIMARY KEY,
+            command_id TEXT NOT NULL,
+            project_dir TEXT,
+            project_scope TEXT NOT NULL,
+            params_sha256 TEXT NOT NULL,
+            request_json TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+        );
+
+        CREATE TABLE IF NOT EXISTS command_audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp_ms INTEGER NOT NULL,
+            caller_kind TEXT NOT NULL,
+            caller_id TEXT NOT NULL,
+            command_id TEXT NOT NULL,
+            permission_level TEXT NOT NULL,
+            project_scope TEXT NOT NULL,
+            ok INTEGER NOT NULL,
+            error_code TEXT,
+            detail_summary TEXT NOT NULL,
+            duration_ms INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_cmd_audit_ts
+            ON command_audit_logs (timestamp_ms DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_cmd_audit_proj
+            ON command_audit_logs (project_scope, timestamp_ms DESC, id DESC);
+
+        CREATE TABLE IF NOT EXISTS operations (
+            operation_id TEXT PRIMARY KEY,
+            idempotency_key TEXT UNIQUE,
+            owner_instance_id TEXT NOT NULL,
+            caller_kind TEXT NOT NULL,
+            caller_id TEXT NOT NULL,
+            command_id TEXT NOT NULL,
+            project_id TEXT,
+            env_project_id TEXT,
+            resource_scope TEXT NOT NULL,
+            state TEXT NOT NULL,
+            result_json TEXT,
+            error_json TEXT,
+            created_at_ms INTEGER NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_operations_state
+            ON operations (state, updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_operations_proj
+            ON operations (project_id, created_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_operations_owner_state
+            ON operations (owner_instance_id, state);
+
+        CREATE TABLE IF NOT EXISTS executions (
+            execution_id TEXT PRIMARY KEY,
+            operation_id TEXT NOT NULL,
+            env_project_id TEXT NOT NULL,
+            command_label TEXT NOT NULL,
+            pid INTEGER,
+            compose_project_name TEXT,
+            state TEXT NOT NULL,
+            exit_code INTEGER,
+            started_at_ms INTEGER NOT NULL,
+            ended_at_ms INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_executions_op
+            ON executions (operation_id, started_at_ms ASC);
+        CREATE INDEX IF NOT EXISTS idx_executions_env
+            ON executions (env_project_id, started_at_ms DESC);
+
+        CREATE TABLE IF NOT EXISTS environment_instances (
+            env_project_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            worktree_id TEXT,
+            canonical_root_path TEXT NOT NULL UNIQUE,
+            compose_project_name TEXT NOT NULL,
+            lease_namespace TEXT NOT NULL,
+            updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_env_inst_project
+            ON environment_instances (project_id);
+
+        CREATE TABLE IF NOT EXISTS agent_runs (
+            run_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            card_id TEXT,
+            issue_id TEXT,
+            agent_id TEXT NOT NULL,
+            session_id TEXT,
+            worktree_path TEXT,
+            status TEXT NOT NULL,
+            command_count INTEGER NOT NULL DEFAULT 0,
+            started_at_ms INTEGER NOT NULL,
+            ended_at_ms INTEGER,
+            updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_agent_runs_proj
+            ON agent_runs (project_id, started_at_ms DESC);
+        ",
+    )?;
+    Ok(())
+}
+
+fn migrate_control_v4(
+    index_conn: &Connection,
+    control_conn: &mut Connection,
+    index_path: Option<&Path>,
+    index_ver: i32,
+) -> Result<(), PmError> {
+    control_conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            checksum TEXT NOT NULL,
+            applied_at_ms INTEGER NOT NULL
+        );
+        ",
+    )?;
+    let has_v4: bool = control_conn
+        .query_row(
+            "SELECT 1 FROM schema_migrations WHERE version = 4",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if has_v4 {
+        return Ok(());
+    }
+
+    if let Some(idx_p) = index_path
+        && idx_p.exists()
+        && index_ver <= 3
+    {
+        create_atomic_pre_v4_backup(index_conn, idx_p)?;
+    }
+
+    ensure_control_v4_tables(control_conn)?;
+
+    let mut legacy_leases = Vec::new();
+    if table_exists(index_conn, "port_leases")? {
+        let mut stmt =
+            index_conn.prepare("SELECT project_id, service_id, port, updated_at FROM port_leases")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(LegacyPortLeaseRow {
+                project_id: r.get(0)?,
+                service_id: r.get(1)?,
+                port: r.get(2)?,
+                updated_at: r.get(3)?,
+            })
+        })?;
+        for r in rows {
+            legacy_leases.push(r?);
+        }
+    }
+
+    let mut legacy_tickets = Vec::new();
+    if table_exists(index_conn, "l3_ui_tickets")? {
+        let mut stmt = index_conn.prepare(
+            "SELECT ticket_id, command_id, project_scope, params_sha256,
+                    issued_at_ms, expires_at_ms, consumed_at_ms
+             FROM l3_ui_tickets",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(LegacyL3TicketRow {
+                ticket_id: r.get(0)?,
+                command_id: r.get(1)?,
+                project_scope: r.get(2)?,
+                params_sha256: r.get(3)?,
+                issued_at_ms: r.get(4)?,
+                expires_at_ms: r.get(5)?,
+                consumed_at_ms: r.get(6)?,
+            })
+        })?;
+        for r in rows {
+            legacy_tickets.push(r?);
+        }
+    }
+
+    let mut legacy_pending = Vec::new();
+    if table_exists(index_conn, "l3_pending_requests")? {
+        let mut stmt = index_conn.prepare(
+            "SELECT request_id, command_id, project_dir, project_scope, params_sha256,
+                    request_json, created_at_ms, expires_at_ms, status
+             FROM l3_pending_requests",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(L3PendingRequest {
+                request_id: r.get(0)?,
+                command_id: r.get(1)?,
+                project_dir: r.get(2)?,
+                project_scope: r.get(3)?,
+                params_sha256: r.get(4)?,
+                request_json: r.get(5)?,
+                created_at_ms: r.get(6)?,
+                expires_at_ms: r.get(7)?,
+                status: r.get(8)?,
+            })
+        })?;
+        for r in rows {
+            legacy_pending.push(r?);
+        }
+    }
+
+    let mut legacy_audit = Vec::new();
+    if table_exists(index_conn, "command_audit_logs")? {
+        let mut stmt = index_conn.prepare(
+            "SELECT id, timestamp_ms, caller_kind, caller_id, command_id, permission_level,
+                    project_scope, ok, error_code, detail_summary, duration_ms
+             FROM command_audit_logs",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(LegacyAuditRow {
+                id: r.get(0)?,
+                timestamp_ms: r.get(1)?,
+                caller_kind: r.get(2)?,
+                caller_id: r.get(3)?,
+                command_id: r.get(4)?,
+                permission_level: r.get(5)?,
+                project_scope: r.get(6)?,
+                ok: r.get(7)?,
+                error_code: r.get(8)?,
+                detail_summary: r.get(9)?,
+                duration_ms: r.get(10)?,
+            })
+        })?;
+        for r in rows {
+            legacy_audit.push(r?);
+        }
+    }
+
+    let tx = control_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for row in legacy_leases {
+        tx.execute(
+            "INSERT OR IGNORE INTO port_leases (project_id, service_id, port, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![row.project_id, row.service_id, row.port, row.updated_at],
+        )?;
+    }
+    for row in legacy_tickets {
+        tx.execute(
+            "INSERT OR IGNORE INTO l3_ui_tickets (
+                ticket_id, command_id, project_scope, params_sha256,
+                issued_at_ms, expires_at_ms, consumed_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                row.ticket_id,
+                row.command_id,
+                row.project_scope,
+                row.params_sha256,
+                row.issued_at_ms,
+                row.expires_at_ms,
+                row.consumed_at_ms
+            ],
+        )?;
+    }
+    for row in legacy_pending {
+        tx.execute(
+            "INSERT OR IGNORE INTO l3_pending_requests (
+                request_id, command_id, project_dir, project_scope, params_sha256,
+                request_json, created_at_ms, expires_at_ms, status
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                row.request_id,
+                row.command_id,
+                row.project_dir,
+                row.project_scope,
+                row.params_sha256,
+                row.request_json,
+                row.created_at_ms,
+                row.expires_at_ms,
+                row.status
+            ],
+        )?;
+    }
+    for row in legacy_audit {
+        tx.execute(
+            "INSERT OR IGNORE INTO command_audit_logs (
+                id, timestamp_ms, caller_kind, caller_id, command_id, permission_level,
+                project_scope, ok, error_code, detail_summary, duration_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                row.id,
+                row.timestamp_ms,
+                row.caller_kind,
+                row.caller_id,
+                row.command_id,
+                row.permission_level,
+                row.project_scope,
+                row.ok,
+                row.error_code,
+                row.detail_summary,
+                row.duration_ms
+            ],
+        )?;
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, name, checksum, applied_at_ms)
+         VALUES (4, 'a03_control_split_v4', 'v4', ?1)",
+        params![now_ms],
+    )?;
+    tx.execute_batch("PRAGMA user_version = 4;")?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn finalize_index_v4(index_conn: &mut Connection) -> Result<(), PmError> {
+    let ver: i32 = index_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver >= 4 {
+        return Ok(());
+    }
+    let tx = index_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            checksum TEXT NOT NULL,
+            applied_at_ms INTEGER NOT NULL
+        );
+        DROP TABLE IF EXISTS port_leases;
+        DROP TABLE IF EXISTS l3_ui_tickets;
+        DROP TABLE IF EXISTS l3_pending_requests;
+        DROP TABLE IF EXISTS command_audit_logs;
+        ",
+    )?;
+    let now_ms = Utc::now().timestamp_millis();
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, name, checksum, applied_at_ms)
+         VALUES (4, 'a03_query_index_v4', 'v4', ?1)",
+        params![now_ms],
+    )?;
+    tx.execute_batch("PRAGMA user_version = 4;")?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn init_split_schemas(
+    index_conn: &mut Connection,
+    control_conn: &mut Connection,
+    index_path: Option<&Path>,
+) -> Result<(), PmError> {
+    configure_pragmas(index_conn)?;
+    configure_pragmas(control_conn)?;
+    let index_ver = ensure_index_v3(index_conn)?;
+    migrate_control_v4(index_conn, control_conn, index_path, index_ver)?;
+    finalize_index_v4(index_conn)?;
+    Ok(())
+}
+
+fn map_operation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRecord> {
+    let state_raw: String = row.get(9)?;
+    let result_raw: Option<String> = row.get(10)?;
+    let error_raw: Option<String> = row.get(11)?;
+    let result_json = result_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    let error = error_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<CommandError>(s).ok());
+    Ok(OperationRecord {
+        operation_id: row.get(0)?,
+        idempotency_key: row.get(1)?,
+        owner_instance_id: row.get(2)?,
+        caller_kind: row.get(3)?,
+        caller_id: row.get(4)?,
+        command_id: row.get(5)?,
+        project_id: row.get(6)?,
+        env_project_id: row.get(7)?,
+        resource_scope: row.get(8)?,
+        state: OperationState::parse_str(&state_raw),
+        result_json,
+        error,
+        created_at_ms: row.get(12)?,
+        updated_at_ms: row.get(13)?,
+    })
+}
+
+fn map_execution_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionRecord> {
+    let pid_i64: Option<i64> = row.get(4)?;
+    let state_raw: String = row.get(6)?;
+    Ok(ExecutionRecord {
+        execution_id: row.get(0)?,
+        operation_id: row.get(1)?,
+        env_project_id: row.get(2)?,
+        command_label: row.get(3)?,
+        pid: pid_i64.and_then(|p| u32::try_from(p).ok()),
+        compose_project_name: row.get(5)?,
+        state: OperationState::parse_str(&state_raw),
+        exit_code: row.get(7)?,
+        started_at_ms: row.get(8)?,
+        ended_at_ms: row.get(9)?,
+    })
+}
+
+fn map_env_instance_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EnvironmentInstanceRecord> {
+    Ok(EnvironmentInstanceRecord {
+        env_project_id: row.get(0)?,
+        project_id: row.get(1)?,
+        worktree_id: row.get(2)?,
+        canonical_root_path: row.get(3)?,
+        compose_project_name: row.get(4)?,
+        lease_namespace: row.get(5)?,
+        updated_at_ms: row.get(6)?,
+    })
 }
 
 fn map_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogEntry> {
@@ -1191,9 +2155,10 @@ mod tests {
             assert_eq!(v0, 0);
         }
 
-        // Opening via LocalIndex::open must cleanly run forward migrations 0 -> 1 -> 2 -> 3 preserving all rows
+        // Opening via LocalIndex::open must cleanly run forward migrations 0 -> 1 -> 2 -> 3 -> 4 preserving all rows
         let idx = LocalIndex::open(&db_path).unwrap();
-        assert_eq!(idx.schema_version().unwrap(), 3);
+        assert_eq!(idx.schema_version().unwrap(), 4);
+        assert_eq!(idx.control_schema_version().unwrap(), 4);
 
         let projects = idx.list_projects().unwrap();
         assert_eq!(projects.len(), 1);
@@ -1247,9 +2212,10 @@ mod tests {
         assert!(all[0].ok);
         assert_eq!(all[0].duration_ms, 125);
 
-        // Re-opening is idempotent at schema_version == 3
+        // Re-opening is idempotent at schema_version == 4
         let reopened = LocalIndex::open(&db_path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 3);
+        assert_eq!(reopened.schema_version().unwrap(), 4);
+        assert_eq!(reopened.control_schema_version().unwrap(), 4);
         assert_eq!(reopened.list_audit_logs(None, 10).unwrap().len(), 2);
     }
 
@@ -1322,7 +2288,8 @@ mod tests {
         }
 
         let idx = LocalIndex::open(&db_path).unwrap();
-        assert_eq!(idx.schema_version().unwrap(), 3);
+        assert_eq!(idx.schema_version().unwrap(), 4);
+        assert_eq!(idx.control_schema_version().unwrap(), 4);
         let logs = idx.list_audit_logs(Some("proj_v2"), 10).unwrap();
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].duration_ms, 0);
@@ -1343,5 +2310,385 @@ mod tests {
         let logs2 = idx.list_audit_logs(Some("proj_v2"), 10).unwrap();
         assert_eq!(logs2.len(), 2);
         assert_eq!(logs2[0].duration_ms, 77);
+    }
+
+    #[test]
+    fn a03_v3_to_v4_migration_splits_dbs_creates_backup_once_and_preserves_consumed_tickets() {
+        let g = Guard::new("a03-v3-v4");
+        let index_path = g.0.join("index.sqlite");
+        let control_path = g.0.join("control.sqlite");
+        let bak_path = g.0.join("index.sqlite.pre-v4.bak");
+
+        {
+            let conn = Connection::open(&index_path).unwrap();
+            configure_pragmas(&conn).unwrap();
+            assert_eq!(ensure_index_v3(&conn).unwrap(), 3);
+            conn.execute_batch(
+                "
+                INSERT INTO projects (project_id, slug, name, profile, mode, root_path, spec_frozen, created_at, updated_at)
+                VALUES ('proj_m', 'm', 'M', 'web', 'DEV_LOCAL', '/tmp/proj_m', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO port_leases (project_id, service_id, port, updated_at)
+                VALUES ('proj_m', 'api', 18456, '2026-01-01T00:00:00Z');
+                INSERT INTO l3_ui_tickets (ticket_id, command_id, project_scope, params_sha256, issued_at_ms, expires_at_ms, consumed_at_ms)
+                VALUES
+                    ('t_used', 'spec.freeze', 'proj_m', 'h1', 1000, 9999999999999, 1700000001234),
+                    ('t_open', 'secret.set', 'proj_m', 'h2', 1000, 9999999999999, NULL);
+                INSERT INTO l3_pending_requests (request_id, command_id, project_dir, project_scope, params_sha256, request_json, created_at_ms, expires_at_ms, status)
+                VALUES ('req_1', 'board.complete', '/tmp/proj_m', 'proj_m', 'h3', '{}', 1000, 9999999999999, 'pending');
+                INSERT INTO command_audit_logs (id, timestamp_ms, caller_kind, caller_id, command_id, permission_level, project_scope, ok, error_code, detail_summary, duration_ms)
+                VALUES (42, 1700000000500, 'human_ui', 'desktop-ui', 'spec.freeze', 'l3_human_only', 'proj_m', 1, NULL, 'frozen', 19);
+                ",
+            )
+            .unwrap();
+        }
+
+        let idx = LocalIndex::open(&index_path).unwrap();
+        assert_eq!(idx.index_schema_version().unwrap(), 4);
+        assert_eq!(idx.control_schema_version().unwrap(), 4);
+        assert!(control_path.is_file());
+        assert!(bak_path.is_file());
+        assert!(!g.0.join("index.sqlite.pre-v4.bak.tmp").exists());
+
+        // Legacy control tables must be dropped from index.sqlite
+        {
+            let raw_idx = Connection::open(&index_path).unwrap();
+            assert!(!table_exists(&raw_idx, "port_leases").unwrap());
+            assert!(!table_exists(&raw_idx, "l3_ui_tickets").unwrap());
+            assert!(!table_exists(&raw_idx, "l3_pending_requests").unwrap());
+            assert!(!table_exists(&raw_idx, "command_audit_logs").unwrap());
+            assert!(table_exists(&raw_idx, "projects").unwrap());
+            assert!(table_exists(&raw_idx, "assets_fts").unwrap());
+            assert!(table_exists(&raw_idx, "schema_migrations").unwrap());
+        }
+
+        // Control tables and schema_migrations exist in control.sqlite
+        {
+            let raw_ctrl = Connection::open(&control_path).unwrap();
+            for tbl in [
+                "schema_migrations",
+                "port_leases",
+                "l3_ui_tickets",
+                "l3_pending_requests",
+                "command_audit_logs",
+                "operations",
+                "executions",
+                "environment_instances",
+                "agent_runs",
+            ] {
+                assert!(table_exists(&raw_ctrl, tbl).unwrap(), "missing {tbl}");
+            }
+            let consumed_at: Option<i64> = raw_ctrl
+                .query_row(
+                    "SELECT consumed_at_ms FROM l3_ui_tickets WHERE ticket_id = 't_used'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(consumed_at, Some(1700000001234));
+        }
+
+        // Consumed ticket CANNOT be replayed; unconsumed ticket CAN be consumed once
+        assert!(!idx.consume_l3_ticket("t_used", "spec.freeze", "proj_m", "h1", 2000).unwrap());
+        assert!(idx.consume_l3_ticket("t_open", "secret.set", "proj_m", "h2", 2000).unwrap());
+        assert!(!idx.consume_l3_ticket("t_open", "secret.set", "proj_m", "h2", 2001).unwrap());
+
+        // Port lease, pending request, and audit log (preserving id=42) intact
+        assert_eq!(idx.find_port_lease("proj_m", "api").unwrap(), Some(18456));
+        assert_eq!(idx.list_pending_l3_requests(2000).unwrap().len(), 1);
+        let logs = idx.list_audit_logs(Some("proj_m"), 10).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].id, 42);
+        assert_eq!(logs[0].duration_ms, 19);
+
+        // Pre-v4 backup MUST NOT be overwritten on subsequent opens
+        fs::write(&bak_path, b"SENTINEL_BACKUP").unwrap();
+        let _reopened = LocalIndex::open(&index_path).unwrap();
+        assert_eq!(fs::read(&bak_path).unwrap(), b"SENTINEL_BACKUP");
+    }
+
+    #[test]
+    fn a03_crash_interrupted_migration_resumes_cleanly_without_overwriting_control_state() {
+        let g = Guard::new("a03-crash-resume");
+        let index_path = g.0.join("index.sqlite");
+        let control_path = g.0.join("control.sqlite");
+
+        {
+            let idx_conn = Connection::open(&index_path).unwrap();
+            let mut ctrl_conn = Connection::open(&control_path).unwrap();
+            configure_pragmas(&idx_conn).unwrap();
+            configure_pragmas(&ctrl_conn).unwrap();
+            let v = ensure_index_v3(&idx_conn).unwrap();
+            assert_eq!(v, 3);
+            idx_conn
+                .execute_batch(
+                    "
+                    INSERT INTO port_leases (project_id, service_id, port, updated_at)
+                    VALUES ('proj_c', 'web', 18222, '2026-01-01T00:00:00Z');
+                    INSERT INTO l3_ui_tickets (ticket_id, command_id, project_scope, params_sha256, issued_at_ms, expires_at_ms, consumed_at_ms)
+                    VALUES
+                        ('t_already', 'spec.freeze', 'proj_c', 'h1', 1000, 9999999999999, 1700000005000),
+                        ('t_after_commit', 'secret.set', 'proj_c', 'h2', 1000, 9999999999999, NULL);
+                    INSERT INTO command_audit_logs (id, timestamp_ms, caller_kind, caller_id, command_id, permission_level, project_scope, ok, error_code, detail_summary, duration_ms)
+                    VALUES (9, 1700000000900, 'local_cli', 'cli', 'spec.get', 'l0_read', 'proj_c', 1, NULL, 'ok', 3);
+                    ",
+                )
+                .unwrap();
+
+            // Phase 1+2 succeeds (control.sqlite commits v4), then simulate crash BEFORE finalize_index_v4!
+            migrate_control_v4(&idx_conn, &mut ctrl_conn, Some(&index_path), v).unwrap();
+
+            // Simulate post-migration control mutation before crash / before index drop
+            ctrl_conn
+                .execute(
+                    "UPDATE l3_ui_tickets SET consumed_at_ms = 1700000009999 WHERE ticket_id = 't_after_commit'",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // Verify index.sqlite is still at v3 with legacy tables before resume
+        {
+            let raw_idx = Connection::open(&index_path).unwrap();
+            let ver: i32 = raw_idx.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, 3);
+            assert!(table_exists(&raw_idx, "l3_ui_tickets").unwrap());
+        }
+
+        // Re-open MUST resume cleanly: finalize index.sqlite -> v4 without overwriting control.sqlite!
+        let resumed = LocalIndex::open(&index_path).unwrap();
+        assert_eq!(resumed.index_schema_version().unwrap(), 4);
+        assert_eq!(resumed.control_schema_version().unwrap(), 4);
+
+        {
+            let raw_idx = Connection::open(&index_path).unwrap();
+            assert!(!table_exists(&raw_idx, "l3_ui_tickets").unwrap());
+            assert!(!table_exists(&raw_idx, "port_leases").unwrap());
+        }
+
+        // Both tickets MUST remain unreplayable (t_after_commit was NOT reset to NULL from stale index.sqlite!)
+        assert!(!resumed.consume_l3_ticket("t_already", "spec.freeze", "proj_c", "h1", 2000).unwrap());
+        assert!(!resumed.consume_l3_ticket("t_after_commit", "secret.set", "proj_c", "h2", 2000).unwrap());
+        assert_eq!(resumed.find_port_lease("proj_c", "web").unwrap(), Some(18222));
+        let logs = resumed.list_audit_logs(Some("proj_c"), 10).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].id, 9);
+    }
+
+    #[test]
+    fn a03_reindex_and_upsert_preserve_leases_tickets_and_audit_logs() {
+        let g = Guard::new("a03-reindex-iso");
+        let proj_dir = g.0.join("proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let proj1 = WpmmccProject {
+            schema_version: "1.0".into(),
+            project_id: "proj_iso_1".into(),
+            slug: "iso".into(),
+            name: "Iso".into(),
+            profile: ProjectProfile::Web,
+            mode: ProjectMode::DevLocal,
+            governance_level: "standard".into(),
+            created_at: Utc::now().to_rfc3339(),
+            spec_frozen: false,
+        };
+        fs::write(
+            proj_dir.join("wpmmcc.json"),
+            serde_json::to_string_pretty(&proj1).unwrap(),
+        )
+        .unwrap();
+
+        let idx = LocalIndex::open(&g.0.join("index.sqlite")).unwrap();
+        let port = idx.allocate_port(&proj1.project_id, "api").unwrap();
+        idx.insert_l3_ticket("t_iso", "spec.freeze", &proj1.project_id, "hp", 1000, 9999999999999)
+            .unwrap();
+        assert!(idx.consume_l3_ticket("t_iso", "spec.freeze", &proj1.project_id, "hp", 1500).unwrap());
+        idx.record_audit_log(
+            "human_ui",
+            "ui",
+            "spec.freeze",
+            "l3_human_only",
+            &proj1.project_id,
+            true,
+            None,
+            "ok",
+            5,
+        )
+        .unwrap();
+
+        // Reindex same project -> control state preserved
+        idx.reindex_project_from_fs(&proj_dir).unwrap();
+        assert_eq!(idx.find_port_lease(&proj1.project_id, "api").unwrap(), Some(port));
+        assert!(!idx.consume_l3_ticket("t_iso", "spec.freeze", &proj1.project_id, "hp", 1600).unwrap());
+        assert_eq!(idx.list_audit_logs(Some(&proj1.project_id), 10).unwrap().len(), 1);
+
+        // Re-initialize same directory with a brand-new project_id and upsert/reindex -> old leases still preserved!
+        let proj2 = WpmmccProject {
+            project_id: "proj_iso_2".into(),
+            ..proj1.clone()
+        };
+        fs::write(
+            proj_dir.join("wpmmcc.json"),
+            serde_json::to_string_pretty(&proj2).unwrap(),
+        )
+        .unwrap();
+        idx.upsert_project(&proj2, &proj_dir).unwrap();
+        idx.reindex_project_from_fs(&proj_dir).unwrap();
+        assert_eq!(idx.find_port_lease(&proj1.project_id, "api").unwrap(), Some(port));
+        assert_eq!(idx.list_audit_logs(Some(&proj1.project_id), 10).unwrap().len(), 1);
+
+        // Removing project from query index MUST NOT touch control.sqlite
+        idx.remove_project(&proj2.project_id).unwrap();
+        assert!(idx.list_projects().unwrap().is_empty());
+        assert_eq!(idx.find_port_lease(&proj1.project_id, "api").unwrap(), Some(port));
+        assert_eq!(idx.list_audit_logs(Some(&proj1.project_id), 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a03_operations_executions_env_instances_crud_and_orphan_reconciliation() {
+        let idx = LocalIndex::open_in_memory().unwrap();
+        assert_eq!(idx.index_schema_version().unwrap(), 4);
+        assert_eq!(idx.control_schema_version().unwrap(), 4);
+
+        let op_old_run = OperationRecord {
+            operation_id: "op_1".into(),
+            idempotency_key: Some("idem_1".into()),
+            owner_instance_id: "owner_old".into(),
+            caller_kind: "local_cli".into(),
+            caller_id: "cli".into(),
+            command_id: "env.control".into(),
+            project_id: Some("proj_1".into()),
+            env_project_id: Some("proj_1::wt::TASK-1".into()),
+            resource_scope: "env".into(),
+            state: OperationState::Running,
+            result_json: None,
+            error: None,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+        };
+        let op_old_queued = OperationRecord {
+            operation_id: "op_2".into(),
+            idempotency_key: None,
+            owner_instance_id: "owner_old".into(),
+            caller_kind: "agent_mcp".into(),
+            caller_id: "mcp".into(),
+            command_id: "board.upsert".into(),
+            project_id: Some("proj_1".into()),
+            env_project_id: Some("proj_1".into()),
+            resource_scope: "board:TASK-1".into(),
+            state: OperationState::Queued,
+            result_json: None,
+            error: None,
+            created_at_ms: 1100,
+            updated_at_ms: 1100,
+        };
+        let op_new_run = OperationRecord {
+            operation_id: "op_3".into(),
+            idempotency_key: Some("idem_3".into()),
+            owner_instance_id: "owner_new".into(),
+            caller_kind: "human_ui".into(),
+            caller_id: "ui".into(),
+            command_id: "test.run".into(),
+            project_id: Some("proj_1".into()),
+            env_project_id: Some("proj_1".into()),
+            resource_scope: "env".into(),
+            state: OperationState::Running,
+            result_json: None,
+            error: None,
+            created_at_ms: 1200,
+            updated_at_ms: 1200,
+        };
+
+        idx.insert_operation(&op_old_run).unwrap();
+        idx.insert_operation(&op_old_queued).unwrap();
+        idx.insert_operation(&op_new_run).unwrap();
+
+        assert_eq!(idx.get_operation("op_1").unwrap().as_ref(), Some(&op_old_run));
+        assert_eq!(
+            idx.get_operation_by_idempotency_key("idem_1").unwrap().as_ref(),
+            Some(&op_old_run)
+        );
+        assert_eq!(idx.list_operations(Some("proj_1"), 10).unwrap().len(), 3);
+        assert_eq!(idx.list_active_operations().unwrap().len(), 3);
+
+        let exec_1 = ExecutionRecord {
+            execution_id: "exec_1".into(),
+            operation_id: "op_1".into(),
+            env_project_id: "proj_1::wt::TASK-1".into(),
+            command_label: "up:web".into(),
+            pid: Some(43210),
+            compose_project_name: Some("wpmmcc-proj1-task1".into()),
+            state: OperationState::Running,
+            exit_code: None,
+            started_at_ms: 1050,
+            ended_at_ms: None,
+        };
+        idx.insert_execution(&exec_1).unwrap();
+        assert!(idx.update_execution("exec_1", OperationState::Running, Some(43211), None, None, None).unwrap());
+        let execs = idx.list_executions_for_operation("op_1").unwrap();
+        assert_eq!(execs.len(), 1);
+        assert_eq!(execs[0].pid, Some(43211));
+
+        // Reconcile orphaned operations belonging to prior owners
+        let reconciled = idx.reconcile_orphaned_operations("owner_new", 2000).unwrap();
+        assert_eq!(reconciled.len(), 2);
+        assert!(reconciled.contains(&"op_1".to_string()));
+        assert!(reconciled.contains(&"op_2".to_string()));
+
+        assert_eq!(idx.get_operation("op_1").unwrap().unwrap().state, OperationState::Unknown);
+        assert_eq!(idx.get_operation("op_2").unwrap().unwrap().state, OperationState::Unknown);
+        assert_eq!(idx.get_operation("op_3").unwrap().unwrap().state, OperationState::Running);
+
+        let exec_after = idx.list_executions_for_operation("op_1").unwrap();
+        assert_eq!(exec_after[0].state, OperationState::Unknown);
+        assert_eq!(exec_after[0].ended_at_ms, Some(2000));
+
+        // Update op_3 -> Succeeded
+        assert!(
+            idx.update_operation_state(
+                "op_3",
+                OperationState::Succeeded,
+                Some(&serde_json::json!({"ok": true})),
+                None,
+                2500
+            )
+            .unwrap()
+        );
+        let op3_after = idx.get_operation("op_3").unwrap().unwrap();
+        assert_eq!(op3_after.state, OperationState::Succeeded);
+        assert_eq!(op3_after.result_json, Some(serde_json::json!({"ok": true})));
+        assert!(idx.list_active_operations().unwrap().is_empty());
+
+        // Environment instances CRUD + same canonical_root_path replacement
+        let inst1 = EnvironmentInstanceRecord {
+            env_project_id: "proj_1::wt::TASK-1".into(),
+            project_id: "proj_1".into(),
+            worktree_id: Some("TASK-1".into()),
+            canonical_root_path: "/tmp/wt/task-1".into(),
+            compose_project_name: "wpmmcc-proj1-task1".into(),
+            lease_namespace: "proj_1::wt::TASK-1".into(),
+            updated_at_ms: 3000,
+        };
+        idx.upsert_environment_instance(&inst1).unwrap();
+        assert_eq!(
+            idx.get_environment_instance("proj_1::wt::TASK-1").unwrap().as_ref(),
+            Some(&inst1)
+        );
+        assert_eq!(
+            idx.get_environment_instance_by_root("/tmp/wt/task-1").unwrap().as_ref(),
+            Some(&inst1)
+        );
+
+        let inst2 = EnvironmentInstanceRecord {
+            env_project_id: "proj_1_reinit::wt::TASK-1".into(),
+            project_id: "proj_1_reinit".into(),
+            ..inst1.clone()
+        };
+        idx.upsert_environment_instance(&inst2).unwrap();
+        assert_eq!(idx.get_environment_instance("proj_1::wt::TASK-1").unwrap(), None);
+        assert_eq!(
+            idx.get_environment_instance_by_root("/tmp/wt/task-1").unwrap().as_ref(),
+            Some(&inst2)
+        );
+        assert_eq!(idx.remove_environment_instance("proj_1_reinit::wt::TASK-1").unwrap(), 1);
+        assert_eq!(idx.get_environment_instance_by_root("/tmp/wt/task-1").unwrap(), None);
     }
 }

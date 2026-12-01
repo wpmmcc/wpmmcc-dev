@@ -22,6 +22,9 @@ import type { HardwareReport_Serialize, ProfileRuntimeInfo } from "./bindings";
 import { useI18n } from "./i18n";
 import {
   dispatch,
+  extractErrorCode,
+  formatBusEventDetail,
+  getOwnerHandshake,
   getProfileInfo,
   pickDirectory,
   runHardwareDoctor,
@@ -59,6 +62,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<SearchHitDto[] | null>(null);
   const [lastBusEvent, setLastBusEvent] = useState<string | null>(null);
+  const [ownerError, setOwnerError] = useState<string | null>(null);
   const [diagMessage, setDiagMessage] = useState<string | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
   const [reindexing, setReindexing] = useState(false);
@@ -93,9 +97,30 @@ export default function App() {
   const loadDiagnostics = async () => {
     setLoading(true);
     try {
-      const [pInfo, hw] = await Promise.all([getProfileInfo(), runHardwareDoctor(), loadProjects()]);
-      setProfileInfo(pInfo);
-      if (hw) setHwReport(hw);
+      const [pInfoRes, hwRes, handshakeRes] = await Promise.allSettled([
+        getProfileInfo(),
+        runHardwareDoctor(),
+        getOwnerHandshake(),
+        loadProjects(),
+      ]);
+      if (pInfoRes.status === "fulfilled") {
+        setProfileInfo(pInfoRes.value);
+      }
+      if (hwRes.status === "fulfilled" && hwRes.value) {
+        setHwReport(hwRes.value);
+      }
+      if (handshakeRes.status === "fulfilled") {
+        setOwnerError(null);
+      } else {
+        const err = handshakeRes.reason;
+        const code = extractErrorCode(err);
+        const msg = err instanceof Error ? err.message : String(err ?? "");
+        if (code === "OWNER_UNAVAILABLE" || code === "UNSUPPORTED_PROTOCOL_VERSION") {
+          setOwnerError(`${t("ownerErrorBannerPrefix")} (${code}): ${msg}`);
+        } else {
+          setOwnerError(`${t("ownerErrorBannerPrefix")}: ${msg}`);
+        }
+      }
     } finally {
       setLoading(false);
     }
@@ -107,8 +132,9 @@ export default function App() {
     let unlistenDeep: (() => void) | undefined;
 
     void subscribeBusEvents((evt) => {
-      setLastBusEvent(`${evt.event}: ${evt.detail}`);
-      if (evt.event === "bus.resync_required") {
+      const detailText = formatBusEventDetail(evt.detail);
+      setLastBusEvent(detailText ? `${evt.event}: ${detailText}` : evt.event);
+      if (evt.resync_required || evt.event === "bus.resync_required") {
         void loadProjects();
         setRefreshToken((n) => n + 1);
         return;
@@ -423,6 +449,15 @@ export default function App() {
             {t("refreshDoctor")}
           </button>
         </header>
+
+        {ownerError && (
+          <div
+            data-testid="owner-error-banner"
+            className="border-b border-rose-200 bg-rose-50 px-6 py-2 text-xs text-rose-800"
+          >
+            {ownerError}
+          </div>
+        )}
 
         {searchHits && (
           <div className="border-b border-slate-200 bg-amber-50/70 px-6 py-2.5 text-xs">

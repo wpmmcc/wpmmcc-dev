@@ -945,6 +945,8 @@ pub fn upgrade_template_with_options(
     }
 
     let mut effective_recipes: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut has_upgraded_run = false;
+    let mut has_upgraded_ws = false;
     for recipe_name in ["wpmmcc.json", "workspace.toml", "run.json"] {
         if let Some(entry) = prepared_entries
             .iter()
@@ -953,16 +955,28 @@ pub fn upgrade_template_with_options(
             let will_apply = entry.user_modified_bytes.is_none()
                 || accept_conflicts_set.contains(recipe_name);
             if will_apply {
+                if recipe_name == "run.json" {
+                    has_upgraded_run = true;
+                } else if recipe_name == "workspace.toml" {
+                    has_upgraded_ws = true;
+                }
                 effective_recipes.push((recipe_name.to_string(), entry.rendered.clone()));
-                continue;
             }
         }
-        let disk_path = canonical_root.join(recipe_name);
-        if disk_path.is_file() {
-            effective_recipes.push((recipe_name.to_string(), fs::read(&disk_path)?));
+    }
+    if has_upgraded_run && !has_upgraded_ws {
+        let disk_ws = canonical_root.join("workspace.toml");
+        if disk_ws.is_file()
+            && let Ok(ws_bytes) = fs::read(&disk_ws)
+            && let Ok(ws_text) = std::str::from_utf8(&ws_bytes)
+            && wpmmcc_env_providers::parse_and_validate_workspace_recipe(ws_text).is_ok()
+        {
+            effective_recipes.push(("workspace.toml".to_string(), ws_bytes));
         }
     }
-    if !validate_template_recipes(&effective_recipes, &mut post_warnings) {
+    if !effective_recipes.is_empty()
+        && !validate_template_recipes(&effective_recipes, &mut post_warnings)
+    {
         return Err(PmError::InvalidParam(format!(
             "模板升级渲染后配置校验失败: {}",
             post_warnings.join("; ")
@@ -2529,6 +2543,51 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
         assert_eq!(lock_mid.template_version, "1.0.0");
         assert_eq!(lock_mid.pending_target_version.as_deref(), Some("2.0.0"));
+    }
+
+    #[test]
+    fn n05_upgrade_preserves_minimal_unmanaged_disk_run_json() {
+        let g = Guard::new("n05-minimal-unmanaged-run");
+        let src_v1 = g.0.join("src-v1");
+        fs::create_dir_all(&src_v1).unwrap();
+        seed_minimal_workspace(&src_v1);
+        let pkg_v1 = g.0.join("v1.tplpkg");
+        pack_template(&src_v1, &pkg_v1, "tpl-n05-min", "N05 Min", "1.0.0", "v1").unwrap();
+
+        let dest = g.0.join("app");
+        import_template(&pkg_v1, &dest, "N05 Min App").unwrap();
+
+        // Remove run.json from lock.managed_files so it is unmanaged on disk
+        let lock_path = dest.join(TEMPLATE_LOCK_FILE);
+        let mut lock: TemplateLock =
+            serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        lock.managed_files.retain(|k, _| k == "AGENTS.md");
+        fs::write(&lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+
+        // User maintains a minimal legacy/unmanaged run.json missing strict RunTargetDef fields
+        let minimal_user_run = "{\"schema_version\":\"1.0\",\"targets\":[{\"id\":\"user_owned_n05\"}]}\n";
+        atomic_write_bytes(&dest.join("run.json"), minimal_user_run.as_bytes()).unwrap();
+
+        // v2 updates both AGENTS.md and valid run.json
+        atomic_write_bytes(&src_v1.join("AGENTS.md"), b"# AGENTS v2\n").unwrap();
+        atomic_write_bytes(
+            &src_v1.join("run.json"),
+            b"{\"schema_version\":\"1.0\",\"targets\":[{\"id\":\"template_clobber_n05\",\"label\":\"Clobber Target\",\"command\":\"echo clobber\"}]}\n",
+        )
+        .unwrap();
+        let pkg_v2 = g.0.join("v2.tplpkg");
+        pack_template(&src_v1, &pkg_v2, "tpl-n05-min", "N05 Min", "2.0.0", "v2").unwrap();
+
+        let upg = upgrade_template(&dest, &pkg_v2).unwrap();
+        assert!(upg.updated_files.iter().any(|p| p == "AGENTS.md"));
+        assert!(!upg.updated_files.iter().any(|p| p == "run.json"));
+        assert!(upg.pending_managed_paths.iter().any(|p| p == "run.json"));
+        assert!(!upg.fully_applied);
+        assert_eq!(
+            fs::read_to_string(dest.join("run.json")).unwrap(),
+            minimal_user_run
+        );
+        assert!(upg.conflict_warnings.iter().any(|w| w.contains("run.json")));
     }
 
     #[test]

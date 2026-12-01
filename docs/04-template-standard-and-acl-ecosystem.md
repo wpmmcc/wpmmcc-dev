@@ -26,7 +26,7 @@ my-template.tplpkg/
 ├── testing/               # ⑤ 领域验收契约
 │   ├── run.json.tmpl      #    可视化表单测试目标定义
 │   └── smoke.checks.json  #    自动软冒烟检查列表
-├── delivery/              # ⑥ 标准化生产交付配置模板 (Compose / DEPLOY.md / 面板配方)
+├── delivery/              # ⑥ 标准化离线交付配置模板 (Compose / DEPLOY.md 模板)
 └── scaffold/              # ⑦ 纯净业务骨架源码 (借鉴 Copier _subdirectory 与元文件物理隔离)
 ```
 
@@ -84,7 +84,7 @@ my-template.tplpkg/
 
 | 项目类型 (`profile`) | 环境配方 (`workspace.toml`) | 领域宪法核心规范 (`constitution.md`) | 验收与冒烟契约 (`testing/`) | 同步忽略清单 (`.syncignore`) | 标准交付导出 (`delivery/`) |
 |---|---|---|---|---|---|
-| **`web`** (Web 全栈/CMS) | `Mise/Podman` + DB/Redis + `Caddy(HTTPS)` | 禁止硬编码 `localhost`；必须提供 `/health`；密钥走 `.env` | Axum 反代预览 + HTTP 200 & 无 Console Error | `node_modules/`, `vendor/`, `.next/`, DB 卷 | `Dockerfile` + `compose.prod.yml` + 1Panel/Coolify 配方 + `DEPLOY.md` |
+| **`web`** (Web 全栈/CMS) | `Mise/Podman` + DB/Redis + `Caddy(HTTPS)` | 禁止硬编码 `localhost`；必须提供 `/health`；密钥走 `.env` | Axum 反代预览 + HTTP 200 & 无 Console Error | `node_modules/`, `vendor/`, `.next/`, DB 卷 | `Dockerfile` + `compose.prod.yml` + `DEPLOY.md` (含 Linux Compose / 1Panel / 宝塔 / Coolify 离线导入指引) |
 | **`script`** (后端脚本/自动化) | `uv`/`Mise` 或隔离 `Podman` | 每写新脚本须同步维护 `run.json`；严禁写死宿主机绝对路径 | `run.json` 表单跑测 + `--self-check` 退出码 0 | `.venv/`, `__pycache__/`, 大型输出数据 | 可移植运行包 / `cron` / `systemd` / 容器定时任务 |
 | **`ai-llm`** (AI/LLM 应用) | `uv`/`Pixi` + `Ollama` + 向量库容器 | 声明最低内存/显存；评测集与提示词解耦；严禁日志打印 Key | 批量评测样本表单 + 模型延迟与连通探针 | `*.gguf`, `*.safetensors`, `.pixi/`, 模型缓存 | API 编排包 + `models.lock` + 硬件需求卡 |
 | **`app`** *(二期)* (桌面/移动 App) | `Mise` + `FVM` / Tauri / Android SDK | 明确目标平台 ABI；跨端路径与权限声明规范 | 一键构建唤起模拟器/客户端 + 崩溃日志采集 | `target/`, `build/`, `.gradle/`, `Pods/` | 多端安装包构建流水线 + GitHub/Gitee Releases 配置 |

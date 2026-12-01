@@ -1355,6 +1355,7 @@ class BeginnerWorkflowE2ERunner:
             {
                 "card_id": "TASK-P1",
                 "summary_plain": "Agent resubmitted after minor tweak",
+                "expected_revision": int(chk_step1["data"]["revision"]),
                 "checklist": [
                     {"step": 1, "action": "Open page", "expected": "Works", "passed": False},
                     {"step": 2, "action": "Verify footer", "expected": "Footer renders", "passed": False},
@@ -1373,6 +1374,7 @@ class BeginnerWorkflowE2ERunner:
             {
                 "card_id": "TASK-P1",
                 "summary_plain": "Agent resubmitted with empty checklist",
+                "expected_revision": int(resub_same["data"]["revision"]),
                 "checklist": [],
             },
         )
@@ -1487,8 +1489,8 @@ class BeginnerWorkflowE2ERunner:
         )
         assert_true(
             comp_stale.get("ok") is False
-            and (comp_stale.get("error") or {}).get("code") == "INVALID_PARAMS",
-            f"N-20 board_complete with stale expected_revision=1 (current={p5_rev}) MUST fail with INVALID_PARAMS: {comp_stale}",
+            and (comp_stale.get("error") or {}).get("code") == "VERSION_CONFLICT",
+            f"N-20 board_complete with stale expected_revision=1 (current={p5_rev}) MUST fail with VERSION_CONFLICT: {comp_stale}",
         )
         comp_force = self.bridge.dispatch(
             proj_dir,
@@ -1504,7 +1506,7 @@ class BeginnerWorkflowE2ERunner:
             f"P5 board_complete(force=True, expected_revision={p5_rev}) expected done + BOARD_COMPLETE_FORCED warning: {comp_force}",
         )
         self.mark_pass("P5", "board_complete blocked unchecked step without force, succeeded with force=true + BOARD_COMPLETE_FORCED warning")
-        self.mark_pass("N-20", f"board_complete rejected stale expected_revision=1 (INVALID_PARAMS) and succeeded with exact revision={p5_rev}")
+        self.mark_pass("N-20", f"board_complete rejected stale expected_revision=1 (VERSION_CONFLICT) and succeeded with exact revision={p5_rev}")
 
         # P6: Human freezes spec -> Agent manage_spec(propose) blocked -> Human spec_propose updates both baseline.json & wpmmcc.json
         prop_pre = agent_a.call_tool(
@@ -1638,13 +1640,13 @@ class BeginnerWorkflowE2ERunner:
             },
         )
         assert_true(
-            up_stale.get("ok") is False and (up_stale.get("error") or {}).get("code") == "INVALID_PARAMS",
-            f"P9 stale expected_revision=1 MUST be rejected: {up_stale}",
+            up_stale.get("ok") is False and (up_stale.get("error") or {}).get("code") == "VERSION_CONFLICT",
+            f"P9 stale expected_revision=1 MUST be rejected with VERSION_CONFLICT: {up_stale}",
         )
         self.mark_pass("P9", "board_upsert incremented revision (1 -> 2) and rejected stale expected_revision=1")
 
         # N-02: Missing expected_revision on existing TASK-P9 MUST fail for BOTH Agent B and Agent A;
-        # matching revision from wrong session Agent B within active lease MUST fail with AUTH_SCOPE_VIOLATION!
+        # matching revision from wrong session Agent B within active lease MUST fail with LEASE_CONFLICT!
         for label_n02, client_n02 in (("Agent B", agent_b), ("Agent A", agent_a)):
             up_norev = client_n02.call_tool(
                 "update_board_card",
@@ -1657,8 +1659,8 @@ class BeginnerWorkflowE2ERunner:
             )
             assert_true(
                 up_norev.get("ok") is False
-                and (up_norev.get("error") or {}).get("code") == "INVALID_PARAMS",
-                f"N-02 {label_n02} update_board_card without expected_revision MUST fail with INVALID_PARAMS: {up_norev}",
+                and (up_norev.get("error") or {}).get("code") == "VERSION_CONFLICT",
+                f"N-02 {label_n02} update_board_card without expected_revision MUST fail with VERSION_CONFLICT: {up_norev}",
             )
         up_cross_sess = agent_b.call_tool(
             "update_board_card",
@@ -1672,8 +1674,8 @@ class BeginnerWorkflowE2ERunner:
         )
         assert_true(
             up_cross_sess.get("ok") is False
-            and (up_cross_sess.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
-            f"N-02 Agent B update_board_card with matching expected_revision=2 MUST fail with AUTH_SCOPE_VIOLATION: {up_cross_sess}",
+            and (up_cross_sess.get("error") or {}).get("code") == "LEASE_CONFLICT",
+            f"N-02 Agent B update_board_card with matching expected_revision=2 MUST fail with LEASE_CONFLICT: {up_cross_sess}",
         )
 
         # N-21: update_board_card(column="done") returns accurate human-acceptance message (not generic MCP exposure error)
@@ -1709,8 +1711,8 @@ class BeginnerWorkflowE2ERunner:
 
         claim_b = agent_b.call_tool("manage_issues", {"action": "claim", "issue_id": iss_f1})
         assert_true(
-            claim_b.get("ok") is False and (claim_b.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
-            f"F1/F3 Agent B claim MUST be blocked with AUTH_SCOPE_VIOLATION: {claim_b}",
+            claim_b.get("ok") is False and (claim_b.get("error") or {}).get("code") == "LEASE_CONFLICT",
+            f"F1/F3 Agent B claim MUST be blocked with LEASE_CONFLICT: {claim_b}",
         )
         claim_b_spoof = agent_b.call_tool(
             "manage_issues",
@@ -1718,8 +1720,8 @@ class BeginnerWorkflowE2ERunner:
         )
         assert_true(
             claim_b_spoof.get("ok") is False
-            and (claim_b_spoof.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
-            f"N-01 Agent B spoofed claim (agent_id={sess_a}) MUST fail with AUTH_SCOPE_VIOLATION: {claim_b_spoof}",
+            and (claim_b_spoof.get("error") or {}).get("code") == "LEASE_CONFLICT",
+            f"N-01 Agent B spoofed claim (agent_id={sess_a}) MUST fail with LEASE_CONFLICT: {claim_b_spoof}",
         )
 
         resolve_b = agent_b.call_tool(
@@ -1728,8 +1730,8 @@ class BeginnerWorkflowE2ERunner:
         )
         assert_true(
             resolve_b.get("ok") is False
-            and (resolve_b.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
-            f"F1/F3 Agent B resolve MUST be blocked with AUTH_SCOPE_VIOLATION: {resolve_b}",
+            and (resolve_b.get("error") or {}).get("code") == "LEASE_CONFLICT",
+            f"F1/F3 Agent B resolve MUST be blocked with LEASE_CONFLICT: {resolve_b}",
         )
         resolve_b_spoof = agent_b.call_tool(
             "manage_issues",
@@ -1742,8 +1744,8 @@ class BeginnerWorkflowE2ERunner:
         )
         assert_true(
             resolve_b_spoof.get("ok") is False
-            and (resolve_b_spoof.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
-            f"N-01 Agent B spoofed resolve (agent_id={sess_a}) MUST fail with AUTH_SCOPE_VIOLATION: {resolve_b_spoof}",
+            and (resolve_b_spoof.get("error") or {}).get("code") == "LEASE_CONFLICT",
+            f"N-01 Agent B spoofed resolve (agent_id={sess_a}) MUST fail with LEASE_CONFLICT: {resolve_b_spoof}",
         )
 
         resolve_a = agent_a.call_tool(
@@ -1769,14 +1771,14 @@ class BeginnerWorkflowE2ERunner:
             c_retest = agent_b.call_tool("manage_issues", c_args)
             assert_true(
                 c_retest.get("ok") is False
-                and (c_retest.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
-                f"N-01 Agent B claim on ready_for_retest (agent_id={spoof_val!r}) MUST fail with AUTH_SCOPE_VIOLATION: {c_retest}",
+                and (c_retest.get("error") or {}).get("code") == "LEASE_CONFLICT",
+                f"N-01 Agent B claim on ready_for_retest (agent_id={spoof_val!r}) MUST fail with LEASE_CONFLICT: {c_retest}",
             )
             r_retest = agent_b.call_tool("manage_issues", r_args)
             assert_true(
                 r_retest.get("ok") is False
-                and (r_retest.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
-                f"N-01 Agent B resolve on ready_for_retest (agent_id={spoof_val!r}) MUST fail with AUTH_SCOPE_VIOLATION: {r_retest}",
+                and (r_retest.get("error") or {}).get("code") == "LEASE_CONFLICT",
+                f"N-01 Agent B resolve on ready_for_retest (agent_id={spoof_val!r}) MUST fail with LEASE_CONFLICT: {r_retest}",
             )
 
         aud_env = self.bridge.dispatch(proj_dir, {"command": "audit_log_list", "params": {"limit": 100}})
@@ -1790,7 +1792,7 @@ class BeginnerWorkflowE2ERunner:
             len(mcp_callers) >= 2 and f"{sess_a}@{project_id}" in mcp_callers,
             f"F3 audit log MUST record distinct caller_ids including `{sess_a}@{project_id}`, got: {mcp_callers}",
         )
-        self.mark_pass("F1+F3", f"Dual-MCP implicit session_ids blocked cross-session claim/resolve (AUTH_SCOPE_VIOLATION) & audited distinct callers ({len(mcp_callers)})")
+        self.mark_pass("F1+F3", f"Dual-MCP implicit session_ids blocked cross-session claim/resolve (LEASE_CONFLICT) & audited distinct callers ({len(mcp_callers)})")
         self.mark_pass("N-01", "Blocked agent_id spoofing on claim/resolve & enforced ReadyForRetest lock against cross-session claim/resolve")
 
         # F2: issue_verify(approved=true) on brand-new Open issue BLOCKED; approving ReadyForRetest -> Closed; resolve on Closed BLOCKED!
@@ -2022,7 +2024,7 @@ class BeginnerWorkflowE2ERunner:
             bad_env = agent_a.call_tool(tool_name, bad_args)
             assert_true(
                 bad_env.get("ok") is False
-                and bad_env.get("protocol_version") == "1.0"
+                and bad_env.get("protocol_version") == "2.0"
                 and isinstance(bad_env.get("error"), dict)
                 and bad_env["error"].get("code") == "INVALID_PARAMS"
                 and isinstance(bad_env.get("meta"), dict),
@@ -2079,7 +2081,7 @@ class BeginnerWorkflowE2ERunner:
             },
         )
         assert_true(
-            r411_blk.get("ok") is False and (r411_blk.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
+            r411_blk.get("ok") is False and (r411_blk.get("error") or {}).get("code") == "LEASE_CONFLICT",
             f"R4-11 agent_b should be blocked while lease active: {r411_blk}",
         )
 

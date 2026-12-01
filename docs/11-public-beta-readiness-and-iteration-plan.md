@@ -69,7 +69,7 @@
 | **本地环境**<br>Mise / ServBay / Podman Desktop | 多服务启停可视化、实时日志与虚拟机引导 | 不造新包管理器，专注 `workspace.toml` 统一编排与硬件小白引导 | 容器 `Prepare/Up/Down/Logs` 面板、`.zip` 解压与 6 类配方差异化 |
 | **AI 规范台**<br>Kiro / Cursor / OpenSpec | Spec→Tasks 可视化交互与上下文聚焦 | 不抢 Agent 饭碗，守住中立规则底座 + 10 个 L0–L2 MCP 安全防火墙 | 可视 `Spec/Brief` 面板、白话决策收件箱、`SKILL.md` 自动部署 |
 | **P2P 协同**<br>Tailscale / Syncthing / Linear | 零配置跨网打洞与丝滑验收流 | 免费端永久免登录 + 本地文件即真相 + E2EE P2P，$15/年不靠存储加价 | 桌面端一键云端项目配对与真实跨网 UDP/Relay 同步闭环 |
-| **交付运维**<br>1Panel / Coolify / Dokploy | 生产部署一键化与监控运维 | 严守本地开发与交付边界，仅做 5 项体检打包与 Webhook 外部触发 | 统一 L3 二次确认弹窗 + 一键导出给外部面板的清晰指引 |
+| **交付运维**<br>1Panel / Coolify / Dokploy | 生产部署一键化与监控运维 | 严守本地开发与交付边界，仅做 5 项体检与纯离线交付打包（零服务器连接、零 Webhook 触发） | 统一 L3 二次确认弹窗 + 一键导出与多平台 `DEPLOY.md` 离线导入清晰指引 |
 
 ---
 

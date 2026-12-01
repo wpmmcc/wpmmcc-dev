@@ -622,10 +622,8 @@ class SixPlatformRunner:
                         {
                             "id": "spaced_task",
                             "label": "Spaced Path Native Task",
-                            "kind": "test",
                             "command": run_cmd,
                             "cwd": ".",
-                            "timeout_secs": 30,
                         }
                     ],
                 },
@@ -635,13 +633,14 @@ class SixPlatformRunner:
             encoding="utf-8",
         )
         rc_t, env_t, _ = self.run_cli(["test", "run", "--target", "spaced_task"], project_dir=spaced_proj)
+        data_t = env_t.get("data") or {}
         out_str = str(
-            env_t.get("data", {}).get("stdout_excerpt")
-            or env_t.get("data", {}).get("stdout")
+            data_t.get("stdout_excerpt")
+            or data_t.get("stdout")
             or ""
         )
         assert_true(
-            rc_t == 0 and env_t.get("ok") is True and env_t["data"].get("exit_code") == 0 and "SPACED_PATH_EXEC_OK" in out_str,
+            rc_t == 0 and env_t.get("ok") is True and data_t.get("exit_code") == 0 and "SPACED_PATH_EXEC_OK" in out_str,
             f"PLAT-02 spaced path execution failed: rc={rc_t} env={env_t}",
         )
         self.mark_pass("PLAT-02", f"Executed native script inside spaced path `{spaced_proj}` (SPACED_PATH_EXEC_OK)")

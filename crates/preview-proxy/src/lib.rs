@@ -781,6 +781,31 @@ pub async fn execute_run_target_in_context_with_timeout(
     env_ctx: Option<&wpmmcc_env_providers::EnvContext>,
     timeout_dur: Duration,
 ) -> Result<RunExecutionResult, String> {
+    execute_run_target_in_context_with_timeout_and_cancel(
+        project_root,
+        target_id,
+        inputs,
+        scoped_env,
+        env_ctx,
+        timeout_dur,
+        None,
+    )
+    .await
+}
+
+/// Safely execute a `run.json` target with service-binding, container exec, timeout, and cancellation.
+pub async fn execute_run_target_in_context_with_timeout_and_cancel(
+    project_root: &Path,
+    target_id: &str,
+    inputs: &BTreeMap<String, String>,
+    scoped_env: &BTreeMap<String, String>,
+    env_ctx: Option<&wpmmcc_env_providers::EnvContext>,
+    timeout_dur: Duration,
+    cancel_rx: Option<watch::Receiver<bool>>,
+) -> Result<RunExecutionResult, String> {
+    if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err("操作已取消 (cancelled)".to_string());
+    }
     let targets = load_run_targets(project_root)?;
     let target = targets
         .into_iter()
@@ -907,13 +932,14 @@ pub async fn execute_run_target_in_context_with_timeout(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             });
-        let exec_res = wpmmcc_env_providers::exec_compose_service_with_options(
+        let exec_res = wpmmcc_env_providers::exec_compose_service_with_options_and_cancel(
             &effective_ctx,
             svc,
             &cmd_str,
             container_workdir,
             &extra_env,
             timeout_dur,
+            cancel_rx.clone(),
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -1068,20 +1094,27 @@ pub async fn execute_run_target_in_context_with_timeout(
         }
     });
 
-    let status = match tokio::time::timeout(timeout_dur, child.wait()).await {
-        Ok(res) => res.map_err(|e| format!("等待脚本进程失败: {e}"))?,
-        Err(_) => {
-            if let Some(pid) = child_pid {
-                wpmmcc_env_providers::process_mgr::kill_process_group_force(pid).await;
-            }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+    let status = match wpmmcc_env_providers::process_mgr::wait_child_with_cancel(
+        &mut child,
+        timeout_dur,
+        cancel_rx,
+    )
+    .await
+    .map_err(|e| format!("等待脚本进程失败: {e}"))?
+    {
+        wpmmcc_env_providers::process_mgr::ChildWaitOutcome::Exited(s) => s,
+        wpmmcc_env_providers::process_mgr::ChildWaitOutcome::TimedOut => {
             out_task.abort();
             err_task.abort();
             return Err(format!(
                 "脚本测试执行超时 ({}s)",
                 timeout_dur.as_secs().max(1)
             ));
+        }
+        wpmmcc_env_providers::process_mgr::ChildWaitOutcome::Cancelled => {
+            out_task.abort();
+            err_task.abort();
+            return Err("操作已取消 (cancelled)".to_string());
         }
     };
 
@@ -2147,6 +2180,64 @@ port = 41003
             err.contains("service_idd"),
             "expected rejection mentioning `service_idd`, got: {err}"
         );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a01_run_target_cancellation_kills_process_group() {
+        let dir = temp_dir("a01-cancel");
+        let pid_file = dir.join("child.pid");
+        fs::write(
+            dir.join("run.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": "1.0",
+                "targets": [{
+                    "id": "slow_cancel",
+                    "label": "Slow Cancel",
+                    "command": format!("sleep 30 & echo $! > '{}' ; wait", pid_file.display()),
+                    "inputs": []
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (tx, rx) = watch::channel(false);
+        let cancel_handle = tokio::spawn(async move {
+            for _ in 0..80 {
+                if pid_file.is_file() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let _ = tx.send(true);
+        });
+
+        let err = execute_run_target_in_context_with_timeout_and_cancel(
+            &dir,
+            "slow_cancel",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            Duration::from_secs(30),
+            Some(rx),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("cancelled") || err.contains("取消"), "got: {err}");
+        cancel_handle.await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if let Ok(pid_str) = fs::read_to_string(dir.join("child.pid"))
+            && let Ok(gpid) = pid_str.trim().parse::<u32>()
+        {
+            assert!(
+                !wpmmcc_env_providers::is_pid_alive(gpid),
+                "grandchild PID {gpid} must be terminated on cancellation"
+            );
+        }
 
         let _ = fs::remove_dir_all(dir);
     }

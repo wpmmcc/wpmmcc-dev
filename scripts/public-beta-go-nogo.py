@@ -372,21 +372,41 @@ def check_gate_03_mcp_zero_l3_firewall(root: pathlib.Path) -> GateResult:
             re.S,
         )
         if block_m:
-            entries = re.findall(
-                r'CommandDescriptor\s*\{\s*command_id:\s*"([^"]+)",\s*permission:\s*PermissionLevel::(\w+),\s*mcp_tool_name:\s*(None|Some\("([^"]+)"\))\s*\}',
-                block_m.group(1),
+            desc_defs = {
+                name: (cid, perm, mcp)
+                for name, cid, perm, _, mcp in re.findall(
+                    r'const\s+(DESC_[A-Z0-9_]+)\s*:\s*CommandDescriptor\s*=\s*desc\(\s*"([^"]+)",\s*PermissionLevel::(\w+),\s*(None|Some\("([^"]+)"\))',
+                    proto_text,
+                )
+            }
+            inline_entries = [
+                (cid, perm, mcp)
+                for cid, perm, _, mcp in re.findall(
+                    r'CommandDescriptor\s*\{\s*command_id:\s*"([^"]+)",\s*permission:\s*PermissionLevel::(\w+),\s*mcp_tool_name:\s*(None|Some\("([^"]+)"\))',
+                    block_m.group(1),
+                )
+            ]
+            const_refs = re.findall(r"\b(DESC_[A-Z0-9_]+)\b", block_m.group(1))
+            entries = (
+                [desc_defs[ref] for ref in const_refs if ref in desc_defs]
+                + inline_entries
             )
-            l3_with_mcp = [cid for cid, perm, _, mcp in entries if perm == "L3HumanOnly" and mcp]
-            proto_tools = {mcp for _, _, _, mcp in entries if mcp}
+            missing_refs = [ref for ref in const_refs if ref not in desc_defs]
+            l3_with_mcp = [cid for cid, perm, mcp in entries if perm == "L3HumanOnly" and mcp]
+            proto_tools = {mcp for _, _, mcp in entries if mcp}
             checklist_l3 = any(
                 cid == "board.checklist.toggle" and perm == "L3HumanOnly" and not mcp
-                for cid, perm, _, mcp in entries
+                for cid, perm, mcp in entries
             )
             checks.append(
                 CheckItem(
                     "Protocol ALL_COMMAND_DESCRIPTORS zero L3 MCP exposure & P4 L3 checklist toggle",
-                    len(entries) >= 30 and len(l3_with_mcp) == 0 and proto_tools == expected_tools and checklist_l3,
-                    f"descriptors={len(entries)}, l3_exposed={len(l3_with_mcp)}, mcp_tools={len(proto_tools)}, checklist_l3={checklist_l3}",
+                    len(entries) >= 30
+                    and not missing_refs
+                    and len(l3_with_mcp) == 0
+                    and proto_tools == expected_tools
+                    and checklist_l3,
+                    f"descriptors={len(entries)}, missing_refs={len(missing_refs)}, l3_exposed={len(l3_with_mcp)}, mcp_tools={len(proto_tools)}, checklist_l3={checklist_l3}",
                 )
             )
         else:

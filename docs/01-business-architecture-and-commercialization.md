@@ -57,9 +57,9 @@ flowchart TB
         E2["项目打包为 .tplpkg 发布\n(活模板升级 + 万级授权)"]
     end
 
-    subgraph Dom6["域 6：标准化交付与外部触发"]
+    subgraph Dom6["域 6：标准化离线交付与密钥安全"]
         F1["发版安检 (密钥/硬编码扫描)"]
-        F2["导出标准交付包 + DEPLOY.md\n或极薄触发 1Panel / Coolify / Komodo"]
+        F2["L3 确认导出标准离线交付包\n(.tar.gz + DEPLOY.md 多平台手动导入指引)"]
     end
 
     A1 --> A2 --> B1
@@ -114,7 +114,7 @@ sequenceDiagram
 | **5. 任务卡片 (Task)** | `board/TASK-xxx.json` | 4 列看板 + 验收完成度徽章 | 带 `depends_on` 的任务状态机 | Agent 推进 (`L1`)；人类标完成 (`L3`) |
 | **6. 澄清决策卡 (Decision)** | `decisions/DEC-xxx.json` | 置顶白话选择题（附推荐项） | `decision.create` | Agent 发起 (`L1`)；人类拍板 (`L3`) |
 | **7. 测试与缺陷单 (Run/Issue)** | `run.json` + `issues/ISS-xxx.json` | 预览标注 / 运行表单 / 待复测绿条 | 截图 + 堆栈 + 脱敏日志 + 认领锁 | 系统/人类提单；Agent 修；人类关闭 (`L3`) |
-| **8. 知识与交付包** | `knowledge/KB-xxx.md` + `releases/vX.Y.Z/` | 避坑记事本 / 交付向导 | `asset.upsert` + `release.prepare` | 人类独占导出与外部发布触发 (`L3`) |
+| **8. 知识与交付包** | `knowledge/KB-xxx.md` + `releases/vX.Y.Z/` | 避坑记事本 / 交付向导 | `asset.upsert` + `release.prepare` | 人类独占离线交付导出 (`release.export`, `L3`) |
 
 ---
 
@@ -127,7 +127,7 @@ sequenceDiagram
 
 ### 2. 软规范 vs 硬红线边界
 * **流程软引导（Advisory）**：Agent 未先提 Spec 就编码、看板未建卡就提测、或提测前自动冒烟发现非阻断告警时，**平台不粗暴拒绝执行**，而是在返回信封附加 `advisory_warnings` 并在桌面卡片挂上柔和提醒徽章（如 `未关联规格`、`自检发现 1 项提示`）。
-* **安全硬红线（L3 不可绕过）**：无论用户开不开专家模式，**L3 指令绝对不进入 `wpmmcc-dev-mcp` 工具列表**，非交互 Shell 调用 CLI 一律拦截：包括跨项目读写、真实 `.env` 值读取、远程 Git Push、触发生产部署面板、P2P 远程协助在宿主机执行命令、删除项目。
+* **安全硬红线（L3 不可绕过）**：无论用户开不开专家模式，**L3 指令绝对不进入 `wpmmcc-dev-mcp` 工具列表**，非交互 Shell 调用 CLI 一律拦截：包括跨项目读写、真实 `.env` 值读取、远程 Git Push、导出标准离线交付包（绝不直连生产服务器或远程触发运维面板）、P2P 远程协助在宿主机执行命令、删除项目。
 
 ---
 

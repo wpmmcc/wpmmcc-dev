@@ -17,7 +17,7 @@ flowchart LR
     D06["DOC-06\nAgent 三层对接"]
     D07["DOC-07\n桌面 UI/UX 适配"]
     D08["DOC-08\nP2P 协同与计量中转"]
-    D09["DOC-09\n交付打包与触发器"]
+    D09["DOC-09\n离线交付与部署指引"]
     D10["DOC-10\nQA/SRE 自举与路线"]
     D11["DOC-11\n公测成熟度与迭代计划"]
 
@@ -87,7 +87,7 @@ flowchart LR
 | **DOC-06** | [06-agent-integration-skills-and-plugins.md](./06-agent-integration-skills-and-plugins.md)<br/>外部 Agent 三层对接规范（`AGENTS.md` / `Skills` / MCP 插件） | `02`, `05` | `07`, `10` | `crates/agent-adapters`, `crates/app-mcp`, `registry/agent-adapters.json` |
 | **DOC-07** | [07-ui-ux-and-domain-adaptive-interaction.md](./07-ui-ux-and-domain-adaptive-interaction.md)<br/>桌面端 UI/UX 交互规范与分类型动态适配设计 | `01`, `02`, `03`, `04`, `05`, `06` | `08`, `09`, `10` | `apps/desktop`, `crates/preview-proxy` |
 | **DOC-08** | [08-p2p-collaboration-cloud-and-billing.md](./08-p2p-collaboration-cloud-and-billing.md)<br/>P2P 共享协同、轻云端控制面与计量中转架构 | `01`, `02`, `04`, `05`, `07` | `10` | `crates/p2p-sync`, `apps/cloud-api`, `apps/relay-server`, `apps/web-portal` |
-| **DOC-09** | [09-delivery-packaging-and-external-triggers.md](./09-delivery-packaging-and-external-triggers.md)<br/>标准化交付打包、密钥安全与外部部署触发器规范 | `01`, `02`, `03`, `04`, `05`, `07` | `10` | `crates/delivery`, `registry/deploy-triggers/` |
+| **DOC-09** | [09-delivery-packaging-and-external-triggers.md](./09-delivery-packaging-and-external-triggers.md)<br/>标准化离线交付打包、密钥安全与多平台部署指引规范 | `01`, `02`, `03`, `04`, `05`, `07` | `10` | `crates/delivery` |
 | **DOC-10** | [10-qa-sre-dogfooding-and-roadmap.md](./10-qa-sre-dogfooding-and-roadmap.md)<br/>六平台测试体系、发布运维、自举验证与实施路线图 | `01`, `02`, `03`, `04`, `05`, `06`, `07`, `08`, `09` | `11` | `.github/workflows/`, `tests/`, 全仓发布与自举体系 |
 | **DOC-11** | [11-public-beta-readiness-and-iteration-plan.md](./11-public-beta-readiness-and-iteration-plan.md)<br/>公测可用性、商业化成熟度评估与全量迭代上线计划 | `10` | 无（公测与商业化上线总路线） | 全仓（`crates/*`, `apps/*`, `registry/*`, `scripts/*`, `.github/workflows/`） |
 
@@ -115,6 +115,6 @@ flowchart LR
 | **项目核心文件** | `wpmmcc.json`, `workspace.toml`, `.template-lock.json`, `run.json`, `AGENTS.md`, `.agents/skills/` | `wpmmcc.json` 为项目元数据；`workspace.toml` 为多引擎环境配方；`run.json` 为测试目标声明 |
 | **6 大项目类型** | `web`, `script`, `ai-llm`, `app`, `hardware`, `monorepo` | 一期聚焦 `web` / `script` / `ai-llm` 与基础 `monorepo`，二期 `app`，三期 `hardware` |
 | **6 大目标平台** | `win-x64`, `win-arm64`, `darwin-x64`, `darwin-arm64`, `linux-x64`, `linux-arm64` | 全平台统一由 `rustls` 纯 Rust TLS 构建，避免系统 OpenSSL 交叉编译问题 |
-| **核心许可边界** | 可闭源商用 / Open-Core（核心仅限 MIT / Apache-2.0 / BSD-3；可选 MPL-2.0 文件级隔离） | **零 GPL/AGPL 源码嵌入**；外部 GPLv3/AGPLv3 平台（1Panel/Komodo/Forgejo/Plane）仅走 HTTP API/Webhook |
+| **核心许可边界** | 可闭源商用 / Open-Core（核心仅限 MIT / Apache-2.0 / BSD-3；可选 MPL-2.0 文件级隔离） | **零 GPL/AGPL 源码嵌入**；外部 GPLv3/AGPLv3 看板系统（Forgejo/Plane）仅在用户显式 L3 确认后走 HTTP API 同步（`board.sync.external`），1Panel/Komodo 等运维面板仅通过离线交付包与 `DEPLOY.md` 手动导入（零服务器直连/零面板 API 触发） |
 | **商业定价与配额** | 免费免登录；会员 **$15/年**；最多 **100** 个发布模板；单模板支持 **10,000+** 指定付费用户；最多 **100** 个共享项目；每共享项目最多 **5** 人；中转赠送 **1 TB**（限速 **10 Mbps**），叠加 **$3 / 1 TB** | P2P 直连（mDNS / IPv6 / QUIC 打洞）永久免费不限速 |
-| **治理原则** | **流程软引导 + 安全 L3 硬红线** | Spec/看板/冒烟不死锁开发；L3（密钥、远程 Push、生产触发、Live Assist 宿主机命令执行、删库）人类独占 |
+| **治理原则** | **流程软引导 + 安全 L3 硬红线** | Spec/看板/冒烟不死锁开发；L3（密钥、远程 Push、离线交付导出 `release.export`、Live Assist 宿主机命令执行、删库）人类独占 |

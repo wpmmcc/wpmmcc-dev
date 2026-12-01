@@ -1,0 +1,3769 @@
+openapi: 3.0.3
+info:
+  title: wpmmcc-dev Cloud Control Plane API
+  version: 0.1.0
+  description: >
+    Lightweight commercial cloud control plane for wpmmcc-dev covering user authentication,
+    GDPR/PIPL account controls, annual membership & relay top-up billing, template marketplace
+    with security scanning and ACL grants, admin RBAC/TOTP console, and shared-project P2P
+    rendezvous / Ed25519 RelayTicket v2 issuance.
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local development server
+  - url: https://api.wpmmcc.dev
+    description: Production cloud control plane
+
+tags:
+  - name: Meta
+    description: Service health, Prometheus metrics, and public verification keys
+  - name: Auth
+    description: User registration, login, email verification, password reset, and device sessions
+  - name: Account
+    description: Authenticated profile quotas and GDPR/PIPL export and deletion
+  - name: Billing
+    description: Checkout, order receipts, payment provider webhooks, and relay usage metering
+  - name: Templates
+    description: Template catalog, ZSTD package publishing, ACL grants, and signed CDN downloads
+  - name: Admin
+    description: Admin RBAC/TOTP console, template review, user management, refunds, and audit logs
+  - name: Collaboration
+    description: Shared projects, membership, P2P rendezvous, and RelayTicket v2 issuance
+
+paths:
+  /health:
+    get:
+      tags: [Meta]
+      summary: Service health and backend configuration status
+      operationId: getHealth
+      responses:
+        "200":
+          description: Service health status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /metrics:
+    get:
+      tags: [Meta]
+      summary: Prometheus metrics exposition
+      operationId: getMetrics
+      responses:
+        "200":
+          description: Prometheus text exposition payload
+          content:
+            text/plain:
+              schema:
+                type: string
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/meta/relay-public-key:
+    get:
+      tags: [Meta]
+      summary: Get Ed25519 public key used to verify RelayTicket signatures
+      operationId: getRelayPublicKey
+      responses:
+        "200":
+          description: Base64-encoded Ed25519 public key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RelayPublicKeyResponse"
+
+  /v1/meta/template-public-key:
+    get:
+      tags: [Meta]
+      summary: Get Ed25519 public key used to verify template package signatures
+      operationId: getTemplatePublicKey
+      responses:
+        "200":
+          description: Base64-encoded Ed25519 template registry public key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TemplatePublicKeyResponse"
+
+  /v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a new user account and create initial device session
+      operationId: authRegister
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthCredentialsReq"
+      responses:
+        "200":
+          description: User registered and access token issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthTokenResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Authenticate with email and password and issue a device session token
+      operationId: authLogin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthCredentialsReq"
+      responses:
+        "200":
+          description: Login succeeded and access token issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthTokenResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/auth/request-email-verify:
+    post:
+      tags: [Auth]
+      summary: Request an email verification token for the authenticated account
+      operationId: authRequestEmailVerify
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Verification email queued or dev token returned
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RequestEmailVerifyResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+        "503":
+          $ref: "#/components/responses/ErrorServiceUnavailable"
+
+  /v1/auth/verify-email:
+    post:
+      tags: [Auth]
+      summary: Confirm email ownership with a verification token
+      operationId: authVerifyEmail
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/VerifyEmailReq"
+      responses:
+        "200":
+          description: Email verified
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/VerifyEmailResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/auth/password-reset/request:
+    post:
+      tags: [Auth]
+      summary: Request a password reset token by email
+      operationId: authPasswordResetRequest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PasswordResetRequestReq"
+      responses:
+        "200":
+          description: Reset token generated if account exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PasswordResetRequestResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+        "503":
+          $ref: "#/components/responses/ErrorServiceUnavailable"
+
+  /v1/auth/password-reset/confirm:
+    post:
+      tags: [Auth]
+      summary: Reset user password with a valid password reset token
+      operationId: authPasswordResetConfirm
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PasswordResetConfirmReq"
+      responses:
+        "200":
+          description: Password updated and existing sessions revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkMessageResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/auth/sessions:
+    get:
+      tags: [Auth]
+      summary: List active device sessions for the authenticated user
+      operationId: listAuthSessions
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Active sessions list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionsListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/auth/sessions/{device_id}:
+    delete:
+      tags: [Auth]
+      summary: Revoke sessions for a specific device_id
+      operationId: revokeAuthSession
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: device_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Device session revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeSessionResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/me:
+    get:
+      tags: [Account]
+      summary: Get authenticated user profile, membership status, and relay/template quotas
+      operationId: getMe
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Authenticated user profile and quotas
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeQuotaResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/account/export:
+    get:
+      tags: [Account]
+      summary: Export all personal account, billing, template, and collaboration data (GDPR/PIPL)
+      operationId: exportAccount
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Full personal data export bundle
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccountExportResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/account/delete:
+    post:
+      tags: [Account]
+      summary: Verify password, anonymize user record, and revoke entitlements (POST alias)
+      operationId: deleteAccountPost
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeleteAccountReq"
+      responses:
+        "200":
+          description: Account deleted and anonymized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteAccountResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/account:
+    delete:
+      tags: [Account]
+      summary: Verify password, anonymize user record, and revoke entitlements
+      operationId: deleteAccount
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeleteAccountReq"
+      responses:
+        "200":
+          description: Account deleted and anonymized
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteAccountResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/billing/checkout:
+    post:
+      tags: [Billing]
+      summary: Create a commercial billing order and checkout/QR URL
+      operationId: billingCheckout
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CheckoutReq"
+      responses:
+        "200":
+          description: Billing order created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+        "502":
+          $ref: "#/components/responses/ErrorBadGateway"
+
+  /v1/billing/orders:
+    get:
+      tags: [Billing]
+      summary: List billing orders belonging to the authenticated user
+      operationId: listBillingOrders
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: User billing orders
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrdersListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/billing/orders/{id}/receipt:
+    get:
+      tags: [Billing]
+      summary: Get receipt details for a specific billing order owned by the caller
+      operationId: getBillingOrderReceipt
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Order receipt details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderReceiptResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/billing/webhook:
+    post:
+      tags: [Billing]
+      summary: Internal HMAC-signed billing settlement webhook
+      operationId: billingWebhook
+      security:
+        - BillingSignatureAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BillingWebhookPayload"
+      responses:
+        "200":
+          description: Settlement processed (idempotent on duplicate)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BillingWebhookResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/billing/webhook/{provider}:
+    post:
+      tags: [Billing]
+      summary: Payment provider webhook callback (stripe, alipay, wechat_pay, custom_hmac_proxy)
+      operationId: billingProviderWebhook
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [stripe, alipay, wechat, wechat_pay, custom-hmac-proxy, custom_hmac_proxy]
+        - name: Stripe-Signature
+          in: header
+          required: false
+          description: Stripe webhook signature (`t=<ts>,v1=<hex_hmac_sha256>`)
+          schema:
+            type: string
+        - name: Wechatpay-Timestamp
+          in: header
+          required: false
+          description: WeChat Pay v3 callback Unix timestamp
+          schema:
+            type: string
+        - name: Wechatpay-Nonce
+          in: header
+          required: false
+          description: WeChat Pay v3 callback nonce string
+          schema:
+            type: string
+        - name: Wechatpay-Signature
+          in: header
+          required: false
+          description: WeChat Pay v3 base64 SHA256withRSA platform signature
+          schema:
+            type: string
+        - name: Wechatpay-Serial
+          in: header
+          required: false
+          description: WeChat Pay v3 platform certificate serial number
+          schema:
+            type: string
+        - name: X-Proxy-Signature
+          in: header
+          required: false
+          description: Custom HMAC proxy signature (hex or base64 HMAC-SHA256)
+          schema:
+            type: string
+        - name: X-Billing-Signature
+          in: header
+          required: false
+          description: Alternate custom HMAC proxy signature header
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              additionalProperties:
+                type: string
+      responses:
+        "200":
+          description: Provider webhook processed (JSON or `success` plain text for Alipay)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderWebhookResp"
+            text/plain:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/internal/relay/usage:
+    post:
+      tags: [Billing]
+      summary: Ingest idempotent relay traffic metering reports from relay-server
+      operationId: ingestRelayUsage
+      security:
+        - RelaySignatureAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RelayUsageBatchPayload"
+      responses:
+        "200":
+          description: Relay usage events applied and reservation balances returned
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RelayUsageResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/templates:
+    get:
+      tags: [Templates]
+      summary: List active public and caller-authorized templates
+      operationId: listTemplates
+      security:
+        - {}
+        - BearerAuth: []
+      parameters:
+        - name: profile
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: category
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: source
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [official, community, all]
+        - name: visibility
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Matching templates catalog
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TemplatesListResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Templates]
+      summary: Publish a new template package from JSON base64 payload
+      operationId: publishTemplate
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PublishTemplateReq"
+      responses:
+        "200":
+          description: Template published and scanned
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublishTemplateResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/templates/upload:
+    post:
+      tags: [Templates]
+      summary: Publish a new template package from raw ZSTD binary upload
+      operationId: uploadTemplate
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: X-Template-Slug
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: X-Template-Name
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Profile
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Visibility
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Version
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Description
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Category
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Tags
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-License
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Upstream-Url
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Template binary uploaded and scanned
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublishTemplateResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/templates/{id}/versions:
+    post:
+      tags: [Templates]
+      summary: Publish a new SemVer version for an existing user-owned template
+      operationId: publishTemplateVersion
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Template-Version
+          in: header
+          required: false
+          description: Required when uploading raw application/octet-stream body
+          schema:
+            type: string
+        - name: X-Template-Changelog
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PublishVersionReq"
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Template version published
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublishVersionResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/templates/redeem:
+    post:
+      tags: [Templates]
+      summary: Redeem an invite code to gain access to a designated-paid template
+      operationId: redeemTemplateInviteCode
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RedeemCodeReq"
+      responses:
+        "200":
+          description: Invite code redeemed and grant created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RedeemCodeResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/templates/{id}/grants/csv:
+    post:
+      tags: [Templates]
+      summary: Batch-grant designated template access to paid members from CSV lines
+      operationId: grantTemplateCsv
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CsvGrantsReq"
+      responses:
+        "200":
+          description: CSV batch grant summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CsvGrantsResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/templates/{id}/invite-codes:
+    post:
+      tags: [Templates]
+      summary: Create an invite code for a designated template
+      operationId: createTemplateInviteCode
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateInviteCodeReq"
+      responses:
+        "200":
+          description: Invite code created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateInviteCodeResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/templates/{id}/grants/webhook:
+    post:
+      tags: [Templates]
+      summary: Grant designated template access via HMAC-signed external webhook
+      operationId: grantTemplateWebhook
+      security:
+        - GrantSignatureAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebhookGrantPayload"
+      responses:
+        "200":
+          description: Grant recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebhookGrantResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/templates/{id}/acquire:
+    post:
+      tags: [Templates]
+      summary: Acquire a short-lived signed download URL and Ed25519 package signature
+      operationId: acquireTemplate
+      security:
+        - {}
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Signed download URL and package verification metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AcquireTemplateResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/cdn/templates/{id}/{version}:
+    get:
+      tags: [Templates]
+      summary: Download signed template `.tplpkg` archive from local CDN endpoint
+      operationId: cdnDownloadTemplate
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: version
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: exp
+          in: query
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: sig
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Raw ZSTD `.tplpkg` archive bytes with verification headers
+          headers:
+            X-Template-Sha256:
+              schema:
+                type: string
+            X-Template-Signature:
+              schema:
+                type: string
+            X-Template-Public-Key:
+              schema:
+                type: string
+          content:
+            application/zstd:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/templates/{id}/suspend:
+    post:
+      tags: [Admin]
+      summary: Immediately suspend a template from distribution
+      operationId: adminSuspendTemplate
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Admin-Actor
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Template suspended
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SuspendTemplateResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/templates/{id}/unsuspend:
+    post:
+      tags: [Admin]
+      summary: Restore a suspended template back to active status
+      operationId: adminUnsuspendTemplate
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Admin-Actor
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UnsuspendTemplateReq"
+      responses:
+        "200":
+          description: Template restored to active
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UnsuspendTemplateResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/overview:
+    get:
+      tags: [Admin]
+      summary: Get global admin overview metrics across users, templates, orders, and relay bytes
+      operationId: adminOverview
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      responses:
+        "200":
+          description: Platform overview counters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminOverviewResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/templates:
+    get:
+      tags: [Admin]
+      summary: List templates with review status and security scan reports
+      operationId: adminListTemplates
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Admin template list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminTemplatesListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Admin]
+      summary: Publish a new official template from JSON base64 payload
+      operationId: adminPublishOfficialTemplate
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: X-Admin-Actor
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminPublishOfficialReq"
+      responses:
+        "200":
+          description: Official template published
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublishTemplateResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/templates/upload:
+    post:
+      tags: [Admin]
+      summary: Publish a new official template from raw ZSTD binary upload
+      operationId: adminUploadOfficialTemplate
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: X-Admin-Actor
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Slug
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: X-Template-Name
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Profile
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Version
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Description
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Category
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Tags
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-License
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Upstream-Url
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Official template uploaded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublishTemplateResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/templates/{id}/versions:
+    post:
+      tags: [Admin]
+      summary: Publish a new SemVer version for an official template
+      operationId: adminPublishOfficialVersion
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Admin-Actor
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Template-Version
+          in: header
+          required: false
+          description: Required when uploading raw application/octet-stream body
+          schema:
+            type: string
+        - name: X-Template-Changelog
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PublishVersionReq"
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Official template version published
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublishVersionResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/templates/{id}/review:
+    post:
+      tags: [Admin]
+      summary: Approve, reject, or suspend a template under review
+      operationId: adminReviewTemplate
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Admin-Actor
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReviewTemplateReq"
+      responses:
+        "200":
+          description: Template review action applied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReviewTemplateResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/users:
+    get:
+      tags: [Admin]
+      summary: List all non-system users with membership and relay quota state
+      operationId: adminListUsers
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      responses:
+        "200":
+          description: Admin user list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminUsersListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/users/{id}/status:
+    post:
+      tags: [Admin]
+      summary: Update user account status (`active` or `banned`)
+      operationId: adminUpdateUserStatus
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Admin-Actor
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateUserStatusReq"
+      responses:
+        "200":
+          description: User status updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdateUserStatusResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/users/{id}/membership-grant:
+    post:
+      tags: [Admin]
+      summary: Grant complimentary membership days and 1TB included relay quota to a user
+      operationId: adminGrantMembership
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Admin-Actor
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GrantMembershipReq"
+      responses:
+        "200":
+          description: Complimentary membership granted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GrantMembershipResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/orders:
+    get:
+      tags: [Admin]
+      summary: List all billing orders across all users
+      operationId: adminListOrders
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      responses:
+        "200":
+          description: All billing orders
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrdersListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/orders/{id}/refund:
+    post:
+      tags: [Admin]
+      summary: Initiate an upstream channel refund (or local sandbox refund) and revoke entitlements on success
+      operationId: adminRefundOrder
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Admin-Actor
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminRefundReq"
+      responses:
+        "200":
+          description: Refund succeeded or already refunded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminRefundResp"
+        "202":
+          description: Refund submitted to upstream channel and pending async completion
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminRefundResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+        "502":
+          description: Upstream refund gateway failure
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /v1/admin/audit-logs:
+    get:
+      tags: [Admin]
+      summary: List immutable admin audit log entries
+      operationId: adminListAuditLogs
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        "200":
+          description: Recent admin audit logs
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminAuditLogsResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/shared-projects:
+    get:
+      tags: [Collaboration]
+      summary: List shared projects where the authenticated user is a member
+      operationId: listSharedProjects
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Shared projects list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SharedProjectsListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Collaboration]
+      summary: Create a new shared project (requires active paid membership)
+      operationId: createSharedProject
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateSharedProjectReq"
+      responses:
+        "200":
+          description: Shared project created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateSharedProjectResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/shared-projects/{id}/members:
+    get:
+      tags: [Collaboration]
+      summary: List members and key_epoch of a shared project
+      operationId: listSharedProjectMembers
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Shared project members
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MembersListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Collaboration]
+      summary: Add a paid member to a shared project (owner only, max 5 members)
+      operationId: addSharedProjectMember
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddMemberReq"
+      responses:
+        "200":
+          description: Member added to shared project
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AddMemberResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/shared-projects/{id}/members/{user_id}:
+    delete:
+      tags: [Collaboration]
+      summary: Remove a collaborator from a shared project and bump key_epoch
+      operationId: removeSharedProjectMember
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Member removed and key rotation flagged
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RemoveMemberResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/shared-projects/{id}/rendezvous:
+    post:
+      tags: [Collaboration]
+      summary: Register peer node endpoint addresses and discover active peers
+      operationId: sharedProjectRendezvous
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RendezvousReq"
+      responses:
+        "200":
+          description: Current peer directory and key_epoch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RendezvousResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/shared-projects/{id}/relay-ticket:
+    post:
+      tags: [Collaboration]
+      summary: Reserve relay bytes and issue an Ed25519-signed RelayTicket v2
+      operationId: issueRelayTicket
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TicketReq"
+      responses:
+        "200":
+          description: Signed RelayTicket v2 issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IssueRelayTicketResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "402":
+          $ref: "#/components/responses/ErrorPaymentRequired"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: Session token (`Authorization: Bearer wpt_...`)
+    AdminSecretAuth:
+      type: apiKey
+      in: header
+      name: X-Admin-Secret
+      description: Static administrator secret header
+    AdminTotpAuth:
+      type: apiKey
+      in: header
+      name: X-Admin-Totp
+      description: 6-digit RFC 6238 TOTP code (required when WPMMCC_ADMIN_TOTP_SECRET is configured)
+    BillingSignatureAuth:
+      type: apiKey
+      in: header
+      name: X-Billing-Signature
+      description: Base64 HMAC-SHA256 signature computed with billing_hmac_secret
+    RelaySignatureAuth:
+      type: apiKey
+      in: header
+      name: X-Relay-Signature
+      description: Base64 HMAC-SHA256 signature computed with internal_hmac_secret
+    GrantSignatureAuth:
+      type: apiKey
+      in: header
+      name: X-Grant-Signature
+      description: Base64 HMAC-SHA256 signature computed with billing_hmac_secret
+
+  responses:
+    ErrorBadRequest:
+      description: Invalid request parameters or malformed payload
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ErrorUnauthorized:
+      description: Missing, invalid, or unauthorized credentials or signature
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ErrorPaymentRequired:
+      description: Insufficient relay quota balance or available reservation budget
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ErrorQuotaExceeded:
+      description: Account banned, paid membership required, or resource quota exceeded
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ErrorNotFound:
+      description: Requested resource was not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ErrorConflict:
+      description: Resource conflict or invalid state transition
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ErrorRateLimited:
+      description: Rate limit exceeded (`Retry-After` header included)
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ErrorInternal:
+      description: Internal server or storage error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ErrorBadGateway:
+      description: Upstream payment provider gateway error or missing live config
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ErrorServiceUnavailable:
+      description: Dependent external service (such as mail delivery) is not configured
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    ErrorCode:
+      type: string
+      enum:
+        - BAD_REQUEST
+        - UNAUTHORIZED
+        - PAYMENT_REQUIRED
+        - QUOTA_EXCEEDED
+        - NOT_FOUND
+        - CONFLICT
+        - RATE_LIMITED
+        - INTERNAL_ERROR
+        - BAD_GATEWAY
+        - SERVICE_UNAVAILABLE
+
+    ErrorResponse:
+      type: object
+      required: [ok, code, error]
+      properties:
+        ok:
+          type: boolean
+          example: false
+        code:
+          $ref: "#/components/schemas/ErrorCode"
+        error:
+          type: string
+        retry_after_secs:
+          type: integer
+          format: int64
+          nullable: true
+
+    OkMessageResp:
+      type: object
+      required: [ok, message]
+      properties:
+        ok:
+          type: boolean
+        message:
+          type: string
+
+    HealthResponse:
+      type: object
+      required: [ok, service, free_tier_requires_login, storage_backend, object_store]
+      properties:
+        ok:
+          type: boolean
+        service:
+          type: string
+        free_tier_requires_login:
+          type: boolean
+        storage_backend:
+          type: string
+          enum: [sqlite, postgres]
+        object_store:
+          type: string
+          enum: [local, s3]
+
+    RelayPublicKeyResponse:
+      type: object
+      required: [ok, public_key_b64]
+      properties:
+        ok:
+          type: boolean
+        public_key_b64:
+          type: string
+
+    TemplatePublicKeyResponse:
+      type: object
+      required: [ok, algorithm, public_key_b64]
+      properties:
+        ok:
+          type: boolean
+        algorithm:
+          type: string
+        public_key_b64:
+          type: string
+
+    AuthCredentialsReq:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 6
+        device_id:
+          type: string
+          default: web-portal
+
+    AuthTokenResp:
+      type: object
+      required: [ok, user_id, email, access_token, deeplink_url]
+      properties:
+        ok:
+          type: boolean
+        user_id:
+          type: string
+        email:
+          type: string
+        access_token:
+          type: string
+        deeplink_url:
+          type: string
+
+    RequestEmailVerifyResp:
+      type: object
+      required: [ok, email, verify_token, expires_at]
+      properties:
+        ok:
+          type: boolean
+        email:
+          type: string
+        verify_token:
+          type: string
+          nullable: true
+        expires_at:
+          type: string
+
+    VerifyEmailReq:
+      type: object
+      required: [token]
+      properties:
+        token:
+          type: string
+
+    VerifyEmailResp:
+      type: object
+      required: [ok, email_verified, email]
+      properties:
+        ok:
+          type: boolean
+        email_verified:
+          type: boolean
+        email:
+          type: string
+
+    PasswordResetRequestReq:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+
+    PasswordResetRequestResp:
+      type: object
+      required: [ok, message, reset_token]
+      properties:
+        ok:
+          type: boolean
+        message:
+          type: string
+        reset_token:
+          type: string
+          nullable: true
+        expires_at:
+          type: string
+          nullable: true
+
+    PasswordResetConfirmReq:
+      type: object
+      required: [token, new_password]
+      properties:
+        token:
+          type: string
+        new_password:
+          type: string
+          minLength: 6
+
+    SessionInfo:
+      type: object
+      required: [device_id, created_at, expires_at, is_current]
+      properties:
+        device_id:
+          type: string
+        created_at:
+          type: string
+        expires_at:
+          type: string
+        is_current:
+          type: boolean
+
+    SessionsListResp:
+      type: object
+      required: [ok, sessions]
+      properties:
+        ok:
+          type: boolean
+        sessions:
+          type: array
+          items:
+            $ref: "#/components/schemas/SessionInfo"
+
+    RevokeSessionResp:
+      type: object
+      required: [ok, device_id, revoked_count]
+      properties:
+        ok:
+          type: boolean
+        device_id:
+          type: string
+        revoked_count:
+          type: integer
+          format: int64
+
+    MeQuotaResp:
+      type: object
+      required:
+        - ok
+        - user_id
+        - email
+        - email_verified
+        - status
+        - role
+        - is_paid_member
+        - published_templates_count
+        - published_templates_limit
+        - shared_projects_count
+        - shared_projects_limit
+        - max_members_per_project
+        - relay_included_bytes
+        - relay_topup_bytes
+        - relay_remaining_bytes
+        - relay_total_used_bytes
+        - relay_included_gb
+        - relay_topup_gb
+        - relay_remaining_gb
+        - relay_max_mbps
+      properties:
+        ok:
+          type: boolean
+        user_id:
+          type: string
+        email:
+          type: string
+        email_verified:
+          type: boolean
+        status:
+          type: string
+        role:
+          type: string
+        is_paid_member:
+          type: boolean
+        membership_expires_at:
+          type: string
+          nullable: true
+        published_templates_count:
+          type: integer
+          format: int64
+        published_templates_limit:
+          type: integer
+          format: int64
+        shared_projects_count:
+          type: integer
+          format: int64
+        shared_projects_limit:
+          type: integer
+          format: int64
+        max_members_per_project:
+          type: integer
+          format: int64
+        relay_included_bytes:
+          type: integer
+          format: int64
+        relay_topup_bytes:
+          type: integer
+          format: int64
+        relay_remaining_bytes:
+          type: integer
+          format: int64
+        relay_total_used_bytes:
+          type: integer
+          format: int64
+        relay_included_gb:
+          type: number
+          format: double
+        relay_topup_gb:
+          type: number
+          format: double
+        relay_remaining_gb:
+          type: number
+          format: double
+        relay_max_mbps:
+          type: integer
+
+    AccountExportResp:
+      type: object
+      required:
+        - ok
+        - exported_at
+        - profile
+        - sessions
+        - membership_grants
+        - topup_batches
+        - billing_orders
+        - owned_templates
+        - shared_projects
+      properties:
+        ok:
+          type: boolean
+        exported_at:
+          type: string
+        profile:
+          type: object
+          additionalProperties: true
+        sessions:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        membership:
+          type: object
+          nullable: true
+          additionalProperties: true
+        membership_grants:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        relay_quota:
+          type: object
+          nullable: true
+          additionalProperties: true
+        topup_batches:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        billing_orders:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        owned_templates:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        shared_projects:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+
+    DeleteAccountReq:
+      type: object
+      required: [password]
+      properties:
+        password:
+          type: string
+        confirm:
+          type: string
+          nullable: true
+
+    DeleteAccountResp:
+      type: object
+      required: [ok, deleted, user_id]
+      properties:
+        ok:
+          type: boolean
+        deleted:
+          type: boolean
+        user_id:
+          type: string
+
+    CheckoutReq:
+      type: object
+      required: [sku]
+      properties:
+        sku:
+          type: string
+          enum: [membership_annual_15usd, relay_topup_1tb_3usd]
+        provider:
+          type: string
+          nullable: true
+          enum: [stripe, alipay, wechat_pay, wechat, custom_hmac_proxy, sandbox]
+        return_url:
+          type: string
+          nullable: true
+        cancel_url:
+          type: string
+          nullable: true
+
+    CheckoutResp:
+      type: object
+      required: [ok, order_id, sku, amount_cents, currency, provider_hint, provider]
+      properties:
+        ok:
+          type: boolean
+        order_id:
+          type: string
+        sku:
+          type: string
+        amount_cents:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        provider_hint:
+          type: string
+        provider:
+          type: string
+        checkout_url:
+          type: string
+          nullable: true
+        qr_code_url:
+          type: string
+          nullable: true
+
+    OrderRecord:
+      type: object
+      required:
+        - order_id
+        - user_id
+        - sku
+        - amount_cents
+        - currency
+        - refunded_amount_cents
+        - status
+        - provider
+        - created_at
+      properties:
+        order_id:
+          type: string
+        user_id:
+          type: string
+        user_email:
+          type: string
+          nullable: true
+        sku:
+          type: string
+        amount_cents:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        refunded_amount_cents:
+          type: integer
+          format: int64
+        status:
+          type: string
+        provider:
+          type: string
+        checkout_url:
+          type: string
+          nullable: true
+        qr_code_url:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+        paid_at:
+          type: string
+          nullable: true
+        refunded_at:
+          type: string
+          nullable: true
+        provider_trade_no:
+          type: string
+          nullable: true
+        refund_request_id:
+          type: string
+          nullable: true
+        refund_channel_status:
+          type: string
+          nullable: true
+        refund_provider_id:
+          type: string
+          nullable: true
+
+    OrdersListResp:
+      type: object
+      required: [ok, orders]
+      properties:
+        ok:
+          type: boolean
+        orders:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrderRecord"
+
+    OrderReceipt:
+      type: object
+      required:
+        - receipt_number
+        - order_id
+        - user_id
+        - email
+        - sku
+        - description
+        - amount_cents
+        - currency
+        - refunded_amount_cents
+        - status
+        - provider
+        - created_at
+      properties:
+        receipt_number:
+          type: string
+        order_id:
+          type: string
+        user_id:
+          type: string
+        email:
+          type: string
+        sku:
+          type: string
+        description:
+          type: string
+        amount_cents:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        refunded_amount_cents:
+          type: integer
+          format: int64
+        status:
+          type: string
+        provider:
+          type: string
+        checkout_url:
+          type: string
+          nullable: true
+        qr_code_url:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+        paid_at:
+          type: string
+          nullable: true
+        refunded_at:
+          type: string
+          nullable: true
+        provider_trade_no:
+          type: string
+          nullable: true
+        refund_channel_status:
+          type: string
+          nullable: true
+        refund_provider_id:
+          type: string
+          nullable: true
+
+    OrderReceiptResp:
+      type: object
+      required:
+        - ok
+        - receipt_number
+        - order_id
+        - user_id
+        - email
+        - sku
+        - description
+        - amount_cents
+        - currency
+        - refunded_amount_cents
+        - status
+        - provider
+        - created_at
+        - receipt
+      properties:
+        ok:
+          type: boolean
+        receipt_number:
+          type: string
+        order_id:
+          type: string
+        user_id:
+          type: string
+        email:
+          type: string
+        sku:
+          type: string
+        description:
+          type: string
+        amount_cents:
+          type: integer
+          format: int64
+        currency:
+          type: string
+        refunded_amount_cents:
+          type: integer
+          format: int64
+        status:
+          type: string
+        provider:
+          type: string
+        provider_trade_no:
+          type: string
+          nullable: true
+        refund_channel_status:
+          type: string
+          nullable: true
+        refund_provider_id:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+        paid_at:
+          type: string
+          nullable: true
+        refunded_at:
+          type: string
+          nullable: true
+        receipt:
+          $ref: "#/components/schemas/OrderReceipt"
+
+    BillingWebhookPayload:
+      type: object
+      required: [order_id]
+      properties:
+        order_id:
+          type: string
+        provider_trade_no:
+          type: string
+          nullable: true
+
+    BillingWebhookResp:
+      type: object
+      required: [ok, idempotent]
+      properties:
+        ok:
+          type: boolean
+        idempotent:
+          type: boolean
+
+    ProviderWebhookResp:
+      type: object
+      required: [ok, provider]
+      properties:
+        ok:
+          type: boolean
+        code:
+          type: string
+          nullable: true
+        message:
+          type: string
+          nullable: true
+        provider:
+          type: string
+        event_type:
+          type: string
+          nullable: true
+        order_id:
+          type: string
+          nullable: true
+        provider_trade_no:
+          type: string
+          nullable: true
+        refund_provider_id:
+          type: string
+          nullable: true
+        action:
+          type: string
+          nullable: true
+        activated:
+          type: boolean
+          nullable: true
+        reverted:
+          type: boolean
+          nullable: true
+
+    RelayUsageItem:
+      type: object
+      required: [event_id, user_id, shared_project_id, bytes]
+      properties:
+        event_id:
+          type: string
+        user_id:
+          type: string
+        shared_project_id:
+          type: string
+        reservation_id:
+          type: string
+          nullable: true
+        bytes:
+          type: integer
+          format: int64
+        finalize:
+          type: boolean
+          default: false
+
+    RelayUsageBatchPayload:
+      type: object
+      required: [reports]
+      properties:
+        reports:
+          type: array
+          items:
+            $ref: "#/components/schemas/RelayUsageItem"
+
+    UserRelayBalance:
+      type: object
+      required: [total_used_bytes, remaining_bytes]
+      properties:
+        total_used_bytes:
+          type: integer
+          format: int64
+        remaining_bytes:
+          type: integer
+          format: int64
+
+    RelayUsageResp:
+      type: object
+      required: [ok, applied, duplicates_skipped, user_balances]
+      properties:
+        ok:
+          type: boolean
+        applied:
+          type: integer
+        duplicates_skipped:
+          type: integer
+        user_balances:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/UserRelayBalance"
+
+    TemplateCatalogItem:
+      type: object
+      required:
+        - id
+        - owner_user_id
+        - slug
+        - name
+        - profile
+        - visibility
+        - latest_version
+        - status
+        - description
+        - created_at
+        - is_official
+        - category
+        - tags
+        - license
+        - upstream_url
+      properties:
+        id:
+          type: string
+        owner_user_id:
+          type: string
+        slug:
+          type: string
+        name:
+          type: string
+        profile:
+          type: string
+        visibility:
+          type: string
+        latest_version:
+          type: string
+        status:
+          type: string
+        description:
+          type: string
+        created_at:
+          type: string
+        is_official:
+          type: boolean
+        category:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        license:
+          type: string
+        upstream_url:
+          type: string
+
+    TemplatesListResp:
+      type: object
+      required: [ok, templates]
+      properties:
+        ok:
+          type: boolean
+        templates:
+          type: array
+          items:
+            $ref: "#/components/schemas/TemplateCatalogItem"
+
+    ScanReport:
+      type: object
+      required:
+        - is_zstd_archive
+        - entry_count
+        - total_uncompressed_bytes
+        - flagged_for_review
+        - warnings
+        - scanned_at
+        - spec_compliant
+        - has_wizard_schema
+        - missing_required_files
+      properties:
+        is_zstd_archive:
+          type: boolean
+        entry_count:
+          type: integer
+        total_uncompressed_bytes:
+          type: integer
+          format: int64
+        flagged_for_review:
+          type: boolean
+        warnings:
+          type: array
+          items:
+            type: string
+        scanned_at:
+          type: string
+        spec_compliant:
+          type: boolean
+        detected_profile:
+          type: string
+          nullable: true
+        has_wizard_schema:
+          type: boolean
+        missing_required_files:
+          type: array
+          items:
+            type: string
+
+    PublishTemplateReq:
+      type: object
+      required: [slug, name, profile, visibility, version, tplpkg_b64]
+      properties:
+        slug:
+          type: string
+        name:
+          type: string
+        profile:
+          type: string
+          enum: [web, script, ai-llm, monorepo, app, hardware]
+        visibility:
+          type: string
+          enum: [free_public, designated_paid]
+        version:
+          type: string
+        description:
+          type: string
+          default: ""
+        tplpkg_b64:
+          type: string
+          format: byte
+        category:
+          type: string
+          nullable: true
+        tags:
+          type: array
+          nullable: true
+          items:
+            type: string
+        license:
+          type: string
+          nullable: true
+        upstream_url:
+          type: string
+          nullable: true
+
+    AdminPublishOfficialReq:
+      type: object
+      required: [slug, name, profile, version, tplpkg_b64]
+      properties:
+        slug:
+          type: string
+        name:
+          type: string
+        profile:
+          type: string
+          enum: [web, script, ai-llm, monorepo, app, hardware]
+        visibility:
+          type: string
+          nullable: true
+        version:
+          type: string
+        description:
+          type: string
+          default: ""
+        tplpkg_b64:
+          type: string
+          format: byte
+        category:
+          type: string
+          nullable: true
+        tags:
+          type: array
+          nullable: true
+          items:
+            type: string
+        license:
+          type: string
+          nullable: true
+        upstream_url:
+          type: string
+          nullable: true
+
+    PublishTemplateResp:
+      type: object
+      required:
+        - ok
+        - template_id
+        - is_official
+        - visibility
+        - category
+        - tags
+        - license
+        - upstream_url
+        - latest_version
+        - package_sha256
+        - status
+        - review_status
+        - scan_report
+      properties:
+        ok:
+          type: boolean
+        template_id:
+          type: string
+        is_official:
+          type: boolean
+        visibility:
+          type: string
+        category:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        license:
+          type: string
+        upstream_url:
+          type: string
+        latest_version:
+          type: string
+        package_sha256:
+          type: string
+        status:
+          type: string
+        review_status:
+          type: string
+        flagged_for_review:
+          type: boolean
+          nullable: true
+        scan_report:
+          $ref: "#/components/schemas/ScanReport"
+
+    PublishVersionReq:
+      type: object
+      required: [version, tplpkg_b64]
+      properties:
+        version:
+          type: string
+        changelog:
+          type: string
+          default: ""
+        tplpkg_b64:
+          type: string
+          format: byte
+
+    PublishVersionResp:
+      type: object
+      required:
+        - ok
+        - template_id
+        - version
+        - latest_version
+        - changelog
+        - package_sha256
+        - status
+        - review_status
+        - scan_report
+      properties:
+        ok:
+          type: boolean
+        template_id:
+          type: string
+        is_official:
+          type: boolean
+          nullable: true
+        visibility:
+          type: string
+          nullable: true
+        category:
+          type: string
+          nullable: true
+        tags:
+          type: array
+          nullable: true
+          items:
+            type: string
+        version:
+          type: string
+        latest_version:
+          type: string
+        changelog:
+          type: string
+        package_sha256:
+          type: string
+        status:
+          type: string
+        review_status:
+          type: string
+        flagged_for_review:
+          type: boolean
+          nullable: true
+        scan_report:
+          $ref: "#/components/schemas/ScanReport"
+
+    CsvGrantsReq:
+      type: object
+      required: [csv_text]
+      properties:
+        csv_text:
+          type: string
+
+    CsvGrantsResp:
+      type: object
+      required: [ok, template_id, granted_count, skipped_unregistered, skipped_unpaid]
+      properties:
+        ok:
+          type: boolean
+        template_id:
+          type: string
+        granted_count:
+          type: integer
+        skipped_unregistered:
+          type: integer
+        skipped_unpaid:
+          type: integer
+
+    CreateInviteCodeReq:
+      type: object
+      properties:
+        max_uses:
+          type: integer
+          format: int64
+          default: 10000
+        code:
+          type: string
+          nullable: true
+
+    CreateInviteCodeResp:
+      type: object
+      required: [ok, template_id, invite_code, max_uses]
+      properties:
+        ok:
+          type: boolean
+        template_id:
+          type: string
+        invite_code:
+          type: string
+        max_uses:
+          type: integer
+          format: int64
+
+    RedeemCodeReq:
+      type: object
+      required: [code]
+      properties:
+        code:
+          type: string
+
+    RedeemCodeResp:
+      type: object
+      required: [ok, template_id]
+      properties:
+        ok:
+          type: boolean
+        template_id:
+          type: string
+
+    WebhookGrantPayload:
+      type: object
+      required: [grantee_email_or_id]
+      properties:
+        grantee_email_or_id:
+          type: string
+
+    WebhookGrantResp:
+      type: object
+      required: [ok, grantee_user_id]
+      properties:
+        ok:
+          type: boolean
+        grantee_user_id:
+          type: string
+
+    AcquireTemplateResp:
+      type: object
+      required:
+        - ok
+        - template_id
+        - version
+        - package_sha256
+        - package_signature_b64
+        - registry_public_key_b64
+        - expires_at
+        - download_url
+      properties:
+        ok:
+          type: boolean
+        template_id:
+          type: string
+        version:
+          type: string
+        package_sha256:
+          type: string
+        package_signature_b64:
+          type: string
+        registry_public_key_b64:
+          type: string
+        expires_at:
+          type: integer
+          format: int64
+        download_url:
+          type: string
+
+    SuspendTemplateResp:
+      type: object
+      required: [ok, template_id, status]
+      properties:
+        ok:
+          type: boolean
+        template_id:
+          type: string
+        status:
+          type: string
+
+    UnsuspendTemplateReq:
+      type: object
+      properties:
+        reason:
+          type: string
+          nullable: true
+
+    UnsuspendTemplateResp:
+      type: object
+      required: [ok, template_id, status, review_status]
+      properties:
+        ok:
+          type: boolean
+        template_id:
+          type: string
+        status:
+          type: string
+        review_status:
+          type: string
+
+    AdminOverview:
+      type: object
+      required:
+        - users_total
+        - users_active
+        - users_banned
+        - active_paid_memberships
+        - templates_total
+        - templates_pending
+        - templates_active
+        - templates_suspended
+        - orders_total
+        - orders_paid
+        - orders_refunded
+        - total_revenue_cents
+        - total_revenue_usd_cents
+        - total_revenue_cny_fen
+        - revenue_by_currency
+        - total_relay_bytes_used
+      properties:
+        users_total:
+          type: integer
+          format: int64
+        users_active:
+          type: integer
+          format: int64
+        users_banned:
+          type: integer
+          format: int64
+        active_paid_memberships:
+          type: integer
+          format: int64
+        templates_total:
+          type: integer
+          format: int64
+        templates_pending:
+          type: integer
+          format: int64
+        templates_active:
+          type: integer
+          format: int64
+        templates_suspended:
+          type: integer
+          format: int64
+        orders_total:
+          type: integer
+          format: int64
+        orders_paid:
+          type: integer
+          format: int64
+        orders_refunded:
+          type: integer
+          format: int64
+        total_revenue_cents:
+          type: integer
+          format: int64
+        total_revenue_usd_cents:
+          type: integer
+          format: int64
+        total_revenue_cny_fen:
+          type: integer
+          format: int64
+        revenue_by_currency:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+        total_relay_bytes_used:
+          type: integer
+          format: int64
+
+    AdminOverviewResp:
+      type: object
+      required:
+        - ok
+        - users_total
+        - users_active
+        - users_banned
+        - active_paid_memberships
+        - templates_total
+        - templates_pending
+        - templates_active
+        - templates_suspended
+        - orders_total
+        - orders_paid
+        - orders_refunded
+        - total_revenue_cents
+        - total_revenue_usd_cents
+        - total_revenue_cny_fen
+        - revenue_by_currency
+        - total_relay_bytes_used
+        - overview
+      properties:
+        ok:
+          type: boolean
+        users_total:
+          type: integer
+          format: int64
+        users_active:
+          type: integer
+          format: int64
+        users_banned:
+          type: integer
+          format: int64
+        active_paid_memberships:
+          type: integer
+          format: int64
+        templates_total:
+          type: integer
+          format: int64
+        templates_pending:
+          type: integer
+          format: int64
+        templates_active:
+          type: integer
+          format: int64
+        templates_suspended:
+          type: integer
+          format: int64
+        orders_total:
+          type: integer
+          format: int64
+        orders_paid:
+          type: integer
+          format: int64
+        orders_refunded:
+          type: integer
+          format: int64
+        total_revenue_cents:
+          type: integer
+          format: int64
+        total_revenue_usd_cents:
+          type: integer
+          format: int64
+        total_revenue_cny_fen:
+          type: integer
+          format: int64
+        revenue_by_currency:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+        total_relay_bytes_used:
+          type: integer
+          format: int64
+        overview:
+          $ref: "#/components/schemas/AdminOverview"
+
+    AdminTemplateItem:
+      type: object
+      required:
+        - id
+        - owner_user_id
+        - owner_email
+        - slug
+        - name
+        - profile
+        - visibility
+        - latest_version
+        - status
+        - review_status
+        - security_scan_json
+        - rejection_reason
+        - package_sha256
+        - description
+        - is_official
+        - category
+        - tags
+        - created_at
+      properties:
+        id:
+          type: string
+        owner_user_id:
+          type: string
+        owner_email:
+          type: string
+        slug:
+          type: string
+        name:
+          type: string
+        profile:
+          type: string
+        visibility:
+          type: string
+        latest_version:
+          type: string
+        status:
+          type: string
+        review_status:
+          type: string
+        security_scan_json:
+          type: string
+        rejection_reason:
+          type: string
+        package_sha256:
+          type: string
+        description:
+          type: string
+        is_official:
+          type: boolean
+        category:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+
+    AdminTemplatesListResp:
+      type: object
+      required: [ok, templates]
+      properties:
+        ok:
+          type: boolean
+        templates:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminTemplateItem"
+
+    ReviewTemplateReq:
+      type: object
+      required: [action]
+      properties:
+        action:
+          type: string
+          enum: [approve, reject, suspend]
+        reason:
+          type: string
+          nullable: true
+
+    ReviewTemplateResp:
+      type: object
+      required: [ok, template_id, status, review_status, rejection_reason, template]
+      properties:
+        ok:
+          type: boolean
+        template_id:
+          type: string
+        status:
+          type: string
+        review_status:
+          type: string
+        rejection_reason:
+          type: string
+        template:
+          $ref: "#/components/schemas/AdminTemplateItem"
+
+    AdminUserItem:
+      type: object
+      required:
+        - id
+        - email
+        - email_verified
+        - status
+        - role
+        - created_at
+        - is_paid_member
+        - relay_included_bytes
+        - relay_topup_bytes
+        - relay_total_used_bytes
+      properties:
+        id:
+          type: string
+        email:
+          type: string
+        email_verified:
+          type: boolean
+        status:
+          type: string
+        role:
+          type: string
+        created_at:
+          type: string
+        membership_status:
+          type: string
+          nullable: true
+        is_paid_member:
+          type: boolean
+        membership_expires_at:
+          type: string
+          nullable: true
+        relay_included_bytes:
+          type: integer
+          format: int64
+        relay_topup_bytes:
+          type: integer
+          format: int64
+        relay_total_used_bytes:
+          type: integer
+          format: int64
+
+    AdminUsersListResp:
+      type: object
+      required: [ok, users]
+      properties:
+        ok:
+          type: boolean
+        users:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminUserItem"
+
+    UpdateUserStatusReq:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [active, banned]
+        reason:
+          type: string
+          nullable: true
+
+    UpdateUserStatusResp:
+      type: object
+      required: [ok, user_id, status]
+      properties:
+        ok:
+          type: boolean
+        user_id:
+          type: string
+        status:
+          type: string
+
+    GrantMembershipReq:
+      type: object
+      required: [days]
+      properties:
+        days:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 3650
+        reason:
+          type: string
+          nullable: true
+
+    GrantMembershipResp:
+      type: object
+      required: [ok, user_id, days, membership_expires_at]
+      properties:
+        ok:
+          type: boolean
+        user_id:
+          type: string
+        days:
+          type: integer
+          format: int64
+        membership_expires_at:
+          type: string
+
+    AdminRefundReq:
+      type: object
+      properties:
+        reason:
+          type: string
+          nullable: true
+
+    AdminRefundResp:
+      type: object
+      required: [ok, order_id, refunded, status, order_status]
+      properties:
+        ok:
+          type: boolean
+        order_id:
+          type: string
+        refunded:
+          type: boolean
+        status:
+          type: string
+        order_status:
+          type: string
+        refund_request_id:
+          type: string
+          nullable: true
+        refund_channel_status:
+          type: string
+          nullable: true
+        refund_provider_id:
+          type: string
+          nullable: true
+
+    AdminAuditLogItem:
+      type: object
+      required: [id, admin_actor, action, target_id, detail_json, created_at]
+      properties:
+        id:
+          type: string
+        admin_actor:
+          type: string
+        action:
+          type: string
+        target_id:
+          type: string
+        detail_json:
+          type: string
+        created_at:
+          type: string
+
+    AdminAuditLogsResp:
+      type: object
+      required: [ok, audit_logs]
+      properties:
+        ok:
+          type: boolean
+        audit_logs:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminAuditLogItem"
+
+    CreateSharedProjectReq:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+
+    CreateSharedProjectResp:
+      type: object
+      required: [ok, shared_project_id, name, key_epoch, max_members]
+      properties:
+        ok:
+          type: boolean
+        shared_project_id:
+          type: string
+        name:
+          type: string
+        key_epoch:
+          type: integer
+          format: int64
+        max_members:
+          type: integer
+          format: int64
+
+    SharedProjectSummary:
+      type: object
+      required: [shared_project_id, owner_user_id, name, created_at, my_role, key_epoch]
+      properties:
+        shared_project_id:
+          type: string
+        owner_user_id:
+          type: string
+        name:
+          type: string
+        created_at:
+          type: string
+        my_role:
+          type: string
+        key_epoch:
+          type: integer
+          format: int64
+
+    SharedProjectsListResp:
+      type: object
+      required: [ok, shared_projects]
+      properties:
+        ok:
+          type: boolean
+        shared_projects:
+          type: array
+          items:
+            $ref: "#/components/schemas/SharedProjectSummary"
+
+    AddMemberReq:
+      type: object
+      required: [email_or_id]
+      properties:
+        email_or_id:
+          type: string
+
+    AddMemberResp:
+      type: object
+      required: [ok, shared_project_id, member_user_id]
+      properties:
+        ok:
+          type: boolean
+        shared_project_id:
+          type: string
+        member_user_id:
+          type: string
+
+    SharedProjectMemberItem:
+      type: object
+      required: [user_id, email, role, node_id]
+      properties:
+        user_id:
+          type: string
+        email:
+          type: string
+        role:
+          type: string
+        node_id:
+          type: string
+        public_key_b64:
+          type: string
+          nullable: true
+        workspace_manifest_blake3:
+          type: string
+          nullable: true
+        last_seen_at:
+          type: string
+          nullable: true
+
+    MembersListResp:
+      type: object
+      required: [ok, shared_project_id, key_epoch, members]
+      properties:
+        ok:
+          type: boolean
+        shared_project_id:
+          type: string
+        key_epoch:
+          type: integer
+          format: int64
+        members:
+          type: array
+          items:
+            $ref: "#/components/schemas/SharedProjectMemberItem"
+
+    RemoveMemberResp:
+      type: object
+      required: [ok, shared_project_id, removed_user_id, key_rotation_required, key_epoch]
+      properties:
+        ok:
+          type: boolean
+        shared_project_id:
+          type: string
+        removed_user_id:
+          type: string
+        key_rotation_required:
+          type: boolean
+        key_epoch:
+          type: integer
+          format: int64
+
+    RendezvousReq:
+      type: object
+      required: [node_id]
+      properties:
+        node_id:
+          type: string
+        direct_addrs:
+          type: array
+          items:
+            type: string
+        public_key_b64:
+          type: string
+          nullable: true
+        workspace_manifest_blake3:
+          type: string
+          nullable: true
+
+    PeerEntry:
+      type: object
+      required: [user_id, role, node_id, direct_addrs]
+      properties:
+        user_id:
+          type: string
+        role:
+          type: string
+        node_id:
+          type: string
+        direct_addrs:
+          type: array
+          items:
+            type: string
+        public_key_b64:
+          type: string
+          nullable: true
+        workspace_manifest_blake3:
+          type: string
+          nullable: true
+        last_seen_at:
+          type: string
+          nullable: true
+
+    RendezvousResp:
+      type: object
+      required: [ok, shared_project_id, key_epoch, peers]
+      properties:
+        ok:
+          type: boolean
+        shared_project_id:
+          type: string
+        key_epoch:
+          type: integer
+          format: int64
+        peers:
+          type: array
+          items:
+            $ref: "#/components/schemas/PeerEntry"
+
+    TicketReq:
+      type: object
+      required: [node_id]
+      properties:
+        node_id:
+          type: string
+        relay_id:
+          type: string
+          nullable: true
+        requested_bytes:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+
+    RelayTicket:
+      type: object
+      required:
+        - version
+        - ticket_id
+        - reservation_id
+        - relay_id
+        - user_id
+        - shared_project_id
+        - node_id
+        - max_bps
+        - reserved_bytes
+        - remaining_bytes
+        - issued_used_bytes
+        - expires_at
+        - signature_b64
+      properties:
+        version:
+          type: integer
+          example: 2
+        ticket_id:
+          type: string
+        reservation_id:
+          type: string
+        relay_id:
+          type: string
+        user_id:
+          type: string
+        shared_project_id:
+          type: string
+        node_id:
+          type: string
+        max_bps:
+          type: integer
+          format: int64
+        reserved_bytes:
+          type: integer
+          format: int64
+        remaining_bytes:
+          type: integer
+          format: int64
+        issued_used_bytes:
+          type: integer
+          format: int64
+        expires_at:
+          type: integer
+          format: int64
+        signature_b64:
+          type: string
+
+    IssueRelayTicketResp:
+      type: object
+      required: [ok, ticket, relay_pub_b64]
+      properties:
+        ok:
+          type: boolean
+        ticket:
+          $ref: "#/components/schemas/RelayTicket"
+        relay_pub_b64:
+          type: string

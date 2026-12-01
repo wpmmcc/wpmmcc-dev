@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Parser;
 use rmcp::{
@@ -14,10 +15,13 @@ use rmcp::{
     transport::io::stdio,
 };
 use serde::Deserialize;
-use wpmmcc_core_bus::{CallerContext, CommandBus, ProfileConfig, sandbox};
+use wpmmcc_core_bus::{
+    CallerContext, CommandBus, ProfileConfig, owner::OwnerClient, sandbox,
+};
 use wpmmcc_protocol::{
     AssetType, BoardCard, BoardColumn, ChecklistItem, CommandEnvelope, CommandError,
-    CommandRequest, DecisionOption, EnvAction, ErrorCode, IssueStatus, ResponseMeta, WpmmccProject,
+    CommandRequest, DecisionOption, EnvAction, ErrorCode, IdempotencyMode, IssueStatus,
+    PermissionLevel, ResponseMeta, WpmmccProject,
 };
 
 #[derive(Parser)]
@@ -137,8 +141,18 @@ pub struct PrepareReleaseParams {
 }
 
 #[derive(Clone)]
+pub enum BusExecutor {
+    /// In-process bus retained strictly for unit tests (`WpmmccMcpServer::new`).
+    InProcess(Box<CommandBus>),
+    /// Single runtime execution owner client used by live `wpmmcc-dev-mcp`.
+    Remote(Arc<tokio::sync::RwLock<OwnerClient>>),
+    /// Fail-closed state when runtime execution owner is unavailable at startup.
+    Unavailable(CommandError),
+}
+
+#[derive(Clone)]
 pub struct WpmmccMcpServer {
-    bus: CommandBus,
+    executor: BusExecutor,
     project_dir: PathBuf,
     caller: CallerContext,
     tool_router: ToolRouter<Self>,
@@ -146,6 +160,10 @@ pub struct WpmmccMcpServer {
 
 impl WpmmccMcpServer {
     pub fn new(bus: CommandBus, project_dir: PathBuf) -> Self {
+        Self::with_executor(BusExecutor::InProcess(Box::new(bus)), project_dir)
+    }
+
+    pub fn with_executor(executor: BusExecutor, project_dir: PathBuf) -> Self {
         let session_project_id = sandbox::find_project_root(&project_dir)
             .and_then(|root| fs::read_to_string(root.join("wpmmcc.json")).ok())
             .and_then(|raw| serde_json::from_str::<WpmmccProject>(&raw).ok())
@@ -160,7 +178,7 @@ impl WpmmccMcpServer {
         let session_id = format!("{agent_prefix}-{}-{short_uuid}", std::process::id());
 
         Self {
-            bus,
+            executor,
             project_dir,
             caller: CallerContext::AgentMcp {
                 session_project_id,
@@ -178,13 +196,99 @@ impl WpmmccMcpServer {
         }
     }
 
+    fn session_project_id(&self) -> Option<String> {
+        match &self.caller {
+            CallerContext::AgentMcp {
+                session_project_id, ..
+            } => session_project_id.clone(),
+            _ => None,
+        }
+    }
+
     async fn dispatch_json(&self, req: CommandRequest) -> String {
-        let command_id = req.command_id();
-        let env = self.bus.dispatch(&self.caller, Some(&self.project_dir), req).await;
-        self.bus.notify_daemon_for_envelope(&env).await;
+        let command_id = req.command_id().to_string();
+        let env = match &self.executor {
+            BusExecutor::InProcess(bus) => {
+                let env = bus.dispatch(&self.caller, Some(&self.project_dir), req).await;
+                bus.notify_daemon_for_envelope(&env).await;
+                env
+            }
+            BusExecutor::Remote(client_lock) => {
+                let is_pure_read = req.permission_level() == PermissionLevel::L0Read
+                    && req.descriptor().idempotency_mode == IdempotencyMode::PureRead;
+                let (client_snapshot, prev_instance_id) = {
+                    let guard = client_lock.read().await;
+                    (guard.clone(), guard.daemon_info().instance_id.clone())
+                };
+                match client_snapshot
+                    .dispatch(&self.caller, Some(&self.project_dir), req.clone())
+                    .await
+                {
+                    Ok(env) => env,
+                    Err(err) if err.code == ErrorCode::OwnerUnavailable => {
+                        let refreshed = {
+                            let mut guard = client_lock.write().await;
+                            if guard.daemon_info().instance_id == prev_instance_id {
+                                match OwnerClient::connect_or_spawn(guard.profile(), None, None)
+                                    .await
+                                {
+                                    Ok(new_client) => {
+                                        *guard = new_client.clone();
+                                        Ok(new_client)
+                                    }
+                                    Err(reconnect_err) => Err(reconnect_err),
+                                }
+                            } else {
+                                Ok(guard.clone())
+                            }
+                        };
+                        match refreshed {
+                            Ok(new_client) if is_pure_read => {
+                                match new_client
+                                    .dispatch(&self.caller, Some(&self.project_dir), req)
+                                    .await
+                                {
+                                    Ok(env) => env,
+                                    Err(retry_err) => CommandEnvelope::failure(
+                                        command_id.clone(),
+                                        self.session_project_id(),
+                                        retry_err,
+                                        ResponseMeta::default(),
+                                    ),
+                                }
+                            }
+                            Ok(_) => CommandEnvelope::failure(
+                                command_id.clone(),
+                                self.session_project_id(),
+                                err,
+                                ResponseMeta::default(),
+                            ),
+                            Err(reconnect_err) => CommandEnvelope::failure(
+                                command_id.clone(),
+                                self.session_project_id(),
+                                reconnect_err,
+                                ResponseMeta::default(),
+                            ),
+                        }
+                    }
+                    Err(err) => CommandEnvelope::failure(
+                        command_id.clone(),
+                        self.session_project_id(),
+                        err,
+                        ResponseMeta::default(),
+                    ),
+                }
+            }
+            BusExecutor::Unavailable(err) => CommandEnvelope::failure(
+                command_id.clone(),
+                self.session_project_id(),
+                err.clone(),
+                ResponseMeta::default(),
+            ),
+        };
         serde_json::to_string(&env).unwrap_or_else(|e| {
             self.invalid_action_envelope(
-                command_id,
+                &command_id,
                 ErrorCode::InternalError,
                 format!("Failed to serialize CommandEnvelope: {e}"),
                 "请重试该命令或检查本地控制面日志。",
@@ -420,7 +524,7 @@ impl WpmmccMcpServer {
         }
     }
 
-    #[tool(description = "10. Prepare delivery package manifests and configurations (export and panel deployment triggers remain L3 human-only).")]
+    #[tool(description = "10. Prepare offline delivery package manifests and configurations (`release.export` remains L3 human-only; remote server deployment is retired).")]
     async fn prepare_release_artifacts(&self, Parameters(p): Parameters<PrepareReleaseParams>) -> String {
         self.dispatch_json(CommandRequest::ReleasePrepare {
             version: p.version,
@@ -476,17 +580,29 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let bus = CommandBus::new(profile_cfg.clone());
-    let project_dir = cli
-        .project_dir
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
-    let server = WpmmccMcpServer::new(bus, project_dir);
-
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter("info")
         .init();
+
+    let project_dir = cli
+        .project_dir
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    let executor = match OwnerClient::connect_or_spawn(&profile_cfg, None, None).await {
+        Ok(client) => BusExecutor::Remote(Arc::new(tokio::sync::RwLock::new(client))),
+        Err(err) => {
+            tracing::error!(
+                error_code = ?err.code,
+                message = %err.message,
+                hint = %err.hint,
+                "Failed to connect to single runtime execution owner; failing all MCP tool calls closed without local CommandBus fallback"
+            );
+            BusExecutor::Unavailable(err)
+        }
+    };
+
+    let server = WpmmccMcpServer::with_executor(executor, project_dir);
 
     let running = server.serve(stdio()).await?;
     running.waiting().await?;
@@ -652,7 +768,7 @@ mod tests {
             .await;
         let claim2: serde_json::Value = serde_json::from_str(&claim2_raw).unwrap();
         assert_eq!(claim2["ok"], false);
-        assert_eq!(claim2["error"]["code"], "AUTH_SCOPE_VIOLATION");
+        assert_eq!(claim2["error"]["code"], "LEASE_CONFLICT");
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -751,7 +867,7 @@ mod tests {
             .await;
         let hijack_resolve: serde_json::Value = serde_json::from_str(&hijack_resolve_raw).unwrap();
         assert_eq!(hijack_resolve["ok"], false);
-        assert_eq!(hijack_resolve["error"]["code"], "AUTH_SCOPE_VIOLATION");
+        assert_eq!(hijack_resolve["error"]["code"], "LEASE_CONFLICT");
 
         // srv_a resolves cleanly
         let ok_resolve_raw = srv_a
@@ -851,7 +967,7 @@ mod tests {
             .await;
         let bad_sub: serde_json::Value = serde_json::from_str(&bad_sub_raw).unwrap();
         assert_eq!(bad_sub["ok"], false);
-        assert_eq!(bad_sub["error"]["code"], "INVALID_PARAMS");
+        assert_eq!(bad_sub["error"]["code"], "VERSION_CONFLICT");
 
         // Submit for testing with matching expected_revision succeeds
         let ok_sub_raw = srv
@@ -962,6 +1078,255 @@ mod tests {
             assert!(!err.retryable);
         }
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_tool_descriptions_and_instructions_omit_retired_remote_deploy_promises() {
+        let profile = ProfileConfig::resolve_with_home(&std::env::temp_dir(), Some("mcp-desc-audit"));
+        let server = WpmmccMcpServer::new(CommandBus::new(profile), std::env::temp_dir());
+
+        let forbidden_phrases = [
+            "panel deployment",
+            "deployment trigger",
+            "deploy trigger",
+            "release.trigger",
+            "release trigger",
+            "1panel",
+            "komodo",
+            "coolify",
+            "dokploy",
+            "russh",
+            "remote deploy",
+        ];
+
+        let instructions = server
+            .get_info()
+            .instructions
+            .unwrap_or_default()
+            .to_lowercase();
+        for phrase in forbidden_phrases {
+            assert!(
+                !instructions.contains(phrase),
+                "MCP server instructions contain retired phrase `{phrase}`: {instructions}"
+            );
+        }
+
+        let tools = server.tool_router.list_all();
+        assert_eq!(tools.len(), 10);
+        let mut saw_prepare_release = false;
+        for tool in tools {
+            let desc = tool.description.as_deref().unwrap_or("").to_lowercase();
+            for phrase in forbidden_phrases {
+                assert!(
+                    !desc.contains(phrase),
+                    "MCP tool `{}` description contains retired phrase `{phrase}`: {desc}",
+                    tool.name
+                );
+            }
+            if tool.name == "prepare_release_artifacts" {
+                saw_prepare_release = true;
+                assert!(desc.contains("release.export"));
+                assert!(desc.contains("l3 human-only"));
+                assert!(desc.contains("retired"));
+                assert!(!desc.contains("panel"));
+                assert!(!desc.contains("trigger"));
+            }
+        }
+        assert!(saw_prepare_release);
+    }
+
+    #[tokio::test]
+    async fn mcp_fails_closed_with_owner_unavailable_when_owner_lock_held_and_dead() {
+        use wpmmcc_core_bus::daemon::{DaemonInfo, write_daemon_info_atomic};
+        use wpmmcc_core_bus::owner::OwnerLockGuard;
+
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-mcp-owner-unavail-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        let profile = ProfileConfig::resolve_with_home(&home, Some("mcp-locked"));
+        profile.ensure_dirs().unwrap();
+
+        let guard = OwnerLockGuard::try_acquire(&profile.owner_lock_file).unwrap();
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        write_daemon_info_atomic(
+            &profile.daemon_file,
+            &DaemonInfo {
+                pid: 999_999,
+                profile: profile.profile_name.clone(),
+                instance_id: "own_dead".into(),
+                protocol_version: wpmmcc_protocol::PROTOCOL_VERSION.into(),
+                min_supported_version: wpmmcc_protocol::MIN_SUPPORTED_PROTOCOL_VERSION.into(),
+                listen_addr: dead_addr.to_string(),
+                token: "dead-tok".into(),
+                epoch: "ep-dead".into(),
+                started_at: "2026-12-01T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+
+        let err = OwnerClient::connect_or_spawn(&profile, None, None)
+            .await
+            .err()
+            .expect("must fail closed with OwnerUnavailable");
+        assert_eq!(err.code, ErrorCode::OwnerUnavailable);
+
+        let srv = WpmmccMcpServer::with_executor(BusExecutor::Unavailable(err), proj);
+        let raw = srv
+            .get_project_brief(Parameters(BriefParams {
+                include_standards: true,
+                include_open_issues: true,
+            }))
+            .await;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error"]["code"], "OWNER_UNAVAILABLE");
+
+        drop(guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mcp_remote_executor_reconnects_after_owner_replacement_and_never_retries_mutations_or_bypasses_lock() {
+        use wpmmcc_core_bus::daemon::{DaemonInfo, write_daemon_info_atomic};
+        use wpmmcc_core_bus::owner::{OwnerLockGuard, OwnerServer};
+
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-mcp-reconnect-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proj = root.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        let profile = ProfileConfig::resolve_with_home(&root, Some("mcp-reconnect"));
+        profile.ensure_dirs().unwrap();
+        let bus = CommandBus::new(profile.clone());
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "McpReconnect".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok, "init failed: {:?}", init.error);
+        drop(bus);
+
+        // 1. Start Owner #1 and attach BusExecutor::Remote
+        let mut owner1 = OwnerServer::start(profile.clone(), None).unwrap();
+        let client1 = OwnerClient::connect_existing(&profile, None).await.unwrap();
+        let srv = WpmmccMcpServer::with_executor(
+            BusExecutor::Remote(Arc::new(tokio::sync::RwLock::new(client1))),
+            proj.clone(),
+        );
+
+        let brief1_raw = srv
+            .get_project_brief(Parameters(BriefParams {
+                include_standards: true,
+                include_open_issues: true,
+            }))
+            .await;
+        let brief1: serde_json::Value = serde_json::from_str(&brief1_raw).unwrap();
+        assert_eq!(brief1["ok"], true, "brief1 failed: {brief1}");
+
+        // 2. Simulate Desktop idle handoff: shut down Owner #1 and start Owner #2
+        owner1.shutdown().await;
+        let mut owner2 = OwnerServer::start(profile.clone(), Some("ui-sec".into())).unwrap();
+
+        // 3. PureRead tool auto-reconnects to Owner #2 and succeeds
+        let brief2_raw = srv
+            .get_project_brief(Parameters(BriefParams {
+                include_standards: true,
+                include_open_issues: true,
+            }))
+            .await;
+        let brief2: serde_json::Value = serde_json::from_str(&brief2_raw).unwrap();
+        assert_eq!(brief2["ok"], true, "PureRead must auto-reconnect: {brief2}");
+
+        // 4. Replace Owner #2 with Owner #3, then invoke a mutating tool:
+        //    must refresh client to Owner #3 but MUST NOT auto-retry the mutation.
+        owner2.shutdown().await;
+        let mut owner3 = OwnerServer::start(profile.clone(), Some("ui-sec-3".into())).unwrap();
+
+        let mut_raw = srv
+            .update_board_card(Parameters(BoardCardParams {
+                action: "upsert".into(),
+                card_id: Some("TASK-NO-RETRY".into()),
+                title: Some("Should not auto-retry".into()),
+                column: Some(BoardColumn::Doing),
+                note: None,
+                expected_revision: None,
+                claimed_by: None,
+            }))
+            .await;
+        let mut_val: serde_json::Value = serde_json::from_str(&mut_raw).unwrap();
+        assert_eq!(mut_val["ok"], false);
+        assert_eq!(mut_val["error"]["code"], "OWNER_UNAVAILABLE");
+
+        // Verify TASK-NO-RETRY was NOT created on Owner #3
+        let list_raw = srv
+            .update_board_card(Parameters(BoardCardParams {
+                action: "list".into(),
+                card_id: None,
+                title: None,
+                column: None,
+                note: None,
+                expected_revision: None,
+                claimed_by: None,
+            }))
+            .await;
+        let list_val: serde_json::Value = serde_json::from_str(&list_raw).unwrap();
+        assert_eq!(list_val["ok"], true, "refreshed client must work: {list_val}");
+        let cards = list_val["data"]["cards"].as_array().unwrap();
+        assert!(
+            !cards.iter().any(|c| c["card_id"] == "TASK-NO-RETRY"),
+            "mutating command must never be auto-retried on reconnect: {list_val}"
+        );
+
+        // 5. Shut down Owner #3, hold owner.lock with dead daemon.json -> must still fail closed
+        owner3.shutdown().await;
+        let guard = OwnerLockGuard::try_acquire(&profile.owner_lock_file).unwrap();
+        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        write_daemon_info_atomic(
+            &profile.daemon_file,
+            &DaemonInfo {
+                pid: 999_999,
+                profile: profile.profile_name.clone(),
+                instance_id: "own_dead_reconnect".into(),
+                protocol_version: wpmmcc_protocol::PROTOCOL_VERSION.into(),
+                min_supported_version: wpmmcc_protocol::MIN_SUPPORTED_PROTOCOL_VERSION.into(),
+                listen_addr: dead_addr.to_string(),
+                token: "dead-tok".into(),
+                epoch: "ep-dead".into(),
+                started_at: "2026-12-01T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+
+        let locked_raw = srv
+            .get_project_brief(Parameters(BriefParams {
+                include_standards: true,
+                include_open_issues: true,
+            }))
+            .await;
+        let locked_val: serde_json::Value = serde_json::from_str(&locked_raw).unwrap();
+        assert_eq!(locked_val["ok"], false);
+        assert_eq!(locked_val["error"]["code"], "OWNER_UNAVAILABLE");
+
+        drop(guard);
         let _ = fs::remove_dir_all(&root);
     }
 }

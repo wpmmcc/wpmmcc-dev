@@ -1732,7 +1732,7 @@ fn render_antigravity_rules_md() -> &'static str {
 - **Read-Only Constitution**: Never modify `standards/constitution.md` (maintained exclusively by human owners and platform governance).
 - **`.env` Firewall**: Never read, print, commit, or export `.env` / `.env.*` plaintext secrets (except `.env.prod.example`). Secret values are managed in OS Keyring.
 - **Human Acceptance Gate (`submit_for_testing`)**: Never move a Kanban card directly to `done` (`BoardColumn::Done`). After verifying your work, call `submit_for_testing` with 3-5 plain-language acceptance steps so the human user can verify and approve in the desktop UI.
-- **L3 Human-Only Boundary**: Spec freeze, issue verification, checkpoint restore, release export, and deployment triggers remain L3 human-only actions.
+- **L3 Human-Only Boundary**: Spec freeze, issue verification, checkpoint restore, and offline release export (`release.export`) remain L3 human-only actions (remote server deployment is retired).
 
 ## 10 L0-L2 MCP Tools (`wpmmcc-dev`)
 1. `get_project_brief` — Session start: fetch project charter, spec status, standards summary, port leases, secret key names (never values), and open work counts.
@@ -1744,7 +1744,7 @@ fn render_antigravity_rules_md() -> &'static str {
 7. `manage_issues` — List, create, or resolve issues with fix summaries and reusable knowledge notes (`verify` stays L3 human-only).
 8. `sync_project_assets` — Sync docs, requirements, knowledge notes, or `run.json` manifest (constitution and `.env` remain protected).
 9. `vcs_checkpoint` — Inspect shadow VCS status or create a checkpoint before major edits (`restore` stays L3 human-only).
-10. `prepare_release_artifacts` — Run preflight checks and prepare delivery package manifests (`export` and deployment triggers stay L3 human-only).
+10. `prepare_release_artifacts` — Run preflight checks and prepare offline delivery package manifests (`release.export` stays L3 human-only; remote server deployment is retired).
 "#
 }
 
@@ -3271,5 +3271,43 @@ mod tests {
 
         let _ = fs::remove_dir_all(home);
         let _ = fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn generated_rules_and_skills_omit_retired_deployment_triggers() {
+        let rules = render_antigravity_rules_md();
+        let rules_lower = rules.to_lowercase();
+        let skill_lower = render_wpmmcc_skill_md().to_lowercase();
+        let bridge_lower = render_rule_bridge_block().to_lowercase();
+
+        let forbidden_phrases = [
+            "deployment trigger",
+            "panel deployment",
+            "deploy trigger",
+            "release.trigger",
+            "release trigger",
+            "1panel",
+            "komodo",
+            "coolify",
+            "dokploy",
+            "russh",
+            "remote deploy",
+        ];
+        for (name, text) in [
+            ("antigravity rules", &rules_lower),
+            ("wpmmcc skill", &skill_lower),
+            ("rule bridge", &bridge_lower),
+        ] {
+            for phrase in forbidden_phrases {
+                assert!(
+                    !text.contains(phrase),
+                    "{name} contains retired remote-deploy phrase `{phrase}`"
+                );
+            }
+        }
+
+        assert!(rules_lower.contains("release.export"));
+        assert!(rules_lower.contains("l3 human-only"));
+        assert!(rules_lower.contains("retired"));
     }
 }

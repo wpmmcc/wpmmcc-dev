@@ -38,6 +38,8 @@ pub enum EnvError {
     RuntimeMissing(String),
     #[error("Environment unavailable: {0}")]
     Unavailable(String),
+    #[error("Operation cancelled: {0}")]
+    Cancelled(String),
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1008,6 +1010,18 @@ impl EnvOrchestrator {
         service_id: Option<&str>,
         command: &str,
     ) -> Result<ExecResult, EnvError> {
+        self.exec_service_with_cancel(ctx, recipe, service_id, command, None)
+            .await
+    }
+
+    pub async fn exec_service_with_cancel(
+        &self,
+        ctx: &EnvContext,
+        recipe: &WorkspaceRecipe,
+        service_id: Option<&str>,
+        command: &str,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<ExecResult, EnvError> {
         let spec = match service_id {
             Some(id) => recipe
                 .services
@@ -1035,9 +1049,34 @@ impl EnvOrchestrator {
             }),
         };
         let svc_ctx = service_scoped_context(ctx, &spec);
-        self.try_resolve(&spec.provider)?
-            .exec(&svc_ctx, &spec, command)
+        let _ = self.try_resolve(&spec.provider)?;
+        if is_compose_provider(&spec.provider) {
+            let container_workdir = spec
+                .extensions
+                .get("container_workdir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            exec_compose_service_with_options_and_cancel(
+                &svc_ctx,
+                &spec,
+                command,
+                container_workdir,
+                &BTreeMap::new(),
+                Duration::from_secs(60),
+                cancel_rx,
+            )
             .await
+        } else {
+            run_shell_in_service_with_timeout_and_cancel(
+                &svc_ctx,
+                &spec,
+                command,
+                Duration::from_secs(60),
+                cancel_rx,
+            )
+            .await
+        }
     }
 
     /// Run `prepare_cmd` or infer safe dependency installation for a service (or all services).
@@ -1046,6 +1085,18 @@ impl EnvOrchestrator {
         ctx: &EnvContext,
         recipe: &WorkspaceRecipe,
         target_service: Option<&str>,
+    ) -> Result<serde_json::Value, EnvError> {
+        self.prepare_service_with_cancel(ctx, recipe, target_service, None)
+            .await
+    }
+
+    /// Run `prepare_cmd` or infer safe dependency installation with optional cancellation signal.
+    pub async fn prepare_service_with_cancel(
+        &self,
+        ctx: &EnvContext,
+        recipe: &WorkspaceRecipe,
+        target_service: Option<&str>,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<serde_json::Value, EnvError> {
         let targets: Vec<&ServiceSpec> = match target_service.map(str::trim).filter(|s| !s.is_empty()) {
             Some("all") => recipe.services.iter().collect(),
@@ -1065,8 +1116,11 @@ impl EnvOrchestrator {
 
         let mut results = Vec::with_capacity(targets.len());
         for svc in targets {
+            if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                return Err(EnvError::Cancelled("操作已取消".to_string()));
+            }
             let svc_ctx = service_scoped_context(ctx, svc);
-            let provider = self.try_resolve(&svc.provider)?;
+            let _provider = self.try_resolve(&svc.provider)?;
             let inferred_cmd = infer_prepare_command(&svc_ctx, svc)?;
             let Some(cmd) = inferred_cmd else {
                 results.push(serde_json::json!({
@@ -1079,7 +1133,33 @@ impl EnvOrchestrator {
                 }));
                 continue;
             };
-            let res = provider.exec(&svc_ctx, svc, &cmd).await?;
+            let res = if is_compose_provider(&svc.provider) {
+                let container_workdir = svc
+                    .extensions
+                    .get("container_workdir")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                exec_compose_service_with_options_and_cancel(
+                    &svc_ctx,
+                    svc,
+                    &cmd,
+                    container_workdir,
+                    &BTreeMap::new(),
+                    Duration::from_secs(60),
+                    cancel_rx.clone(),
+                )
+                .await?
+            } else {
+                run_shell_in_service_with_timeout_and_cancel(
+                    &svc_ctx,
+                    svc,
+                    &cmd,
+                    Duration::from_secs(60),
+                    cancel_rx.clone(),
+                )
+                .await?
+            };
             let ok = res.exit_code == 0;
             results.push(serde_json::json!({
                 "service_id": svc.id,
@@ -1569,6 +1649,28 @@ pub async fn exec_compose_service_with_options(
     extra_env: &BTreeMap<String, String>,
     timeout_dur: Duration,
 ) -> Result<ExecResult, EnvError> {
+    exec_compose_service_with_options_and_cancel(
+        ctx,
+        spec,
+        command,
+        container_workdir,
+        extra_env,
+        timeout_dur,
+        None,
+    )
+    .await
+}
+
+/// Execute a command strictly inside an OCI Compose service container with optional cancellation.
+pub async fn exec_compose_service_with_options_and_cancel(
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+    command: &str,
+    container_workdir: Option<&str>,
+    extra_env: &BTreeMap<String, String>,
+    timeout_dur: Duration,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<ExecResult, EnvError> {
     let Some(compose_rel) = spec
         .compose_file
         .as_deref()
@@ -1664,22 +1766,23 @@ pub async fn exec_compose_service_with_options(
         }
     });
 
-    let status = match tokio::time::timeout(timeout_dur, child.wait()).await {
-        Ok(res) => res.map_err(|e| {
-            EnvError::Unavailable(format!("等待 {engine_name} compose exec 进程失败: {e}"))
-        })?,
-        Err(_) => {
-            if let Some(pid) = child_pid {
-                process_mgr::kill_process_group_force(pid).await;
-            }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+    let status = match process_mgr::wait_child_with_cancel(&mut child, timeout_dur, cancel_rx)
+        .await
+        .map_err(|e| EnvError::Unavailable(format!("等待 {engine_name} compose exec 进程失败: {e}")))?
+    {
+        process_mgr::ChildWaitOutcome::Exited(s) => s,
+        process_mgr::ChildWaitOutcome::TimedOut => {
             out_task.abort();
             err_task.abort();
             return Err(EnvError::Exec(format!(
                 "容器命令执行超时 ({}s)",
                 timeout_dur.as_secs().max(1)
             )));
+        }
+        process_mgr::ChildWaitOutcome::Cancelled => {
+            out_task.abort();
+            err_task.abort();
+            return Err(EnvError::Cancelled("容器命令执行已取消".to_string()));
         }
     };
 
@@ -2269,6 +2372,16 @@ pub(crate) async fn run_shell_in_service_with_timeout(
     command: &str,
     timeout_dur: Duration,
 ) -> Result<ExecResult, EnvError> {
+    run_shell_in_service_with_timeout_and_cancel(ctx, spec, command, timeout_dur, None).await
+}
+
+pub(crate) async fn run_shell_in_service_with_timeout_and_cancel(
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+    command: &str,
+    timeout_dur: Duration,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<ExecResult, EnvError> {
     let workdir = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)?;
     let mut effective_env = ctx.scoped_env.clone();
     if !effective_env.contains_key("UV_PYTHON_INSTALL_DIR")
@@ -2358,20 +2471,20 @@ pub(crate) async fn run_shell_in_service_with_timeout(
         }
     });
 
-    let status = match tokio::time::timeout(timeout_dur, child.wait()).await {
-        Ok(res) => res?,
-        Err(_) => {
-            if let Some(pid) = child_pid {
-                process_mgr::kill_process_group_force(pid).await;
-            }
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+    let status = match process_mgr::wait_child_with_cancel(&mut child, timeout_dur, cancel_rx).await? {
+        process_mgr::ChildWaitOutcome::Exited(s) => s,
+        process_mgr::ChildWaitOutcome::TimedOut => {
             out_task.abort();
             err_task.abort();
             return Err(EnvError::Exec(format!(
                 "命令执行超时 ({}s)",
                 timeout_dur.as_secs().max(1)
             )));
+        }
+        process_mgr::ChildWaitOutcome::Cancelled => {
+            out_task.abort();
+            err_task.abort();
+            return Err(EnvError::Cancelled("命令执行已取消".to_string()));
         }
     };
 

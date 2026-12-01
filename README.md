@@ -9,9 +9,9 @@
 `wpmmcc-dev` 不是另一个聊天式 AI IDE，也不接管线上生产服务器运维，而是聚焦于以下 **4 大核心职责**：
 
 1. **本机硬件系统协助 + 多引擎环境编排**：自动体检 CPU/内存/GPU 显存/WSL2/串口驱动/代理冲突，按项目目标动态组合 **Podman / Mise / uv / Pixi / Caddy / mkcert / Ollama**（以及二三期的 App / 智能硬件工具链），零污染私有托管在 `~/.wpmmcc-dev/runtimes/`。
-2. **零内置 LLM 的人机规范共创（软引导 + 硬红线）**：小白填极简启动卡，外部专业 Agent 通过官方 `wpmmcc-dev` CLI 与 `wpmmcc-dev-mcp` 反向发起白话澄清并起草规格书与验收单；流程采用**软规范引导（不卡死编码与提测）**，安全守死 **L3 人类独占红线**（项目作用域监禁、路径穿越拦截、`.env` 隔离脱敏、人类独占生产触发）。
+2. **零内置 LLM 的人机规范共创（软引导 + 硬红线）**：小白填极简启动卡，外部专业 Agent 通过官方 `wpmmcc-dev` CLI 与 `wpmmcc-dev-mcp` 反向发起白话澄清并起草规格书与验收单；流程采用**软规范引导（不卡死编码与提测）**，安全守死 **L3 人类独占红线**（项目作用域监禁、路径穿越拦截、`.env` 隔离脱敏、人类独占离线交付导出）。
 3. **跨平台图形界面 + 完整 CLI/MCP 同源控制面**：基于 **Rust 统一内核 + Tauri 2 + React/TS** 构建，所有业务能力收口在 `CommandBus`，编译期通过 `tauri-specta`、`clap` 与官方 Rust MCP SDK `rmcp`（`stdio` + `Streamable HTTP`）同源暴露。
-4. **可闭源商用的分层生态**：核心客户端、项目管理引擎、模板引擎、P2P 协同与云端控制面严格采用 **MIT / Apache-2.0 / BSD-3** 宽松依赖（彻底零 GPL/AGPL 源码传染）；外部面板（如 1Panel、Coolify、Komodo）与协作平台（GitHub、Gitee、Forgejo、Plane）仅通过外部 HTTP API / Webhook 松耦合对接。
+4. **可闭源商用的分层生态**：核心客户端、项目管理引擎、模板引擎、P2P 协同与云端控制面严格采用 **MIT / Apache-2.0 / BSD-3** 宽松依赖（彻底零 GPL/AGPL 源码传染）；协作平台（GitHub、Gitee、Forgejo、Plane）仅在用户显式 L3 授权下通过外部 HTTP API 同步看板/Issue（`board.sync.external`），而生产部署仅导出纯离线交付包与 `DEPLOY.md` 供用户手动导入自有运维面板（如 1Panel、宝塔、Coolify、Dokploy），绝不直连生产服务器或远程触发面板部署。
 
 ---
 
@@ -38,11 +38,13 @@ flowchart TB
     end
 
     ExtAgent["外部 AI Agent 工具\n(Claude Code / Codex / TRAE / WorkBuddy / Qoder / Cursor 等)"]
-    ExtPanel["外部运维面板与托管平台\n(1Panel / Coolify / Komodo / GitHub / Gitee)"]
+    ExtBoard["外部 Git 与看板托管平台\n(GitHub / Gitee / Forgejo / Plane)"]
+    OfflineBundle["纯离线交付包\n(.tar.gz + DEPLOY.md · 手动导入 1Panel / 宝塔 / Coolify / Dokploy)"]
     Cloud["轻云端商业控制面\n(官网 OAuth / $15 年费 / 万级模板 ACL / 10Mbps 计量中转)"]
 
     ExtAgent <-->|"CLI / MCP / AGENTS.md / SKILL.md"| MCP
-    PM -.->|"标准交付包 / 极薄 API 或 Webhook 触发"| ExtPanel
+    PM -.->|"board.sync.external (L3 显式授权)"| ExtBoard
+    PM -->|"release.export (L3 · 零服务器直连)"| OfflineBundle
     P2P <-->|"优先直连 (mDNS / IPv6 / UDP 打洞); 兜底走计量中转"| Cloud
 ```
 
@@ -86,5 +88,5 @@ flowchart TB
 | **DOC-06** | [06-agent-integration-skills-and-plugins.md](./docs/06-agent-integration-skills-and-plugins.md) | 外部 Agent 三层渐进对接（`AGENTS.md` / `SKILL.md` / MCP）、10+ 工具热更矩阵与防呆 |
 | **DOC-07** | [07-ui-ux-and-domain-adaptive-interaction.md](./docs/07-ui-ux-and-domain-adaptive-interaction.md) | 5 视图桌面信息架构、6 类项目动态 UI 适配、Axum 反代预览抓错与防呆体验 |
 | **DOC-08** | [08-p2p-collaboration-cloud-and-billing.md](./docs/08-p2p-collaboration-cloud-and-billing.md) | 双维项目管理、`iroh` P2P 远程协助与拉取同步、10Mbps/1TB 计量中转与云端控制面 |
-| **DOC-09** | [09-delivery-packaging-and-external-triggers.md](./docs/09-delivery-packaging-and-external-triggers.md) | 多类型标准交付产物、发版前安全扫描、多环境密钥表单与外部面板极薄触发器 |
+| **DOC-09** | [09-delivery-packaging-and-external-triggers.md](./docs/09-delivery-packaging-and-external-triggers.md) | 多类型标准离线交付产物、发版前安全扫描、多环境密钥表单与多平台部署指引规范 |
 | **DOC-10** | [10-qa-sre-dogfooding-and-roadmap.md](./docs/10-qa-sre-dogfooding-and-roadmap.md) | 六层 QA 测试防线、六平台 CI 签名与双轨更新、自举压测（Dogfooding）与分期路线 |

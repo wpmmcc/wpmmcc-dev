@@ -314,6 +314,10 @@ export const MESSAGES = {
   envStopAllBtn: "一键停止全部服务",
   testFullLogLabel: "完整日志（stdout+stderr）：",
   testStderrLogLabel: "错误日志（stderr）：",
+  boardErrVersionConflict: "任务卡片在后台已被更新（版本冲突），已为您自动刷新最新内容，请核对后再操作。",
+  boardErrLeaseConflict: "该任务卡片或工作项正被其他 Agent 会话持有活跃租约，请等待原会话完成、租约过期或先点击「释放 Agent 占用」。",
+  boardErrResourceBusy: "当前资源或项目写入锁正忙（有其他操作正在执行），请稍后重试。",
+  ownerErrorBannerPrefix: "运行时控制器异常",
   },
   en: {
   appSubtitle: "Standardized Environment & Collab Workbench",
@@ -626,6 +630,10 @@ export const MESSAGES = {
   envStopAllBtn: "Stop All Services",
   testFullLogLabel: "Full Log (stdout+stderr): ",
   testStderrLogLabel: "Error Log (stderr): ",
+  boardErrVersionConflict: "This task card was updated in the background (version conflict). Refreshed to the latest revision; please review and retry.",
+  boardErrLeaseConflict: "This task card is currently held under an active lease by another Agent session. Wait for it to finish, let the lease expire, or click Release Agent Lease first.",
+  boardErrResourceBusy: "The project write lock or runtime owner resource is currently busy with another operation. Please retry shortly.",
+  ownerErrorBannerPrefix: "Runtime Owner Error",
   },
 } as const;
 
