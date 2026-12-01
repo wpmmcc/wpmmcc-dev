@@ -2871,7 +2871,12 @@ class ReviewHarness:
             prof_a,
             project_dir=dir_a,
         )
-        assert_true(rc_f1 != 0 and env_f1.get("ok") is False, f"R-05 expected chunk 1 failure on attempt 1: {env_f1}")
+        assert_true(
+            rc_f1 != 0
+            and env_f1.get("ok") is False
+            and "simulated chunk 1 drop" in json.dumps(env_f1, ensure_ascii=False),
+            f"R-05 expected simulated chunk 1 drop failure on attempt 1: {env_f1}",
+        )
         staging_dir = self.home_dir / f".wpmmcc-dev-{prof_a}" / "p2p-staging"
         stg_wire = staging_dir / f"{shr_id}_{r05_tid}.wire"
         stg_meta = staging_dir / f"{shr_id}_{r05_tid}.json"
@@ -3225,7 +3230,13 @@ class ReviewHarness:
     def test_p0_10_missing_compose_cli(self) -> None:
         prof = "p010-compose-prof"
         proj = self.tmp_root / "p010-compose-proj"
-        rc_i, env_i, _ = self.run_cli(["init", "--dir", str(proj), "--name", "P010 Compose", "--project-type", "web"], prof)
+        empty_path_dir = self.tmp_root / "p010-empty-path"
+        empty_path_dir.mkdir(parents=True, exist_ok=True)
+        rc_i, env_i, _ = self.run_cli(
+            ["init", "--dir", str(proj), "--name", "P010 Compose", "--project-type", "web"],
+            prof,
+            env_override={"PATH": str(empty_path_dir)},
+        )
         assert_true(rc_i == 0 and env_i.get("ok"), f"P0-10 init failed: {env_i}")
         (proj / "compose.yml").write_text(
             "services:\n  app:\n    image: alpine:3.20\n    command: ['sleep', '60']\n",
@@ -3242,8 +3253,6 @@ class ReviewHarness:
             'compose_file = "compose.yml"\n',
             encoding="utf-8",
         )
-        empty_path_dir = self.tmp_root / "p010-empty-path"
-        empty_path_dir.mkdir(parents=True, exist_ok=True)
         rc_up, env_up, _ = self.run_cli(
             ["env", "up", "--service", "app"],
             prof,

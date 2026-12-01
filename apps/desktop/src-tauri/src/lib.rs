@@ -324,11 +324,20 @@ async fn shutdown_desktop_owner_if_idle(client: &OwnerClient) {
     if !client.spawned_by_this_client() {
         return;
     }
-    if let Ok(active_ops) = client.list_operations(None, true).await
-        && active_ops.is_empty()
-    {
-        let _ = client.shutdown_if_idle().await;
-    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        if let Ok(active_ops) = client.list_operations(None, true).await
+            && active_ops.is_empty()
+            && client.shutdown_if_idle().await.is_ok()
+        {
+            for _ in 0..40 {
+                if !is_owner_lock_held(&client.profile().owner_lock_file) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+    })
+    .await;
 }
 
 fn resolve_project_id_for_operations(project_dir: Option<&str>) -> Option<String> {
@@ -980,6 +989,15 @@ fn write_ui_e2e_report(
 }
 
 #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+fn exit_ui_e2e_with_fallback(app: &tauri::AppHandle, code: i32) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::process::exit(code);
+    });
+    app.exit(code);
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
 #[tauri::command]
 #[specta::specta]
 fn finish_ui_e2e(
@@ -999,7 +1017,7 @@ fn finish_ui_e2e(
     let app_for_exit = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        app_for_exit.exit(if ok { 0 } else { 1 });
+        exit_ui_e2e_with_fallback(&app_for_exit, if ok { 0 } else { 1 });
     });
     Ok(true)
 }
@@ -3186,7 +3204,7 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                             "error": "native WKWebView E2E timeout (55s)"
                         });
                         let _ = write_ui_e2e_report(&watchdog_path, timeout_payload, meta.as_ref());
-                        watchdog_app.exit(1);
+                        exit_ui_e2e_with_fallback(&watchdog_app, 1);
                     }
                 });
 
@@ -3222,7 +3240,7 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                                 }),
                                 meta.as_ref(),
                             );
-                            driver_app.exit(1);
+                            exit_ui_e2e_with_fallback(&driver_app, 1);
                         }
                     } else {
                         let _ = write_ui_e2e_report(
@@ -3233,7 +3251,7 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                             }),
                             None,
                         );
-                        driver_app.exit(1);
+                        exit_ui_e2e_with_fallback(&driver_app, 1);
                     }
                 });
             }

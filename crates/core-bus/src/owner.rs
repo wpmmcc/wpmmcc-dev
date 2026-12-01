@@ -6,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -207,6 +208,7 @@ struct OwnerState {
     daemon_info: DaemonInfo,
     owner_ui_secret: Option<String>,
     shutdown_tx: watch::Sender<bool>,
+    shutting_down: Arc<AtomicBool>,
     cancelled_emitted: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -336,6 +338,7 @@ impl OwnerServer {
             daemon_info: info.clone(),
             owner_ui_secret: cleaned_ui_secret,
             shutdown_tx: shutdown_tx.clone(),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             cancelled_emitted: Arc::new(Mutex::new(HashSet::new())),
         };
 
@@ -546,8 +549,15 @@ fn check_ui_secret(state: &OwnerState, headers: &HeaderMap) -> Result<(), Comman
     Ok(())
 }
 
-async fn handle_health(State(state): State<OwnerState>) -> Json<ProtocolHandshake> {
-    Json(make_handshake(&state))
+async fn handle_health(State(state): State<OwnerState>) -> Response {
+    if state.shutting_down.load(Ordering::Acquire) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(owner_unavailable("runtime owner 正在关闭，请稍后重试或重新连接")),
+        )
+            .into_response();
+    }
+    Json(make_handshake(&state)).into_response()
 }
 
 async fn handle_handshake(
@@ -555,6 +565,13 @@ async fn handle_handshake(
     headers: HeaderMap,
     Query(query): Query<HandshakeQuery>,
 ) -> Response {
+    if state.shutting_down.load(Ordering::Acquire) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(owner_unavailable("runtime owner 正在关闭，请稍后重试或重新连接")),
+        )
+            .into_response();
+    }
     let requested_ver = headers
         .get("X-Wpmmcc-Protocol-Version")
         .and_then(|v| v.to_str().ok())
@@ -585,6 +602,24 @@ async fn handle_dispatch(
     }
 
     let command_id = payload.request.command_id();
+
+    if state.shutting_down.load(Ordering::Acquire) {
+        let env = CommandEnvelope::<serde_json::Value>::failure(
+            command_id,
+            None,
+            owner_unavailable("runtime owner 正在关闭，请稍后重试或重新连接新 owner"),
+            ResponseMeta::default(),
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(OwnerDispatchResponse {
+                operation_id: String::new(),
+                state: OperationState::Failed,
+                envelope: env,
+            }),
+        )
+            .into_response();
+    }
 
     if let Err(err) = validate_protocol_version(&payload.protocol_version) {
         let env = CommandEnvelope::<serde_json::Value>::failure(
@@ -861,13 +896,15 @@ async fn handle_dispatch(
         })
         .into_response();
     }
-    let _ = state.bus.emit_scoped(
-        "operation.started",
-        project_id.as_deref(),
-        env_project_id.as_deref(),
-        Some(&operation_id),
-        serde_json::json!({ "command_id": command_id }),
-    );
+    if !is_pure_read {
+        let _ = state.bus.emit_scoped(
+            "operation.started",
+            project_id.as_deref(),
+            env_project_id.as_deref(),
+            Some(&operation_id),
+            serde_json::json!({ "command_id": command_id }),
+        );
+    }
 
     let mut env = state
         .bus
@@ -940,7 +977,7 @@ async fn handle_dispatch(
         (final_state, should_emit)
     };
 
-    if should_emit_event {
+    if should_emit_event && (!is_pure_read || final_state == OperationState::Cancelled) {
         let evt_name = match final_state {
             OperationState::Cancelled => "operation.cancelled",
             OperationState::Succeeded => "operation.completed",
@@ -1427,20 +1464,30 @@ async fn handle_owner_shutdown(State(state): State<OwnerState>, headers: HeaderM
             .into_response();
     }
 
-    let bus = state.bus.clone();
+    let already_shutting_down = state.shutting_down.swap(true, Ordering::AcqRel);
     let daemon_file = state.bus.profile.daemon_file.clone();
     let pid = state.daemon_info.pid;
     let instance_id = state.daemon_info.instance_id.clone();
-    let shutdown_tx = state.shutdown_tx.clone();
 
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        bus.shutdown_managed_services().await;
-        cleanup_daemon_file_matching(&daemon_file, pid, Some(&instance_id));
-        let _ = shutdown_tx.send(true);
-    });
+    cleanup_daemon_file_matching(&daemon_file, pid, Some(&instance_id));
 
-    Json(serde_json::json!({ "ok": true, "shutting_down": true })).into_response()
+    if !already_shutting_down {
+        let bus = state.bus.clone();
+        let shutdown_tx = state.shutdown_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            bus.shutdown_managed_services().await;
+            cleanup_daemon_file_matching(&daemon_file, pid, Some(&instance_id));
+            let _ = shutdown_tx.send(true);
+        });
+    }
+
+    let mut resp = Json(serde_json::json!({ "ok": true, "shutting_down": true })).into_response();
+    resp.headers_mut().insert(
+        axum::http::header::CONNECTION,
+        HeaderValue::from_static("close"),
+    );
+    resp
 }
 
 async fn handle_owner_notify(
@@ -1531,11 +1578,17 @@ impl OwnerClient {
             });
         }
 
-        // 2. Check owner.lock: if held by another process, wait briefly in case owner is booting,
-        //    otherwise FAIL CLOSED with OwnerUnavailable (NEVER spawn or fall back!).
+        // 2. Check owner.lock: if held by another process, wait briefly in case owner is booting
+        //    or shutting down; if lock is released, fall through to Step 3 (spawn); otherwise FAIL
+        //    CLOSED with OwnerUnavailable (NEVER dual-owner fallback!).
         if is_owner_lock_held(&profile.owner_lock_file) {
-            for _ in 0..5 {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut lock_released = false;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if !is_owner_lock_held(&profile.owner_lock_file) {
+                    lock_released = true;
+                    break;
+                }
                 if let Some(info) = read_daemon_info(&profile.daemon_file)
                     && probe_owner_health(&probe_http, &info, profile).await.is_ok()
                 {
@@ -1548,10 +1601,12 @@ impl OwnerClient {
                     });
                 }
             }
-            return Err(owner_unavailable(&format!(
-                "profile `{}` 的 owner.lock 已被占用，但 /health 不可达或超时，已安全拒绝双主降级",
-                profile.profile_name
-            )));
+            if !lock_released && is_owner_lock_held(&profile.owner_lock_file) {
+                return Err(owner_unavailable(&format!(
+                    "profile `{}` 的 owner.lock 已被占用，但 /health 不可达或超时，已安全拒绝双主降级",
+                    profile.profile_name
+                )));
+            }
         }
 
         // 3. Unheld: spawn detached `wpmmcc-dev __owner --profile <p>`.
@@ -1670,6 +1725,14 @@ impl OwnerClient {
             .map_err(|e| owner_unavailable(&format!("Owner dispatch 请求失败: {e}")))?;
         if resp.status() == StatusCode::UNAUTHORIZED {
             return Err(owner_unavailable("Owner Bearer 认证被拒绝"));
+        }
+        if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+            if let Ok(parsed) = resp.json::<OwnerDispatchResponse>().await
+                && let Some(err) = parsed.envelope.error
+            {
+                return Err(err);
+            }
+            return Err(owner_unavailable("Owner 正在关闭，请重新连接新 owner"));
         }
         resp.json::<OwnerDispatchResponse>()
             .await
@@ -1929,6 +1992,7 @@ impl OwnerClient {
             .http
             .post(&url)
             .bearer_auth(&self.info.token)
+            .header(reqwest::header::CONNECTION, "close")
             .send()
             .await
             .map_err(|e| owner_unavailable(&format!("关闭 idle owner 失败: {e}")))?;
@@ -2673,6 +2737,186 @@ mod tests {
             .unwrap();
         assert_eq!(ok_replay.operation_id, board_a.operation_id);
         assert!(ok_replay.envelope.ok);
+
+        owner.shutdown().await;
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn a01_immediate_post_shutdown_fails_health_cleans_daemon_and_releases_lock_for_respawn() {
+        let home = temp_home("shutdown-race");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("shutdownrace"));
+        profile.ensure_dirs().unwrap();
+
+        let mut owner = OwnerServer::start(profile.clone(), None).unwrap();
+        let stale_info = owner.info().clone();
+        let wait_task = tokio::spawn(async move {
+            owner.wait_for_shutdown().await;
+        });
+
+        let client = OwnerClient::connect_existing(&profile, None).await.unwrap();
+        client.shutdown_if_idle().await.unwrap();
+
+        // Immediately after /v1/owner/shutdown returns 200 OK:
+        // 1. daemon.json must already be removed.
+        assert!(
+            !profile.daemon_file.exists(),
+            "daemon.json must be removed BEFORE /v1/owner/shutdown returns 200 OK"
+        );
+
+        // 2. /health, /v1/handshake, and /v1/dispatch must fail closed immediately (503 OwnerUnavailable).
+        let probe_http = build_owner_http_client(Duration::from_millis(500)).unwrap();
+        let health_err = probe_owner_health(&probe_http, &stale_info, &profile)
+            .await
+            .expect_err("probe_owner_health must reject dying owner immediately after shutdown");
+        assert_eq!(health_err.code, ErrorCode::OwnerUnavailable);
+
+        let hs_err = client
+            .handshake()
+            .await
+            .expect_err("handshake must reject dying owner immediately after shutdown");
+        assert_eq!(hs_err.code, ErrorCode::OwnerUnavailable);
+
+        match client
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: None,
+                },
+                None,
+                CommandRequest::ProjectList,
+            )
+            .await
+        {
+            Err(err) => assert_eq!(err.code, ErrorCode::OwnerUnavailable),
+            Ok(env) => {
+                assert!(!env.ok, "dispatch on dying owner must never succeed");
+                assert_eq!(
+                    env.error.as_ref().map(|e| e.code),
+                    Some(ErrorCode::OwnerUnavailable)
+                );
+            }
+        }
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .expect("owner wait_for_shutdown must finish cleanly");
+        assert!(!is_owner_lock_held(&profile.owner_lock_file));
+
+        // 3. Step 2 in connect_or_spawn must detect lock release and fall through to Step 3 (spawn).
+        let lock_guard = OwnerLockGuard::try_acquire(&profile.owner_lock_file).unwrap();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(lock_guard);
+        });
+        let sentinel_cli = home.join("nonexistent-wpmmcc-cli-sentinel");
+        fs::write(&sentinel_cli, b"").unwrap();
+        let spawn_err = OwnerClient::connect_or_spawn(&profile, None, Some(&sentinel_cli))
+            .await
+            .err()
+            .expect("non-executable sentinel cli path cannot spawn");
+        let _ = releaser.await;
+        assert!(
+            !spawn_err.message.contains("owner.lock 已被占用"),
+            "connect_or_spawn Step 2 failed to fall through to Step 3 after owner.lock release: {}",
+            spawn_err.message
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn a01_pure_read_dispatch_does_not_emit_operation_bus_events() {
+        let home = temp_home("pure-read-events");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("pureread"));
+        let proj = home.join("proj-pure");
+        fs::create_dir_all(&proj).unwrap();
+
+        let mut owner = OwnerServer::start(profile.clone(), None).unwrap();
+        let client = OwnerClient::connect_existing(&profile, None).await.unwrap();
+
+        let before = client.poll_events(None, None).await.unwrap();
+
+        let list_res = client
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: None,
+                },
+                None,
+                CommandRequest::ProjectList,
+            )
+            .await
+            .unwrap();
+        assert!(list_res.ok, "err={:?}", list_res.error);
+
+        let doc_res = client
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: None,
+                },
+                None,
+                CommandRequest::HwDoctor,
+            )
+            .await
+            .unwrap();
+        assert!(doc_res.ok, "err={:?}", doc_res.error);
+
+        let after_reads = client
+            .poll_events(Some(before.current_seq), Some(&before.epoch))
+            .await
+            .unwrap();
+        let op_events_for_reads: Vec<_> = after_reads
+            .events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.event.as_str(),
+                    "operation.started" | "operation.completed" | "operation.failed"
+                )
+            })
+            .collect();
+        assert!(
+            op_events_for_reads.is_empty(),
+            "PureRead commands must not emit operation.* bus events, got: {:?}",
+            op_events_for_reads
+        );
+
+        // Mutating command MUST still emit operation.started and operation.completed.
+        let init_res = client
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: None,
+                },
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Pure Read Verify".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(init_res.ok, "err={:?}", init_res.error);
+
+        let after_mut = client
+            .poll_events(Some(after_reads.current_seq), Some(&after_reads.epoch))
+            .await
+            .unwrap();
+        assert!(
+            after_mut.events.iter().any(|e| e.event == "operation.started"),
+            "mutating command must still emit operation.started"
+        );
+        assert!(
+            after_mut
+                .events
+                .iter()
+                .any(|e| e.event == "operation.completed"),
+            "mutating command must still emit operation.completed"
+        );
 
         owner.shutdown().await;
         let _ = fs::remove_dir_all(home);

@@ -173,6 +173,20 @@ def sign_ed25519_registry_envelope(
     }
 
 
+def format_ephemeral_minisign_updater_pubkey(raw_pub_b64: str) -> str:
+    raw_pub_32 = base64.b64decode(raw_pub_b64)
+    if len(raw_pub_32) != 32:
+        raise RuntimeError(f"Unexpected Ed25519 public key length: {len(raw_pub_32)}")
+    seq_id = bytes(range(8))
+    key_id = os.urandom(8)
+    while key_id == seq_id:
+        key_id = os.urandom(8)
+    raw_42 = b"Ed" + key_id + raw_pub_32
+    inner_b64 = base64.b64encode(raw_42).decode("ascii")
+    outer_text = f"untrusted comment: ephemeral native-window-e2e updater pubkey\n{inner_b64}\n".encode("utf-8")
+    return base64.b64encode(outer_text).decode("ascii")
+
+
 def build_mock_helper_server(
     tmp_dir: pathlib.Path,
 ) -> tuple[socketserver.TCPServer, int, list[str], threading.Thread, str]:
@@ -395,6 +409,7 @@ def main() -> int:
             env = os.environ.copy()
             env["WPMMCC_SECRET_BACKEND"] = "file"
             env["WPMMCC_UPDATER_ENDPOINT"] = updater_url
+            env["WPMMCC_UPDATER_PUBKEY"] = format_ephemeral_minisign_updater_pubkey(registry_pubkey)
             env["WPMMCC_E2E_HELPER_URL"] = helper_url
             env["WPMMCC_E2E_REGISTRY_PUBKEY"] = registry_pubkey
             existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""

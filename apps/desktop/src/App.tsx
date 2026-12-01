@@ -31,6 +31,7 @@ import {
   subscribeBusEvents,
   subscribeDeeplinkAuth,
   watchProject,
+  type BusEvent,
   type DiagnosticBundleReportDto,
   type IndexedProjectDto,
   type SearchHitDto,
@@ -43,6 +44,83 @@ import DeliveryTab from "./components/DeliveryTab";
 import WorkspaceSafetyTab from "./components/WorkspaceSafetyTab";
 import CloudCollabTab from "./components/CloudCollabTab";
 import { joinOsPath } from "./utils/paths";
+
+const PURE_READ_COMMAND_IDS = new Set([
+  "hw.doctor",
+  "runtime.mirror_race",
+  "adapter.scan",
+  "brief.get",
+  "spec.get",
+  "decision.list",
+  "board.list",
+  "issue.list",
+  "vcs.checkpoint.status",
+  "release.preflight",
+  "deploy.history.list",
+  "project.list",
+  "project.search",
+  "change.delta.list",
+  "secret.list_keys",
+  "template.preview",
+  "cloud.session.status",
+  "p2p.identity",
+  "p2p.sync.diff",
+  "runtime.catalog.list",
+  "template.catalog.official",
+  "hw.serial.list",
+  "hw.serial.read",
+  "worktree.list",
+  "cloud.templates.list",
+  "cloud.shared_projects.list",
+  "p2p.sync.inbox",
+  "audit.log.list",
+  "agent.run.list",
+]);
+
+export function shouldRefreshOnBusEvent(evt: BusEvent): boolean {
+  if (evt.resync_required || evt.event === "bus.resync_required") {
+    return true;
+  }
+  if (evt.event === "operation.started" || evt.event === "e2e.native.ping") {
+    return false;
+  }
+  if (
+    evt.event === "operation.completed" ||
+    evt.event === "operation.failed" ||
+    evt.event === "operation.cancelled"
+  ) {
+    const detailObj =
+      evt.detail && typeof evt.detail === "object" && !Array.isArray(evt.detail)
+        ? (evt.detail as Record<string, unknown>)
+        : null;
+    const commandId =
+      detailObj && typeof detailObj.command_id === "string"
+        ? detailObj.command_id.trim()
+        : "";
+    if (commandId && PURE_READ_COMMAND_IDS.has(commandId)) {
+      return false;
+    }
+    return true;
+  }
+  return true;
+}
+
+export function handleBusEvent(
+  evt: BusEvent,
+  actions: {
+    setLastBusEvent: (value: string) => void;
+    loadProjects: () => void;
+    bumpRefreshToken: () => void;
+  }
+): void {
+  const detailText = formatBusEventDetail(evt.detail);
+  actions.setLastBusEvent(detailText ? `${evt.event}: ${detailText}` : evt.event);
+  if (!shouldRefreshOnBusEvent(evt)) {
+    return;
+  }
+  actions.loadProjects();
+  actions.bumpRefreshToken();
+}
 
 export type ViewId = "charter" | "board" | "preview" | "issues" | "safety" | "collab" | "delivery";
 
@@ -176,15 +254,13 @@ export default function App() {
     let unlistenDeep: (() => void) | undefined;
 
     void subscribeBusEvents((evt) => {
-      const detailText = formatBusEventDetail(evt.detail);
-      setLastBusEvent(detailText ? `${evt.event}: ${detailText}` : evt.event);
-      if (evt.resync_required || evt.event === "bus.resync_required") {
-        void loadProjects();
-        setRefreshToken((n) => n + 1);
-        return;
-      }
-      setRefreshToken((n) => n + 1);
-      void loadProjects();
+      handleBusEvent(evt, {
+        setLastBusEvent,
+        loadProjects: () => {
+          void loadProjects();
+        },
+        bumpRefreshToken: () => setRefreshToken((n) => n + 1),
+      });
     }).then((fn) => {
       unlistenBus = fn;
     });
