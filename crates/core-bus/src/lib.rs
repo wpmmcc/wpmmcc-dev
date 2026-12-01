@@ -2170,6 +2170,7 @@ impl CommandBus {
     async fn handle_agent_scan(&self, project_dir: Option<&Path>) -> Vec<AgentAdapterStatus> {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let mcp_bin = self.resolve_effective_mcp_bin();
+        let extra_args = self.mcp_extra_args();
         let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
         let resolved_proj = project_dir.and_then(sandbox::find_project_root);
         let mut list = wpmmcc_agent_adapters::scan_agents_scoped(
@@ -2178,7 +2179,7 @@ impl CommandBus {
             &mcp_bin,
             Some(&adapters_override),
         );
-        if mcp_bin.is_file() && !verify_mcp_binary_handshake(&mcp_bin).await {
+        if mcp_bin.is_file() && !verify_mcp_binary_handshake(&mcp_bin, &extra_args).await {
             for adapter in &mut list {
                 if adapter.status == "connected_healthy" {
                     adapter.status = "connected_needs_update".to_string();
@@ -2210,7 +2211,7 @@ impl CommandBus {
             scope,
             Some(&adapters_override),
         )?;
-        if mcp_bin.is_file() && !verify_mcp_binary_handshake(&mcp_bin).await {
+        if mcp_bin.is_file() && !verify_mcp_binary_handshake(&mcp_bin, &extra_args).await {
             if status.status == "connected_healthy" {
                 status.status = "connected_needs_update".to_string();
             }
@@ -6175,7 +6176,7 @@ fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-async fn verify_mcp_binary_handshake(mcp_bin: &Path) -> bool {
+async fn verify_mcp_binary_handshake(mcp_bin: &Path, extra_args: &[String]) -> bool {
     type CacheKey = (PathBuf, Option<SystemTime>);
     static CACHE: OnceLock<Mutex<HashMap<CacheKey, bool>>> = OnceLock::new();
 
@@ -6192,6 +6193,7 @@ async fn verify_mcp_binary_handshake(mcp_bin: &Path) -> bool {
     }
 
     let ok = match tokio::process::Command::new(mcp_bin)
+        .args(extra_args)
         .arg("--self-check")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -6199,7 +6201,7 @@ async fn verify_mcp_binary_handshake(mcp_bin: &Path) -> bool {
         .kill_on_drop(true)
         .spawn()
     {
-        Ok(child) => match tokio::time::timeout(Duration::from_secs(3), child.wait_with_output()).await
+        Ok(child) => match tokio::time::timeout(Duration::from_secs(15), child.wait_with_output()).await
         {
             Ok(Ok(out)) if out.status.success() => serde_json::from_slice::<serde_json::Value>(&out.stdout)
                 .ok()
@@ -9474,6 +9476,37 @@ mod tests {
         let home = temp_dir("agy-bus-e2e");
         let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("agy-e2e")));
         let proj = home.join("demo-ws");
+
+        if !bus.resolve_effective_mcp_bin().is_file() {
+            fs::create_dir_all(&bus.profile.bin_dir).unwrap();
+            let mcp_bin = bus.profile.mcp_binary_path();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::write(
+                    &mcp_bin,
+                    "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":10,\"l3_exposed\":false}'\n",
+                )
+                .unwrap();
+                fs::set_permissions(&mcp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                let stub_rs = home.join("mcp_self_check_stub.rs");
+                fs::write(
+                    &stub_rs,
+                    "fn main() { println!(\"{\\\"ok\\\":true,\\\"tool_count\\\":10,\\\"l3_exposed\\\":false}\"); }\n",
+                )
+                .unwrap();
+                let st = std::process::Command::new("rustc")
+                    .arg(&stub_rs)
+                    .arg("-o")
+                    .arg(&mcp_bin)
+                    .status()
+                    .expect("compile windows mcp self-check stub");
+                assert!(st.success(), "failed to compile windows mcp stub");
+            }
+        }
 
         let init_res = bus
             .dispatch(

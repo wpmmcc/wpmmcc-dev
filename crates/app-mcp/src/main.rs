@@ -399,32 +399,36 @@ fn default_upsert() -> String {
 async fn main() -> anyhow::Result<()> {
     let cli = McpCli::parse();
     let profile_cfg = ProfileConfig::resolve(cli.profile.as_deref());
+
+    if cli.self_check {
+        let tools: Vec<String> = WpmmccMcpServer::tool_router()
+            .list_all()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        let l3_exposed = wpmmcc_protocol::ALL_COMMAND_DESCRIPTORS.iter().any(|d| {
+            d.permission == wpmmcc_protocol::PermissionLevel::L3HumanOnly
+                && (d.mcp_tool_name.is_some() || tools.iter().any(|t| t == d.command_id))
+        });
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": tools.len() == 10 && !l3_exposed,
+                "profile": profile_cfg.profile_name,
+                "tool_count": tools.len(),
+                "tools": tools,
+                "l3_exposed": l3_exposed
+            })
+        );
+        return Ok(());
+    }
+
     let bus = CommandBus::new(profile_cfg.clone());
     let project_dir = cli
         .project_dir
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     let server = WpmmccMcpServer::new(bus, project_dir);
-
-    if cli.self_check {
-        let tools: Vec<String> = server
-            .tool_router
-            .list_all()
-            .into_iter()
-            .map(|t| t.name.to_string())
-            .collect();
-        println!(
-            "{}",
-            serde_json::json!({
-                "ok": true,
-                "profile": profile_cfg.profile_name,
-                "tool_count": tools.len(),
-                "tools": tools,
-                "l3_exposed": false
-            })
-        );
-        return Ok(());
-    }
 
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
