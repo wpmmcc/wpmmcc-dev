@@ -636,71 +636,9 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
     resp
 }
 
-#[derive(Debug, Deserialize)]
-struct RunManifestFile {
-    #[serde(default)]
-    schema_version: Option<String>,
-    #[serde(default)]
-    targets: Vec<RunTargetDef>,
-    #[serde(flatten)]
-    unknown_fields: BTreeMap<String, serde_json::Value>,
-}
-
-fn validate_relative_workdir_str(raw: &str) -> Result<(), String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    if trimmed.contains('\0')
-        || trimmed.starts_with('/')
-        || trimmed.starts_with('\\')
-        || (trimmed.len() >= 2
-            && trimmed.as_bytes()[0].is_ascii_alphabetic()
-            && trimmed.as_bytes()[1] == b':')
-    {
-        return Err(format!("run.json workdir 禁止使用绝对路径: {trimmed}"));
-    }
-    let p = Path::new(trimmed);
-    if p.is_absolute()
-        || p.components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
-    {
-        return Err(format!("run.json workdir 禁止越界路径片段 `..`: {trimmed}"));
-    }
-    Ok(())
-}
-
 /// Parse and strictly validate declarative `run.json` manifest content.
-pub fn parse_and_validate_run_manifest(raw: &str) -> Result<Vec<RunTargetDef>, String> {
-    let parsed: RunManifestFile =
-        serde_json::from_str(raw).map_err(|e| format!("解析 run.json 失败: {e}"))?;
-    if let Some(ref ver) = parsed.schema_version
-        && ver.trim() != "1.0"
-    {
-        return Err(format!(
-            "不支持的 run.json schema_version `{ver}`，当前仅支持 \"1.0\""
-        ));
-    }
-    let bad_keys: Vec<&str> = parsed
-        .unknown_fields
-        .keys()
-        .map(String::as_str)
-        .filter(|k| *k != "extensions")
-        .collect();
-    if !bad_keys.is_empty() {
-        return Err(format!(
-            "run.json 包含不支持的顶级字段: {}（扩展字段请放入 \"extensions\"）",
-            bad_keys.join(", ")
-        ));
-    }
-    for target in &parsed.targets {
-        if let Some(ref wd) = target.workdir {
-            validate_relative_workdir_str(wd)?;
-        }
-    }
-    Ok(parsed.targets)
-}
+pub use wpmmcc_protocol::parse_and_validate_run_manifest;
+use wpmmcc_protocol::validate_relative_workdir_str;
 
 /// Load and validate declarative test targets from `<project_root>/run.json`.
 pub fn load_run_targets(project_root: &Path) -> Result<Vec<RunTargetDef>, String> {
@@ -925,18 +863,33 @@ pub async fn execute_run_target_in_context_with_timeout(
         let mut merged_scoped = env_ctx
             .map(|c| c.scoped_env.clone())
             .unwrap_or_default();
-        for (k, v) in scoped_env {
-            merged_scoped.insert(k.clone(), v.clone());
-        }
-        let effective_ctx = wpmmcc_env_providers::EnvContext {
+        let temp_ctx = wpmmcc_env_providers::EnvContext {
             project_id: env_ctx
                 .map(|c| c.project_id.clone())
                 .unwrap_or_else(|| read_project_id_fallback(project_root)),
             project_root: project_root.to_path_buf(),
-            scoped_env: merged_scoped,
+            scoped_env: BTreeMap::new(),
             allocated_ports: env_ctx
                 .map(|c| c.allocated_ports.clone())
                 .unwrap_or_default(),
+        };
+        if wpmmcc_env_providers::effective_service_port(&temp_ctx, svc).is_none() {
+            merged_scoped.remove("PORT");
+            merged_scoped.remove("WPMMCC_PORT");
+            merged_scoped.remove("APP_PORT");
+        }
+        merged_scoped.insert("WPMMCC_SERVICE_ID".to_string(), svc.id.clone());
+        for (k, v) in wpmmcc_env_providers::service_port_env_vars(&temp_ctx, svc, None) {
+            merged_scoped.insert(k, v);
+        }
+        for (k, v) in scoped_env {
+            merged_scoped.insert(k.clone(), v.clone());
+        }
+        let effective_ctx = wpmmcc_env_providers::EnvContext {
+            project_id: temp_ctx.project_id,
+            project_root: project_root.to_path_buf(),
+            scoped_env: merged_scoped,
+            allocated_ports: temp_ctx.allocated_ports,
         };
         let mut extra_env = BTreeMap::new();
         for (k, v) in input_envs {
@@ -993,12 +946,9 @@ pub async fn execute_run_target_in_context_with_timeout(
     let mut effective_env = env_ctx
         .map(|c| c.scoped_env.clone())
         .unwrap_or_default();
-    for (k, v) in scoped_env {
-        effective_env.insert(k.clone(), v.clone());
-    }
 
     if let Some(ref svc) = bound_service {
-        // Use ONLY the bound service's declared runtimes and allocated port!
+        // Use ONLY the bound service's declared runtimes, service id, and allocated port!
         for (k, v) in &svc.runtimes {
             if !v.trim().is_empty() {
                 declared_runtimes.insert(k.clone(), v.clone());
@@ -1014,8 +964,14 @@ pub async fn execute_run_target_in_context_with_timeout(
                 .map(|c| c.allocated_ports.clone())
                 .unwrap_or_default(),
         };
+        if wpmmcc_env_providers::effective_service_port(&temp_ctx, svc).is_none() {
+            effective_env.remove("PORT");
+            effective_env.remove("WPMMCC_PORT");
+            effective_env.remove("APP_PORT");
+        }
+        effective_env.insert("WPMMCC_SERVICE_ID".to_string(), svc.id.clone());
         for (k, v) in wpmmcc_env_providers::service_port_env_vars(&temp_ctx, svc, None) {
-            effective_env.entry(k).or_insert(v);
+            effective_env.insert(k, v);
         }
     } else if let Ok(recipe) = wpmmcc_env_providers::load_workspace_recipe(project_root) {
         for svc in recipe.services {
@@ -1025,6 +981,10 @@ pub async fn execute_run_target_in_context_with_timeout(
                 }
             }
         }
+    }
+
+    for (k, v) in scoped_env {
+        effective_env.insert(k.clone(), v.clone());
     }
 
     for (k, v) in input_envs {
@@ -1978,6 +1938,215 @@ compose_service = "api"
         assert!(box_res.stderr_log_path.is_some());
         let recorded = fs::read_to_string(&args_log).unwrap();
         assert!(recorded.contains("exec -T -e WPMMCC_RUN_INPUT_0=hello_box api sh -lc"), "recorded={recorded}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn m06_run_target_bound_to_second_service_overrides_first_service_port_and_sets_service_id() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("m06-proxy");
+        fs::create_dir_all(dir.join("deploy")).unwrap();
+        fs::write(
+            dir.join("deploy/docker-compose.yml"),
+            "services:\n  db_api:\n    image: alpine:3.20\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("workspace.toml"),
+            r#"schema_version = "1.0"
+profile = "monorepo"
+
+[[services]]
+id = "web"
+label = "Web"
+provider = "mise"
+workdir = "."
+port = 41001
+
+[[services]]
+id = "api"
+label = "API"
+provider = "mise"
+workdir = "."
+port = 41002
+
+[[services]]
+id = "db_api"
+label = "DB API"
+provider = "docker-compose"
+compose_file = "deploy/docker-compose.yml"
+compose_service = "db_api"
+port = 41003
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("run.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": "1.0",
+                "targets": [
+                    {
+                        "id": "api_check",
+                        "label": "API Check",
+                        "service_id": "api",
+                        "command": "echo \"PORT=$PORT WPMMCC_PORT=$WPMMCC_PORT WPMMCC_PORT_API=$WPMMCC_PORT_API WPMMCC_SERVICE_ID=$WPMMCC_SERVICE_ID\"",
+                        "inputs": []
+                    },
+                    {
+                        "id": "db_check",
+                        "label": "DB Check",
+                        "service_id": "db_api",
+                        "command": "echo ok",
+                        "inputs": []
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        // Simulate build_env_context(..., None) populating first service `web`'s port
+        scoped_env.insert("PORT".to_string(), "41001".to_string());
+        scoped_env.insert("WPMMCC_PORT".to_string(), "41001".to_string());
+        scoped_env.insert("WPMMCC_PORT_WEB".to_string(), "41001".to_string());
+        scoped_env.insert("WPMMCC_PORT_API".to_string(), "41002".to_string());
+        scoped_env.insert("WPMMCC_PORT_DB_API".to_string(), "41003".to_string());
+
+        let mut alloc = BTreeMap::new();
+        alloc.insert("web".to_string(), 41001);
+        alloc.insert("api".to_string(), 41002);
+        alloc.insert("db_api".to_string(), 41003);
+
+        let env_ctx = wpmmcc_env_providers::EnvContext {
+            project_id: "proj_m06".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports: alloc,
+        };
+
+        let res = execute_run_target_in_context(
+            &dir,
+            "api_check",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(&env_ctx),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            res.stdout_excerpt.contains("PORT=41002")
+                && res.stdout_excerpt.contains("WPMMCC_PORT=41002")
+                && res.stdout_excerpt.contains("WPMMCC_PORT_API=41002")
+                && res.stdout_excerpt.contains("WPMMCC_SERVICE_ID=api"),
+            "expected api port 41002 and WPMMCC_SERVICE_ID=api, got: {}",
+            res.stdout_excerpt
+        );
+
+        // Explicit caller override still takes highest precedence
+        let mut override_env = BTreeMap::new();
+        override_env.insert("PORT".to_string(), "49999".to_string());
+        let ov_res = execute_run_target_in_context(
+            &dir,
+            "api_check",
+            &BTreeMap::new(),
+            &override_env,
+            Some(&env_ctx),
+        )
+        .await
+        .unwrap();
+        assert!(
+            ov_res.stdout_excerpt.contains("PORT=49999")
+                && ov_res.stdout_excerpt.contains("WPMMCC_SERVICE_ID=api"),
+            "explicit scoped_env override must win, got: {}",
+            ov_res.stdout_excerpt
+        );
+
+        // Container-bound target also overrides stale first-service port and sets WPMMCC_SERVICE_ID
+        let fake_bin = dir.join("fakebin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let env_log = dir.join("docker_env.log");
+        let docker_bin = fake_bin.join("docker");
+        fs::write(
+            &docker_bin,
+            format!(
+                "#!/bin/sh\necho \"PORT=$PORT WPMMCC_PORT=$WPMMCC_PORT WPMMCC_SERVICE_ID=$WPMMCC_SERVICE_ID\" >> \"{}\"\necho ok\n",
+                env_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut container_override = BTreeMap::new();
+        container_override.insert("PATH".to_string(), fake_bin.to_string_lossy().to_string());
+        let box_res = execute_run_target_in_context(
+            &dir,
+            "db_check",
+            &BTreeMap::new(),
+            &container_override,
+            Some(&env_ctx),
+        )
+        .await
+        .unwrap();
+        assert_eq!(box_res.exit_code, 0);
+        let recorded = fs::read_to_string(&env_log).unwrap();
+        assert!(
+            recorded.contains("PORT=41003 WPMMCC_PORT=41003 WPMMCC_SERVICE_ID=db_api"),
+            "container path leaked wrong port or lacked WPMMCC_SERVICE_ID: {recorded}"
+        );
+
+        // Container-bound target with explicit caller PORT override must preserve PORT=49999
+        let mut container_port_override = container_override.clone();
+        container_port_override.insert("PORT".to_string(), "49999".to_string());
+        let box_ov_res = execute_run_target_in_context(
+            &dir,
+            "db_check",
+            &BTreeMap::new(),
+            &container_port_override,
+            Some(&env_ctx),
+        )
+        .await
+        .unwrap();
+        assert_eq!(box_ov_res.exit_code, 0);
+        let recorded2 = fs::read_to_string(&env_log).unwrap();
+        assert!(
+            recorded2.contains("PORT=49999 WPMMCC_PORT=41003 WPMMCC_SERVICE_ID=db_api"),
+            "container path failed to preserve explicit PORT=49999 override: {recorded2}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn m08_rejects_unknown_run_target_and_input_fields_without_host_fallback() {
+        let dir = temp_dir("m08-proxy");
+        fs::write(
+            dir.join("run.json"),
+            r#"{
+                "schema_version": "1.0",
+                "targets": [
+                    {
+                        "id": "typo_target",
+                        "label": "Typo Target",
+                        "command": "echo SHOULD_NOT_RUN_ON_HOST",
+                        "service_idd": "api"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let err = execute_run_target(&dir, "typo_target", &BTreeMap::new(), &BTreeMap::new())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("service_idd"),
+            "expected rejection mentioning `service_idd`, got: {err}"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

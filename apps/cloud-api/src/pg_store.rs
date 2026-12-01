@@ -16,11 +16,11 @@ use crate::{
     },
     auth::{AuthedUser, MeQuotaData, SessionInfo},
     billing::{OrderRecord, RelayUsageItem, UserRelayBalance, compute_chained_membership_expiry},
-    collab::{PeerEntry, SharedProjectMemberItem},
+    collab::{PeerEntry, ReservedRelayTicketGrant, SharedProjectMemberItem},
     db::{
-        MAX_ACTIVE_DEVICES_PER_USER, MAX_MEMBERS_PER_SHARED_PROJECT, MAX_PUBLISHED_TEMPLATES,
-        MAX_SHARED_PROJECTS_PER_USER, MIGRATION_0008_LEGACY_REFUND_V2, ONE_TB_BYTES,
-        next_ledger_id,
+        DEFAULT_RELAY_RESERVATION_BYTES, MAX_ACTIVE_DEVICES_PER_USER,
+        MAX_MEMBERS_PER_SHARED_PROJECT, MAX_PUBLISHED_TEMPLATES, MAX_SHARED_PROJECTS_PER_USER,
+        MIGRATION_0008_LEGACY_REFUND_V2, ONE_TB_BYTES, next_ledger_id,
     },
     templates::{
         NewTemplateRecord, NewTemplateVersionRecord, TemplateCatalogItem, TemplateListFilters,
@@ -44,6 +44,8 @@ pub const PG_MIGRATION_0008: &str =
     include_str!("../migrations/0008_reconcile_legacy_refund_grants.sql");
 pub const PG_MIGRATION_0009: &str =
     include_str!("../migrations/0009_refund_attempt_id.sql");
+pub const PG_MIGRATION_0010: &str =
+    include_str!("../migrations/0010_relay_quota_reservations.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -55,6 +57,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0007", PG_MIGRATION_0007),
     ("0008", PG_MIGRATION_0008),
     ("0009", PG_MIGRATION_0009),
+    ("0010", PG_MIGRATION_0010),
 ];
 
 /// PostgreSQL transactional advisory lock SQL statements (ISS-17 / N-41).
@@ -79,6 +82,7 @@ pub const EXPECTED_TABLES: &[&str] = &[
     "membership_grants",
     "quota_topup_batches",
     "relay_quotas",
+    "relay_quota_reservations",
     "relay_usage_events",
     "billing_orders",
     "billing_refund_events",
@@ -2168,7 +2172,7 @@ impl PgMirrorStore {
         let touched_users: BTreeSet<&str> = reports.iter().map(|r| r.user_id.as_str()).collect();
         let unique_users: BTreeSet<&str> = reports
             .iter()
-            .filter(|r| r.bytes > 0)
+            .filter(|r| r.bytes > 0 || (r.bytes == 0 && r.finalize))
             .map(|r| r.user_id.as_str())
             .collect();
         for uid in unique_users {
@@ -2176,17 +2180,23 @@ impl PgMirrorStore {
         }
 
         for rep in reports {
-            if rep.bytes <= 0 {
+            if rep.bytes < 0 || (rep.bytes == 0 && !rep.finalize) {
                 continue;
             }
+            let rsv_opt = rep
+                .reservation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let res = sqlx::query(
-                "INSERT INTO relay_usage_events (event_id, user_id, shared_project_id, bytes, created_at)
-                 VALUES ($1, $2, $3, $4, NOW())
+                "INSERT INTO relay_usage_events (event_id, user_id, shared_project_id, reservation_id, bytes, created_at)
+                 VALUES ($1, $2, $3, $4, $5, NOW())
                  ON CONFLICT (event_id) DO NOTHING",
             )
             .bind(&rep.event_id)
             .bind(&rep.user_id)
             .bind(&rep.shared_project_id)
+            .bind(rsv_opt)
             .bind(rep.bytes)
             .execute(&mut *tx)
             .await
@@ -2197,158 +2207,185 @@ impl PgMirrorStore {
                 continue;
             }
 
-            let quota_row = sqlx::query(
-                "SELECT included_remaining_bytes, topup_remaining_bytes
-                 FROM relay_quotas WHERE user_id = $1 FOR UPDATE",
-            )
-            .bind(&rep.user_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| map_pg_err("锁定用户中转配额失败", e))?;
-
-            let (inc, top) = match quota_row {
-                Some(r) => (
-                    r.try_get::<i64, _>(0).map_err(map_row_err)?,
-                    r.try_get::<i64, _>(1).map_err(map_row_err)?,
-                ),
-                None => (0, 0),
-            };
-
-            let grant_count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)::BIGINT FROM membership_grants WHERE user_id = $1",
-            )
-            .bind(&rep.user_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| map_pg_err("查询会员授权批次数量失败", e))?;
-
-            let (from_inc, new_inc) = if grant_count > 0 {
-                let g_rows = sqlx::query(
-                    "SELECT grant_id, included_remaining_bytes
-                     FROM membership_grants
-                     WHERE user_id = $1 AND status = 'active' AND included_remaining_bytes > 0
-                     ORDER BY granted_at ASC, grant_id ASC
-                     FOR UPDATE",
+            if rep.bytes > 0 {
+                let quota_row = sqlx::query(
+                    "SELECT included_remaining_bytes, topup_remaining_bytes
+                     FROM relay_quotas WHERE user_id = $1 FOR UPDATE",
                 )
                 .bind(&rep.user_id)
-                .fetch_all(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await
-                .map_err(|e| map_pg_err("锁定有效会员赠送流量批次失败", e))?;
+                .map_err(|e| map_pg_err("锁定用户中转配额失败", e))?;
 
-                let mut rem = rep.bytes;
-                let mut deducted = 0i64;
-                for r in g_rows {
-                    if rem <= 0 {
-                        break;
-                    }
-                    let grant_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
-                    let g_rem = r.try_get::<i64, _>(1).map_err(map_row_err)?;
-                    let take = rem.min(g_rem);
-                    sqlx::query(
-                        "UPDATE membership_grants
-                         SET included_remaining_bytes = included_remaining_bytes - $2
-                         WHERE grant_id = $1",
-                    )
-                    .bind(&grant_id)
-                    .bind(take)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| map_pg_err("FIFO 扣减会员赠送流量批次失败", e))?;
-                    rem -= take;
-                    deducted += take;
-                }
-                let updated_inc: i64 = sqlx::query_scalar(
-                    "SELECT COALESCE(SUM(included_remaining_bytes), 0)::BIGINT
-                     FROM membership_grants
-                     WHERE user_id = $1 AND status = 'active'",
+                let (inc, top) = match quota_row {
+                    Some(r) => (
+                        r.try_get::<i64, _>(0).map_err(map_row_err)?,
+                        r.try_get::<i64, _>(1).map_err(map_row_err)?,
+                    ),
+                    None => (0, 0),
+                };
+
+                let grant_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*)::BIGINT FROM membership_grants WHERE user_id = $1",
                 )
                 .bind(&rep.user_id)
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(|e| map_pg_err("汇总会员剩余赠送流量失败", e))?;
-                (deducted, updated_inc)
-            } else {
-                let take = rep.bytes.min(inc);
-                (take, inc.saturating_sub(take))
-            };
+                .map_err(|e| map_pg_err("查询会员授权批次数量失败", e))?;
 
-            let overflow = rep.bytes.saturating_sub(from_inc);
-            let batch_count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)::BIGINT FROM quota_topup_batches WHERE user_id = $1",
-            )
-            .bind(&rep.user_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| map_pg_err("查询加购流量批次数量失败", e))?;
-
-            let new_top = if batch_count > 0 {
-                if overflow > 0 {
-                    let b_rows = sqlx::query(
-                        "SELECT batch_id, remaining_bytes
-                         FROM quota_topup_batches
-                         WHERE user_id = $1 AND status = 'active' AND remaining_bytes > 0
-                         ORDER BY created_at ASC, batch_id ASC
+                let (from_inc, new_inc) = if grant_count > 0 {
+                    let g_rows = sqlx::query(
+                        "SELECT grant_id, included_remaining_bytes
+                         FROM membership_grants
+                         WHERE user_id = $1 AND status = 'active' AND included_remaining_bytes > 0
+                         ORDER BY granted_at ASC, grant_id ASC
                          FOR UPDATE",
                     )
                     .bind(&rep.user_id)
                     .fetch_all(&mut *tx)
                     .await
-                    .map_err(|e| map_pg_err("锁定有效加购流量批次失败", e))?;
+                    .map_err(|e| map_pg_err("锁定有效会员赠送流量批次失败", e))?;
 
-                    let mut rem = overflow;
-                    for r in b_rows {
+                    let mut rem = rep.bytes;
+                    let mut deducted = 0i64;
+                    for r in g_rows {
                         if rem <= 0 {
                             break;
                         }
-                        let batch_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
-                        let b_rem = r.try_get::<i64, _>(1).map_err(map_row_err)?;
-                        let take = rem.min(b_rem);
+                        let grant_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+                        let g_rem = r.try_get::<i64, _>(1).map_err(map_row_err)?;
+                        let take = rem.min(g_rem);
                         sqlx::query(
-                            "UPDATE quota_topup_batches
-                             SET remaining_bytes = remaining_bytes - $2,
-                                 consumed_bytes = consumed_bytes + $2
-                             WHERE batch_id = $1",
+                            "UPDATE membership_grants
+                             SET included_remaining_bytes = included_remaining_bytes - $2
+                             WHERE grant_id = $1",
                         )
-                        .bind(&batch_id)
+                        .bind(&grant_id)
                         .bind(take)
                         .execute(&mut *tx)
                         .await
-                        .map_err(|e| map_pg_err("FIFO 扣减加购流量批次失败", e))?;
+                        .map_err(|e| map_pg_err("FIFO 扣减会员赠送流量批次失败", e))?;
                         rem -= take;
+                        deducted += take;
                     }
-                }
-                sqlx::query_scalar::<_, i64>(
-                    "SELECT COALESCE(SUM(remaining_bytes), 0)::BIGINT
-                     FROM quota_topup_batches
-                     WHERE user_id = $1 AND status = 'active'",
+                    let updated_inc: i64 = sqlx::query_scalar(
+                        "SELECT COALESCE(SUM(included_remaining_bytes), 0)::BIGINT
+                         FROM membership_grants
+                         WHERE user_id = $1 AND status = 'active'",
+                    )
+                    .bind(&rep.user_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| map_pg_err("汇总会员剩余赠送流量失败", e))?;
+                    (deducted, updated_inc)
+                } else {
+                    let take = rep.bytes.min(inc);
+                    (take, inc.saturating_sub(take))
+                };
+
+                let overflow = rep.bytes.saturating_sub(from_inc);
+                let batch_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*)::BIGINT FROM quota_topup_batches WHERE user_id = $1",
                 )
                 .bind(&rep.user_id)
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(|e| map_pg_err("汇总加购流量包剩余字节失败", e))?
-            } else {
-                let from_top = overflow.min(top);
-                top.saturating_sub(from_top)
-            };
+                .map_err(|e| map_pg_err("查询加购流量批次数量失败", e))?;
 
-            sqlx::query(
-                "INSERT INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at)
-                 VALUES ($1, 0, 0, $2, NOW())
-                 ON CONFLICT (user_id) DO UPDATE SET
-                   included_remaining_bytes = $3,
-                   topup_remaining_bytes = $4,
-                   total_used_bytes = relay_quotas.total_used_bytes + $2,
-                   updated_at = NOW()",
-            )
-            .bind(&rep.user_id)
-            .bind(rep.bytes)
-            .bind(new_inc)
-            .bind(new_top)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_pg_err("扣减中转流量台账失败", e))?;
+                let new_top = if batch_count > 0 {
+                    if overflow > 0 {
+                        let b_rows = sqlx::query(
+                            "SELECT batch_id, remaining_bytes
+                             FROM quota_topup_batches
+                             WHERE user_id = $1 AND status = 'active' AND remaining_bytes > 0
+                             ORDER BY created_at ASC, batch_id ASC
+                             FOR UPDATE",
+                        )
+                        .bind(&rep.user_id)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .map_err(|e| map_pg_err("锁定有效加购流量批次失败", e))?;
 
-            applied = applied.saturating_add(1);
+                        let mut rem = overflow;
+                        for r in b_rows {
+                            if rem <= 0 {
+                                break;
+                            }
+                            let batch_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+                            let b_rem = r.try_get::<i64, _>(1).map_err(map_row_err)?;
+                            let take = rem.min(b_rem);
+                            sqlx::query(
+                                "UPDATE quota_topup_batches
+                                 SET remaining_bytes = remaining_bytes - $2,
+                                     consumed_bytes = consumed_bytes + $2
+                                 WHERE batch_id = $1",
+                            )
+                            .bind(&batch_id)
+                            .bind(take)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| map_pg_err("FIFO 扣减加购流量批次失败", e))?;
+                            rem -= take;
+                        }
+                    }
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT COALESCE(SUM(remaining_bytes), 0)::BIGINT
+                         FROM quota_topup_batches
+                         WHERE user_id = $1 AND status = 'active'",
+                    )
+                    .bind(&rep.user_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| map_pg_err("汇总加购流量包剩余字节失败", e))?
+                } else {
+                    let from_top = overflow.min(top);
+                    top.saturating_sub(from_top)
+                };
+
+                let _ = sqlx::query(
+                    "INSERT INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at)
+                     VALUES ($1, 0, 0, $2, NOW())
+                     ON CONFLICT (user_id) DO UPDATE SET
+                       included_remaining_bytes = $3,
+                       topup_remaining_bytes = $4,
+                       total_used_bytes = relay_quotas.total_used_bytes + $2,
+                       updated_at = NOW()",
+                )
+                .bind(&rep.user_id)
+                .bind(rep.bytes)
+                .bind(new_inc)
+                .bind(new_top)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("扣减中转流量台账失败", e))?;
+            }
+
+            let mut reservation_updated = false;
+            if let Some(rsv_id) = rsv_opt {
+                let rsv_res = sqlx::query(
+                    "UPDATE relay_quota_reservations
+                     SET consumed_bytes = LEAST(reserved_bytes, consumed_bytes + $2),
+                         status = CASE
+                             WHEN $3 = TRUE AND status = 'active' THEN 'settled'
+                             WHEN status = 'active' AND consumed_bytes + $2 >= reserved_bytes THEN 'settled'
+                             ELSE status
+                         END,
+                         updated_at = NOW()
+                     WHERE reservation_id = $1 AND user_id = $4",
+                )
+                .bind(rsv_id)
+                .bind(rep.bytes)
+                .bind(rep.finalize)
+                .bind(&rep.user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("更新中转流量预留台账失败", e))?;
+                reservation_updated = rsv_res.rows_affected() > 0;
+            }
+
+            if rep.bytes > 0 || reservation_updated {
+                applied = applied.saturating_add(1);
+            }
         }
 
         let mut user_balances = BTreeMap::new();
@@ -3428,27 +3465,55 @@ impl PgMirrorStore {
         Ok((key_epoch, peers))
     }
 
-    pub async fn get_relay_ticket_quota(
+    pub async fn reserve_relay_ticket_quota(
         &self,
         user_id: &str,
         proj_id: &str,
-    ) -> Result<(u64, u64), CloudError> {
-        if !self.is_active_paid_member(user_id).await? {
+        relay_id: &str,
+        requested_bytes: Option<u64>,
+        ttl_secs: i64,
+        grace_secs: i64,
+    ) -> Result<ReservedRelayTicketGrant, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::lock_user_ledger_tx(&mut tx, user_id).await?;
+        if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
             return Err(CloudError::ForbiddenQuota(
                 "仅有效付费会员可签发官方中转 RelayTicket".to_string(),
             ));
         }
-        let mut tx = self.begin_tx().await?;
         Self::ensure_project_member_tx(&mut tx, proj_id, user_id).await?;
+
+        let now_unix = Utc::now().timestamp();
+        let reclaim_cutoff = now_unix.saturating_sub(grace_secs.max(0));
+        sqlx::query(
+            "UPDATE relay_quota_reservations
+             SET status = 'expired', updated_at = NOW()
+             WHERE user_id = $1 AND status = 'active' AND expires_at <= $2",
+        )
+        .bind(user_id)
+        .bind(reclaim_cutoff)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("回收过期中转配额预留失败", e))?;
+
+        sqlx::query(
+            "UPDATE relay_quota_reservations
+             SET status = 'settled', updated_at = NOW()
+             WHERE user_id = $1 AND status = 'active' AND consumed_bytes >= reserved_bytes",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("关闭已耗尽中转配额预留失败", e))?;
 
         let quota_row = sqlx::query(
             "SELECT included_remaining_bytes, topup_remaining_bytes, total_used_bytes
-             FROM relay_quotas WHERE user_id = $1",
+             FROM relay_quotas WHERE user_id = $1 FOR UPDATE",
         )
         .bind(user_id)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| map_pg_err("查询中转票据余量失败", e))?;
+        .map_err(|e| map_pg_err("锁定中转票据余量失败", e))?;
 
         let (inc, top, used) = match quota_row {
             Some(r) => (
@@ -3458,16 +3523,112 @@ impl PgMirrorStore {
             ),
             None => (0, 0, 0),
         };
-        let total = inc.max(0).saturating_add(top.max(0)) as u64;
-        if total == 0 {
+        let q_db = inc.max(0).saturating_add(top.max(0)) as u64;
+        if q_db == 0 {
             return Err(CloudError::PaymentRequired(
                 "中转流量包余量为 0，直连仍免费可用；如需中转请在官网加购 $3/1TB".to_string(),
             ));
         }
+
+        let active_locked_i64: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(GREATEST(0, reserved_bytes - consumed_bytes)), 0)::BIGINT
+             FROM relay_quota_reservations
+             WHERE user_id = $1 AND status = 'active'",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("统计活跃中转配额预留失败", e))?;
+        let active_locked = active_locked_i64.max(0) as u64;
+        let available = q_db.saturating_sub(active_locked);
+
+        let (reservation_id, reserved_bytes, expires_at) = if let Some(req_bytes) = requested_bytes
+        {
+            if available == 0 {
+                return Err(CloudError::PaymentRequired(
+                    "中转可用配额已全部分配至活跃中转节点预留，请先释放或等待现有预留结算"
+                        .to_string(),
+                ));
+            }
+            let grant = req_bytes.min(available);
+            let rsv_id = format!("rsv_{}", Uuid::new_v4().simple());
+            let exp = now_unix.saturating_add(ttl_secs.max(1));
+            sqlx::query(
+                "INSERT INTO relay_quota_reservations
+                 (reservation_id, user_id, relay_id, shared_project_id, reserved_bytes, consumed_bytes, status, expires_at, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, 0, 'active', $6, NOW(), NOW())",
+            )
+            .bind(&rsv_id)
+            .bind(user_id)
+            .bind(relay_id)
+            .bind(proj_id)
+            .bind(grant as i64)
+            .bind(exp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("创建中转配额预留失败", e))?;
+            (rsv_id, grant, exp)
+        } else {
+            let existing = sqlx::query(
+                "SELECT reservation_id, reserved_bytes, expires_at
+                 FROM relay_quota_reservations
+                 WHERE user_id = $1 AND relay_id = $2 AND status = 'active'
+                   AND expires_at > $3 AND reserved_bytes > consumed_bytes
+                 ORDER BY expires_at DESC, created_at DESC
+                 LIMIT 1
+                 FOR UPDATE",
+            )
+            .bind(user_id)
+            .bind(relay_id)
+            .bind(now_unix)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("查询可复用活跃中转预留失败", e))?;
+
+            if let Some(row) = existing {
+                (
+                    row.try_get::<String, _>(0).map_err(map_row_err)?,
+                    row.try_get::<i64, _>(1).map_err(map_row_err)?.max(0) as u64,
+                    row.try_get::<i64, _>(2).map_err(map_row_err)?,
+                )
+            } else {
+                if available == 0 {
+                    return Err(CloudError::PaymentRequired(
+                        "中转可用配额已全部分配至活跃中转节点预留，请先释放或等待现有预留结算"
+                            .to_string(),
+                    ));
+                }
+                let grant = available.min(DEFAULT_RELAY_RESERVATION_BYTES);
+                let rsv_id = format!("rsv_{}", Uuid::new_v4().simple());
+                let exp = now_unix.saturating_add(ttl_secs.max(1));
+                sqlx::query(
+                    "INSERT INTO relay_quota_reservations
+                     (reservation_id, user_id, relay_id, shared_project_id, reserved_bytes, consumed_bytes, status, expires_at, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, 0, 'active', $6, NOW(), NOW())",
+                )
+                .bind(&rsv_id)
+                .bind(user_id)
+                .bind(relay_id)
+                .bind(proj_id)
+                .bind(grant as i64)
+                .bind(exp)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("创建默认中转配额预留失败", e))?;
+                (rsv_id, grant, exp)
+            }
+        };
+
         tx.commit()
             .await
-            .map_err(|e| map_pg_err("提交票据余量校验事务失败", e))?;
-        Ok((total, used.max(0) as u64))
+            .map_err(|e| map_pg_err("提交中转配额预留事务失败", e))?;
+        Ok(ReservedRelayTicketGrant {
+            reservation_id,
+            reserved_bytes,
+            remaining_bytes: q_db,
+            issued_used_bytes: used.max(0) as u64,
+            expires_at,
+        })
     }
 
     async fn ensure_project_member_tx(
@@ -4437,11 +4598,11 @@ pub fn parse_pg_migration_statements(sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Offline parity validation checking that migrations `0001` through `0009`
+/// Offline parity validation checking that migrations `0001` through `0010`
 /// define all core tables/columns and avoid SQLite-only `PRAGMA` statements.
 pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
     let combined = format!(
-        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}\n{PG_MIGRATION_0007}\n{PG_MIGRATION_0008}\n{PG_MIGRATION_0009}"
+        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}\n{PG_MIGRATION_0007}\n{PG_MIGRATION_0008}\n{PG_MIGRATION_0009}\n{PG_MIGRATION_0010}"
     );
     let upper = combined.to_ascii_uppercase();
     if upper.contains("PRAGMA ") {
@@ -4561,6 +4722,17 @@ pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
         return Err("0009 PostgreSQL 迁移缺少增量定义 `refund_attempt_id`".to_string());
     }
 
+    for item in [
+        "relay_quota_reservations",
+        "reserved_bytes",
+        "consumed_bytes",
+        "reservation_id",
+    ] {
+        if !PG_MIGRATION_0010.contains(item) {
+            return Err(format!("0010 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
+
     Ok(found)
 }
 
@@ -4589,7 +4761,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 9);
+        assert_eq!(MIGRATIONS.len(), 10);
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

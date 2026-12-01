@@ -2,6 +2,7 @@
 //! shared across `core-bus`, `app-cli`, `app-mcp`, and Tauri desktop (`tauri-specta`).
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -293,6 +294,7 @@ pub struct ReleasePreflightReport {
 
 /// Input field schema inside declarative `run.json` (`preview-proxy`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunTargetInputDef {
     pub name: String,
     pub label: String,
@@ -312,6 +314,7 @@ fn default_input_type() -> String {
 
 /// Target task declaration inside `run.json` (`preview-proxy`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RunTargetDef {
     pub id: String,
     pub label: String,
@@ -326,6 +329,160 @@ pub struct RunTargetDef {
     pub service_id: Option<String>,
     #[serde(default, alias = "cwd")]
     pub workdir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunTargetInputDefRaw {
+    name: String,
+    label: String,
+    #[serde(rename = "type", alias = "input_type", default = "default_input_type")]
+    input_type: String,
+    #[serde(default)]
+    required: bool,
+    #[serde(default)]
+    default: Option<String>,
+    #[serde(default)]
+    options: Vec<String>,
+    #[serde(flatten)]
+    unknown_fields: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunTargetDefRaw {
+    id: String,
+    label: String,
+    #[serde(default)]
+    description: Option<String>,
+    command: String,
+    #[serde(default)]
+    inputs: Vec<RunTargetInputDefRaw>,
+    #[serde(default)]
+    smoke_command: Option<String>,
+    #[serde(default)]
+    service_id: Option<String>,
+    #[serde(default, alias = "cwd")]
+    workdir: Option<String>,
+    #[serde(flatten)]
+    unknown_fields: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunManifestFileRaw {
+    #[serde(default)]
+    schema_version: Option<String>,
+    #[serde(default)]
+    targets: Vec<RunTargetDefRaw>,
+    #[serde(flatten)]
+    unknown_fields: BTreeMap<String, serde_json::Value>,
+}
+
+/// Validate that a declarative `run.json` `workdir` is relative and stays inside the project root.
+pub fn validate_relative_workdir_str(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(format!("run.json workdir 禁止使用绝对路径: {trimmed}"));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(format!("run.json workdir 禁止越界路径片段 `..`: {trimmed}"));
+    }
+    Ok(())
+}
+
+/// Parse and strictly validate declarative `run.json` manifest content across all crates.
+/// Rejects unknown top-level, target-level, and input-level fields (other than `"extensions"`),
+/// validates `schema_version`, and enforces relative sandbox `workdir`.
+pub fn parse_and_validate_run_manifest(raw: &str) -> Result<Vec<RunTargetDef>, String> {
+    let parsed: RunManifestFileRaw =
+        serde_json::from_str(raw).map_err(|e| format!("解析 run.json 失败: {e}"))?;
+    if let Some(ref ver) = parsed.schema_version
+        && ver.trim() != "1.0"
+    {
+        return Err(format!(
+            "不支持的 run.json schema_version `{ver}`，当前仅支持 \"1.0\""
+        ));
+    }
+    let bad_top_keys: Vec<&str> = parsed
+        .unknown_fields
+        .keys()
+        .map(String::as_str)
+        .filter(|k| *k != "extensions")
+        .collect();
+    if !bad_top_keys.is_empty() {
+        return Err(format!(
+            "run.json 包含不支持的顶级字段: {}（扩展字段请放入 \"extensions\"）",
+            bad_top_keys.join(", ")
+        ));
+    }
+
+    let mut targets = Vec::with_capacity(parsed.targets.len());
+    for target in parsed.targets {
+        let bad_target_keys: Vec<&str> = target
+            .unknown_fields
+            .keys()
+            .map(String::as_str)
+            .filter(|k| *k != "extensions")
+            .collect();
+        if !bad_target_keys.is_empty() {
+            return Err(format!(
+                "run.json 目标 `{}` 包含不支持的字段: {}（扩展字段请放入 \"extensions\"）",
+                target.id,
+                bad_target_keys.join(", ")
+            ));
+        }
+        if let Some(ref wd) = target.workdir {
+            validate_relative_workdir_str(wd)?;
+        }
+        let mut inputs = Vec::with_capacity(target.inputs.len());
+        for input in target.inputs {
+            let bad_input_keys: Vec<&str> = input
+                .unknown_fields
+                .keys()
+                .map(String::as_str)
+                .filter(|k| *k != "extensions")
+                .collect();
+            if !bad_input_keys.is_empty() {
+                return Err(format!(
+                    "run.json 目标 `{}` 参数 `{}` 包含不支持的字段: {}（扩展字段请放入 \"extensions\"）",
+                    target.id,
+                    input.name,
+                    bad_input_keys.join(", ")
+                ));
+            }
+            inputs.push(RunTargetInputDef {
+                name: input.name,
+                label: input.label,
+                input_type: input.input_type,
+                required: input.required,
+                default: input.default,
+                options: input.options,
+            });
+        }
+        targets.push(RunTargetDef {
+            id: target.id,
+            label: target.label,
+            description: target.description,
+            command: target.command,
+            inputs,
+            smoke_command: target.smoke_command,
+            service_id: target.service_id,
+            workdir: target.workdir,
+        });
+    }
+    Ok(targets)
 }
 
 /// Output of executing a `run.json` target safely (`preview-proxy`).
@@ -1860,5 +2017,43 @@ mod tests {
             .filter_map(|d| d.mcp_tool_name)
             .collect();
         assert_eq!(mcp_tools.len(), 10);
+    }
+
+    #[test]
+    fn m08_rejects_unknown_run_target_and_input_fields() {
+        let typo_service =
+            r#"{"id":"t","label":"T","command":"pwd","service_idd":"api"}"#;
+        assert!(
+            serde_json::from_str::<RunTargetDef>(typo_service).is_err(),
+            "RunTargetDef must reject unknown field `service_idd`"
+        );
+
+        let typo_workdir =
+            r#"{"id":"t","label":"T","command":"pwd","work_dir":"sub"}"#;
+        assert!(
+            serde_json::from_str::<RunTargetDef>(typo_workdir).is_err(),
+            "RunTargetDef must reject unknown field `work_dir`"
+        );
+
+        let typo_input =
+            r#"{"name":"env","label":"Env","type":"string","requried":true}"#;
+        assert!(
+            serde_json::from_str::<RunTargetInputDef>(typo_input).is_err(),
+            "RunTargetInputDef must reject unknown field `requried`"
+        );
+
+        let err_manifest = parse_and_validate_run_manifest(
+            r#"{"schema_version":"1.0","targets":[{"id":"t","label":"T","command":"pwd","service_idd":"api"}]}"#,
+        )
+        .unwrap_err();
+        assert!(err_manifest.contains("service_idd"), "err={err_manifest}");
+
+        let ok_ext = parse_and_validate_run_manifest(
+            r#"{"schema_version":"1.0","extensions":{"owner":"qa"},"targets":[{"id":"t","label":"T","command":"pwd","cwd":"sub","service_id":"api","extensions":{"tier":"smoke"},"inputs":[{"name":"env","label":"Env","type":"string","extensions":{"ui":"select"}}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(ok_ext.len(), 1);
+        assert_eq!(ok_ext[0].workdir.as_deref(), Some("sub"));
+        assert_eq!(ok_ext[0].service_id.as_deref(), Some("api"));
     }
 }

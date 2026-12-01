@@ -21,7 +21,11 @@ pub struct RelayUsageReport {
     pub event_id: String,
     pub user_id: String,
     pub shared_project_id: String,
+    #[serde(default)]
+    pub reservation_id: Option<String>,
     pub bytes: u64,
+    #[serde(default)]
+    pub finalize: bool,
     pub timestamp: String,
 }
 
@@ -34,6 +38,7 @@ pub struct RelayUsageReport {
 pub struct UsageMeter {
     store: Arc<RelayStore>,
     quota_lock: Mutex<()>,
+    flush_lock: tokio::sync::Mutex<()>,
     cumulative_user_bytes: Mutex<HashMap<String, u64>>,
 }
 
@@ -55,21 +60,50 @@ impl UsageMeter {
         Self {
             store,
             quota_lock: Mutex::new(()),
+            flush_lock: tokio::sync::Mutex::new(()),
             cumulative_user_bytes: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Charge `bytes` against a verified `RelayTicket` atomically using its signed `issued_used_bytes`
-    /// and `remaining_bytes` ceiling.
+    /// Charge `bytes` against a verified `RelayTicket` atomically using its `reservation_id`,
+    /// `reserved_bytes`, signed `issued_used_bytes`, and `remaining_bytes` ceiling.
     pub fn record_ticket_usage(&self, ticket: &RelayTicket, bytes: u64) -> Result<(), RelayError> {
-        self.record_for_ticket_with_used(
+        let _guard = self.quota_lock.lock().expect("quota lock");
+
+        let event_id = format!("rlu_{}", Uuid::new_v4().simple());
+        let now_ms = Utc::now().timestamp_millis();
+        self.store.charge_ticket_and_insert_outbox(
+            &event_id,
             &ticket.ticket_id,
+            &ticket.reservation_id,
             &ticket.user_id,
             &ticket.shared_project_id,
             bytes,
+            ticket.reserved_bytes,
             ticket.remaining_bytes,
             ticket.issued_used_bytes,
             ticket.expires_at,
+            now_ms,
+        )?;
+
+        let mut cum_guard = self.cumulative_user_bytes.lock().expect("cum lock");
+        let cum_used = cum_guard.get(&ticket.user_id).copied().unwrap_or(0);
+        cum_guard.insert(ticket.user_id.clone(), cum_used.saturating_add(bytes));
+        Ok(())
+    }
+
+    /// Mark the ticket's reservation as finalized locally and enqueue a `finalize=true` outbox
+    /// marker so `cloud-api` releases any unconsumed reserved bytes back to the user's quota.
+    pub fn release_reservation(&self, ticket: &RelayTicket) -> Result<(), RelayError> {
+        let _guard = self.quota_lock.lock().expect("quota lock");
+        let now_ms = Utc::now().timestamp_millis();
+        self.store.mark_reservation_finalized(
+            &ticket.reservation_id,
+            &ticket.user_id,
+            &ticket.shared_project_id,
+            ticket.reserved_bytes,
+            ticket.expires_at,
+            now_ms,
         )
     }
 
@@ -93,9 +127,11 @@ impl UsageMeter {
         self.store.charge_ticket_and_insert_outbox(
             &event_id,
             ticket_id,
+            "",
             user_id,
             shared_project_id,
             bytes,
+            ticket_remaining,
             ticket_remaining,
             issued_used_bytes,
             ticket_expires_at,
@@ -187,18 +223,24 @@ impl UsageMeter {
         cloud_api_url: &str,
         internal_hmac_secret: &str,
     ) -> Result<(u32, u32), RelayError> {
+        let _flush_guard = self.flush_lock.lock().await;
+        let now = Utc::now();
+        self.store
+            .finalize_expired_reservations(now.timestamp(), now.timestamp_millis())?;
         let rows = self.store.peek_usage_outbox()?;
         if rows.is_empty() {
             return Ok((0, 0));
         }
         let total_rows = rows.len().min(u32::MAX as usize) as u32;
         let event_ids: Vec<String> = rows.iter().map(|r| r.event_id.clone()).collect();
+        let guarded_events: Vec<(String, bool)> =
+            rows.iter().map(|r| (r.event_id.clone(), r.finalize)).collect();
         let reports: Vec<RelayUsageReport> = rows.into_iter().map(row_to_report).collect();
 
         match flush_to_cloud_with_balances(cloud_api_url, internal_hmac_secret, reports).await {
             Ok((flushed, cloud_user_used)) => {
                 self.store
-                    .settle_usage_outbox_events(&event_ids, &cloud_user_used)?;
+                    .settle_usage_outbox_events_guarded(&guarded_events, &cloud_user_used)?;
                 Ok((total_rows, flushed))
             }
             Err(err) => {
@@ -215,11 +257,14 @@ fn row_to_report(row: UsageOutboxRow) -> RelayUsageReport {
     let ts = DateTime::from_timestamp_millis(row.created_at_ms)
         .unwrap_or_else(Utc::now)
         .to_rfc3339();
+    let reservation_id = (!row.reservation_id.trim().is_empty()).then_some(row.reservation_id);
     RelayUsageReport {
         event_id: row.event_id,
         user_id: row.user_id,
         shared_project_id: row.shared_project_id,
+        reservation_id,
         bytes: row.bytes_used,
+        finalize: row.finalize,
         timestamp: ts,
     }
 }

@@ -31,6 +31,7 @@ use crate::{
 };
 
 const DEFAULT_MAILBOX_LEASE_MS: i64 = 30_000;
+pub const DEFAULT_RELAY_ID: &str = "relay-default";
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -79,6 +80,7 @@ type PollLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 
 #[derive(Clone)]
 pub struct RelayState {
+    pub relay_id: String,
     pub cloud_pub_b64: String,
     pub cloud_api_url: Option<String>,
     pub internal_hmac_secret: String,
@@ -111,7 +113,13 @@ impl RelayState {
             None => RelayStore::open_in_memory()?,
         });
         let meter = Arc::new(UsageMeter::with_store(store.clone()));
+        let relay_id = std::env::var("WPMMCC_RELAY_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_RELAY_ID.to_string());
         Ok(Self {
+            relay_id,
             cloud_pub_b64,
             cloud_api_url,
             internal_hmac_secret,
@@ -122,6 +130,14 @@ impl RelayState {
             lease_duration_ms: DEFAULT_MAILBOX_LEASE_MS,
             poll_locks: Arc::new(StdMutex::new(HashMap::new())),
         })
+    }
+
+    pub fn with_relay_id(mut self, relay_id: impl Into<String>) -> Self {
+        let trimmed = relay_id.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.relay_id = trimmed;
+        }
+        self
     }
 
     fn poll_lock_for(&self, shared_project_id: &str, node_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -204,13 +220,18 @@ pub fn build_router(state: RelayState) -> Router {
             post(chunk_upload).put(chunk_upload).get(chunk_download),
         )
         .route("/v1/relay/flush", post(relay_flush))
+        .route(
+            "/v1/relay/reservations/release",
+            post(relay_release_reservation),
+        )
         .with_state(state)
 }
 
-async fn health() -> impl IntoResponse {
+async fn health(State(state): State<RelayState>) -> impl IntoResponse {
     Json(serde_json::json!({
         "ok": true,
         "service": "wpmmcc-relay-server",
+        "relay_id": state.relay_id,
         "max_bps": 10_000_000u64
     }))
 }
@@ -264,6 +285,7 @@ async fn relay_stats(State(state): State<RelayState>) -> Result<impl IntoRespons
     Ok(Json(serde_json::json!({
         "ok": true,
         "service": "wpmmcc-relay-server",
+        "relay_id": state.relay_id,
         "max_bps": 10_000_000u64,
         "envelopes_relayed_total": s.envelopes_relayed_total,
         "envelopes_polled_total": s.envelopes_polled_total,
@@ -666,6 +688,20 @@ async fn relay_flush(State(state): State<RelayState>) -> Result<impl IntoRespons
     })))
 }
 
+async fn relay_release_reservation(
+    State(state): State<RelayState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, RelayError> {
+    let ticket = extract_and_verify_ticket(&state, &headers)?;
+    state.meter.release_reservation(&ticket)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "reservation_id": ticket.reservation_id,
+        "relay_id": state.relay_id,
+        "finalized": true
+    })))
+}
+
 fn record_metered_usage(
     state: &RelayState,
     ticket: &RelayTicket,
@@ -707,7 +743,12 @@ fn extract_and_verify_ticket(
             return Err(RelayError::Unauthorized(e.to_string()));
         }
     };
-    if let Err(err) = verify_relay_ticket(&state.cloud_pub_b64, &ticket, Utc::now().timestamp()) {
+    if let Err(err) = verify_relay_ticket(
+        &state.cloud_pub_b64,
+        &state.relay_id,
+        &ticket,
+        Utc::now().timestamp(),
+    ) {
         match &err {
             RelayError::QuotaExhausted(_) => {
                 state
@@ -738,7 +779,7 @@ mod tests {
     use wpmmcc_p2p_sync::{
         e2ee::{generate_project_e2ee_key, open_e2ee_payload, seal_e2ee_payload},
         identity::DeviceIdentity,
-        transport::{TransportPath, poll_relay_inbox, send_envelope_smart},
+        transport::{RELAY_TICKET_VERSION_V2, TransportPath, poll_relay_inbox, send_envelope_smart},
     };
 
     fn test_signing_key() -> (Ed25519KeyPair, String) {
@@ -758,11 +799,15 @@ mod tests {
         expires_at: i64,
     ) -> RelayTicket {
         let mut t = RelayTicket {
+            version: RELAY_TICKET_VERSION_V2,
             ticket_id: "tkt_1".into(),
+            reservation_id: format!("rsv_{user_id}"),
+            relay_id: DEFAULT_RELAY_ID.into(),
             user_id: user_id.into(),
             shared_project_id: proj.into(),
             node_id: node_id.into(),
             max_bps,
+            reserved_bytes: remaining_bytes,
             remaining_bytes,
             issued_used_bytes: 0,
             expires_at,
@@ -779,24 +824,40 @@ mod tests {
         let now = 1_700_000_000i64;
 
         let valid = sign_ticket(&kp, "u1", "p1", "nd_1", 10_000_000, 1024, now + 600);
-        assert!(verify_relay_ticket(&pub_b64, &valid, now).is_ok());
+        assert!(verify_relay_ticket(&pub_b64, DEFAULT_RELAY_ID, &valid, now).is_ok());
+
+        // Audience mismatch MUST fail with Unauthorized.
+        assert!(matches!(
+            verify_relay_ticket(&pub_b64, "relay-other", &valid, now),
+            Err(RelayError::Unauthorized(_))
+        ));
+
+        // Legacy v1 ticket MUST fail with Unauthorized.
+        let mut v1_ticket = valid.clone();
+        v1_ticket.version = 1;
+        let v1_sig = kp.sign(v1_ticket.canonical_signing_message().as_bytes());
+        v1_ticket.signature_b64 = B64.encode(v1_sig.as_ref());
+        assert!(matches!(
+            verify_relay_ticket(&pub_b64, DEFAULT_RELAY_ID, &v1_ticket, now),
+            Err(RelayError::Unauthorized(_))
+        ));
 
         let expired = sign_ticket(&kp, "u1", "p1", "nd_1", 10_000_000, 1024, now - 1);
         assert!(matches!(
-            verify_relay_ticket(&pub_b64, &expired, now),
+            verify_relay_ticket(&pub_b64, DEFAULT_RELAY_ID, &expired, now),
             Err(RelayError::Unauthorized(_))
         ));
 
         let zero_q = sign_ticket(&kp, "u1", "p1", "nd_1", 10_000_000, 0, now + 600);
         assert!(matches!(
-            verify_relay_ticket(&pub_b64, &zero_q, now),
+            verify_relay_ticket(&pub_b64, DEFAULT_RELAY_ID, &zero_q, now),
             Err(RelayError::QuotaExhausted(_))
         ));
 
         let mut tampered = valid.clone();
         tampered.remaining_bytes = 999_999_999;
         assert!(matches!(
-            verify_relay_ticket(&pub_b64, &tampered, now),
+            verify_relay_ticket(&pub_b64, DEFAULT_RELAY_ID, &tampered, now),
             Err(RelayError::Unauthorized(_))
         ));
     }
@@ -1066,12 +1127,21 @@ mod tests {
         issued_used_bytes: u64,
         expires_at: i64,
     ) -> RelayTicket {
+        let reservation_id = if issued_used_bytes > 0 {
+            format!("rsv_{ticket_id}")
+        } else {
+            format!("rsv_{user_id}")
+        };
         let mut t = RelayTicket {
+            version: RELAY_TICKET_VERSION_V2,
             ticket_id: ticket_id.into(),
+            reservation_id,
+            relay_id: DEFAULT_RELAY_ID.into(),
             user_id: user_id.into(),
             shared_project_id: proj.into(),
             node_id: node_id.into(),
             max_bps,
+            reserved_bytes: remaining_bytes,
             remaining_bytes,
             issued_used_bytes,
             expires_at,

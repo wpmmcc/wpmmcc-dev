@@ -35,6 +35,10 @@ pub const PRICE_TOPUP_1TB_CNY_FEN: i64 = 2_200;
 pub const OFFICIAL_SYSTEM_USER_ID: &str = "usr_official_system";
 pub const OFFICIAL_SYSTEM_EMAIL: &str = "official@wpmmcc.dev";
 pub const MIGRATION_0008_LEGACY_REFUND_V2: &str = "0008_reconcile_legacy_refund_grants_v2";
+pub const DEFAULT_RELAY_ID: &str = "relay-default";
+pub const DEFAULT_RELAY_RESERVATION_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_RESERVATION_RECLAIM_GRACE_SECS: i64 = 60;
+pub const DEFAULT_RELAY_TICKET_TTL_SECS: i64 = 600;
 
 #[derive(Clone)]
 pub struct CloudDb {
@@ -189,9 +193,27 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             event_id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL REFERENCES users(id),
             shared_project_id TEXT NOT NULL,
+            reservation_id TEXT,
             bytes INTEGER NOT NULL,
             created_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS relay_quota_reservations (
+            reservation_id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id),
+            relay_id TEXT NOT NULL,
+            shared_project_id TEXT NOT NULL,
+            reserved_bytes INTEGER NOT NULL,
+            consumed_bytes INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL CHECK (status IN ('active', 'settled', 'expired', 'released')),
+            expires_at INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_relay_res_user_status
+            ON relay_quota_reservations (user_id, status, expires_at);
+        CREATE INDEX IF NOT EXISTS idx_relay_res_user_relay
+            ON relay_quota_reservations (user_id, relay_id, status, expires_at);
 
         CREATE TABLE IF NOT EXISTS billing_orders (
             order_id TEXT PRIMARY KEY,
@@ -352,6 +374,8 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
     ensure_sqlite_column(conn, "billing_orders", "refund_attempt_id", "TEXT")?;
 
     ensure_sqlite_column(conn, "membership_grants", "included_remaining_bytes", "INTEGER NOT NULL DEFAULT 0")?;
+
+    ensure_sqlite_column(conn, "relay_usage_events", "reservation_id", "TEXT")?;
 
     ensure_sqlite_column(conn, "shared_projects", "key_epoch", "INTEGER NOT NULL DEFAULT 1")?;
     ensure_sqlite_column(conn, "shared_project_members", "public_key_b64", "TEXT")?;

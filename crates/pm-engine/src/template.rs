@@ -18,9 +18,9 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 use wpmmcc_env_providers::redact_secrets;
 use wpmmcc_protocol::{
-    ProjectMode, ProjectProfile, RunTargetDef, TemplateConflictItem, TemplateImportReport,
-    TemplateManifest, TemplatePreviewReport, TemplateUpgradeReport, TemplateWizardField,
-    WpmmccProject,
+    ProjectMode, ProjectProfile, TemplateConflictItem, TemplateImportReport, TemplateManifest,
+    TemplatePreviewReport, TemplateUpgradeReport, TemplateWizardField, WpmmccProject,
+    parse_and_validate_run_manifest,
 };
 
 use crate::{
@@ -563,24 +563,29 @@ pub fn import_template_with_wizard(
         ));
     }
 
-    fs::create_dir_all(dest_dir)?;
-    let canonical_dest = fs::canonicalize(dest_dir)?;
-
-    // Pre-validate every destination path against pre-existing symlinks before backing up or writing any file.
-    for (rel_posix, _) in &parsed.scaffold_files {
+    let managed_set: BTreeSet<String> = parsed.report.manifest.managed_paths.iter().cloned().collect();
+    let mut rendered_scaffold: Vec<(String, Vec<u8>)> = Vec::new();
+    for (rel_posix, raw_content) in &parsed.scaffold_files {
         if is_workspace_excluded(rel_posix) {
             continue;
         }
-        resolve_sandbox_path_no_symlink(&canonical_dest, rel_posix)?;
+        let rendered = render_template_file_bytes(
+            rel_posix,
+            raw_content,
+            clean_name,
+            &slug,
+            &effective_answers,
+        );
+        rendered_scaffold.push((rel_posix.clone(), rendered));
     }
 
-    // If explicitly overwriting a non-empty directory, capture a shadow backup and preserve existing identity first.
-    let existing_dest_project: Option<WpmmccProject> = if opts.overwrite && dest_non_empty {
-        checkpoint::create_checkpoint(
-            &canonical_dest,
-            "Auto backup before template import overwrite",
-        )?;
-        let existing_meta_path = resolve_sandbox_path_no_symlink(&canonical_dest, "wpmmcc.json")?;
+    // Read existing `wpmmcc.json` read-only (if overwriting) without touching disk yet.
+    let existing_dest_project: Option<WpmmccProject> = if opts.overwrite
+        && dest_non_empty
+        && dest_dir.is_dir()
+    {
+        let canonical_existing = fs::canonicalize(dest_dir)?;
+        let existing_meta_path = resolve_sandbox_path_no_symlink(&canonical_existing, "wpmmcc.json")?;
         fs::read_to_string(&existing_meta_path)
             .ok()
             .and_then(|raw| serde_json::from_str::<WpmmccProject>(&raw).ok())
@@ -588,43 +593,17 @@ pub fn import_template_with_wizard(
         None
     };
 
-    let managed_set: BTreeSet<String> = parsed.report.manifest.managed_paths.iter().cloned().collect();
-    let mut managed_hashes = BTreeMap::new();
-    let mut imported_files_count = 0u32;
-
-    for (rel_posix, raw_content) in &parsed.scaffold_files {
-        if is_workspace_excluded(rel_posix) {
-            continue;
-        }
-        let rendered = render_placeholders_with_answers(
-            raw_content,
-            clean_name,
-            &slug,
-            &effective_answers,
-        );
-        atomic_write_bytes_in_sandbox(&canonical_dest, rel_posix, &rendered)?;
-        imported_files_count = imported_files_count.saturating_add(1);
-        if managed_set.contains(rel_posix) {
-            managed_hashes.insert(rel_posix.clone(), sha256_hex(&rendered));
-        }
-    }
-
-    // Ensure project governance skeleton & fresh (or preserved on overwrite) unique identity
-    for sub in [
-        "specs",
-        "changes",
-        "standards",
-        "board",
-        "issues",
-        "decisions",
-        "knowledge",
-        "docs",
-        ".agents/skills/wpmmcc-workflow",
-        ".wpmmcc-dev/checkpoints",
-        ".wpmmcc-dev/logs",
-        ".wpmmcc-dev/artifacts",
-    ] {
-        create_dir_in_sandbox(&canonical_dest, sub)?;
+    let mut post_warnings = Vec::new();
+    if let Some((_, raw_wpmmcc)) = rendered_scaffold.iter().find(|(p, _)| p == "wpmmcc.json")
+        && !validate_template_recipes(
+            &[("wpmmcc.json".to_string(), raw_wpmmcc.clone())],
+            &mut post_warnings,
+        )
+    {
+        return Err(PmError::InvalidParam(format!(
+            "模板渲染后 wpmmcc.json 校验失败: {}",
+            post_warnings.join("; ")
+        )));
     }
 
     let project_id = existing_dest_project
@@ -646,20 +625,24 @@ pub fn import_template_with_wizard(
         created_at: created_at.clone(),
         spec_frozen: false,
     };
-    let proj_json_path = resolve_sandbox_path_no_symlink(&canonical_dest, "wpmmcc.json")?;
-    if let Ok(existing_raw) = fs::read_to_string(&proj_json_path)
-        && let Ok(mut existing_proj) = serde_json::from_str::<WpmmccProject>(&existing_raw)
+    if let Some((_, rendered_proj)) = rendered_scaffold.iter().find(|(p, _)| p == "wpmmcc.json")
+        && let Ok(raw_str) = std::str::from_utf8(rendered_proj)
+        && let Ok(mut existing_proj) = serde_json::from_str::<WpmmccProject>(raw_str)
     {
         existing_proj.project_id = project_id;
         existing_proj.slug = slug.clone();
         existing_proj.name = clean_name.to_string();
         existing_proj.created_at = created_at;
         project = existing_proj;
+    } else if let Some(mut existing_proj) = existing_dest_project {
+        existing_proj.project_id = project_id;
+        existing_proj.slug = slug.clone();
+        existing_proj.name = clean_name.to_string();
+        existing_proj.created_at = created_at;
+        project = existing_proj;
     }
-    let proj_bytes = format!("{}\n", serde_json::to_string_pretty(&project)?);
-    atomic_write_bytes_in_sandbox(&canonical_dest, "wpmmcc.json", proj_bytes.as_bytes())?;
+    let proj_bytes = format!("{}\n", serde_json::to_string_pretty(&project)?).into_bytes();
 
-    // Synthesize any missing core governance files so minimal `.tplpkg` archives remain Agent-ready.
     let template_source_note = format!(
         "模板 `{}` (v{})",
         parsed.report.manifest.template_id, parsed.report.manifest.version
@@ -691,6 +674,83 @@ pub fn import_template_with_wizard(
             render_default_skill_md().to_string(),
         ),
     ];
+
+    let effective_ws_bytes = rendered_scaffold
+        .iter()
+        .find(|(p, _)| p == "workspace.toml")
+        .map(|(_, b)| b.clone())
+        .unwrap_or_else(|| default_governance_files[3].1.as_bytes().to_vec());
+    let effective_run_bytes = rendered_scaffold
+        .iter()
+        .find(|(p, _)| p == "run.json")
+        .map(|(_, b)| b.clone())
+        .unwrap_or_else(|| default_governance_files[4].1.as_bytes().to_vec());
+    let effective_recipes = vec![
+        ("wpmmcc.json".to_string(), proj_bytes.clone()),
+        ("workspace.toml".to_string(), effective_ws_bytes),
+        ("run.json".to_string(), effective_run_bytes),
+    ];
+    if !validate_template_recipes(&effective_recipes, &mut post_warnings) {
+        return Err(PmError::InvalidParam(format!(
+            "模板渲染后配置校验失败: {}",
+            post_warnings.join("; ")
+        )));
+    }
+
+    // All in-memory rendering & post-render recipe checks passed; only NOW touch dest_dir.
+    fs::create_dir_all(dest_dir)?;
+    let canonical_dest = fs::canonicalize(dest_dir)?;
+
+    // Pre-validate every destination path against pre-existing symlinks before backing up or writing any file.
+    for (rel_posix, _) in &rendered_scaffold {
+        resolve_sandbox_path_no_symlink(&canonical_dest, rel_posix)?;
+    }
+    for (rel_posix, _) in &default_governance_files {
+        resolve_sandbox_path_no_symlink(&canonical_dest, rel_posix)?;
+    }
+    resolve_sandbox_path_no_symlink(&canonical_dest, "wpmmcc.json")?;
+    resolve_sandbox_path_no_symlink(&canonical_dest, TEMPLATE_LOCK_FILE)?;
+
+    // If explicitly overwriting a non-empty directory, capture a shadow backup first.
+    if opts.overwrite && dest_non_empty {
+        checkpoint::create_checkpoint(
+            &canonical_dest,
+            "Auto backup before template import overwrite",
+        )?;
+    }
+
+    let mut managed_hashes = BTreeMap::new();
+    let mut imported_files_count = 0u32;
+
+    for (rel_posix, rendered) in &rendered_scaffold {
+        atomic_write_bytes_in_sandbox(&canonical_dest, rel_posix, rendered)?;
+        imported_files_count = imported_files_count.saturating_add(1);
+        if managed_set.contains(rel_posix) {
+            managed_hashes.insert(rel_posix.clone(), sha256_hex(rendered));
+        }
+    }
+
+    // Ensure project governance skeleton & fresh (or preserved on overwrite) unique identity
+    for sub in [
+        "specs",
+        "changes",
+        "standards",
+        "board",
+        "issues",
+        "decisions",
+        "knowledge",
+        "docs",
+        ".agents/skills/wpmmcc-workflow",
+        ".wpmmcc-dev/checkpoints",
+        ".wpmmcc-dev/logs",
+        ".wpmmcc-dev/artifacts",
+    ] {
+        create_dir_in_sandbox(&canonical_dest, sub)?;
+    }
+
+    atomic_write_bytes_in_sandbox(&canonical_dest, "wpmmcc.json", &proj_bytes)?;
+
+    // Synthesize any missing core governance files so minimal `.tplpkg` archives remain Agent-ready.
     for (rel_posix, default_content) in default_governance_files {
         let target_path = resolve_sandbox_path_no_symlink(&canonical_dest, rel_posix)?;
         if !target_path.is_file() {
@@ -827,13 +887,86 @@ pub fn upgrade_template_with_options(
         }
     }
 
-    // Pre-validate every effective managed path (and potential `.template-new` sibling) before mutating.
-    for (rel_posix, _) in &parsed.scaffold_files {
+    // Pre-validate every effective managed path (and potential `.template-new` sibling), render
+    // in memory, and run post-render recipe validation BEFORE creating checkpoints or writing files.
+    struct PreparedUpgradeEntry {
+        rel_posix: String,
+        rendered: Vec<u8>,
+        user_modified_bytes: Option<Vec<u8>>,
+    }
+    let mut prepared_entries: Vec<PreparedUpgradeEntry> = Vec::new();
+    for (rel_posix, raw_content) in &parsed.scaffold_files {
         if !effective_managed.contains(rel_posix) || is_workspace_excluded(rel_posix) {
             continue;
         }
-        resolve_sandbox_path_no_symlink(&canonical_root, rel_posix)?;
+        let target = resolve_sandbox_path_no_symlink(&canonical_root, rel_posix)?;
         resolve_sandbox_path_no_symlink(&canonical_root, &format!("{rel_posix}.template-new"))?;
+        let rendered = render_template_file_bytes(
+            rel_posix,
+            raw_content,
+            &project.name,
+            &project.slug,
+            &effective_answers,
+        );
+        let user_modified_bytes: Option<Vec<u8>> = if target.is_file()
+            && let Some(prev_hash) = lock.managed_files.get(rel_posix)
+        {
+            let cur_bytes = fs::read(&target)?;
+            if &sha256_hex(&cur_bytes) != prev_hash && cur_bytes != rendered {
+                Some(cur_bytes)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        prepared_entries.push(PreparedUpgradeEntry {
+            rel_posix: rel_posix.clone(),
+            rendered,
+            user_modified_bytes,
+        });
+    }
+
+    let mut post_warnings = Vec::new();
+    for entry in &prepared_entries {
+        if matches!(
+            entry.rel_posix.as_str(),
+            "wpmmcc.json" | "workspace.toml" | "run.json"
+        ) && !validate_template_recipes(
+            &[(entry.rel_posix.clone(), entry.rendered.clone())],
+            &mut post_warnings,
+        ) {
+            return Err(PmError::InvalidParam(format!(
+                "模板升级渲染后 `{}` 校验失败: {}",
+                entry.rel_posix,
+                post_warnings.join("; ")
+            )));
+        }
+    }
+
+    let mut effective_recipes: Vec<(String, Vec<u8>)> = Vec::new();
+    for recipe_name in ["wpmmcc.json", "workspace.toml", "run.json"] {
+        if let Some(entry) = prepared_entries
+            .iter()
+            .find(|e| e.rel_posix == recipe_name)
+        {
+            let will_apply = entry.user_modified_bytes.is_none()
+                || accept_conflicts_set.contains(recipe_name);
+            if will_apply {
+                effective_recipes.push((recipe_name.to_string(), entry.rendered.clone()));
+                continue;
+            }
+        }
+        let disk_path = canonical_root.join(recipe_name);
+        if disk_path.is_file() {
+            effective_recipes.push((recipe_name.to_string(), fs::read(&disk_path)?));
+        }
+    }
+    if !validate_template_recipes(&effective_recipes, &mut post_warnings) {
+        return Err(PmError::InvalidParam(format!(
+            "模板升级渲染后配置校验失败: {}",
+            post_warnings.join("; ")
+        )));
     }
 
     // Always capture an automatic shadow snapshot first so user customizations remain recoverable.
@@ -860,43 +993,22 @@ pub fn upgrade_template_with_options(
         ));
     }
 
-    for (rel_posix, raw_content) in &parsed.scaffold_files {
-        if !effective_managed.contains(rel_posix) || is_workspace_excluded(rel_posix) {
-            continue;
-        }
-        let target = resolve_sandbox_path_no_symlink(&canonical_root, rel_posix)?;
-        let rendered = render_placeholders_with_answers(
-            raw_content,
-            &project.name,
-            &project.slug,
-            &effective_answers,
-        );
+    for entry in prepared_entries {
+        let rel_posix = &entry.rel_posix;
+        let rendered = &entry.rendered;
         let new_rel = format!("{rel_posix}.template-new");
 
-        let user_modified_bytes: Option<Vec<u8>> = if target.is_file()
-            && let Some(prev_hash) = lock.managed_files.get(rel_posix)
-        {
-            let cur_bytes = fs::read(&target)?;
-            if &sha256_hex(&cur_bytes) != prev_hash && cur_bytes != rendered {
-                Some(cur_bytes)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        if let Some(cur_bytes) = user_modified_bytes {
+        if let Some(cur_bytes) = entry.user_modified_bytes {
             if accept_conflicts_set.contains(rel_posix.as_str()) {
-                atomic_write_bytes_in_sandbox(&canonical_root, rel_posix, &rendered)?;
+                atomic_write_bytes_in_sandbox(&canonical_root, rel_posix, rendered)?;
                 let _ = remove_file_in_sandbox(&canonical_root, &new_rel);
                 lock.managed_files
-                    .insert(rel_posix.clone(), sha256_hex(&rendered));
+                    .insert(rel_posix.clone(), sha256_hex(rendered));
                 updated_files.push(rel_posix.clone());
             } else {
                 // TL-08: Safe conflict preservation — NEVER overwrite user's file; emit `.template-new` + diff preview!
-                atomic_write_bytes_in_sandbox(&canonical_root, &new_rel, &rendered)?;
-                let diff_preview = build_concise_unified_diff(rel_posix, &cur_bytes, &rendered);
+                atomic_write_bytes_in_sandbox(&canonical_root, &new_rel, rendered)?;
+                let diff_preview = build_concise_unified_diff(rel_posix, &cur_bytes, rendered);
                 conflicted_files.push(TemplateConflictItem {
                     path: rel_posix.clone(),
                     new_file_path: new_rel.clone(),
@@ -908,10 +1020,10 @@ pub fn upgrade_template_with_options(
                 ));
             }
         } else {
-            atomic_write_bytes_in_sandbox(&canonical_root, rel_posix, &rendered)?;
+            atomic_write_bytes_in_sandbox(&canonical_root, rel_posix, rendered)?;
             let _ = remove_file_in_sandbox(&canonical_root, &new_rel);
             lock.managed_files
-                .insert(rel_posix.clone(), sha256_hex(&rendered));
+                .insert(rel_posix.clone(), sha256_hex(rendered));
             updated_files.push(rel_posix.clone());
         }
     }
@@ -1143,7 +1255,7 @@ fn validate_template_recipes(
     let mut valid = true;
     let mut parsed_workspace: Option<wpmmcc_env_providers::WorkspaceRecipe> = None;
 
-    // 1. Validate `scaffold/wpmmcc.json` when present
+    // 1. Validate `scaffold/wpmmcc.json` when present (allowing partial fixtures like IL-06)
     if let Some((_, bytes)) = scaffold_files.iter().find(|(p, _)| p == "wpmmcc.json") {
         match std::str::from_utf8(bytes)
             .ok()
@@ -1164,6 +1276,30 @@ fn validate_template_recipes(
                             "模板内置 wpmmcc.json 缺少有效的 schema_version: \"1.0\"".to_string(),
                         );
                     }
+                }
+                if let Some(prof_val) = map.get("profile")
+                    && serde_json::from_value::<ProjectProfile>(prof_val.clone()).is_err()
+                {
+                    valid = false;
+                    safety_warnings.push(format!(
+                        "模板内置 wpmmcc.json profile 非法: {prof_val}"
+                    ));
+                }
+                if let Some(mode_val) = map.get("mode")
+                    && serde_json::from_value::<ProjectMode>(mode_val.clone()).is_err()
+                {
+                    valid = false;
+                    safety_warnings.push(format!(
+                        "模板内置 wpmmcc.json mode 非法: {mode_val}"
+                    ));
+                }
+                if let Some(frozen_val) = map.get("spec_frozen")
+                    && !frozen_val.is_boolean()
+                {
+                    valid = false;
+                    safety_warnings.push(
+                        "模板内置 wpmmcc.json spec_frozen 必须为布尔值".to_string(),
+                    );
                 }
             }
             _ => {
@@ -1190,78 +1326,36 @@ fn validate_template_recipes(
         }
     }
 
-    // 3. Validate `scaffold/run.json` when present (schema_version, targets, and service_id cross-check)
+    // 3. Validate `scaffold/run.json` when present via single canonical protocol parser (M-08)
     if let Some((_, bytes)) = scaffold_files.iter().find(|(p, _)| p == "run.json") {
-        match std::str::from_utf8(bytes)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        {
-            Some(serde_json::Value::Object(map)) => {
-                if let Some(sv) = map.get("schema_version")
-                    && sv.as_str().map(str::trim) != Some("1.0")
-                {
-                    valid = false;
-                    safety_warnings.push(format!(
-                        "模板内置 run.json schema_version 不受支持: {sv}"
-                    ));
-                }
-                let unknown_keys: Vec<&str> = map
-                    .keys()
-                    .map(String::as_str)
-                    .filter(|k| !matches!(*k, "schema_version" | "targets" | "extensions"))
-                    .collect();
-                if !unknown_keys.is_empty() {
-                    valid = false;
-                    safety_warnings.push(format!(
-                        "模板内置 run.json 包含不支持的顶级字段: {}",
-                        unknown_keys.join(", ")
-                    ));
-                }
-                if let Some(targets_val) = map.get("targets") {
-                    match serde_json::from_value::<Vec<RunTargetDef>>(targets_val.clone()) {
-                        Ok(targets) => {
-                            for target in targets {
-                                if let Some(ref wd) = target.workdir {
-                                    let trimmed = wd.trim();
-                                    if !trimmed.is_empty()
-                                        && (trimmed.starts_with('/')
-                                            || trimmed.starts_with('\\')
-                                            || trimmed.split(['/', '\\']).any(|seg| seg == ".."))
-                                    {
-                                        valid = false;
-                                        safety_warnings.push(format!(
-                                            "模板内置 run.json 目标 `{}` 的 workdir 越界: `{trimmed}`",
-                                            target.id
-                                        ));
-                                    }
-                                }
-                                if let Some(svc_id) = target
-                                    .service_id
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    && let Some(ref recipe) = parsed_workspace
-                                    && !recipe.services.iter().any(|s| s.id == svc_id)
-                                {
-                                    valid = false;
-                                    safety_warnings.push(format!(
-                                        "模板内置 run.json 目标 `{}` 引用的 service_id `{svc_id}` 未在 workspace.toml 中声明",
-                                        target.id
-                                    ));
-                                }
-                            }
-                        }
-                        Err(e) => {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => match parse_and_validate_run_manifest(text) {
+                Ok(targets) => {
+                    for target in targets {
+                        if let Some(svc_id) = target
+                            .service_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            && let Some(ref recipe) = parsed_workspace
+                            && !recipe.services.iter().any(|s| s.id == svc_id)
+                        {
                             valid = false;
-                            safety_warnings
-                                .push(format!("模板内置 run.json `targets` 结构非法: {e}"));
+                            safety_warnings.push(format!(
+                                "模板内置 run.json 目标 `{}` 引用的 service_id `{svc_id}` 未在 workspace.toml 中声明",
+                                target.id
+                            ));
                         }
                     }
                 }
-            }
-            _ => {
+                Err(err) => {
+                    valid = false;
+                    safety_warnings.push(format!("模板内置 run.json 校验失败: {err}"));
+                }
+            },
+            Err(_) => {
                 valid = false;
-                safety_warnings.push("模板内置 run.json 不是合法的 JSON 对象".to_string());
+                safety_warnings.push("模板内置 run.json 不是合法 UTF-8 文本".to_string());
             }
         }
     }
@@ -1603,6 +1697,330 @@ fn collect_template_source_files(canonical_root: &Path) -> Result<Vec<(String, P
         files.push((rel_posix, entry.path().to_path_buf()));
     }
     Ok(files)
+}
+
+fn build_placeholder_map<'a>(
+    project_name: &'a str,
+    project_slug: &'a str,
+    answers: &'a BTreeMap<String, String>,
+) -> BTreeMap<&'a str, &'a str> {
+    let mut repls = BTreeMap::new();
+    repls.insert("project_name", project_name);
+    repls.insert("PROJECT_NAME", project_name);
+    repls.insert("project_slug", project_slug);
+    repls.insert("PROJECT_SLUG", project_slug);
+    for (k, v) in answers {
+        if matches!(
+            k.as_str(),
+            "project_name" | "PROJECT_NAME" | "project_slug" | "PROJECT_SLUG"
+        ) {
+            continue;
+        }
+        repls.insert(k.as_str(), v.as_str());
+    }
+    repls
+}
+
+fn match_placeholder<'a>(
+    rest: &'a str,
+    repls: &BTreeMap<&str, &'a str>,
+) -> Option<(usize, &'a str)> {
+    let after_open = rest.strip_prefix("{{")?;
+    let end = after_open.find("}}")?;
+    let key = &after_open[..end];
+    if key.contains('\n') || key.contains('\r') || key.contains('"') || key.contains('{') {
+        return None;
+    }
+    repls.get(key).map(|val| (2 + end + 2, *val))
+}
+
+fn escape_json_inner(val: &str) -> String {
+    let quoted = serde_json::to_string(val).unwrap_or_else(|_| "\"\"".to_string());
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+fn escape_toml_basic_inner(val: &str, preserve_newlines: bool) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' if preserve_newlines => out.push('\n'),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn render_json_with_placeholders(text: &str, repls: &BTreeMap<&str, &str>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
+        if in_string {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+                i += ch.len_utf8();
+                continue;
+            }
+            if ch == '\\' {
+                out.push(ch);
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if ch == '"' {
+                out.push(ch);
+                in_string = false;
+                i += 1;
+                continue;
+            }
+            if let Some((consumed, val)) = match_placeholder(rest, repls) {
+                out.push_str(&escape_json_inner(val));
+                i += consumed;
+                continue;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            if ch == '"' {
+                out.push(ch);
+                in_string = true;
+                i += 1;
+                continue;
+            }
+            if let Some((consumed, val)) = match_placeholder(rest, repls) {
+                out.push_str(val);
+                i += consumed;
+                continue;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn render_toml_literal_body(body: &str, multiline: bool, repls: &BTreeMap<&str, &str>) -> String {
+    enum Seg<'a> {
+        Lit(&'a str),
+        Repl(&'a str),
+    }
+    let mut segs: Vec<Seg<'_>> = Vec::new();
+    let mut needs_upgrade = false;
+    let mut i = 0usize;
+    let mut lit_start = 0usize;
+    while i < body.len() {
+        let rest = &body[i..];
+        if let Some((consumed, val)) = match_placeholder(rest, repls) {
+            if lit_start < i {
+                segs.push(Seg::Lit(&body[lit_start..i]));
+            }
+            let unsafe_in_lit = if multiline {
+                val.contains('\'')
+                    || val
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            } else {
+                val.contains('\'')
+                    || val
+                        .chars()
+                        .any(|c| c == '\n' || c == '\r' || (c.is_control() && c != '\t'))
+            };
+            if unsafe_in_lit {
+                needs_upgrade = true;
+            }
+            segs.push(Seg::Repl(val));
+            i += consumed;
+            lit_start = i;
+        } else {
+            let ch = rest.chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+    }
+    if lit_start < body.len() {
+        segs.push(Seg::Lit(&body[lit_start..]));
+    }
+
+    let mut out = String::with_capacity(body.len() + 8);
+    if needs_upgrade {
+        let delim = if multiline { "\"\"\"" } else { "\"" };
+        out.push_str(delim);
+        for seg in segs {
+            match seg {
+                Seg::Lit(s) => out.push_str(&escape_toml_basic_inner(s, multiline)),
+                Seg::Repl(v) => out.push_str(&escape_toml_basic_inner(v, false)),
+            }
+        }
+        out.push_str(delim);
+    } else {
+        let delim = if multiline { "'''" } else { "'" };
+        out.push_str(delim);
+        for seg in segs {
+            match seg {
+                Seg::Lit(s) => out.push_str(s),
+                Seg::Repl(v) => out.push_str(v),
+            }
+        }
+        out.push_str(delim);
+    }
+    out
+}
+
+fn render_toml_with_placeholders(text: &str, repls: &BTreeMap<&str, &str>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut in_comment = false;
+    let mut in_basic: Option<bool> = None; // Some(multiline)
+    let mut escaped = false;
+
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().unwrap();
+        if in_comment {
+            out.push(ch);
+            if ch == '\n' {
+                in_comment = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if let Some(multiline) = in_basic {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+                i += ch.len_utf8();
+                continue;
+            }
+            if ch == '\\' {
+                out.push(ch);
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if multiline && rest.starts_with("\"\"\"") {
+                let extra_quotes = rest[3..]
+                    .bytes()
+                    .take(2)
+                    .take_while(|&b| b == b'"')
+                    .count();
+                for _ in 0..extra_quotes {
+                    out.push_str("\\\"");
+                }
+                out.push_str("\"\"\"");
+                in_basic = None;
+                i += 3 + extra_quotes;
+                continue;
+            }
+            if !multiline && ch == '"' {
+                out.push('"');
+                in_basic = None;
+                i += 1;
+                continue;
+            }
+            if let Some((consumed, val)) = match_placeholder(rest, repls) {
+                out.push_str(&escape_toml_basic_inner(val, false));
+                i += consumed;
+                continue;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if ch == '#' {
+            out.push('#');
+            in_comment = true;
+            i += 1;
+            continue;
+        }
+        if rest.starts_with("\"\"\"") {
+            out.push_str("\"\"\"");
+            in_basic = Some(true);
+            i += 3;
+            continue;
+        }
+        if ch == '"' {
+            out.push('"');
+            in_basic = Some(false);
+            i += 1;
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix("'''") {
+            if let Some(close_pos) = after_open.find("'''") {
+                let extra_quotes = after_open[close_pos + 3..]
+                    .bytes()
+                    .take(2)
+                    .take_while(|&b| b == b'\'')
+                    .count();
+                let body = &after_open[..close_pos + extra_quotes];
+                out.push_str(&render_toml_literal_body(body, true, repls));
+                i += 3 + close_pos + extra_quotes + 3;
+            } else {
+                out.push_str("'''");
+                out.push_str(after_open);
+                i = text.len();
+            }
+            continue;
+        }
+        if ch == '\'' {
+            let after_open = &rest[1..];
+            let end_rel = after_open
+                .find(['\'', '\n', '\r'])
+                .unwrap_or(after_open.len());
+            if after_open[end_rel..].starts_with('\'') {
+                let body = &after_open[..end_rel];
+                out.push_str(&render_toml_literal_body(body, false, repls));
+                i += 1 + end_rel + 1;
+            } else {
+                out.push('\'');
+                i += 1;
+            }
+            continue;
+        }
+        if let Some((consumed, val)) = match_placeholder(rest, repls) {
+            out.push_str(val);
+            i += consumed;
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn render_template_file_bytes(
+    rel_posix: &str,
+    raw: &[u8],
+    project_name: &str,
+    project_slug: &str,
+    answers: &BTreeMap<String, String>,
+) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return raw.to_vec();
+    };
+    let lower = rel_posix.to_ascii_lowercase();
+    if lower.ends_with(".json") {
+        let repls = build_placeholder_map(project_name, project_slug, answers);
+        return render_json_with_placeholders(text, &repls).into_bytes();
+    }
+    if lower.ends_with(".toml") {
+        let repls = build_placeholder_map(project_name, project_slug, answers);
+        return render_toml_with_placeholders(text, &repls).into_bytes();
+    }
+    render_placeholders_with_answers(raw, project_name, project_slug, answers)
 }
 
 fn render_placeholders_with_answers(
@@ -2410,5 +2828,513 @@ mod tests {
         assert!(lock_done.pending_managed_paths.is_empty());
         assert_eq!(lock_done.wizard_answers.get("region").map(String::as_str), Some("us"));
         assert_eq!(lock_done.wizard_answers.get("db_engine").map(String::as_str), Some("mariadb"));
+    }
+
+    #[test]
+    fn m07_quoted_backslash_newline_wizard_answers_produce_valid_toml_and_json_on_import_and_upgrade()
+    {
+        let g = Guard::new("m07-escape");
+        let author_v1 = g.0.join("author-v1");
+        fs::create_dir_all(&author_v1).unwrap();
+        atomic_write_bytes(
+            &author_v1.join("workspace.toml"),
+            concat!(
+                "schema_version = \"1.0\"\n",
+                "profile = \"web\"\n\n",
+                "[[services]]\n",
+                "id = \"web\"\n",
+                "label = \"{{display_label}}\"\n",
+                "provider = \"mise\"\n",
+                "workdir = \".\"\n",
+                "health_url = 'http://127.0.0.1:{{port}}/{{literal_label}}'\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author_v1.join("run.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": "1.0",
+                "targets": [
+                    {
+                        "id": "smoke",
+                        "label": "Task {{display_label}} ({{project_name}})",
+                        "service_id": "web",
+                        "command": "echo {{mode}}",
+                        "inputs": [
+                            {"name": "mode", "label": "Mode", "type": "string", "required": true}
+                        ]
+                    }
+                ]
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author_v1.join("wizard.schema.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "type": "object",
+                "required": ["display_label", "literal_label"],
+                "properties": {
+                    "display_label": {"type": "string", "title": "Label"},
+                    "literal_label": {"type": "string", "title": "Literal"}
+                }
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let pkg_v1 = g.0.join("esc-v1.tplpkg");
+        let pack_opts = TemplatePackOptions {
+            clean_skeleton: true,
+            extra_managed_paths: vec![],
+            include_deploy_managed: false,
+        };
+        pack_template_with_options(
+            &author_v1,
+            &pkg_v1,
+            "esc-tpl",
+            "EscTpl",
+            "1.0.0",
+            "v1",
+            None,
+            &pack_opts,
+        )
+        .unwrap();
+
+        let dest = g.0.join("dest");
+        let mut ans = BTreeMap::new();
+        ans.insert(
+            "display_label".into(),
+            "Customer \"Quoted\"\nLine2\\path".into(),
+        );
+        ans.insert("literal_label".into(), "Bob's \"App\"".into());
+
+        import_template_with_wizard(
+            &pkg_v1,
+            &dest,
+            "My \"Quoted\" App",
+            &[],
+            &TemplateImportOptions {
+                overwrite: false,
+                require_signature: false,
+                wizard_answers: ans,
+            },
+        )
+        .unwrap();
+
+        let ws_raw = fs::read_to_string(dest.join("workspace.toml")).unwrap();
+        let recipe = wpmmcc_env_providers::parse_and_validate_workspace_recipe(&ws_raw)
+            .expect("rendered workspace.toml must be valid TOML");
+        assert_eq!(recipe.services[0].label, "Customer \"Quoted\"\nLine2\\path");
+        assert_eq!(
+            recipe.services[0].health_url.as_deref(),
+            Some("http://127.0.0.1:{{port}}/Bob's \"App\"")
+        );
+
+        let run_raw = fs::read_to_string(dest.join("run.json")).unwrap();
+        let run_json: serde_json::Value =
+            serde_json::from_str(&run_raw).expect("rendered run.json must be valid JSON");
+        assert_eq!(
+            run_json["targets"][0]["label"].as_str(),
+            Some("Task Customer \"Quoted\"\nLine2\\path (My \"Quoted\" App)")
+        );
+        assert_eq!(
+            run_json["targets"][0]["command"].as_str(),
+            Some("echo {{mode}}")
+        );
+
+        // Upgrade v2 with another escaped answer
+        let pkg_v2 = g.0.join("esc-v2.tplpkg");
+        pack_template_with_options(
+            &author_v1,
+            &pkg_v2,
+            "esc-tpl",
+            "EscTpl",
+            "2.0.0",
+            "v2",
+            None,
+            &pack_opts,
+        )
+        .unwrap();
+        let mut upg_ans = BTreeMap::new();
+        upg_ans.insert("display_label".into(), "V2 \"Escaped\"\\dir".into());
+        upgrade_template_with_options(
+            &dest,
+            &pkg_v2,
+            &TemplateUpgradeOptions {
+                accept_conflicts: vec!["workspace.toml".into(), "run.json".into()],
+                accept_new_managed_paths: vec![],
+                wizard_answers: upg_ans,
+            },
+        )
+        .unwrap();
+        let ws_v2 = wpmmcc_env_providers::load_workspace_recipe(&dest)
+            .expect("upgraded workspace.toml must be valid TOML");
+        assert_eq!(ws_v2.services[0].label, "V2 \"Escaped\"\\dir");
+        let run_v2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dest.join("run.json")).unwrap())
+                .expect("upgraded run.json must be valid JSON");
+        assert_eq!(
+            run_v2["targets"][0]["label"].as_str(),
+            Some("Task V2 \"Escaped\"\\dir (My \"Quoted\" App)")
+        );
+    }
+
+    #[test]
+    fn m07_invalid_post_render_recipe_fails_with_zero_partial_disk_writes_on_import_and_upgrade() {
+        let g = Guard::new("m07-atomic");
+        let author_v1 = g.0.join("author-v1");
+        fs::create_dir_all(author_v1.join("src")).unwrap();
+        atomic_write_bytes(
+            &author_v1.join("workspace.toml"),
+            b"schema_version = \"1.0\"\nprofile = \"web\"\n\n[[services]]\nid = \"web\"\nlabel = \"Web\"\nprovider = \"mise\"\nworkdir = \".\"\n",
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author_v1.join("run.json"),
+            br#"{"schema_version":"1.0","targets":[{"id":"t","label":"T","command":"echo hi","service_id":"web","workdir":"{{target_workdir}}"}]}"#,
+        )
+        .unwrap();
+        atomic_write_bytes(&author_v1.join("AGENTS.md"), b"# V1 AGENTS\n").unwrap();
+        atomic_write_bytes(&author_v1.join("src/app.ts"), b"export const v = 1;\n").unwrap();
+        atomic_write_bytes(
+            &author_v1.join("wizard.schema.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "type": "object",
+                "required": ["target_workdir"],
+                "properties": {
+                    "target_workdir": {"type": "string", "title": "Workdir", "default": "."}
+                }
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let pkg_v1 = g.0.join("v1.tplpkg");
+        let pack_opts = TemplatePackOptions {
+            clean_skeleton: true,
+            extra_managed_paths: vec![],
+            include_deploy_managed: false,
+        };
+        pack_template_with_options(
+            &author_v1,
+            &pkg_v1,
+            "atomic-tpl",
+            "Atomic",
+            "1.0.0",
+            "v1",
+            None,
+            &pack_opts,
+        )
+        .unwrap();
+
+        let prev = preview_template(&pkg_v1).unwrap();
+        assert!(prev.safe_to_import && prev.recipe_valid);
+
+        // 1. Invalid post-render workdir `../outside` MUST fail with zero disk writes on import
+        let dest_new = g.0.join("dest-new");
+        let mut bad_ans = BTreeMap::new();
+        bad_ans.insert("target_workdir".into(), "../outside".into());
+        let err = import_template_with_wizard(
+            &pkg_v1,
+            &dest_new,
+            "Bad Import",
+            &[],
+            &TemplateImportOptions {
+                overwrite: false,
+                require_signature: false,
+                wizard_answers: bad_ans,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, PmError::InvalidParam(_)), "err={err:?}");
+        assert!(
+            !dest_new.exists(),
+            "dest_new must NOT be created when post-render validation fails"
+        );
+
+        // 2. Valid import, then invalid post-render upgrade MUST leave project and checkpoints untouched
+        let dest_live = g.0.join("dest-live");
+        let mut good_ans = BTreeMap::new();
+        good_ans.insert("target_workdir".into(), "src".into());
+        import_template_with_wizard(
+            &pkg_v1,
+            &dest_live,
+            "Live App",
+            &[],
+            &TemplateImportOptions {
+                overwrite: false,
+                require_signature: false,
+                wizard_answers: good_ans,
+            },
+        )
+        .unwrap();
+        let cp_before = checkpoint::list_checkpoints(&dest_live).len();
+        let agents_before = fs::read_to_string(dest_live.join("AGENTS.md")).unwrap();
+
+        atomic_write_bytes(&author_v1.join("AGENTS.md"), b"# V2 AGENTS\n").unwrap();
+        let pkg_v2 = g.0.join("v2.tplpkg");
+        pack_template_with_options(
+            &author_v1,
+            &pkg_v2,
+            "atomic-tpl",
+            "Atomic",
+            "2.0.0",
+            "v2",
+            None,
+            &pack_opts,
+        )
+        .unwrap();
+
+        let mut bad_upg_ans = BTreeMap::new();
+        bad_upg_ans.insert("target_workdir".into(), "/etc".into());
+        let upg_err = upgrade_template_with_options(
+            &dest_live,
+            &pkg_v2,
+            &TemplateUpgradeOptions {
+                accept_conflicts: vec![],
+                accept_new_managed_paths: vec![],
+                wizard_answers: bad_upg_ans,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(upg_err, PmError::InvalidParam(_)), "upg_err={upg_err:?}");
+        assert_eq!(
+            checkpoint::list_checkpoints(&dest_live).len(),
+            cp_before,
+            "no checkpoint should be created on post-render validation failure"
+        );
+        assert_eq!(
+            fs::read_to_string(dest_live.join("AGENTS.md")).unwrap(),
+            agents_before
+        );
+        assert!(!dest_live.join("AGENTS.md.template-new").exists());
+    }
+
+    #[test]
+    fn m08_template_preflight_and_import_reject_unknown_run_target_fields() {
+        let g = Guard::new("m08-tpl");
+        let author = g.0.join("author");
+        fs::create_dir_all(&author).unwrap();
+        atomic_write_bytes(
+            &author.join("workspace.toml"),
+            b"schema_version = \"1.0\"\nprofile = \"web\"\n\n[[services]]\nid = \"api\"\nlabel = \"API\"\nprovider = \"mise\"\nworkdir = \".\"\n",
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author.join("run.json"),
+            br#"{"schema_version":"1.0","targets":[{"id":"t","label":"T","command":"pwd","service_idd":"api"}]}"#,
+        )
+        .unwrap();
+
+        let pkg = g.0.join("bad-m08.tplpkg");
+        pack_template_with_options(
+            &author,
+            &pkg,
+            "bad-m08",
+            "Bad M08",
+            "1.0.0",
+            "v1",
+            None,
+            &TemplatePackOptions {
+                clean_skeleton: true,
+                extra_managed_paths: vec![],
+                include_deploy_managed: false,
+            },
+        )
+        .unwrap();
+
+        let prev = preview_template(&pkg).unwrap();
+        assert!(
+            !prev.recipe_valid && !prev.safe_to_import,
+            "preview_template must flag unknown run.json field `service_idd`"
+        );
+        let dest = g.0.join("dest");
+        assert!(import_template(&pkg, &dest, "App").is_err());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn m07_multiline_toml_literal_quote_boundary_escaping() {
+        let g = Guard::new("m07-lit-edge");
+        let author = g.0.join("author");
+        fs::create_dir_all(&author).unwrap();
+        atomic_write_bytes(
+            &author.join("workspace.toml"),
+            concat!(
+                "schema_version = \"1.0\"\n",
+                "profile = \"web\"\n\n",
+                "[[services]]\n",
+                "id = \"web\"\n",
+                "label = \"Web\"\n",
+                "provider = \"mise\"\n",
+                "workdir = \".\"\n",
+                "[services.extensions]\n",
+                "lit_edge = '''prefix {{msg_lit}}'tail'''\n",
+                "lit_only = '''{{single_q}}'''\n",
+                "lit_adj = '''{{two_q}}{{one_q}}'''\n",
+                "lit_trailing = '''end {{one_q}}''''\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author.join("wizard.schema.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "type": "object",
+                "required": ["msg_lit", "single_q", "two_q", "one_q"],
+                "properties": {
+                    "msg_lit": {"type": "string", "title": "msg_lit", "default": "ok"},
+                    "single_q": {"type": "string", "title": "single_q", "default": "ok"},
+                    "two_q": {"type": "string", "title": "two_q", "default": "ok"},
+                    "one_q": {"type": "string", "title": "one_q", "default": "ok"}
+                }
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let pkg = g.0.join("lit-edge.tplpkg");
+        pack_template_with_options(
+            &author,
+            &pkg,
+            "lit-edge",
+            "Lit Edge",
+            "1.0.0",
+            "v1",
+            None,
+            &TemplatePackOptions {
+                clean_skeleton: true,
+                extra_managed_paths: vec![],
+                include_deploy_managed: false,
+            },
+        )
+        .unwrap();
+
+        let dest = g.0.join("dest-edge");
+        let mut answers = BTreeMap::new();
+        answers.insert("msg_lit".into(), "''".into());
+        answers.insert("single_q".into(), "'".into());
+        answers.insert("two_q".into(), "''".into());
+        answers.insert("one_q".into(), "'".into());
+
+        import_template_with_wizard(
+            &pkg,
+            &dest,
+            "Edge App",
+            &[],
+            &TemplateImportOptions {
+                overwrite: false,
+                require_signature: false,
+                wizard_answers: answers,
+            },
+        )
+        .expect("multiline literal quote boundary escaping must produce valid TOML");
+
+        let ws = wpmmcc_env_providers::load_workspace_recipe(&dest)
+            .expect("rendered TOML must parse");
+        let ext = &ws.services[0].extensions;
+        assert_eq!(ext.get("lit_edge").and_then(|v| v.as_str()), Some("prefix '''tail"));
+        assert_eq!(ext.get("lit_only").and_then(|v| v.as_str()), Some("'"));
+        assert_eq!(ext.get("lit_adj").and_then(|v| v.as_str()), Some("'''"));
+        assert_eq!(ext.get("lit_trailing").and_then(|v| v.as_str()), Some("end ''"));
+    }
+
+    #[test]
+    fn m07_multiline_toml_basic_string_trailing_quotes_state_preservation() {
+        let g = Guard::new("m07-basic-trailing-q");
+        let author = g.0.join("author");
+        fs::create_dir_all(&author).unwrap();
+        atomic_write_bytes(
+            &author.join("workspace.toml"),
+            concat!(
+                "schema_version = \"1.0\"\n",
+                "profile = \"web\"\n\n",
+                "[[services]]\n",
+                "id = \"web\"\n",
+                "label = \"Web\"\n",
+                "provider = \"mise\"\n",
+                "workdir = \".\"\n",
+                "[services.extensions]\n",
+                "first_4q = \"\"\"end {{q}}\"\"\"\"\n",
+                "second_after_4q = \"{{msg}}\"\n",
+                "first_5q = \"\"\"end {{q}}\"\"\"\"\"\n",
+                "third_after_5q = \"{{msg}}\"\n",
+                "only_q_4q = \"\"\"{{quote_val}}\"\"\"\"\n",
+                "fourth_after_q4 = \"{{msg}}\"\n",
+                "only_q_5q = \"\"\"{{quote_val}}\"\"\"\"\"\n",
+                "fifth_after_q5 = \"{{msg}}\"\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author.join("wizard.schema.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "type": "object",
+                "required": ["q", "msg", "quote_val"],
+                "properties": {
+                    "q": {"type": "string", "title": "q", "default": "ok"},
+                    "msg": {"type": "string", "title": "msg", "default": "ok"},
+                    "quote_val": {"type": "string", "title": "quote_val", "default": "ok"}
+                }
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let pkg = g.0.join("basic-trailing.tplpkg");
+        pack_template_with_options(
+            &author,
+            &pkg,
+            "basic-trailing",
+            "Basic Trailing",
+            "1.0.0",
+            "v1",
+            None,
+            &TemplatePackOptions {
+                clean_skeleton: true,
+                extra_managed_paths: vec![],
+                include_deploy_managed: false,
+            },
+        )
+        .unwrap();
+
+        let dest = g.0.join("dest-basic-trailing");
+        let mut answers = BTreeMap::new();
+        answers.insert("q".into(), "ok".into());
+        answers.insert("msg".into(), "bad \" quote".into());
+        answers.insert("quote_val".into(), "\"".into());
+
+        import_template_with_wizard(
+            &pkg,
+            &dest,
+            "Basic Trailing App",
+            &[],
+            &TemplateImportOptions {
+                overwrite: false,
+                require_signature: false,
+                wizard_answers: answers,
+            },
+        )
+        .expect("multiline basic trailing-quote escaping must produce valid TOML");
+
+        let ws = wpmmcc_env_providers::load_workspace_recipe(&dest)
+            .expect("rendered TOML must parse");
+        let ext = &ws.services[0].extensions;
+        assert_eq!(ext.get("first_4q").and_then(|v| v.as_str()), Some("end ok\""));
+        assert_eq!(ext.get("second_after_4q").and_then(|v| v.as_str()), Some("bad \" quote"));
+        assert_eq!(ext.get("first_5q").and_then(|v| v.as_str()), Some("end ok\"\""));
+        assert_eq!(ext.get("third_after_5q").and_then(|v| v.as_str()), Some("bad \" quote"));
+        assert_eq!(ext.get("only_q_4q").and_then(|v| v.as_str()), Some("\"\""));
+        assert_eq!(ext.get("fourth_after_q4").and_then(|v| v.as_str()), Some("bad \" quote"));
+        assert_eq!(ext.get("only_q_5q").and_then(|v| v.as_str()), Some("\"\"\""));
+        assert_eq!(ext.get("fifth_after_q5").and_then(|v| v.as_str()), Some("bad \" quote"));
     }
 }

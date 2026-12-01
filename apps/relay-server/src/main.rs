@@ -12,6 +12,8 @@ use wpmmcc_relay_server::{RelayState, build_router, validate_relay_production_re
 struct RelayCli {
     #[arg(long, env = "WPMMCC_RELAY_LISTEN", default_value = "127.0.0.1:8788")]
     listen: String,
+    #[arg(long, env = "WPMMCC_RELAY_ID", default_value = "relay-default")]
+    relay_id: String,
     #[arg(long, env = "WPMMCC_RELAY_DATA_DIR")]
     data_dir: Option<PathBuf>,
     #[arg(long, env = "WPMMCC_CLOUD_PUB_B64")]
@@ -62,7 +64,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.cloud_api_url.clone(),
         cli.internal_hmac_secret.clone(),
         cli.data_dir.as_deref(),
-    )?;
+    )?
+    .with_relay_id(cli.relay_id);
 
     let flush_task = if let Some(cloud_url) = cli.cloud_api_url.clone() {
         let meter = state.meter.clone();
@@ -111,4 +114,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_cli_parses_relay_id_flag() {
+        let cli = RelayCli::try_parse_from([
+            "wpmmcc-relay-server",
+            "--relay-id",
+            "relay-edge-2",
+            "--cloud-pub-b64",
+            "dGVzdC1wdWJrZXk=",
+        ])
+        .expect("RelayCli should parse --relay-id cleanly");
+        assert_eq!(cli.relay_id, "relay-edge-2");
+        assert_eq!(cli.cloud_pub_b64, "dGVzdC1wdWJrZXk=");
+        assert_eq!(cli.listen, "127.0.0.1:8788");
+    }
 }

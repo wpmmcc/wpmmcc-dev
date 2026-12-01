@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 use wpmmcc_p2p_sync::e2ee::SealedEnvelope;
 
@@ -36,7 +36,9 @@ pub struct UsageOutboxRow {
     pub event_id: String,
     pub user_id: String,
     pub shared_project_id: String,
+    pub reservation_id: String,
     pub bytes_used: u64,
+    pub finalize: bool,
     pub created_at_ms: i64,
     pub attempts: u32,
     pub last_error: Option<String>,
@@ -464,17 +466,19 @@ impl RelayStore {
         .map_err(|e| RelayError::Internal(e.to_string()))
     }
 
-    /// Atomically enforce per-ticket quota (`relay_ticket_usage`) AND cumulative user ceiling
-    /// (`max(settled_bytes, cloud_synced_used_bytes) + unsettled_outbox + bytes <= issued_used_bytes + ticket_remaining`),
-    /// then persist both the durable outbox event and per-ticket usage inside a single SQLite transaction.
+    /// Atomically enforce per-`reservation_id` bound (`relay_reservations`), per-ticket quota
+    /// (`relay_ticket_usage`), AND cumulative user ceiling, then persist both the durable outbox
+    /// event and reservation/ticket usage inside a single `IMMEDIATE` SQLite transaction.
     #[allow(clippy::too_many_arguments)]
     pub fn charge_ticket_and_insert_outbox(
         &self,
         event_id: &str,
         ticket_id: &str,
+        reservation_id: &str,
         user_id: &str,
         shared_project_id: &str,
         bytes: u64,
+        reserved_bytes: u64,
         ticket_remaining: u64,
         issued_used_bytes: u64,
         ticket_expires_at: i64,
@@ -482,8 +486,39 @@ impl RelayStore {
     ) -> Result<(), RelayError> {
         let mut conn = self.conn.lock().expect("relay store lock");
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| RelayError::Internal(e.to_string()))?;
+
+        if !reservation_id.is_empty() {
+            let existing_rsv: Option<(i64, i64, i64)> = tx
+                .query_row(
+                    "SELECT reserved_bytes, used_bytes, finalized
+                     FROM relay_reservations WHERE reservation_id = ?1",
+                    params![reservation_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| RelayError::Internal(e.to_string()))?;
+
+            if let Some((stored_reserved, stored_used, finalized)) = existing_rsv {
+                if finalized != 0 {
+                    return Err(RelayError::QuotaExhausted(
+                        "当前中转流量预留已释放或结算，请向云端重新申请票据".to_string(),
+                    ));
+                }
+                let cap = (stored_reserved.max(0) as u64).min(reserved_bytes);
+                let used = stored_used.max(0) as u64;
+                if used.saturating_add(bytes) > cap {
+                    return Err(RelayError::QuotaExhausted(
+                        "本次中转流量超出当前 RelayTicket 预留配额上限".to_string(),
+                    ));
+                }
+            } else if bytes > reserved_bytes {
+                return Err(RelayError::QuotaExhausted(
+                    "本次中转流量超出当前 RelayTicket 预留配额上限".to_string(),
+                ));
+            }
+        }
 
         let ticket_used: u64 = if ticket_id.is_empty() {
             0
@@ -564,12 +599,13 @@ impl RelayStore {
 
         if bytes > 0 {
             tx.execute(
-                "INSERT INTO relay_usage_outbox (event_id, user_id, shared_project_id, bytes_used, created_at_ms, attempts, last_error)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL)",
+                "INSERT INTO relay_usage_outbox (event_id, user_id, shared_project_id, reservation_id, bytes_used, finalize, created_at_ms, attempts, last_error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 0, NULL)",
                 params![
                     event_id,
                     user_id,
                     shared_project_id,
+                    reservation_id,
                     bytes as i64,
                     now_ms
                 ],
@@ -587,11 +623,134 @@ impl RelayStore {
                 )
                 .map_err(|e| RelayError::Internal(e.to_string()))?;
             }
+
+            if !reservation_id.is_empty() {
+                tx.execute(
+                    "INSERT INTO relay_reservations
+                     (reservation_id, user_id, shared_project_id, reserved_bytes, used_bytes, expires_at, finalized, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+                     ON CONFLICT(reservation_id) DO UPDATE SET
+                       used_bytes = relay_reservations.used_bytes + excluded.used_bytes,
+                       reserved_bytes = MIN(relay_reservations.reserved_bytes, excluded.reserved_bytes),
+                       expires_at = MAX(relay_reservations.expires_at, excluded.expires_at),
+                       updated_at_ms = excluded.updated_at_ms",
+                    params![
+                        reservation_id,
+                        user_id,
+                        shared_project_id,
+                        reserved_bytes as i64,
+                        bytes as i64,
+                        ticket_expires_at,
+                        now_ms
+                    ],
+                )
+                .map_err(|e| RelayError::Internal(e.to_string()))?;
+            }
         }
 
         tx.commit()
             .map_err(|e| RelayError::Internal(e.to_string()))?;
         Ok(())
+    }
+
+    /// Mark a reservation as finalized locally and insert a dedicated `rlf_*` (`finalize = 1`)
+    /// outbox marker so `cloud-api` releases any unconsumed reserved bytes back to the user's
+    /// available quota without mutating existing in-flight `relay_usage_outbox` rows.
+    pub fn mark_reservation_finalized(
+        &self,
+        reservation_id: &str,
+        user_id: &str,
+        shared_project_id: &str,
+        reserved_bytes: u64,
+        expires_at: i64,
+        now_ms: i64,
+    ) -> Result<(), RelayError> {
+        if reservation_id.trim().is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("relay store lock");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| RelayError::Internal(e.to_string()))?;
+
+        tx.execute(
+            "INSERT INTO relay_reservations
+             (reservation_id, user_id, shared_project_id, reserved_bytes, used_bytes, expires_at, finalized, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, 1, ?6)
+             ON CONFLICT(reservation_id) DO UPDATE SET
+               finalized = 1,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                reservation_id,
+                user_id,
+                shared_project_id,
+                reserved_bytes as i64,
+                expires_at,
+                now_ms
+            ],
+        )
+        .map_err(|e| RelayError::Internal(e.to_string()))?;
+
+        let fin_ev = format!("rlf_{}", Uuid::new_v4().simple());
+        tx.execute(
+            "INSERT INTO relay_usage_outbox
+             (event_id, user_id, shared_project_id, reservation_id, bytes_used, finalize, created_at_ms, attempts, last_error)
+             VALUES (?1, ?2, ?3, ?4, 0, 1, ?5, 0, NULL)",
+            params![fin_ev, user_id, shared_project_id, reservation_id, now_ms],
+        )
+        .map_err(|e| RelayError::Internal(e.to_string()))?;
+
+        tx.commit()
+            .map_err(|e| RelayError::Internal(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Auto-finalize any local reservations whose `expires_at <= now_unix` before flushing outbox.
+    pub fn finalize_expired_reservations(
+        &self,
+        now_unix: i64,
+        now_ms: i64,
+    ) -> Result<usize, RelayError> {
+        let mut conn = self.conn.lock().expect("relay store lock");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| RelayError::Internal(e.to_string()))?;
+
+        let mut stmt = tx
+            .prepare(
+                "SELECT reservation_id, user_id, shared_project_id
+                 FROM relay_reservations
+                 WHERE finalized = 0 AND expires_at <= ?1",
+            )
+            .map_err(|e| RelayError::Internal(e.to_string()))?;
+        let expired: Vec<(String, String, String)> = stmt
+            .query_map(params![now_unix], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| RelayError::Internal(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| RelayError::Internal(e.to_string()))?;
+        drop(stmt);
+
+        let count = expired.len();
+        for (rsv_id, user_id, proj_id) in expired {
+            tx.execute(
+                "UPDATE relay_reservations SET finalized = 1, updated_at_ms = ?2 WHERE reservation_id = ?1",
+                params![rsv_id, now_ms],
+            )
+            .map_err(|e| RelayError::Internal(e.to_string()))?;
+
+            let fin_ev = format!("rlf_{}", Uuid::new_v4().simple());
+            tx.execute(
+                "INSERT INTO relay_usage_outbox
+                 (event_id, user_id, shared_project_id, reservation_id, bytes_used, finalize, created_at_ms, attempts, last_error)
+                 VALUES (?1, ?2, ?3, ?4, 0, 1, ?5, 0, NULL)",
+                params![fin_ev, user_id, proj_id, rsv_id, now_ms],
+            )
+            .map_err(|e| RelayError::Internal(e.to_string()))?;
+        }
+
+        tx.commit()
+            .map_err(|e| RelayError::Internal(e.to_string()))?;
+        Ok(count)
     }
 
     /// Persist a durable metered usage record into SQLite outbox before forwarding data.
@@ -605,8 +764,8 @@ impl RelayStore {
     ) -> Result<(), RelayError> {
         let conn = self.conn.lock().expect("relay store lock");
         conn.execute(
-            "INSERT INTO relay_usage_outbox (event_id, user_id, shared_project_id, bytes_used, created_at_ms, attempts, last_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, NULL)",
+            "INSERT INTO relay_usage_outbox (event_id, user_id, shared_project_id, reservation_id, bytes_used, finalize, created_at_ms, attempts, last_error)
+             VALUES (?1, ?2, ?3, '', ?4, 0, ?5, 0, NULL)",
             params![
                 event_id,
                 user_id,
@@ -637,7 +796,7 @@ impl RelayStore {
         let conn = self.conn.lock().expect("relay store lock");
         let mut stmt = conn
             .prepare(
-                "SELECT event_id, user_id, shared_project_id, bytes_used, created_at_ms, attempts, last_error
+                "SELECT event_id, user_id, shared_project_id, reservation_id, bytes_used, finalize, created_at_ms, attempts, last_error
                  FROM relay_usage_outbox
                  ORDER BY created_at_ms ASC, event_id ASC",
             )
@@ -648,10 +807,12 @@ impl RelayStore {
                     event_id: r.get(0)?,
                     user_id: r.get(1)?,
                     shared_project_id: r.get(2)?,
-                    bytes_used: r.get::<_, i64>(3)?.max(0) as u64,
-                    created_at_ms: r.get(4)?,
-                    attempts: r.get::<_, i64>(5)?.max(0) as u32,
-                    last_error: r.get(6)?,
+                    reservation_id: r.get(3)?,
+                    bytes_used: r.get::<_, i64>(4)?.max(0) as u64,
+                    finalize: r.get::<_, i64>(5)? != 0,
+                    created_at_ms: r.get(6)?,
+                    attempts: r.get::<_, i64>(7)?.max(0) as u32,
+                    last_error: r.get(8)?,
                 })
             })
             .map_err(|e| RelayError::Internal(e.to_string()))?;
@@ -670,7 +831,31 @@ impl RelayStore {
         event_ids: &[String],
         cloud_user_used: &HashMap<String, u64>,
     ) -> Result<usize, RelayError> {
-        if event_ids.is_empty() && cloud_user_used.is_empty() {
+        let items: Vec<(&str, Option<bool>)> =
+            event_ids.iter().map(|id| (id.as_str(), None)).collect();
+        self.settle_usage_outbox_events_inner(&items, cloud_user_used)
+    }
+
+    /// Guarded settlement requiring each row's `finalize` flag to still match what was transmitted
+    /// (`DELETE ... WHERE event_id = ?1 AND finalize = ?2`).
+    pub fn settle_usage_outbox_events_guarded(
+        &self,
+        events: &[(String, bool)],
+        cloud_user_used: &HashMap<String, u64>,
+    ) -> Result<usize, RelayError> {
+        let items: Vec<(&str, Option<bool>)> = events
+            .iter()
+            .map(|(id, fin)| (id.as_str(), Some(*fin)))
+            .collect();
+        self.settle_usage_outbox_events_inner(&items, cloud_user_used)
+    }
+
+    fn settle_usage_outbox_events_inner(
+        &self,
+        events: &[(&str, Option<bool>)],
+        cloud_user_used: &HashMap<String, u64>,
+    ) -> Result<usize, RelayError> {
+        if events.is_empty() && cloud_user_used.is_empty() {
             return Ok(0);
         }
         let now_ms = Utc::now().timestamp_millis();
@@ -680,22 +865,36 @@ impl RelayStore {
             .map_err(|e| RelayError::Internal(e.to_string()))?;
         let mut deleted = 0usize;
         let mut flushed_by_user: HashMap<String, u64> = HashMap::new();
-        for id in event_ids {
-            let row_info: Option<(String, i64)> = tx
+        for &(id, expected_finalize) in events {
+            let row_info: Option<(String, i64, i64)> = tx
                 .query_row(
-                    "SELECT user_id, bytes_used FROM relay_usage_outbox WHERE event_id = ?1",
+                    "SELECT user_id, bytes_used, finalize FROM relay_usage_outbox WHERE event_id = ?1",
                     params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(|e| RelayError::Internal(e.to_string()))?;
-            if let Some((uid, bytes_used)) = row_info {
-                let changed = tx
-                    .execute(
-                        "DELETE FROM relay_usage_outbox WHERE event_id = ?1",
-                        params![id],
-                    )
-                    .map_err(|e| RelayError::Internal(e.to_string()))?;
+            if let Some((uid, bytes_used, cur_finalize)) = row_info {
+                let changed = match expected_finalize {
+                    Some(exp_fin) => {
+                        let exp_int = if exp_fin { 1i64 } else { 0i64 };
+                        if cur_finalize != exp_int {
+                            0
+                        } else {
+                            tx.execute(
+                                "DELETE FROM relay_usage_outbox WHERE event_id = ?1 AND finalize = ?2",
+                                params![id, exp_int],
+                            )
+                            .map_err(|e| RelayError::Internal(e.to_string()))?
+                        }
+                    }
+                    None => tx
+                        .execute(
+                            "DELETE FROM relay_usage_outbox WHERE event_id = ?1",
+                            params![id],
+                        )
+                        .map_err(|e| RelayError::Internal(e.to_string()))?,
+                };
                 if changed == 1 {
                     deleted += 1;
                     let entry = flushed_by_user.entry(uid).or_insert(0);
@@ -849,12 +1048,26 @@ fn init_schema(conn: &Connection) -> Result<(), RelayError> {
             event_id          TEXT PRIMARY KEY,
             user_id           TEXT NOT NULL,
             shared_project_id TEXT NOT NULL,
+            reservation_id    TEXT NOT NULL DEFAULT '',
             bytes_used        INTEGER NOT NULL,
+            finalize          INTEGER NOT NULL DEFAULT 0,
             created_at_ms     INTEGER NOT NULL,
             attempts          INTEGER NOT NULL DEFAULT 0,
             last_error        TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_relay_outbox_user ON relay_usage_outbox (user_id);
+
+        CREATE TABLE IF NOT EXISTS relay_reservations (
+            reservation_id    TEXT PRIMARY KEY,
+            user_id           TEXT NOT NULL,
+            shared_project_id TEXT NOT NULL,
+            reserved_bytes    INTEGER NOT NULL,
+            used_bytes        INTEGER NOT NULL DEFAULT 0,
+            expires_at        INTEGER NOT NULL,
+            finalized         INTEGER NOT NULL DEFAULT 0,
+            updated_at_ms     INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_relay_reservations_user ON relay_reservations (user_id, finalized, expires_at);
 
         CREATE TABLE IF NOT EXISTS relay_ticket_usage (
             ticket_id         TEXT PRIMARY KEY,
@@ -917,6 +1130,21 @@ fn init_schema(conn: &Connection) -> Result<(), RelayError> {
         .map_err(|e| RelayError::Internal(e.to_string()))?;
     }
 
+    if !table_has_column(conn, "relay_usage_outbox", "reservation_id")? {
+        conn.execute(
+            "ALTER TABLE relay_usage_outbox ADD COLUMN reservation_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(|e| RelayError::Internal(e.to_string()))?;
+    }
+    if !table_has_column(conn, "relay_usage_outbox", "finalize")? {
+        conn.execute(
+            "ALTER TABLE relay_usage_outbox ADD COLUMN finalize INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| RelayError::Internal(e.to_string()))?;
+    }
+
     Ok(())
 }
 
@@ -937,9 +1165,11 @@ mod tests {
             .charge_ticket_and_insert_outbox(
                 "ev_a_1",
                 "tkt_a",
+                "rsv_r04",
                 "usr_fresh_r04",
                 "shr_1",
                 2000,
+                remaining,
                 remaining,
                 issued_used_bytes,
                 exp,
@@ -951,9 +1181,11 @@ mod tests {
         let err_before = store.charge_ticket_and_insert_outbox(
             "ev_b_before",
             "tkt_b",
+            "rsv_r04",
             "usr_fresh_r04",
             "shr_1",
             2000,
+            remaining,
             remaining,
             issued_used_bytes,
             exp,
@@ -974,9 +1206,11 @@ mod tests {
         let err_after = store.charge_ticket_and_insert_outbox(
             "ev_b_after",
             "tkt_b",
+            "rsv_r04",
             "usr_fresh_r04",
             "shr_1",
             2000,
+            remaining,
             remaining,
             issued_used_bytes,
             exp,
@@ -992,9 +1226,11 @@ mod tests {
             .charge_ticket_and_insert_outbox(
                 "ev_b_exact",
                 "tkt_b",
+                "rsv_r04",
                 "usr_fresh_r04",
                 "shr_1",
                 48,
+                remaining,
                 remaining,
                 issued_used_bytes,
                 exp,
@@ -1005,14 +1241,96 @@ mod tests {
         let err_extra = store.charge_ticket_and_insert_outbox(
             "ev_b_over1",
             "tkt_b",
+            "rsv_r04",
             "usr_fresh_r04",
             "shr_1",
             1,
+            remaining,
             remaining,
             issued_used_bytes,
             exp,
             now_ms + 4,
         );
         assert!(matches!(err_extra, Err(RelayError::QuotaExhausted(_))));
+    }
+
+    #[test]
+    fn m01_mark_reservation_finalized_and_expired_insert_dedicated_rlf_row_across_inflight_settle() {
+        let store = RelayStore::open_in_memory().unwrap();
+        let exp: i64 = 2_000_000_000;
+        let now_ms: i64 = 1_700_000_000_000;
+
+        // 1. Upload 1000B on a 1500B reservation -> produces outbox row `ev_1 (finalize=false)`
+        store
+            .charge_ticket_and_insert_outbox(
+                "ev_1",
+                "tkt_race_1",
+                "rsv_race_1",
+                "usr_race_1",
+                "shr_race_1",
+                1000,
+                1500,
+                1500,
+                0,
+                exp,
+                now_ms,
+            )
+            .unwrap();
+
+        let peeked = store.peek_usage_outbox().unwrap();
+        assert_eq!(peeked.len(), 1);
+        assert_eq!(peeked[0].event_id, "ev_1");
+        assert!(!peeked[0].finalize);
+
+        // 2. While `ev_1 (finalize=false)` is in flight, mark reservation finalized!
+        store
+            .mark_reservation_finalized("rsv_race_1", "usr_race_1", "shr_race_1", 1500, exp, now_ms + 5)
+            .unwrap();
+
+        // 3. In-flight flush succeeds and settles `ev_1` -> dedicated `rlf_* (finalize=true, bytes_used=0)` MUST remain!
+        let settled = store
+            .settle_usage_outbox_events(&["ev_1".to_string()], &HashMap::new())
+            .unwrap();
+        assert_eq!(settled, 1);
+
+        let remaining = store.peek_usage_outbox().unwrap();
+        assert_eq!(remaining.len(), 1, "dedicated finalize row must survive settle of ev_1");
+        assert!(
+            remaining[0].event_id.starts_with("rlf_"),
+            "expected dedicated rlf_* row, got {}",
+            remaining[0].event_id
+        );
+        assert_eq!(remaining[0].reservation_id, "rsv_race_1");
+        assert_eq!(remaining[0].bytes_used, 0);
+        assert!(remaining[0].finalize);
+
+        // 4. Same invariant for `finalize_expired_reservations`: inserts fresh `rlf_*` without mutating `ev_2`.
+        store
+            .charge_ticket_and_insert_outbox(
+                "ev_2",
+                "tkt_race_2",
+                "rsv_race_2",
+                "usr_race_1",
+                "shr_race_1",
+                200,
+                500,
+                500,
+                1000,
+                1_700_000_010,
+                now_ms + 10,
+            )
+            .unwrap();
+        let exp_count = store
+            .finalize_expired_reservations(1_700_000_020, now_ms + 20)
+            .unwrap();
+        assert_eq!(exp_count, 1);
+
+        store
+            .settle_usage_outbox_events(&["ev_2".to_string()], &HashMap::new())
+            .unwrap();
+        let after_exp = store.peek_usage_outbox().unwrap();
+        assert_eq!(after_exp.len(), 2);
+        assert!(after_exp.iter().all(|r| r.event_id.starts_with("rlf_") && r.finalize && r.bytes_used == 0));
+        assert!(after_exp.iter().any(|r| r.reservation_id == "rsv_race_2"));
     }
 }

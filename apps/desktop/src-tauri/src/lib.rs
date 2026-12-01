@@ -1385,6 +1385,19 @@ async fn ui_bridge_shutdown_signal() {
 /// Headless loopback HTTP UI bridge mode (`--ui-bridge 127.0.0.1:<port>`).
 /// Serves built desktop UI assets with an injected session token and exposes
 /// authenticated loopback IPC endpoints backed by the real `CommandBus` & daemon.
+fn stage_bundled_binaries_with_diagnostics(profile_cfg: &ProfileConfig) -> Option<String> {
+    match profile_cfg.stage_bundled_binaries() {
+        Ok(_) => None,
+        Err(err) => {
+            eprintln!(
+                "警告：sidecar 二进制落位失败 ({}): {err}",
+                profile_cfg.bin_dir.display()
+            );
+            Some(err.to_string())
+        }
+    }
+}
+
 pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
     let trimmed_addr = listen_addr.trim();
     if !is_loopback_listen_addr(trimmed_addr) {
@@ -1396,7 +1409,7 @@ pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
 
     let profile_cfg = ProfileConfig::resolve(profile);
     let _ = profile_cfg.ensure_dirs();
-    let _ = profile_cfg.stage_bundled_binaries();
+    let _ = stage_bundled_binaries_with_diagnostics(&profile_cfg);
     let profile_info = profile_cfg.to_runtime_info();
     let bus = CommandBus::new(profile_cfg);
 
@@ -1517,7 +1530,7 @@ pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
 pub fn run_smoke_test(profile: Option<&str>) -> i32 {
     let profile_cfg = ProfileConfig::resolve(profile);
     let _ = profile_cfg.ensure_dirs();
-    let _ = profile_cfg.stage_bundled_binaries();
+    let staging_error = stage_bundled_binaries_with_diagnostics(&profile_cfg);
     let bus = CommandBus::new(profile_cfg.clone());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1531,7 +1544,8 @@ pub fn run_smoke_test(profile: Option<&str>) -> i32 {
             "profile": profile_cfg.profile_name,
             "instance_id": profile_cfg.instance_id,
             "command_id": env.command_id,
-            "data": env.data
+            "data": env.data,
+            "staging_error": staging_error.as_deref().or_else(|| bus.last_staging_error())
         })
     );
     i32::from(!env.ok)
@@ -2244,7 +2258,7 @@ pub fn run(profile: Option<&str>) {
 pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
     let profile_cfg = ProfileConfig::resolve(profile);
     let _ = profile_cfg.ensure_dirs();
-    let _ = profile_cfg.stage_bundled_binaries();
+    let staging_error = stage_bundled_binaries_with_diagnostics(&profile_cfg);
     let profile_info = profile_cfg.to_runtime_info();
     let bus = CommandBus::new(profile_cfg);
 
@@ -2320,6 +2334,16 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
             builder.mount_events(app);
             let app_handle = app.handle().clone();
             let bus_for_task = app_handle.state::<AppState>().bus.clone();
+            if let Some(err_msg) = staging_error.or_else(|| bus_for_task.last_staging_error().map(str::to_string)) {
+                let _ = app_handle.emit(
+                    "wpmmcc://bus-event",
+                    BusEvent {
+                        event: "sidecar.staging_failed".to_string(),
+                        project_id: None,
+                        detail: err_msg,
+                    },
+                );
+            }
             let rx = bus_for_task.subscribe();
             tauri::async_runtime::spawn(async move {
                 if let Ok(handle) = bus_for_task.start_daemon()
@@ -3252,5 +3276,30 @@ mod tests {
                 .any(|e| e.event == "board.upsert.completed" && e.detail == "post-lag-ok"),
             "event loop must keep receiving subsequent events after RecvError::Lagged"
         );
+    }
+
+    #[test]
+    fn m05_tauri_diagnostic_helper_handles_absent_vs_failed_staging() {
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-tauri-m05-{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let ok_cfg = ProfileConfig::resolve_with_home(&base.join("home-ok"), Some("m05ok"));
+        assert!(stage_bundled_binaries_with_diagnostics(&ok_cfg).is_none());
+
+        let bad_cfg = ProfileConfig::resolve_with_home(&base.join("home-bad"), Some("m05bad"));
+        std::fs::create_dir_all(&bad_cfg.data_dir).unwrap();
+        // Block bin_dir creation with a regular file
+        std::fs::write(&bad_cfg.bin_dir, b"not-a-directory").unwrap();
+        let diag = stage_bundled_binaries_with_diagnostics(&bad_cfg)
+            .expect("blocked bin_dir must return diagnostic error");
+        assert!(
+            diag.contains("create_bin_dir") && diag.contains(&bad_cfg.bin_dir.to_string_lossy().to_string()),
+            "diag={diag}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

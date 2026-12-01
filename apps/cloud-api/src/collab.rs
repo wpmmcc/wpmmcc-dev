@@ -7,16 +7,17 @@ use axum::{
     response::IntoResponse,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use ring::signature::KeyPair;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use wpmmcc_p2p_sync::transport::RelayTicket;
+use wpmmcc_p2p_sync::transport::{RELAY_TICKET_VERSION_V2, RelayTicket};
 
 use crate::{
     CloudError, CloudState, auth,
     db::{
+        DEFAULT_RELAY_ID, DEFAULT_RELAY_RESERVATION_BYTES, DEFAULT_RELAY_TICKET_TTL_SECS,
         MAX_MEMBERS_PER_SHARED_PROJECT, MAX_RELAY_BPS, MAX_SHARED_PROJECTS_PER_USER,
         count_user_shared_projects, is_user_active_paid_member,
     },
@@ -46,6 +47,19 @@ pub struct RendezvousReq {
 #[derive(Debug, Deserialize)]
 pub struct TicketReq {
     pub node_id: String,
+    #[serde(default)]
+    pub relay_id: Option<String>,
+    #[serde(default)]
+    pub requested_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReservedRelayTicketGrant {
+    pub reservation_id: String,
+    pub reserved_bytes: u64,
+    pub remaining_bytes: u64,
+    pub issued_used_bytes: u64,
+    pub expires_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -461,47 +475,184 @@ pub async fn issue_relay_ticket(
     Json(req): Json<TicketReq>,
 ) -> Result<impl IntoResponse, CloudError> {
     let authed = auth::authenticate_required(&state, &headers).await?;
-    if req.node_id.trim().is_empty() {
+    let node_id = req.node_id.trim().to_string();
+    if node_id.is_empty() {
         return Err(CloudError::BadRequest("node_id 不能为空".to_string()));
     }
+    if req.requested_bytes == Some(0) {
+        return Err(CloudError::BadRequest(
+            "requested_bytes 必须大于 0".to_string(),
+        ));
+    }
+    let relay_id = req
+        .relay_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_RELAY_ID)
+        .to_string();
+    if relay_id.contains('|') || relay_id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(CloudError::BadRequest("relay_id 格式无效".to_string()));
+    }
 
-    let (remaining_bytes, issued_used_bytes): (u64, u64) = if let Some(pg) = &state.pg_store {
-        pg.get_relay_ticket_quota(&authed.user_id, &proj_id).await?
+    let ttl_secs = DEFAULT_RELAY_TICKET_TTL_SECS;
+    let grace_secs = state.reservation_reclaim_grace_secs;
+
+    let grant = if let Some(pg) = &state.pg_store {
+        pg.reserve_relay_ticket_quota(
+            &authed.user_id,
+            &proj_id,
+            &relay_id,
+            req.requested_bytes,
+            ttl_secs,
+            grace_secs,
+        )
+        .await?
     } else {
-        let conn = state.db.conn.lock().expect("db lock");
-        if !is_user_active_paid_member(&conn, &authed.user_id)? {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !is_user_active_paid_member(&tx, &authed.user_id)? {
             return Err(CloudError::ForbiddenQuota(
                 "仅有效付费会员可签发官方中转 RelayTicket".to_string(),
             ));
         }
-        ensure_project_member(&conn, &proj_id, &authed.user_id)?;
+        ensure_project_member(&tx, &proj_id, &authed.user_id)?;
 
-        let (inc, top, used): (i64, i64, i64) = conn
+        let now = Utc::now();
+        let now_unix = now.timestamp();
+        let now_str = now.to_rfc3339();
+        let reclaim_cutoff = now_unix.saturating_sub(grace_secs.max(0));
+
+        tx.execute(
+            "UPDATE relay_quota_reservations
+             SET status = 'expired', updated_at = ?3
+             WHERE user_id = ?1 AND status = 'active' AND expires_at <= ?2",
+            params![authed.user_id, reclaim_cutoff, now_str],
+        )?;
+        tx.execute(
+            "UPDATE relay_quota_reservations
+             SET status = 'settled', updated_at = ?2
+             WHERE user_id = ?1 AND status = 'active' AND consumed_bytes >= reserved_bytes",
+            params![authed.user_id, now_str],
+        )?;
+
+        let (inc, top, used): (i64, i64, i64) = tx
             .query_row(
                 "SELECT included_remaining_bytes, topup_remaining_bytes, total_used_bytes FROM relay_quotas WHERE user_id = ?1",
                 params![authed.user_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap_or((0, 0, 0));
-        let total = inc.max(0).saturating_add(top.max(0)) as u64;
-        if total == 0 {
+        let q_db = inc.max(0).saturating_add(top.max(0)) as u64;
+        if q_db == 0 {
             return Err(CloudError::PaymentRequired(
                 "中转流量包余量为 0，直连仍免费可用；如需中转请在官网加购 $3/1TB".to_string(),
             ));
         }
-        (total, used.max(0) as u64)
+
+        let active_locked_i64: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(MAX(0, reserved_bytes - consumed_bytes)), 0)
+             FROM relay_quota_reservations
+             WHERE user_id = ?1 AND status = 'active'",
+            params![authed.user_id],
+            |r| r.get(0),
+        )?;
+        let active_locked = active_locked_i64.max(0) as u64;
+        let available = q_db.saturating_sub(active_locked);
+
+        let (reservation_id, reserved_bytes, expires_at) =
+            if let Some(req_bytes) = req.requested_bytes {
+                if available == 0 {
+                    return Err(CloudError::PaymentRequired(
+                        "中转可用配额已全部分配至活跃中转节点预留，请先释放或等待现有预留结算"
+                            .to_string(),
+                    ));
+                }
+                let granted = req_bytes.min(available);
+                let rsv_id = format!("rsv_{}", Uuid::new_v4().simple());
+                let exp = now_unix.saturating_add(ttl_secs.max(1));
+                tx.execute(
+                    "INSERT INTO relay_quota_reservations
+                     (reservation_id, user_id, relay_id, shared_project_id, reserved_bytes, consumed_bytes, status, expires_at, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, 'active', ?6, ?7, ?7)",
+                    params![
+                        rsv_id,
+                        authed.user_id,
+                        relay_id,
+                        proj_id,
+                        granted as i64,
+                        exp,
+                        now_str
+                    ],
+                )?;
+                (rsv_id, granted, exp)
+            } else {
+                let existing: Option<(String, i64, i64)> = tx
+                    .query_row(
+                        "SELECT reservation_id, reserved_bytes, expires_at
+                         FROM relay_quota_reservations
+                         WHERE user_id = ?1 AND relay_id = ?2 AND status = 'active'
+                           AND expires_at > ?3 AND reserved_bytes > consumed_bytes
+                         ORDER BY expires_at DESC, created_at DESC
+                         LIMIT 1",
+                        params![authed.user_id, relay_id, now_unix],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+
+                if let Some((rsv_id, rsv_bytes, exp)) = existing {
+                    (rsv_id, rsv_bytes.max(0) as u64, exp)
+                } else {
+                    if available == 0 {
+                        return Err(CloudError::PaymentRequired(
+                            "中转可用配额已全部分配至活跃中转节点预留，请先释放或等待现有预留结算"
+                                .to_string(),
+                        ));
+                    }
+                    let granted = available.min(DEFAULT_RELAY_RESERVATION_BYTES);
+                    let rsv_id = format!("rsv_{}", Uuid::new_v4().simple());
+                    let exp = now_unix.saturating_add(ttl_secs.max(1));
+                    tx.execute(
+                        "INSERT INTO relay_quota_reservations
+                         (reservation_id, user_id, relay_id, shared_project_id, reserved_bytes, consumed_bytes, status, expires_at, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 0, 'active', ?6, ?7, ?7)",
+                        params![
+                            rsv_id,
+                            authed.user_id,
+                            relay_id,
+                            proj_id,
+                            granted as i64,
+                            exp,
+                            now_str
+                        ],
+                    )?;
+                    (rsv_id, granted, exp)
+                }
+            };
+
+        tx.commit()?;
+        ReservedRelayTicketGrant {
+            reservation_id,
+            reserved_bytes,
+            remaining_bytes: q_db,
+            issued_used_bytes: used.max(0) as u64,
+            expires_at,
+        }
     };
 
-    let exp = (Utc::now() + Duration::minutes(10)).timestamp();
     let mut ticket = RelayTicket {
+        version: RELAY_TICKET_VERSION_V2,
         ticket_id: format!("tkt_{}", Uuid::new_v4().simple()),
+        reservation_id: grant.reservation_id,
+        relay_id,
         user_id: authed.user_id,
         shared_project_id: proj_id,
-        node_id: req.node_id.trim().to_string(),
+        node_id,
         max_bps: MAX_RELAY_BPS,
-        remaining_bytes,
-        issued_used_bytes,
-        expires_at: exp,
+        reserved_bytes: grant.reserved_bytes,
+        remaining_bytes: grant.remaining_bytes,
+        issued_used_bytes: grant.issued_used_bytes,
+        expires_at: grant.expires_at,
         signature_b64: String::new(),
     };
 

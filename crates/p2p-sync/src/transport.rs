@@ -1,6 +1,8 @@
 //! Direct peer TCP/LAN/IPv6 delivery with automatic metered official relay fallback (`DOC-08`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,24 +13,43 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 use crate::P2pError;
 use crate::e2ee::{
     SealedEnvelope, e2ee_key_fingerprint, open_e2ee_bundle, peek_e2ee_bundle_meta,
     verify_e2ee_bundle_signature,
 };
+use crate::identity::{DeviceIdentity, derive_node_id, verify_ed25519};
 
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
-const MAX_DIRECT_LINE_BYTES: usize = 1024;
+const MAX_DIRECT_LINE_BYTES: usize = 2048;
+pub const DIRECT_PULL_MAX_SKEW_SECS: i64 = 60;
+pub const DIRECT_PULL_REPLAY_TTL_SECS: i64 = 120;
+pub const MAX_DIRECT_PULL_NONCES: usize = 4096;
+
+pub const RELAY_TICKET_VERSION_V2: u32 = 2;
+
+fn default_relay_ticket_version_legacy() -> u32 {
+    1
+}
 
 /// Short-lived Ed25519-signed relay admission ticket issued by `cloud-api`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayTicket {
+    #[serde(default = "default_relay_ticket_version_legacy")]
+    pub version: u32,
     pub ticket_id: String,
+    #[serde(default)]
+    pub reservation_id: String,
+    #[serde(default)]
+    pub relay_id: String,
     pub user_id: String,
     pub shared_project_id: String,
     pub node_id: String,
     pub max_bps: u64,
+    #[serde(default)]
+    pub reserved_bytes: u64,
     pub remaining_bytes: u64,
     #[serde(default)]
     pub issued_used_bytes: u64,
@@ -40,12 +61,16 @@ impl RelayTicket {
     /// Deterministic payload string signed by `cloud-api` and verified offline by `relay-server`.
     pub fn canonical_signing_message(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}",
+            "v{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.version,
             self.ticket_id,
+            self.reservation_id,
+            self.relay_id,
             self.user_id,
             self.shared_project_id,
             self.node_id,
             self.max_bps,
+            self.reserved_bytes,
             self.remaining_bytes,
             self.issued_used_bytes,
             self.expires_at
@@ -322,6 +347,82 @@ pub async fn poll_relay_inbox(
 /// so `DirectSyncListener` can verify ChaCha20-Poly1305 AEAD tags before replying `OK`.
 pub type ProjectKeyResolver = Arc<dyn Fn(&str) -> Option<[u8; 32]> + Send + Sync>;
 
+/// Active project member metadata returned by [`DirectPullMemberVerifier`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedPullMember {
+    pub public_key_b64: String,
+    pub current_key_epoch: u64,
+}
+
+/// Fail-closed authorization error returned by [`DirectPullMemberVerifier`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectPullVerifyError {
+    NotMember(String),
+    Unavailable(String),
+}
+
+/// Async verifier checking that `(shared_project_id, requester_node_id, requested_key_epoch)`
+/// belongs to an active shared-project member before serving `PULL_V2`.
+pub type DirectPullMemberVerifier = Arc<
+    dyn Fn(
+            String,
+            String,
+            u64,
+        )
+            -> Pin<Box<dyn Future<Output = Result<VerifiedPullMember, DirectPullVerifyError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Default)]
+struct NonceReplayCache {
+    order: VecDeque<(String, String, i64)>,
+    seen: HashSet<(String, String)>,
+}
+
+impl NonceReplayCache {
+    fn check_and_insert(&mut self, node_id: &str, nonce: &str, now_unix: i64) -> bool {
+        while let Some((old_node, old_nonce, seen_ts)) = self.order.front() {
+            if now_unix.saturating_sub(*seen_ts) > DIRECT_PULL_REPLAY_TTL_SECS
+                || self.order.len() >= MAX_DIRECT_PULL_NONCES
+            {
+                let key = (old_node.clone(), old_nonce.clone());
+                self.order.pop_front();
+                self.seen.remove(&key);
+            } else {
+                break;
+            }
+        }
+        let key = (node_id.to_string(), nonce.to_string());
+        if self.seen.contains(&key) {
+            return false;
+        }
+        self.seen.insert(key.clone());
+        self.order.push_back((key.0, key.1, now_unix));
+        true
+    }
+}
+
+/// Canonical signing payload for `DirectSyncListener` `PULL_V2` requester authentication.
+pub fn direct_pull_signing_message(
+    shared_project_id: &str,
+    transfer_id: &str,
+    node_id: &str,
+    key_epoch: u64,
+    ts_unix: i64,
+    nonce: &str,
+) -> String {
+    format!(
+        "WPMPULL2|{shared_project_id}|{transfer_id}|{node_id}|{key_epoch}|{ts_unix}|{nonce}"
+    )
+}
+
+fn is_valid_pull_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && !tok.contains('|')
+        && !tok.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 /// Discover candidate direct-P2P TCP addresses (`ip:port`) to advertise in cloud rendezvous.
 ///
 /// Order:
@@ -407,12 +508,20 @@ pub struct DirectSyncListener {
 
 impl DirectSyncListener {
     pub async fn bind(listen_addr: &str) -> Result<Self, P2pError> {
-        Self::bind_with_key_resolver(listen_addr, None).await
+        Self::bind_with_auth(listen_addr, None, None).await
     }
 
     pub async fn bind_with_key_resolver(
         listen_addr: &str,
         key_resolver: Option<ProjectKeyResolver>,
+    ) -> Result<Self, P2pError> {
+        Self::bind_with_auth(listen_addr, key_resolver, None).await
+    }
+
+    pub async fn bind_with_auth(
+        listen_addr: &str,
+        key_resolver: Option<ProjectKeyResolver>,
+        member_verifier: Option<DirectPullMemberVerifier>,
     ) -> Result<Self, P2pError> {
         let listener = TcpListener::bind(listen_addr)
             .await
@@ -424,6 +533,7 @@ impl DirectSyncListener {
         let port = sock_addr.port();
         let bundles: Arc<Mutex<BTreeMap<(String, String), DirectReceivedBundle>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
+        let replay_cache = Arc::new(Mutex::new(NonceReplayCache::default()));
         let bundles_bg = bundles.clone();
 
         let task = tokio::spawn(async move {
@@ -433,8 +543,11 @@ impl DirectSyncListener {
                 };
                 let store = bundles_bg.clone();
                 let resolver = key_resolver.clone();
+                let verifier = member_verifier.clone();
+                let replay = replay_cache.clone();
                 tokio::spawn(async move {
-                    let _ = handle_direct_sync_conn(stream, store, resolver).await;
+                    let _ =
+                        handle_direct_sync_conn(stream, store, resolver, verifier, replay).await;
                 });
             }
         });
@@ -519,10 +632,17 @@ impl Drop for DirectSyncListener {
     }
 }
 
+async fn write_direct_err(stream: &mut TcpStream, msg: &[u8]) {
+    let _ = stream.write_all(msg).await;
+    let _ = stream.flush().await;
+}
+
 async fn handle_direct_sync_conn(
     stream: TcpStream,
     store: Arc<Mutex<BTreeMap<(String, String), DirectReceivedBundle>>>,
     key_resolver: Option<ProjectKeyResolver>,
+    member_verifier: Option<DirectPullMemberVerifier>,
+    replay_cache: Arc<Mutex<NonceReplayCache>>,
 ) -> Result<(), P2pError> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -541,8 +661,7 @@ async fn handle_direct_sync_conn(
                 .parse::<usize>()
                 .map_err(|_| P2pError::Transport("无效的 PUSH 长度".to_string()))?;
             if len == 0 || len > MAX_FRAME_BYTES {
-                let _ = reader.get_mut().write_all(b"ERR INVALID_LEN\n").await;
-                let _ = reader.get_mut().flush().await;
+                write_direct_err(reader.get_mut(), b"ERR INVALID_LEN\n").await;
                 return Ok(());
             }
             let mut body = vec![0u8; len];
@@ -555,8 +674,7 @@ async fn handle_direct_sync_conn(
             let header = match verify_e2ee_bundle_signature(&body, shared_project_id) {
                 Ok(h) if h.transfer_id == *transfer_id => h,
                 _ => {
-                    let _ = reader.get_mut().write_all(b"ERR AUTH_FAILED\n").await;
-                    let _ = reader.get_mut().flush().await;
+                    write_direct_err(reader.get_mut(), b"ERR AUTH_FAILED\n").await;
                     return Ok(());
                 }
             };
@@ -567,8 +685,7 @@ async fn handle_direct_sync_conn(
                 && let Some(key) = resolver(shared_project_id)
             {
                 if open_e2ee_bundle(&body, &key, shared_project_id).is_err() {
-                    let _ = reader.get_mut().write_all(b"ERR AUTH_FAILED\n").await;
-                    let _ = reader.get_mut().flush().await;
+                    write_direct_err(reader.get_mut(), b"ERR AUTH_FAILED\n").await;
                     return Ok(());
                 }
                 verified_key_fp = Some(e2ee_key_fingerprint(&key));
@@ -593,7 +710,105 @@ async fn handle_direct_sync_conn(
             let _ = reader.get_mut().write_all(reply.as_bytes()).await;
             let _ = reader.get_mut().flush().await;
         }
-        ["PULL", shared_project_id, transfer_id] => {
+        ["PULL", ..] => {
+            write_direct_err(reader.get_mut(), b"ERR AUTH_REQUIRED\n").await;
+        }
+        [
+            "PULL_V2",
+            shared_project_id,
+            transfer_id,
+            node_id,
+            key_epoch_s,
+            ts_unix_s,
+            nonce,
+            sig_b64,
+        ] => {
+            if !is_valid_pull_token(shared_project_id)
+                || !is_valid_pull_token(transfer_id)
+                || !is_valid_pull_token(node_id)
+                || !is_valid_pull_token(nonce)
+                || !(16..=128).contains(&nonce.len())
+                || !is_valid_pull_token(sig_b64)
+            {
+                write_direct_err(reader.get_mut(), b"ERR INVALID_REQUEST\n").await;
+                return Ok(());
+            }
+            let Ok(key_epoch) = key_epoch_s.parse::<u64>() else {
+                write_direct_err(reader.get_mut(), b"ERR INVALID_REQUEST\n").await;
+                return Ok(());
+            };
+            let Ok(ts_unix) = ts_unix_s.parse::<i64>() else {
+                write_direct_err(reader.get_mut(), b"ERR INVALID_REQUEST\n").await;
+                return Ok(());
+            };
+
+            let now_unix = Utc::now().timestamp();
+            if now_unix.abs_diff(ts_unix) > DIRECT_PULL_MAX_SKEW_SECS as u64 {
+                write_direct_err(reader.get_mut(), b"ERR TIMESTAMP_EXPIRED\n").await;
+                return Ok(());
+            }
+
+            let Some(ref verifier) = member_verifier else {
+                write_direct_err(reader.get_mut(), b"ERR AUTH_REQUIRED\n").await;
+                return Ok(());
+            };
+
+            let member = match verifier(
+                (*shared_project_id).to_string(),
+                (*node_id).to_string(),
+                key_epoch,
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(DirectPullVerifyError::NotMember(_)) => {
+                    write_direct_err(reader.get_mut(), b"ERR NOT_MEMBER\n").await;
+                    return Ok(());
+                }
+                Err(DirectPullVerifyError::Unavailable(_)) => {
+                    write_direct_err(reader.get_mut(), b"ERR AUTH_UNAVAILABLE\n").await;
+                    return Ok(());
+                }
+            };
+
+            if member.current_key_epoch > 0 && key_epoch != member.current_key_epoch {
+                write_direct_err(reader.get_mut(), b"ERR STALE_EPOCH\n").await;
+                return Ok(());
+            }
+
+            let Ok(pub_bytes) = B64.decode(member.public_key_b64.as_bytes()) else {
+                write_direct_err(reader.get_mut(), b"ERR AUTH_FAILED\n").await;
+                return Ok(());
+            };
+            if derive_node_id(&pub_bytes) != *node_id {
+                write_direct_err(reader.get_mut(), b"ERR AUTH_FAILED\n").await;
+                return Ok(());
+            }
+
+            let signing_msg = direct_pull_signing_message(
+                shared_project_id,
+                transfer_id,
+                node_id,
+                key_epoch,
+                ts_unix,
+                nonce,
+            );
+            if !verify_ed25519(&member.public_key_b64, signing_msg.as_bytes(), sig_b64) {
+                write_direct_err(reader.get_mut(), b"ERR AUTH_FAILED\n").await;
+                return Ok(());
+            }
+
+            // Insert into bounded replay LRU strictly AFTER Ed25519 signature verification
+            // so unauthenticated callers cannot pollute the nonce cache.
+            if !replay_cache
+                .lock()
+                .await
+                .check_and_insert(node_id, nonce, now_unix)
+            {
+                write_direct_err(reader.get_mut(), b"ERR REPLAY_DETECTED\n").await;
+                return Ok(());
+            }
+
             let found = store
                 .lock()
                 .await
@@ -607,13 +822,12 @@ async fn handle_direct_sync_conn(
                     reader.get_mut().flush().await?;
                 }
                 None => {
-                    let _ = reader.get_mut().write_all(b"ERR NOT_FOUND\n").await;
-                    let _ = reader.get_mut().flush().await;
+                    write_direct_err(reader.get_mut(), b"ERR NOT_FOUND\n").await;
                 }
             }
         }
         _ => {
-            let _ = reader.get_mut().write_all(b"ERR UNKNOWN_CMD\n").await;
+            write_direct_err(reader.get_mut(), b"ERR UNKNOWN_CMD\n").await;
         }
     }
     Ok(())
@@ -669,19 +883,51 @@ pub async fn direct_push_bundle(
     }
 }
 
-/// Pull an encrypted `WPME2EE1` wire bundle directly from a peer's `DirectSyncListener` over TCP.
+/// Pull an encrypted `WPME2EE1` wire bundle directly from a peer's `DirectSyncListener` over TCP
+/// using legacy unauthenticated `PULL` (rejected by listeners with `ERR AUTH_REQUIRED`).
 pub async fn direct_pull_bundle(
     addr: &str,
     shared_project_id: &str,
     transfer_id: &str,
 ) -> Result<Vec<u8>, P2pError> {
+    let req = format!("PULL {shared_project_id} {transfer_id}\n");
+    send_direct_pull_line(addr, &req).await
+}
+
+/// Pull an encrypted `WPME2EE1` wire bundle directly from a peer's `DirectSyncListener` over TCP
+/// with Ed25519 requester authentication (`PULL_V2`).
+pub async fn direct_pull_bundle_v2(
+    addr: &str,
+    shared_project_id: &str,
+    transfer_id: &str,
+    identity: &DeviceIdentity,
+    key_epoch: u64,
+) -> Result<Vec<u8>, P2pError> {
+    let ts_unix = Utc::now().timestamp();
+    let nonce = Uuid::new_v4().simple().to_string();
+    let msg = direct_pull_signing_message(
+        shared_project_id,
+        transfer_id,
+        &identity.node_id,
+        key_epoch,
+        ts_unix,
+        &nonce,
+    );
+    let sig_b64 = B64.encode(identity.sign(msg.as_bytes()));
+    let req = format!(
+        "PULL_V2 {shared_project_id} {transfer_id} {} {key_epoch} {ts_unix} {nonce} {sig_b64}\n",
+        identity.node_id
+    );
+    send_direct_pull_line(addr, &req).await
+}
+
+async fn send_direct_pull_line(addr: &str, req: &str) -> Result<Vec<u8>, P2pError> {
     let stream = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(addr))
         .await
         .map_err(|_| P2pError::Transport(format!("直连节点 {addr} 超时")))?
         .map_err(|e| P2pError::Transport(format!("直连节点 {addr} 失败: {e}")))?;
 
     let mut reader = BufReader::new(stream);
-    let req = format!("PULL {shared_project_id} {transfer_id}\n");
     reader.get_mut().write_all(req.as_bytes()).await?;
     reader.get_mut().flush().await?;
 

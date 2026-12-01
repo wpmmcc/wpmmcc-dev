@@ -1,30 +1,45 @@
 //! Offline Ed25519 admission ticket verification (`RelayTicket`).
 
-use ring::signature::{ED25519, UnparsedPublicKey};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use wpmmcc_p2p_sync::transport::RelayTicket;
+use ring::signature::{ED25519, UnparsedPublicKey};
+use wpmmcc_p2p_sync::transport::{RELAY_TICKET_VERSION_V2, RelayTicket};
 
 use crate::RelayError;
 
-/// Verify ticket signature against the Cloud Control Plane Ed25519 public key and validate expiry/quota.
+/// Verify ticket version (`v2`), audience (`relay_id`), reservation bounds, expiry, and Ed25519 signature.
 pub fn verify_relay_ticket(
     cloud_pub_b64: &str,
+    expected_relay_id: &str,
     ticket: &RelayTicket,
     now_unix: i64,
 ) -> Result<(), RelayError> {
-    if ticket.ticket_id.is_empty()
-        || ticket.user_id.is_empty()
-        || ticket.shared_project_id.is_empty()
-        || ticket.node_id.is_empty()
+    if ticket.version != RELAY_TICKET_VERSION_V2 {
+        return Err(RelayError::Unauthorized(format!(
+            "不支持的 RelayTicket 版本 v{}，需要 v{RELAY_TICKET_VERSION_V2}",
+            ticket.version
+        )));
+    }
+    if ticket.ticket_id.trim().is_empty()
+        || ticket.reservation_id.trim().is_empty()
+        || ticket.relay_id.trim().is_empty()
+        || ticket.user_id.trim().is_empty()
+        || ticket.shared_project_id.trim().is_empty()
+        || ticket.node_id.trim().is_empty()
     {
         return Err(RelayError::Unauthorized("票据必要字段缺失".to_string()));
+    }
+    if ticket.relay_id != expected_relay_id {
+        return Err(RelayError::Unauthorized(format!(
+            "RelayTicket 目标节点 `{}` 与当前中转节点 `{expected_relay_id}` 不匹配",
+            ticket.relay_id
+        )));
     }
     if now_unix > ticket.expires_at {
         return Err(RelayError::Unauthorized("RelayTicket 已过期，请重新向云端申请".to_string()));
     }
-    if ticket.remaining_bytes == 0 {
+    if ticket.reserved_bytes == 0 || ticket.remaining_bytes == 0 {
         return Err(RelayError::QuotaExhausted(
-            "官方中转流量包剩余为 0，请通过 P2P 直连或在官网购买 $3/1TB 流量包".to_string(),
+            "官方中转流量包预留或剩余为 0，请通过 P2P 直连或在官网购买 $3/1TB 流量包".to_string(),
         ));
     }
 

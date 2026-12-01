@@ -131,6 +131,7 @@ pub struct CloudState {
     pub mail_from: String,
     pub expose_dev_tokens: bool,
     pub allow_mock_checkout_fallback: bool,
+    pub reservation_reclaim_grace_secs: i64,
     pub metrics: Arc<CloudMetrics>,
 }
 
@@ -228,6 +229,11 @@ impl CloudState {
         let allow_mock_checkout_fallback = std::env::var("WPMMCC_ALLOW_MOCK_CHECKOUT_FALLBACK")
             .ok()
             .is_some_and(|s| s.trim() == "1");
+        let reservation_reclaim_grace_secs =
+            env_first_nonempty(&["WPMMCC_RELAY_RESERVATION_GRACE_SECS"])
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|&v| v >= 0)
+                .unwrap_or(db::DEFAULT_RESERVATION_RECLAIM_GRACE_SECS);
 
         Ok(Self {
             db,
@@ -265,8 +271,14 @@ impl CloudState {
             mail_from,
             expose_dev_tokens,
             allow_mock_checkout_fallback,
+            reservation_reclaim_grace_secs,
             metrics: Arc::new(CloudMetrics::default()),
         })
+    }
+
+    pub fn with_reservation_reclaim_grace_secs(mut self, secs: i64) -> Self {
+        self.reservation_reclaim_grace_secs = secs.max(0);
+        self
     }
 
     pub fn with_pg_store(mut self, pg: PgMirrorStore) -> Self {
@@ -11060,5 +11072,903 @@ mod tests {
         assert_eq!(bad_off_ver.status(), StatusCode::BAD_REQUEST);
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn m01_two_relays_strictly_bounded_to_2048b_with_delayed_reporting_replay_and_crash_recovery() {
+        let dir = TempDir::new("m01-full");
+        let db = CloudDb::open(&dir.0.join("cloud.sqlite")).unwrap();
+        let state = CloudState::new(
+            db,
+            dir.0.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_allow_mock_checkout_fallback(true)
+        .with_reservation_reclaim_grace_secs(0);
+        let state_ref = state.clone();
+        let (cloud_url, cloud_handle) = spawn_cloud_with_state(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (uid, tok) = register_and_pay(&client, &cloud_url, "m01@p2p.test", true).await;
+        let sp: serde_json::Value = client
+            .post(format!("{cloud_url}/v1/shared-projects"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "name": "M01 Quota Test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
+
+        // Burn ONE_TB_BYTES - 2048 so strictly 2048 bytes remain in cloud-api
+        let burn_bytes = db::ONE_TB_BYTES - 2048;
+        let burn_body = serde_json::to_vec(&serde_json::json!({
+            "reports": [{
+                "event_id": "ev_m01_burn",
+                "user_id": uid,
+                "shared_project_id": sp_id,
+                "bytes": burn_bytes
+            }]
+        }))
+        .unwrap();
+        let burn_resp = client
+            .post(format!("{cloud_url}/v1/internal/relay/usage"))
+            .header("X-Relay-Signature", sign_hmac_b64("internal_sec", &burn_body))
+            .header("Content-Type", "application/json")
+            .body(burn_body)
+            .send()
+            .await
+            .unwrap();
+        assert!(burn_resp.status().is_success());
+
+        let me: serde_json::Value = client
+            .get(format!("{cloud_url}/v1/me"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me["relay_remaining_bytes"], 2048);
+
+        let meta_pub: serde_json::Value = client
+            .get(format!("{cloud_url}/v1/meta/relay-public-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let relay_pub = meta_pub["public_key_b64"].as_str().unwrap().to_string();
+
+        // Boot 2 independent RelayState instances on separate directories with distinct relay_id audiences.
+        let dir_a = TempDir::new("m01-relay-a");
+        let dir_b = TempDir::new("m01-relay-b");
+        let relay_a_state = RelayState::new_with_data_dir(
+            relay_pub.clone(),
+            Some(cloud_url.clone()),
+            "internal_sec".into(),
+            Some(&dir_a.0),
+        )
+        .unwrap()
+        .with_relay_id("relay-a");
+        let relay_b_state = RelayState::new_with_data_dir(
+            relay_pub.clone(),
+            Some(cloud_url.clone()),
+            "internal_sec".into(),
+            Some(&dir_b.0),
+        )
+        .unwrap()
+        .with_relay_id("relay-b");
+
+        let l_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = l_a.local_addr().unwrap();
+        let h_a = tokio::spawn(async move {
+            let _ = axum::serve(l_a, build_relay_router(relay_a_state)).await;
+        });
+        let l_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = l_b.local_addr().unwrap();
+        let h_b = tokio::spawn(async move {
+            let _ = axum::serve(l_b, build_relay_router(relay_b_state)).await;
+        });
+        let url_a = format!("http://{addr_a}");
+        let url_b = format!("http://{addr_b}");
+
+        // Case 1: Cross-Relay 2048B cap
+        let tkt_a_val: serde_json::Value = client
+            .post(format!("{cloud_url}/v1/shared-projects/{sp_id}/relay-ticket"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "node_id": "nd_a",
+                "relay_id": "relay-a",
+                "requested_bytes": 1500
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tkt_a: RelayTicket = serde_json::from_value(tkt_a_val["ticket"].clone()).unwrap();
+        assert_eq!(tkt_a.version, 2);
+        assert_eq!(tkt_a.relay_id, "relay-a");
+        assert_eq!(tkt_a.reserved_bytes, 1500);
+        assert!(!tkt_a.reservation_id.is_empty());
+
+        let tkt_b_val: serde_json::Value = client
+            .post(format!("{cloud_url}/v1/shared-projects/{sp_id}/relay-ticket"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "node_id": "nd_b",
+                "relay_id": "relay-b",
+                "requested_bytes": 1500
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tkt_b: RelayTicket = serde_json::from_value(tkt_b_val["ticket"].clone()).unwrap();
+        assert_eq!(tkt_b.version, 2);
+        assert_eq!(tkt_b.relay_id, "relay-b");
+        assert_eq!(tkt_b.reserved_bytes, 548);
+
+        // Case 2: Audience mismatch & v1 ticket rejection
+        let aud_err = client
+            .put(format!("{url_b}/v1/relay/chunks/x_aud/0"))
+            .header("X-Relay-Ticket", tkt_a.to_header_b64().unwrap())
+            .body(vec![0x11u8; 64])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(aud_err.status(), StatusCode::UNAUTHORIZED);
+
+        let v1_json = serde_json::json!({
+            "ticket_id": tkt_a.ticket_id,
+            "user_id": tkt_a.user_id,
+            "shared_project_id": tkt_a.shared_project_id,
+            "node_id": tkt_a.node_id,
+            "max_bps": tkt_a.max_bps,
+            "remaining_bytes": tkt_a.remaining_bytes,
+            "issued_used_bytes": tkt_a.issued_used_bytes,
+            "expires_at": tkt_a.expires_at,
+            "signature_b64": tkt_a.signature_b64,
+        });
+        let v1_hdr = B64.encode(serde_json::to_vec(&v1_json).unwrap());
+        let v1_err = client
+            .put(format!("{url_a}/v1/relay/chunks/x_v1/0"))
+            .header("X-Relay-Ticket", v1_hdr)
+            .body(vec![0x11u8; 64])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v1_err.status(), StatusCode::UNAUTHORIZED);
+
+        // Upload 1500B on Relay A (NO flush yet -> delayed reporting!)
+        let resp_a = client
+            .put(format!("{url_a}/v1/relay/chunks/x_m01_a/0"))
+            .header("X-Relay-Ticket", tkt_a.to_header_b64().unwrap())
+            .body(vec![0xABu8; 1500])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+
+        // Relay B MUST reject 1500B (402), accept 548B (200), and reject +1B (402)!
+        let resp_b_1500 = client
+            .put(format!("{url_b}/v1/relay/chunks/x_m01_b_over/0"))
+            .header("X-Relay-Ticket", tkt_b.to_header_b64().unwrap())
+            .body(vec![0xCDu8; 1500])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_b_1500.status(), StatusCode::PAYMENT_REQUIRED);
+
+        let resp_b_548 = client
+            .put(format!("{url_b}/v1/relay/chunks/x_m01_b/0"))
+            .header("X-Relay-Ticket", tkt_b.to_header_b64().unwrap())
+            .body(vec![0xCDu8; 548])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_b_548.status(), StatusCode::OK);
+
+        let resp_b_extra = client
+            .put(format!("{url_b}/v1/relay/chunks/x_m01_b_1/0"))
+            .header("X-Relay-Ticket", tkt_b.to_header_b64().unwrap())
+            .body(vec![0xEFu8; 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_b_extra.status(), StatusCode::PAYMENT_REQUIRED);
+
+        // Case 3: Crash & restart Relay A BEFORE flush; inspect pending outbox for replay test later!
+        h_a.abort();
+        let relay_a_restarted = RelayState::new_with_data_dir(
+            relay_pub.clone(),
+            Some(cloud_url.clone()),
+            "internal_sec".into(),
+            Some(&dir_a.0),
+        )
+        .unwrap()
+        .with_relay_id("relay-a");
+        let saved_a_reports = relay_a_restarted.meter.peek_usage_reports().unwrap();
+        assert_eq!(saved_a_reports.len(), 1);
+        assert_eq!(saved_a_reports[0].bytes, 1500);
+        assert_eq!(
+            saved_a_reports[0].reservation_id.as_deref(),
+            Some(tkt_a.reservation_id.as_str())
+        );
+
+        let l_a2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a2 = l_a2.local_addr().unwrap();
+        let h_a2 = tokio::spawn(async move {
+            let _ = axum::serve(l_a2, build_relay_router(relay_a_restarted)).await;
+        });
+        let url_a2 = format!("http://{addr_a2}");
+
+        // After restart, Ticket A still cannot exceed its 1500B reservation.
+        let retry_a_100 = client
+            .put(format!("{url_a2}/v1/relay/chunks/x_m01_a_retry/0"))
+            .header("X-Relay-Ticket", tkt_a.to_header_b64().unwrap())
+            .body(vec![0xAAu8; 100])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retry_a_100.status(), StatusCode::PAYMENT_REQUIRED);
+
+        // cloud-api MUST reject Ticket C because all 2048B are locked in reservations A + B!
+        let tkt_c_resp = client
+            .post(format!("{cloud_url}/v1/shared-projects/{sp_id}/relay-ticket"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "node_id": "nd_c",
+                "relay_id": "relay-b",
+                "requested_bytes": 500
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tkt_c_resp.status(), StatusCode::PAYMENT_REQUIRED);
+
+        // Flush Relay A after restart + Relay B -> cloud-api settles 1500 + 548 = 2048B.
+        assert!(
+            client
+                .post(format!("{url_a2}/v1/relay/flush"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(
+            client
+                .post(format!("{url_b}/v1/relay/flush"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+
+        let me_after: serde_json::Value = client
+            .get(format!("{cloud_url}/v1/me"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_after["relay_remaining_bytes"], 0);
+        assert_eq!(me_after["relay_total_used_bytes"], db::ONE_TB_BYTES);
+
+        // Case 4: Outbox replay idempotency (replaying Relay A's exact event_id twice does not double-charge)
+        let replay_body = serde_json::to_vec(&serde_json::json!({ "reports": saved_a_reports })).unwrap();
+        for _ in 0..2 {
+            let rep_resp: serde_json::Value = client
+                .post(format!("{cloud_url}/v1/internal/relay/usage"))
+                .header(
+                    "X-Relay-Signature",
+                    sign_hmac_b64("internal_sec", &replay_body),
+                )
+                .header("Content-Type", "application/json")
+                .body(replay_body.clone())
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(rep_resp["applied"], 0);
+            assert!(rep_resp["duplicates_skipped"].as_u64().unwrap() >= 1);
+            assert_eq!(
+                rep_resp["user_balances"][&uid]["total_used_bytes"],
+                db::ONE_TB_BYTES as u64
+            );
+        }
+
+        h_a2.abort();
+        h_b.abort();
+
+        // Case 5: Early release / finalize returns unused reserved bytes to pool
+        let (uid2, tok2) = register_and_pay(&client, &cloud_url, "m01-rel@p2p.test", true).await;
+        let sp2: serde_json::Value = client
+            .post(format!("{cloud_url}/v1/shared-projects"))
+            .bearer_auth(&tok2)
+            .json(&serde_json::json!({ "name": "M01 Release Test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sp2_id = sp2["shared_project_id"].as_str().unwrap().to_string();
+        let burn2 = serde_json::to_vec(&serde_json::json!({
+            "reports": [{
+                "event_id": "ev_m01_burn2",
+                "user_id": uid2,
+                "shared_project_id": sp2_id,
+                "bytes": db::ONE_TB_BYTES - 2048
+            }]
+        }))
+        .unwrap();
+        assert!(
+            client
+                .post(format!("{cloud_url}/v1/internal/relay/usage"))
+                .header("X-Relay-Signature", sign_hmac_b64("internal_sec", &burn2))
+                .header("Content-Type", "application/json")
+                .body(burn2)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+
+        let dir_ra = TempDir::new("m01-rel-a");
+        let dir_rb = TempDir::new("m01-rel-b");
+        let ra_state = RelayState::new_with_data_dir(
+            relay_pub.clone(),
+            Some(cloud_url.clone()),
+            "internal_sec".into(),
+            Some(&dir_ra.0),
+        )
+        .unwrap()
+        .with_relay_id("relay-a");
+        let rb_state = RelayState::new_with_data_dir(
+            relay_pub.clone(),
+            Some(cloud_url.clone()),
+            "internal_sec".into(),
+            Some(&dir_rb.0),
+        )
+        .unwrap()
+        .with_relay_id("relay-b");
+        let l_ra = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_ra = format!("http://{}", l_ra.local_addr().unwrap());
+        let h_ra = tokio::spawn(async move {
+            let _ = axum::serve(l_ra, build_relay_router(ra_state)).await;
+        });
+        let l_rb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_rb = format!("http://{}", l_rb.local_addr().unwrap());
+        let h_rb = tokio::spawn(async move {
+            let _ = axum::serve(l_rb, build_relay_router(rb_state)).await;
+        });
+
+        let t2_a: RelayTicket = serde_json::from_value(
+            client
+                .post(format!("{cloud_url}/v1/shared-projects/{sp2_id}/relay-ticket"))
+                .bearer_auth(&tok2)
+                .json(&serde_json::json!({
+                    "node_id": "nd_2a",
+                    "relay_id": "relay-a",
+                    "requested_bytes": 1500
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["ticket"]
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(t2_a.reserved_bytes, 1500);
+        // Consume 1000B on Relay A, then release & flush -> 500B returned!
+        assert_eq!(
+            client
+                .put(format!("{url_ra}/v1/relay/chunks/x_r2_a/0"))
+                .header("X-Relay-Ticket", t2_a.to_header_b64().unwrap())
+                .body(vec![0x12u8; 1000])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{url_ra}/v1/relay/reservations/release"))
+                .header("X-Relay-Ticket", t2_a.to_header_b64().unwrap())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        // Finalized reservation rejects subsequent upload on Relay A!
+        assert_eq!(
+            client
+                .put(format!("{url_ra}/v1/relay/chunks/x_r2_a_after_rel/0"))
+                .header("X-Relay-Ticket", t2_a.to_header_b64().unwrap())
+                .body(vec![0x13u8; 100])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PAYMENT_REQUIRED
+        );
+        assert!(
+            client
+                .post(format!("{url_ra}/v1/relay/flush"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+
+        let t2_b: RelayTicket = serde_json::from_value(
+            client
+                .post(format!("{cloud_url}/v1/shared-projects/{sp2_id}/relay-ticket"))
+                .bearer_auth(&tok2)
+                .json(&serde_json::json!({
+                    "node_id": "nd_2b",
+                    "relay_id": "relay-b",
+                    "requested_bytes": 1048
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["ticket"]
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(t2_b.reserved_bytes, 1048);
+        assert_eq!(
+            client
+                .put(format!("{url_rb}/v1/relay/chunks/x_r2_b/0"))
+                .header("X-Relay-Ticket", t2_b.to_header_b64().unwrap())
+                .body(vec![0x14u8; 1048])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert!(
+            client
+                .post(format!("{url_rb}/v1/relay/flush"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let me2_after: serde_json::Value = client
+            .get(format!("{cloud_url}/v1/me"))
+            .bearer_auth(&tok2)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me2_after["relay_remaining_bytes"], 0);
+
+        // Case 6: Expiry reclaim + R-04 default reservation reuse compatibility
+        let (uid3, tok3) = register_and_pay(&client, &cloud_url, "m01-exp@p2p.test", true).await;
+        let sp3: serde_json::Value = client
+            .post(format!("{cloud_url}/v1/shared-projects"))
+            .bearer_auth(&tok3)
+            .json(&serde_json::json!({ "name": "M01 Expiry Test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sp3_id = sp3["shared_project_id"].as_str().unwrap().to_string();
+        let burn3 = serde_json::to_vec(&serde_json::json!({
+            "reports": [{
+                "event_id": "ev_m01_burn3",
+                "user_id": uid3,
+                "shared_project_id": sp3_id,
+                "bytes": db::ONE_TB_BYTES - 2048
+            }]
+        }))
+        .unwrap();
+        assert!(
+            client
+                .post(format!("{cloud_url}/v1/internal/relay/usage"))
+                .header("X-Relay-Signature", sign_hmac_b64("internal_sec", &burn3))
+                .header("Content-Type", "application/json")
+                .body(burn3)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+
+        let t3_a: RelayTicket = serde_json::from_value(
+            client
+                .post(format!("{cloud_url}/v1/shared-projects/{sp3_id}/relay-ticket"))
+                .bearer_auth(&tok3)
+                .json(&serde_json::json!({
+                    "node_id": "nd_3a",
+                    "relay_id": "relay-a",
+                    "requested_bytes": 2000
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["ticket"]
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(t3_a.reserved_bytes, 2000);
+
+        // Simulate expiry of t3_a's reservation (`expires_at = now - 10`).
+        {
+            let conn = state_ref.db.conn.lock().expect("db lock");
+            conn.execute(
+                "UPDATE relay_quota_reservations SET expires_at = ?2 WHERE reservation_id = ?1",
+                rusqlite::params![t3_a.reservation_id, Utc::now().timestamp() - 10],
+            )
+            .unwrap();
+        }
+        // Next ticket request on relay-b reclaims expired reservation and grants full 2048B!
+        let t3_b: RelayTicket = serde_json::from_value(
+            client
+                .post(format!("{cloud_url}/v1/shared-projects/{sp3_id}/relay-ticket"))
+                .bearer_auth(&tok3)
+                .json(&serde_json::json!({
+                    "node_id": "nd_3b",
+                    "relay_id": "relay-b",
+                    "requested_bytes": 2048
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["ticket"]
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(t3_b.reserved_bytes, 2048);
+
+        // R-04 compatibility: omitted relay_id & requested_bytes reuses active default reservation.
+        let (uid4, tok4) = register_and_pay(&client, &cloud_url, "m01-r04@p2p.test", true).await;
+        let sp4: serde_json::Value = client
+            .post(format!("{cloud_url}/v1/shared-projects"))
+            .bearer_auth(&tok4)
+            .json(&serde_json::json!({ "name": "M01 R04 Compat" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sp4_id = sp4["shared_project_id"].as_str().unwrap().to_string();
+        let burn4 = serde_json::to_vec(&serde_json::json!({
+            "reports": [{
+                "event_id": "ev_m01_burn4",
+                "user_id": uid4,
+                "shared_project_id": sp4_id,
+                "bytes": db::ONE_TB_BYTES - 2048
+            }]
+        }))
+        .unwrap();
+        assert!(
+            client
+                .post(format!("{cloud_url}/v1/internal/relay/usage"))
+                .header("X-Relay-Signature", sign_hmac_b64("internal_sec", &burn4))
+                .header("Content-Type", "application/json")
+                .body(burn4)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let t4_a: RelayTicket = serde_json::from_value(
+            client
+                .post(format!("{cloud_url}/v1/shared-projects/{sp4_id}/relay-ticket"))
+                .bearer_auth(&tok4)
+                .json(&serde_json::json!({ "node_id": "nd_4a" }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["ticket"]
+                .clone(),
+        )
+        .unwrap();
+        let t4_b: RelayTicket = serde_json::from_value(
+            client
+                .post(format!("{cloud_url}/v1/shared-projects/{sp4_id}/relay-ticket"))
+                .bearer_auth(&tok4)
+                .json(&serde_json::json!({ "node_id": "nd_4b" }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["ticket"]
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(t4_a.relay_id, "relay-default");
+        assert_eq!(t4_a.remaining_bytes, 2048);
+        assert_eq!(t4_a.reserved_bytes, 2048);
+        assert_eq!(t4_a.reservation_id, t4_b.reservation_id);
+
+        h_ra.abort();
+        h_rb.abort();
+        cloud_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn m01_concurrent_flush_and_release_preserves_finalize_and_releases_unused_bytes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let dir = TempDir::new("m01-race");
+        let db = CloudDb::open(&dir.0.join("cloud.sqlite")).unwrap();
+        let state = CloudState::new(
+            db,
+            dir.0.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_allow_mock_checkout_fallback(true)
+        .with_reservation_reclaim_grace_secs(600);
+        let (cloud_url, cloud_handle) = spawn_cloud_with_state(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (uid, tok) = register_and_pay(&client, &cloud_url, "m01-race@p2p.test", true).await;
+        let sp: serde_json::Value = client
+            .post(format!("{cloud_url}/v1/shared-projects"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "name": "M01 Race Test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
+
+        // Leave strictly 2048 bytes remaining.
+        let burn_body = serde_json::to_vec(&serde_json::json!({
+            "reports": [{
+                "event_id": "ev_m01_race_burn",
+                "user_id": uid,
+                "shared_project_id": sp_id,
+                "bytes": db::ONE_TB_BYTES - 2048
+            }]
+        }))
+        .unwrap();
+        assert!(
+            client
+                .post(format!("{cloud_url}/v1/internal/relay/usage"))
+                .header("X-Relay-Signature", sign_hmac_b64("internal_sec", &burn_body))
+                .header("Content-Type", "application/json")
+                .body(burn_body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+
+        let meta_pub: serde_json::Value = client
+            .get(format!("{cloud_url}/v1/meta/relay-public-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let relay_pub = meta_pub["public_key_b64"].as_str().unwrap().to_string();
+
+        // Proxy around `/v1/internal/relay/usage` that pauses the 1st flush in flight.
+        let in_flight_notify = Arc::new(Notify::new());
+        let proceed_notify = Arc::new(Notify::new());
+        let usage_posts = Arc::new(AtomicUsize::new(0));
+
+        let proxy_cloud = cloud_url.clone();
+        let proxy_in_flight = in_flight_notify.clone();
+        let proxy_proceed = proceed_notify.clone();
+        let proxy_posts = usage_posts.clone();
+        let proxy_router = axum::Router::new().route(
+            "/v1/internal/relay/usage",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    let target = format!("{proxy_cloud}/v1/internal/relay/usage");
+                    let in_flight = proxy_in_flight.clone();
+                    let proceed = proxy_proceed.clone();
+                    let posts = proxy_posts.clone();
+                    async move {
+                        let seq = posts.fetch_add(1, Ordering::SeqCst) + 1;
+                        if seq == 1 {
+                            in_flight.notify_one();
+                            proceed.notified().await;
+                        }
+                        let sig = headers
+                            .get("X-Relay-Signature")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+                        let resp = c
+                            .post(&target)
+                            .header("X-Relay-Signature", sig)
+                            .header("Content-Type", "application/json")
+                            .body(body.to_vec())
+                            .send()
+                            .await
+                            .unwrap();
+                        let status = resp.status();
+                        let bytes = resp.bytes().await.unwrap();
+                        (
+                            status,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            bytes,
+                        )
+                    }
+                },
+            ),
+        );
+        let l_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("http://{}", l_proxy.local_addr().unwrap());
+        let h_proxy = tokio::spawn(async move {
+            let _ = axum::serve(l_proxy, proxy_router).await;
+        });
+
+        let dir_ra = TempDir::new("m01-race-a");
+        let ra_state = RelayState::new_with_data_dir(
+            relay_pub,
+            Some(proxy_url),
+            "internal_sec".into(),
+            Some(&dir_ra.0),
+        )
+        .unwrap()
+        .with_relay_id("relay-a");
+        let ra_ref = ra_state.clone();
+        let l_ra = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_ra = format!("http://{}", l_ra.local_addr().unwrap());
+        let h_ra = tokio::spawn(async move {
+            let _ = axum::serve(l_ra, build_relay_router(ra_state)).await;
+        });
+
+        // Reserve 1500B on relay-a and meter 500B (`ev_1`, finalize=false).
+        let t_a: RelayTicket = serde_json::from_value(
+            client
+                .post(format!("{cloud_url}/v1/shared-projects/{sp_id}/relay-ticket"))
+                .bearer_auth(&tok)
+                .json(&serde_json::json!({
+                    "node_id": "nd_race_a",
+                    "relay_id": "relay-a",
+                    "requested_bytes": 1500
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["ticket"]
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(t_a.reserved_bytes, 1500);
+        assert_eq!(
+            client
+                .put(format!("{url_ra}/v1/relay/chunks/x_race/0"))
+                .header("X-Relay-Ticket", t_a.to_header_b64().unwrap())
+                .body(vec![0x5Au8; 500])
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Start flush #1; pause it mid-flight while `ev_1 (finalize=false)` is at the proxy.
+        let flush_client = client.clone();
+        let flush_url = format!("{url_ra}/v1/relay/flush");
+        let flush_1 = tokio::spawn(async move {
+            flush_client.post(&flush_url).send().await.unwrap().status()
+        });
+        in_flight_notify.notified().await;
+
+        // While flush #1 is in flight, release the reservation!
+        let rel_resp = client
+            .post(format!("{url_ra}/v1/relay/reservations/release"))
+            .header("X-Relay-Ticket", t_a.to_header_b64().unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rel_resp.status(), StatusCode::OK);
+
+        // Unblock flush #1 and wait for it to settle `ev_1`.
+        proceed_notify.notify_one();
+        assert_eq!(flush_1.await.unwrap(), StatusCode::OK);
+        assert_eq!(usage_posts.load(Ordering::SeqCst), 1);
+
+        // Dedicated `rlf_* (finalize=true, bytes=0)` MUST survive settlement of `ev_1`!
+        let remaining_reports = ra_ref.meter.peek_usage_reports().unwrap();
+        assert_eq!(remaining_reports.len(), 1);
+        assert!(
+            remaining_reports[0].event_id.starts_with("rlf_"),
+            "expected rlf_* report, got {:?}",
+            remaining_reports
+        );
+        assert_eq!(remaining_reports[0].bytes, 0);
+        assert!(remaining_reports[0].finalize);
+
+        // Trigger two concurrent flush #2 calls -> `flush_lock` serializes them so `rlf_*` is sent strictly once.
+        let c1 = client.clone();
+        let c2 = client.clone();
+        let u1 = format!("{url_ra}/v1/relay/flush");
+        let u2 = format!("{url_ra}/v1/relay/flush");
+        let (r1, r2) = tokio::join!(c1.post(&u1).send(), c2.post(&u2).send());
+        assert_eq!(r1.unwrap().status(), StatusCode::OK);
+        assert_eq!(r2.unwrap().status(), StatusCode::OK);
+        assert_eq!(usage_posts.load(Ordering::SeqCst), 2);
+        assert!(ra_ref.meter.peek_usage_reports().unwrap().is_empty());
+
+        // Unused 1000B from `rsv_a` MUST now be released, allowing `relay-b` to reserve all 1548B!
+        let t_b: RelayTicket = serde_json::from_value(
+            client
+                .post(format!("{cloud_url}/v1/shared-projects/{sp_id}/relay-ticket"))
+                .bearer_auth(&tok)
+                .json(&serde_json::json!({
+                    "node_id": "nd_race_b",
+                    "relay_id": "relay-b",
+                    "requested_bytes": 1548
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["ticket"]
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(t_b.reserved_bytes, 1548);
+
+        h_ra.abort();
+        h_proxy.abort();
+        cloud_handle.abort();
     }
 }

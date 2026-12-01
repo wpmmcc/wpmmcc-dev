@@ -14,6 +14,39 @@ struct StorageOverride {
     models_cache_dir: String,
 }
 
+/// Outcome of staging bundled CLI & MCP sidecar binaries into `bin_dir`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StagingOutcome {
+    pub staged: Vec<String>,
+    pub up_to_date: Vec<String>,
+    pub not_bundled: Vec<String>,
+}
+
+impl StagingOutcome {
+    pub fn is_empty(&self) -> bool {
+        self.staged.is_empty()
+    }
+}
+
+/// Structured diagnostic entry for a single sidecar staging failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagingFailure {
+    pub binary: String,
+    pub source_path: Option<PathBuf>,
+    pub dest_path: PathBuf,
+    pub step: &'static str,
+    pub message: String,
+}
+
+/// Diagnosable error returned when sidecar binary staging fails.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("sidecar staging failed: {summary}")]
+pub struct StagingError {
+    pub summary: String,
+    pub outcome: StagingOutcome,
+    pub failures: Vec<StagingFailure>,
+}
+
 /// Resolved directory & lock layout for a single `wpmmcc-dev` profile.
 #[derive(Debug, Clone)]
 pub struct ProfileConfig {
@@ -88,23 +121,80 @@ impl ProfileConfig {
     }
 
     /// Stage bundled CLI & MCP sidecar binaries sitting alongside the running executable into `bin_dir`.
-    pub fn stage_bundled_binaries(&self) -> Vec<String> {
-        let Ok(exe) = std::env::current_exe() else {
-            return vec![];
+    pub fn stage_bundled_binaries(&self) -> Result<StagingOutcome, StagingError> {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("failed to resolve current executable path: {e}");
+                return Err(StagingError {
+                    summary: format!("wpmmcc-dev [resolve_current_exe]: {msg}"),
+                    outcome: StagingOutcome::default(),
+                    failures: vec![StagingFailure {
+                        binary: "wpmmcc-dev".to_string(),
+                        source_path: None,
+                        dest_path: self.bin_dir.clone(),
+                        step: "resolve_current_exe",
+                        message: msg,
+                    }],
+                });
+            }
         };
         let Some(exe_dir) = exe.parent() else {
-            return vec![];
+            let msg = format!("current executable `{}` has no parent directory", exe.display());
+            return Err(StagingError {
+                summary: format!("wpmmcc-dev [resolve_current_exe]: {msg}"),
+                outcome: StagingOutcome::default(),
+                failures: vec![StagingFailure {
+                    binary: "wpmmcc-dev".to_string(),
+                    source_path: Some(exe),
+                    dest_path: self.bin_dir.clone(),
+                    step: "resolve_current_exe",
+                    message: msg,
+                }],
+            });
         };
         self.stage_binaries_from_dir(exe_dir)
     }
 
     /// Stage CLI & MCP binaries (direct names or Tauri target-triple sidecars) from `source_dir` into `bin_dir`.
-    pub fn stage_binaries_from_dir(&self, source_dir: &Path) -> Vec<String> {
-        if fs::create_dir_all(&self.bin_dir).is_err() {
-            return vec![];
+    pub fn stage_binaries_from_dir(&self, source_dir: &Path) -> Result<StagingOutcome, StagingError> {
+        let mut outcome = StagingOutcome::default();
+        if let Err(e) = fs::create_dir_all(&self.bin_dir) {
+            let msg = format!(
+                "failed to create sidecar bin dir `{}`: {e}",
+                self.bin_dir.display()
+            );
+            return Err(StagingError {
+                summary: format!("bin_dir [create_bin_dir]: {msg}"),
+                outcome,
+                failures: vec![StagingFailure {
+                    binary: "bin_dir".to_string(),
+                    source_path: Some(source_dir.to_path_buf()),
+                    dest_path: self.bin_dir.clone(),
+                    step: "create_bin_dir",
+                    message: msg,
+                }],
+            });
         }
-        let Ok(entries) = fs::read_dir(source_dir) else {
-            return vec![];
+        let entries = match fs::read_dir(source_dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                let msg = format!(
+                    "failed to read sidecar source dir `{}`: {e}",
+                    source_dir.display()
+                );
+                return Err(StagingError {
+                    summary: format!("source_dir [read_source_dir]: {msg}"),
+                    outcome,
+                    failures: vec![StagingFailure {
+                        binary: "source_dir".to_string(),
+                        source_path: Some(source_dir.to_path_buf()),
+                        dest_path: self.bin_dir.clone(),
+                        step: "read_source_dir",
+                        message: msg,
+                    }],
+                });
+            }
         };
         let suffix = std::env::consts::EXE_SUFFIX;
         let files: Vec<PathBuf> = entries
@@ -113,7 +203,7 @@ impl ProfileConfig {
             .filter(|p| p.is_file())
             .collect();
 
-        let mut staged = Vec::new();
+        let mut failures = Vec::new();
         for (base_name, dest_path) in [
             ("wpmmcc-dev-mcp", self.mcp_binary_path()),
             ("wpmmcc-dev", self.cli_binary_path()),
@@ -141,41 +231,159 @@ impl ProfileConfig {
             });
 
             let Some(src) = chosen else {
+                outcome.not_bundled.push(base_name.to_string());
                 continue;
             };
-            let Ok(src_meta) = fs::metadata(src) else {
-                continue;
-            };
-            let needs_copy = match fs::metadata(&dest_path) {
-                Ok(dst_meta) => {
-                    dst_meta.len() != src_meta.len()
-                        || match (blake3_file(&dest_path), blake3_file(src)) {
-                            (Ok(dst_hash), Ok(src_hash)) => dst_hash != src_hash,
-                            _ => true,
-                        }
+            let src_meta = match fs::metadata(src) {
+                Ok(m) => m,
+                Err(e) => {
+                    failures.push(StagingFailure {
+                        binary: base_name.to_string(),
+                        source_path: Some(src.to_path_buf()),
+                        dest_path: dest_path.clone(),
+                        step: "stat_source",
+                        message: format!("failed to stat source `{}`: {e}", src.display()),
+                    });
+                    continue;
                 }
-                Err(_) => true,
             };
-            if !needs_copy {
+            match fs::symlink_metadata(&dest_path) {
+                Ok(dst_meta) => {
+                    if dst_meta.is_dir() {
+                        failures.push(StagingFailure {
+                            binary: base_name.to_string(),
+                            source_path: Some(src.to_path_buf()),
+                            dest_path: dest_path.clone(),
+                            step: "inspect_dest",
+                            message: format!(
+                                "destination `{}` is a directory, expected regular file",
+                                dest_path.display()
+                            ),
+                        });
+                        continue;
+                    }
+                    let src_hash = match blake3_file(src) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            failures.push(StagingFailure {
+                                binary: base_name.to_string(),
+                                source_path: Some(src.to_path_buf()),
+                                dest_path: dest_path.clone(),
+                                step: "hash_source",
+                                message: format!(
+                                    "failed to hash source `{}`: {e}",
+                                    src.display()
+                                ),
+                            });
+                            continue;
+                        }
+                    };
+                    let up_to_date = dst_meta.is_file()
+                        && dst_meta.len() == src_meta.len()
+                        && matches!(blake3_file(&dest_path), Ok(dst_hash) if dst_hash == src_hash);
+                    if up_to_date {
+                        if let Some(name) = dest_path.file_name().and_then(|s| s.to_str()) {
+                            outcome.up_to_date.push(name.to_string());
+                        }
+                        continue;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    failures.push(StagingFailure {
+                        binary: base_name.to_string(),
+                        source_path: Some(src.to_path_buf()),
+                        dest_path: dest_path.clone(),
+                        step: "inspect_dest",
+                        message: format!(
+                            "failed to inspect destination `{}`: {e}",
+                            dest_path.display()
+                        ),
+                    });
+                    continue;
+                }
+            }
+
+            let tmp = dest_path.with_extension("stage.tmp");
+            if let Err(e) = fs::copy(src, &tmp) {
+                let _ = fs::remove_file(&tmp);
+                failures.push(StagingFailure {
+                    binary: base_name.to_string(),
+                    source_path: Some(src.to_path_buf()),
+                    dest_path: dest_path.clone(),
+                    step: "copy_temp",
+                    message: format!(
+                        "failed to copy `{}` to temp `{}`: {e}",
+                        src.display(),
+                        tmp.display()
+                    ),
+                });
                 continue;
             }
-            let tmp = dest_path.with_extension("stage.tmp");
-            if fs::copy(src, &tmp).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
-                }
-                if fs::rename(&tmp, &dest_path).is_ok()
-                    && let Some(name) = dest_path.file_name().and_then(|s| s.to_str())
-                {
-                    staged.push(name.to_string());
-                } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)) {
                     let _ = fs::remove_file(&tmp);
+                    failures.push(StagingFailure {
+                        binary: base_name.to_string(),
+                        source_path: Some(src.to_path_buf()),
+                        dest_path: dest_path.clone(),
+                        step: "set_permissions",
+                        message: format!(
+                            "failed to chmod 0755 on temp `{}`: {e}",
+                            tmp.display()
+                        ),
+                    });
+                    continue;
+                }
+            }
+            let mut rename_res = fs::rename(&tmp, &dest_path);
+            for _ in 0..2 {
+                match &rename_res {
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        rename_res = fs::rename(&tmp, &dest_path);
+                    }
+                    _ => break,
+                }
+            }
+            match rename_res {
+                Ok(()) => {
+                    if let Some(name) = dest_path.file_name().and_then(|s| s.to_str()) {
+                        outcome.staged.push(name.to_string());
+                    }
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    failures.push(StagingFailure {
+                        binary: base_name.to_string(),
+                        source_path: Some(src.to_path_buf()),
+                        dest_path: dest_path.clone(),
+                        step: "rename_dest",
+                        message: format!(
+                            "failed to rename `{}` -> `{}`: {e}",
+                            tmp.display(),
+                            dest_path.display()
+                        ),
+                    });
                 }
             }
         }
-        staged
+        if failures.is_empty() {
+            Ok(outcome)
+        } else {
+            let summary = failures
+                .iter()
+                .map(|f| format!("{} [{}]: {}", f.binary, f.step, f.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(StagingError {
+                summary,
+                outcome,
+                failures,
+            })
+        }
     }
 
     /// Ensure runtime directories exist on disk when needed.
@@ -392,8 +600,8 @@ mod tests {
             home.join("wpmmcc-projects-beta0").to_string_lossy()
         );
 
-        let staged = cfg.stage_binaries_from_dir(&src);
-        assert_eq!(staged.len(), 2);
+        let staged = cfg.stage_binaries_from_dir(&src).unwrap();
+        assert_eq!(staged.staged.len(), 2);
         assert_eq!(fs::read(cfg.cli_binary_path()).unwrap(), b"cli-payload-bytes");
         assert_eq!(
             fs::read(cfg.mcp_binary_path()).unwrap(),
@@ -401,15 +609,92 @@ mod tests {
         );
 
         // Second run is idempotent when content BLAKE3 matches
-        assert!(cfg.stage_binaries_from_dir(&src).is_empty());
+        let second = cfg.stage_binaries_from_dir(&src).unwrap();
+        assert!(second.is_empty());
+        assert_eq!(second.up_to_date.len(), 2);
 
         // Same-length content mutation MUST be detected by BLAKE3 and re-staged
         let replacement = b"cli-payload-V2000";
         assert_eq!(replacement.len(), b"cli-payload-bytes".len());
         fs::write(&cli_sidecar, replacement).unwrap();
-        let restaged = cfg.stage_binaries_from_dir(&src);
-        assert_eq!(restaged.len(), 1);
+        let restaged = cfg.stage_binaries_from_dir(&src).unwrap();
+        assert_eq!(restaged.staged.len(), 1);
+        assert_eq!(restaged.up_to_date.len(), 1);
         assert_eq!(fs::read(cfg.cli_binary_path()).unwrap(), replacement);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m05_stage_binaries_reports_directory_collision_and_readonly_dest_with_path_and_cause() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-m05-fail-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home_fail = root.join("home_fail");
+        let home_noop = root.join("home_noop");
+        let src_both = root.join("bundle_both");
+        let src_empty = root.join("bundle_empty");
+        fs::create_dir_all(&src_both).unwrap();
+        fs::create_dir_all(&src_empty).unwrap();
+
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let cli_sidecar = src_both.join(format!("wpmmcc-dev-x86_64-pc-target{suffix}"));
+        let mcp_sidecar = src_both.join(format!("wpmmcc-dev-mcp-x86_64-pc-target{suffix}"));
+        fs::write(&cli_sidecar, b"cli-payload-bytes").unwrap();
+        fs::write(&mcp_sidecar, b"mcp-payload-bytes").unwrap();
+
+        let cfg_fail = ProfileConfig::resolve_with_home(&home_fail, Some("m05fail"));
+        let cfg_noop = ProfileConfig::resolve_with_home(&home_noop, Some("m05noop"));
+
+        // Case A: Create a directory at mcp_binary_path() to trigger a staging collision.
+        fs::create_dir_all(cfg_fail.mcp_binary_path()).unwrap();
+        let sentinel = cfg_fail.mcp_binary_path().join("keep.txt");
+        fs::write(&sentinel, b"important").unwrap();
+
+        let err = cfg_fail.stage_binaries_from_dir(&src_both).unwrap_err();
+        assert_eq!(err.failures.len(), 1);
+        assert_eq!(err.failures[0].binary, "wpmmcc-dev-mcp");
+        assert_eq!(err.failures[0].step, "inspect_dest");
+        assert_eq!(err.failures[0].dest_path, cfg_fail.mcp_binary_path());
+        assert!(
+            err.failures[0].message.contains("directory"),
+            "msg={}",
+            err.failures[0].message
+        );
+        assert_eq!(fs::read(&sentinel).unwrap(), b"important");
+        assert_eq!(err.outcome.staged.len(), 1);
+        assert_eq!(fs::read(cfg_fail.cli_binary_path()).unwrap(), b"cli-payload-bytes");
+
+        // Case B: Missing source_dir returns read_source_dir failure
+        let missing_err = cfg_noop
+            .stage_binaries_from_dir(&root.join("does-not-exist"))
+            .unwrap_err();
+        assert_eq!(missing_err.failures[0].step, "read_source_dir");
+
+        // Case C: Empty readable source_dir returns Ok with not_bundled
+        let noop_ok = cfg_noop.stage_binaries_from_dir(&src_empty).unwrap();
+        assert!(noop_ok.staged.is_empty());
+        assert_eq!(noop_ok.not_bundled.len(), 2);
+
+        // Case D (Unix): Read-only bin_dir returns copy_temp permission failure with path & OS cause
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cfg_ro = ProfileConfig::resolve_with_home(&root.join("home_ro"), Some("m05ro"));
+            fs::create_dir_all(&cfg_ro.bin_dir).unwrap();
+            fs::set_permissions(&cfg_ro.bin_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_err = cfg_ro.stage_binaries_from_dir(&src_both).unwrap_err();
+            let _ = fs::set_permissions(&cfg_ro.bin_dir, fs::Permissions::from_mode(0o755));
+            assert!(!ro_err.failures.is_empty());
+            assert_eq!(ro_err.failures[0].step, "copy_temp");
+            assert!(
+                ro_err.failures[0].message.contains("Permission denied")
+                    || ro_err.failures[0].message.to_lowercase().contains("permission"),
+                "ro msg={}",
+                ro_err.failures[0].message
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

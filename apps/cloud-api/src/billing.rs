@@ -58,7 +58,11 @@ pub struct RelayUsageItem {
     pub event_id: String,
     pub user_id: String,
     pub shared_project_id: String,
+    #[serde(default)]
+    pub reservation_id: Option<String>,
     pub bytes: i64,
+    #[serde(default)]
+    pub finalize: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1588,141 +1592,174 @@ pub async fn ingest_relay_usage(
             .collect();
 
         let mut conn = state.db.conn.lock().expect("db lock");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         for rep in payload.reports {
-            if rep.bytes <= 0 {
+            if rep.bytes < 0 || (rep.bytes == 0 && !rep.finalize) {
                 continue;
             }
+            let rsv_opt = rep
+                .reservation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let inserted = tx.execute(
-                "INSERT OR IGNORE INTO relay_usage_events (event_id, user_id, shared_project_id, bytes, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![rep.event_id, rep.user_id, rep.shared_project_id, rep.bytes, now_str],
+                "INSERT OR IGNORE INTO relay_usage_events (event_id, user_id, shared_project_id, reservation_id, bytes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![rep.event_id, rep.user_id, rep.shared_project_id, rsv_opt, rep.bytes, now_str],
             )?;
             if inserted == 0 {
                 duplicates = duplicates.saturating_add(1);
                 continue;
             }
 
-            let quota: Option<(i64, i64)> = tx
-                .query_row(
-                    "SELECT included_remaining_bytes, topup_remaining_bytes FROM relay_quotas WHERE user_id = ?1",
-                    params![rep.user_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let (inc, top) = quota.unwrap_or((0, 0));
+            if rep.bytes > 0 {
+                let quota: Option<(i64, i64)> = tx
+                    .query_row(
+                        "SELECT included_remaining_bytes, topup_remaining_bytes FROM relay_quotas WHERE user_id = ?1",
+                        params![rep.user_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let (inc, top) = quota.unwrap_or((0, 0));
 
-            // 1. Deduct from included quota first (FIFO across active membership_grants when present).
-            let has_grant_ledger: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM membership_grants WHERE user_id = ?1",
-                params![rep.user_id],
-                |r| r.get(0),
-            )?;
-            let (from_inc, new_inc) = if has_grant_ledger > 0 {
-                let mut g_stmt = tx.prepare(
-                    "SELECT grant_id, included_remaining_bytes
-                     FROM membership_grants
-                     WHERE user_id = ?1 AND status = 'active' AND included_remaining_bytes > 0
-                     ORDER BY granted_at ASC, grant_id ASC",
-                )?;
-                let grants = g_stmt
-                    .query_map(params![rep.user_id], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                drop(g_stmt);
-
-                let mut rem = rep.bytes;
-                let mut deducted = 0i64;
-                for (grant_id, g_rem) in grants {
-                    if rem <= 0 {
-                        break;
-                    }
-                    let take = rem.min(g_rem);
-                    tx.execute(
-                        "UPDATE membership_grants
-                         SET included_remaining_bytes = included_remaining_bytes - ?2
-                         WHERE grant_id = ?1",
-                        params![grant_id, take],
-                    )?;
-                    rem -= take;
-                    deducted += take;
-                }
-                let updated_inc: i64 = tx.query_row(
-                    "SELECT COALESCE(SUM(included_remaining_bytes), 0)
-                     FROM membership_grants
-                     WHERE user_id = ?1 AND status = 'active'",
+                // 1. Deduct from included quota first (FIFO across active membership_grants when present).
+                let has_grant_ledger: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM membership_grants WHERE user_id = ?1",
                     params![rep.user_id],
                     |r| r.get(0),
                 )?;
-                (deducted, updated_inc)
-            } else {
-                let take = rep.bytes.min(inc);
-                (take, inc.saturating_sub(take))
-            };
-
-            // 2. Overflow deducts FIFO across active quota_topup_batches (ordered by created_at ASC, batch_id ASC).
-            let overflow = rep.bytes.saturating_sub(from_inc);
-            let has_topup_batches: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM quota_topup_batches WHERE user_id = ?1",
-                params![rep.user_id],
-                |r| r.get(0),
-            )?;
-            let new_top = if has_topup_batches > 0 {
-                if overflow > 0 {
-                    let mut b_stmt = tx.prepare(
-                        "SELECT batch_id, remaining_bytes
-                         FROM quota_topup_batches
-                         WHERE user_id = ?1 AND status = 'active' AND remaining_bytes > 0
-                         ORDER BY created_at ASC, batch_id ASC",
+                let (from_inc, new_inc) = if has_grant_ledger > 0 {
+                    let mut g_stmt = tx.prepare(
+                        "SELECT grant_id, included_remaining_bytes
+                         FROM membership_grants
+                         WHERE user_id = ?1 AND status = 'active' AND included_remaining_bytes > 0
+                         ORDER BY granted_at ASC, grant_id ASC",
                     )?;
-                    let batches = b_stmt
+                    let grants = g_stmt
                         .query_map(params![rep.user_id], |r| {
                             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
                         })?
                         .collect::<Result<Vec<_>, _>>()?;
-                    drop(b_stmt);
+                    drop(g_stmt);
 
-                    let mut rem = overflow;
-                    for (batch_id, b_rem) in batches {
+                    let mut rem = rep.bytes;
+                    let mut deducted = 0i64;
+                    for (grant_id, g_rem) in grants {
                         if rem <= 0 {
                             break;
                         }
-                        let take = rem.min(b_rem);
+                        let take = rem.min(g_rem);
                         tx.execute(
-                            "UPDATE quota_topup_batches
-                             SET remaining_bytes = remaining_bytes - ?2,
-                                 consumed_bytes = consumed_bytes + ?2
-                             WHERE batch_id = ?1",
-                            params![batch_id, take],
+                            "UPDATE membership_grants
+                             SET included_remaining_bytes = included_remaining_bytes - ?2
+                             WHERE grant_id = ?1",
+                            params![grant_id, take],
                         )?;
                         rem -= take;
+                        deducted += take;
                     }
-                }
-                tx.query_row(
-                    "SELECT COALESCE(SUM(remaining_bytes), 0)
-                     FROM quota_topup_batches
-                     WHERE user_id = ?1 AND status = 'active'",
+                    let updated_inc: i64 = tx.query_row(
+                        "SELECT COALESCE(SUM(included_remaining_bytes), 0)
+                         FROM membership_grants
+                         WHERE user_id = ?1 AND status = 'active'",
+                        params![rep.user_id],
+                        |r| r.get(0),
+                    )?;
+                    (deducted, updated_inc)
+                } else {
+                    let take = rep.bytes.min(inc);
+                    (take, inc.saturating_sub(take))
+                };
+
+                // 2. Overflow deducts FIFO across active quota_topup_batches (ordered by created_at ASC, batch_id ASC).
+                let overflow = rep.bytes.saturating_sub(from_inc);
+                let has_topup_batches: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM quota_topup_batches WHERE user_id = ?1",
                     params![rep.user_id],
                     |r| r.get(0),
-                )?
-            } else {
-                let from_top = overflow.min(top);
-                top.saturating_sub(from_top)
-            };
+                )?;
+                let new_top = if has_topup_batches > 0 {
+                    if overflow > 0 {
+                        let mut b_stmt = tx.prepare(
+                            "SELECT batch_id, remaining_bytes
+                             FROM quota_topup_batches
+                             WHERE user_id = ?1 AND status = 'active' AND remaining_bytes > 0
+                             ORDER BY created_at ASC, batch_id ASC",
+                        )?;
+                        let batches = b_stmt
+                            .query_map(params![rep.user_id], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                            })?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        drop(b_stmt);
 
-            tx.execute(
-                "INSERT INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at)
-                 VALUES (?1, 0, 0, ?2, ?3)
-                 ON CONFLICT(user_id) DO UPDATE SET
-                   included_remaining_bytes = ?4,
-                   topup_remaining_bytes = ?5,
-                   total_used_bytes = total_used_bytes + ?2,
-                   updated_at = ?3",
-                params![rep.user_id, rep.bytes, now_str, new_inc, new_top],
-            )?;
-            applied = applied.saturating_add(1);
+                        let mut rem = overflow;
+                        for (batch_id, b_rem) in batches {
+                            if rem <= 0 {
+                                break;
+                            }
+                            let take = rem.min(b_rem);
+                            tx.execute(
+                                "UPDATE quota_topup_batches
+                                 SET remaining_bytes = remaining_bytes - ?2,
+                                     consumed_bytes = consumed_bytes + ?2
+                                 WHERE batch_id = ?1",
+                                params![batch_id, take],
+                            )?;
+                            rem -= take;
+                        }
+                    }
+                    tx.query_row(
+                        "SELECT COALESCE(SUM(remaining_bytes), 0)
+                         FROM quota_topup_batches
+                         WHERE user_id = ?1 AND status = 'active'",
+                        params![rep.user_id],
+                        |r| r.get(0),
+                    )?
+                } else {
+                    let from_top = overflow.min(top);
+                    top.saturating_sub(from_top)
+                };
+
+                tx.execute(
+                    "INSERT INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at)
+                     VALUES (?1, 0, 0, ?2, ?3)
+                     ON CONFLICT(user_id) DO UPDATE SET
+                       included_remaining_bytes = ?4,
+                       topup_remaining_bytes = ?5,
+                       total_used_bytes = total_used_bytes + ?2,
+                       updated_at = ?3",
+                    params![rep.user_id, rep.bytes, now_str, new_inc, new_top],
+                )?;
+            }
+
+            let mut reservation_updated = false;
+            if let Some(rsv_id) = rsv_opt {
+                let updated = tx.execute(
+                    "UPDATE relay_quota_reservations
+                     SET consumed_bytes = MIN(reserved_bytes, consumed_bytes + ?2),
+                         status = CASE
+                             WHEN ?3 = 1 AND status = 'active' THEN 'settled'
+                             WHEN status = 'active' AND consumed_bytes + ?2 >= reserved_bytes THEN 'settled'
+                             ELSE status
+                         END,
+                         updated_at = ?4
+                     WHERE reservation_id = ?1 AND user_id = ?5",
+                    params![
+                        rsv_id,
+                        rep.bytes,
+                        if rep.finalize { 1i64 } else { 0i64 },
+                        now_str,
+                        rep.user_id
+                    ],
+                )?;
+                reservation_updated = updated > 0;
+            }
+
+            if rep.bytes > 0 || reservation_updated {
+                applied = applied.saturating_add(1);
+            }
         }
 
         let mut balances = BTreeMap::new();

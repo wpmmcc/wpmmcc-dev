@@ -368,11 +368,15 @@ mod tests {
         });
 
         let ticket = transport::RelayTicket {
+            version: transport::RELAY_TICKET_VERSION_V2,
             ticket_id: "tkt_fallback_001".to_string(),
+            reservation_id: "rsv_fallback_001".to_string(),
+            relay_id: "relay-default".to_string(),
             user_id: "usr_tester".to_string(),
             shared_project_id: "shr_smart_route".to_string(),
             node_id: sender.node_id.clone(),
             max_bps: 10_000_000,
+            reserved_bytes: 1_073_741_824,
             remaining_bytes: 1_073_741_824,
             issued_used_bytes: 0,
             expires_at: chrono::Utc::now().timestamp() + 300,
@@ -537,10 +541,36 @@ mod tests {
 
     #[tokio::test]
     async fn iss04_direct_sync_listener_pushes_and_pulls_e2ee_bundle_without_relay() {
-        let listener = transport::DirectSyncListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        use std::sync::Arc;
+
         let sender = identity::DeviceIdentity::generate_ephemeral().unwrap();
+        let requester = identity::DeviceIdentity::generate_ephemeral().unwrap();
+        let req_node = requester.node_id.clone();
+        let req_pub = requester.public_key_b64.clone();
+        let verifier: transport::DirectPullMemberVerifier = Arc::new(move |proj, node, _epoch| {
+            let req_node = req_node.clone();
+            let req_pub = req_pub.clone();
+            Box::pin(async move {
+                if proj == "shr_direct" && node == req_node {
+                    Ok(transport::VerifiedPullMember {
+                        public_key_b64: req_pub,
+                        current_key_epoch: 1,
+                    })
+                } else {
+                    Err(transport::DirectPullVerifyError::NotMember(
+                        "not a member".into(),
+                    ))
+                }
+            })
+        });
+
+        let listener = transport::DirectSyncListener::bind_with_auth(
+            "127.0.0.1:0",
+            None,
+            Some(verifier),
+        )
+        .await
+        .unwrap();
         let key = e2ee::generate_project_e2ee_key().unwrap();
         let plain = b"opaque-tar-zst-direct-transfer-bytes";
         let wire = e2ee::seal_e2ee_bundle(plain, &key, &sender, "shr_direct", "xfer_d1").unwrap();
@@ -556,9 +586,22 @@ mod tests {
         assert_eq!(inbox[0].transfer_id, "xfer_d1");
         assert_eq!(inbox[0].sender_node_id, sender.node_id);
 
-        let pulled = transport::direct_pull_bundle(&listener.addr, "shr_direct", "xfer_d1")
+        // Legacy unauthenticated PULL MUST be rejected with ERR AUTH_REQUIRED
+        let legacy_err = transport::direct_pull_bundle(&listener.addr, "shr_direct", "xfer_d1")
             .await
-            .unwrap();
+            .unwrap_err()
+            .to_string();
+        assert!(legacy_err.contains("AUTH_REQUIRED"), "got: {legacy_err}");
+
+        let pulled = transport::direct_pull_bundle_v2(
+            &listener.addr,
+            "shr_direct",
+            "xfer_d1",
+            &requester,
+            1,
+        )
+        .await
+        .unwrap();
         let opened = e2ee::open_e2ee_bundle(&pulled, &key, "shr_direct").unwrap();
         assert_eq!(opened.plaintext, plain);
     }
@@ -722,6 +765,288 @@ mod tests {
             );
         } else {
             assert_eq!(addrs, vec!["127.0.0.1:45123".to_string()]);
+        }
+    }
+
+    async fn send_raw_pull_line(addr: &str, line: &str) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut reader = BufReader::new(stream);
+        reader.get_mut().write_all(line.as_bytes()).await.unwrap();
+        reader.get_mut().flush().await.unwrap();
+        let mut reply = String::new();
+        reader.read_line(&mut reply).await.unwrap();
+        reply.trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn m03_direct_sync_listener_enforces_pull_v2_auth_and_rejects_legacy_pull() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let sender = identity::DeviceIdentity::generate_ephemeral().unwrap();
+        let active_member = identity::DeviceIdentity::generate_ephemeral().unwrap();
+        let non_member = identity::DeviceIdentity::generate_ephemeral().unwrap();
+        let key = e2ee::generate_project_e2ee_key().unwrap();
+        let plain = b"sensitive-direct-sync-payload-m03";
+        let wire = e2ee::seal_e2ee_bundle(plain, &key, &sender, "shr_m03", "xfer_m03").unwrap();
+
+        // 1. Listener without member_verifier MUST fail closed on both legacy PULL and PULL_V2.
+        let listener_no_auth = transport::DirectSyncListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        listener_no_auth
+            .stage_outgoing("shr_m03", "xfer_m03", wire.clone(), 1, None)
+            .await;
+        let legacy_err =
+            transport::direct_pull_bundle(&listener_no_auth.addr, "shr_m03", "xfer_m03")
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(legacy_err.contains("AUTH_REQUIRED"), "got: {legacy_err}");
+        let no_auth_v2 = transport::direct_pull_bundle_v2(
+            &listener_no_auth.addr,
+            "shr_m03",
+            "xfer_m03",
+            &active_member,
+            1,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(no_auth_v2.contains("AUTH_REQUIRED"), "got: {no_auth_v2}");
+
+        // 2. Listener with member_verifier enforcing active member + key_epoch + skew + replay + sig.
+        let server_epoch = Arc::new(AtomicU64::new(2));
+        let verifier_down = Arc::new(AtomicBool::new(false));
+        let spoof_wrong_pubkey = Arc::new(AtomicBool::new(false));
+        let member_node = active_member.node_id.clone();
+        let member_pub = active_member.public_key_b64.clone();
+        let other_pub = non_member.public_key_b64.clone();
+
+        let epoch_ref = server_epoch.clone();
+        let down_ref = verifier_down.clone();
+        let spoof_ref = spoof_wrong_pubkey.clone();
+        let verifier: transport::DirectPullMemberVerifier = Arc::new(move |proj, node, _epoch| {
+            let member_node = member_node.clone();
+            let member_pub = member_pub.clone();
+            let other_pub = other_pub.clone();
+            let epoch_ref = epoch_ref.clone();
+            let down_ref = down_ref.clone();
+            let spoof_ref = spoof_ref.clone();
+            Box::pin(async move {
+                if down_ref.load(Ordering::SeqCst) {
+                    return Err(transport::DirectPullVerifyError::Unavailable(
+                        "cloud unreachable and cache expired".into(),
+                    ));
+                }
+                if proj == "shr_m03" && node == member_node {
+                    let pk = if spoof_ref.load(Ordering::SeqCst) {
+                        other_pub
+                    } else {
+                        member_pub
+                    };
+                    Ok(transport::VerifiedPullMember {
+                        public_key_b64: pk,
+                        current_key_epoch: epoch_ref.load(Ordering::SeqCst),
+                    })
+                } else {
+                    Err(transport::DirectPullVerifyError::NotMember(
+                        "not an active project member".into(),
+                    ))
+                }
+            })
+        });
+
+        let listener =
+            transport::DirectSyncListener::bind_with_auth("127.0.0.1:0", None, Some(verifier))
+                .await
+                .unwrap();
+        listener
+            .stage_outgoing("shr_m03", "xfer_m03", wire.clone(), 1, None)
+            .await;
+
+        // 2a) Legacy PULL -> ERR AUTH_REQUIRED
+        let r_legacy = send_raw_pull_line(&listener.addr, "PULL shr_m03 xfer_m03\n").await;
+        assert_eq!(r_legacy, "ERR AUTH_REQUIRED");
+
+        // 2b) Non-member / removed member -> ERR NOT_MEMBER
+        let err_non = transport::direct_pull_bundle_v2(
+            &listener.addr,
+            "shr_m03",
+            "xfer_m03",
+            &non_member,
+            2,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_non.contains("NOT_MEMBER"), "got: {err_non}");
+
+        // 2c) Verifier unavailable -> ERR AUTH_UNAVAILABLE
+        verifier_down.store(true, Ordering::SeqCst);
+        let err_unavail = transport::direct_pull_bundle_v2(
+            &listener.addr,
+            "shr_m03",
+            "xfer_m03",
+            &active_member,
+            2,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_unavail.contains("AUTH_UNAVAILABLE"), "got: {err_unavail}");
+        verifier_down.store(false, Ordering::SeqCst);
+
+        // 2d) Stale key_epoch -> ERR STALE_EPOCH
+        let err_epoch = transport::direct_pull_bundle_v2(
+            &listener.addr,
+            "shr_m03",
+            "xfer_m03",
+            &active_member,
+            1,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_epoch.contains("STALE_EPOCH"), "got: {err_epoch}");
+
+        // 2e) Mismatched node_id/pubkey -> ERR AUTH_FAILED
+        spoof_wrong_pubkey.store(true, Ordering::SeqCst);
+        let err_mismatch = transport::direct_pull_bundle_v2(
+            &listener.addr,
+            "shr_m03",
+            "xfer_m03",
+            &active_member,
+            2,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err_mismatch.contains("AUTH_FAILED"), "got: {err_mismatch}");
+        spoof_wrong_pubkey.store(false, Ordering::SeqCst);
+
+        // 2f) Timestamp skew (+/- 61s) -> ERR TIMESTAMP_EXPIRED
+        let now = chrono::Utc::now().timestamp();
+        for skewed_ts in [now - 61, now + 61] {
+            let nonce = Uuid::new_v4().simple().to_string();
+            let msg = transport::direct_pull_signing_message(
+                "shr_m03",
+                "xfer_m03",
+                &active_member.node_id,
+                2,
+                skewed_ts,
+                &nonce,
+            );
+            let sig = B64.encode(active_member.sign(msg.as_bytes()));
+            let line = format!(
+                "PULL_V2 shr_m03 xfer_m03 {} 2 {skewed_ts} {nonce} {sig}\n",
+                active_member.node_id
+            );
+            assert_eq!(
+                send_raw_pull_line(&listener.addr, &line).await,
+                "ERR TIMESTAMP_EXPIRED"
+            );
+        }
+
+        // 2g) Tampered signature with fresh nonce MUST fail AUTH_FAILED and MUST NOT pollute nonce cache!
+        let fixed_nonce = Uuid::new_v4().simple().to_string();
+        let valid_msg = transport::direct_pull_signing_message(
+            "shr_m03",
+            "xfer_m03",
+            &active_member.node_id,
+            2,
+            now,
+            &fixed_nonce,
+        );
+        let bad_sig = B64.encode(non_member.sign(valid_msg.as_bytes()));
+        let tampered_line = format!(
+            "PULL_V2 shr_m03 xfer_m03 {} 2 {now} {fixed_nonce} {bad_sig}\n",
+            active_member.node_id
+        );
+        assert_eq!(
+            send_raw_pull_line(&listener.addr, &tampered_line).await,
+            "ERR AUTH_FAILED"
+        );
+
+        // 2h) Valid request with that SAME nonce succeeds once, and exact raw replay fails REPLAY_DETECTED!
+        let valid_sig = B64.encode(active_member.sign(valid_msg.as_bytes()));
+        let valid_line = format!(
+            "PULL_V2 shr_m03 xfer_m03 {} 2 {now} {fixed_nonce} {valid_sig}\n",
+            active_member.node_id
+        );
+        let first_reply = send_raw_pull_line(&listener.addr, &valid_line).await;
+        assert!(
+            first_reply.starts_with(&format!("OK {}", wire.len())),
+            "valid PULL_V2 with unpolluted nonce should succeed, got: {first_reply}"
+        );
+        let replay_reply = send_raw_pull_line(&listener.addr, &valid_line).await;
+        assert_eq!(replay_reply, "ERR REPLAY_DETECTED");
+
+        // 2i) High-level direct_pull_bundle_v2 succeeds and E2EE decrypts plaintext cleanly!
+        let pulled = transport::direct_pull_bundle_v2(
+            &listener.addr,
+            "shr_m03",
+            "xfer_m03",
+            &active_member,
+            2,
+        )
+        .await
+        .unwrap();
+        let opened = e2ee::open_e2ee_bundle(&pulled, &key, "shr_m03").unwrap();
+        assert_eq!(opened.plaintext, plain);
+    }
+
+    #[tokio::test]
+    async fn m03_direct_pull_v2_rejects_extreme_i64_timestamps_without_overflow() {
+        use std::sync::Arc;
+
+        let member = identity::DeviceIdentity::generate_ephemeral().unwrap();
+        let member_node = member.node_id.clone();
+        let member_pub = member.public_key_b64.clone();
+        let verifier: transport::DirectPullMemberVerifier = Arc::new(move |proj, node, _epoch| {
+            let member_node = member_node.clone();
+            let member_pub = member_pub.clone();
+            Box::pin(async move {
+                if proj == "shr_m03_ts" && node == member_node {
+                    Ok(transport::VerifiedPullMember {
+                        public_key_b64: member_pub,
+                        current_key_epoch: 1,
+                    })
+                } else {
+                    Err(transport::DirectPullVerifyError::NotMember(
+                        "not member".into(),
+                    ))
+                }
+            })
+        });
+
+        let listener =
+            transport::DirectSyncListener::bind_with_auth("127.0.0.1:0", None, Some(verifier))
+                .await
+                .unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        for extreme_ts in [i64::MIN, i64::MAX, now ^ (1i64 << 63)] {
+            let nonce = Uuid::new_v4().simple().to_string();
+            let msg = transport::direct_pull_signing_message(
+                "shr_m03_ts",
+                "xfer_m03_ts",
+                &member.node_id,
+                1,
+                extreme_ts,
+                &nonce,
+            );
+            let sig = B64.encode(member.sign(msg.as_bytes()));
+            let line = format!(
+                "PULL_V2 shr_m03_ts xfer_m03_ts {} 1 {extreme_ts} {nonce} {sig}\n",
+                member.node_id
+            );
+            let reply = send_raw_pull_line(&listener.addr, &line).await;
+            assert_eq!(
+                reply, "ERR TIMESTAMP_EXPIRED",
+                "extreme ts={extreme_ts} must cleanly return ERR TIMESTAMP_EXPIRED without overflow/panic"
+            );
         }
     }
 }
