@@ -134,6 +134,37 @@ function permissionBadgeClass(level: string): string {
   return "bg-slate-100 text-slate-700 border-slate-200";
 }
 
+function isStaleRevisionError(err?: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  const msg = err.message ?? "";
+  return (
+    err.code === "INVALID_PARAMS" &&
+    (msg.includes("已在后台更新") ||
+      msg.includes("expected_revision") ||
+      msg.includes("当前版本"))
+  );
+}
+
+function formatElapsedDuration(
+  createdAt?: string | null,
+  updatedAt?: string | null
+): string | null {
+  if (!createdAt || !updatedAt) return null;
+  const startMs = Date.parse(createdAt);
+  const endMs = Date.parse(updatedAt);
+  if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) {
+    return null;
+  }
+  const diffSec = Math.round((endMs - startMs) / 1000);
+  if (diffSec < 60) return `${diffSec}秒`;
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  if (mins < 60) return secs > 0 ? `${mins}分${secs}秒` : `${mins}分钟`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}小时${remMins}分` : `${hours}小时`;
+}
+
 export default function BoardTab({ projectDir, refreshToken }: Props) {
   const reqSeqRef = useRef(0);
   const auditSeqRef = useRef(0);
@@ -260,22 +291,33 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
   };
 
   const handleToggleChecklistStep = async (
-    cardId: string,
+    card: BoardCardDto,
     step: number,
     nextPassed: boolean
   ) => {
     const targetDir = projectDir;
-    const key = `${cardId}:${step}`;
+    const key = `${card.card_id}:${step}`;
     setTogglingKey(key);
     setBoardError(null);
     try {
       const res = await dispatch(targetDir, {
         command: "board_checklist_toggle",
-        params: { card_id: cardId, step, passed: nextPassed },
+        params: {
+          card_id: card.card_id,
+          step,
+          passed: nextPassed,
+          expected_revision: typeof card.revision === "number" ? card.revision : null,
+        },
       });
       if (activeProjectRef.current !== targetDir) return;
       if (!res.ok) {
-        setBoardError(res.error?.message ?? `更新验收步骤 #${step} 失败`);
+        if (isStaleRevisionError(res.error)) {
+          setBoardError(
+            `任务卡片「${card.title}」已在后台更新，已为您刷新最新内容，请核对后再重新勾选。（${res.error?.message ?? ""}）`
+          );
+        } else {
+          setBoardError(res.error?.message ?? `更新验收步骤 #${step} 失败`);
+        }
       }
       await loadCards(targetDir);
     } finally {
@@ -304,11 +346,24 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
     try {
       const res = await dispatch(targetDir, {
         command: "board_complete",
-        params: { card_id: card.card_id, force },
+        params: {
+          card_id: card.card_id,
+          force,
+          expected_revision: typeof card.revision === "number" ? card.revision : null,
+        },
       });
       if (activeProjectRef.current !== targetDir) return;
       if (!res.ok) {
-        setBoardError(res.error?.message ?? "验收通过操作失败");
+        if (isStaleRevisionError(res.error)) {
+          setPendingCompleteCard(null);
+          setPendingCompleteForce(false);
+          setForceCompleteChecked(false);
+          setBoardError(
+            `任务卡片「${card.title}」在您确认期间已在后台更新，已关闭确认框并自动刷新最新卡片内容，请核对无误后再重新确认。（${res.error?.message ?? ""}）`
+          );
+        } else {
+          setBoardError(res.error?.message ?? "验收通过操作失败");
+        }
       } else if (res.advisory_warnings.length > 0) {
         setAdvisory(res.advisory_warnings.map((w) => w.message).join("；"));
       }
@@ -455,6 +510,8 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                   const unpassedCount = checklist.length - passedCount;
                   const hasUnpassed = unpassedCount > 0;
                   const revisionNum = typeof card.revision === "number" && card.revision > 0 ? card.revision : 1;
+                  const elapsedLabel = formatElapsedDuration(card.created_at, card.updated_at);
+                  const changedFiles = Array.isArray(card.changed_files) ? card.changed_files : [];
                   return (
                     <div
                       key={card.card_id}
@@ -485,7 +542,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                         )}
                       </div>
                       <div className="mt-1 font-medium text-slate-800">{card.title}</div>
-                      {(card.claimed_by || card.updated_by) && (
+                      {(card.claimed_by || card.updated_by || elapsedLabel) && (
                         <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px]">
                           {card.claimed_by && (
                             <span className="rounded bg-sky-100 px-1.5 py-0.5 font-medium text-sky-800">
@@ -497,9 +554,45 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                               更新: {card.updated_by}
                             </span>
                           )}
+                          {elapsedLabel && (
+                            <span
+                              title={`创建于 ${card.created_at} · 最近更新 ${card.updated_at}`}
+                              className="rounded bg-white px-1.5 py-0.5 font-mono text-slate-500"
+                            >
+                              耗时 {elapsedLabel}
+                            </span>
+                          )}
                         </div>
                       )}
                       {card.note && <p className="mt-1 text-[11px] text-slate-500">{card.note}</p>}
+
+                      {changedFiles.length > 0 && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px]">
+                          <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-medium text-indigo-800">
+                            改动 {changedFiles.length} 个文件
+                          </span>
+                          {changedFiles.slice(0, 3).map((fp) => {
+                            const shortName = fp.split(/[\\/]/).pop() || fp;
+                            return (
+                              <span
+                                key={fp}
+                                title={fp}
+                                className="max-w-[140px] truncate rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[9px] text-slate-600"
+                              >
+                                {shortName}
+                              </span>
+                            );
+                          })}
+                          {changedFiles.length > 3 && (
+                            <span
+                              title={changedFiles.join("\n")}
+                              className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-[9px] text-slate-600"
+                            >
+                              +{changedFiles.length - 3}
+                            </span>
+                          )}
+                        </div>
+                      )}
 
                       {checklist.length > 0 && (
                         <div className="mt-2 space-y-1.5 rounded-lg border border-slate-200/80 bg-white p-2">
@@ -520,7 +613,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                                   disabled={busy}
                                   onChange={() =>
                                     void handleToggleChecklistStep(
-                                      card.card_id,
+                                      card,
                                       item.step,
                                       !item.passed
                                     )
@@ -556,7 +649,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                                 onClick={() => handleRequestComplete(card, true)}
                                 className="flex w-full items-center justify-center gap-1 rounded-md border border-amber-300 bg-amber-500 px-2 py-1 text-[11px] font-medium text-white hover:bg-amber-600"
                               >
-                                <AlertTriangle className="h-3 w-3" /> 强制验收通过 (L3)
+                                <AlertTriangle className="h-3 w-3" /> 强制验收通过（需人工确认）
                               </button>
                             </>
                           ) : (
@@ -565,7 +658,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                               onClick={() => handleRequestComplete(card, false)}
                               className="flex w-full items-center justify-center gap-1 rounded-md bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
                             >
-                              <CheckCircle2 className="h-3 w-3" /> 验收通过 (L3)
+                              <CheckCircle2 className="h-3 w-3" /> 验收通过（需人工确认）
                             </button>
                           )}
                         </div>
@@ -583,7 +676,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                             onClick={() => handleRequestComplete(card, true)}
                             className="flex w-full items-center justify-center gap-1 rounded-md border border-amber-300 bg-white px-2 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-50"
                           >
-                            <AlertTriangle className="h-3 w-3" /> 强制验收通过 (L3)
+                            <AlertTriangle className="h-3 w-3" /> 强制验收通过（需人工确认）
                           </button>
                         </div>
                       )}
@@ -600,7 +693,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 text-xs">
         <div className="flex items-center gap-2 font-semibold text-slate-800">
           <CloudCog className="h-4 w-4 text-indigo-600" />
-          外部任务与 Issue 双向同步（GitHub / Gitee / Forgejo / Plane · L3 人类确认）
+          外部任务与 Issue 双向同步（GitHub / Gitee / Forgejo / Plane · 需人工确认）
         </div>
         <div className="grid grid-cols-1 gap-2 md:grid-cols-5">
           <select
@@ -671,7 +764,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 font-semibold text-slate-800">
             <GitBranch className="h-4 w-4 text-emerald-600" />
-            多 Agent 并行隔离 Git Worktree（`.wpmmcc-dev/worktrees/` · L3 人类确认）
+            多 Agent 并行隔离 Git Worktree（.wpmmcc-dev/worktrees/ · 需人工确认）
           </div>
           <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600">
             活动工作树：{worktrees.length}
@@ -694,7 +787,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
             onClick={() => void handleCreateWorktree()}
             className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700"
           >
-            创建隔离工作树 (L3)
+            创建隔离工作树（需人工确认）
           </button>
         </div>
         {wtNotice && <div className="text-slate-700">{wtNotice}</div>}
@@ -772,7 +865,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
               <p className="text-[11px] text-slate-500">
                 {auditLoading
                   ? "正在加载本地操作审计记录..."
-                  : "暂无本地操作审计记录；执行看板操作、AI 工具调用或 L1–L3 命令后将自动记录在此。"}
+                  : "暂无本地操作审计记录；执行看板操作、AI 工具调用或控制面命令后将自动记录在此。"}
               </p>
             ) : (
               <div className="max-h-72 overflow-auto rounded-xl border border-slate-100">
@@ -784,6 +877,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                       <th className="px-2.5 py-1.5 font-medium">操作行为</th>
                       <th className="px-2.5 py-1.5 font-medium">安全等级</th>
                       <th className="px-2.5 py-1.5 font-medium">结果</th>
+                      <th className="px-2.5 py-1.5 font-medium">耗时</th>
                       <th className="px-2.5 py-1.5 font-medium">白话摘要</th>
                     </tr>
                   </thead>
@@ -825,6 +919,9 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                             </span>
                           )}
                         </td>
+                        <td className="whitespace-nowrap px-2.5 py-1.5 font-mono text-[10px] text-slate-500">
+                          {typeof entry.duration_ms === "number" ? `${entry.duration_ms}ms` : "-"}
+                        </td>
                         <td className="max-w-sm px-2.5 py-1.5 text-slate-700">
                           <div className="leading-snug">{formatAuditHumanSummary(entry)}</div>
                           {entry.detail_summary && (
@@ -852,8 +949,8 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
         open={pendingCompleteCard !== null}
         title={
           pendingCompleteForce
-            ? "强制验收通过并完成任务卡片 (L3)"
-            : "确认验收通过并完成任务卡片 (L3)"
+            ? "强制验收通过并完成任务卡片"
+            : "确认验收通过并完成任务卡片"
         }
         description={
           pendingCompleteCard
@@ -866,18 +963,18 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                     COLUMNS.find((c) => c.key === pendingCompleteCard.column)?.label ?? pendingCompleteCard.column
                   }」列，验收步骤已通过 ${pendingPassed}/${pendingChecklist.length} 项（仍有 ${pendingUnpassed} 项未勾选）。${notePart}如您已通过其他方式确认功能满足要求，可在下方勾选确认后以项目负责人身份强制验收通过。`;
                 }
-                return `确认将任务「${pendingCompleteCard.title}」移入「已完成」列？${notePart}验收步骤已通过 ${pendingPassed}/${pendingChecklist.length} 项（L3 人类独占验收）。`;
+                return `确认将任务「${pendingCompleteCard.title}」移入「已完成」列？${notePart}验收步骤已通过 ${pendingPassed}/${pendingChecklist.length} 项（需由你最终确认）。`;
               })()
             : ""
         }
         targetSummary={
           pendingCompleteCard
-            ? `${pendingCompleteCard.card_id} · ${pendingCompleteCard.title} | 验收通过 ${pendingPassed}/${pendingChecklist.length}${
+            ? `${pendingCompleteCard.card_id} (rev #${pendingCompleteCard.revision ?? 1}) · ${pendingCompleteCard.title} | 验收通过 ${pendingPassed}/${pendingChecklist.length}${
                 pendingCompleteCard.note ? ` | ${pendingCompleteCard.note}` : ""
               }`
             : undefined
         }
-        confirmLabel={pendingCompleteForce ? "确认强制验收通过 (L3)" : "确认验收通过 (L3)"}
+        confirmLabel={pendingCompleteForce ? "确认执行强制验收通过" : "确认执行验收通过"}
         danger={pendingCompleteForce}
         busy={completeBusy}
         confirmDisabled={pendingCompleteForce && !forceCompleteChecked}

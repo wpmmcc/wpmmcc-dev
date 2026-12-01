@@ -664,7 +664,7 @@ export default function TemplateMarketPanel({
         <div className="max-h-[34rem] space-y-2.5 overflow-y-auto pr-1">
           {filteredTemplates.length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-slate-500">
-              暂无符合条件的云端模板。付费会员可在右侧上传 `.tplpkg` 包一键上架。
+              暂无符合条件的云端模板。付费会员可在右侧上传 .tplpkg 包一键上架。
             </div>
           ) : (
             filteredTemplates.map((tpl) => {
@@ -936,7 +936,7 @@ export default function TemplateMarketPanel({
               <span>发布模板新版本 (Living Upgrade)</span>
             </div>
             <span className="text-[11px] text-slate-500">
-              为名下已发布模板推送迭代 `.tplpkg` 并同步更新最新版本号
+              为名下已发布模板推送迭代 .tplpkg 并同步更新最新版本号
             </span>
           </div>
 

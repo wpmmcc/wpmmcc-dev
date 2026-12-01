@@ -76,15 +76,19 @@ struct McpSpec {
     project_path: Option<String>,
     format: String,
     root_key: String,
+    #[serde(default)]
+    server_key: Option<String>,
     install_mode: String,
 }
 
-fn mcp_server_entry_key(agent_id: &str) -> &'static str {
-    if agent_id == "github-copilot" {
-        "wpmmcc-dev-copilot"
-    } else {
-        "wpmmcc-dev"
-    }
+fn mcp_server_entry_key(entry: &AdapterEntry) -> &str {
+    entry
+        .mcp
+        .server_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("wpmmcc-dev")
 }
 
 fn effective_supported_scopes(entry: &AdapterEntry) -> String {
@@ -198,7 +202,7 @@ pub fn install_adapter_scoped(
         .into_iter()
         .find(|a| a.id == agent_id)
         .ok_or_else(|| format!("未知的 Agent 适配器 `{agent_id}`"))?;
-    let server_key = mcp_server_entry_key(&entry.id);
+    let server_key = mcp_server_entry_key(&entry);
     let rule_path_override = rule_bridge_rel_path_for_entry(&entry);
 
     let is_project = scope.trim().eq_ignore_ascii_case("project");
@@ -244,7 +248,13 @@ pub fn install_adapter_scoped(
         if entry.id == "antigravity" {
             let plugin_root = pdir.join(".agents/plugins/wpmmcc-dev");
             let write_mcp = target_path != plugin_root.join("mcp_config.json");
-            write_antigravity_plugin_bundle(&plugin_root, mcp_bin_path, extra_args, write_mcp)?;
+            write_antigravity_plugin_bundle(
+                &plugin_root,
+                backups_dir,
+                mcp_bin_path,
+                extra_args,
+                write_mcp,
+            )?;
         }
 
         return Ok(inspect_entry_scoped(
@@ -252,6 +262,13 @@ pub fn install_adapter_scoped(
             home_dir,
             Some(pdir),
             mcp_bin_path,
+        ));
+    }
+
+    if entry.mcp.scope.as_deref() == Some("project") {
+        return Err(format!(
+            "适配器 `{}` 仅支持项目级接入 (project)，请先打开项目目录并执行项目级安装",
+            entry.id
         ));
     }
 
@@ -301,7 +318,13 @@ pub fn install_adapter_scoped(
     if entry.id == "antigravity" {
         let plugin_root = home_dir.join(".gemini/config/plugins/wpmmcc-dev");
         let write_mcp = target_path != plugin_root.join("mcp_config.json");
-        write_antigravity_plugin_bundle(&plugin_root, mcp_bin_path, extra_args, write_mcp)?;
+        write_antigravity_plugin_bundle(
+            &plugin_root,
+            backups_dir,
+            mcp_bin_path,
+            extra_args,
+            write_mcp,
+        )?;
     }
 
     Ok(inspect_entry_scoped(
@@ -347,7 +370,7 @@ pub fn uninstall_adapter_scoped(
         .find(|a| a.id == agent_id)
         .cloned()
         .ok_or_else(|| format!("未知的 Agent 适配器 `{agent_id}`"))?;
-    let server_key = mcp_server_entry_key(&entry.id);
+    let server_key = mcp_server_entry_key(&entry);
     let rule_path_override = rule_bridge_rel_path_for_entry(&entry);
 
     let is_project = scope.trim().eq_ignore_ascii_case("project");
@@ -394,7 +417,7 @@ pub fn uninstall_adapter_scoped(
 
         if entry.id == "antigravity" {
             let plugin_root = pdir.join(".agents/plugins/wpmmcc-dev");
-            remove_antigravity_plugin_bundle(&plugin_root);
+            remove_antigravity_plugin_bundle(&plugin_root, backups_dir)?;
         }
 
         return Ok(inspect_entry_scoped(
@@ -402,6 +425,13 @@ pub fn uninstall_adapter_scoped(
             home_dir,
             Some(pdir),
             Path::new("wpmmcc-dev-mcp"),
+        ));
+    }
+
+    if entry.mcp.scope.as_deref() == Some("project") {
+        return Err(format!(
+            "适配器 `{}` 仅支持项目级接入 (project)，请先打开项目目录并执行项目级安装",
+            entry.id
         ));
     }
 
@@ -423,7 +453,9 @@ pub fn uninstall_adapter_scoped(
         atomic_write(&target_path, &updated)?;
     }
 
-    remove_skill_file(&entry, home_dir);
+    if !any_other_global_adapter_shares_skill(&registry, &entry, home_dir) {
+        remove_skill_file(&entry, home_dir);
+    }
     if let Some(pdir) = project_dir
         && !any_other_adapter_shares_rule_bridge(&registry, &entry, home_dir, Some(pdir))
     {
@@ -431,7 +463,7 @@ pub fn uninstall_adapter_scoped(
     }
     if entry.id == "antigravity" {
         let plugin_root = home_dir.join(".gemini/config/plugins/wpmmcc-dev");
-        remove_antigravity_plugin_bundle(&plugin_root);
+        remove_antigravity_plugin_bundle(&plugin_root, backups_dir)?;
     }
 
     Ok(inspect_entry_scoped(
@@ -460,9 +492,33 @@ fn any_other_project_adapter_active(
                 &content,
                 &other.mcp.format,
                 &other.mcp.root_key,
-                mcp_server_entry_key(&other.id),
+                mcp_server_entry_key(other),
             )
         })
+    })
+}
+
+fn any_other_global_adapter_shares_skill(
+    registry: &[AdapterEntry],
+    current: &AdapterEntry,
+    home_dir: &Path,
+) -> bool {
+    let Some(my_skill) = resolve_skills_md_path(current, home_dir) else {
+        return false;
+    };
+    registry.iter().any(|other| {
+        if other.id == current.id {
+            return false;
+        }
+        if resolve_skills_md_path(other, home_dir).as_ref() != Some(&my_skill) {
+            return false;
+        }
+        let other_key = mcp_server_entry_key(other);
+        resolve_global_mcp_path(other, home_dir)
+            .and_then(|p| fs::read_to_string(p).ok())
+            .is_some_and(|c| {
+                has_wpmmcc_entry(&c, &other.mcp.format, &other.mcp.root_key, other_key)
+            })
     })
 }
 
@@ -482,7 +538,7 @@ fn any_other_adapter_shares_rule_bridge(
         if rule_bridge_rel_path_for_entry(other) != Some(my_bridge) {
             return false;
         }
-        let other_key = mcp_server_entry_key(&other.id);
+        let other_key = mcp_server_entry_key(other);
         let project_active = project_dir.is_some_and(|pdir| {
             other.mcp.scope.as_deref() != Some("global_only")
                 && other
@@ -511,7 +567,7 @@ fn inspect_entry_scoped(
     project_dir: Option<&Path>,
     mcp_bin_path: &Path,
 ) -> AgentAdapterStatus {
-    let server_key = mcp_server_entry_key(&entry.id);
+    let server_key = mcp_server_entry_key(entry);
     let supported_scopes = effective_supported_scopes(entry);
     let recommended = is_recommended_adapter(&entry.id);
     let mcp_binary_exists =
@@ -537,13 +593,15 @@ fn inspect_entry_scoped(
         if let Ok(content) = fs::read_to_string(&proj_cfg_path)
             && has_wpmmcc_entry(&content, &entry.mcp.format, &entry.mcp.root_key, server_key)
         {
-            let status = if matches_expected_mcp_command(
-                &content,
-                &entry.mcp.format,
-                &entry.mcp.root_key,
-                server_key,
-                mcp_bin_path,
-            ) {
+            let status = if mcp_binary_exists
+                && matches_expected_mcp_command(
+                    &content,
+                    &entry.mcp.format,
+                    &entry.mcp.root_key,
+                    server_key,
+                    mcp_bin_path,
+                )
+            {
                 "connected_healthy"
             } else {
                 "connected_needs_update"
@@ -607,13 +665,15 @@ fn inspect_entry_scoped(
                     server_key,
                 ) =>
             {
-                if matches_expected_mcp_command(
-                    &content,
-                    &entry.mcp.format,
-                    &entry.mcp.root_key,
-                    server_key,
-                    mcp_bin_path,
-                ) {
+                if mcp_binary_exists
+                    && matches_expected_mcp_command(
+                        &content,
+                        &entry.mcp.format,
+                        &entry.mcp.root_key,
+                        server_key,
+                        mcp_bin_path,
+                    )
+                {
                     "connected_healthy"
                 } else {
                     "connected_needs_update"
@@ -1400,7 +1460,8 @@ fn resolve_global_mcp_path_for_os(
         .mcp
         .global_path
         .as_deref()
-        .or(entry.mcp.project_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(|p| expand_path_vars(p, home_dir))
 }
 
@@ -1687,6 +1748,7 @@ fn render_antigravity_rules_md() -> &'static str {
 
 fn write_antigravity_plugin_bundle(
     plugin_root: &Path,
+    backups_dir: &Path,
     mcp_bin_path: &Path,
     extra_args: &[String],
     write_mcp_config: bool,
@@ -1707,6 +1769,7 @@ fn write_antigravity_plugin_bundle(
 
     if write_mcp_config {
         let mcp_path = plugin_root.join("mcp_config.json");
+        backup_if_exists(&mcp_path, backups_dir, "antigravity")?;
         let existing = fs::read_to_string(&mcp_path).unwrap_or_default();
         let updated = upsert_json_mcp(
             &existing,
@@ -1746,7 +1809,10 @@ fn mcp_config_has_other_user_entries(content: &str, root_key: &str) -> bool {
         .is_some_and(|servers| !servers.is_empty())
 }
 
-fn remove_antigravity_plugin_bundle(plugin_root: &Path) {
+fn remove_antigravity_plugin_bundle(
+    plugin_root: &Path,
+    backups_dir: &Path,
+) -> Result<(), String> {
     let managed_files = [
         plugin_root.join("plugin.json"),
         plugin_root.join("rules/AGENTS.md"),
@@ -1761,6 +1827,7 @@ fn remove_antigravity_plugin_bundle(plugin_root: &Path) {
     let mut keep_mcp_config = false;
     let mcp_path = plugin_root.join("mcp_config.json");
     if mcp_path.is_file() {
+        backup_if_exists(&mcp_path, backups_dir, "antigravity")?;
         match fs::read_to_string(&mcp_path) {
             Ok(existing) => {
                 let cleaned = remove_json_mcp(&existing, "mcpServers", "wpmmcc-dev", false)
@@ -1792,6 +1859,7 @@ fn remove_antigravity_plugin_bundle(plugin_root: &Path) {
             let _ = fs::remove_dir(parent);
         }
     }
+    Ok(())
 }
 
 fn sync_skill_file(entry: &AdapterEntry, home_dir: &Path) -> Result<(), String> {
@@ -1901,11 +1969,19 @@ mod tests {
         p
     }
 
+    fn create_dummy_mcp_bin(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"#!/bin/sh\n").unwrap();
+    }
+
     #[test]
     fn json_surgical_install_and_uninstall_preserves_existing_servers() {
         let home = temp_dir("json");
         let backups = home.join("backups");
         let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+        create_dummy_mcp_bin(&mcp_bin);
         let claude_cfg = home.join(".claude.json");
 
         fs::write(
@@ -1951,6 +2027,7 @@ mod tests {
         let home = temp_dir("toml");
         let backups = home.join("backups");
         let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+        create_dummy_mcp_bin(&mcp_bin);
         let codex_dir = home.join(".codex");
         fs::create_dir_all(&codex_dir).unwrap();
         let codex_cfg = codex_dir.join("config.toml");
@@ -2026,6 +2103,7 @@ mod tests {
         let project = temp_dir("agy-proj-ws");
         let backups = home.join("backups");
         let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+        create_dummy_mcp_bin(&mcp_bin);
         let extra_args = vec!["--profile".to_string(), "beta0".to_string()];
 
         // Pre-populate another MCP server in the project plugin mcp_config.json to verify surgical merge.
@@ -2177,6 +2255,7 @@ mod tests {
         let home = temp_dir("agy-global");
         let backups = home.join("backups");
         let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+        create_dummy_mcp_bin(&mcp_bin);
         let extra_args = vec!["--profile".to_string(), "dogfood".to_string()];
 
         // Pre-existing global Antigravity MCP config
@@ -2301,6 +2380,7 @@ mod tests {
         let home = temp_dir("skills");
         let backups = home.join("backups");
         let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+        create_dummy_mcp_bin(&mcp_bin);
         let desktop_marker = home.join("AppData").join("Local").join("Programs").join("DemoIDE");
         fs::create_dir_all(&desktop_marker).unwrap();
 
@@ -2355,47 +2435,48 @@ mod tests {
         let home = temp_dir("win-paths");
         let backups = home.join("backups");
         let win_bin = Path::new(r"C:\Users\Alice\AppData\Local\wpmmcc-dev\bin\wpmmcc-dev-mcp.exe");
+        let alt_case_bin = Path::new("c:/users/alice/appdata/local/wpmmcc-dev/bin/wpmmcc-dev-mcp.exe");
+        let different_bin = Path::new(r"C:\Users\Alice\AppData\Local\wpmmcc-dev\bin\v2\wpmmcc-dev-mcp.exe");
 
-        // 1. JSON config with escaped backslashes (`\\`) serialized by serde_json MUST report connected_healthy
+        // 1. JSON config with escaped backslashes (`\\`) serialized by serde_json matches win_bin & alt_case_bin
         let claude_installed = install_adapter(&home, &backups, win_bin, "claude-code").unwrap();
-        assert_eq!(claude_installed.status, "connected_healthy");
+        // N-39: Since the synthetic Windows path does not exist on disk here, status reports connected_needs_update.
+        assert_eq!(claude_installed.status, "connected_needs_update");
+        assert!(!claude_installed.mcp_binary_exists);
 
         // Confirm raw JSON really contains double-escaped backslashes so substring check would have failed!
         let claude_raw = fs::read_to_string(home.join(".claude.json")).unwrap();
         assert!(claude_raw.contains(r"C:\\Users\\Alice\\AppData\\Local\\wpmmcc-dev\\bin\\wpmmcc-dev-mcp.exe"));
+        assert!(matches_expected_mcp_command(&claude_raw, "json", "mcpServers", "wpmmcc-dev", win_bin));
+        assert!(matches_expected_mcp_command(&claude_raw, "json", "mcpServers", "wpmmcc-dev", alt_case_bin));
+        assert!(!matches_expected_mcp_command(&claude_raw, "json", "mcpServers", "wpmmcc-dev", different_bin));
 
-        // Re-scan with lowercase/forward-slash equivalent path -> still connected_healthy!
-        let alt_case_bin = Path::new("c:/users/alice/appdata/local/wpmmcc-dev/bin/wpmmcc-dev-mcp.exe");
-        let scanned_same = scan_agents(&home, alt_case_bin);
-        let claude_same = scanned_same.iter().find(|a| a.id == "claude-code").unwrap();
-        assert_eq!(claude_same.status, "connected_healthy");
-
-        // 2. Different expected path MUST report connected_needs_update
-        let different_bin = Path::new(r"C:\Users\Alice\AppData\Local\wpmmcc-dev\bin\v2\wpmmcc-dev-mcp.exe");
-        let scanned_drift = scan_agents(&home, different_bin);
+        // 2. Real existing binary on disk reports connected_healthy and detects path drift cleanly
+        let real_bin = home.join("bin/wpmmcc-dev-mcp");
+        let real_bin_v2 = home.join("bin/v2/wpmmcc-dev-mcp");
+        create_dummy_mcp_bin(&real_bin);
+        create_dummy_mcp_bin(&real_bin_v2);
+        let healthy = install_adapter(&home, &backups, &real_bin, "claude-code").unwrap();
+        assert_eq!(healthy.status, "connected_healthy");
+        assert!(healthy.mcp_binary_exists);
+        let scanned_drift = scan_agents(&home, &real_bin_v2);
         let claude_drift = scanned_drift.iter().find(|a| a.id == "claude-code").unwrap();
         assert_eq!(claude_drift.status, "connected_needs_update");
 
-        // 3. TOML config (Codex) with Windows backslashes also resolves to connected_healthy
-        let codex_installed = install_adapter(&home, &backups, win_bin, "codex").unwrap();
-        assert_eq!(codex_installed.status, "connected_healthy");
+        // 3. TOML config (Codex) with Windows backslashes matches case-insensitively and detects drift
+        let _ = install_adapter(&home, &backups, win_bin, "codex").unwrap();
         let codex_raw = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert!(codex_raw.contains("wpmmcc-dev"));
+        assert!(matches_expected_mcp_command(&codex_raw, "toml", "mcp_servers", "wpmmcc-dev", win_bin));
+        assert!(matches_expected_mcp_command(&codex_raw, "toml", "mcp_servers", "wpmmcc-dev", alt_case_bin));
+        assert!(!matches_expected_mcp_command(&codex_raw, "toml", "mcp_servers", "wpmmcc-dev", different_bin));
 
-        let scanned_codex_same = scan_agents(&home, alt_case_bin);
-        let codex_same = scanned_codex_same.iter().find(|a| a.id == "codex").unwrap();
-        assert_eq!(codex_same.status, "connected_healthy");
-
-        let scanned_codex_drift = scan_agents(&home, different_bin);
-        let codex_drift = scanned_codex_drift.iter().find(|a| a.id == "codex").unwrap();
-        assert_eq!(codex_drift.status, "connected_needs_update");
-
-        // 4. OpenCode command-array JSON format with Windows path also resolves cleanly
-        let opencode_installed = install_adapter(&home, &backups, win_bin, "opencode").unwrap();
-        assert_eq!(opencode_installed.status, "connected_healthy");
-        let scanned_oc_drift = scan_agents(&home, different_bin);
-        let oc_drift = scanned_oc_drift.iter().find(|a| a.id == "opencode").unwrap();
-        assert_eq!(oc_drift.status, "connected_needs_update");
+        // 4. OpenCode command-array JSON format with Windows path matches and detects drift
+        let _ = install_adapter(&home, &backups, win_bin, "opencode").unwrap();
+        let oc_raw = fs::read_to_string(home.join(".config/opencode/opencode.jsonc")).unwrap();
+        assert!(matches_expected_mcp_command(&oc_raw, "jsonc", "mcp", "wpmmcc-dev", win_bin));
+        assert!(matches_expected_mcp_command(&oc_raw, "jsonc", "mcp", "wpmmcc-dev", alt_case_bin));
+        assert!(!matches_expected_mcp_command(&oc_raw, "jsonc", "mcp", "wpmmcc-dev", different_bin));
 
         // Path normalizer edge cases
         assert_eq!(
@@ -2632,6 +2713,8 @@ mod tests {
         let backups = home.join("backups");
         let mcp_bin_v1 = home.join("bin/wpmmcc-dev-mcp");
         let mcp_bin_v2 = home.join("bin/v2/wpmmcc-dev-mcp");
+        create_dummy_mcp_bin(&mcp_bin_v1);
+        create_dummy_mcp_bin(&mcp_bin_v2);
 
         let cfg_path = project.join("opencode.jsonc");
         let original = r#"// user comment: top-level header
@@ -2788,6 +2871,7 @@ mod tests {
         let project = temp_dir("a2-vsc-proj");
         let backups = home.join("backups");
         let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+        create_dummy_mcp_bin(&mcp_bin);
 
         // Install BOTH vscode and github-copilot in project scope
         let vsc = install_adapter_scoped(
@@ -3013,6 +3097,174 @@ mod tests {
         assert!(
             remaining.iter().any(|f| f.starts_with("b_new.json.")),
             "newest backup must be kept: {remaining:?}"
+        );
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn n34_n35_n37_n38_n39_antigravity_backup_server_keys_shared_global_skills_and_scope_guards() {
+        let home = temp_dir("n34-n39-home");
+        let project = temp_dir("n34-n39-proj");
+        let backups = home.join("backups");
+        let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+        create_dummy_mcp_bin(&mcp_bin);
+
+        // N-34: Global Antigravity plugin `mcp_config.json` is backed up before modification and removal!
+        let agy_plugin = home.join(".gemini/config/plugins/wpmmcc-dev");
+        fs::create_dir_all(&agy_plugin).unwrap();
+        let agy_plugin_mcp = agy_plugin.join("mcp_config.json");
+        fs::write(
+            &agy_plugin_mcp,
+            r#"{"mcpServers":{"existing":{"command":"node","args":["a.js"]}}}"#,
+        )
+        .unwrap();
+        install_adapter_scoped(&home, None, &backups, &mcp_bin, &[], "antigravity", "global", None)
+            .unwrap();
+        let agy_bks: Vec<String> = fs::read_dir(backups.join("antigravity"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            agy_bks.iter().any(|f| f.starts_with("mcp_config.json.")),
+            "N-34: plugin mcp_config.json must be backed up before global modify: {agy_bks:?}"
+        );
+        // Sleep 2ms so uninstall backup gets a distinct millisecond timestamp
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let bk_count_before_rm = fs::read_dir(backups.join("antigravity")).unwrap().count();
+        uninstall_adapter_scoped(&home, None, &backups, "antigravity", "global", None).unwrap();
+        let bk_count_after_rm = fs::read_dir(backups.join("antigravity")).unwrap().count();
+        assert!(
+            bk_count_after_rm > bk_count_before_rm,
+            "N-34: plugin mcp_config.json must be backed up before removal"
+        );
+
+        // N-35 & N-38: `codebuddy` & `claude-code` coexist in shared project `.mcp.json` via registry `server_key`!
+        let cc = install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin,
+            &[],
+            "claude-code",
+            "project",
+            None,
+        )
+        .unwrap();
+        let cb = install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin,
+            &[],
+            "codebuddy",
+            "project",
+            None,
+        )
+        .unwrap();
+        assert_eq!(cc.status, "connected_healthy");
+        assert_eq!(cb.status, "connected_healthy");
+        let proj_mcp: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(project.join(".mcp.json")).unwrap()).unwrap();
+        assert!(proj_mcp["mcpServers"]["wpmmcc-dev"].is_object());
+        assert!(proj_mcp["mcpServers"]["wpmmcc-dev-codebuddy"].is_object());
+
+        uninstall_adapter_scoped(&home, Some(&project), &backups, "codebuddy", "project", None)
+            .unwrap();
+        let after_cb_rm: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(project.join(".mcp.json")).unwrap()).unwrap();
+        assert!(after_cb_rm["mcpServers"].get("wpmmcc-dev-codebuddy").is_none());
+        assert!(
+            after_cb_rm["mcpServers"]["wpmmcc-dev"].is_object(),
+            "claude-code entry must survive codebuddy uninstall"
+        );
+
+        // N-37: Shared global SKILL.md (`~/.claude/skills/wpmmcc-dev/SKILL.md`) survives uninstalling
+        // `claude-code` while `claude-desktop` is still globally connected, and is removed when last leaves!
+        install_adapter_scoped(&home, None, &backups, &mcp_bin, &[], "claude-code", "global", None)
+            .unwrap();
+        install_adapter_scoped(
+            &home,
+            None,
+            &backups,
+            &mcp_bin,
+            &[],
+            "claude-desktop",
+            "global",
+            None,
+        )
+        .unwrap();
+        let shared_claude_skill = home.join(".claude/skills/wpmmcc-dev/SKILL.md");
+        assert!(shared_claude_skill.is_file());
+        uninstall_adapter_scoped(&home, None, &backups, "claude-code", "global", None).unwrap();
+        assert!(
+            shared_claude_skill.is_file(),
+            "N-37: shared ~/.claude SKILL.md MUST remain while claude-desktop is active"
+        );
+        uninstall_adapter_scoped(&home, None, &backups, "claude-desktop", "global", None).unwrap();
+        assert!(
+            !shared_claude_skill.exists(),
+            "N-37: shared ~/.claude SKILL.md should be cleaned up once last sharing adapter uninstalls"
+        );
+
+        // N-39: Project-only adapters (`vscode`, `github-copilot`) reject global install & uninstall,
+        // `resolve_global_mcp_path` returns None (never falls back to CWD-relative project path),
+        // and missing `mcp_bin` downgrades `connected_healthy` -> `connected_needs_update`!
+        let registry = load_registry(None);
+        for proj_only_id in ["vscode", "github-copilot"] {
+            let entry = registry.iter().find(|e| e.id == proj_only_id).unwrap();
+            assert!(
+                resolve_global_mcp_path(entry, &home).is_none(),
+                "N-39: `{proj_only_id}` global path must NEVER fall back to project_path"
+            );
+            let inst_err = install_adapter_scoped(
+                &home,
+                None,
+                &backups,
+                &mcp_bin,
+                &[],
+                proj_only_id,
+                "global",
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                inst_err.contains("仅支持项目级接入 (project)"),
+                "unexpected global install error for {proj_only_id}: {inst_err}"
+            );
+            let uninst_err = uninstall_adapter_scoped(
+                &home,
+                None,
+                &backups,
+                proj_only_id,
+                "global",
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                uninst_err.contains("仅支持项目级接入 (project)"),
+                "unexpected global uninstall error for {proj_only_id}: {uninst_err}"
+            );
+        }
+
+        let missing_bin = home.join("bin/missing-wpmmcc-dev-mcp");
+        let missing_res = install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &missing_bin,
+            &[],
+            "cursor",
+            "project",
+            None,
+        )
+        .unwrap();
+        assert!(!missing_res.mcp_binary_exists);
+        assert_eq!(
+            missing_res.status, "connected_needs_update",
+            "N-39: missing binary must report connected_needs_update instead of connected_healthy"
         );
 
         let _ = fs::remove_dir_all(home);

@@ -3,8 +3,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::io;
+use std::net::SocketAddr;
 use std::path::{Component, Path};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -16,11 +20,14 @@ use axum::{Json, Router};
 use chrono::Utc;
 use serde::Deserialize;
 use thiserror::Error;
-use tokio::sync::oneshot;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
 use wpmmcc_env_providers::{compress_build_log, redact_secrets};
 use wpmmcc_protocol::{PreviewProxyInfo, PreviewTelemetryEvent, RunExecutionResult, RunTargetDef};
 
 const MAX_TELEMETRY_EVENTS: usize = 100;
+const MAX_WS_HANDSHAKE_BYTES: usize = 32 * 1024;
 
 const PROBE_SCRIPT: &str = r#"<script>(function(){if(window.__wpmmccProbe)return;window.__wpmmccProbe=true;const send=(k,m,u,s)=>{try{navigator.sendBeacon("/__wpmmcc/telemetry",new Blob([JSON.stringify({kind:k,message:String(m).slice(0,500),url:u||location.href,status:s??null})],{type:"application/json"}))}catch(_){}};const oe=console.error.bind(console);console.error=function(...a){send("console_error",a.map(String).join(" "));oe(...a)};window.addEventListener("error",e=>send("window_error",e.message||"Script error"));window.addEventListener("unhandledrejection",e=>send("unhandled_rejection",e.reason));const of=window.fetch.bind(window);window.fetch=async function(...a){const r=await of(...a);if(!r.ok)send("http_error","HTTP "+r.status,r.url,r.status);return r};})();</script>"#;
 
@@ -43,8 +50,81 @@ struct TelemetryPayload {
 #[derive(Clone)]
 struct ProxyState {
     upstream_base: String,
+    proxy_port: u16,
     client: reqwest::Client,
     events: Arc<Mutex<VecDeque<PreviewTelemetryEvent>>>,
+}
+
+struct PrefixedStream {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: TcpStream,
+}
+
+impl PrefixedStream {
+    fn new(prefix: Vec<u8>, inner: TcpStream) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl AsyncRead for PrefixedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let remaining = &self.prefix[self.pos..];
+            let to_copy = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..to_copy]);
+            self.pos += to_copy;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct ChannelListener {
+    rx: mpsc::Receiver<(PrefixedStream, SocketAddr)>,
+    local_addr: SocketAddr,
+}
+
+impl axum::serve::Listener for ChannelListener {
+    type Io = PrefixedStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(conn) => conn,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Ok(self.local_addr)
+    }
 }
 
 /// Running local Axum reverse-proxy instance.
@@ -52,7 +132,7 @@ pub struct PreviewProxyServer {
     pub proxy_url: String,
     pub upstream_url: String,
     events: Arc<Mutex<VecDeque<PreviewTelemetryEvent>>>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: Option<watch::Sender<bool>>,
 }
 
 impl PreviewProxyServer {
@@ -67,13 +147,19 @@ impl PreviewProxyServer {
 
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| PreviewError::InvalidUrl(e.to_string()))?;
 
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let proxy_url = format!("http://{addr}");
+
         let events = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_TELEMETRY_EVENTS)));
         let state = ProxyState {
             upstream_base: trimmed.clone(),
+            proxy_port: addr.port(),
             client,
             events: Arc::clone(&events),
         };
@@ -83,15 +169,53 @@ impl PreviewProxyServer {
             .fallback(proxy_handler)
             .with_state(state);
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let proxy_url = format!("http://{addr}");
+        let (shutdown_tx, mut accept_shutdown_rx) = watch::channel(false);
+        let mut serve_shutdown_rx = shutdown_tx.subscribe();
+        let (conn_tx, conn_rx) = mpsc::channel::<(PrefixedStream, SocketAddr)>(128);
+        let upstream_for_ws = trimmed.clone();
+        let proxy_port = addr.port();
 
-        let (tx, rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
+            loop {
+                tokio::select! {
+                    _ = accept_shutdown_rx.changed() => {
+                        if *accept_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((stream, peer_addr)) = accepted else {
+                            break;
+                        };
+                        let conn_tx = conn_tx.clone();
+                        let upstream_base = upstream_for_ws.clone();
+                        tokio::spawn(async move {
+                            dispatch_incoming_connection(
+                                stream,
+                                peer_addr,
+                                conn_tx,
+                                upstream_base,
+                                proxy_port,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let chan_listener = ChannelListener {
+            rx: conn_rx,
+            local_addr: addr,
+        };
+        tokio::spawn(async move {
+            let _ = axum::serve(chan_listener, app)
                 .with_graceful_shutdown(async move {
-                    let _ = rx.await;
+                    while !*serve_shutdown_rx.borrow() {
+                        if serve_shutdown_rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
                 })
                 .await;
         });
@@ -100,7 +224,7 @@ impl PreviewProxyServer {
             proxy_url,
             upstream_url: trimmed,
             events,
-            shutdown_tx: Some(tx),
+            shutdown_tx: Some(shutdown_tx),
         })
     }
 
@@ -124,9 +248,237 @@ impl PreviewProxyServer {
 
     pub fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
     }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|idx| idx + 4)
+}
+
+fn is_websocket_upgrade_request(header_block: &str) -> bool {
+    let mut has_upgrade_ws = false;
+    let mut has_conn_upgrade = false;
+    for line in header_block.lines().skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            let n = name.trim();
+            let v = val.trim();
+            if n.eq_ignore_ascii_case("upgrade")
+                && v.to_ascii_lowercase().contains("websocket")
+            {
+                has_upgrade_ws = true;
+            } else if n.eq_ignore_ascii_case("connection")
+                && v.to_ascii_lowercase().contains("upgrade")
+            {
+                has_conn_upgrade = true;
+            }
+        }
+    }
+    has_upgrade_ws && has_conn_upgrade
+}
+
+fn parse_http_host_port(upstream_base: &str) -> Option<(String, u16)> {
+    let parsed = reqwest::Url::parse(upstream_base).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_string();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    Some((host, port))
+}
+
+fn rewrite_proxy_origin_to_upstream(raw: &str, proxy_port: u16, upstream_base: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let candidates = [
+        format!("http://127.0.0.1:{proxy_port}"),
+        format!("http://localhost:{proxy_port}"),
+        format!("https://127.0.0.1:{proxy_port}"),
+        format!("https://localhost:{proxy_port}"),
+    ];
+    for prefix in &candidates {
+        if lower.starts_with(prefix) {
+            let rest = &trimmed[prefix.len()..];
+            if rest.is_empty()
+                || rest.starts_with('/')
+                || rest.starts_with('?')
+                || rest.starts_with('#')
+            {
+                return Some(format!("{upstream_base}{rest}"));
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_upstream_location_to_relative(raw: &str, upstream_base: &str) -> String {
+    let trimmed = raw.trim();
+    let mut origins = vec![upstream_base.trim_end_matches('/').to_string()];
+    if let Ok(parsed) = reqwest::Url::parse(upstream_base)
+        && let Some(host) = parsed.host_str()
+    {
+        let scheme = parsed.scheme();
+        let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+        if host == "127.0.0.1" {
+            origins.push(format!("{scheme}://localhost{port_suffix}"));
+        } else if host.eq_ignore_ascii_case("localhost") {
+            origins.push(format!("{scheme}://127.0.0.1{port_suffix}"));
+        }
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    for origin in &origins {
+        let origin_lower = origin.to_ascii_lowercase();
+        if lower.starts_with(&origin_lower) {
+            let rest = &trimmed[origin.len()..];
+            if rest.is_empty() {
+                return "/".to_string();
+            }
+            if rest.starts_with('/') {
+                return rest.to_string();
+            }
+            if rest.starts_with('?') || rest.starts_with('#') {
+                return format!("/{rest}");
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+async fn dispatch_incoming_connection(
+    mut stream: TcpStream,
+    peer_addr: SocketAddr,
+    conn_tx: mpsc::Sender<(PrefixedStream, SocketAddr)>,
+    upstream_base: String,
+    proxy_port: u16,
+) {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let mut header_end = None;
+
+    while buf.len() < MAX_WS_HANDSHAKE_BYTES {
+        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut tmp)).await {
+            Ok(Ok(0)) => {
+                if buf.is_empty() {
+                    return;
+                }
+                break;
+            }
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(end) = find_header_end(&buf) {
+                    header_end = Some(end);
+                    break;
+                }
+            }
+            Ok(Err(_)) | Err(_) => {
+                if buf.is_empty() {
+                    return;
+                }
+                break;
+            }
+        }
+    }
+
+    if let Some(end) = header_end {
+        let header_str = String::from_utf8_lossy(&buf[..end]);
+        if is_websocket_upgrade_request(&header_str) {
+            proxy_websocket_tunnel(stream, &buf[..end], &buf[end..], &upstream_base, proxy_port)
+                .await;
+            return;
+        }
+    }
+
+    let _ = conn_tx.send((PrefixedStream::new(buf, stream), peer_addr)).await;
+}
+
+async fn proxy_websocket_tunnel(
+    mut client_stream: TcpStream,
+    raw_headers: &[u8],
+    trailing_bytes: &[u8],
+    upstream_base: &str,
+    proxy_port: u16,
+) {
+    let Some((host, port)) = parse_http_host_port(upstream_base) else {
+        let _ = client_stream
+            .write_all(
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 27\r\nConnection: close\r\n\r\nUnsupported upstream scheme",
+            )
+            .await;
+        return;
+    };
+
+    let mut upstream_stream = match tokio::time::timeout(
+        Duration::from_secs(5),
+        TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        _ => {
+            let _ = client_stream
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 25\r\nConnection: close\r\n\r\nWebSocket upstream failed",
+                )
+                .await;
+            return;
+        }
+    };
+
+    let header_text = String::from_utf8_lossy(raw_headers);
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let host_header = if port == 80 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+
+    let mut rewritten = String::with_capacity(raw_headers.len() + 64);
+    rewritten.push_str(request_line);
+    rewritten.push_str("\r\n");
+    let mut wrote_host = false;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            let n = name.trim();
+            if n.eq_ignore_ascii_case("host") {
+                rewritten.push_str(&format!("Host: {host_header}\r\n"));
+                wrote_host = true;
+                continue;
+            }
+            if (n.eq_ignore_ascii_case("origin") || n.eq_ignore_ascii_case("referer"))
+                && let Some(new_val) =
+                    rewrite_proxy_origin_to_upstream(val, proxy_port, upstream_base)
+            {
+                rewritten.push_str(&format!("{n}: {new_val}\r\n"));
+                continue;
+            }
+        }
+        rewritten.push_str(line);
+        rewritten.push_str("\r\n");
+    }
+    if !wrote_host {
+        rewritten.push_str(&format!("Host: {host_header}\r\n"));
+    }
+    rewritten.push_str("\r\n");
+
+    if upstream_stream.write_all(rewritten.as_bytes()).await.is_err() {
+        return;
+    }
+    if !trailing_bytes.is_empty() && upstream_stream.write_all(trailing_bytes).await.is_err() {
+        return;
+    }
+    if upstream_stream.flush().await.is_err() {
+        return;
+    }
+
+    let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream_stream).await;
 }
 
 async fn ingest_telemetry(
@@ -190,6 +542,16 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         ) {
             continue;
         }
+        if (lower == "origin" || lower == "referer")
+            && let Ok(val_str) = v.to_str()
+            && let Some(rewritten) =
+                rewrite_proxy_origin_to_upstream(val_str, state.proxy_port, &state.upstream_base)
+            && let Ok(name) = reqwest::header::HeaderName::from_bytes(k.as_str().as_bytes())
+            && let Ok(val) = reqwest::header::HeaderValue::from_str(&rewritten)
+        {
+            req_builder = req_builder.header(name, val);
+            continue;
+        }
         if let Ok(name) = reqwest::header::HeaderName::from_bytes(k.as_str().as_bytes())
             && let Ok(val) = reqwest::header::HeaderValue::from_bytes(v.as_bytes())
         {
@@ -225,6 +587,22 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         {
             continue;
         }
+        if lower == "set-cookie" {
+            if let Ok(val) = HeaderValue::from_bytes(v.as_bytes()) {
+                headers_out.append(axum::http::header::SET_COOKIE, val);
+            }
+            continue;
+        }
+        if lower == "location"
+            && let Ok(loc_str) = v.to_str()
+        {
+            let rewritten =
+                rewrite_upstream_location_to_relative(loc_str, &state.upstream_base);
+            if let Ok(val) = HeaderValue::from_str(&rewritten) {
+                headers_out.append(axum::http::header::LOCATION, val);
+                continue;
+            }
+        }
         if lower == "content-type"
             && v.to_str()
                 .map(|s| s.to_ascii_lowercase().contains("text/html"))
@@ -240,7 +618,7 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
     }
 
     let bytes = upstream_resp.bytes().await.unwrap_or_default();
-    let body_bytes = if is_html {
+    let body_bytes = if is_html && !status.is_redirection() {
         let html = String::from_utf8_lossy(&bytes);
         let injected = if let Some(idx) = html.rfind("</body>") {
             format!("{}{}{}", &html[..idx], PROBE_SCRIPT, &html[idx..])
@@ -304,7 +682,8 @@ async fn execute_run_target_with_timeout(
         .ok_or_else(|| format!("run.json 中未找到目标 `{target_id}`"))?;
 
     let mut cmd_str = target.command.clone();
-    for field in &target.inputs {
+    let mut input_envs: Vec<(String, String)> = Vec::new();
+    for (idx, field) in target.inputs.iter().enumerate() {
         let val = inputs
             .get(&field.name)
             .cloned()
@@ -316,7 +695,18 @@ async fn execute_run_target_with_timeout(
         }
 
         validate_safe_input(&field.input_type, &val)?;
-        cmd_str = cmd_str.replace(&format!("{{{{{}}}}}", field.name), &val);
+        let env_var = format!("WPMMCC_RUN_INPUT_{idx}");
+        let placeholder = format!("{{{{{}}}}}", field.name);
+        let env_ref = if cfg!(target_os = "windows") {
+            format!("\"%{env_var}%\"")
+        } else {
+            format!("\"${env_var}\"")
+        };
+        cmd_str = cmd_str
+            .replace(&format!("'{placeholder}'"), &env_ref)
+            .replace(&format!("\"{placeholder}\""), &env_ref)
+            .replace(&placeholder, &env_ref);
+        input_envs.push((env_var, val));
     }
 
     if cmd_str.contains("{{") && cmd_str.contains("}}") {
@@ -336,6 +726,9 @@ async fn execute_run_target_with_timeout(
     }
 
     let mut effective_env = scoped_env.clone();
+    for (k, v) in input_envs {
+        effective_env.insert(k, v);
+    }
     if !effective_env.contains_key("UV_PYTHON_INSTALL_DIR")
         && let Some(rt_dir) = effective_env.get("WPMMCC_RUNTIMES_DIR").cloned()
     {
@@ -347,6 +740,13 @@ async fn execute_run_target_with_timeout(
                 .to_string(),
         );
     }
+
+    wpmmcc_env_providers::process_mgr::validate_declared_runtimes_satisfiable(
+        &cmd_str,
+        &effective_env,
+        &declared_runtimes,
+    )
+    .map_err(|e| e.to_string())?;
 
     let rewritten_cmd = wpmmcc_env_providers::rewrite_command_for_managed_runtimes(
         &cmd_str,
@@ -365,24 +765,46 @@ async fn execute_run_target_with_timeout(
         cmd.env(k, v);
     }
 
+    let deadline = tokio::time::Instant::now() + timeout_dur;
     let mut child = cmd.spawn().map_err(|e| format!("启动脚本失败: {e}"))?;
     let child_pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let err_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let out_buf_reader = Arc::clone(&out_buf);
+    let err_buf_reader = Arc::clone(&err_buf);
+
+    let mut out_task = tokio::spawn(async move {
         if let Some(mut s) = stdout_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match AsyncReadExt::read(&mut s, &mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = out_buf_reader.lock() {
+                            guard.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
         }
-        buf
     });
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
+    let mut err_task = tokio::spawn(async move {
         if let Some(mut s) = stderr_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match AsyncReadExt::read(&mut s, &mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = err_buf_reader.lock() {
+                            guard.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
         }
-        buf
     });
 
     let status = match tokio::time::timeout(timeout_dur, child.wait()).await {
@@ -402,8 +824,37 @@ async fn execute_run_target_with_timeout(
         }
     };
 
-    let stdout_bytes = out_task.await.unwrap_or_default();
-    let stderr_bytes = err_task.await.unwrap_or_default();
+    let drain_out_budget = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(Duration::from_millis(1500));
+    let mut pipe_hung = false;
+    if tokio::time::timeout(drain_out_budget, &mut out_task)
+        .await
+        .is_err()
+    {
+        pipe_hung = true;
+        out_task.abort();
+    }
+    let drain_err_budget = if pipe_hung {
+        Duration::from_millis(50)
+    } else {
+        deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_millis(1500))
+    };
+    if tokio::time::timeout(drain_err_budget, &mut err_task)
+        .await
+        .is_err()
+    {
+        pipe_hung = true;
+        err_task.abort();
+    }
+    if pipe_hung && let Some(pid) = child_pid {
+        wpmmcc_env_providers::process_mgr::kill_process_group_force(pid).await;
+    }
+
+    let stdout_bytes = out_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let stderr_bytes = err_buf.lock().map(|g| g.clone()).unwrap_or_default();
 
     let log_file = project_root
         .join(".wpmmcc-dev/logs")
@@ -427,7 +878,10 @@ async fn execute_run_target_with_timeout(
 }
 
 fn validate_safe_input(input_type: &str, val: &str) -> Result<(), String> {
-    const FORBIDDEN_METACHARS: &[&str] = &[";", "&&", "||", "|", "`", "$(", "\n", "\r", ">", "<"];
+    const FORBIDDEN_METACHARS: &[&str] = &[
+        ";", "&&", "||", "|", "&", "`", "$(", "$", "\n", "\r", ">", "<", "'", "\"", "^", "%", "!",
+        "(", ")", "{", "}", "\\",
+    ];
     for seq in FORBIDDEN_METACHARS {
         if val.contains(seq) {
             return Err(format!("输入参数包含禁止的命令注入字符 `{seq}`"));
@@ -745,6 +1199,310 @@ python = "3.12"
             assert!(
                 !wpmmcc_env_providers::is_pid_alive(gpid),
                 "grandchild PID {gpid} MUST be dead after run_target timeout"
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn n17_proxy_preserves_302_set_cookies_rewrites_location_origin_and_tunnels_websocket() {
+        use axum::http::HeaderMap;
+
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_origin = format!("http://{upstream_addr}");
+        let expected_origin = upstream_origin.clone();
+        let loc_target = format!("{upstream_origin}/dashboard?ok=1");
+
+        let upstream = Router::new()
+            .route(
+                "/login",
+                post(move |headers: HeaderMap| {
+                    let loc = loc_target.clone();
+                    let exp_origin = expected_origin.clone();
+                    async move {
+                        let got_origin = headers
+                            .get("origin")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let got_referer = headers
+                            .get("referer")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        assert_eq!(got_origin, exp_origin, "Origin must be rewritten to upstream");
+                        assert_eq!(
+                            got_referer,
+                            format!("{exp_origin}/login-page"),
+                            "Referer must be rewritten to upstream"
+                        );
+                        let mut resp = Response::builder()
+                            .status(StatusCode::FOUND)
+                            .body(Body::empty())
+                            .unwrap();
+                        resp.headers_mut()
+                            .insert("location", HeaderValue::from_str(&loc).unwrap());
+                        resp.headers_mut()
+                            .append("set-cookie", HeaderValue::from_static("sid=alpha; Path=/"));
+                        resp.headers_mut()
+                            .append("set-cookie", HeaderValue::from_static("csrf=beta; Path=/"));
+                        resp
+                    }
+                }),
+            );
+
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream).await;
+        });
+
+        let server = PreviewProxyServer::start(upstream_origin.clone()).await.unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let res = client
+            .post(format!("{}/login", server.proxy_url))
+            .header("Origin", &server.proxy_url)
+            .header("Referer", format!("{}/login-page", server.proxy_url))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::FOUND);
+        assert_eq!(
+            res.headers().get("location").and_then(|v| v.to_str().ok()),
+            Some("/dashboard?ok=1"),
+            "absolute upstream Location must be rewritten to relative path"
+        );
+        let cookies: Vec<&str> = res
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(cookies, vec!["sid=alpha; Path=/", "csrf=beta; Path=/"]);
+        server.shutdown();
+
+        // Now test WebSocket 101 upgrade + bidirectional echo tunneling through PreviewProxyServer!
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let ws_origin_expected = format!("http://{ws_addr}");
+        let ws_task = tokio::spawn(async move {
+            let (mut sock, _) = ws_listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(req_text.contains("GET /ws/hmr HTTP/1.1"));
+            assert!(
+                req_text.contains(&format!("Origin: {ws_origin_expected}\r\n")),
+                "WS Origin must be rewritten to upstream: {req_text}"
+            );
+            assert!(
+                req_text.contains(&format!("Host: {ws_addr}\r\n")),
+                "WS Host must be rewritten to upstream: {req_text}"
+            );
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            sock.flush().await.unwrap();
+            // Echo one framed payload back to client
+            let mut frame = [0u8; 64];
+            let m = sock.read(&mut frame).await.unwrap();
+            sock.write_all(&frame[..m]).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let ws_proxy = PreviewProxyServer::start(format!("http://{ws_addr}")).await.unwrap();
+        let proxy_host_port = ws_proxy.proxy_url.strip_prefix("http://").unwrap();
+        let mut client_sock = TcpStream::connect(proxy_host_port).await.unwrap();
+        let upgrade_req = format!(
+            "GET /ws/hmr HTTP/1.1\r\nHost: {proxy_host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: {}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            ws_proxy.proxy_url
+        );
+        client_sock.write_all(upgrade_req.as_bytes()).await.unwrap();
+        client_sock.flush().await.unwrap();
+
+        let mut resp_buf = vec![0u8; 1024];
+        let r = client_sock.read(&mut resp_buf).await.unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_buf[..r]);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 101 Switching Protocols"),
+            "expected 101 Switching Protocols, got: {resp_text}"
+        );
+
+        // Send a WebSocket text frame payload ("PING_HMR") and verify echo!
+        let ws_frame = b"\x81\x08PING_HMR";
+        client_sock.write_all(ws_frame).await.unwrap();
+        client_sock.flush().await.unwrap();
+        let mut echo_buf = [0u8; 32];
+        let e = client_sock.read(&mut echo_buf).await.unwrap();
+        assert_eq!(&echo_buf[..e], ws_frame);
+
+        ws_task.await.unwrap();
+        ws_proxy.shutdown();
+    }
+
+    #[tokio::test]
+    async fn n23_run_target_blocks_extended_metachars_and_passes_inputs_via_env_vars() {
+        let dir = temp_dir("n23-injection");
+        fs::write(
+            dir.join("run.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": "1.0",
+                "targets": [{
+                    "id": "echo_quoted",
+                    "label": "Echo Quoted",
+                    "command": "echo '{{msg}}' \"{{msg}}\" {{msg}}",
+                    "inputs": [{
+                        "name": "msg",
+                        "label": "Message",
+                        "type": "string",
+                        "required": true
+                    }]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        for evil in [
+            "a & echo pwn",
+            "a'b",
+            "a\"b",
+            "$HOME",
+            "a\\b",
+            "(id)",
+            "{a,b}",
+            "%PATH%",
+            "a^b",
+            "a!b",
+        ] {
+            let mut bad = BTreeMap::new();
+            bad.insert("msg".into(), evil.into());
+            let err = execute_run_target(&dir, "echo_quoted", &bad, &BTreeMap::new())
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("禁止的命令注入字符"),
+                "expected injection block for `{evil}`, got: {err}"
+            );
+        }
+
+        // Safe string with spaces passes cleanly via env var expansion without word-splitting breakage
+        let mut safe = BTreeMap::new();
+        safe.insert("msg".into(), "hello safe world".into());
+        let ok = execute_run_target(&dir, "echo_quoted", &safe, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(ok.exit_code, 0);
+        assert!(
+            ok.stdout_excerpt
+                .contains("hello safe world hello safe world hello safe world"),
+            "stdout={}",
+            ok.stdout_excerpt
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn n32_run_target_rejects_unsatisfiable_declared_python_runtime() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("n32-py-mismatch");
+        let host_bin = dir.join("host-bin");
+        fs::create_dir_all(&host_bin).unwrap();
+        let fake_py3 = host_bin.join("python3");
+        fs::write(&fake_py3, "#!/bin/sh\necho \"Python 3.9.6\"\n").unwrap();
+        fs::set_permissions(&fake_py3, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            dir.join("workspace.toml"),
+            "schema_version = \"1.0\"\nprofile = \"script\"\n\n[[services]]\nid = \"worker\"\nlabel = \"Worker\"\nprovider = \"uv\"\nworkdir = \".\"\n\n[services.runtimes]\npython = \"3.12\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("run.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": "1.0",
+                "targets": [{
+                    "id": "smoke",
+                    "label": "Smoke",
+                    "command": "python3 main.py",
+                    "inputs": []
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert("PATH".to_string(), host_bin.to_string_lossy().to_string());
+
+        let err = execute_run_target(&dir, "smoke", &BTreeMap::new(), &scoped_env)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("3.12") && err.contains("uv/mise"),
+            "expected declared runtime validation failure, got: {err}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn n15_run_target_reaps_background_grandchild_keeping_pipe_open() {
+        let dir = temp_dir("n15-run-bg");
+        let pid_file = dir.join("bg.pid");
+        fs::write(
+            dir.join("run.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": "1.0",
+                "targets": [{
+                    "id": "bg",
+                    "label": "Background",
+                    "command": format!("echo run-ok; sleep 30 & echo $! > '{}'; exit 0", pid_file.display()),
+                    "inputs": []
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let res = execute_run_target_with_timeout(
+            &dir,
+            "bg",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Duration::from_secs(6),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(res.exit_code, 0);
+        assert!(res.stdout_excerpt.contains("run-ok"));
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "background grandchild holding pipe open must not stall run_target: took {elapsed:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Ok(pid_str) = fs::read_to_string(&pid_file)
+            && let Ok(gpid) = pid_str.trim().parse::<u32>()
+        {
+            assert!(
+                !wpmmcc_env_providers::is_pid_alive(gpid),
+                "background grandchild PID {gpid} MUST be killed"
             );
         }
 

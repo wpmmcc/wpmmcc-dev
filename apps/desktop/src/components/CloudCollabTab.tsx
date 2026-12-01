@@ -385,7 +385,7 @@ export default function CloudCollabTab({
   const handleApplySyncBundle = () => {
     if (!projectDir.trim()) return;
     setPendingL3({
-      title: "确认安全应用 P2P 增量同步包 (L3)",
+      title: "确认安全应用 P2P 增量同步包",
       description:
         "系统将先自动创建应用前时光机保护快照，然后应用同步包中的文件变更（自动跳过 .env 等只读敏感路径）。",
       targetSummary: `${projectDir} <= ${bundlePath}`,
@@ -396,7 +396,7 @@ export default function CloudCollabTab({
         });
         if (res.ok && res.data) {
           setApplyReport(res.data as SyncApplyReportDto);
-          setP2pFeedback("L3 人类授权通过：已先建立时光机快照再应用同步变更。");
+          setP2pFeedback("人工确认通过：已先建立时光机快照再应用同步变更。");
           onProjectsChanged();
         } else {
           setP2pFeedback(`应用同步包失败：${res.error?.message ?? ""}`);
@@ -518,8 +518,8 @@ export default function CloudCollabTab({
     const sourceSuffix = params.sourceLabel ? ` · ${params.sourceLabel}` : "";
     setPendingL3({
       title: params.applyNow
-        ? "确认拉取并安全应用加密同步变更 (L3)"
-        : "确认拉取并进行只读差异预检 (L3)",
+        ? "确认拉取并安全应用加密同步变更"
+        : "确认拉取并进行只读差异预检",
       description: params.applyNow
         ? "系统将先校验整包 BLAKE3 完整性摘要、验证发送方 Ed25519 节点签名并解密 ChaCha20-Poly1305 密文包，随后自动创建时光机保护快照再安全覆盖非保护文件（自动跳过 .env 等敏感路径）。"
         : "系统将拉取加密同步包，依次校验 BLAKE3 完整性摘要、验证 Ed25519 节点签名并解密 ChaCha20-Poly1305 密文包，仅在本地执行只读差异比对，不修改工作区文件。",
@@ -608,7 +608,7 @@ export default function CloudCollabTab({
       return;
     }
     setPendingL3({
-      title: `确认批准远程协助现场请求 ${reqId} (L3)`,
+      title: `确认批准远程协助现场请求 ${reqId}`,
       description: `协助方 ${latestAssist.peer_node_id} 请求授权执行受控排查动作：${latestAssist.summary_plain}`,
       targetSummary: cmdText,
       danger: true,
@@ -653,7 +653,7 @@ export default function CloudCollabTab({
                   onClick={() => void handleLogout()}
                   className="flex items-center gap-1 rounded bg-white px-2 py-0.5 text-rose-700"
                 >
-                  <LogOut className="h-3 w-3" /> 退出 (L3)
+                  <LogOut className="h-3 w-3" /> 退出（需人工确认）
                 </button>
               </div>
               <div className="grid grid-cols-2 gap-2">
@@ -701,7 +701,7 @@ export default function CloudCollabTab({
                 onClick={() => void handleLogin()}
                 className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
               >
-                <KeyRound className="h-3.5 w-3.5" /> 绑定官网会话令牌 (L3)
+                <KeyRound className="h-3.5 w-3.5" /> 绑定官网会话令牌（需人工确认）
               </button>
               <div className="flex gap-2 border-t border-slate-100 pt-2">
                 <input
@@ -737,7 +737,7 @@ export default function CloudCollabTab({
                 Ed25519 公钥：<code>{identity.public_key_b64}</code>
               </div>
               <div className="text-slate-600">
-                端到端加密：`ChaCha20-Poly1305` · 节点身份签名：`Ed25519` · 完整性摘要：`BLAKE3` · 传输策略：局域网/IPv6/TCP 直连优先（零中转消耗，绝不装虚拟网卡），对称 NAT 自动回退官方 10 Mbps 计量中转。
+                端到端加密：ChaCha20-Poly1305 · 节点身份签名：Ed25519 · 完整性摘要：BLAKE3 · 传输策略：局域网/IPv6/TCP 直连优先（零中转消耗，绝不装虚拟网卡），对称 NAT 自动回退官方 10 Mbps 计量中转。
               </div>
             </div>
           ) : (
@@ -751,7 +751,7 @@ export default function CloudCollabTab({
         <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs">
           <div className="flex items-center gap-2">
             <Package className="h-5 w-5 text-emerald-600" />
-            <h2 className="text-base font-semibold">`.syncignore` + LF 跨端增量同步包</h2>
+            <h2 className="text-base font-semibold">.syncignore + LF 跨端增量同步包</h2>
           </div>
           <div className="flex gap-2">
             <input
@@ -775,7 +775,7 @@ export default function CloudCollabTab({
               onClick={() => void handleApplySyncBundle()}
               className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white"
             >
-              安全应用 (L3)
+              安全应用（需人工确认）
             </button>
           </div>
 
@@ -806,7 +806,7 @@ export default function CloudCollabTab({
         <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs">
           <div className="flex items-center gap-2">
             <ShieldCheck className="h-5 w-5 text-amber-600" />
-            <h2 className="text-base font-semibold">远程协助现场授权闸门 (Live Assist L3)</h2>
+            <h2 className="text-base font-semibold">远程协助现场授权闸门（需人工确认）</h2>
           </div>
           <div className="grid grid-cols-3 gap-2">
             <input
@@ -851,7 +851,7 @@ export default function CloudCollabTab({
                     onClick={() => void handleResolveAssist(true)}
                     className="flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-1 text-white"
                   >
-                    <UserCheck className="h-3 w-3" /> 允许本次执行 (L3)
+                    <UserCheck className="h-3 w-3" /> 允许本次执行（需人工确认）
                   </button>
                   <button
                     onClick={() => void handleResolveAssist(false)}
@@ -1273,7 +1273,7 @@ export default function CloudCollabTab({
                   disabled={netBusy}
                   className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
                 >
-                  手动拉取预检 (L3)
+                  手动拉取预检（需人工确认）
                 </button>
                 <button
                   type="button"
@@ -1281,7 +1281,7 @@ export default function CloudCollabTab({
                   disabled={netBusy}
                   className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
                 >
-                  手动拉取应用 (L3)
+                  手动拉取应用（需人工确认）
                 </button>
               </div>
             </div>

@@ -1079,23 +1079,32 @@ class McpFullE2eRunner:
         )
         self.assert_true(
             iss_claim_alpha.get("ok") is True
-            and iss_claim_alpha["data"].get("claimed_by") == "agent-alpha"
+            and str(iss_claim_alpha["data"].get("claimed_by") or "").startswith("agent-alpha")
+            and bool(iss_claim_alpha["data"].get("claimed_session_id"))
             and iss_claim_alpha["data"].get("status") == "in_progress",
             f"P0 #8 manage_issues(claim) by agent-alpha failed: {iss_claim_alpha}",
         )
 
-        iss_claim_beta = self.mcp.call_tool(
-            "manage_issues",
-            {
-                "action": "claim",
-                "issue_id": claim_issue_id,
-                "agent_id": "agent-beta",
-            },
-        )
-        self.assert_true(
-            iss_claim_beta.get("ok") is False,
-            f"P0 #8 manage_issues(claim) lock conflict by agent-beta MUST fail, got: {iss_claim_beta}",
-        )
+        # Spawn a second independent MCP session to verify true cross-session claim lock (N-01)
+        mcp_beta = McpStdioClient(self.mcp_bin, self.project_dir)
+        mcp_beta.start()
+        try:
+            mcp_beta.initialize()
+            iss_claim_beta = mcp_beta.call_tool(
+                "manage_issues",
+                {
+                    "action": "claim",
+                    "issue_id": claim_issue_id,
+                    "agent_id": "agent-beta",
+                },
+            )
+            self.assert_true(
+                iss_claim_beta.get("ok") is False
+                and (iss_claim_beta.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
+                f"P0 #8 manage_issues(claim) lock conflict by second MCP session MUST fail, got: {iss_claim_beta}",
+            )
+        finally:
+            mcp_beta.stop()
 
         iss_res_1 = self.mcp.call_tool(
             "manage_issues",

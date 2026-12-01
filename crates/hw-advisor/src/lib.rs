@@ -443,12 +443,13 @@ fn run_bin_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Option<
         .ok()?;
 
     let stdout_pipe = child.stdout.take();
-    let reader_handle = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut out) = stdout_pipe {
             let _ = out.read_to_end(&mut buf);
         }
-        buf
+        let _ = tx.send(buf);
     });
 
     let deadline = Instant::now() + timeout;
@@ -459,7 +460,6 @@ fn run_bin_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Option<
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader_handle.join();
                     return None;
                 }
                 std::thread::sleep(CMD_PROBE_POLL);
@@ -467,13 +467,12 @@ fn run_bin_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Option<
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader_handle.join();
                 return None;
             }
         }
     };
 
-    let bytes = reader_handle.join().unwrap_or_default();
+    let bytes = rx.recv_timeout(Duration::from_millis(200)).unwrap_or_default();
     status.success().then_some(bytes)
 }
 
@@ -649,5 +648,22 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn n15_run_bin_with_timeout_does_not_block_on_lingering_grandchild_pipe() {
+        let started = Instant::now();
+        let out = run_bin_with_timeout(
+            Path::new("/bin/sh"),
+            &["-c", "sleep 2 & exit 0"],
+            Duration::from_secs(3),
+        );
+        let elapsed = started.elapsed();
+        assert!(out.is_some(), "exited-0 command should return Some");
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "lingering grandchild keeping stdout open must not block run_bin_with_timeout: took {elapsed:?}"
+        );
     }
 }

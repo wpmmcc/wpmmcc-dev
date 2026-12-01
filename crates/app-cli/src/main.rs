@@ -276,6 +276,8 @@ enum BoardSub {
         card_id: String,
         #[arg(long, default_value_t = false)]
         force: bool,
+        #[arg(long = "expected-revision")]
+        expected_revision: Option<u32>,
     },
     Checklist {
         #[arg(long)]
@@ -290,6 +292,8 @@ enum BoardSub {
             action = clap::ArgAction::Set
         )]
         passed: bool,
+        #[arg(long = "expected-revision")]
+        expected_revision: Option<u32>,
     },
     Sync {
         #[arg(long)]
@@ -358,6 +362,8 @@ enum IssueSub {
         description: String,
         #[arg(long = "target-id")]
         target_id: Option<String>,
+        #[arg(long = "target-input")]
+        target_inputs: Vec<String>,
         #[arg(long = "page-url")]
         page_url: Option<String>,
         #[arg(long = "expected-behavior")]
@@ -404,6 +410,8 @@ enum TestSub {
         summary: String,
         #[arg(long = "step")]
         steps: Vec<String>,
+        #[arg(long = "expected-revision")]
+        expected_revision: Option<u32>,
     },
     Run {
         #[arg(long)]
@@ -495,10 +503,14 @@ enum ReleaseSub {
     Prepare {
         #[arg(long)]
         version: String,
+        #[arg(long, default_value_t = false)]
+        strict: bool,
     },
     Export {
         #[arg(long)]
         version: String,
+        #[arg(long, default_value_t = false)]
+        strict: bool,
     },
     Trigger {
         #[arg(long)]
@@ -512,6 +524,7 @@ enum ReleaseSub {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
+    History,
 }
 
 #[derive(Subcommand)]
@@ -587,6 +600,8 @@ enum TemplateSub {
         name: String,
         #[arg(long, default_value_t = false)]
         overwrite: bool,
+        #[arg(long = "allow-unsigned", default_value_t = false)]
+        allow_unsigned: bool,
     },
     Upgrade {
         #[arg(long)]
@@ -881,15 +896,25 @@ async fn main() {
                 expected_revision,
                 claimed_by,
             },
-            BoardSub::Complete { card_id, force } => CommandRequest::BoardComplete { card_id, force },
+            BoardSub::Complete {
+                card_id,
+                force,
+                expected_revision,
+            } => CommandRequest::BoardComplete {
+                card_id,
+                force,
+                expected_revision,
+            },
             BoardSub::Checklist {
                 card_id,
                 step,
                 passed,
+                expected_revision,
             } => CommandRequest::BoardChecklistToggle {
                 card_id,
                 step,
                 passed,
+                expected_revision,
             },
             BoardSub::Sync {
                 provider,
@@ -937,6 +962,7 @@ async fn main() {
                 title,
                 description,
                 target_id,
+                target_inputs,
                 page_url,
                 expected_behavior,
                 repro_steps,
@@ -944,6 +970,7 @@ async fn main() {
                 title,
                 description,
                 target_id,
+                target_inputs: parse_kv_params(&target_inputs),
                 page_url,
                 expected_behavior,
                 repro_steps,
@@ -973,6 +1000,7 @@ async fn main() {
                 card_id,
                 summary,
                 steps,
+                expected_revision,
             } => CommandRequest::TestSubmit {
                 card_id,
                 summary_plain: summary,
@@ -986,6 +1014,7 @@ async fn main() {
                         passed: false,
                     })
                     .collect(),
+                expected_revision,
             },
             TestSub::Run { target, params } => CommandRequest::TestRun {
                 target_id: target,
@@ -1046,8 +1075,12 @@ async fn main() {
         },
         Commands::Release { action } => match action {
             ReleaseSub::Preflight => CommandRequest::ReleasePreflight,
-            ReleaseSub::Prepare { version } => CommandRequest::ReleasePrepare { version },
-            ReleaseSub::Export { version } => CommandRequest::ReleaseExport { version },
+            ReleaseSub::Prepare { version, strict } => {
+                CommandRequest::ReleasePrepare { version, strict }
+            }
+            ReleaseSub::Export { version, strict } => {
+                CommandRequest::ReleaseExport { version, strict }
+            }
             ReleaseSub::Trigger {
                 target,
                 version,
@@ -1061,6 +1094,7 @@ async fn main() {
                 token,
                 dry_run,
             },
+            ReleaseSub::History => CommandRequest::DeployHistoryList,
         },
         Commands::Projects { action } => match action {
             ProjectsSub::List => CommandRequest::ProjectList,
@@ -1118,11 +1152,13 @@ async fn main() {
                 dir,
                 name,
                 overwrite,
+                allow_unsigned,
             } => CommandRequest::TemplateImport {
                 template_path: file,
                 dest_dir: dir,
                 project_name: name,
                 overwrite,
+                allow_unsigned,
             },
             TemplateSub::Upgrade { file } => CommandRequest::TemplateUpgrade { template_path: file },
             TemplateSub::OfficialList => CommandRequest::TemplateCatalogOfficial,
@@ -1600,6 +1636,113 @@ mod tests {
                     agent_id: Some(_),
                     ..
                 }
+            }
+        ));
+
+        let c14 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "board",
+            "complete",
+            "--card-id",
+            "TASK-1",
+            "--expected-revision",
+            "3",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c14.command,
+            Commands::Board {
+                action: BoardSub::Complete {
+                    expected_revision: Some(3),
+                    ..
+                }
+            }
+        ));
+
+        let c15 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "board",
+            "checklist",
+            "--card-id",
+            "TASK-1",
+            "--step",
+            "1",
+            "--passed",
+            "true",
+            "--expected-revision",
+            "2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c15.command,
+            Commands::Board {
+                action: BoardSub::Checklist {
+                    expected_revision: Some(2),
+                    ..
+                }
+            }
+        ));
+
+        let c16 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "import",
+            "--file",
+            "/tmp/a.tplpkg",
+            "--dir",
+            "/tmp/out",
+            "--name",
+            "UnsignedApp",
+            "--allow-unsigned",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c16.command,
+            Commands::Template {
+                action: TemplateSub::Import {
+                    allow_unsigned: true,
+                    ..
+                }
+            }
+        ));
+
+        let c17 = Cli::try_parse_from(["wpmmcc-dev", "release", "history"]).unwrap();
+        assert!(matches!(
+            c17.command,
+            Commands::Release {
+                action: ReleaseSub::History
+            }
+        ));
+
+        let c18 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "release",
+            "prepare",
+            "--version",
+            "1.0.0",
+            "--strict",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c18.command,
+            Commands::Release {
+                action: ReleaseSub::Prepare { strict: true, .. }
+            }
+        ));
+
+        let c19 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "release",
+            "export",
+            "--version",
+            "1.0.0",
+            "--strict",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c19.command,
+            Commands::Release {
+                action: ReleaseSub::Export { strict: true, .. }
             }
         ));
     }

@@ -1956,7 +1956,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     const restoreBtn1 = await waitUntil(
       () =>
         Array.from(cpSection.querySelectorAll("button")).find((b) =>
-          (b.textContent || "").includes("恢复 (L3)")
+          (b.textContent || "").includes("恢复（需人工确认）")
         ),
       6000,
       120
@@ -1989,7 +1989,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     report.l3_cancel_worked = Boolean(l3ClosedAfterCancel && notRestoredYet);
 
     const restoreBtn2 = Array.from(cpSection.querySelectorAll("button")).find((b) =>
-      (b.textContent || "").includes("恢复 (L3)")
+      (b.textContent || "").includes("恢复（需人工确认）")
     );
     if (!restoreBtn2) {
       throw new Error("Checkpoint restore button disappeared after L3 cancel");
@@ -2061,7 +2061,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
 
     const exportBtn = Array.from(deliverySection.querySelectorAll("button")).find((b) =>
-      (b.textContent || "").includes("导出交付包 .tar.gz (L3)")
+      (b.textContent || "").includes("导出交付包 .tar.gz（需人工确认）")
     );
     if (!exportBtn) {
       throw new Error("DeliveryTab L3 export button not found");
@@ -2069,7 +2069,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     exportBtn.click();
     const exportDialog = await waitUntil(() => {
       const dlg = document.querySelector('[role="dialog"]');
-      return dlg && (dlg.innerText || "").includes("确认导出交付包 .tar.gz (L3)") ? dlg : null;
+      return dlg && (dlg.innerText || "").includes("确认导出交付包 .tar.gz") ? dlg : null;
     }, 3000, 80);
     if (!exportDialog) {
       throw new Error("DeliveryTab export ConfirmL3Modal did not open");

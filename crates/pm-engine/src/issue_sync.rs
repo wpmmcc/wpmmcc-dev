@@ -309,6 +309,9 @@ pub async fn sync_external_board(
                     checklist: vec![],
                     claimed_by: None,
                     revision: 1,
+                    created_at: Some(now.clone()),
+                    owner_session_id: None,
+                    changed_files: vec![],
                 };
                 atomic_write_json(&card_path, &card)?;
                 pulled_count += 1;
@@ -413,6 +416,9 @@ mod tests {
             checklist: vec![],
             claimed_by: None,
             revision: 1,
+            created_at: None,
+            owner_session_id: None,
+            changed_files: vec![],
         };
         atomic_write_json(&dir.join("board/TASK-LOCAL-1.json"), &local_card).unwrap();
 

@@ -46,6 +46,11 @@ import {
   type WslAssistReportDto,
 } from "../services/bridge";
 import { defaultBaseDir, joinOsPath } from "../utils/paths";
+import {
+  isNonEmptyDirError,
+  isUnsignedTemplateError,
+  signatureTrustBadge,
+} from "../utils/templateHelpers";
 import ConfirmL3Modal from "./ConfirmL3Modal";
 
 interface Props {
@@ -65,42 +70,6 @@ interface PendingL3Action {
   confirmLabel?: string;
   danger?: boolean;
   onConfirm: () => Promise<void>;
-}
-
-function isNonEmptyDirError(err?: { message?: string } | null): boolean {
-  const msg = err?.message ?? "";
-  return (
-    msg.includes("目标目录非空") ||
-    msg.includes("目标目录已存在项目或文件") ||
-    msg.includes("--overwrite") ||
-    msg.includes("确认备份") ||
-    msg.toLowerCase().includes("not empty")
-  );
-}
-
-function signatureTrustBadge(level?: string): { label: string; className: string } {
-  switch (level) {
-    case "official_verified":
-      return {
-        label: "官方签名已验证",
-        className: "border border-emerald-200 bg-emerald-100 text-emerald-800",
-      };
-    case "third_party_signed":
-      return {
-        label: "第三方自签名（请核实作者来源）",
-        className: "border border-amber-200 bg-amber-100 text-amber-900",
-      };
-    case "tampered":
-      return {
-        label: "签名校验失败（疑似篡改）",
-        className: "border border-rose-300 bg-rose-100 text-rose-800",
-      };
-    default:
-      return {
-        label: "未签名本地包（无作者签名，仅导入可信来源）",
-        className: "border border-amber-300 bg-amber-50 text-rose-900",
-      };
-  }
 }
 
 type WizardStep = 1 | 2 | 3;
@@ -147,6 +116,7 @@ export default function OverviewTab({
   const { t } = useI18n();
   const activeProjectRef = useRef(projectDir);
   const briefSeqRef = useRef(0);
+  const specSyncedProjectRef = useRef<string | null>(null);
   const wizardSectionRef = useRef<HTMLElement | null>(null);
   const specSectionRef = useRef<HTMLElement | null>(null);
 
@@ -294,12 +264,17 @@ export default function OverviewTab({
     }
   };
 
-  const handleLoadBrief = async (explicitDir?: string) => {
-    const targetDir = explicitDir ?? activeProjectRef.current;
+  const handleLoadBrief = async (explicitDir?: string, forceSyncSpec = false) => {
+    const targetDir = explicitDir ?? projectDir;
     const seq = ++briefSeqRef.current;
     if (!targetDir.trim()) {
+      if (activeProjectRef.current !== targetDir) return;
       setBriefData(null);
       setBriefSummary(null);
+      setSpecTitle("");
+      setSpecSummary("");
+      setSpecCriteria("");
+      specSyncedProjectRef.current = null;
       setDeltas([]);
       setDecisions([]);
       setBoardCards([]);
@@ -323,14 +298,17 @@ export default function OverviewTab({
       const dto = briefRes.data as ProjectBriefDto;
       setBriefData(dto);
       setBriefSummary(JSON.stringify(briefRes.data, null, 2));
-      if (dto.spec) {
-        setSpecTitle(dto.spec.title);
-        setSpecSummary(dto.spec.summary_plain);
-        setSpecCriteria((dto.spec.acceptance_criteria ?? []).join("\n"));
-      } else {
-        setSpecTitle("");
-        setSpecSummary("");
-        setSpecCriteria("");
+      if (forceSyncSpec || specSyncedProjectRef.current !== targetDir) {
+        if (dto.spec) {
+          setSpecTitle(dto.spec.title);
+          setSpecSummary(dto.spec.summary_plain);
+          setSpecCriteria((dto.spec.acceptance_criteria ?? []).join("\n"));
+        } else {
+          setSpecTitle("");
+          setSpecSummary("");
+          setSpecCriteria("");
+        }
+        specSyncedProjectRef.current = targetDir;
       }
     } else {
       setBriefData(null);
@@ -362,9 +340,29 @@ export default function OverviewTab({
     }
   };
 
+  // N-09: Synchronously clear all project-scoped brief/spec/delta/decision/board state on project switch
   useEffect(() => {
+    activeProjectRef.current = projectDir;
+    briefSeqRef.current += 1;
+    specSyncedProjectRef.current = null;
+    setBriefData(null);
+    setBriefSummary(null);
+    setSpecTitle("");
+    setSpecSummary("");
+    setSpecCriteria("");
+    setDeltas([]);
+    setDeltaTitle("");
+    setDeltaSummary("");
+    setDecisions([]);
+    setDecisionFeedback(null);
+    setBoardCards([]);
+  }, [projectDir]);
+
+  useEffect(() => {
+    const targetDir = projectDir;
     void loadRuntimes();
-    void dispatch(projectDir.trim() || null, { command: "agent_scan" }).then((res) => {
+    void dispatch(targetDir.trim() || null, { command: "agent_scan" }).then((res) => {
+      if (activeProjectRef.current !== targetDir) return;
       if (res.ok && Array.isArray(res.data)) {
         const list = res.data as AgentAdapterDto[];
         setConnectedAgentsCount(list.filter((a) => a.status === "connected_healthy").length);
@@ -374,15 +372,8 @@ export default function OverviewTab({
 
   useEffect(() => {
     activeProjectRef.current = projectDir;
-    briefSeqRef.current += 1;
     if (projectDir.trim()) {
-      void handleLoadBrief(projectDir);
-    } else {
-      setBriefData(null);
-      setBriefSummary(null);
-      setDeltas([]);
-      setDecisions([]);
-      setBoardCards([]);
+      void handleLoadBrief(projectDir, false);
     }
   }, [projectDir, refreshToken]);
 
@@ -402,7 +393,7 @@ export default function OverviewTab({
     }
     const verifiedSha256 = rt.expected_sha256;
     setPendingL3({
-      title: `确认托管安装 ${rt.display_name} (L3)`,
+      title: `确认托管安装 ${rt.display_name}`,
       description:
         "系统将在隔离的 profile 运行时目录下载该工具并强制校验当前平台 SHA256 摘要，绝不污染宿主机全局环境。",
       targetSummary: `${rt.tool_id} ${rt.version} · SHA256 ${verifiedSha256.slice(0, 16)}...`,
@@ -453,7 +444,7 @@ export default function OverviewTab({
     setPendingL3({
       title: "确认迁移 Runtimes 与模型存储目录",
       description:
-        "该 L3 操作会将本机隔离运行时与模型缓存复制到目标目录并持久化重定向配置，可缓解系统主盘空间压力。",
+        "该操作需人工确认，会将本机隔离运行时与模型缓存复制到目标目录并持久化重定向配置，可缓解系统主盘空间压力。",
       targetSummary: target,
       onConfirm: async () => {
         const res = await dispatch(null, {
@@ -490,7 +481,7 @@ export default function OverviewTab({
     setPendingL3({
       title: "确认启用或修复 Windows WSL2",
       description:
-        "该 L3 操作将在 Windows 宿主机执行 WSL2 虚拟化组件启用命令（可能触发系统重启提示）。",
+        "该操作需人工确认，将在 Windows 宿主机执行 WSL2 虚拟化组件启用命令（可能触发系统重启提示）。",
       targetSummary: "wsl --install / wsl --update",
       onConfirm: async () => {
         await executeWslAssist(true);
@@ -499,12 +490,13 @@ export default function OverviewTab({
   };
 
   const handleProposeSpec = async () => {
-    if (!projectDir.trim() || !specTitle.trim()) return;
+    const targetDir = projectDir;
+    if (!targetDir.trim() || !specTitle.trim()) return;
     const criteria = specCriteria
       .split("\n")
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
-    const res = await dispatch(projectDir, {
+    const res = await dispatch(targetDir, {
       command: "spec_propose",
       params: {
         title: specTitle.trim(),
@@ -512,27 +504,30 @@ export default function OverviewTab({
         acceptance_criteria: criteria,
       },
     });
+    if (activeProjectRef.current !== targetDir) return;
     if (res.ok) {
       setStatusMsg("已更新项目规格书草案并写入 specs/baseline.json。");
-      await handleLoadBrief();
+      await handleLoadBrief(targetDir, true);
     } else {
       setStatusMsg(`保存规格书草案失败：${res.error?.message ?? ""}`);
     }
   };
 
   const handleResolveDecision = (card: DecisionCardDto, optionId: string, optionLabel: string) => {
+    const targetDir = projectDir;
     setPendingL3({
       title: `拍板决策单 ${card.decision_id}`,
       description: `问题：${card.question_plain}\n确认选定方案「${optionLabel}」？结果将写入 decisions/${card.decision_id}.json 并实时通知外部 Agent。`,
       targetSummary: `${card.decision_id} -> ${optionId} (${optionLabel})`,
       onConfirm: async () => {
-        const res = await dispatch(projectDir, {
+        const res = await dispatch(targetDir, {
           command: "decision_resolve",
           params: { decision_id: card.decision_id, option_id: optionId },
         });
+        if (activeProjectRef.current !== targetDir) return;
         if (res.ok) {
           setDecisionFeedback(`已拍板 ${card.decision_id}：${optionLabel}`);
-          await handleLoadBrief();
+          await handleLoadBrief(targetDir, false);
         } else {
           setDecisionFeedback(`拍板失败：${res.error?.message ?? ""}`);
         }
@@ -560,7 +555,7 @@ export default function OverviewTab({
           description:
             "目标目录已有文件，是否先自动创建安全快照再覆盖？系统会自动保留原有项目编号与备份快照，不覆盖您修改过的 AI 规则。",
           targetSummary: dest,
-          confirmLabel: "确认执行备份并覆盖 (L3)",
+          confirmLabel: "确认执行备份并覆盖",
           danger: true,
           onConfirm: async () => {
             const retry = await dispatch(null, {
@@ -609,7 +604,7 @@ export default function OverviewTab({
           description:
             "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再套用官方模板。",
           targetSummary: `${tpl.template_id} -> ${dest}`,
-          confirmLabel: "确认执行备份并覆盖 (L3)",
+          confirmLabel: "确认执行备份并覆盖",
           danger: true,
           onConfirm: async () => {
             const retry = await dispatch(null, {
@@ -681,7 +676,7 @@ export default function OverviewTab({
     const projName = initName.trim() || tpl.name;
     if (!dest) return;
     setPendingL3({
-      title: `从云端安装模板「${tpl.name}」 (L3)`,
+      title: `从云端安装模板「${tpl.name}」`,
       description: `将通过受签发的 CDN/S3 链接下载 .tplpkg（v${tpl.latest_version}）并在完成路径安全校验后实例化到本地目录。`,
       targetSummary: `${tpl.id} -> ${dest}`,
       onConfirm: async () => {
@@ -705,7 +700,7 @@ export default function OverviewTab({
             description:
               "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再安装云端模板。",
             targetSummary: `${tpl.id} -> ${dest}`,
-            confirmLabel: "确认执行备份并覆盖 (L3)",
+            confirmLabel: "确认执行备份并覆盖",
             danger: true,
             onConfirm: async () => {
               const retry = await dispatch(null, {
@@ -750,81 +745,125 @@ export default function OverviewTab({
     }
   };
 
+  const executeLocalTemplateImportAttempt = async (
+    tplPath: string,
+    dest: string,
+    projName: string,
+    opts: { overwrite: boolean; allowUnsigned: boolean }
+  ) => {
+    const res = await dispatch(null, {
+      command: "template_import",
+      params: {
+        template_path: tplPath,
+        dest_dir: dest,
+        project_name: projName,
+        overwrite: opts.overwrite,
+        allow_unsigned: opts.allowUnsigned,
+      },
+    });
+    if (res.ok) {
+      setStatusMsg(
+        opts.overwrite
+          ? `已自动备份并安全导入项目至：${dest}`
+          : `已通过安全确认并导入项目至：${dest}`
+      );
+      onSelectProjectDir(dest);
+      onProjectsChanged();
+      return;
+    }
+    if (!opts.allowUnsigned && isUnsignedTemplateError(res.error)) {
+      setPendingL3({
+        title: "警告：模板包缺少数字签名，是否继续导入？",
+        description:
+          "该本地 .tplpkg 模板包没有数字签名，无法验证作者身份与内容完整性。请仅在确认文件来源完全可信时继续导入。",
+        targetSummary: `${tplPath} -> ${dest}（未签名模板包）`,
+        confirmLabel: "确认执行并允许未签名导入",
+        danger: true,
+        onConfirm: async () => {
+          await executeLocalTemplateImportAttempt(tplPath, dest, projName, {
+            overwrite: opts.overwrite,
+            allowUnsigned: true,
+          });
+        },
+      });
+      return;
+    }
+    if (!opts.overwrite && isNonEmptyDirError(res.error)) {
+      setPendingL3({
+        title: "目标目录已有文件，是否先备份再覆盖？",
+        description:
+          "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再导入该本地模板。",
+        targetSummary: `${tplPath} -> ${dest}`,
+        confirmLabel: "确认执行备份并覆盖",
+        danger: true,
+        onConfirm: async () => {
+          await executeLocalTemplateImportAttempt(tplPath, dest, projName, {
+            overwrite: true,
+            allowUnsigned: opts.allowUnsigned,
+          });
+        },
+      });
+      return;
+    }
+    setStatusMsg(`${opts.overwrite ? "覆盖导入失败" : "导入失败"}：${res.error?.message ?? ""}`);
+  };
+
   const handleImportLocalTemplate = () => {
     const tplPath = localTplPath.trim();
     const dest = initDir.trim();
     const projName = initName.trim() || localTplPreview?.manifest.name || "导入项目";
     if (!tplPath || !dest) return;
+    if (localTplPreview?.signature_trust_level === "unsigned") {
+      setPendingL3({
+        title: "警告：模板包缺少数字签名，是否继续导入？",
+        description:
+          "安全预检显示该本地 .tplpkg 模板包没有数字签名，无法验证作者身份与文件完整性。请仅在确认文件来源完全可信时继续导入。",
+        targetSummary: `${tplPath} -> ${dest}（未签名模板包）`,
+        confirmLabel: "确认执行并允许未签名导入",
+        danger: true,
+        onConfirm: async () => {
+          await executeLocalTemplateImportAttempt(tplPath, dest, projName, {
+            overwrite: false,
+            allowUnsigned: true,
+          });
+        },
+      });
+      return;
+    }
     setPendingL3({
-      title: "确认从本地 .tplpkg 安全导入新项目 (L3)",
+      title: "确认从本地 .tplpkg 安全导入新项目",
       description:
         "导入前将再次校验归档路径穿越与权限清单，并向目标目录写入项目骨架与 .template-lock.json。",
       targetSummary: `${tplPath} -> ${dest}`,
       onConfirm: async () => {
-        const res = await dispatch(null, {
-          command: "template_import",
-          params: {
-            template_path: tplPath,
-            dest_dir: dest,
-            project_name: projName,
-            overwrite: false,
-          },
+        await executeLocalTemplateImportAttempt(tplPath, dest, projName, {
+          overwrite: false,
+          allowUnsigned: false,
         });
-        if (res.ok) {
-          setStatusMsg(`已通过 L3 安全确认并导入项目至：${dest}`);
-          onSelectProjectDir(dest);
-          onProjectsChanged();
-        } else if (isNonEmptyDirError(res.error)) {
-          setPendingL3({
-            title: "目标目录已有文件，是否先备份再覆盖？",
-            description:
-              "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再导入该本地模板。",
-            targetSummary: `${tplPath} -> ${dest}`,
-            confirmLabel: "确认执行备份并覆盖 (L3)",
-            danger: true,
-            onConfirm: async () => {
-              const retry = await dispatch(null, {
-                command: "template_import",
-                params: {
-                  template_path: tplPath,
-                  dest_dir: dest,
-                  project_name: projName,
-                  overwrite: true,
-                },
-              });
-              if (retry.ok) {
-                setStatusMsg(`已自动备份并安全导入项目至：${dest}`);
-                onSelectProjectDir(dest);
-                onProjectsChanged();
-              } else {
-                setStatusMsg(`覆盖导入失败：${retry.error?.message ?? ""}`);
-              }
-            },
-          });
-        } else {
-          setStatusMsg(`导入失败：${res.error?.message ?? ""}`);
-        }
       },
     });
   };
 
   const handleFreezeSpec = () => {
+    const targetDir = projectDir;
     setPendingL3({
       title: "确认拍板冻结规格基线",
       description:
         "冻结后 specs/baseline.json 将标记为正式基线，后续重大变更将通过 OpenSpec changes/ 增量提案管理。",
-      targetSummary: projectDir,
+      targetSummary: targetDir,
       onConfirm: async () => {
-        const res = await dispatch(projectDir, { command: "spec_freeze" });
+        const res = await dispatch(targetDir, { command: "spec_freeze" });
+        if (activeProjectRef.current !== targetDir) return;
         setStatusMsg(res.ok ? "规格书已由人类拍板冻结。" : `冻结提示：${res.error?.message ?? ""}`);
-        await handleLoadBrief();
+        await handleLoadBrief(targetDir, true);
       },
     });
   };
 
   const handleProposeDelta = async () => {
-    if (!projectDir.trim() || !deltaTitle.trim()) return;
-    const res = await dispatch(projectDir, {
+    const targetDir = projectDir;
+    if (!targetDir.trim() || !deltaTitle.trim()) return;
+    const res = await dispatch(targetDir, {
       command: "change_delta_create",
       params: {
         title: deltaTitle.trim(),
@@ -832,11 +871,12 @@ export default function OverviewTab({
         impacted_specs: ["specs/baseline.json"],
       },
     });
+    if (activeProjectRef.current !== targetDir) return;
     if (res.ok) {
       setDeltaTitle("");
       setDeltaSummary("");
       setStatusMsg("已创建 OpenSpec 需求变更提案并自动写入 FTS5 索引。");
-      await handleLoadBrief();
+      await handleLoadBrief(targetDir, false);
     } else {
       setStatusMsg(`创建变更提案失败：${res.error?.message ?? ""}`);
     }
@@ -1661,7 +1701,10 @@ export default function OverviewTab({
                     <div className="flex gap-2">
                       <input
                         value={localTplPath}
-                        onChange={(e) => setLocalTplPath(e.target.value)}
+                        onChange={(e) => {
+                          setLocalTplPath(e.target.value);
+                          setLocalTplPreview(null);
+                        }}
                         className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
                       />
                       <button
@@ -1751,7 +1794,7 @@ export default function OverviewTab({
             </div>
             <div className="flex gap-2">
               <button
-                onClick={() => void handleLoadBrief()}
+                onClick={() => void handleLoadBrief(projectDir, true)}
                 className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium hover:bg-slate-50"
               >
                 读取 Brief
@@ -1760,7 +1803,7 @@ export default function OverviewTab({
                 onClick={() => handleFreezeSpec()}
                 className="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-700"
               >
-                拍板冻结基线 (L3)
+                拍板冻结基线（需人工确认）
               </button>
             </div>
           </div>
@@ -1867,7 +1910,7 @@ export default function OverviewTab({
             <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
               <span className="flex items-center gap-1.5">
                 <HelpCircle className="h-4 w-4 text-amber-600" />
-                {t("decisionInboxTitle")} (`decisions/` · {decisions.length})
+                {t("decisionInboxTitle")} (decisions/ · {decisions.length})
               </span>
               {decisionFeedback && (
                 <span className="font-normal text-emerald-700">{decisionFeedback}</span>
@@ -1933,7 +1976,7 @@ export default function OverviewTab({
           <div className="mt-4 space-y-2 border-t border-slate-100 pt-3">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
               <FileDiff className="h-4 w-4 text-emerald-600" />
-              变更增量提案 (`changes/` · {deltas.length})
+              变更增量提案 (changes/ · {deltas.length})
             </div>
             <div className="flex gap-2 text-xs">
               <input

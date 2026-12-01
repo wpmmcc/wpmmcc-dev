@@ -314,8 +314,109 @@ pub fn parse_ssh_target(raw: &str) -> Result<(String, String, u16), String> {
     Ok((user, host, port))
 }
 
+/// Validate that a project slug is strictly safe for POSIX paths and shell commands:
+/// 1-64 ASCII lowercase alphanumeric characters or hyphens (`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$`).
+pub fn validate_safe_slug(slug: &str) -> Result<String, String> {
+    if slug.is_empty() || slug.len() > 64 {
+        return Err(format!(
+            "无效的项目标识 `{slug}`：仅允许 1-64 位小写字母、数字与连字符"
+        ));
+    }
+    let bytes = slug.as_bytes();
+    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    let last_ok =
+        bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit();
+    let all_ok = bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !first_ok || !last_ok || !all_ok {
+        return Err(format!(
+            "无效的项目标识 `{slug}`：仅允许 1-64 位小写字母、数字与连字符（禁止路径或 Shell 特殊字符）"
+        ));
+    }
+    Ok(slug.to_string())
+}
+
+/// Pure-Rust RFC 1321 MD5 lowercase hex digest (used for 1Panel `1Panel-Token` API auth).
+fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee, 0xf57c_0faf, 0x4787_c62a, 0xa830_4613,
+        0xfd46_9501, 0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be, 0x6b90_1122, 0xfd98_7193,
+        0xa679_438e, 0x49b4_0821, 0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa, 0xd62f_105d,
+        0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8, 0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
+        0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a, 0xfffa_3942, 0x8771_f681, 0x6d9d_6122,
+        0xfde5_380c, 0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70, 0x289b_7ec6, 0xeaa1_27fa,
+        0xd4ef_3085, 0x0488_1d05, 0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665, 0xf429_2244,
+        0x432a_ff97, 0xab94_23a7, 0xfc93_a039, 0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
+        0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1, 0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb,
+        0xeb86_d391,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(input.len() + 72);
+    msg.extend_from_slice(input);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            let base = i * 4;
+            *word = u32::from_le_bytes([
+                chunk[base],
+                chunk[base + 1],
+                chunk[base + 2],
+                chunk[base + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let sum = f
+                .wrapping_add(a)
+                .wrapping_add(K[i])
+                .wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = String::with_capacity(32);
+    for word in [a0, b0, c0, d0] {
+        for b in word.to_le_bytes() {
+            out.push_str(&format!("{b:02x}"));
+        }
+    }
+    out
+}
+
 fn sanitize_excerpt(raw: &str) -> String {
-    raw.chars().take(512).collect()
+    let redacted = wpmmcc_env_providers::redact_secrets(raw);
+    redacted.chars().take(512).collect()
 }
 
 fn append_deploy_history(project_root: &Path, report: &DeployTriggerReport) {
@@ -357,6 +458,7 @@ pub async fn trigger_external_deploy(
     token: Option<&str>,
     dry_run: bool,
 ) -> Result<DeployTriggerReport, String> {
+    let safe_slug = validate_safe_slug(project_slug)?;
     let kind = DeployTargetKind::parse(target)?;
     let clean_ver = version.trim().trim_start_matches('v');
     if clean_ver.is_empty()
@@ -374,17 +476,18 @@ pub async fn trigger_external_deploy(
     let token_clean = token.map(str::trim).filter(|s| !s.is_empty());
     let token_configured = token_clean.is_some();
 
+    let release_dir = project_root.join("releases").join(format!("v{clean_ver}"));
     let compose_rel = format!("releases/v{clean_ver}/deploy/docker-compose.prod.yml");
-    let archive_name = format!("{project_slug}-v{clean_ver}-delivery.tar.gz");
+    let archive_name = format!("{safe_slug}-v{clean_ver}-delivery.tar.gz");
     let archive_path = project_root.join("releases").join(&archive_name);
 
     let ssh_remote_cmd = if archive_path.is_file() {
         format!(
-            "cd /srv/{project_slug}/releases/v{clean_ver} && docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build"
+            "mkdir -p '/srv/{safe_slug}/shared' && cd '/srv/{safe_slug}/releases/v{clean_ver}' && {{ [ -f '/srv/{safe_slug}/shared/.env' ] || [ ! -f '.env.prod.example' ] || cp '.env.prod.example' '/srv/{safe_slug}/shared/.env'; }} && {{ [ -f '.env' ] || [ ! -f '/srv/{safe_slug}/shared/.env' ] || cp '/srv/{safe_slug}/shared/.env' '.env'; }} && docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build"
         )
     } else {
         format!(
-            "cd /srv/{project_slug} && docker compose --env-file .env -f {compose_rel} up -d --build"
+            "cd '/srv/{safe_slug}' && {{ [ -f '.env' ] || [ ! -f 'releases/v{clean_ver}/.env.prod.example' ] || cp 'releases/v{clean_ver}/.env.prod.example' '.env'; }} && docker compose --env-file .env -f '{compose_rel}' up -d --build"
         )
     };
 
@@ -392,7 +495,7 @@ pub async fn trigger_external_deploy(
         DeployTargetKind::Ssh => {
             if archive_path.is_file() {
                 format!(
-                    "upload {archive_name} -> /srv/{project_slug}/releases/v{clean_ver} && {ssh_remote_cmd}"
+                    "upload '{archive_name}' -> '/srv/{safe_slug}/releases/v{clean_ver}' && {ssh_remote_cmd}"
                 )
             } else {
                 ssh_remote_cmd.clone()
@@ -401,7 +504,7 @@ pub async fn trigger_external_deploy(
         _ => {
             let url_disp = clean_endpoint.as_deref().unwrap_or("<dry-run-no-endpoint>");
             format!(
-                "POST {url_disp} {{\"target\":\"{}\",\"project_slug\":\"{project_slug}\",\"version\":\"{clean_ver}\"}}",
+                "POST {url_disp} {{\"target\":\"{}\",\"project_slug\":\"{safe_slug}\",\"version\":\"{clean_ver}\"}}",
                 kind.as_str()
             )
         }
@@ -433,7 +536,7 @@ pub async fn trigger_external_deploy(
     if kind == DeployTargetKind::Ssh {
         let report = trigger_ssh_deploy(
             project_root,
-            project_slug,
+            &safe_slug,
             &ep,
             token_clean,
             clean_ver,
@@ -448,6 +551,7 @@ pub async fn trigger_external_deploy(
 
     let valid_url = validate_webhook_url(&ep)?;
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
@@ -455,7 +559,7 @@ pub async fn trigger_external_deploy(
     let mut payload_map = serde_json::Map::new();
     payload_map.insert(
         "project_slug".to_string(),
-        serde_json::Value::String(project_slug.to_string()),
+        serde_json::Value::String(safe_slug.clone()),
     );
     payload_map.insert(
         "version".to_string(),
@@ -469,11 +573,44 @@ pub async fn trigger_external_deploy(
         "compose_file".to_string(),
         serde_json::Value::String(compose_rel.clone()),
     );
-    if let Ok(compose_content) = fs::read_to_string(project_root.join(&compose_rel)) {
+    let compose_content_opt = fs::read_to_string(project_root.join(&compose_rel)).ok();
+    if let Some(ref compose_content) = compose_content_opt {
         payload_map.insert(
             "compose_content".to_string(),
-            serde_json::Value::String(compose_content),
+            serde_json::Value::String(compose_content.clone()),
         );
+    }
+    if let Ok(env_example) = fs::read_to_string(release_dir.join(".env.prod.example")) {
+        payload_map.insert(
+            "env_example_content".to_string(),
+            serde_json::Value::String(env_example),
+        );
+    }
+    let deploy_dir = release_dir.join("deploy");
+    if deploy_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&deploy_dir)
+    {
+        let mut df_files: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let ft = e.file_type().ok()?;
+                if !ft.is_file() || ft.is_symlink() {
+                    return None;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("Dockerfile").then_some((name, e.path()))
+            })
+            .collect();
+        df_files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut df_map = serde_json::Map::new();
+        for (name, path) in df_files {
+            if let Ok(content) = fs::read_to_string(&path) {
+                df_map.insert(name, serde_json::Value::String(content));
+            }
+        }
+        if !df_map.is_empty() {
+            payload_map.insert("dockerfiles".to_string(), serde_json::Value::Object(df_map));
+        }
     }
     if archive_path.is_file()
         && let Ok(archive_bytes) = fs::read(&archive_path)
@@ -482,18 +619,73 @@ pub async fn trigger_external_deploy(
             "archive_sha256".to_string(),
             serde_json::Value::String(sha256_hex(&archive_bytes)),
         );
+        if archive_bytes.len() <= 16 * 1024 * 1024 {
+            payload_map.insert(
+                "archive_filename".to_string(),
+                serde_json::Value::String(archive_name.clone()),
+            );
+            payload_map.insert(
+                "archive_base64".to_string(),
+                serde_json::Value::String(B64.encode(&archive_bytes)),
+            );
+        }
     }
+
+    match kind {
+        DeployTargetKind::OnePanel => {
+            payload_map.insert(
+                "name".to_string(),
+                serde_json::Value::String(safe_slug.clone()),
+            );
+            if let Some(ref compose_content) = compose_content_opt {
+                payload_map.insert(
+                    "content".to_string(),
+                    serde_json::Value::String(compose_content.clone()),
+                );
+            }
+        }
+        DeployTargetKind::Coolify => {
+            if let Some(ref compose_content) = compose_content_opt {
+                payload_map.insert(
+                    "docker_compose_raw".to_string(),
+                    serde_json::Value::String(compose_content.clone()),
+                );
+            }
+            payload_map.insert(
+                "tag".to_string(),
+                serde_json::Value::String(format!("v{clean_ver}")),
+            );
+            payload_map.insert("force".to_string(), serde_json::Value::Bool(true));
+        }
+        DeployTargetKind::Dokploy => {
+            if let Some(ref compose_content) = compose_content_opt {
+                payload_map.insert(
+                    "composeRaw".to_string(),
+                    serde_json::Value::String(compose_content.clone()),
+                );
+            }
+            payload_map.insert(
+                "sourceType".to_string(),
+                serde_json::Value::String("raw".to_string()),
+            );
+        }
+        DeployTargetKind::Ssh => {}
+    }
+
     let payload = serde_json::Value::Object(payload_map);
 
     let mut req = client.post(&valid_url).json(&payload);
     if let Some(tok) = token_clean {
         req = match kind {
-            DeployTargetKind::OnePanel => req
-                .header("X-1Panel-Token", tok)
-                .header("1Panel-Timestamp", Utc::now().timestamp().to_string())
-                .bearer_auth(tok),
+            DeployTargetKind::OnePanel => {
+                let ts = Utc::now().timestamp().to_string();
+                let panel_token = md5_hex(format!("1panel{tok}{ts}").as_bytes());
+                req.header("1Panel-Token", panel_token)
+                    .header("1Panel-Timestamp", ts)
+                    .header("X-1Panel-Token", tok)
+            }
             DeployTargetKind::Coolify => req.bearer_auth(tok),
-            DeployTargetKind::Dokploy => req.header("X-API-Key", tok).bearer_auth(tok),
+            DeployTargetKind::Dokploy => req.header("X-API-Key", tok),
             DeployTargetKind::Ssh => req,
         };
     }
@@ -503,6 +695,30 @@ pub async fn trigger_external_deploy(
         .await
         .map_err(|e| format!("触发 {} 部署 Webhook 失败: {e}", kind.as_str()))?;
     let status = resp.status();
+    if status.is_redirection() {
+        let loc = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("<unknown>");
+        let report = DeployTriggerReport {
+            target: kind.as_str().to_string(),
+            version: clean_ver.to_string(),
+            endpoint: Some(valid_url),
+            dry_run: false,
+            triggered: false,
+            token_configured,
+            http_status: Some(status.as_u16() as u32),
+            command_preview,
+            response_excerpt: sanitize_excerpt(&format!(
+                "安全门禁拦截：Webhook 返回 HTTP {} 重定向（目标 {loc}），已拒绝跟随重定向以防止认证凭据泄露或 SSRF。",
+                status.as_u16()
+            )),
+        };
+        append_deploy_history(project_root, &report);
+        return Ok(report);
+    }
+
     let body = resp.text().await.unwrap_or_default();
 
     let report = DeployTriggerReport {
@@ -602,7 +818,7 @@ async fn trigger_ssh_deploy(
         let archive_bytes =
             fs::read(archive_path).map_err(|e| format!("读取本地交付归档失败: {e}"))?;
         let upload_cmd = format!(
-            "mkdir -p /srv/{project_slug}/releases/v{version} && tar -xzf - -C /srv/{project_slug}/releases/v{version}"
+            "mkdir -p '/srv/{project_slug}/releases/v{version}' && tar -xzf - -C '/srv/{project_slug}/releases/v{version}'"
         );
         let mut upload_ch = session
             .channel_open_session()
@@ -1111,11 +1327,11 @@ mod tests {
         assert_eq!(cmds.len(), 2, "expected upload + deploy execs, got: {cmds:?}");
         assert_eq!(
             cmds[0],
-            "mkdir -p /srv/shop-web/releases/v1.0.0 && tar -xzf - -C /srv/shop-web/releases/v1.0.0"
+            "mkdir -p '/srv/shop-web/releases/v1.0.0' && tar -xzf - -C '/srv/shop-web/releases/v1.0.0'"
         );
         assert_eq!(
             cmds[1],
-            "cd /srv/shop-web/releases/v1.0.0 && docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build"
+            "mkdir -p '/srv/shop-web/shared' && cd '/srv/shop-web/releases/v1.0.0' && { [ -f '/srv/shop-web/shared/.env' ] || [ ! -f '.env.prod.example' ] || cp '.env.prod.example' '/srv/shop-web/shared/.env'; } && { [ -f '.env' ] || [ ! -f '/srv/shop-web/shared/.env' ] || cp '/srv/shop-web/shared/.env' '.env'; } && docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build"
         );
         assert_eq!(captured_uploads.lock().unwrap().as_slice(), mock_tarball);
 
@@ -1125,5 +1341,344 @@ mod tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn n22_and_n29_validate_safe_slug_and_rfc1321_md5_vectors() {
+        assert_eq!(validate_safe_slug("a").unwrap(), "a");
+        assert_eq!(validate_safe_slug("shop-web-01").unwrap(), "shop-web-01");
+        assert_eq!(validate_safe_slug(&"a".repeat(64)).unwrap().len(), 64);
+
+        for bad in [
+            "",
+            "-leading",
+            "trailing-",
+            "UpperCase",
+            "has space",
+            "a;rm -rf /",
+            "a$(id)",
+            "a`id`",
+            "a|b",
+            "a&b",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a'b",
+            "a\"b",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                validate_safe_slug(bad).is_err(),
+                "expected invalid slug `{bad}` to be rejected"
+            );
+        }
+
+        // RFC 1321 official test vectors
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"a"), "0cc175b9c0f1b6a831c399e269772661");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            md5_hex(b"message digest"),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+        assert_eq!(
+            md5_hex(b"abcdefghijklmnopqrstuvwxyz"),
+            "c3fcd3d76192e4007dfb496cca67e13b"
+        );
+    }
+
+    #[tokio::test]
+    async fn n06_n07_n22_n26_n29_webhook_security_redaction_and_platform_native_payloads() {
+        use axum::http::StatusCode;
+        use axum::response::Response;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-n29-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join("releases/v2.0.0/deploy")).unwrap();
+        let compose_body = "name: demo-app\nservices:\n  web:\n    image: demo-app:2.0.0\n";
+        fs::write(
+            dir.join("releases/v2.0.0/deploy/docker-compose.prod.yml"),
+            compose_body,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("releases/v2.0.0/deploy/Dockerfile"),
+            "FROM nginx:1.27-alpine\nUSER nginx\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("releases/v2.0.0/deploy/Dockerfile.api"),
+            "FROM python:3.12-slim\nUSER appuser\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("releases/v2.0.0/.env.prod.example"),
+            "APP_PORT=8080\nDB_PASS=\n",
+        )
+        .unwrap();
+        let archive_bytes = b"mock-tgz-payload-for-n29";
+        fs::write(
+            dir.join("releases/demo-app-v2.0.0-delivery.tar.gz"),
+            archive_bytes,
+        )
+        .unwrap();
+
+        // N-22: Unsafe slug MUST be rejected even in dry-run!
+        let bad_slug_err = trigger_external_deploy(
+            &dir,
+            "evil;id",
+            "ssh",
+            "2.0.0",
+            Some("ssh://deploy@127.0.0.1:22"),
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(bad_slug_err.contains("无效的项目标识"));
+
+        // N-07: SSH dry-run without archive uses safe quoted non-archive .env bootstrap
+        let no_archive_dir = std::env::temp_dir().join(format!(
+            "wpmmcc-n07-noarc-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&no_archive_dir).unwrap();
+        let ssh_no_arc = trigger_external_deploy(
+            &no_archive_dir,
+            "demo-app",
+            "ssh",
+            "2.0.0",
+            Some("ssh://deploy@127.0.0.1:22"),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(ssh_no_arc.command_preview.contains("cd '/srv/demo-app'"));
+        assert!(
+            ssh_no_arc
+                .command_preview
+                .contains("releases/v2.0.0/.env.prod.example")
+        );
+        let _ = fs::remove_dir_all(&no_archive_dir);
+
+        // Captured webhooks across 1panel, coolify, dokploy + redirect refusal + secret redaction
+        type RecMap = Arc<Mutex<Vec<(String, Vec<(String, String)>, serde_json::Value)>>>;
+        let recorded: RecMap = Arc::new(Mutex::new(Vec::new()));
+        let redirect_target_hit = Arc::new(AtomicBool::new(false));
+        let rec_1p = recorded.clone();
+        let rec_co = recorded.clone();
+        let rec_dk = recorded.clone();
+        let redir_hit_post = redirect_target_hit.clone();
+        let redir_hit_get = redirect_target_hit.clone();
+
+        let app = Router::new()
+            .route(
+                "/1panel",
+                post(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let r = rec_1p.clone();
+                    async move {
+                        let hdrs = headers
+                            .iter()
+                            .map(|(k, v)| {
+                                (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())
+                            })
+                            .collect();
+                        r.lock().unwrap().push(("1panel".to_string(), hdrs, body));
+                        // Echo secret back in error/body to verify N-26 redaction in deploy-history.json!
+                        "ok DB_PASS=\"superSecret999\" Bearer sk-live1234567890abcdef"
+                    }
+                }),
+            )
+            .route(
+                "/coolify",
+                post(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let r = rec_co.clone();
+                    async move {
+                        let hdrs = headers
+                            .iter()
+                            .map(|(k, v)| {
+                                (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())
+                            })
+                            .collect();
+                        r.lock().unwrap().push(("coolify".to_string(), hdrs, body));
+                        Json(serde_json::json!({"ok": true}))
+                    }
+                }),
+            )
+            .route(
+                "/dokploy",
+                post(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let r = rec_dk.clone();
+                    async move {
+                        let hdrs = headers
+                            .iter()
+                            .map(|(k, v)| {
+                                (k.as_str().to_string(), v.to_str().unwrap_or("").to_string())
+                            })
+                            .collect();
+                        r.lock().unwrap().push(("dokploy".to_string(), hdrs, body));
+                        Json(serde_json::json!({"ok": true}))
+                    }
+                }),
+            )
+            .route(
+                "/redirect",
+                post(|| async {
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header("location", "/redirect-target")
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/redirect-target",
+                post(move || {
+                    let flag = redir_hit_post.clone();
+                    async move {
+                        flag.store(true, Ordering::SeqCst);
+                        "should never be reached"
+                    }
+                })
+                .get(move || {
+                    let flag = redir_hit_get.clone();
+                    async move {
+                        flag.store(true, Ordering::SeqCst);
+                        "should never be reached"
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. 1Panel
+        let rep_1p = trigger_external_deploy(
+            &dir,
+            "demo-app",
+            "1panel",
+            "2.0.0",
+            Some(&format!("http://{addr}/1panel")),
+            Some("tok-1p"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(rep_1p.triggered);
+        assert!(
+            !rep_1p.response_excerpt.contains("superSecret999")
+                && !rep_1p.response_excerpt.contains("sk-live1234567890abcdef"),
+            "N-26 excerpt must redact secrets: {}",
+            rep_1p.response_excerpt
+        );
+
+        // 2. Coolify
+        let rep_co = trigger_external_deploy(
+            &dir,
+            "demo-app",
+            "coolify",
+            "2.0.0",
+            Some(&format!("http://{addr}/coolify")),
+            Some("tok-co"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(rep_co.triggered);
+
+        // 3. Dokploy
+        let rep_dk = trigger_external_deploy(
+            &dir,
+            "demo-app",
+            "dokploy",
+            "2.0.0",
+            Some(&format!("http://{addr}/dokploy")),
+            Some("tok-dk"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(rep_dk.triggered);
+
+        // 4. N-06 Redirect MUST be refused without following
+        let rep_redir = trigger_external_deploy(
+            &dir,
+            "demo-app",
+            "coolify",
+            "2.0.0",
+            Some(&format!("http://{addr}/redirect")),
+            Some("tok-secret"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!rep_redir.triggered);
+        assert_eq!(rep_redir.http_status, Some(302));
+        assert!(rep_redir.response_excerpt.contains("重定向"));
+        assert!(
+            !redirect_target_hit.load(Ordering::SeqCst),
+            "redirect target MUST NEVER be requested"
+        );
+
+        let items = recorded.lock().unwrap().clone();
+        assert_eq!(items.len(), 3);
+
+        // Inspect 1Panel headers & payload
+        let (_, h1, p1) = &items[0];
+        let get_h = |hdrs: &[(String, String)], name: &str| -> Option<String> {
+            hdrs.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        let ts1 = get_h(h1, "1panel-timestamp").expect("1Panel-Timestamp");
+        assert_eq!(
+            get_h(h1, "1panel-token").as_deref(),
+            Some(md5_hex(format!("1paneltok-1p{ts1}").as_bytes()).as_str())
+        );
+        assert_eq!(get_h(h1, "x-1panel-token").as_deref(), Some("tok-1p"));
+        assert!(
+            get_h(h1, "authorization").is_none(),
+            "1Panel must not send redundant Bearer header"
+        );
+        assert_eq!(p1["name"], "demo-app");
+        assert_eq!(p1["content"], compose_body);
+        assert_eq!(p1["env_example_content"], "APP_PORT=8080\nDB_PASS=\n");
+        assert!(p1["dockerfiles"]["Dockerfile"].as_str().unwrap().contains("USER nginx"));
+        assert!(p1["dockerfiles"]["Dockerfile.api"].as_str().unwrap().contains("USER appuser"));
+        assert_eq!(p1["archive_filename"], "demo-app-v2.0.0-delivery.tar.gz");
+        assert_eq!(p1["archive_base64"], B64.encode(archive_bytes));
+
+        // Inspect Coolify headers & payload
+        let (_, h2, p2) = &items[1];
+        assert_eq!(get_h(h2, "authorization").as_deref(), Some("Bearer tok-co"));
+        assert_eq!(p2["docker_compose_raw"], compose_body);
+        assert_eq!(p2["tag"], "v2.0.0");
+        assert_eq!(p2["force"], true);
+
+        // Inspect Dokploy headers & payload
+        let (_, h3, p3) = &items[2];
+        assert_eq!(get_h(h3, "x-api-key").as_deref(), Some("tok-dk"));
+        assert!(
+            get_h(h3, "authorization").is_none(),
+            "Dokploy must not send redundant Bearer header"
+        );
+        assert_eq!(p3["composeRaw"], compose_body);
+        assert_eq!(p3["sourceType"], "raw");
+
+        // N-26: deploy-history.json MUST NOT contain raw secrets
+        let history_raw = fs::read_to_string(dir.join(".wpmmcc-dev/deploy-history.json")).unwrap();
+        assert!(!history_raw.contains("superSecret999"));
+        assert!(!history_raw.contains("sk-live1234567890abcdef"));
+        assert!(history_raw.contains("***REDACTED***"));
+
+        srv.abort();
+        let _ = fs::remove_dir_all(dir);
     }
 }

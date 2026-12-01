@@ -548,7 +548,7 @@ export default function AdminConsolePanel({
 
       {!unlocked ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-slate-600">
-          请在上方输入管理员密钥 `X-Admin-Secret`（以及服务端启用的可选 `X-Admin-Totp` 与审计操作人 `X-Admin-Actor`）后解锁后台控制台。密钥仅保存在当前内存，绝不写入本地磁盘。
+          请在上方输入管理员密钥 X-Admin-Secret（以及服务端启用的可选 X-Admin-Totp 与审计操作人 X-Admin-Actor）后解锁后台控制台。密钥仅保存在当前内存，绝不写入本地磁盘。
         </div>
       ) : (
         <>
@@ -668,7 +668,7 @@ export default function AdminConsolePanel({
               {overview && (
                 <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
                   <div className="mb-2 font-semibold text-slate-900">
-                    云端控制面原始概览指标 (`/v1/admin/overview`)
+                    云端控制面原始概览指标 (/v1/admin/overview)
                   </div>
                   <pre className="max-h-72 overflow-auto rounded-xl bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
                     {JSON.stringify(overview, null, 2)}
@@ -687,10 +687,10 @@ export default function AdminConsolePanel({
                   <div>
                     <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
                       <UploadCloud className="h-4 w-4 text-sky-600" />
-                      <span>发布官方免费系统模板 (`.tplpkg`)</span>
+                      <span>发布官方免费系统模板 (.tplpkg)</span>
                     </div>
                     <p className="mt-0.5 text-[11px] text-slate-500">
-                      以官方系统身份直传 `.tplpkg` 并自动标记 `is_official: true` 与 `free_public`，立即供所有端侧免登录检索与 CDN 获取。
+                      以官方系统身份直传 .tplpkg 并自动标记 is_official: true 与 free_public，立即供所有端侧免登录检索与 CDN 获取。
                     </p>
                   </div>
                   <span className="rounded-full bg-sky-100 px-2.5 py-0.5 text-[11px] font-semibold text-sky-800">
@@ -812,7 +812,7 @@ export default function AdminConsolePanel({
                       模板安全扫描与人工审核队列
                     </h3>
                     <p className="text-[11px] text-slate-500">
-                      可查看 `.tplpkg` 自动安全扫描结果（`security_scan_json`），执行 Approve / Reject / Suspend。
+                      可查看 .tplpkg 自动安全扫描结果（security_scan_json），执行 Approve / Reject / Suspend。
                     </p>
                   </div>
                   <input
@@ -1264,7 +1264,7 @@ export default function AdminConsolePanel({
             <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-slate-900">
-                  不可篡改管理员审计日志 (`/v1/admin/audit-logs`)
+                  不可篡改管理员审计日志 (/v1/admin/audit-logs)
                 </h3>
                 <input
                   value={auditSearch}
@@ -1376,7 +1376,7 @@ export default function AdminConsolePanel({
                 if (!parsed) {
                   return (
                     <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-slate-600">
-                      该模板暂无 `security_scan_json` 自动扫描明细（可能由早期 Base64 接口上传）。
+                      该模板暂无 security_scan_json 自动扫描明细（可能由早期 Base64 接口上传）。
                     </div>
                   );
                 }

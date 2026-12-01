@@ -1015,6 +1015,9 @@ compose_file = "deploy/docker-compose.yml"
 port = 18345
 health_url = "http://127.0.0.1:{{port}}/server/health"
 
+[services.runtimes]
+python = "3.12"
+
 [[services]]
 id = "edge"
 label = "Caddy API 网关"
@@ -2091,6 +2094,9 @@ label = "Flutter 客户端"
 provider = "flutter"
 workdir = "."
 
+[services.runtimes]
+python = "3.12"
+
 [[services]]
 id = "android"
 label = "Android Gradle / ADB"
@@ -2281,6 +2287,9 @@ id = "firmware"
 label = "PlatformIO 固件工程"
 provider = "platformio"
 workdir = "."
+
+[services.runtimes]
+python = "3.12"
 
 [[services]]
 id = "arduino"
@@ -2705,6 +2714,14 @@ mod tests {
                     );
                 }
             }
+            assert!(
+                recipe
+                    .services
+                    .iter()
+                    .any(|s| s.runtimes.contains_key("python")),
+                "T7: template {} must declare [services.runtimes].python on at least one service",
+                spec.id
+            );
         }
 
         let _ = fs::remove_dir_all(&root);

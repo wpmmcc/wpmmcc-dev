@@ -7756,6 +7756,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
  "toml 0.8.2",
@@ -7770,6 +7771,7 @@ dependencies = [
  "wpmmcc-preview-proxy",
  "wpmmcc-protocol",
  "wpmmcc-runtime-mgr",
+ "zstd",
 ]
 
 [[package]]
@@ -7792,6 +7794,7 @@ dependencies = [
  "tokio",
  "uuid",
  "walkdir",
+ "wpmmcc-env-providers",
  "wpmmcc-protocol",
 ]
 

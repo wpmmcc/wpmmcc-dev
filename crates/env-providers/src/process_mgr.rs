@@ -29,6 +29,8 @@ pub struct ManagedProcessRecord {
     pub log_path: String,
     #[serde(default)]
     pub command_fingerprint: Option<String>,
+    #[serde(default)]
+    pub os_start_marker: Option<String>,
 }
 
 /// Manages local background service processes spawned by `EnvironmentProvider::up`.
@@ -156,6 +158,7 @@ impl ProcessManager {
                 &effective_cmd,
                 allocated_port,
             )),
+            os_start_marker: capture_pid_start_marker(pid),
         };
 
         let pid_file = pids_dir.join(format!("{}.json", spec.id));
@@ -1153,8 +1156,87 @@ fn parse_fingerprint_field<'a>(fp: &'a str, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Capture an OS-native process start marker (`ps -o lstart=` on Unix,
+/// `Win32_Process.CreationDate.Ticks` on Windows) so PID reuse can be detected reliably.
+pub fn capture_pid_start_marker(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "lstart="])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let marker = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!marker.is_empty()).then_some(marker)
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction SilentlyContinue).CreationDate.Ticks"
+                ),
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let marker = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!marker.is_empty() && marker.chars().all(|c| c.is_ascii_digit())).then_some(marker)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_image_matches_record(image_lower: &str, rec: &ManagedProcessRecord) -> bool {
+    let clean = image_lower.trim().trim_matches('"');
+    if clean.is_empty() {
+        return false;
+    }
+    // Managed Windows services are launched via `cmd /C svc-<id>-launch.cmd`.
+    if clean == "cmd.exe" {
+        return true;
+    }
+    if let Some(fp) = rec
+        .command_fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let exec_tok = parse_fingerprint_field(fp, "exec")
+            .unwrap_or(fp)
+            .to_ascii_lowercase();
+        if !exec_tok.is_empty()
+            && (clean == exec_tok || clean == format!("{exec_tok}.exe"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn verify_pid_matches_record(rec: &ManagedProcessRecord) -> bool {
     if rec.pid <= 1 || rec.pid == std::process::id() || !is_pid_alive(rec.pid) {
+        return false;
+    }
+
+    if let Some(expected_marker) = rec
+        .os_start_marker
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && capture_pid_start_marker(rec.pid).as_deref() != Some(expected_marker)
+    {
         return false;
     }
 
@@ -1200,29 +1282,7 @@ fn verify_pid_matches_record(rec: &ManagedProcessRecord) -> bool {
             .and_then(|l| l.split(',').next())
             .unwrap_or("")
             .trim_matches('"');
-        if matches!(
-            image,
-            "cmd.exe"
-                | "powershell.exe"
-                | "pwsh.exe"
-                | "python.exe"
-                | "python3.exe"
-                | "node.exe"
-                | "uv.exe"
-                | "mise.exe"
-                | "caddy.exe"
-                | "ollama.exe"
-                | "ping.exe"
-        ) {
-            return true;
-        }
-        if let Some(fp) = rec.command_fingerprint.as_deref() {
-            let exec_tok = parse_fingerprint_field(fp, "exec").unwrap_or(fp).to_ascii_lowercase();
-            if !exec_tok.is_empty() && image.starts_with(&exec_tok) {
-                return true;
-            }
-        }
-        false
+        windows_image_matches_record(image, rec)
     }
 }
 
@@ -1262,6 +1322,17 @@ fn cmdline_matches_managed_record(cmdline_lower: &str, rec: &ManagedProcessRecor
         || cmdline_lower.starts_with("sh -c")
         || cmdline_lower.contains("dash -c ")
         || cmdline_lower.contains("bash -c ");
+    let has_start_marker = rec
+        .os_start_marker
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let svc_lower = rec.service_id.to_ascii_lowercase();
+    let matches_port_or_service = |port_opt: Option<&str>| -> bool {
+        let port_hit = port_opt.is_some_and(|p| !p.is_empty() && cmdline_lower.contains(p));
+        let svc_hit = !svc_lower.is_empty() && cmdline_lower.contains(&svc_lower);
+        port_hit || svc_hit
+    };
 
     if let Some(fp) = rec.command_fingerprint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let exec_tok = parse_fingerprint_field(fp, "exec")
@@ -1272,25 +1343,19 @@ fn cmdline_matches_managed_record(cmdline_lower: &str, rec: &ManagedProcessRecor
             .or_else(|| rec.port.map(|p| p.to_string()));
 
         if exec_family_matches_cmdline(&exec_tok, cmdline_lower) {
+            if !has_start_marker && rec.port.is_some() {
+                return matches_port_or_service(port_tok.as_deref());
+            }
             return true;
         }
-        if is_shell_wrapper {
-            if let Some(ref port_s) = port_tok
-                && !port_s.is_empty()
-                && cmdline_lower.contains(port_s)
-            {
-                return true;
-            }
-            let svc_lower = rec.service_id.to_ascii_lowercase();
-            if !svc_lower.is_empty() && cmdline_lower.contains(&svc_lower) {
-                return true;
-            }
+        if is_shell_wrapper && matches_port_or_service(port_tok.as_deref()) {
+            return true;
         }
         return false;
     }
 
-    // Legacy PID records without `command_fingerprint`: match only known managed shell/runtime tokens
-    // or explicit service port / service_id in a shell command.
+    // Legacy PID records without `command_fingerprint`: match only known managed shell/runtime tokens,
+    // and when `os_start_marker` is absent with a known port, require `port` or `service_id` in cmdline.
     const MANAGED_TOKENS: &[&str] = &[
         "sh -c",
         "bash -c",
@@ -1310,6 +1375,12 @@ fn cmdline_matches_managed_record(cmdline_lower: &str, rec: &ManagedProcessRecor
         "arduino-cli",
         "sleep ",
     ];
+    let port_str = rec.port.map(|p| p.to_string());
+    if !has_start_marker && rec.port.is_some() {
+        return matches_port_or_service(port_str.as_deref())
+            && (MANAGED_TOKENS.iter().any(|t| cmdline_lower.contains(t))
+                || port_str.as_deref().is_some_and(|p| cmdline_lower.contains(p)));
+    }
     if MANAGED_TOKENS.iter().any(|t| cmdline_lower.contains(t)) {
         return true;
     }
@@ -1322,34 +1393,39 @@ fn cmdline_matches_managed_record(cmdline_lower: &str, rec: &ManagedProcessRecor
 }
 
 #[cfg(unix)]
-fn is_unix_process_group_leader(pid: u32) -> bool {
-    let Ok(out) = std::process::Command::new("ps")
+fn unix_pgid_of(pid: u32) -> Option<u32> {
+    let out = std::process::Command::new("ps")
         .args(["-o", "pgid=", "-p", &pid.to_string()])
         .stdin(Stdio::null())
         .output()
-    else {
-        return false;
-    };
+        .ok()?;
     if !out.status.success() {
-        return false;
+        return None;
     }
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u32>()
-        .is_ok_and(|pgid| pgid == pid)
+    String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
 }
 
-/// Forcefully kill a spawned process group (Unix, only when `pgid == pid`) or process tree (Windows).
+#[cfg(unix)]
+fn is_unix_process_group_leader(pid: u32) -> bool {
+    unix_pgid_of(pid).is_some_and(|pgid| pgid == pid)
+}
+
+/// Forcefully kill a spawned process group (Unix) or process tree (Windows).
+/// On Unix, signals `-pid` when `pid` is its own process group leader OR when `pid` has already
+/// exited (e.g. shell exited leaving background grandchildren in group `pid`) while never
+/// signaling our own process group.
 pub async fn kill_process_group_force(pid: u32) -> bool {
     if pid <= 1 || pid == std::process::id() {
         return false;
     }
     #[cfg(unix)]
     {
+        let our_pgid = unix_pgid_of(std::process::id());
         let pg_leader = is_unix_process_group_leader(pid);
+        let orphaned_group = !is_pid_alive(pid) && our_pgid != Some(pid);
         let pgid_target = format!("-{pid}");
         let pid_str = pid.to_string();
-        let pg_ok = if pg_leader {
+        let pg_ok = if (pg_leader || orphaned_group) && our_pgid != Some(pid) {
             let term = tokio::process::Command::new("kill")
                 .args(["-TERM", "--", &pgid_target])
                 .stdout(Stdio::null())
@@ -1747,6 +1823,7 @@ mod tests {
             started_at: Utc::now().to_rfc3339(),
             log_path: String::new(),
             command_fingerprint: Some("exec=python3|svc=api|port=18912".to_string()),
+            os_start_marker: None,
         };
         let pid_file = pids_dir.join("api.json");
         fs::write(&pid_file, serde_json::to_string_pretty(&stale_rec).unwrap()).unwrap();
@@ -1761,8 +1838,13 @@ mod tests {
             "unrelated process MUST remain alive after stale PID cleanup"
         );
 
-        // Verify macOS Python.framework argv[0] (`.../Python -m http.server 18100`) matches `exec=python3`
+        // Verify macOS Python.framework argv[0] (`.../Python -m http.server 18912`) matches `exec=python3`
         assert!(cmdline_matches_managed_record(
+            "/usr/local/cellar/python@3.15/3.15.2/frameworks/python.framework/versions/3.15/resources/python.app/contents/macos/python -m http.server 18912",
+            &stale_rec,
+        ));
+        // N-16: Legacy record without `os_start_marker` MUST NOT match an unrelated Python process on a different port!
+        assert!(!cmdline_matches_managed_record(
             "/usr/local/cellar/python@3.15/3.15.2/frameworks/python.framework/versions/3.15/resources/python.app/contents/macos/python -m http.server 18100",
             &stale_rec,
         ));
@@ -1774,5 +1856,84 @@ mod tests {
         let _ = unrelated.kill().await;
         let _ = unrelated.wait().await;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn n16_os_start_marker_rejects_mismatched_start_time_and_matches_live_service() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("15")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let real_marker = capture_pid_start_marker(pid).expect("must capture Unix lstart marker");
+
+        let matching_rec = ManagedProcessRecord {
+            service_id: "worker".to_string(),
+            pid,
+            port: Some(18950),
+            started_at: Utc::now().to_rfc3339(),
+            log_path: String::new(),
+            command_fingerprint: Some("exec=sleep|svc=worker|port=18950".to_string()),
+            os_start_marker: Some(real_marker.clone()),
+        };
+        assert!(verify_pid_matches_record(&matching_rec));
+
+        // Mismatched OS start marker MUST reject even when PID & cmdline match (PID reuse defense).
+        let reused_rec = ManagedProcessRecord {
+            os_start_marker: Some("Mon Jan  1 00:00:01 2001".to_string()),
+            ..matching_rec.clone()
+        };
+        assert!(!verify_pid_matches_record(&reused_rec));
+
+        // Legacy record (no os_start_marker) with port must require port or service_id in cmdline.
+        let legacy_no_port_match = ManagedProcessRecord {
+            os_start_marker: None,
+            ..matching_rec
+        };
+        assert!(!cmdline_matches_managed_record("sleep 15", &legacy_no_port_match));
+        assert!(cmdline_matches_managed_record(
+            "python3 worker.py --port 18950",
+            &ManagedProcessRecord {
+                command_fingerprint: Some("exec=python3|svc=worker|port=18950".to_string()),
+                ..legacy_no_port_match.clone()
+            }
+        ));
+        assert!(!cmdline_matches_managed_record(
+            "python3 unrelated_script.py",
+            &ManagedProcessRecord {
+                command_fingerprint: Some("exec=python3|svc=worker|port=18950".to_string()),
+                ..legacy_no_port_match
+            }
+        ));
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+
+    #[test]
+    fn n16_windows_image_verification_rejects_unrelated_allowlist_images() {
+        let rec = ManagedProcessRecord {
+            service_id: "api".to_string(),
+            pid: 4242,
+            port: Some(8080),
+            started_at: Utc::now().to_rfc3339(),
+            log_path: String::new(),
+            command_fingerprint: Some("exec=python3|svc=api|port=8080".to_string()),
+            os_start_marker: Some("638000000000000000".to_string()),
+        };
+        assert!(windows_image_matches_record("cmd.exe", &rec));
+        assert!(windows_image_matches_record("python3.exe", &rec));
+        assert!(
+            !windows_image_matches_record("node.exe", &rec),
+            "unrelated node.exe must NOT match a python3 service record"
+        );
+        assert!(
+            !windows_image_matches_record("powershell.exe", &rec),
+            "unrelated powershell.exe must NOT match a python3 service record"
+        );
     }
 }

@@ -28,6 +28,9 @@ interface Props {
 
 interface InlineRetestResult {
   targetId: string;
+  issueUpdatedAt: string;
+  issueStatus: IssueRecordDto["status"];
+  replayedInputs?: Record<string, string>;
   ok: boolean;
   exitCode?: number;
   durationMs?: number;
@@ -55,7 +58,13 @@ function formatIssueStatus(status: IssueRecordDto["status"]): { label: string; c
 
 function adapterSortRank(adp: AgentAdapterDto): number {
   if (adp.status === "connected_healthy") return 0;
-  if (adp.status === "installed_not_connected" || adp.status === "guided_manual_ready") return 1;
+  if (
+    adp.status === "connected_needs_update" ||
+    adp.status === "installed_not_connected" ||
+    adp.status === "guided_manual_ready"
+  ) {
+    return 1;
+  }
   if (adp.recommended) return 2;
   return 3;
 }
@@ -64,6 +73,8 @@ function formatAdapterStatus(status: string): string {
   switch (status) {
     case "connected_healthy":
       return "已连接就绪";
+    case "connected_needs_update":
+      return "配置需更新或修复";
     case "installed_not_connected":
       return "已检测到本机安装 · 待接入";
     case "guided_manual_ready":
@@ -97,9 +108,10 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
   const [creatingIssue, setCreatingIssue] = useState(false);
   const [issueActionMsg, setIssueActionMsg] = useState<string | null>(null);
 
-  // Inline retest verification state (F7)
+  // Inline retest verification state (F7 / N-10)
   const [retestingIssueId, setRetestingIssueId] = useState<string | null>(null);
   const [retestResults, setRetestResults] = useState<Record<string, InlineRetestResult>>({});
+  const [selectedRetestTargets, setSelectedRetestTargets] = useState<Record<string, string>>({});
 
   const trimmedProjectDir = projectDir.trim();
   const hasProjectDir = trimmedProjectDir.length > 0;
@@ -144,6 +156,7 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
     setIssues([]);
     setRunTargets([]);
     setRetestResults({});
+    setSelectedRetestTargets({});
     setIssueActionMsg(null);
     setNewIssueTargetId("");
   }, [projectDir]);
@@ -216,20 +229,28 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
     }
   };
 
-  const handleRetestIssue = async (issueId: string, targetId: string) => {
-    if (!hasProjectDir) return;
+  const handleRetestIssue = async (iss: IssueRecordDto, targetId: string) => {
+    if (!hasProjectDir || !targetId) return;
     const targetDir = projectDir;
+    const issueId = iss.issue_id;
     setRetestingIssueId(issueId);
     try {
       const targetDef = runTargets.find((tg) => tg.id === targetId);
-      const inputs: Record<string, string> = {};
+      const defaults: Record<string, string> = {};
       if (targetDef?.inputs) {
         for (const inp of targetDef.inputs) {
           if (inp.default != null) {
-            inputs[inp.name] = inp.default;
+            defaults[inp.name] = inp.default;
           }
         }
       }
+      const savedInputs = iss.target_inputs ?? {};
+      const inputs: Record<string, string> = {
+        ...defaults,
+        ...savedInputs,
+      };
+      const replayedInputs =
+        Object.keys(savedInputs).length > 0 ? { ...savedInputs } : undefined;
       const res = await dispatch(targetDir, {
         command: "test_run",
         params: { target_id: targetId, inputs },
@@ -240,6 +261,9 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
           ...prev,
           [issueId]: {
             targetId,
+            issueUpdatedAt: iss.updated_at,
+            issueStatus: iss.status,
+            replayedInputs,
             ok: false,
             error: res.error?.message ?? "重跑验证失败",
           },
@@ -250,6 +274,9 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
           ...prev,
           [issueId]: {
             targetId,
+            issueUpdatedAt: iss.updated_at,
+            issueStatus: iss.status,
+            replayedInputs,
             ok: exec.exit_code === 0,
             exitCode: exec.exit_code,
             durationMs: exec.duration_ms,
@@ -265,6 +292,12 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
 
   const handleVerifyIssue = async (id: string, approved: boolean) => {
     const targetDir = projectDir;
+    setRetestResults((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     const res = await dispatch(targetDir, {
       command: "issue_verify",
       params: { issue_id: id, approved },
@@ -357,18 +390,28 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
         (adp.skills_path?.startsWith(normalizedProjectPrefix) ?? false) ||
         (adp.config_path?.includes(".agents/plugins/wpmmcc-dev") ?? false) ||
         (adp.skills_path?.includes(".agents/plugins/wpmmcc-dev") ?? false));
+    const isProjectOnly = adp.supported_scopes === "project";
     const isGlobalOnly = adp.supported_scopes === "global_only";
+    const needsUpdate = adp.status === "connected_needs_update";
+    const missingBinary = adp.mcp_binary_exists === false;
     const projectBtnDisabled = !hasProjectDir || isGlobalOnly;
     const projectBtnTooltip = isGlobalOnly
       ? "该工具仅支持全局配置，请使用右侧一键配置"
       : hasProjectDir
         ? "仅写入当前项目 .agents/plugins/wpmmcc-dev/ 或项目 MCP 配置，不触碰全局用户配置"
         : "请先在顶部选择或填写当前项目目录";
+    const projectOnlyPrimaryTooltip = hasProjectDir
+      ? "该工具仅支持项目级配置，将写入当前项目工作区配置目录"
+      : "请先在顶部选择或填写当前项目目录后再接入该工具";
 
     return (
       <div
         key={adp.id}
-        className="rounded-xl border border-slate-100 bg-slate-50 px-3 py-2.5 text-xs"
+        className={`rounded-xl border px-3 py-2.5 text-xs ${
+          needsUpdate || missingBinary
+            ? "border-amber-200 bg-amber-50/40"
+            : "border-slate-100 bg-slate-50"
+        }`}
       >
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0 flex-1">
@@ -377,6 +420,11 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
               {adp.recommended && (
                 <span className="inline-flex items-center gap-0.5 rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800">
                   <Sparkles className="h-2.5 w-2.5" /> 新手推荐
+                </span>
+              )}
+              {isProjectOnly && (
+                <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
+                  仅项目级接入
                 </span>
               )}
               <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-slate-500">
@@ -391,15 +439,21 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
               >
                 {adp.skills_synced ? "SKILL.md 已同步" : "SKILL.md 待同步"}
               </span>
+              {needsUpdate && (
+                <span className="inline-flex items-center gap-0.5 rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                  <AlertTriangle className="h-2.5 w-2.5" /> 配置需更新
+                </span>
+              )}
               {typeof adp.mcp_binary_exists === "boolean" && (
                 <span
-                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                  className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium ${
                     adp.mcp_binary_exists
                       ? "bg-emerald-50 text-emerald-700"
-                      : "bg-amber-100 text-amber-800"
+                      : "border border-rose-200 bg-rose-100 text-rose-800"
                   }`}
                 >
-                  {adp.mcp_binary_exists ? "MCP 程序就绪" : "未找到 MCP 可执行文件"}
+                  {!adp.mcp_binary_exists && <AlertTriangle className="h-2.5 w-2.5" />}
+                  {adp.mcp_binary_exists ? "MCP 程序就绪" : "MCP 程序缺失/需修复"}
                 </span>
               )}
             </div>
@@ -407,34 +461,74 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
               状态：{formatAdapterStatus(adp.status)}
               {adp.config_path ? ` · 配置: ${adp.config_path}` : ""}
             </div>
+            {(needsUpdate || missingBinary) && (
+              <div className="mt-1 text-[11px] text-amber-900">
+                {missingBinary
+                  ? "未检测到有效的本地 MCP 可执行文件，建议重新一键接入以刷新指向路径。"
+                  : "当前配置已过期或与最新规则不一致，建议重新接入更新配置。"}
+              </div>
+            )}
           </div>
           <div className="flex shrink-0 flex-wrap gap-1.5">
-            <button
-              onClick={() => void handleInstallAgent(adp.id, "project")}
-              disabled={projectBtnDisabled}
-              title={projectBtnTooltip}
-              className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-emerald-800 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              项目插件接入
-            </button>
-            {adp.status === "connected_healthy" ? (
-              <button
-                onClick={() =>
-                  void handleUninstallAgent(adp.id, isProjectScoped ? "project" : "global")
-                }
-                className="rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-rose-700 hover:bg-rose-50"
-              >
-                卸载插件
-              </button>
+            {isProjectOnly ? (
+              adp.status === "connected_healthy" ? (
+                <button
+                  onClick={() => void handleUninstallAgent(adp.id, "project")}
+                  disabled={!hasProjectDir}
+                  title={projectOnlyPrimaryTooltip}
+                  className="rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  卸载项目插件
+                </button>
+              ) : (
+                <button
+                  onClick={() => void handleInstallAgent(adp.id, "project")}
+                  disabled={!hasProjectDir}
+                  title={projectOnlyPrimaryTooltip}
+                  className="rounded-lg bg-slate-900 px-2.5 py-1 text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {needsUpdate
+                    ? "修复项目接入（需人工确认）"
+                    : "项目一键接入（需人工确认）"}
+                </button>
+              )
             ) : (
-              <button
-                onClick={() => void handleInstallAgent(adp.id, "global")}
-                className="rounded-lg bg-slate-900 px-2.5 py-1 text-white hover:bg-slate-800"
-              >
-                {adp.install_mode === "guided_manual_global"
-                  ? "同步 Skill 并生成片段"
-                  : "一键配置 (L3)"}
-              </button>
+              <>
+                <button
+                  onClick={() => void handleInstallAgent(adp.id, "project")}
+                  disabled={projectBtnDisabled}
+                  title={projectBtnTooltip}
+                  className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-emerald-800 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  项目插件接入
+                </button>
+                {adp.status === "connected_healthy" ? (
+                  <button
+                    onClick={() =>
+                      void handleUninstallAgent(adp.id, isProjectScoped ? "project" : "global")
+                    }
+                    className="rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-rose-700 hover:bg-rose-50"
+                  >
+                    卸载插件
+                  </button>
+                ) : (
+                  <button
+                    onClick={() =>
+                      void handleInstallAgent(
+                        adp.id,
+                        needsUpdate && isProjectScoped ? "project" : "global"
+                      )
+                    }
+                    className="rounded-lg bg-slate-900 px-2.5 py-1 text-white hover:bg-slate-800"
+                  >
+                    {adp.install_mode === "guided_manual_global"
+                      ? "同步 Skill 并生成片段"
+                      : needsUpdate
+                        ? "重新配置修复（需人工确认）"
+                        : "一键配置（需人工确认）"}
+                  </button>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -578,13 +672,22 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
           <div className="space-y-2.5">
             {issues.map((iss) => {
               const statusMeta = formatIssueStatus(iss.status);
-              const retestTargetId = iss.target_id || runTargets[0]?.id || null;
-              const retestRes = retestResults[iss.issue_id];
+              const retestTargetId = iss.target_id || null;
+              const manualTargetId = selectedRetestTargets[iss.issue_id] ?? "";
+              const rawRetestRes = retestResults[iss.issue_id];
+              const retestRes =
+                rawRetestRes &&
+                rawRetestRes.issueUpdatedAt === iss.updated_at &&
+                rawRetestRes.issueStatus === iss.status
+                  ? rawRetestRes
+                  : undefined;
+              const targetInputEntries = Object.entries(iss.target_inputs ?? {});
+              const isRetestableStatus =
+                iss.status === "ready_for_retest" ||
+                iss.status === "open" ||
+                iss.status === "reopened";
               const canShowRetest =
-                Boolean(retestTargetId) &&
-                (iss.status === "ready_for_retest" ||
-                  iss.status === "open" ||
-                  iss.status === "reopened");
+                isRetestableStatus && (Boolean(retestTargetId) || runTargets.length > 0);
               return (
                 <div
                   key={iss.issue_id}
@@ -610,6 +713,20 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
                   </div>
                   <div className="mt-1 font-semibold text-slate-800">{iss.title}</div>
                   <p className="mt-1 whitespace-pre-wrap text-slate-600">{iss.description}</p>
+
+                  {targetInputEntries.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px]">
+                      <span className="font-medium text-slate-600">复现参数：</span>
+                      {targetInputEntries.map(([k, v]) => (
+                        <span
+                          key={k}
+                          className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 font-mono text-indigo-800"
+                        >
+                          {k}={v}
+                        </span>
+                      ))}
+                    </div>
+                  )}
 
                   {(iss.page_url || iss.expected_behavior || iss.repro_steps) && (
                     <div className="mt-2 space-y-1 rounded-lg border border-slate-200/70 bg-white px-2.5 py-2 text-[11px] text-slate-600">
@@ -640,7 +757,7 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
                     </p>
                   )}
 
-                  {/* Inline Retest Output (F7) */}
+                  {/* Inline Retest Output (F7 / N-10) */}
                   {retestRes && (
                     <div
                       className={`mt-2 space-y-1 rounded-lg border p-2 font-mono text-[10px] ${
@@ -667,6 +784,20 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
                           </span>
                         )}
                       </div>
+                      {retestRes.replayedInputs &&
+                        Object.keys(retestRes.replayedInputs).length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1 font-sans text-[10px] text-slate-700">
+                            <span>已回放参数：</span>
+                            {Object.entries(retestRes.replayedInputs).map(([k, v]) => (
+                              <span
+                                key={k}
+                                className="rounded bg-white/80 px-1 py-0.5 font-mono text-[10px]"
+                              >
+                                {k}={v}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       {retestRes.error && <div className="font-sans">{retestRes.error}</div>}
                       {retestRes.stdout && (
                         <pre className="max-h-24 overflow-auto whitespace-pre-wrap rounded bg-slate-900 p-1.5 text-slate-100">
@@ -682,12 +813,12 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
                   )}
 
                   {(canShowRetest || iss.status === "ready_for_retest") && (
-                    <div className="mt-2 flex flex-wrap gap-2">
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
                       {canShowRetest && retestTargetId && (
                         <button
                           type="button"
                           disabled={retestingIssueId === iss.issue_id}
-                          onClick={() => void handleRetestIssue(iss.issue_id, retestTargetId)}
+                          onClick={() => void handleRetestIssue(iss, retestTargetId)}
                           className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2.5 py-1 font-medium text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
                         >
                           <Play className="h-3 w-3" />
@@ -696,6 +827,45 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
                             : `一键重跑验证 (${retestTargetId})`}
                         </button>
                       )}
+                      {canShowRetest && !retestTargetId && runTargets.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <select
+                            value={manualTargetId}
+                            onChange={(e) =>
+                              setSelectedRetestTargets((prev) => ({
+                                ...prev,
+                                [iss.issue_id]: e.target.value,
+                              }))
+                            }
+                            aria-label={`选择问题 ${iss.issue_id} 要重跑的测试目标`}
+                            className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700"
+                          >
+                            <option value="">选择要重跑的测试目标...</option>
+                            {runTargets.map((tg) => (
+                              <option key={tg.id} value={tg.id}>
+                                {tg.label} ({tg.id})
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={!manualTargetId || retestingIssueId === iss.issue_id}
+                            onClick={() => {
+                              if (manualTargetId) {
+                                void handleRetestIssue(iss, manualTargetId);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2.5 py-1 font-medium text-indigo-800 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            <Play className="h-3 w-3" />
+                            {retestingIssueId === iss.issue_id
+                              ? "重跑验证中..."
+                              : manualTargetId
+                                ? `一键重跑验证 (${manualTargetId})`
+                                : "运行所选目标"}
+                          </button>
+                        </div>
+                      )}
                       {iss.status === "ready_for_retest" && (
                         <>
                           <button
@@ -703,7 +873,7 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
                             onClick={() => void handleVerifyIssue(iss.issue_id, true)}
                             className="rounded bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-700"
                           >
-                            确认已修好 (L3)
+                            确认已修好（需人工确认）
                           </button>
                           <button
                             type="button"

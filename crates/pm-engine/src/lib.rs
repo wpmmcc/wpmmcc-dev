@@ -743,6 +743,9 @@ mod tests {
             checklist: vec![],
             claimed_by: None,
             revision: 1,
+            created_at: None,
+            owner_session_id: None,
+            changed_files: vec![],
         };
         atomic_write_json(&proj_dir.join("board/TASK-101.json"), &card).unwrap();
 
@@ -753,8 +756,10 @@ mod tests {
             description: "顶部导航折行".to_string(),
             fix_summary_plain: None,
             claimed_by: None,
+            claimed_session_id: None,
             claimed_at: None,
             target_id: None,
+            target_inputs: std::collections::BTreeMap::new(),
             page_url: None,
             expected_behavior: None,
             repro_steps: None,

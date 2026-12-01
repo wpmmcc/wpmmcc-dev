@@ -1,11 +1,11 @@
-//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` + `0002_beta1_beta2_admin_audit.sql` + `0003_official_templates_and_versions.sql` + `0004_order_entitlement_batches.sql` + `0005_currency_partial_refund_and_backfill.sql` + `0006_legacy_order_links_currency_and_gdpr.sql` + `0007_billing_and_collab_hardening.sql`.
+//! Thread-safe WAL SQLite store and commercial constants matching `0001_initial_postgres.sql` + `0002_beta1_beta2_admin_audit.sql` + `0003_official_templates_and_versions.sql` + `0004_order_entitlement_batches.sql` + `0005_currency_partial_refund_and_backfill.sql` + `0006_legacy_order_links_currency_and_gdpr.sql` + `0007_billing_and_collab_hardening.sql` + `0008_reconcile_legacy_refund_grants.sql`.
 
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
@@ -387,6 +387,9 @@ fn init_schema(conn: &Connection) -> Result<(), CloudError> {
     // 0007 parity: Normalize legacy cumulative refund keys, unlink multi-order legacy grants/batches, and scrub deleted owner collab pubkeys.
     harden_billing_and_collab_sqlite(conn)?;
 
+    // 0008 parity (Appendix R-10): Reconcile historically corrupted multi-order legacy refund grants/batches.
+    reconcile_corrupted_legacy_refunds_sqlite(conn, now)?;
+
     Ok(())
 }
 
@@ -553,6 +556,326 @@ fn harden_billing_and_collab_sqlite(conn: &Connection) -> Result<(), CloudError>
            AND (public_key_b64 IS NOT NULL OR node_id != '')",
         [],
     )?;
+
+    Ok(())
+}
+
+/// 0008 parity (Appendix R-10): Idempotently reconcile historically corrupted multi-order legacy
+/// membership grants (`mgr_legacy_*`) and top-up batches (`bat_legacy_*`) — covering both
+/// under-deducted and over-revoked rows — when the user ONLY has the legacy ledger row and at
+/// least one `'refunded'` legacy order in that SKU family.
+fn reconcile_corrupted_legacy_refunds_sqlite(
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<(), CloudError> {
+    struct LegacyGrantCandidate {
+        grant_id: String,
+        user_id: String,
+        user_status: String,
+        status: String,
+        days: i64,
+        included_bytes: i64,
+        included_remaining_bytes: i64,
+        order_id: Option<String>,
+        granted_at: String,
+    }
+
+    struct LegacyBatchCandidate {
+        batch_id: String,
+        user_id: String,
+        user_status: String,
+        status: String,
+        initial_bytes: i64,
+        remaining_bytes: i64,
+        order_id: Option<String>,
+    }
+
+    let now_str = now.to_rfc3339();
+
+    // 1. Membership (`mgr_legacy_*`) reconciliation
+    let grant_candidates: Vec<LegacyGrantCandidate> = {
+        let mut stmt = conn.prepare(
+            "SELECT g.grant_id, g.user_id, u.status, g.status, g.days, g.included_bytes,
+                    g.included_remaining_bytes, g.order_id, g.granted_at
+             FROM membership_grants g
+             JOIN users u ON u.id = g.user_id
+             WHERE g.grant_id LIKE 'mgr_legacy_%'
+               AND NOT EXISTS (
+                   SELECT 1 FROM membership_grants g2
+                   WHERE g2.user_id = g.user_id
+                     AND g2.grant_id != g.grant_id
+               )",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(LegacyGrantCandidate {
+                    grant_id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    user_status: r.get(2)?,
+                    status: r.get(3)?,
+                    days: r.get(4)?,
+                    included_bytes: r.get(5)?,
+                    included_remaining_bytes: r.get(6)?,
+                    order_id: r.get(7)?,
+                    granted_at: r.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>();
+        rows?
+    };
+
+    for g in grant_candidates {
+        let refunded_cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM billing_orders
+             WHERE user_id = ?1
+               AND sku LIKE 'membership_annual%'
+               AND status = 'refunded'",
+            params![g.user_id],
+            |r| r.get(0),
+        )?;
+        if refunded_cnt < 1 {
+            continue;
+        }
+
+        let paid_cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM billing_orders
+             WHERE user_id = ?1
+               AND sku LIKE 'membership_annual%'
+               AND status IN ('paid', 'refund_pending')",
+            params![g.user_id],
+            |r| r.get(0),
+        )?;
+
+        if paid_cnt == 0 {
+            if g.status == "active" {
+                conn.execute(
+                    "UPDATE membership_grants
+                     SET status = 'revoked', included_remaining_bytes = 0, revoked_at = ?2
+                     WHERE grant_id = ?1",
+                    params![g.grant_id, now_str],
+                )?;
+                conn.execute(
+                    "UPDATE memberships
+                     SET status = 'expired', expires_at = ?2, updated_at = ?2
+                     WHERE user_id = ?1",
+                    params![g.user_id, now_str],
+                )?;
+                conn.execute(
+                    "UPDATE relay_quotas
+                     SET included_remaining_bytes = 0, updated_at = ?2
+                     WHERE user_id = ?1",
+                    params![g.user_id, now_str],
+                )?;
+            }
+            continue;
+        }
+
+        if g.user_status == "deleted" {
+            continue;
+        }
+
+        let target_days = paid_cnt.saturating_mul(365);
+        let target_bytes = paid_cnt.saturating_mul(ONE_TB_BYTES);
+        let target_order_id: Option<String> = if paid_cnt == 1 {
+            conn.query_row(
+                "SELECT MAX(o.order_id)
+                 FROM billing_orders o
+                 WHERE o.user_id = ?1
+                   AND o.sku LIKE 'membership_annual%'
+                   AND o.status IN ('paid', 'refund_pending')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM membership_grants g3
+                       WHERE g3.order_id = o.order_id
+                         AND g3.grant_id != ?2
+                   )",
+                params![g.user_id, g.grant_id],
+                |r| r.get(0),
+            )?
+        } else {
+            None
+        };
+
+        let needs_fix = g.status == "revoked"
+            || g.days != target_days
+            || g.included_bytes != target_bytes
+            || g.included_remaining_bytes > target_bytes
+            || g.order_id != target_order_id;
+
+        if needs_fix {
+            let new_inc_rem = if g.status == "revoked" {
+                target_bytes
+            } else {
+                g.included_remaining_bytes.clamp(0, target_bytes)
+            };
+            conn.execute(
+                "UPDATE membership_grants
+                 SET status = 'active',
+                     revoked_at = NULL,
+                     days = ?2,
+                     included_bytes = ?3,
+                     included_remaining_bytes = ?4,
+                     order_id = ?5
+                 WHERE grant_id = ?1",
+                params![
+                    g.grant_id,
+                    target_days,
+                    target_bytes,
+                    new_inc_rem,
+                    target_order_id
+                ],
+            )?;
+
+            let granted_dt = DateTime::parse_from_rfc3339(&g.granted_at)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or(now);
+            let exp_dt = granted_dt + Duration::days(target_days);
+            let m_status = if exp_dt > now { "active" } else { "expired" };
+            let exp_str = exp_dt.to_rfc3339();
+            conn.execute(
+                "INSERT INTO memberships (user_id, status, expires_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(user_id) DO UPDATE SET
+                   status = excluded.status,
+                   expires_at = excluded.expires_at,
+                   updated_at = excluded.updated_at",
+                params![g.user_id, m_status, exp_str, now_str],
+            )?;
+            conn.execute(
+                "INSERT INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at)
+                 VALUES (?1, ?2, 0, 0, ?3)
+                 ON CONFLICT(user_id) DO UPDATE SET
+                   included_remaining_bytes = excluded.included_remaining_bytes,
+                   updated_at = excluded.updated_at",
+                params![g.user_id, new_inc_rem, now_str],
+            )?;
+        }
+    }
+
+    // 2. Top-up (`bat_legacy_*`) reconciliation
+    let batch_candidates: Vec<LegacyBatchCandidate> = {
+        let mut stmt = conn.prepare(
+            "SELECT b.batch_id, b.user_id, u.status, b.status, b.initial_bytes,
+                    b.remaining_bytes, b.order_id
+             FROM quota_topup_batches b
+             JOIN users u ON u.id = b.user_id
+             WHERE b.batch_id LIKE 'bat_legacy_%'
+               AND NOT EXISTS (
+                   SELECT 1 FROM quota_topup_batches b2
+                   WHERE b2.user_id = b.user_id
+                     AND b2.batch_id != b.batch_id
+               )",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(LegacyBatchCandidate {
+                    batch_id: r.get(0)?,
+                    user_id: r.get(1)?,
+                    user_status: r.get(2)?,
+                    status: r.get(3)?,
+                    initial_bytes: r.get(4)?,
+                    remaining_bytes: r.get(5)?,
+                    order_id: r.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>();
+        rows?
+    };
+
+    for b in batch_candidates {
+        let refunded_cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM billing_orders
+             WHERE user_id = ?1
+               AND (sku LIKE 'relay_topup_1tb%' OR sku LIKE 'relay_quota_1tb%')
+               AND status = 'refunded'",
+            params![b.user_id],
+            |r| r.get(0),
+        )?;
+        if refunded_cnt < 1 {
+            continue;
+        }
+
+        let paid_cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM billing_orders
+             WHERE user_id = ?1
+               AND (sku LIKE 'relay_topup_1tb%' OR sku LIKE 'relay_quota_1tb%')
+               AND status IN ('paid', 'refund_pending')",
+            params![b.user_id],
+            |r| r.get(0),
+        )?;
+
+        if paid_cnt == 0 {
+            if b.status == "active" {
+                conn.execute(
+                    "UPDATE quota_topup_batches
+                     SET status = 'revoked', remaining_bytes = 0, revoked_at = ?2
+                     WHERE batch_id = ?1",
+                    params![b.batch_id, now_str],
+                )?;
+                conn.execute(
+                    "UPDATE relay_quotas
+                     SET topup_remaining_bytes = 0, updated_at = ?2
+                     WHERE user_id = ?1",
+                    params![b.user_id, now_str],
+                )?;
+            }
+            continue;
+        }
+
+        if b.user_status == "deleted" {
+            continue;
+        }
+
+        let target_bytes = paid_cnt.saturating_mul(ONE_TB_BYTES);
+        let target_order_id: Option<String> = if paid_cnt == 1 {
+            conn.query_row(
+                "SELECT MAX(o.order_id)
+                 FROM billing_orders o
+                 WHERE o.user_id = ?1
+                   AND (o.sku LIKE 'relay_topup_1tb%' OR o.sku LIKE 'relay_quota_1tb%')
+                   AND o.status IN ('paid', 'refund_pending')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM quota_topup_batches b3
+                       WHERE b3.order_id = o.order_id
+                         AND b3.batch_id != ?2
+                   )",
+                params![b.user_id, b.batch_id],
+                |r| r.get(0),
+            )?
+        } else {
+            None
+        };
+
+        let needs_fix = b.status == "revoked"
+            || b.initial_bytes != target_bytes
+            || b.remaining_bytes > target_bytes
+            || b.order_id != target_order_id;
+
+        if needs_fix {
+            let new_rem = if b.status == "revoked" {
+                target_bytes
+            } else {
+                b.remaining_bytes.clamp(0, target_bytes)
+            };
+            conn.execute(
+                "UPDATE quota_topup_batches
+                 SET status = 'active',
+                     revoked_at = NULL,
+                     initial_bytes = ?2,
+                     remaining_bytes = ?3,
+                     order_id = ?4
+                 WHERE batch_id = ?1",
+                params![b.batch_id, target_bytes, new_rem, target_order_id],
+            )?;
+            conn.execute(
+                "INSERT INTO relay_quotas (user_id, included_remaining_bytes, topup_remaining_bytes, total_used_bytes, updated_at)
+                 VALUES (?1, 0, ?2, 0, ?3)
+                 ON CONFLICT(user_id) DO UPDATE SET
+                   topup_remaining_bytes = excluded.topup_remaining_bytes,
+                   updated_at = excluded.updated_at",
+                params![b.user_id, new_rem, now_str],
+            )?;
+        }
+    }
 
     Ok(())
 }

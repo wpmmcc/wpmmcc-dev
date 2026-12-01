@@ -15,6 +15,7 @@
         "project_path": ".mcp.json",
         "format": "json",
         "root_key": "mcpServers",
+        "server_key": "wpmmcc-dev-codebuddy",
         "install_mode": "surgical_merge"
       },
       "skills_dir": "~/.codebuddy/skills/wpmmcc-dev"
@@ -277,6 +278,7 @@
         "project_path": ".vscode/mcp.json",
         "format": "json",
         "root_key": "servers",
+        "server_key": "wpmmcc-dev-copilot",
         "install_mode": "surgical_merge"
       },
       "skills_dir": ".agents/skills/wpmmcc-dev"

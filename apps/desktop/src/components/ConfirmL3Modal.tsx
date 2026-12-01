@@ -22,7 +22,7 @@ export default function ConfirmL3Modal({
   title,
   description,
   targetSummary,
-  confirmLabel = "确认执行 (L3 人工批准)",
+  confirmLabel = "确认执行",
   cancelLabel = "取消",
   danger = false,
   busy = false,

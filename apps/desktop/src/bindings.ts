@@ -104,10 +104,12 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "board_complete"; params: {
 	card_id: string,
 	force?: boolean,
+	expected_revision?: number | null,
 } } | { command: "test_submit"; params: {
 	card_id: string,
 	summary_plain: string,
 	checklist: ChecklistItem[],
+	expected_revision?: number | null,
 } } | { command: "test_run"; params: {
 	target_id: string,
 	inputs: { [key in string]: string },
@@ -117,6 +119,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	title: string,
 	description: string,
 	target_id?: string | null,
+	target_inputs?: { [key in string]: string },
 	page_url?: string | null,
 	expected_behavior?: string | null,
 	repro_steps?: string | null,
@@ -143,15 +146,17 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	checkpoint_id: string,
 } } | { command: "release_preflight" } | { command: "release_prepare"; params: {
 	version: string,
+	strict?: boolean,
 } } | { command: "release_export"; params: {
 	version: string,
+	strict?: boolean,
 } } | { command: "release_trigger"; params: {
 	target: string,
 	version: string,
 	endpoint?: string | null,
 	token?: string | null,
 	dry_run?: boolean,
-} } | { command: "project_delete"; params: {
+} } | { command: "deploy_history_list" } | { command: "project_delete"; params: {
 	project_id: string,
 	purge_files?: boolean,
 } } | { command: "project_list" } | { command: "project_reindex" } | { command: "project_search"; params: {
@@ -175,6 +180,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	dest_dir: string,
 	project_name: string,
 	overwrite?: boolean,
+	allow_unsigned?: boolean,
 } } | { command: "template_upgrade"; params: {
 	template_path: string,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
@@ -264,6 +270,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	card_id: string,
 	step: number,
 	passed: boolean,
+	expected_revision?: number | null,
 } } | { command: "audit_log_list"; params: {
 	limit?: number | null,
 } } | { command: "issue_claim"; params: {
@@ -313,10 +320,12 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "board_complete"; params: {
 	card_id: string,
 	force: boolean,
+	expected_revision: number | null,
 } } | { command: "test_submit"; params: {
 	card_id: string,
 	summary_plain: string,
 	checklist: ChecklistItem[],
+	expected_revision: number | null,
 } } | { command: "test_run"; params: {
 	target_id: string,
 	inputs: { [key in string]: string },
@@ -326,6 +335,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	title: string,
 	description: string,
 	target_id: string | null,
+	target_inputs: { [key in string]: string },
 	page_url: string | null,
 	expected_behavior: string | null,
 	repro_steps: string | null,
@@ -352,15 +362,17 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	checkpoint_id: string,
 } } | { command: "release_preflight" } | { command: "release_prepare"; params: {
 	version: string,
+	strict: boolean,
 } } | { command: "release_export"; params: {
 	version: string,
+	strict: boolean,
 } } | { command: "release_trigger"; params: {
 	target: string,
 	version: string,
 	endpoint: string | null,
 	token: string | null,
 	dry_run: boolean,
-} } | { command: "project_delete"; params: {
+} } | { command: "deploy_history_list" } | { command: "project_delete"; params: {
 	project_id: string,
 	purge_files: boolean,
 } } | { command: "project_list" } | { command: "project_reindex" } | { command: "project_search"; params: {
@@ -384,6 +396,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	dest_dir: string,
 	project_name: string,
 	overwrite: boolean,
+	allow_unsigned: boolean,
 } } | { command: "template_upgrade"; params: {
 	template_path: string,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
@@ -473,6 +486,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	card_id: string,
 	step: number,
 	passed: boolean,
+	expected_revision: number | null,
 } } | { command: "audit_log_list"; params: {
 	limit: number | null,
 } } | { command: "issue_claim"; params: {

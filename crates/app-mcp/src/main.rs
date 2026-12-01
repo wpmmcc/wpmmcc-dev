@@ -1,6 +1,7 @@
 //! Thin `rmcp` MCP Server (`wpmmcc-dev-mcp`) locked to the startup project via `cwd`.
 //! Exposes strictly the 10 L0-L2 tools defined in DOC-05 (zero L3 high-risk tools).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -15,8 +16,8 @@ use rmcp::{
 use serde::Deserialize;
 use wpmmcc_core_bus::{CallerContext, CommandBus, ProfileConfig, sandbox};
 use wpmmcc_protocol::{
-    AssetType, BoardColumn, ChecklistItem, CommandRequest, DecisionOption, EnvAction, IssueStatus,
-    WpmmccProject,
+    AssetType, BoardCard, BoardColumn, ChecklistItem, CommandRequest, DecisionOption, EnvAction,
+    IssueStatus, WpmmccProject,
 };
 
 #[derive(Parser)]
@@ -86,6 +87,8 @@ pub struct SubmitTestingParams {
     pub summary_plain: String,
     #[serde(default)]
     pub checklist: Vec<ChecklistItem>,
+    #[serde(default)]
+    pub expected_revision: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -99,6 +102,8 @@ pub struct ManageIssuesParams {
     pub description: Option<String>,
     #[serde(default)]
     pub target_id: Option<String>,
+    #[serde(default)]
+    pub target_inputs: BTreeMap<String, String>,
     #[serde(default)]
     pub page_url: Option<String>,
     #[serde(default)]
@@ -127,6 +132,8 @@ pub struct VcsCheckpointParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct PrepareReleaseParams {
     pub version: String,
+    #[serde(default)]
+    pub strict: bool,
 }
 
 #[derive(Clone)]
@@ -163,6 +170,7 @@ impl WpmmccMcpServer {
         }
     }
 
+    #[cfg(test)]
     pub fn session_id(&self) -> &str {
         match &self.caller {
             CallerContext::AgentMcp { session_id, .. } => session_id.as_str(),
@@ -242,10 +250,34 @@ impl WpmmccMcpServer {
         match p.action.as_str() {
             "list" => self.dispatch_json(CommandRequest::BoardList).await,
             _ => {
+                let existing: Option<BoardCard> = if p.title.is_none() || p.column.is_none() {
+                    p.card_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|cid| {
+                            let root = sandbox::find_project_root(&self.project_dir)?;
+                            let path =
+                                sandbox::safe_join_in_sandbox(&root, &format!("board/{cid}.json"))
+                                    .ok()?;
+                            let raw = fs::read_to_string(path).ok()?;
+                            serde_json::from_str(&raw).ok()
+                        })
+                } else {
+                    None
+                };
+                let title = p
+                    .title
+                    .or_else(|| existing.as_ref().map(|c| c.title.clone()))
+                    .unwrap_or_else(|| "未命名任务".to_string());
+                let column = p
+                    .column
+                    .or_else(|| existing.as_ref().map(|c| c.column))
+                    .unwrap_or(BoardColumn::Todo);
                 self.dispatch_json(CommandRequest::BoardUpsert {
                     card_id: p.card_id,
-                    title: p.title.unwrap_or_else(|| "未命名任务".to_string()),
-                    column: p.column.unwrap_or(BoardColumn::Todo),
+                    title,
+                    column,
                     note: p.note,
                     expected_revision: p.expected_revision,
                     claimed_by: p.claimed_by,
@@ -261,6 +293,7 @@ impl WpmmccMcpServer {
             card_id: p.card_id,
             summary_plain: p.summary_plain,
             checklist: p.checklist,
+            expected_revision: p.expected_revision,
         })
         .await
     }
@@ -274,6 +307,7 @@ impl WpmmccMcpServer {
                     title: p.title.unwrap_or_else(|| "未命名问题".to_string()),
                     description: p.description.unwrap_or_default(),
                     target_id: p.target_id,
+                    target_inputs: p.target_inputs,
                     page_url: p.page_url,
                     expected_behavior: p.expected_behavior,
                     repro_steps: p.repro_steps,
@@ -335,8 +369,11 @@ impl WpmmccMcpServer {
 
     #[tool(description = "10. Prepare delivery package manifests and configurations (export and panel deployment triggers remain L3 human-only).")]
     async fn prepare_release_artifacts(&self, Parameters(p): Parameters<PrepareReleaseParams>) -> String {
-        self.dispatch_json(CommandRequest::ReleasePrepare { version: p.version })
-            .await
+        self.dispatch_json(CommandRequest::ReleasePrepare {
+            version: p.version,
+            strict: p.strict,
+        })
+        .await
     }
 }
 
@@ -484,8 +521,11 @@ mod tests {
             .await;
         assert!(init.ok);
 
-        let server = WpmmccMcpServer::new(bus, proj);
-        let created_raw = server
+        let server_a = WpmmccMcpServer::new(bus.clone(), proj.clone());
+        let server_b = WpmmccMcpServer::new(bus, proj);
+        let mut t_inputs = BTreeMap::new();
+        t_inputs.insert("env".to_string(), "staging".to_string());
+        let created_raw = server_a
             .manage_issues(Parameters(ManageIssuesParams {
                 action: "create".into(),
                 status: None,
@@ -494,6 +534,7 @@ mod tests {
                 title: Some("Broken build".into()),
                 description: Some("Fix cargo build".into()),
                 target_id: Some("TASK-1".into()),
+                target_inputs: t_inputs,
                 page_url: Some("http://127.0.0.1:18310/".into()),
                 expected_behavior: Some("Should compile".into()),
                 repro_steps: Some("Run cargo build".into()),
@@ -504,9 +545,10 @@ mod tests {
         let created: serde_json::Value = serde_json::from_str(&created_raw).unwrap();
         assert_eq!(created["ok"], true);
         assert_eq!(created["data"]["target_id"], "TASK-1");
+        assert_eq!(created["data"]["target_inputs"]["env"], "staging");
         let issue_id = created["data"]["issue_id"].as_str().unwrap().to_string();
 
-        let claim1_raw = server
+        let claim1_raw = server_a
             .manage_issues(Parameters(ManageIssuesParams {
                 action: "claim".into(),
                 status: None,
@@ -515,6 +557,7 @@ mod tests {
                 title: None,
                 description: None,
                 target_id: None,
+                target_inputs: BTreeMap::new(),
                 page_url: None,
                 expected_behavior: None,
                 repro_steps: None,
@@ -525,17 +568,24 @@ mod tests {
         let claim1: serde_json::Value = serde_json::from_str(&claim1_raw).unwrap();
         assert_eq!(claim1["ok"], true);
         assert_eq!(claim1["data"]["status"], "in_progress");
-        assert_eq!(claim1["data"]["claimed_by"], "agent-alpha");
+        assert_eq!(claim1["data"]["claimed_session_id"], server_a.session_id());
+        let short_a: String = server_a.session_id().chars().take(12).collect();
+        assert_eq!(
+            claim1["data"]["claimed_by"],
+            format!("agent-alpha [{short_a}]")
+        );
 
-        let claim2_raw = server
+        // N-01: distinct session MUST NOT hijack claim even if spoofing the same agent_id label!
+        let claim2_raw = server_b
             .manage_issues(Parameters(ManageIssuesParams {
                 action: "claim".into(),
                 status: None,
                 issue_id: Some(issue_id),
-                agent_id: Some("agent-beta".into()),
+                agent_id: Some("agent-alpha".into()),
                 title: None,
                 description: None,
                 target_id: None,
+                target_inputs: BTreeMap::new(),
                 page_url: None,
                 expected_behavior: None,
                 repro_steps: None,
@@ -545,7 +595,7 @@ mod tests {
             .await;
         let claim2: serde_json::Value = serde_json::from_str(&claim2_raw).unwrap();
         assert_eq!(claim2["ok"], false);
-        assert_eq!(claim2["error"]["code"], "INVALID_PARAMS");
+        assert_eq!(claim2["error"]["code"], "AUTH_SCOPE_VIOLATION");
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -590,6 +640,7 @@ mod tests {
                 title: Some("Race bug".into()),
                 description: Some("Two sessions".into()),
                 target_id: None,
+                target_inputs: BTreeMap::new(),
                 page_url: None,
                 expected_behavior: None,
                 repro_steps: None,
@@ -610,6 +661,7 @@ mod tests {
                 title: None,
                 description: None,
                 target_id: None,
+                target_inputs: BTreeMap::new(),
                 page_url: None,
                 expected_behavior: None,
                 repro_steps: None,
@@ -620,6 +672,7 @@ mod tests {
         let claim_a: serde_json::Value = serde_json::from_str(&claim_a_raw).unwrap();
         assert_eq!(claim_a["ok"], true);
         assert_eq!(claim_a["data"]["claimed_by"], srv_a.session_id());
+        assert_eq!(claim_a["data"]["claimed_session_id"], srv_a.session_id());
 
         // srv_b without explicit agent_id MUST NOT hijack claim or resolve!
         let hijack_resolve_raw = srv_b
@@ -631,6 +684,7 @@ mod tests {
                 title: None,
                 description: None,
                 target_id: None,
+                target_inputs: BTreeMap::new(),
                 page_url: None,
                 expected_behavior: None,
                 repro_steps: None,
@@ -652,6 +706,7 @@ mod tests {
                 title: None,
                 description: None,
                 target_id: None,
+                target_inputs: BTreeMap::new(),
                 page_url: None,
                 expected_behavior: None,
                 repro_steps: None,
@@ -662,6 +717,98 @@ mod tests {
         let ok_resolve: serde_json::Value = serde_json::from_str(&ok_resolve_raw).unwrap();
         assert_eq!(ok_resolve["ok"], true);
         assert_eq!(ok_resolve["data"]["status"], "ready_for_retest");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn mcp_update_board_card_preserves_title_column_and_checks_submit_revision() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-mcp-board-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        fs::create_dir_all(&home).unwrap();
+        let profile = ProfileConfig::resolve_with_home(&home, Some("mcp-board"));
+        let bus = CommandBus::new(profile);
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "MCP Board Demo".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+
+        let srv = WpmmccMcpServer::new(bus, proj);
+
+        // Brand-new card succeeds without expected_revision
+        let c1_raw = srv
+            .update_board_card(Parameters(BoardCardParams {
+                action: "upsert".into(),
+                card_id: Some("TASK-KEEP".into()),
+                title: Some("Original Title".into()),
+                column: Some(BoardColumn::Doing),
+                note: Some("Step 1".into()),
+                expected_revision: None,
+                claimed_by: None,
+            }))
+            .await;
+        let c1: serde_json::Value = serde_json::from_str(&c1_raw).unwrap();
+        assert_eq!(c1["ok"], true);
+        assert_eq!(c1["data"]["revision"], 1);
+
+        // Partial update omitting title & column MUST preserve existing title & column!
+        let c2_raw = srv
+            .update_board_card(Parameters(BoardCardParams {
+                action: "upsert".into(),
+                card_id: Some("TASK-KEEP".into()),
+                title: None,
+                column: None,
+                note: Some("Updated note only".into()),
+                expected_revision: Some(1),
+                claimed_by: None,
+            }))
+            .await;
+        let c2: serde_json::Value = serde_json::from_str(&c2_raw).unwrap();
+        assert_eq!(c2["ok"], true, "partial update failed: {c2}");
+        assert_eq!(c2["data"]["title"], "Original Title");
+        assert_eq!(c2["data"]["column"], "doing");
+        assert_eq!(c2["data"]["note"], "Updated note only");
+        assert_eq!(c2["data"]["revision"], 2);
+
+        // Submit for testing with wrong expected_revision MUST be rejected
+        let bad_sub_raw = srv
+            .submit_for_testing(Parameters(SubmitTestingParams {
+                card_id: "TASK-KEEP".into(),
+                summary_plain: "Ready".into(),
+                checklist: vec![],
+                expected_revision: Some(1),
+            }))
+            .await;
+        let bad_sub: serde_json::Value = serde_json::from_str(&bad_sub_raw).unwrap();
+        assert_eq!(bad_sub["ok"], false);
+        assert_eq!(bad_sub["error"]["code"], "INVALID_PARAMS");
+
+        // Submit for testing with matching expected_revision succeeds
+        let ok_sub_raw = srv
+            .submit_for_testing(Parameters(SubmitTestingParams {
+                card_id: "TASK-KEEP".into(),
+                summary_plain: "Ready".into(),
+                checklist: vec![],
+                expected_revision: Some(2),
+            }))
+            .await;
+        let ok_sub: serde_json::Value = serde_json::from_str(&ok_sub_raw).unwrap();
+        assert_eq!(ok_sub["ok"], true);
+        assert_eq!(ok_sub["data"]["column"], "testing");
+        assert_eq!(ok_sub["data"]["revision"], 3);
 
         let _ = fs::remove_dir_all(&root);
     }

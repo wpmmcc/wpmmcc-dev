@@ -565,6 +565,69 @@ def check_gate_04_postgres_s3_and_dr(root: pathlib.Path) -> GateResult:
     storage_rs = root / "apps" / "cloud-api" / "src" / "storage.rs"
     pg_txt = _read_text(pg_store) if pg_store.is_file() else ""
     storage_txt = _read_text(storage_rs) if storage_rs.is_file() else ""
+
+    mig_07 = (
+        root / "apps" / "cloud-api" / "migrations" / "0007_billing_and_collab_hardening.sql"
+    )
+    if mig_07.is_file():
+        sql7 = _read_text(mig_07)
+        has_07 = (
+            "stripe_cum:" in sql7
+            and "mgr_legacy_%" in sql7
+            and "shared_project_members" in sql7
+            and "PRAGMA " not in sql7.upper()
+            and "0007_billing_and_collab_hardening.sql" in pg_txt
+            and "PG_MIGRATION_0007" in pg_txt
+        )
+        checks.append(
+            CheckItem(
+                "0007_billing_and_collab_hardening.sql exists & referenced in pg_store.rs",
+                has_07,
+                str(mig_07.relative_to(root)) + " (referenced in apps/cloud-api/src/pg_store.rs)"
+                if has_07
+                else f"sql_ok={'PRAGMA ' not in sql7.upper()}, pg_store_ref={'0007_billing_and_collab_hardening.sql' in pg_txt}",
+            )
+        )
+    else:
+        checks.append(
+            CheckItem(
+                "0007_billing_and_collab_hardening.sql exists",
+                False,
+                f"Missing {mig_07}",
+            )
+        )
+
+    mig_08 = (
+        root / "apps" / "cloud-api" / "migrations" / "0008_reconcile_legacy_refund_grants.sql"
+    )
+    if mig_08.is_file():
+        sql8 = _read_text(mig_08)
+        has_08 = (
+            "mgr_legacy_%" in sql8
+            and "bat_legacy_%" in sql8
+            and "make_interval" in sql8
+            and "PRAGMA " not in sql8.upper()
+            and "0008_reconcile_legacy_refund_grants.sql" in pg_txt
+            and "PG_MIGRATION_0008" in pg_txt
+        )
+        checks.append(
+            CheckItem(
+                "0008_reconcile_legacy_refund_grants.sql exists & referenced in pg_store.rs",
+                has_08,
+                str(mig_08.relative_to(root)) + " (referenced in apps/cloud-api/src/pg_store.rs)"
+                if has_08
+                else f"sql_ok={'PRAGMA ' not in sql8.upper()}, pg_store_ref={'0008_reconcile_legacy_refund_grants.sql' in pg_txt}",
+            )
+        )
+    else:
+        checks.append(
+            CheckItem(
+                "0008_reconcile_legacy_refund_grants.sql exists",
+                False,
+                f"Missing {mig_08}",
+            )
+        )
+
     checks.append(
         CheckItem(
             "PostgreSQL sqlx store (pg_advisory_xact_lock) & S3/R2 SigV4 object store",
@@ -1148,7 +1211,7 @@ REPORT_TITLE = "Engineering Asset & Static Compliance Audit (NOT a Production Pu
 DYNAMIC_LOCAL_SUITES: tuple[tuple[str, str], ...] = (
     (
         "scripts/verify-beginner-workflow-e2e.py",
-        "Beginner full-lifecycle & hardening E2E suite (T1–T6, T8, P1–P7, P9, F1–F3, F6, F9, MCP env exec, D1–D5, D9–D10, A1–A4, R-10, R-11, S1–S3 + live container delivery)",
+        "Beginner full-lifecycle & Round 3 hardening E2E suite (T1–T6, T8, P1–P7, P9, F1–F3, F6, F9, MCP env exec, D1–D5, D9–D10, A1–A4, R-10 + 0008 historical repair, R-11, S1–S3, N-01–N-42 + multi-template live container delivery)",
     ),
     (
         "scripts/verify-fix-review-r01-17.py",
@@ -1184,7 +1247,7 @@ DYNAMIC_LOCAL_SUITES: tuple[tuple[str, str], ...] = (
     ),
     (
         "scripts/run-web-portal-browser-e2e.py",
-        "Web portal browser E2E (USD/CNY billing, templates, admin console, legal compliance)",
+        "Web portal browser E2E (USD/CNY billing, S4 stale export race isolation, templates, admin console, legal compliance)",
     ),
     (
         "scripts/verify-all-profile-containers.py",

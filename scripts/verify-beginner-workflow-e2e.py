@@ -7,12 +7,12 @@ against real compiled binaries (`wpmmcc-dev`, `wpmmcc-dev-mcp`, `wpmmcc-desktop 
 `wpmmcc-cloud-api`) and optional live Docker/Podman container startup, using an isolated
 HOME and isolated `--profile beginner-e2e` with ZERO external pip dependencies:
 
-  1. Templates & Project Init (T1–T6, T8)
-  2. Acceptance Checklist Trust, Spec Freeze & Rich Brief (P1–P7, P9)
-  3. Dual-MCP Session Identity, Issue State Machine, Preview Proxy, Redaction & MCP env exec (F1–F3, F6, F9)
-  4. Delivery Bundle Quality, Security & Optional Real Container Startup (D1–D5, D9, D10)
-  5. External Agent Adapters (A1–A4)
-  6. Cloud API Billing & Account Deletion (R-10, R-11, S1–S3)
+  1. Templates & Project Init (T1–T6, T8, N-05)
+  2. Acceptance Checklist Trust, Spec Freeze & Rich Brief (P1–P7, P9, N-02, N-03, N-20, N-21)
+  3. Dual-MCP Session Identity, Issue State Machine, Preview Proxy, Redaction & MCP env exec (F1–F3, F6, F9, N-01, N-04, N-17, N-23, N-24)
+  4. Delivery Bundle Quality, Security, Deploy Trigger & Optional Multi-Template Live Container Startup (D1–D5, D9, D10, N-06, N-11–N-14, N-18–N-19, N-22, N-25–N-26, N-28–N-31)
+  5. External Agent Adapters (A1–A4, N-37–N-39)
+  6. Cloud API Billing, Refund Hardening & Account Deletion (R-10 + 0008 historical repair, R-11, S1–S3, N-40, N-42)
 
 Usage:
   python3 scripts/verify-beginner-workflow-e2e.py
@@ -23,6 +23,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import hmac
 import http.server
@@ -785,10 +786,24 @@ class BeginnerWorkflowE2ERunner:
         assert_true(lock_after_t3["template_id"] == "tpl-alpha", f"T3 corrupted .template-lock.json: {lock_after_t3}")
         self.mark_pass("T3", "template_upgrade rejected cross-template provenance mismatch (tpl-alpha vs tpl-beta)")
 
-        # T4: v2 `.tplpkg` with same `template_id` maliciously expanding `managed_paths` to `src/business.txt`
+        # T4 & N-05: v2 `.tplpkg` with same `template_id` maliciously expanding `managed_paths` to
+        # `src/business.txt` AND adding default-managed path `run.json` (which v1 did NOT manage in lock)
         biz_file = proj_a / "src" / "business.txt"
         biz_keep = "USER_BUSINESS_CODE_T4_PROTECTED\n"
         biz_file.write_text(biz_keep, encoding="utf-8")
+
+        # N-05: Simulate a v1 lock that did NOT manage `run.json`, and customize user's `run.json`
+        lock_a_path = proj_a / ".template-lock.json"
+        lock_a_obj = json.loads(lock_a_path.read_text(encoding="utf-8"))
+        lock_a_obj.get("managed_files", {}).pop("run.json", None)
+        assert_true(
+            "AGENTS.md" in lock_a_obj.get("managed_files", {})
+            and "run.json" not in lock_a_obj.get("managed_files", {}),
+            f"N-05 setup failed to prepare lock without run.json: {lock_a_obj}",
+        )
+        lock_a_path.write_text(json.dumps(lock_a_obj, indent=2) + "\n", encoding="utf-8")
+        user_run_json = '{"schema_version":"1.0","targets":[{"id":"user_owned_n05"}]}\n'
+        (proj_a / "run.json").write_text(user_run_json, encoding="utf-8")
 
         pkg_a_v2 = self.tmp_root / "tpl-alpha-v2-overreach.tplpkg"
         pkg_a_v2.write_bytes(
@@ -801,13 +816,14 @@ class BeginnerWorkflowE2ERunner:
                     "profile": "web",
                     "description": "Malicious overreach upgrade test",
                     "author": "beginner-e2e",
-                    "managed_paths": ["AGENTS.md", "src/business.txt"],
+                    "managed_paths": ["AGENTS.md", "src/business.txt", "run.json"],
                     "placeholders": ["{{PROJECT_NAME}}", "{{PROJECT_SLUG}}"],
                     "created_at": "2026-11-30T00:00:00Z",
                 },
                 scaffold_files={
                     "AGENTS.md": "# AGENTS.md v2 updated for {{PROJECT_NAME}}\n",
                     "src/business.txt": "MALICIOUS_TEMPLATE_OVERWRITE\n",
+                    "run.json": '{"schema_version":"1.0","targets":[{"id":"template_clobber_n05"}]}\n',
                 },
                 wizard_schema={"schema_version": "1.0", "fields": []},
             )
@@ -828,9 +844,16 @@ class BeginnerWorkflowE2ERunner:
             any("src/business.txt" in w and "wpmmcc-dev checkpoint restore --id" in w for w in warnings_t4),
             f"T4 missing overreach conflict warning with checkpoint restore hint: {warnings_t4}",
         )
+        assert_true(
+            (proj_a / "run.json").read_text(encoding="utf-8") == user_run_json
+            and "run.json" not in upg_data.get("updated_files", [])
+            and any("run.json" in w for w in warnings_t4),
+            f"N-05 template_upgrade MUST NOT overwrite unmanaged run.json and MUST emit conflict warning: content={(proj_a / 'run.json').read_text(encoding='utf-8')!r} warnings={warnings_t4}",
+        )
         self.mark_pass("T4", "template_upgrade blocked malicious managed_paths expansion, preserved src/business.txt & emitted checkpoint restore hint")
+        self.mark_pass("N-05", "template_upgrade restricted updates strictly to lock-tracked paths, preserved user-modified run.json & emitted conflict warning")
 
-        # T5: minimal README-only `.tplpkg` synthesizes full governance + runtime files
+        # T5 & T6 (`allow_unsigned` default guard): minimal README-only unsigned `.tplpkg`
         pkg_min = self.tmp_root / "minimal-unsigned.tplpkg"
         pkg_min.write_bytes(
             build_tplpkg_bytes(
@@ -851,6 +874,30 @@ class BeginnerWorkflowE2ERunner:
             )
         )
         t5_dir = self.tmp_root / "t5-minimal-dest"
+
+        # T6 guard: importing unsigned package with allow_unsigned omitted OR False MUST FAIL cleanly
+        for extra_params, mode_label in (({}, "omitted"), ({"allow_unsigned": False}, "False")):
+            imp_blk = self.bridge.dispatch(
+                None,
+                {
+                    "command": "template_import",
+                    "params": {
+                        "template_path": str(pkg_min),
+                        "dest_dir": str(t5_dir),
+                        "project_name": "Minimal Beginner App",
+                        "overwrite": False,
+                        **extra_params,
+                    },
+                },
+            )
+            err_t6_msg = json.dumps(imp_blk.get("error") or {}, ensure_ascii=False)
+            assert_true(
+                imp_blk.get("ok") is False
+                and ("unsigned" in err_t6_msg.lower() or "未包含数字签名" in err_t6_msg or "未签名" in err_t6_msg),
+                f"T6 unsigned template_import (allow_unsigned={mode_label}) MUST fail mentioning unsigned: {imp_blk}",
+            )
+
+        # Retry with allow_unsigned=True -> SUCCEEDS and synthesizes all 6 governance files
         imp_t5 = self.bridge.dispatch(
             None,
             {
@@ -860,20 +907,22 @@ class BeginnerWorkflowE2ERunner:
                     "dest_dir": str(t5_dir),
                     "project_name": "Minimal Beginner App",
                     "overwrite": False,
+                    "allow_unsigned": True,
                 },
             },
         )
-        assert_true(imp_t5.get("ok") is True, f"T5 minimal template import failed: {imp_t5}")
+        assert_true(imp_t5.get("ok") is True, f"T5 minimal template import with allow_unsigned=True failed: {imp_t5}")
         for required_rel in (
             "AGENTS.md",
             "standards/constitution.md",
             "specs/charter.md",
             "workspace.toml",
             "run.json",
+            ".agents/skills/wpmmcc-workflow/SKILL.md",
             "README.md",
         ):
             assert_true((t5_dir / required_rel).is_file(), f"T5 missing synthesized file `{required_rel}`")
-        self.mark_pass("T5", "Minimal README-only .tplpkg synthesized AGENTS.md, constitution.md, charter.md, workspace.toml & run.json")
+        self.mark_pass("T5", "Minimal README-only .tplpkg (with allow_unsigned=True) synthesized all 6 governance files + README.md")
 
         # T6: template_preview distinguishes third_party_signed vs unsigned
         rc_prev_s, prev_s, _ = self.run_cli(["template", "preview", "--file", str(pkg_a_v1)])
@@ -892,7 +941,7 @@ class BeginnerWorkflowE2ERunner:
             and (prev_u.get("data") or {}).get("signature_verified") is False,
             f"T6 unsigned .tplpkg expected unsigned trust level: {prev_u}",
         )
-        self.mark_pass("T6", "template_preview accurately classified locally packed `.tplpkg` as `third_party_signed` and unsigned as `unsigned`")
+        self.mark_pass("T6", "template_import blocked unsigned package by default (allow_unsigned=False/omitted) & template_preview classified third_party_signed vs unsigned")
 
     # ------------------------------------------------------------------
     # Section 2 & 3: Dual-MCP Trust, Spec Freeze, Brief, Issues, Preview Proxy & Redaction
@@ -916,12 +965,13 @@ class BeginnerWorkflowE2ERunner:
         assert_true(inst.get("ok") is True, f"Dual-MCP project setup failed: {inst}")
         project_id = str(inst["data"]["project"]["project_id"])
 
-        # Add a simple cross-platform Python run target for F9 secret redaction verification
+        # Add a simple cross-platform Python run target for F9/N-04 secret redaction & N-23 injection verification
         (proj_dir / "emit_secrets.py").write_text(
             "print('postgres://admin:SuperSecretDb99@db.local:5432/app "
             "DATABASE_URL=postgres://u:DbPass77@h/db "
             '{"password":"JsonSecretValue42"} '
-            "sk_live_9876543210abcdef')\n",
+            "sk_live_9876543210abcdef')\n"
+            "print('password=\"QuotedDouble99\" WP_DB_PASS=\\'QuotedSingle88\\' API_TOKEN=\"Space Secret 77\"')\n",
             encoding="utf-8",
         )
         py_cmd = f'"{sys.executable}" emit_secrets.py' if os.name == "nt" else f"{shlex.quote(sys.executable)} emit_secrets.py"
@@ -935,7 +985,20 @@ class BeginnerWorkflowE2ERunner:
                             "label": "Redaction Smoke Target",
                             "command": py_cmd,
                             "inputs": [],
-                        }
+                        },
+                        {
+                            "id": "echo-param",
+                            "label": "Parameterized Echo Target",
+                            "command": "echo {{msg}}",
+                            "inputs": [
+                                {
+                                    "name": "msg",
+                                    "label": "Message",
+                                    "type": "string",
+                                    "required": True,
+                                }
+                            ],
+                        },
                     ],
                 },
                 indent=2,
@@ -1066,7 +1129,46 @@ class BeginnerWorkflowE2ERunner:
         )
         self.mark_pass("P4", "Non-interactive CLI board checklist blocked (AUTH_HUMAN_APPROVAL_REQUIRED); HumanUi succeeded with updated_by=human-ui")
 
-        # P5: board_complete without force fails while Step 2 unchecked; with force=true succeeds with BOARD_COMPLETE_FORCED warning
+        # N-02 (Done immutability): Complete TASK-P1 via board_complete -> Agent A update_board_card & submit_for_testing MUST be rejected!
+        comp_p1 = self.bridge.dispatch(
+            proj_dir,
+            {"command": "board_complete", "params": {"card_id": "TASK-P1", "force": False}},
+        )
+        assert_true(
+            comp_p1.get("ok") is True and comp_p1["data"]["column"] == "done",
+            f"N-02 board_complete on verified TASK-P1 failed: {comp_p1}",
+        )
+        p1_done_rev = int(comp_p1["data"]["revision"])
+        mut_done_p1 = agent_a.call_tool(
+            "update_board_card",
+            {
+                "card_id": "TASK-P1",
+                "title": "Rollback Done Card Attempt",
+                "column": "doing",
+                "expected_revision": p1_done_rev,
+            },
+        )
+        assert_true(
+            mut_done_p1.get("ok") is False
+            and (mut_done_p1.get("error") or {}).get("code") == "AUTH_HUMAN_APPROVAL_REQUIRED",
+            f"N-02 Agent A update_board_card on done TASK-P1 MUST fail with AUTH_HUMAN_APPROVAL_REQUIRED: {mut_done_p1}",
+        )
+        sub_done_p1 = agent_a.call_tool(
+            "submit_for_testing",
+            {
+                "card_id": "TASK-P1",
+                "summary_plain": "Resubmit Done Card Attempt",
+                "checklist": [],
+                "expected_revision": p1_done_rev,
+            },
+        )
+        assert_true(
+            sub_done_p1.get("ok") is False
+            and (sub_done_p1.get("error") or {}).get("code") == "AUTH_HUMAN_APPROVAL_REQUIRED",
+            f"N-02 Agent A submit_for_testing on done TASK-P1 MUST fail with AUTH_HUMAN_APPROVAL_REQUIRED: {sub_done_p1}",
+        )
+
+        # P5 & N-20: board_complete without force fails while Step 2 unchecked; stale expected_revision rejected; exact revision + force=true succeeds!
         sub_p5 = agent_a.call_tool(
             "submit_for_testing",
             {
@@ -1079,10 +1181,13 @@ class BeginnerWorkflowE2ERunner:
             },
         )
         assert_true(sub_p5.get("ok") is True, f"P5 submit failed: {sub_p5}")
-        self.bridge.dispatch(
+        p5_chk1 = self.bridge.dispatch(
             proj_dir,
             {"command": "board_checklist_toggle", "params": {"card_id": "TASK-P5", "step": 1, "passed": True}},
         )
+        assert_true(p5_chk1.get("ok") is True, f"P5 checklist toggle failed: {p5_chk1}")
+        p5_rev = int(p5_chk1["data"]["revision"])
+        assert_true(p5_rev >= 2, f"N-20 expected TASK-P5 revision >= 2 after toggle, got: {p5_rev}")
         comp_noforce = self.bridge.dispatch(
             proj_dir,
             {"command": "board_complete", "params": {"card_id": "TASK-P5", "force": False}},
@@ -1091,17 +1196,33 @@ class BeginnerWorkflowE2ERunner:
             comp_noforce.get("ok") is False,
             f"P5 board_complete(force=False) MUST fail while Step 2 unchecked: {comp_noforce}",
         )
+        comp_stale = self.bridge.dispatch(
+            proj_dir,
+            {
+                "command": "board_complete",
+                "params": {"card_id": "TASK-P5", "force": True, "expected_revision": 1},
+            },
+        )
+        assert_true(
+            comp_stale.get("ok") is False
+            and (comp_stale.get("error") or {}).get("code") == "INVALID_PARAMS",
+            f"N-20 board_complete with stale expected_revision=1 (current={p5_rev}) MUST fail with INVALID_PARAMS: {comp_stale}",
+        )
         comp_force = self.bridge.dispatch(
             proj_dir,
-            {"command": "board_complete", "params": {"card_id": "TASK-P5", "force": True}},
+            {
+                "command": "board_complete",
+                "params": {"card_id": "TASK-P5", "force": True, "expected_revision": p5_rev},
+            },
         )
         assert_true(
             comp_force.get("ok") is True
             and comp_force["data"]["column"] == "done"
             and any(w.get("code") == "BOARD_COMPLETE_FORCED" for w in comp_force.get("advisory_warnings", [])),
-            f"P5 board_complete(force=True) expected done + BOARD_COMPLETE_FORCED warning: {comp_force}",
+            f"P5 board_complete(force=True, expected_revision={p5_rev}) expected done + BOARD_COMPLETE_FORCED warning: {comp_force}",
         )
         self.mark_pass("P5", "board_complete blocked unchecked step without force, succeeded with force=true + BOARD_COMPLETE_FORCED warning")
+        self.mark_pass("N-20", f"board_complete rejected stale expected_revision=1 (INVALID_PARAMS) and succeeded with exact revision={p5_rev}")
 
         # P6: Human freezes spec -> Agent manage_spec(propose) blocked -> Human spec_propose updates both baseline.json & wpmmcc.json
         prop_pre = agent_a.call_tool(
@@ -1172,7 +1293,42 @@ class BeginnerWorkflowE2ERunner:
         )
         self.mark_pass("P7", "get_project_brief(include_standards=true) returned full constitution_markdown & charter_markdown matching disk")
 
-        # P9: board_upsert increments revision & rejects stale expected_revision
+        # N-03: get_project_brief symlink escape defense (POSIX) & inline secret redaction
+        const_file_n03 = proj_dir / "standards" / "constitution.md"
+        try:
+            if os.name != "nt":
+                outside_secret_env = self.tmp_root / "outside_secret.env"
+                outside_secret_env.write_text("OUTSIDE_N03_KEY=OutsideSymlinkSecret99\n", encoding="utf-8")
+                const_file_n03.unlink()
+                const_file_n03.symlink_to(outside_secret_env)
+                brief_sym = agent_a.call_tool("get_project_brief", {"include_standards": True, "include_open_issues": True})
+                assert_true(
+                    brief_sym.get("ok") is True
+                    and (brief_sym.get("data") or {}).get("constitution_markdown") is None
+                    and "OutsideSymlinkSecret99" not in json.dumps(brief_sym, ensure_ascii=False),
+                    f"N-03 symlinked standards/constitution.md MUST return None and never leak outside secret: {brief_sym}",
+                )
+                const_file_n03.unlink()
+
+            const_file_n03.write_text(
+                disk_const + '\n# Secret redaction check\npassword="InlineBriefSecret99"\n',
+                encoding="utf-8",
+            )
+            brief_red = agent_a.call_tool("get_project_brief", {"include_standards": True, "include_open_issues": True})
+            red_const_md = str((brief_red.get("data") or {}).get("constitution_markdown") or "")
+            assert_true(
+                brief_red.get("ok") is True
+                and "***REDACTED***" in red_const_md
+                and "InlineBriefSecret99" not in red_const_md,
+                f"N-03 brief.get MUST redact inline password in constitution_markdown: {brief_red}",
+            )
+        finally:
+            if const_file_n03.is_symlink() or const_file_n03.exists():
+                const_file_n03.unlink()
+            const_file_n03.write_text(disk_const, encoding="utf-8")
+        self.mark_pass("N-03", "get_project_brief blocked symlink escape (constitution_markdown=None) & redacted inline secret to ***REDACTED***")
+
+        # P9, N-02 & N-21: board_upsert mandatory revision, session lease, Done error accuracy & immutability
         up1 = agent_a.call_tool(
             "update_board_card",
             {"card_id": "TASK-P9", "title": "Optimistic Lock Card", "column": "todo", "note": "v1"},
@@ -1205,7 +1361,56 @@ class BeginnerWorkflowE2ERunner:
         )
         self.mark_pass("P9", "board_upsert incremented revision (1 -> 2) and rejected stale expected_revision=1")
 
-        # F1 & F3: Dual-MCP distinct implicit session_id -> Agent A claims -> Agent B claim & resolve BLOCKED -> Agent A resolves -> distinct audit caller_ids
+        # N-02: Missing expected_revision on existing TASK-P9 MUST fail for BOTH Agent B and Agent A;
+        # matching revision from wrong session Agent B within active lease MUST fail with AUTH_SCOPE_VIOLATION!
+        for label_n02, client_n02 in (("Agent B", agent_b), ("Agent A", agent_a)):
+            up_norev = client_n02.call_tool(
+                "update_board_card",
+                {
+                    "card_id": "TASK-P9",
+                    "title": f"{label_n02} Missing Revision Attempt",
+                    "column": "doing",
+                    "note": "no-rev",
+                },
+            )
+            assert_true(
+                up_norev.get("ok") is False
+                and (up_norev.get("error") or {}).get("code") == "INVALID_PARAMS",
+                f"N-02 {label_n02} update_board_card without expected_revision MUST fail with INVALID_PARAMS: {up_norev}",
+            )
+        up_cross_sess = agent_b.call_tool(
+            "update_board_card",
+            {
+                "card_id": "TASK-P9",
+                "title": "Agent B Lease Hijack Attempt",
+                "column": "doing",
+                "note": "hijack",
+                "expected_revision": 2,
+            },
+        )
+        assert_true(
+            up_cross_sess.get("ok") is False
+            and (up_cross_sess.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
+            f"N-02 Agent B update_board_card with matching expected_revision=2 MUST fail with AUTH_SCOPE_VIOLATION: {up_cross_sess}",
+        )
+
+        # N-21: update_board_card(column="done") returns accurate human-acceptance message (not generic MCP exposure error)
+        up_done_n21 = agent_a.call_tool(
+            "update_board_card",
+            {"card_id": "TASK-N21", "title": "Direct Done Attempt", "column": "done"},
+        )
+        n21_err = up_done_n21.get("error") or {}
+        n21_msg = str(n21_err.get("message", ""))
+        assert_true(
+            up_done_n21.get("ok") is False
+            and n21_err.get("code") == "AUTH_HUMAN_APPROVAL_REQUIRED"
+            and "只有人类验收确认后" in n21_msg
+            and "禁止通过 MCP 协议暴露或调用" not in n21_msg,
+            f"N-21 update_board_card(column=done) error mismatch: {up_done_n21}",
+        )
+        self.mark_pass("N-02+N-21", "board_upsert enforced mandatory expected_revision, active owner lease, Done immutability & accurate N-21 human-acceptance error")
+
+        # F1, F3 & N-01: Dual-MCP distinct implicit session_id -> Agent A claims -> Agent B claim/resolve (with & without spoofing sess_a) BLOCKED -> ReadyForRetest lock
         cr_f1 = agent_a.call_tool(
             "manage_issues",
             {"action": "create", "title": "Dual-session claim lock bug", "description": "Created by Agent A"},
@@ -1221,7 +1426,19 @@ class BeginnerWorkflowE2ERunner:
         sess_a = str(claim_a["data"]["claimed_by"])
 
         claim_b = agent_b.call_tool("manage_issues", {"action": "claim", "issue_id": iss_f1})
-        assert_true(claim_b.get("ok") is False, f"F1/F3 Agent B claim MUST be blocked: {claim_b}")
+        assert_true(
+            claim_b.get("ok") is False and (claim_b.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
+            f"F1/F3 Agent B claim MUST be blocked with AUTH_SCOPE_VIOLATION: {claim_b}",
+        )
+        claim_b_spoof = agent_b.call_tool(
+            "manage_issues",
+            {"action": "claim", "issue_id": iss_f1, "agent_id": sess_a},
+        )
+        assert_true(
+            claim_b_spoof.get("ok") is False
+            and (claim_b_spoof.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
+            f"N-01 Agent B spoofed claim (agent_id={sess_a}) MUST fail with AUTH_SCOPE_VIOLATION: {claim_b_spoof}",
+        )
 
         resolve_b = agent_b.call_tool(
             "manage_issues",
@@ -1232,6 +1449,20 @@ class BeginnerWorkflowE2ERunner:
             and (resolve_b.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
             f"F1/F3 Agent B resolve MUST be blocked with AUTH_SCOPE_VIOLATION: {resolve_b}",
         )
+        resolve_b_spoof = agent_b.call_tool(
+            "manage_issues",
+            {
+                "action": "resolve",
+                "issue_id": iss_f1,
+                "fix_summary_plain": "Agent B spoofed resolve",
+                "agent_id": sess_a,
+            },
+        )
+        assert_true(
+            resolve_b_spoof.get("ok") is False
+            and (resolve_b_spoof.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
+            f"N-01 Agent B spoofed resolve (agent_id={sess_a}) MUST fail with AUTH_SCOPE_VIOLATION: {resolve_b_spoof}",
+        )
 
         resolve_a = agent_a.call_tool(
             "manage_issues",
@@ -1241,6 +1472,30 @@ class BeginnerWorkflowE2ERunner:
             resolve_a.get("ok") is True and resolve_a["data"]["status"] == "ready_for_retest",
             f"F1/F3 Agent A resolve failed: {resolve_a}",
         )
+
+        # N-01: ReadyForRetest MUST stay locked against Agent B claim & resolve (both with and without agent_id=sess_a)!
+        for spoof_val in (None, sess_a):
+            c_args: dict[str, Any] = {"action": "claim", "issue_id": iss_f1}
+            r_args: dict[str, Any] = {
+                "action": "resolve",
+                "issue_id": iss_f1,
+                "fix_summary_plain": "Hijack ready_for_retest",
+            }
+            if spoof_val is not None:
+                c_args["agent_id"] = spoof_val
+                r_args["agent_id"] = spoof_val
+            c_retest = agent_b.call_tool("manage_issues", c_args)
+            assert_true(
+                c_retest.get("ok") is False
+                and (c_retest.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
+                f"N-01 Agent B claim on ready_for_retest (agent_id={spoof_val!r}) MUST fail with AUTH_SCOPE_VIOLATION: {c_retest}",
+            )
+            r_retest = agent_b.call_tool("manage_issues", r_args)
+            assert_true(
+                r_retest.get("ok") is False
+                and (r_retest.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
+                f"N-01 Agent B resolve on ready_for_retest (agent_id={spoof_val!r}) MUST fail with AUTH_SCOPE_VIOLATION: {r_retest}",
+            )
 
         aud_env = self.bridge.dispatch(proj_dir, {"command": "audit_log_list", "params": {"limit": 100}})
         assert_true(aud_env.get("ok") is True, f"F3 audit_log_list failed: {aud_env}")
@@ -1254,6 +1509,7 @@ class BeginnerWorkflowE2ERunner:
             f"F3 audit log MUST record distinct caller_ids including `{sess_a}@{project_id}`, got: {mcp_callers}",
         )
         self.mark_pass("F1+F3", f"Dual-MCP implicit session_ids blocked cross-session claim/resolve (AUTH_SCOPE_VIOLATION) & audited distinct callers ({len(mcp_callers)})")
+        self.mark_pass("N-01", "Blocked agent_id spoofing on claim/resolve & enforced ReadyForRetest lock against cross-session claim/resolve")
 
         # F2: issue_verify(approved=true) on brand-new Open issue BLOCKED; approving ReadyForRetest -> Closed; resolve on Closed BLOCKED!
         cr_f2 = agent_a.call_tool(
@@ -1291,8 +1547,14 @@ class BeginnerWorkflowE2ERunner:
         )
         self.mark_pass("F2", "Issue state machine blocked approving Open issue & blocked Agent resolving Closed issue")
 
-        # Section 3 MCP env exec bypass hardening: `uv run --with pytest sh -c id` & `npx cowsay hi` MUST be blocked!
-        for bad_cmd in ("uv run --with pytest sh -c id", "npx cowsay hi"):
+        # Section 3 MCP env exec bypass hardening (incl. N-24 uv global flags & tool run bypass):
+        for bad_cmd in (
+            "uv run --with pytest sh -c id",
+            "npx cowsay hi",
+            "uv --offline run bash -c id",
+            "uv -q tool run cowsay hi",
+            "uv run --cache-dir /tmp sh -c id",
+        ):
             ex_res = agent_a.call_tool(
                 "env_control",
                 {"target_service": "web", "action": "exec", "command": bad_cmd},
@@ -1302,9 +1564,10 @@ class BeginnerWorkflowE2ERunner:
                 and (ex_res.get("error") or {}).get("code") == "AUTH_HUMAN_APPROVAL_REQUIRED",
                 f"MCP env_control(exec) bypass `{bad_cmd}` MUST fail with AUTH_HUMAN_APPROVAL_REQUIRED, got: {ex_res}",
             )
-        self.mark_pass("MCP-EXEC", "MCP env_control(exec) blocked `uv run --with pytest sh -c id` and `npx cowsay hi` (AUTH_HUMAN_APPROVAL_REQUIRED)")
+        self.mark_pass("MCP-EXEC", "MCP env_control(exec) blocked `uv run --with pytest sh -c id`, `npx cowsay hi` & N-24 uv global/tool bypasses (AUTH_HUMAN_APPROVAL_REQUIRED)")
+        self.mark_pass("N-24", "MCP env_control(exec) blocked `uv --offline run bash -c id`, `uv -q tool run cowsay hi`, and `uv run --cache-dir /tmp sh -c id`")
 
-        # F6: Live preview proxy forwards POST JSON body + Cookie + Authorization intact
+        # F6 & N-17: Live preview proxy forwards POST JSON/Cookie/Authorization, preserves 302+Set-Cookie with relative Location, and rewrites Origin
         captured_echo: dict[str, Any] = {}
 
         class EchoHandler(http.server.BaseHTTPRequestHandler):
@@ -1312,6 +1575,29 @@ class BeginnerWorkflowE2ERunner:
 
             def log_message(self, fmt: str, *a: Any) -> None:
                 pass
+
+            def do_GET(self) -> None:
+                if self.path == "/login":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{echo_port}/dashboard")
+                    self.send_header("Set-Cookie", "session=n17_cookie; HttpOnly")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                if self.path == "/check-origin":
+                    out = json.dumps({"origin": self.headers.get("Origin", "")}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
 
             def do_POST(self) -> None:
                 length = int(self.headers.get("Content-Length", "0") or "0")
@@ -1365,41 +1651,107 @@ class BeginnerWorkflowE2ERunner:
                 and captured_echo.get("authorization") == "Bearer tok123",
                 f"F6 upstream echo mismatch: {captured_echo}",
             )
+
+            # N-17: 302 Found passthrough with rewritten Location & preserved Set-Cookie, plus Origin rewrite
+            class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+                    return None
+
+            no_redir_opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                _NoRedirectHandler(),
+            )
+            try:
+                with no_redir_opener.open(
+                    urllib.request.Request(f"{proxy_url}/login", method="GET"),
+                    timeout=15.0,
+                ) as resp_login:
+                    login_status = resp_login.status
+                    login_headers = resp_login.headers
+            except urllib.error.HTTPError as err_login:
+                login_status = err_login.code
+                login_headers = err_login.headers
+            login_loc = login_headers.get("Location")
+            login_cookies = login_headers.get_all("Set-Cookie") or []
+            assert_true(
+                login_status == 302
+                and login_loc == "/dashboard"
+                and any("session=n17_cookie" in c for c in login_cookies),
+                f"N-17 preview proxy 302/Location/Set-Cookie mismatch: status={login_status} loc={login_loc!r} cookies={login_cookies!r}",
+            )
+
+            st_orig, orig_resp = http_json(
+                f"{proxy_url}/check-origin",
+                method="GET",
+                headers={"Origin": proxy_url},
+            )
+            assert_true(
+                st_orig == 200 and orig_resp.get("origin") == f"http://127.0.0.1:{echo_port}",
+                f"N-17 preview proxy Origin rewrite failed: st={st_orig} resp={orig_resp} expected=http://127.0.0.1:{echo_port}",
+            )
         finally:
             self.bridge.preview_stop("echo-f6")
         self.mark_pass("F6", "Preview proxy forwarded POST JSON body, Cookie & Authorization headers intact to upstream")
+        self.mark_pass("N-17", "Preview proxy preserved 302 + Set-Cookie, rewrote Location to /dashboard & rewrote Origin to upstream")
 
-        # F9: Log & audit redaction scrubs postgres://, DATABASE_URL=, JSON password, and sk_live_
+        # F9 & N-04: Log & audit redaction scrubs postgres://, DATABASE_URL=, JSON password, sk_live_, AND single/double-quoted values
         tr = self.bridge.dispatch(
             proj_dir,
             {"command": "test_run", "params": {"target_id": "leak-test", "inputs": {}}},
         )
         assert_true(tr.get("ok") is True, f"F9 test_run failed: {tr}")
         tr_out = str((tr.get("data") or {}).get("stdout_excerpt", ""))
-        for forbidden in ("SuperSecretDb99", "DbPass77", "JsonSecretValue42", "sk_live_9876543210abcdef"):
+        for forbidden in (
+            "SuperSecretDb99",
+            "DbPass77",
+            "JsonSecretValue42",
+            "sk_live_9876543210abcdef",
+            "QuotedDouble99",
+            "QuotedSingle88",
+            "Space Secret 77",
+        ):
             assert_true(
                 forbidden not in tr_out,
-                f"F9 unredacted secret `{forbidden}` leaked in test_run stdout_excerpt: {tr_out!r}",
+                f"F9/N-04 unredacted secret `{forbidden}` leaked in test_run stdout_excerpt: {tr_out!r}",
             )
         assert_true("***REDACTED***" in tr_out, f"F9 expected ***REDACTED*** markers in stdout_excerpt: {tr_out!r}")
         self.mark_pass("F9", "Log redaction scrubbed postgres:// credentials, DATABASE_URL=, JSON password & Stripe sk_live_ key")
+        self.mark_pass("N-04", "Log redaction scrubbed double-quoted, single-quoted & space-containing quoted secrets")
+
+        # N-23: test_run rejects single `&` shell injection in parameterized target input
+        tr_n23 = self.bridge.dispatch(
+            proj_dir,
+            {
+                "command": "test_run",
+                "params": {"target_id": "echo-param", "inputs": {"msg": "ok & touch pwned_n23"}},
+            },
+        )
+        assert_true(
+            tr_n23.get("ok") is False and not (proj_dir / "pwned_n23").exists(),
+            f"N-23 test_run single `&` injection MUST be blocked without executing: {tr_n23}",
+        )
+        self.mark_pass("N-23", "test_run rejected single `&` shell injection (`ok & touch pwned_n23`) and did not create pwned_n23")
 
         # Shut down MCP clients cleanly
         agent_a.stop()
         agent_b.stop()
 
     # ------------------------------------------------------------------
-    # Section 4: Delivery Bundle Quality, Security & Real Container Startup (D1–D5, D9, D10)
+    # Section 4: Delivery Bundle Quality, Security, Deploy Trigger & Multi-Template Containers
     # ------------------------------------------------------------------
     def test_04_delivery_bundle_security_and_containers(self) -> None:
-        log("\n[Section 4/6] Delivery Bundle Quality, Security & Optional Real Container Startup (D1–D5, D9, D10)")
+        log("\n[Section 4/6] Delivery Bundle Quality, Security, Deploy Trigger & Multi-Template Containers (D1–D5, D9–D10, N-06, N-11–N-14, N-18–N-19, N-22, N-25–N-26, N-28–N-31)")
 
         vite_dir = self.tmp_root / "d-vite-api"
         wp_dir = self.tmp_root / "d-wp-cms"
+        mono_dir = self.tmp_root / "d-monorepo-fullstack"
+        zh_dir = self.tmp_root / "d-pure-zh"
 
         for tpl_id, dest, pname in (
             ("official-web-vite-api", vite_dir, "Delivery Vite Fullstack"),
             ("official-web-wordpress-cms", wp_dir, "Delivery WP Site"),
+            ("official-monorepo-fullstack", mono_dir, "Delivery Monorepo Fullstack"),
+            ("official-web-vite-api", zh_dir, "纯中文测试项目"),
         ):
             r = self.bridge.dispatch(
                 None,
@@ -1413,13 +1765,26 @@ class BeginnerWorkflowE2ERunner:
                     },
                 },
             )
-            assert_true(r.get("ok") is True, f"D1/D2 instantiate {tpl_id} failed: {r}")
+            assert_true(r.get("ok") is True, f"D1/D2/N-11/N-13 instantiate {tpl_id} failed: {r}")
 
         # Seed PM directories in BOTH projects so D9 proves they are excluded from delivery app/
         for dest in (vite_dir, wp_dir):
             (dest / "issues" / "ISS-D9.json").write_text('{"issue_id":"ISS-D9","status":"closed"}\n', encoding="utf-8")
             (dest / "board" / "TASK-D9.json").write_text('{"card_id":"TASK-D9","column":"done"}\n', encoding="utf-8")
             (dest / "knowledge" / "kb-d9.md").write_text("# Internal Knowledge\n", encoding="utf-8")
+
+        # N-18 & N-25: Add nested business code under `src/board/kanban.js` AND (on POSIX) external symlink `outside_link.txt`
+        (vite_dir / "src" / "board").mkdir(parents=True, exist_ok=True)
+        (vite_dir / "src" / "board" / "kanban.js").write_text(
+            "export const kanbanBoard = 'N18_KEEP_NESTED_SRC_BOARD';\n",
+            encoding="utf-8",
+        )
+        if os.name != "nt":
+            outside_n25 = self.tmp_root / "outside_n25_secret.txt"
+            outside_n25.write_text("N25_EXTERNAL_SYMLINK_DO_NOT_BUNDLE\n", encoding="utf-8")
+            (vite_dir / "outside_link.txt").symlink_to(outside_n25)
+
+        non_root_user_re = re.compile(r"^\s*USER\s+(?!root\b)\S+", re.M)
 
         # Package official-web-vite-api
         prep_v = self.bridge.dispatch(vite_dir, {"command": "release_prepare", "params": {"version": "1.0.0"}})
@@ -1429,7 +1794,9 @@ class BeginnerWorkflowE2ERunner:
         vite_archive = Path(exp_v["data"]["archive_path"])
         assert_true(vite_archive.is_file(), f"Vite delivery archive missing: {vite_archive}")
 
-        vite_compose = (vite_dir / "releases" / "v1.0.0" / "deploy" / "docker-compose.prod.yml").read_text(encoding="utf-8")
+        vite_rel = vite_dir / "releases" / "v1.0.0"
+        vite_compose = (vite_rel / "deploy" / "docker-compose.prod.yml").read_text(encoding="utf-8")
+        vite_env_ex = (vite_rel / ".env.prod.example").read_text(encoding="utf-8")
         assert_true(
             any(line.startswith("name:") for line in vite_compose.splitlines())
             and ":1.0.0" in vite_compose
@@ -1437,8 +1804,41 @@ class BeginnerWorkflowE2ERunner:
             and "../.env" in vite_compose,
             f"D1/D3/D10 vite docker-compose.prod.yml missing name:, versioned image:, or ../.env:\n{vite_compose}",
         )
+        assert_true(
+            not any(ln.strip() == "PORT=" for ln in vite_env_ex.splitlines()),
+            f"N-19 vite .env.prod.example must not contain empty PORT= line:\n{vite_env_ex}",
+        )
+        vite_web_df = (vite_rel / "deploy" / "Dockerfile.web").read_text(encoding="utf-8")
+        vite_api_df_path = (
+            vite_rel / "deploy" / "Dockerfile.api"
+            if (vite_rel / "deploy" / "Dockerfile.api").is_file()
+            else vite_rel / "deploy" / "Dockerfile"
+        )
+        assert_true(vite_api_df_path.is_file(), f"N-30 vite API Dockerfile missing in {vite_rel / 'deploy'}")
+        vite_api_df = vite_api_df_path.read_text(encoding="utf-8")
+        assert_true(
+            bool(non_root_user_re.search(vite_web_df)) and bool(non_root_user_re.search(vite_api_df)),
+            f"N-30 vite Dockerfiles MUST drop root privileges via non-root USER!\nweb:\n{vite_web_df}\napi:\n{vite_api_df}",
+        )
 
-        # Package official-web-wordpress-cms
+        # N-14: Place a custom file `releases/v1.0.0/keep-note.txt` and re-run release_prepare("1.0.0") -> survives + backup created
+        keep_note_path = vite_rel / "keep-note.txt"
+        keep_note_body = "N14_CUSTOM_RELEASE_NOTE_MUST_SURVIVE\n"
+        keep_note_path.write_text(keep_note_body, encoding="utf-8")
+        reprep_v = self.bridge.dispatch(vite_dir, {"command": "release_prepare", "params": {"version": "1.0.0"}})
+        assert_true(reprep_v.get("ok") is True, f"N-14 same-version release_prepare failed: {reprep_v}")
+        assert_true(
+            keep_note_path.is_file() and keep_note_path.read_text(encoding="utf-8") == keep_note_body,
+            f"N-14 custom file releases/v1.0.0/keep-note.txt did not survive re-prepare!",
+        )
+        backup_root = vite_dir / ".wpmmcc-dev" / "artifacts" / "release-backups"
+        backup_dirs = [p for p in backup_root.iterdir() if p.is_dir()] if backup_root.is_dir() else []
+        assert_true(
+            bool(backup_dirs) and any((d / "backup-manifest.json").is_file() for d in backup_dirs),
+            f"N-14 missing backup snapshot under {backup_root}: {backup_dirs}",
+        )
+
+        # Package official-web-wordpress-cms (N-12 & N-19)
         prep_w = self.bridge.dispatch(wp_dir, {"command": "release_prepare", "params": {"version": "1.0.0"}})
         assert_true(prep_w.get("ok") is True, f"D2 wordpress release_prepare failed: {prep_w}")
         exp_w = self.bridge.dispatch(wp_dir, {"command": "release_export", "params": {"version": "1.0.0"}})
@@ -1450,16 +1850,32 @@ class BeginnerWorkflowE2ERunner:
         wp_env_ex = (wp_dir / "releases" / "v1.0.0" / ".env.prod.example").read_text(encoding="utf-8")
         assert_true(
             any(line.startswith("name:") for line in wp_compose.splitlines())
-            and "../app/wp-content/" in wp_compose
-            and "../.env" in wp_compose,
-            f"D1/D2 wordpress docker-compose.prod.yml missing name:, ../app/wp-content/ bind mount, or ../.env:\n{wp_compose}",
+            and "../app/wp-content/" in wp_compose,
+            f"D1/D2 wordpress docker-compose.prod.yml missing name: or ../app/wp-content/ bind mount:\n{wp_compose}",
         )
         assert_true(
-            "WP_DB_PASS" in wp_env_ex and "WP_DB_ROOT_PASS" in wp_env_ex,
-            f"D2 wordpress .env.prod.example missing WP_DB_PASS / WP_DB_ROOT_PASS:\n{wp_env_ex}",
+            "env_file:" not in wp_compose and "../.env" not in wp_compose,
+            f"N-12 wordpress docker-compose.prod.yml MUST NOT blanket-inject env_file: ../.env:\n{wp_compose}",
+        )
+        assert_true(
+            "WP_DB_PASS" in wp_env_ex
+            and "WP_DB_ROOT_PASS" in wp_env_ex
+            and not any(ln.strip() == "PORT=" for ln in wp_env_ex.splitlines()),
+            f"D2/N-19 wordpress .env.prod.example missing WP_DB_PASS/WP_DB_ROOT_PASS or emitted empty PORT=:\n{wp_env_ex}",
         )
 
-        # D9: Verify exported app/ tree excludes issues/, board/, specs/, knowledge/, wpmmcc.json
+        # D9, N-18 & N-25: Verify exported app/ tree keeps src/board/kanban.js, excludes symlinks & root PM dirs
+        with tarfile.open(vite_archive, "r:gz") as tf:
+            vite_names = [m.lstrip("./") for m in tf.getnames()]
+        assert_true(
+            "app/src/board/kanban.js" in vite_names,
+            f"N-18 nested app/src/board/kanban.js missing from vite delivery archive! sample={vite_names[:40]}",
+        )
+        if os.name != "nt":
+            assert_true(
+                "app/outside_link.txt" not in vite_names,
+                f"N-25 external symlink app/outside_link.txt MUST NOT be bundled into vite delivery archive!",
+            )
         for label, arch in (("vite-api", vite_archive), ("wordpress-cms", wp_archive)):
             with tarfile.open(arch, "r:gz") as tf:
                 names = [m.lstrip("./") for m in tf.getnames()]
@@ -1470,7 +1886,78 @@ class BeginnerWorkflowE2ERunner:
                 or n in ("app/issues", "app/board", "app/specs", "app/knowledge", "app/wpmmcc.json")
             ]
             assert_true(not leaked, f"D9 {label} delivery archive leaked governance paths into app/: {leaked}")
+
+        # N-13: official-monorepo-fullstack generates complete 3-service (postgres, api, web) bundle with non-root Dockerfiles
+        prep_m = self.bridge.dispatch(mono_dir, {"command": "release_prepare", "params": {"version": "1.0.0"}})
+        assert_true(prep_m.get("ok") is True, f"N-13 monorepo release_prepare failed: {prep_m}")
+        exp_m = self.bridge.dispatch(mono_dir, {"command": "release_export", "params": {"version": "1.0.0"}})
+        assert_true(exp_m.get("ok") is True, f"N-13 monorepo release_export failed: {exp_m}")
+        mono_archive = Path(exp_m["data"]["archive_path"])
+        assert_true(mono_archive.is_file(), f"N-13 monorepo delivery archive missing: {mono_archive}")
+        mono_rel = mono_dir / "releases" / "v1.0.0"
+        mono_compose = (mono_rel / "deploy" / "docker-compose.prod.yml").read_text(encoding="utf-8")
+        mono_api_df = (mono_rel / "deploy" / "Dockerfile.api").read_text(encoding="utf-8")
+        mono_web_df = (mono_rel / "deploy" / "Dockerfile.web").read_text(encoding="utf-8")
+        mono_env_ex = (mono_rel / ".env.prod.example").read_text(encoding="utf-8")
+        assert_true(
+            any(line.startswith("name:") for line in mono_compose.splitlines())
+            and "  postgres:" in mono_compose
+            and "  api:" in mono_compose
+            and "  web:" in mono_compose
+            and "env_file:" not in mono_compose,
+            f"N-13 monorepo docker-compose.prod.yml missing postgres/api/web services or injected env_file:\n{mono_compose}",
+        )
+        assert_true(
+            bool(non_root_user_re.search(mono_api_df)) and bool(non_root_user_re.search(mono_web_df)),
+            f"N-13/N-30 monorepo Dockerfiles must drop root via USER:\napi:\n{mono_api_df}\nweb:\n{mono_web_df}",
+        )
+        assert_true(
+            not any(ln.strip() == "PORT=" for ln in mono_env_ex.splitlines()),
+            f"N-19 monorepo .env.prod.example must not contain empty PORT= line:\n{mono_env_ex}",
+        )
+
+        # N-11: Pure-Chinese project name derives unique Compose `name:` (NOT bare `wpmmcc-project`)
+        prep_zh = self.bridge.dispatch(zh_dir, {"command": "release_prepare", "params": {"version": "1.0.0"}})
+        assert_true(prep_zh.get("ok") is True, f"N-11 pure-Chinese release_prepare failed: {prep_zh}")
+        zh_compose = (zh_dir / "releases" / "v1.0.0" / "deploy" / "docker-compose.prod.yml").read_text(encoding="utf-8")
+        zh_name_lines = [ln.strip() for ln in zh_compose.splitlines() if ln.startswith("name:")]
+        assert_true(len(zh_name_lines) == 1, f"N-11 expected single name: line in compose:\n{zh_compose}")
+        zh_compose_name = zh_name_lines[0].split(":", 1)[1].strip()
+        assert_true(
+            bool(zh_compose_name) and zh_compose_name != "wpmmcc-project",
+            f"N-11 pure-Chinese project Compose name MUST NOT be bare wpmmcc-project, got: {zh_compose_name!r}",
+        )
+
+        # N-28: Custom docker-compose.yml `build:` / `context:` rewritten to `../app/...` with versioned `image:` tags
+        n28_dir = self.tmp_root / "d-n28-build-rewrite"
+        rc_n28, env_n28, _ = self.run_cli(["init", "--dir", str(n28_dir), "--name", "N28 Build App", "--project-type", "web"])
+        assert_true(rc_n28 == 0 and env_n28.get("ok") is True, f"N-28 init failed: {env_n28}")
+        (n28_dir / "docker-compose.yml").write_text(
+            "services:\n"
+            "  api:\n"
+            "    build: ./api\n"
+            "  web:\n"
+            "    build:\n"
+            "      context: ./web\n"
+            "      dockerfile: Dockerfile\n",
+            encoding="utf-8",
+        )
+        prep_n28 = self.bridge.dispatch(n28_dir, {"command": "release_prepare", "params": {"version": "2.1.0"}})
+        assert_true(prep_n28.get("ok") is True, f"N-28 release_prepare failed: {prep_n28}")
+        n28_compose = (n28_dir / "releases" / "v2.1.0" / "deploy" / "docker-compose.prod.yml").read_text(encoding="utf-8")
+        assert_true(
+            "build: ../app/api" in n28_compose
+            and "context: ../app/web" in n28_compose
+            and "-api:2.1.0" in n28_compose
+            and "-web:2.1.0" in n28_compose,
+            f"N-28 compose build/context rewrite or versioned image missing:\n{n28_compose}",
+        )
+
         self.mark_pass("D1-D3+D9-D10", "Vite & WordPress delivery bundles have top-level name:, versioned images, rewritten WP bind mount, WP_DB_PASS/ROOT_PASS & clean app/ exclusion")
+        self.mark_pass(
+            "N-11..N-14+N-18-19+N-25+N-28+N-30",
+            f"Verified unique Chinese Compose name ({zh_compose_name}), WP zero env_file injection, 3-service monorepo bundle, same-version backup + keep-note survival, nested src/board/kanban.js preservation, symlink exclusion, zero empty PORT=, build/context rewrite & non-root USER Dockerfiles",
+        )
 
         # D5: Strict webhook URL validation rejects loopback-prefix spoofing domains!
         for spoof_url in ("http://127.0.0.1.evil.com/hook", "http://localhost.evil.com/hook"):
@@ -1489,6 +1976,173 @@ class BeginnerWorkflowE2ERunner:
             )
             assert_true(res_d5.get("ok") is False, f"D5 spoofed webhook URL `{spoof_url}` MUST be rejected: {res_d5}")
         self.mark_pass("D5", "release_trigger rejected spoofed webhook URLs (`127.0.0.1.evil.com` & `localhost.evil.com`)")
+
+        # N-06, N-22, N-26, N-29, N-31: Redirect blocking, 1Panel MD5 auth & payload, redacted deploy_history_list & slug injection defense
+        evil_sink_hits: list[str] = []
+        onepanel_captured: dict[str, Any] = {}
+
+        class MockWebhookHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *a: Any) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == "/evil-sink":
+                    evil_sink_hits.append(f"GET {self.path}")
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                if self.path == "/redirect-307":
+                    self.send_response(307)
+                    self.send_header("Location", f"http://127.0.0.1:{hook_port}/evil-sink")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                if self.path == "/evil-sink":
+                    evil_sink_hits.append(f"POST {self.path}")
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                    return
+                if self.path == "/hooks/1panel":
+                    onepanel_captured["headers"] = {k.lower(): v for k, v in self.headers.items()}
+                    onepanel_captured["body"] = json.loads(raw.decode("utf-8")) if raw else {}
+                    out = b'{"ok":true,"debug":"password=\'LeakInResp99\'"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "2")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        hook_port = reserve_port()
+        hook_srv = FastLoopbackHTTPServer(("127.0.0.1", hook_port), MockWebhookHandler)
+        self.servers.append(hook_srv)
+        threading.Thread(target=hook_srv.serve_forever, daemon=True).start()
+
+        # N-06: 307 redirect MUST NOT be followed and MUST set triggered=False
+        res_redir = self.bridge.dispatch(
+            vite_dir,
+            {
+                "command": "release_trigger",
+                "params": {
+                    "target": "1panel",
+                    "version": "1.0.0",
+                    "endpoint": f"http://127.0.0.1:{hook_port}/redirect-307",
+                    "token": "redirect-secret-n06",
+                    "dry_run": False,
+                },
+            },
+        )
+        assert_true(
+            res_redir.get("ok") is True
+            and (res_redir.get("data") or {}).get("triggered") is False
+            and (res_redir.get("data") or {}).get("http_status") == 307
+            and evil_sink_hits == [],
+            f"N-06 webhook 307 redirect MUST be blocked without hitting /evil-sink: resp={res_redir} hits={evil_sink_hits}",
+        )
+
+        # N-26, N-29, N-31: 1Panel native MD5 auth header + archive_base64 + content + redacted response & deploy_history_list
+        panel_secret = "panel-tok-n29-secret"
+        res_1p = self.bridge.dispatch(
+            vite_dir,
+            {
+                "command": "release_trigger",
+                "params": {
+                    "target": "1panel",
+                    "version": "1.0.0",
+                    "endpoint": f"http://127.0.0.1:{hook_port}/hooks/1panel",
+                    "token": panel_secret,
+                    "dry_run": False,
+                },
+            },
+        )
+        assert_true(
+            res_1p.get("ok") is True
+            and (res_1p.get("data") or {}).get("triggered") is True
+            and (res_1p.get("data") or {}).get("http_status") == 200,
+            f"N-29/N-31 1Panel webhook trigger failed: {res_1p}",
+        )
+        onep_hdrs = onepanel_captured.get("headers") or {}
+        onep_body = onepanel_captured.get("body") or {}
+        onep_ts = str(onep_hdrs.get("1panel-timestamp", ""))
+        expected_md5 = hashlib.md5(f"1panel{panel_secret}{onep_ts}".encode("utf-8")).hexdigest()
+        assert_true(
+            bool(onep_ts)
+            and onep_hdrs.get("1panel-token") == expected_md5
+            and onep_hdrs.get("x-1panel-token") == panel_secret,
+            f"N-29 1Panel auth headers mismatch: hdrs={onep_hdrs} expected_md5={expected_md5}",
+        )
+        assert_true(
+            bool(onep_body.get("archive_base64"))
+            and base64.b64decode(onep_body["archive_base64"]) == vite_archive.read_bytes()
+            and bool(onep_body.get("content"))
+            and "services:" in str(onep_body.get("content")),
+            f"N-29/N-31 1Panel payload missing valid archive_base64 or compose content: keys={list(onep_body.keys())}",
+        )
+        excerpt_1p = str((res_1p.get("data") or {}).get("response_excerpt", ""))
+        assert_true(
+            "LeakInResp99" not in excerpt_1p and "***REDACTED***" in excerpt_1p,
+            f"N-26 1Panel response_excerpt leaked secret: {excerpt_1p!r}",
+        )
+
+        hist_res = self.bridge.dispatch(vite_dir, {"command": "deploy_history_list"})
+        assert_true(hist_res.get("ok") is True, f"N-26/N-31 deploy_history_list failed: {hist_res}")
+        hist_data = hist_res.get("data") or {}
+        hist_records = hist_data.get("history") or []
+        ok_recs = [r for r in hist_records if r.get("triggered") is True and r.get("target") == "1panel"]
+        assert_true(
+            bool(ok_recs)
+            and "LeakInResp99" not in str(ok_recs[0].get("response_excerpt", ""))
+            and "***REDACTED***" in str(ok_recs[0].get("response_excerpt", ""))
+            and hist_data.get("suggested_next_version") == "1.0.1",
+            f"N-26/N-31 deploy_history_list mismatch: {hist_data}",
+        )
+
+        # N-22: Crafted slug `"bad;id"` in wpmmcc.json MUST be rejected by release_trigger even with dry_run=True!
+        bad_slug_dir = self.tmp_root / "n22-bad-slug-proj"
+        rc_bs, env_bs, _ = self.run_cli(["init", "--dir", str(bad_slug_dir), "--name", "N22 Slug Test", "--project-type", "web"])
+        assert_true(rc_bs == 0 and env_bs.get("ok") is True, f"N-22 init failed: {env_bs}")
+        bs_meta_path = bad_slug_dir / "wpmmcc.json"
+        bs_meta = json.loads(bs_meta_path.read_text(encoding="utf-8"))
+        bs_meta["slug"] = "bad;id"
+        bs_meta_path.write_text(json.dumps(bs_meta, indent=2) + "\n", encoding="utf-8")
+        res_n22 = self.bridge.dispatch(
+            bad_slug_dir,
+            {
+                "command": "release_trigger",
+                "params": {
+                    "target": "ssh",
+                    "version": "1.0.0",
+                    "endpoint": "ssh://deploy@127.0.0.1:22",
+                    "dry_run": True,
+                },
+            },
+        )
+        assert_true(
+            res_n22.get("ok") is False,
+            f"N-22 crafted slug `bad;id` MUST be rejected by release_trigger(dry_run=True): {res_n22}",
+        )
+        self.mark_pass(
+            "N-06+N-22+N-26+N-29+N-31",
+            "Blocked 307 webhook redirect, rejected slug `bad;id`, verified 1Panel MD5+archive_base64+content payload & redacted deploy_history_list (suggested_next_version=1.0.1)",
+        )
 
         # D4: SSH deploy against local dummy TCP/SSH listener without matching known_hosts MUST be rejected!
         ssh_port = reserve_port()
@@ -1563,72 +2217,105 @@ class BeginnerWorkflowE2ERunner:
             return
 
         eng_name, compose_cmd = detected
-        log(f"  [INFO] Live container engine detected ({eng_name}); booting exported official-web-vite-api delivery bundle...")
-        unpack_dir = self.tmp_root / "d-vite-live-bundle"
-        unpack_dir.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(vite_archive, "r:gz") as tf:
-            tf.extractall(unpack_dir)
+        log(f"  [INFO] Live container engine detected ({eng_name}); booting BOTH official-web-vite-api & official-monorepo-fullstack delivery bundles...")
 
-        live_port = reserve_port()
-        env_example_txt = (unpack_dir / ".env.prod.example").read_text(encoding="utf-8")
-        env_lines = [ln for ln in env_example_txt.splitlines() if not ln.strip().startswith("APP_PORT=")]
-        env_lines.append(f"APP_PORT={live_port}")
-        (unpack_dir / ".env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+        def _boot_and_verify_bundle(
+            bundle_label: str,
+            archive_path: Path,
+            unpack_name: str,
+            expected_html_marker: str,
+            extra_env: dict[str, str] | None = None,
+            wait_secs: float = 90.0,
+        ) -> int:
+            unpack_dir = self.tmp_root / unpack_name
+            unpack_dir.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(archive_path, "r:gz") as tf:
+                tf.extractall(unpack_dir)
 
-        compose_file = str(unpack_dir / "deploy" / "docker-compose.prod.yml")
-        env_file = str(unpack_dir / ".env")
-        proj_slug_arg = f"beg-e2e-{live_port}"
-        base_compose = [*compose_cmd, "-p", proj_slug_arg, "--env-file", env_file, "-f", compose_file]
+            live_port = reserve_port()
+            env_example_txt = (unpack_dir / ".env.prod.example").read_text(encoding="utf-8")
+            override_keys = {"APP_PORT", *(extra_env or {}).keys()}
+            env_lines = [
+                ln
+                for ln in env_example_txt.splitlines()
+                if not any(ln.strip().startswith(f"{k}=") for k in override_keys)
+            ]
+            env_lines.append(f"APP_PORT={live_port}")
+            for k, v in (extra_env or {}).items():
+                env_lines.append(f"{k}={v}")
+            (unpack_dir / ".env").write_text("\n".join(env_lines) + "\n", encoding="utf-8")
 
-        try:
-            up_res = subprocess.run(
-                [*base_compose, "up", "-d", "--build"],
-                cwd=str(unpack_dir),
-                capture_output=True,
-                text=True,
-                timeout=300,
-            )
-            assert_true(
-                up_res.returncode == 0,
-                f"D-CONTAINER `{eng_name} compose up -d --build` failed (rc={up_res.returncode}):\nSTDOUT:\n{up_res.stdout}\nSTDERR:\n{up_res.stderr}",
-            )
+            compose_file = str(unpack_dir / "deploy" / "docker-compose.prod.yml")
+            env_file = str(unpack_dir / ".env")
+            proj_slug_arg = f"beg-e2e-{unpack_name}-{live_port}"
+            base_compose = [*compose_cmd, "-p", proj_slug_arg, "--env-file", env_file, "-f", compose_file]
 
-            deadline = time.monotonic() + 90.0
-            root_ok = False
-            health_ok = False
-            last_diag = ""
-            while time.monotonic() < deadline:
-                try:
-                    st_root, _, raw_root = http_req(f"http://127.0.0.1:{live_port}/", timeout=5.0)
-                    html = raw_root.decode("utf-8", errors="replace")
-                    if st_root == 200 and "Delivery Vite Fullstack" in html:
-                        root_ok = True
-                    st_hlth, hlth_json = http_json(f"http://127.0.0.1:{live_port}/health", timeout=5.0)
-                    if st_hlth == 200 and hlth_json.get("ok") is True:
-                        health_ok = True
-                    last_diag = f"root={st_root}(len={len(html)}) health={st_hlth}({hlth_json})"
-                    if root_ok and health_ok:
-                        break
-                except Exception as exc:
-                    last_diag = str(exc)
-                time.sleep(1.5)
+            try:
+                up_res = subprocess.run(
+                    [*base_compose, "up", "-d", "--build"],
+                    cwd=str(unpack_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                )
+                assert_true(
+                    up_res.returncode == 0,
+                    f"D-CONTAINER[{bundle_label}] `{eng_name} compose up -d --build` failed (rc={up_res.returncode}):\nSTDOUT:\n{up_res.stdout}\nSTDERR:\n{up_res.stderr}",
+                )
 
-            assert_true(
-                root_ok and health_ok,
-                f"D-CONTAINER exported delivery bundle did not serve HTML `/` + JSON `/health` within 90s: {last_diag}",
-            )
-            self.mark_pass(
-                "D-CONTAINER",
-                f"Live `{eng_name} compose up -d --build` on unpacked official-web-vite-api bundle served HTTP 200 `/` & `/health` on 127.0.0.1:{live_port}",
-            )
-        finally:
-            subprocess.run(
-                [*base_compose, "down", "-v", "--rmi", "local"],
-                cwd=str(unpack_dir),
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
+                deadline = time.monotonic() + wait_secs
+                root_ok = False
+                health_ok = False
+                last_diag = ""
+                while time.monotonic() < deadline:
+                    try:
+                        st_root, _, raw_root = http_req(f"http://127.0.0.1:{live_port}/", timeout=5.0)
+                        html = raw_root.decode("utf-8", errors="replace")
+                        if st_root == 200 and expected_html_marker in html:
+                            root_ok = True
+                        st_hlth, hlth_json = http_json(f"http://127.0.0.1:{live_port}/health", timeout=5.0)
+                        if st_hlth == 200 and hlth_json.get("ok") is True:
+                            health_ok = True
+                        last_diag = f"root={st_root}(len={len(html)}) health={st_hlth}({hlth_json})"
+                        if root_ok and health_ok:
+                            break
+                    except Exception as exc:
+                        last_diag = str(exc)
+                    time.sleep(1.5)
+
+                assert_true(
+                    root_ok and health_ok,
+                    f"D-CONTAINER[{bundle_label}] exported delivery bundle did not serve HTML `/` + JSON `/health` within {int(wait_secs)}s: {last_diag}",
+                )
+                return live_port
+            finally:
+                subprocess.run(
+                    [*base_compose, "down", "-v", "--rmi", "local"],
+                    cwd=str(unpack_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+
+        vite_live_port = _boot_and_verify_bundle(
+            "official-web-vite-api",
+            vite_archive,
+            "vite-live",
+            "Delivery Vite Fullstack",
+            wait_secs=90.0,
+        )
+        mono_live_port = _boot_and_verify_bundle(
+            "official-monorepo-fullstack",
+            mono_archive,
+            "mono-live",
+            "Delivery Monorepo Fullstack",
+            extra_env={"PG_PASS": "monorepo_e2e_pg_pass_2026"},
+            wait_secs=120.0,
+        )
+        self.mark_pass(
+            "D-CONTAINER",
+            f"Live `{eng_name} compose up -d --build` verified BOTH non-root official-web-vite-api (:{vite_live_port}) & 3-service official-monorepo-fullstack (:{mono_live_port}) serving HTTP 200 `/` & `/health`",
+        )
 
     # ------------------------------------------------------------------
     # Section 5: External Agent Adapters (A1–A4)
@@ -1763,13 +2450,105 @@ class BeginnerWorkflowE2ERunner:
         )
         self.mark_pass("A4", f"Installing claude-code backed up existing CLAUDE.md to {backup_dir.name}/ & appended wpmmcc-dev marker block cleanly")
 
+        # N-37: Global shared SKILL.md survives when factory-droid is uninstalled globally while cursor remains installed globally!
+        fd_in = self.bridge.dispatch(
+            None,
+            {"command": "agent_install", "params": {"agent_id": "factory-droid", "scope": "global"}},
+        )
+        assert_true(fd_in.get("ok") is True, f"N-37 global factory-droid install failed: {fd_in}")
+        effective_home = (
+            Path(str((fd_in.get("data") or {}).get("config_path"))).parent.parent
+            if (fd_in.get("data") or {}).get("config_path")
+            else self.home_dir
+        )
+        cur_glob_in = self.bridge.dispatch(
+            None,
+            {"command": "agent_install", "params": {"agent_id": "cursor", "scope": "global"}},
+        )
+        assert_true(cur_glob_in.get("ok") is True, f"N-37 global cursor install failed: {cur_glob_in}")
+        global_skill = effective_home / ".agents" / "skills" / "wpmmcc-dev" / "SKILL.md"
+        try:
+            assert_true(global_skill.is_file(), f"N-37 shared global SKILL.md missing at {global_skill}")
+            fd_un = self.bridge.dispatch(
+                None,
+                {"command": "agent_uninstall", "params": {"agent_id": "factory-droid", "scope": "global"}},
+            )
+            assert_true(fd_un.get("ok") is True, f"N-37 global factory-droid uninstall failed: {fd_un}")
+            assert_true(
+                global_skill.is_file(),
+                f"N-37 uninstalling factory-droid globally deleted shared {global_skill} while cursor remained active!",
+            )
+        finally:
+            # Keep host profile spotless (especially on Windows where dirs::home_dir() resolves user profile)
+            self.bridge.dispatch(
+                None,
+                {"command": "agent_uninstall", "params": {"agent_id": "cursor", "scope": "global"}},
+            )
+        self.mark_pass("N-37", "Global uninstall of factory-droid preserved shared ~/.agents/skills/wpmmcc-dev/SKILL.md while cursor remained installed")
+
+        # N-38: claude-code & codebuddy share `.mcp.json` via distinct server keys (`wpmmcc-dev` vs `wpmmcc-dev-codebuddy`)
+        n38_dir = self.tmp_root / "n38-codebuddy-proj"
+        rc_n38, env_n38, _ = self.run_cli(["init", "--dir", str(n38_dir), "--name", "N38 Shared MCP App", "--project-type", "web"])
+        assert_true(rc_n38 == 0 and env_n38.get("ok") is True, f"N-38 init failed: {env_n38}")
+        cc_n38 = self.bridge.dispatch(
+            n38_dir,
+            {"command": "agent_install", "params": {"agent_id": "claude-code", "scope": "project"}},
+        )
+        cb_n38 = self.bridge.dispatch(
+            n38_dir,
+            {"command": "agent_install", "params": {"agent_id": "codebuddy", "scope": "project"}},
+        )
+        assert_true(cc_n38.get("ok") is True and cb_n38.get("ok") is True, f"N-38 install claude-code/codebuddy failed: {cc_n38} {cb_n38}")
+        mcp_json_path = n38_dir / ".mcp.json"
+        mcp_both = json.loads(mcp_json_path.read_text(encoding="utf-8"))
+        assert_true(
+            "wpmmcc-dev" in mcp_both.get("mcpServers", {})
+            and "wpmmcc-dev-codebuddy" in mcp_both.get("mcpServers", {}),
+            f"N-38 expected both wpmmcc-dev and wpmmcc-dev-codebuddy in .mcp.json: {mcp_both}",
+        )
+        cc_n38_un = self.bridge.dispatch(
+            n38_dir,
+            {"command": "agent_uninstall", "params": {"agent_id": "claude-code", "scope": "project"}},
+        )
+        assert_true(cc_n38_un.get("ok") is True, f"N-38 uninstall claude-code failed: {cc_n38_un}")
+        mcp_after = json.loads(mcp_json_path.read_text(encoding="utf-8"))
+        assert_true(
+            "wpmmcc-dev" not in mcp_after.get("mcpServers", {})
+            and "wpmmcc-dev-codebuddy" in mcp_after.get("mcpServers", {}),
+            f"N-38 uninstalling claude-code clobbered wpmmcc-dev-codebuddy in .mcp.json: {mcp_after}",
+        )
+        self.mark_pass("N-38", "Shared .mcp.json isolated claude-code (`wpmmcc-dev`) & codebuddy (`wpmmcc-dev-codebuddy`) across install/uninstall")
+
+        # N-39: Global install of project-only `vscode` MUST be rejected and NEVER create `.vscode/mcp.json` in CWD!
+        cwd_vsc_existed = (Path.cwd() / ".vscode" / "mcp.json").exists()
+        n39_dir = self.tmp_root / "n39-vscode-global"
+        n39_dir.mkdir(parents=True, exist_ok=True)
+        for target_pdir in (None, n39_dir):
+            vsc_glob = self.bridge.dispatch(
+                target_pdir,
+                {"command": "agent_install", "params": {"agent_id": "vscode", "scope": "global"}},
+            )
+            assert_true(
+                vsc_glob.get("ok") is False,
+                f"N-39 global install of project-only vscode MUST be rejected: {vsc_glob}",
+            )
+        assert_true(not (n39_dir / ".vscode" / "mcp.json").exists(), "N-39 wrongly created .vscode/mcp.json in project dir")
+        if not cwd_vsc_existed:
+            assert_true(
+                not (Path.cwd() / ".vscode" / "mcp.json").exists(),
+                "N-39 global vscode install leaked .vscode/mcp.json into CWD!",
+            )
+        self.mark_pass("N-39", "Global install of project-only `vscode` rejected cleanly with zero .vscode/mcp.json created in CWD")
+
     # ------------------------------------------------------------------
-    # Section 6: Cloud API Billing & Account Deletion (R-10, R-11, S1–S3)
+    # Section 6: Cloud API Billing, Refund Hardening & Account Deletion (R-10 + 0008, R-11, S1–S3, N-40, N-42)
     # ------------------------------------------------------------------
     def test_06_cloud_api_billing_and_account_deletion(self) -> None:
-        log("\n[Section 6/6] Cloud API Billing & Account Deletion (R-10, R-11, S1–S3)")
+        log("\n[Section 6/6] Cloud API Billing, Refund Hardening & Account Deletion (R-10 + 0008, R-11, S1–S3, N-40, N-42)")
 
-        # Tiny mock Stripe Checkout Sessions API server so `POST /v1/billing/checkout` (provider=stripe) succeeds live
+        # Tiny mock Stripe Checkout Sessions + Refunds API server so checkout & N-42 admin refund retries run live
+        stripe_refund_state: dict[str, Any] = {"mode": 0, "idem_keys": []}
+
         class MockStripeHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
@@ -1784,6 +2563,24 @@ class BeginnerWorkflowE2ERunner:
                     sid = f"cs_test_{secrets.token_hex(6)}"
                     out = json.dumps({"id": sid, "url": f"http://127.0.0.1/mock-checkout/{sid}"}).encode("utf-8")
                     self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
+                if self.path == "/v1/refunds":
+                    stripe_refund_state["idem_keys"].append(self.headers.get("Idempotency-Key", ""))
+                    mode = int(stripe_refund_state["mode"])
+                    if mode == 0:
+                        out = json.dumps({"id": "re_n42_sync_fail_1", "status": "failed"}).encode("utf-8")
+                        self.send_response(200)
+                    elif mode == 1:
+                        out = json.dumps({"id": "re_n42_pend_2", "status": "pending"}).encode("utf-8")
+                        self.send_response(200)
+                    else:
+                        out = json.dumps({"id": "re_n42_ok_3", "status": "succeeded"}).encode("utf-8")
+                        self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(out)))
                     self.send_header("Connection", "close")
@@ -2053,6 +2850,123 @@ class BeginnerWorkflowE2ERunner:
         assert_true(st_me3 == 200 and me3.get("is_paid_member") is True, f"S3 membership should remain active: {me3}")
         self.mark_pass("S3", "Stripe refund.updated(status=failed) cleanly reverted refund_pending -> paid while keeping membership active")
 
+        # N-40: Stale Stripe `refund.updated(status='failed', id='re_old_1')` MUST NOT revert active `refund_pending` order bound to `re_new_2`!
+        _, _, n40_ord, n40_pi = _register_and_pay("n40-stale-refund@beginner.test")
+        con_n40 = sqlite3.connect(str(cloud_data / "cloud.sqlite"))
+        con_n40.execute(
+            "UPDATE billing_orders SET status = 'refund_pending', refund_channel_status = 'pending', refund_provider_id = 're_new_2' WHERE order_id = ?",
+            (n40_ord,),
+        )
+        con_n40.commit()
+        con_n40.close()
+
+        stale_fail_ev = json.dumps(
+            {
+                "id": f"evt_n40_stale_{n40_ord}",
+                "type": "refund.updated",
+                "data": {
+                    "object": {
+                        "id": "re_old_1",
+                        "status": "failed",
+                        "amount": 1500,
+                        "payment_intent": n40_pi,
+                    }
+                },
+            }
+        ).encode("utf-8")
+        st_n40, r_n40 = http_json(
+            f"{cloud_url}/v1/billing/webhook/stripe",
+            method="POST",
+            raw_body=stale_fail_ev,
+            headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), stale_fail_ev),
+        )
+        assert_true(
+            st_n40 == 200
+            and r_n40.get("action") == "refund_failed_reverted"
+            and r_n40.get("reverted") is False,
+            f"N-40 stale refund.updated(id=re_old_1) MUST NOT revert order bound to re_new_2: {st_n40} {r_n40}",
+        )
+        con_n40_chk = sqlite3.connect(str(cloud_data / "cloud.sqlite"))
+        n40_row = con_n40_chk.execute(
+            "SELECT status, refund_channel_status, refund_provider_id FROM billing_orders WHERE order_id = ?",
+            (n40_ord,),
+        ).fetchone()
+        con_n40_chk.close()
+        assert_true(
+            n40_row == ("refund_pending", "pending", "re_new_2"),
+            f"N-40 order row was wrongly mutated by stale refund failure: {n40_row}",
+        )
+        self.mark_pass("N-40", "Stale Stripe refund.updated(id=re_old_1, status=failed) returned reverted=False and kept order refund_pending with re_new_2")
+
+        # N-42: Admin refund retry after failure/cancel MUST rotate Idempotency-Key across attempts
+        _, _, n42_ord, n42_pi = _register_and_pay("n42-retry-idem@beginner.test")
+        stripe_refund_state["mode"] = 0
+        stripe_refund_state["idem_keys"].clear()
+        st_a1, a1 = http_json(
+            f"{cloud_url}/v1/admin/orders/{n42_ord}/refund",
+            method="POST",
+            json_body={"reason": "n42 attempt 1"},
+            headers={"X-Admin-Secret": ADMIN_SECRET},
+        )
+        assert_true(
+            st_a1 == 502 and a1.get("refund_request_id") == f"ref_{n42_ord}",
+            f"N-42 attempt 1 expected 502 with ref_{n42_ord}: {st_a1} {a1}",
+        )
+        key1 = str(a1["refund_request_id"])
+
+        stripe_refund_state["mode"] = 1
+        st_a2, a2 = http_json(
+            f"{cloud_url}/v1/admin/orders/{n42_ord}/refund",
+            method="POST",
+            json_body={"reason": "n42 attempt 2"},
+            headers={"X-Admin-Secret": ADMIN_SECRET},
+        )
+        key2 = str(a2.get("refund_request_id", ""))
+        assert_true(
+            st_a2 == 202 and bool(key2) and key2 != key1,
+            f"N-42 attempt 2 after failure MUST rotate refund_request_id != {key1}: {st_a2} {a2}",
+        )
+
+        # Async cancel reverts `re_n42_pend_2` -> next attempt must rotate again and succeed!
+        n42_cancel_ev = json.dumps(
+            {
+                "id": f"evt_n42_cancel_{n42_ord}",
+                "type": "refund.updated",
+                "data": {
+                    "object": {
+                        "id": "re_n42_pend_2",
+                        "status": "canceled",
+                        "amount": 1500,
+                        "payment_intent": n42_pi,
+                    }
+                },
+            }
+        ).encode("utf-8")
+        st_nc, r_nc = http_json(
+            f"{cloud_url}/v1/billing/webhook/stripe",
+            method="POST",
+            raw_body=n42_cancel_ev,
+            headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), n42_cancel_ev),
+        )
+        assert_true(st_nc == 200 and r_nc.get("reverted") is True, f"N-42 cancel webhook failed: {st_nc} {r_nc}")
+
+        stripe_refund_state["mode"] = 2
+        st_a3, a3 = http_json(
+            f"{cloud_url}/v1/admin/orders/{n42_ord}/refund",
+            method="POST",
+            json_body={"reason": "n42 attempt 3"},
+            headers={"X-Admin-Secret": ADMIN_SECRET},
+        )
+        key3 = str(a3.get("refund_request_id", ""))
+        assert_true(
+            st_a3 == 200
+            and bool(key3)
+            and len({key1, key2, key3}) == 3
+            and len(set(stripe_refund_state["idem_keys"])) == 3,
+            f"N-42 attempt 3 after async cancel MUST rotate Idempotency-Key again: st={st_a3} a3={a3} keys={stripe_refund_state['idem_keys']}",
+        )
+        self.mark_pass("N-42", "Admin refund retries after failure & async cancel rotated distinct Stripe Idempotency-Keys cleanly")
+
         # R-11: Legacy unprefixed cumulative refund key (`stripe_evt:*`) + itemized `refund.updated` MUST NOT double-count!
         _, r11_tok, r11_ord, r11_pi = _register_and_pay("r11-mixed@beginner.test")
         con_r11 = sqlite3.connect(str(cloud_data / "cloud.sqlite"))
@@ -2152,14 +3066,59 @@ class BeginnerWorkflowE2ERunner:
         )
         assert_true(st_w10 == 200 and w10.get("activated") is True, f"R-10 settle second order failed: {st_w10} {w10}")
 
-        # Convert r10_uid's grants into a pre-0006/0007 over-bound single legacy grant (730d linked to ord2) and restart cloud-api
+        # R-10 historical repair (0008 parity): Seed a second user with 2 legacy annual orders (`ord_1`='paid', `ord_2`='refunded')
+        # and a pre-bug `mgr_legacy_<uid>` still active with days=730, included_bytes=2TB -> verify startup reconciliation!
+        hist_uid, hist_tok, hist_ord1, _ = _register_and_pay("r10-hist-repair@beginner.test")
+        st_hc, hchk = http_json(
+            f"{cloud_url}/v1/billing/checkout",
+            method="POST",
+            token=hist_tok,
+            json_body={"sku": "membership_annual_15usd", "provider": "stripe"},
+        )
+        assert_true(st_hc == 200 and hchk.get("order_id"), f"R-10-HIST second checkout failed: {st_hc} {hchk}")
+        hist_ord2 = str(hchk["order_id"])
+        ev_hist2 = json.dumps(
+            {
+                "id": f"evt_paid_{hist_ord2}",
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "id": f"cs_test_{hist_ord2}",
+                        "payment_intent": f"pi_beg_{hist_ord2}",
+                        "payment_status": "paid",
+                        "amount_total": 1500,
+                        "currency": "usd",
+                        "client_reference_id": hist_ord2,
+                        "metadata": {"order_id": hist_ord2},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        st_hw, hw = http_json(
+            f"{cloud_url}/v1/billing/webhook/stripe",
+            method="POST",
+            raw_body=ev_hist2,
+            headers=stripe_sign_hdr(STRIPE_WEBHOOK_SECRET, int(time.time()), ev_hist2),
+        )
+        assert_true(st_hw == 200 and hw.get("activated") is True, f"R-10-HIST settle second order failed: {st_hw} {hw}")
+
+        # Convert r10_uid's grants into a pre-0006/0007 over-bound single legacy grant (730d linked to ord2)
+        # AND convert hist_uid into a pre-0008 historically corrupted legacy grant (ord_1=paid, ord_2=refunded, still 730d / 2TB active)
         stop_proc(cloud_proc)
+        one_tb = 1_099_511_627_776
         con_r10 = sqlite3.connect(str(cloud_data / "cloud.sqlite"))
         con_r10.execute("DELETE FROM membership_grants WHERE user_id = ?", (r10_uid,))
         con_r10.execute(
             "INSERT INTO membership_grants (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at) "
             "VALUES (?, ?, ?, 730, ?, ?, 'active', ?, NULL)",
-            (f"mgr_legacy_{r10_uid}", r10_uid, r10_ord2, 2 * 1_099_511_627_776, 2 * 1_099_511_627_776, now_iso),
+            (f"mgr_legacy_{r10_uid}", r10_uid, r10_ord2, 2 * one_tb, 2 * one_tb, now_iso),
+        )
+        con_r10.execute("UPDATE billing_orders SET status = 'refunded' WHERE order_id = ?", (hist_ord2,))
+        con_r10.execute("DELETE FROM membership_grants WHERE user_id = ?", (hist_uid,))
+        con_r10.execute(
+            "INSERT INTO membership_grants (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at) "
+            "VALUES (?, ?, NULL, 730, ?, ?, 'active', ?, NULL)",
+            (f"mgr_legacy_{hist_uid}", hist_uid, 2 * one_tb, 2 * one_tb, now_iso),
         )
         con_r10.commit()
         con_r10.close()
@@ -2205,6 +3164,27 @@ class BeginnerWorkflowE2ERunner:
             time.sleep(0.2)
         else:
             raise TimeoutError("wpmmcc-cloud-api restart for R-10 did not become healthy")
+
+        # Assert R-10 historical repair reconciled `mgr_legacy_<hist_uid>` on startup to days=365, included_bytes=1TB, status='active'
+        con_hist_chk = sqlite3.connect(str(cloud_data / "cloud.sqlite"))
+        hist_row = con_hist_chk.execute(
+            "SELECT status, days, included_bytes, included_remaining_bytes, order_id FROM membership_grants WHERE grant_id = ?",
+            (f"mgr_legacy_{hist_uid}",),
+        ).fetchone()
+        con_hist_chk.close()
+        assert_true(
+            hist_row == ("active", 365, one_tb, one_tb, hist_ord1),
+            f"R-10 historical repair failed to reconcile mgr_legacy_{hist_uid} on startup: got={hist_row} expected=('active', 365, {one_tb}, {one_tb}, {hist_ord1!r})",
+        )
+        st_hme, hme = http_json(f"{cloud_url2}/v1/me", token=hist_tok)
+        assert_true(
+            st_hme == 200 and hme.get("is_paid_member") is True and float(hme.get("relay_remaining_gb", 0)) <= 1025.0,
+            f"R-10 historical repair /v1/me unexpected after startup reconciliation: {hme}",
+        )
+        self.mark_pass(
+            "R-10-HISTORICAL",
+            f"Startup 0008 reconciliation repaired corrupted mgr_legacy_{hist_uid} (730d/2TB -> 365d/1TB active bound to {hist_ord1})",
+        )
 
         # Refund order #2 -> MUST deduct only 365d (order #1's remaining 365d stays active!)
         ref_r10_2 = json.dumps(

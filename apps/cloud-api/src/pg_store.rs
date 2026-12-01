@@ -1,4 +1,4 @@
-//! Production PostgreSQL dual-backend store (`0001_initial_postgres.sql` + `0002_beta1_beta2_admin_audit.sql` + `0003_official_templates_and_versions.sql` + `0004_order_entitlement_batches.sql` + `0005_currency_partial_refund_and_backfill.sql` + `0006_legacy_order_links_currency_and_gdpr.sql` + `0007_billing_and_collab_hardening.sql`)
+//! Production PostgreSQL dual-backend store (`0001_initial_postgres.sql` + `0002_beta1_beta2_admin_audit.sql` + `0003_official_templates_and_versions.sql` + `0004_order_entitlement_batches.sql` + `0005_currency_partial_refund_and_backfill.sql` + `0006_legacy_order_links_currency_and_gdpr.sql` + `0007_billing_and_collab_hardening.sql` + `0008_reconcile_legacy_refund_grants.sql`)
 //! using zero-OpenSSL `sqlx` (`tls-rustls-ring-webpki`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +10,10 @@ use uuid::Uuid;
 
 use crate::{
     CloudError,
-    admin::{AdminAuditLogItem, AdminOverview, AdminTemplateItem, AdminUserItem},
+    admin::{
+        AdminAuditLogItem, AdminOverview, AdminTemplateItem, AdminUserItem,
+        BeginRefundAttemptOutcome, MarkRefundPendingOutcome,
+    },
     auth::{AuthedUser, MeQuotaData, SessionInfo},
     billing::{OrderRecord, RelayUsageItem, UserRelayBalance, compute_chained_membership_expiry},
     collab::{PeerEntry, SharedProjectMemberItem},
@@ -36,6 +39,8 @@ pub const PG_MIGRATION_0006: &str =
     include_str!("../migrations/0006_legacy_order_links_currency_and_gdpr.sql");
 pub const PG_MIGRATION_0007: &str =
     include_str!("../migrations/0007_billing_and_collab_hardening.sql");
+pub const PG_MIGRATION_0008: &str =
+    include_str!("../migrations/0008_reconcile_legacy_refund_grants.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -45,9 +50,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0005", PG_MIGRATION_0005),
     ("0006", PG_MIGRATION_0006),
     ("0007", PG_MIGRATION_0007),
+    ("0008", PG_MIGRATION_0008),
 ];
 
-/// PostgreSQL transactional advisory lock SQL statements (ISS-17).
+/// PostgreSQL transactional advisory lock SQL statements (ISS-17 / N-41).
 pub const PG_LOCK_USER_PROJECTS_SQL: &str =
     "SELECT pg_advisory_xact_lock(hashtextextended($1, 1001))";
 pub const PG_LOCK_PROJECT_MEMBERS_SQL: &str =
@@ -56,6 +62,8 @@ pub const PG_LOCK_USER_TEMPLATES_SQL: &str =
     "SELECT pg_advisory_xact_lock(hashtextextended($1, 1003))";
 pub const PG_LOCK_USER_LEDGER_SQL: &str =
     "SELECT pg_advisory_xact_lock(hashtextextended($1, 1004))";
+pub const PG_LOCK_ORDER_REFUND_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 1005))";
 
 pub const EXPECTED_TABLES: &[&str] = &[
     "users",
@@ -104,7 +112,7 @@ impl PgMirrorStore {
         Ok(Self { pool, masked_url })
     }
 
-    /// Execute idempotent DDL statements from `0001` through `0007` Postgres migrations.
+    /// Execute idempotent DDL statements from `0001` through `0008` Postgres migrations.
     pub async fn init_schema(&self) -> Result<(), CloudError> {
         for &(ver, sql) in MIGRATIONS {
             sqlx::raw_sql(sql).execute(&self.pool).await.map_err(|e| {
@@ -1136,6 +1144,19 @@ impl PgMirrorStore {
         Ok(())
     }
 
+    async fn lock_order_refund_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        order_id: &str,
+    ) -> Result<(), CloudError> {
+        let lock_key = format!("order_refund:{order_id}");
+        sqlx::query(PG_LOCK_ORDER_REFUND_SQL)
+            .bind(lock_key)
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| map_pg_err("获取订单退款事务咨询锁失败", e))?;
+        Ok(())
+    }
+
     async fn ensure_legacy_membership_backfilled_tx(
         tx: &mut Transaction<'_, Postgres>,
         user_id: &str,
@@ -1615,15 +1636,17 @@ impl PgMirrorStore {
             return Ok("duplicate_partial_refund");
         }
 
-        // R-11: Recompute itemized refunds vs cumulative charge snapshots separately so mixed
+        // R-11 + N-40: Recompute itemized refunds vs cumulative charge snapshots separately so mixed
         // `charge.refunded` + `refund.updated` events (including legacy pre-upgrade `stripe_evt:*`
-        // and `stripe_ch:*` cumulative keys) NEVER double-count the same refund.
+        // and `stripe_ch:*` cumulative keys) NEVER double-count the same refund, and `failed_re:*`
+        // failure tombstones NEVER interfere with refund totals.
         let agg = sqlx::query(
             "SELECT
-                 COALESCE(SUM(CASE WHEN refund_key NOT LIKE 'stripe_cum:%' AND refund_key NOT LIKE 'stripe_evt:%' AND refund_key NOT LIKE 'stripe_ch:%' THEN amount_cents ELSE 0 END), 0)::BIGINT,
+                 COALESCE(SUM(CASE WHEN refund_key NOT LIKE 'stripe_cum:%' AND refund_key NOT LIKE 'stripe_evt:%' AND refund_key NOT LIKE 'stripe_ch:%' AND refund_key NOT LIKE 'failed_re:%' THEN amount_cents ELSE 0 END), 0)::BIGINT,
                  COALESCE(MAX(CASE WHEN refund_key LIKE 'stripe_cum:%' OR refund_key LIKE 'stripe_evt:%' OR refund_key LIKE 'stripe_ch:%' THEN amount_cents ELSE 0 END), 0)::BIGINT
              FROM billing_refund_events
-             WHERE order_id = $1",
+             WHERE order_id = $1
+               AND refund_key NOT LIKE 'failed_re:%'",
         )
         .bind(order_id)
         .fetch_one(&mut *tx)
@@ -2017,7 +2040,9 @@ impl PgMirrorStore {
         Ok(true)
     }
 
-    /// S3: Revert an order stuck in `refund_pending` back to `paid` when upstream async refund fails/cancels.
+    /// S3 + N-40 + N-41: Revert an order stuck in `refund_pending` back to `paid` when upstream async refund
+    /// fails/cancels, recording a durable `failed_re:<id>` tombstone and enforcing strict `refund_provider_id`
+    /// matching so stale failure webhooks can NEVER revert or overwrite a newer refund attempt.
     pub async fn revert_failed_refund_pending(
         &self,
         order_id: &str,
@@ -2031,19 +2056,52 @@ impl PgMirrorStore {
             clean_status
         };
         let clean_prov_id = refund_provider_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut tx = self.begin_tx().await?;
+        Self::lock_order_refund_tx(&mut tx, order_id).await?;
+
+        // N-40 / N-41: Always record a durable failure tombstone (`amount_cents = 0`) when provider refund ID is present.
+        let tombstone_newly_inserted = if let Some(re_id) = clean_prov_id {
+            let tombstone_key = format!("failed_re:{re_id}");
+            let ins = sqlx::query(
+                "INSERT INTO billing_refund_events (refund_key, order_id, amount_cents, created_at)
+                 SELECT $1, order_id, 0, NOW() FROM billing_orders WHERE order_id = $2
+                 ON CONFLICT (refund_key) DO NOTHING",
+            )
+            .bind(&tombstone_key)
+            .bind(order_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("写入退款失败墓碑记录失败", e))?;
+            ins.rows_affected() > 0
+        } else {
+            true
+        };
+
         let res = sqlx::query(
             "UPDATE billing_orders
              SET status = 'paid',
                  refund_channel_status = $2,
-                 refund_provider_id = COALESCE($3, refund_provider_id)
-             WHERE order_id = $1 AND status = 'refund_pending'",
+                 refund_provider_id = COALESCE(refund_provider_id, $3)
+             WHERE order_id = $1
+               AND status = 'refund_pending'
+               AND (
+                   $3::TEXT IS NULL
+                   OR refund_provider_id = $3
+                   OR (refund_provider_id IS NULL AND $4)
+               )",
         )
         .bind(order_id)
         .bind(status_val)
         .bind(clean_prov_id)
-        .execute(&self.pool)
+        .bind(tombstone_newly_inserted)
+        .execute(&mut *tx)
         .await
         .map_err(|e| map_pg_err("回滚异步退款失败订单状态失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交回滚异步退款失败状态事务失败", e))?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -3771,22 +3829,153 @@ impl PgMirrorStore {
         Ok(out)
     }
 
+    /// N-41: Atomically transition `'paid' -> 'refund_pending'` (clearing stale `refund_provider_id = NULL`)
+    /// or confirm existing `'refund_pending'` (preserving `refund_provider_id`) BEFORE calling upstream refund APIs.
+    pub async fn admin_begin_refund_attempt(
+        &self,
+        order_id: &str,
+        candidate_refund_request_id: &str,
+        reason: &str,
+        actor: &str,
+    ) -> Result<BeginRefundAttemptOutcome, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::lock_order_refund_tx(&mut tx, order_id).await?;
+
+        let row = sqlx::query(
+            "SELECT status, refund_request_id, refund_channel_status, refund_provider_id
+             FROM billing_orders
+             WHERE order_id = $1
+             FOR UPDATE",
+        )
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("锁定发起退款订单失败", e))?;
+
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("订单不存在".to_string()));
+        };
+        let cur_status = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let cur_req_id = r.try_get::<Option<String>, _>(1).map_err(map_row_err)?;
+        let cur_chan_status = r.try_get::<Option<String>, _>(2).map_err(map_row_err)?;
+        let cur_prov_id = r.try_get::<Option<String>, _>(3).map_err(map_row_err)?;
+
+        if cur_status == "refunded" {
+            tx.commit()
+                .await
+                .map_err(|e| map_pg_err("提交已退款检查事务失败", e))?;
+            return Ok(BeginRefundAttemptOutcome::AlreadyRefunded);
+        }
+
+        let clean_cur_req = cur_req_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let clean_cur_chan = cur_chan_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let clean_cur_prov = cur_prov_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let effective_req_id = if cur_status == "paid" {
+            let should_rotate = clean_cur_prov.is_some()
+                || matches!(clean_cur_chan, Some("canceled" | "abnormal" | "closed"));
+            let req_id = if should_rotate && clean_cur_req == Some(candidate_refund_request_id) {
+                format!(
+                    "ref_{order_id}_{}",
+                    &Uuid::new_v4().simple().to_string()[..8]
+                )
+            } else {
+                candidate_refund_request_id.to_string()
+            };
+            sqlx::query(
+                "UPDATE billing_orders
+                 SET status = 'refund_pending',
+                     refund_request_id = $2,
+                     refund_channel_status = 'pending',
+                     refund_provider_id = NULL
+                 WHERE order_id = $1 AND status = 'paid'",
+            )
+            .bind(order_id)
+            .bind(&req_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("原子切换订单为退款中失败", e))?;
+            req_id
+        } else if cur_status == "refund_pending" {
+            let req_id = if clean_cur_chan == Some("pending") {
+                clean_cur_req
+                    .map(str::to_string)
+                    .unwrap_or_else(|| candidate_refund_request_id.to_string())
+            } else {
+                candidate_refund_request_id.to_string()
+            };
+            sqlx::query(
+                "UPDATE billing_orders
+                 SET refund_request_id = $2,
+                     refund_channel_status = 'pending'
+                 WHERE order_id = $1 AND status = 'refund_pending'",
+            )
+            .bind(order_id)
+            .bind(&req_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("确认退款中订单重试状态失败", e))?;
+            req_id
+        } else {
+            return Err(CloudError::BadRequest(
+                "仅已支付或退款中的订单可发起上游渠道退款".to_string(),
+            ));
+        };
+
+        Self::insert_audit_log_tx(
+            &mut tx,
+            actor,
+            "order.refund.attempt",
+            order_id,
+            &serde_json::json!({
+                "refund_request_id": effective_req_id,
+                "previous_status": cur_status,
+                "refund_channel_status": "pending",
+                "reason": reason
+            }),
+        )
+        .await?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交发起退款事务失败", e))?;
+        Ok(BeginRefundAttemptOutcome::Proceed {
+            refund_request_id: effective_req_id,
+        })
+    }
+
     pub async fn admin_record_refund_failure(
         &self,
         order_id: &str,
         refund_request_id: &str,
+        provider_refund_id: Option<&str>,
         error: &str,
         reason: &str,
         actor: &str,
     ) -> Result<bool, CloudError> {
         let mut tx = self.begin_tx().await?;
+        Self::lock_order_refund_tx(&mut tx, order_id).await?;
         let res = sqlx::query(
             "UPDATE billing_orders
-             SET refund_request_id = $2, refund_channel_status = 'failed'
-             WHERE order_id = $1 AND status != 'refunded'",
+             SET status = 'paid',
+                 refund_request_id = $2,
+                 refund_channel_status = 'failed',
+                 refund_provider_id = $3
+             WHERE order_id = $1
+               AND (
+                   status = 'paid'
+                   OR (status = 'refund_pending' AND (refund_request_id IS NULL OR refund_request_id = $2))
+               )",
         )
         .bind(order_id)
         .bind(refund_request_id)
+        .bind(provider_refund_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| map_pg_err("记录上游退款失败状态失败", e))?;
@@ -3800,6 +3989,7 @@ impl PgMirrorStore {
                 &serde_json::json!({
                     "refund_request_id": refund_request_id,
                     "refund_channel_status": "failed",
+                    "order_status": "paid",
                     "error": error,
                     "reason": reason
                 }),
@@ -3819,19 +4009,96 @@ impl PgMirrorStore {
         provider_refund_id: Option<&str>,
         reason: &str,
         actor: &str,
-    ) -> Result<bool, CloudError> {
+    ) -> Result<MarkRefundPendingOutcome, CloudError> {
+        let clean_prov_id = provider_refund_id.map(str::trim).filter(|s| !s.is_empty());
         let mut tx = self.begin_tx().await?;
+        Self::lock_order_refund_tx(&mut tx, order_id).await?;
+
+        // N-41: Check if an early failure/cancel webhook tombstone ALREADY arrived for this provider_refund_id!
+        if let Some(re_id) = clean_prov_id {
+            let tombstone_key = format!("failed_re:{re_id}");
+            let has_tombstone: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM billing_refund_events WHERE refund_key = $1 AND order_id = $2)",
+            )
+            .bind(&tombstone_key)
+            .bind(order_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("检查退款失败墓碑记录失败", e))?;
+
+            if has_tombstone {
+                let res = sqlx::query(
+                    "UPDATE billing_orders
+                     SET status = 'paid',
+                         refund_request_id = $2,
+                         refund_channel_status = 'failed',
+                         refund_provider_id = $3
+                     WHERE order_id = $1
+                       AND (
+                           status = 'paid'
+                           OR (status = 'refund_pending' AND (refund_request_id IS NULL OR refund_request_id = $2))
+                       )",
+                )
+                .bind(order_id)
+                .bind(refund_request_id)
+                .bind(re_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("根据早到失败回调回滚订单状态失败", e))?;
+
+                if res.rows_affected() > 0 {
+                    Self::insert_audit_log_tx(
+                        &mut tx,
+                        actor,
+                        "order.refund.failed",
+                        order_id,
+                        &serde_json::json!({
+                            "refund_request_id": refund_request_id,
+                            "refund_channel_status": "failed",
+                            "refund_provider_id": re_id,
+                            "early_webhook_tombstone": true,
+                            "reason": reason
+                        }),
+                    )
+                    .await?;
+                    tx.commit()
+                        .await
+                        .map_err(|e| map_pg_err("提交早到退款失败回滚事务失败", e))?;
+                    return Ok(MarkRefundPendingOutcome::EarlyFailedTombstone);
+                }
+
+                let cur_status: Option<String> = sqlx::query_scalar(
+                    "SELECT status FROM billing_orders WHERE order_id = $1",
+                )
+                .bind(order_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("查询订单当前状态失败", e))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| map_pg_err("提交退款墓碑检查事务失败", e))?;
+                if cur_status.as_deref() == Some("refunded") {
+                    return Ok(MarkRefundPendingOutcome::AlreadyTerminal);
+                }
+                return Ok(MarkRefundPendingOutcome::EarlyFailedTombstone);
+            }
+        }
+
         let res = sqlx::query(
             "UPDATE billing_orders
              SET status = 'refund_pending',
                  refund_request_id = $2,
                  refund_channel_status = 'pending',
                  refund_provider_id = COALESCE($3, refund_provider_id)
-             WHERE order_id = $1 AND status IN ('paid', 'refund_pending')",
+             WHERE order_id = $1
+               AND (
+                   status = 'paid'
+                   OR (status = 'refund_pending' AND (refund_request_id IS NULL OR refund_request_id = $2))
+               )",
         )
         .bind(order_id)
         .bind(refund_request_id)
-        .bind(provider_refund_id)
+        .bind(clean_prov_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| map_pg_err("标记订单为退款处理中失败", e))?;
@@ -3845,7 +4112,7 @@ impl PgMirrorStore {
                 &serde_json::json!({
                     "refund_request_id": refund_request_id,
                     "refund_channel_status": "pending",
-                    "refund_provider_id": provider_refund_id,
+                    "refund_provider_id": clean_prov_id,
                     "reason": reason
                 }),
             )
@@ -3854,7 +4121,11 @@ impl PgMirrorStore {
         tx.commit()
             .await
             .map_err(|e| map_pg_err("提交退款处理中事务失败", e))?;
-        Ok(res.rows_affected() > 0)
+        Ok(if res.rows_affected() > 0 {
+            MarkRefundPendingOutcome::Pending
+        } else {
+            MarkRefundPendingOutcome::AlreadyTerminal
+        })
     }
 
     pub async fn admin_refund_order_with_channel(
@@ -4061,11 +4332,11 @@ pub fn parse_pg_migration_statements(sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Offline parity validation checking that migrations `0001` through `0007`
+/// Offline parity validation checking that migrations `0001` through `0008`
 /// define all core tables/columns and avoid SQLite-only `PRAGMA` statements.
 pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
     let combined = format!(
-        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}\n{PG_MIGRATION_0007}"
+        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}\n{PG_MIGRATION_0007}\n{PG_MIGRATION_0008}"
     );
     let upper = combined.to_ascii_uppercase();
     if upper.contains("PRAGMA ") {
@@ -4167,6 +4438,20 @@ pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
         }
     }
 
+    for item in [
+        "mgr_legacy_%",
+        "bat_legacy_%",
+        "membership_annual%",
+        "relay_topup_1tb%",
+        "included_remaining_bytes",
+        "topup_remaining_bytes",
+        "make_interval",
+    ] {
+        if !PG_MIGRATION_0008.contains(item) {
+            return Err(format!("0008 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
+
     Ok(found)
 }
 
@@ -4195,7 +4480,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 7);
+        assert_eq!(MIGRATIONS.len(), 8);
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");
@@ -4223,6 +4508,10 @@ mod tests {
         assert_eq!(
             PG_LOCK_USER_LEDGER_SQL,
             "SELECT pg_advisory_xact_lock(hashtextextended($1, 1004))"
+        );
+        assert_eq!(
+            PG_LOCK_ORDER_REFUND_SQL,
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 1005))"
         );
     }
 }

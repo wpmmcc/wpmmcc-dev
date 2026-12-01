@@ -100,7 +100,7 @@ export default function LegalComplianceModal({
               <ul className="list-disc space-y-1.5 pl-5">
                 <li>
                   <strong>免费端永久免登录原则：</strong>
-                  本地硬件体检（`hw-advisor`）、多语言私有运行时（`runtime-mgr`）、本地容器编排、CLI/MCP 工具调用、标准交付导出与公开免费模板（`free_public`）获取均永久免登录、支持离线使用。
+                  本地硬件体检（hw-advisor）、多语言私有运行时（runtime-mgr）、本地容器编排、CLI/MCP 工具调用、标准交付导出与公开免费模板（free_public）获取均永久免登录、支持离线使用。
                 </li>
                 <li>
                   <strong>Pro 商业会员权益边界：</strong>
@@ -108,7 +108,7 @@ export default function LegalComplianceModal({
                 </li>
                 <li>
                   <strong>账号安全与禁止滥用：</strong>
-                  禁止共享、转租或倒卖单人账号会话，禁止通过平台上传恶意脚本、侵权内容或对中转集群实施流量攻击；违规账号一经查实将被管理员置为 `banned` 状态并终止分发权限。
+                  禁止共享、转租或倒卖单人账号会话，禁止通过平台上传恶意脚本、侵权内容或对中转集群实施流量攻击；违规账号一经查实将被管理员置为 banned 状态并终止分发权限。
                 </li>
               </ul>
             </div>
@@ -123,15 +123,15 @@ export default function LegalComplianceModal({
               <ul className="list-disc space-y-1.5 pl-5">
                 <li>
                   <strong>本地代码与密钥绝不上云：</strong>
-                  您的项目源码、`workspace.toml`、本地数据库卷及 `.env` 明文凭据仅存放在您本机工作区与 `~/.wpmmcc-dev/` 目录中；交付打包前系统内置秘密扫描防火墙拦截潜在密钥泄漏。
+                  您的项目源码、workspace.toml、本地数据库卷及 .env 明文凭据仅存放在您本机工作区与 ~/.wpmmcc-dev/ 目录中；交付打包前系统内置秘密扫描防火墙拦截潜在密钥泄漏。
                 </li>
                 <li>
                   <strong>端到端加密 P2P 协同（E2EE）：</strong>
-                  共享协同采用用户态 `iroh` QUIC 协议与端侧 Ed25519 / TLS 1.3 加密；即便数据包因对称 NAT 回落至官方计量中转服务器，中转节点亦无法解密项目代码或消息正文。
+                  共享协同采用用户态 iroh QUIC 协议与端侧 Ed25519 / TLS 1.3 加密；即便数据包因对称 NAT 回落至官方计量中转服务器，中转节点亦无法解密项目代码或消息正文。
                 </li>
                 <li>
                   <strong>云端存储的数据范围：</strong>
-                  云端控制面仅保存注册邮箱、PBKDF2-SHA256 强哈希口令摘要、设备会话列表（支持您在官网随时一键下线任意设备）、订单流水、您主动发布的模板包及 P2P 瞬时信令地址向量（`NodeId`）。
+                  云端控制面仅保存注册邮箱、PBKDF2-SHA256 强哈希口令摘要、设备会话列表（支持您在官网随时一键下线任意设备）、订单流水、您主动发布的模板包及 P2P 瞬时信令地址向量（NodeId）。
                 </li>
               </ul>
             </div>
@@ -143,7 +143,7 @@ export default function LegalComplianceModal({
               <ul className="list-disc space-y-1.5 pl-5">
                 <li>
                   <strong>透明定价体系：</strong>
-                  专业会员（Pro）按年计费 <strong>$15.00 / 年</strong>（`membership_annual_15usd`）；中转增值流量包 <strong>$3.00 / 1 TB</strong>（`relay_topup_1tb_3usd`，仅有效 Pro 会员可购，跨期不过期）。
+                  专业会员（Pro）按年计费 <strong>$15.00 / 年</strong>（membership_annual_15usd）；中转增值流量包 <strong>$3.00 / 1 TB</strong>（relay_topup_1tb_3usd，仅有效 Pro 会员可购，跨期不过期）。
                 </li>
                 <li>
                   <strong>多通道收银与电子收据：</strong>
@@ -151,7 +151,7 @@ export default function LegalComplianceModal({
                 </li>
                 <li>
                   <strong>原路退款与权益原子回收：</strong>
-                  对于符合退款条件且经核验的退款请求（通过支付渠道 `charge.refunded` / `TRADE_CLOSED` / `REFUND.SUCCESS` 回调或管理员后台原子退款），订单将立即转为 `refunded`，同时系统自动收回对应年度会员期限与未消耗的 1 TB 中转额度（`MAX(0, topup - 1TB)`）。中转额度耗尽或回收后，P2P 直连协同与本地功能依然免费畅通。
+                  对于符合退款条件且经核验的退款请求（通过支付渠道 charge.refunded / TRADE_CLOSED / REFUND.SUCCESS 回调或管理员后台原子退款），订单将立即转为 refunded，同时系统自动收回对应年度会员期限与未消耗的 1 TB 中转额度（MAX(0, topup - 1TB)）。中转额度耗尽或回收后，P2P 直连协同与本地功能依然免费畅通。
                 </li>
               </ul>
             </div>
@@ -162,16 +162,16 @@ export default function LegalComplianceModal({
               <h3 className="text-sm font-bold text-slate-900">《创作者模板安全规范》</h3>
               <ul className="list-disc space-y-1.5 pl-5">
                 <li>
-                  <strong>`.tplpkg` 规范结构与体积上限：</strong>
-                  模板须打包为标准 `.tplpkg`（`.tar.zst` 归档），单包体积严格限制在 <strong>1 B ~ 25 MB</strong> 之间；禁止打入语言运行时二进制、`node_modules/`、`.venv/`、`target/` 及大模型权重（`*.gguf`、`*.safetensors`）。
+                  <strong>.tplpkg 规范结构与体积上限：</strong>
+                  模板须打包为标准 .tplpkg（.tar.zst 归档），单包体积严格限制在 <strong>1 B ~ 25 MB</strong> 之间；禁止打入语言运行时二进制、node_modules/、.venv/、target/ 及大模型权重（*.gguf、*.safetensors）。
                 </li>
                 <li>
                   <strong>严禁恶意路径与硬编码密钥：</strong>
-                  所有上传包均经过服务端安全审计扫描（`security_scan_json`），自动拦截 `../` 路径穿越（Zip-Slip）、符号链接逃逸、疑似私钥/API Key 泄漏及高危诱导执行脚本。
+                  所有上传包均经过服务端安全审计扫描（security_scan_json），自动拦截 ../ 路径穿越（Zip-Slip）、符号链接逃逸、疑似私钥/API Key 泄漏及高危诱导执行脚本。
                 </li>
                 <li>
                   <strong>审核状态与下架机制：</strong>
-                  模板分发受 `review_status`（`pending_review` / `approved` / `rejected` / `suspended`）管控；对于违规模板平台有权立即暂停分发（`suspend`）并记录完整审计轨迹。指定付费模板（`designated_paid`）的 CSV/兑换码/Webhook 被授权人须为有效 Pro 会员。
+                  模板分发受 review_status（pending_review / approved / rejected / suspended）管控；对于违规模板平台有权立即暂停分发（suspend）并记录完整审计轨迹。指定付费模板（designated_paid）的 CSV/兑换码/Webhook 被授权人须为有效 Pro 会员。
                 </li>
               </ul>
             </div>
@@ -183,20 +183,20 @@ export default function LegalComplianceModal({
                 《开源许可合规声明 (零 OpenSSL)》
               </h3>
               <p>
-                `wpmmcc-dev` 全仓在工程构建期与 CI 中通过 `cargo-deny`（`deny.toml`）强制执行商业开源许可防火墙与零 OpenSSL 门禁：
+                wpmmcc-dev 全仓在工程构建期与 CI 中通过 cargo-deny（deny.toml）强制执行商业开源许可防火墙与零 OpenSSL 门禁：
               </p>
               <ul className="list-disc space-y-1.5 pl-5">
                 <li>
                   <strong>零 OpenSSL 强制约束：</strong>
-                  `deny.toml` 显式封禁 `openssl` 与 `openssl-sys` 依赖树；全系统 TLS、HTTPS 客户端、PostgreSQL 连接及签名校验全部采用纯 Rust / `ring` 生态（`rustls`、`sqlx` `tls-rustls-ring-webpki`、`reqwest` `rustls-tls`、`ring`、`sha2`、`blake3`），同时开启 `#![forbid(unsafe_code)]` 内存安全红线。
+                  deny.toml 显式封禁 openssl 与 openssl-sys 依赖树；全系统 TLS、HTTPS 客户端、PostgreSQL 连接及签名校验全部采用纯 Rust / ring 生态（rustls、sqlx tls-rustls-ring-webpki、reqwest rustls-tls、ring、sha2、blake3），同时开启 #![forbid(unsafe_code)] 内存安全红线。
                 </li>
                 <li>
                   <strong>核心安全区宽松许可证白名单：</strong>
-                  核心桌面端、CLI/MCP、内核与云端服务仅允许 `MIT`、`MIT-0`、`Apache-2.0`、`Apache-2.0 WITH LLVM-exception`、`BSD-2-Clause`、`BSD-3-Clause`、`ISC`、`Zlib`、`Unicode-3.0`、`BSL-1.0`、`CC0-1.0`、`0BSD`、`Unlicense`、`CDLA-Permissive-2.0`（`MPL-2.0` 仅严格隔离用于平台/UI 传递依赖及可选串口边界）。
+                  核心桌面端、CLI/MCP、内核与云端服务仅允许 MIT、MIT-0、Apache-2.0、Apache-2.0 WITH LLVM-exception、BSD-2-Clause、BSD-3-Clause、ISC、Zlib、Unicode-3.0、BSL-1.0、CC0-1.0、0BSD、Unlicense、CDLA-Permissive-2.0（MPL-2.0 仅严格隔离用于平台/UI 传递依赖及可选串口边界）。
                 </li>
                 <li>
                   <strong>零 GPL / AGPL 源码捆绑：</strong>
-                  外部独立运维系统（如 `1Panel`、`Komodo`、`Forgejo`、`Plane`）绝不嵌入源码或随客户端捆绑分发，仅在用户自行部署后通过标准 HTTP REST / Webhook 协议解耦触发。
+                  外部独立运维系统（如 1Panel、Komodo、Forgejo、Plane）绝不嵌入源码或随客户端捆绑分发，仅在用户自行部署后通过标准 HTTP REST / Webhook 协议解耦触发。
                 </li>
               </ul>
             </div>

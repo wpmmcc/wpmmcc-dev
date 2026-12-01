@@ -20,6 +20,10 @@ the compiled static SPA bundle (`apps/web-portal/dist`):
   5. SharedProjectsPanel   — create shared project, provision paid collaborator
                              via API, invite collaborator in UI, inspect member
                              list, remove member in UI and verify removal
+  5b. AccountPanel (S4)    — intercept/delay User A's live GET /v1/account/export,
+                             switch active account to User B before resolution,
+                             resolve User A's response, assert zero cross-account
+                             DOM leakage into User B's AccountPanel
   6. AdminConsolePanel     — unlock via `X-Admin-Secret` + live RFC 6238 TOTP,
                              verify non-zero overview KPIs, upload official
                              system template via `<input type="file">`, verify
@@ -1421,6 +1425,135 @@ class PortalBrowserE2E:
         )
         self.pass_check(
             f"Created shared project `{shared_id}`, invited paid member `{COLLAB_EMAIL}`, verified list & removed in UI"
+        )
+
+        # =====================================================================
+        # Panel 5b: S4 Live Cross-Account Stale Export Race Defense (AccountPanel)
+        # =====================================================================
+        log("\n[Panel 5b/6] AccountPanel S4 Stale Export Race Isolation")
+        # Install a reversible window.fetch hook that holds User A's real GET /v1/account/export
+        # response in-flight until we switch accounts to User B in the mounted <AccountPanel />.
+        cdp.eval_js(
+            """(() => {
+                if (!window.__s4OrigFetch) {
+                    window.__s4OrigFetch = window.fetch.bind(window);
+                }
+                window.__s4Deferred = null;
+                window.__s4Intercepted = false;
+                window.__s4Resolved = false;
+                window.fetch = function(input, init) {
+                    const url = typeof input === "string"
+                        ? input
+                        : (input && typeof input.url === "string" ? input.url : "");
+                    if (!window.__s4Intercepted && url.includes("/v1/account/export")) {
+                        window.__s4Intercepted = true;
+                        const realPromise = window.__s4OrigFetch(input, init);
+                        return new Promise((resolve, reject) => {
+                            window.__s4Deferred = () => {
+                                realPromise.then(
+                                    (resp) => {
+                                        window.__s4Resolved = true;
+                                        resolve(resp);
+                                    },
+                                    (err) => {
+                                        window.__s4Resolved = true;
+                                        reject(err);
+                                    }
+                                );
+                            };
+                        });
+                    }
+                    return window.__s4OrigFetch(input, init);
+                };
+                return true;
+            })()"""
+        )
+        try:
+            # 1. As User A (CREATOR_EMAIL), trigger GDPR export while fetch is deferred
+            cdp.click_selector('[data-testid="account-export-btn"]')
+            cdp.wait_for(
+                'Boolean(window.__s4Intercepted && typeof window.__s4Deferred === "function")',
+                desc="S4 User A GET /v1/account/export intercepted in-flight",
+            )
+            cdp.wait_for(
+                '(document.querySelector(\'[data-testid="account-export-btn"]\')?.innerText || "").includes("正在打包导出")',
+                desc="S4 AccountPanel entered in-flight exporting state for User A",
+            )
+
+            # 2. Before User A's export resolves, switch active account in the UI to User B (COLLAB_EMAIL)
+            cdp.click_button_text("登录", exact=True)
+            cdp.wait_for(
+                'Array.from(document.querySelectorAll("button")).some((b) => (b.innerText || "").trim() === "登录官网")',
+                desc="S4 AccountPanel switched to Login tab",
+            )
+            cdp.set_input_value('input[placeholder="邮箱"]', COLLAB_EMAIL)
+            cdp.set_input_value('input[placeholder="密码 (>=6位)"]', COLLAB_PASS)
+            cdp.set_input_value('input[placeholder="设备标识 (device_id)"]', "chrome-e2e-user-b")
+            cdp.click_button_text("登录官网", exact=True)
+
+            # Wait for User B session to become active and User A's prior export summary to clear
+            cdp.wait_for(
+                f'(document.querySelector("header")?.innerText || "").includes({json.dumps(COLLAB_EMAIL)}) && '
+                '!document.querySelector(\'[data-testid="account-export-summary"]\') && '
+                '!document.querySelector(\'[data-testid="account-export-btn"]\')?.disabled',
+                desc="S4 active session switched to User B and prior export summary cleared",
+            )
+
+            # 3. Release User A's delayed real GET /v1/account/export HTTP 200 response
+            cdp.eval_js("window.__s4Deferred && window.__s4Deferred(); true")
+            cdp.wait_for("Boolean(window.__s4Resolved)", desc="S4 delayed User A export promise resolved")
+            # Allow microtasks & React commit phase to settle before asserting DOM isolation
+            cdp.eval_js("new Promise((resolve) => setTimeout(() => resolve(true), 350))")
+
+            s4_dom = cdp.eval_js(
+                """(() => {
+                    const summary = document.querySelector('[data-testid="account-export-summary"]');
+                    const card = document.querySelector('[data-testid="account-compliance-card"]');
+                    const notice = document.querySelector('[aria-live="polite"]');
+                    return {
+                        summary_exists: Boolean(summary),
+                        summary_text: summary ? (summary.innerText || "") : "",
+                        card_text: card ? (card.innerText || "") : "",
+                        notice_text: notice ? (notice.innerText || "") : "",
+                    };
+                })()"""
+            )
+            self.assert_true(
+                isinstance(s4_dom, dict)
+                and s4_dom.get("summary_exists") is False
+                and CREATOR_EMAIL not in str(s4_dom.get("card_text", ""))
+                and "个人全部数据导出完成" not in str(s4_dom.get("notice_text", "")),
+                f"S4 stale User A export leaked into User B AccountPanel DOM! state={s4_dom}",
+            )
+        finally:
+            cdp.eval_js(
+                """(() => {
+                    if (window.__s4OrigFetch) {
+                        window.fetch = window.__s4OrigFetch;
+                    }
+                    delete window.__s4OrigFetch;
+                    delete window.__s4Deferred;
+                    delete window.__s4Intercepted;
+                    delete window.__s4Resolved;
+                    return true;
+                })()"""
+            )
+
+        # Confirm fresh export as User B still succeeds and strictly renders User B's data
+        cdp.click_selector('[data-testid="account-export-btn"]')
+        cdp.wait_for(
+            f"""(() => {{
+                const box = document.querySelector('[data-testid="account-export-summary"]');
+                if (!box) return false;
+                const txt = box.innerText || "";
+                return txt.includes("导出摘要")
+                    && txt.includes({json.dumps(COLLAB_EMAIL)})
+                    && !txt.includes({json.dumps(CREATOR_EMAIL)});
+            }})()""",
+            desc="S4 fresh export as User B renders User B data without User A leakage",
+        )
+        self.pass_check(
+            f"S4 verified live Chrome DOM isolation: delayed User A ({CREATOR_EMAIL}) export did NOT leak into User B ({COLLAB_EMAIL}) AccountPanel"
         )
 
         # =====================================================================

@@ -581,7 +581,7 @@ export default function BillingPanel({
 
             {!checkoutModal.checkout_url && !checkoutModal.qr_code_url && (
               <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-amber-900">
-                当前网关处于本地测试沙箱模式：请通过签名支付 Webhook 回调（`/v1/billing/webhook/&#123;provider&#125;`）核销订单号{" "}
+                当前网关处于本地测试沙箱模式：请通过签名支付 Webhook 回调（/v1/billing/webhook/&#123;provider&#125;）核销订单号{" "}
                 <span className="font-mono font-semibold">{checkoutModal.order_id}</span>。
               </div>
             )}

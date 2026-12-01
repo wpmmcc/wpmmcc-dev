@@ -36,6 +36,11 @@ import {
   type UpdateInstallDto,
 } from "../services/bridge";
 import { defaultBaseDir, joinOsPath } from "../utils/paths";
+import {
+  isNonEmptyDirError,
+  isUnsignedTemplateError,
+  signatureTrustBadge,
+} from "../utils/templateHelpers";
 import ConfirmL3Modal from "./ConfirmL3Modal";
 
 interface Props {
@@ -53,42 +58,6 @@ interface PendingL3Action {
   confirmLabel?: string;
   danger?: boolean;
   onConfirm: () => Promise<void>;
-}
-
-function isNonEmptyDirError(err?: { message?: string } | null): boolean {
-  const msg = err?.message ?? "";
-  return (
-    msg.includes("目标目录非空") ||
-    msg.includes("目标目录已存在项目或文件") ||
-    msg.includes("--overwrite") ||
-    msg.includes("确认备份") ||
-    msg.toLowerCase().includes("not empty")
-  );
-}
-
-function signatureTrustBadge(level?: string): { label: string; className: string } {
-  switch (level) {
-    case "official_verified":
-      return {
-        label: "官方签名已验证",
-        className: "border border-emerald-200 bg-emerald-100 text-emerald-800",
-      };
-    case "third_party_signed":
-      return {
-        label: "第三方自签名（请核实作者来源）",
-        className: "border border-amber-200 bg-amber-100 text-amber-900",
-      };
-    case "tampered":
-      return {
-        label: "签名校验失败（疑似篡改）",
-        className: "border border-rose-300 bg-rose-100 text-rose-800",
-      };
-    default:
-      return {
-        label: "未签名本地包（无作者签名，仅导入可信来源）",
-        className: "border border-amber-300 bg-amber-50 text-rose-900",
-      };
-  }
 }
 
 interface IssuedL3TicketView {
@@ -237,7 +206,7 @@ export default function WorkspaceSafetyTab({
       setNowMs(Date.now());
     } catch (err) {
       setPendingCliL3Error(
-        err instanceof Error ? err.message : "加载终端 L3 待审批队列失败"
+        err instanceof Error ? err.message : "加载终端待审批队列失败"
       );
     } finally {
       setPendingCliL3Loading(false);
@@ -291,7 +260,7 @@ export default function WorkspaceSafetyTab({
           await loadPendingCliL3();
         } catch (err) {
           setPendingCliL3Error(
-            err instanceof Error ? err.message : "审批并签发 L3 票据失败"
+            err instanceof Error ? err.message : "审批并签发一次性票据失败"
           );
           await loadPendingCliL3();
         }
@@ -350,7 +319,7 @@ export default function WorkspaceSafetyTab({
         description:
           "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动保存保护快照再套用官方模板。",
         targetSummary: `${templateId} -> ${target}`,
-        confirmLabel: "确认执行备份并覆盖 (L3)",
+        confirmLabel: "确认执行备份并覆盖",
         danger: true,
         onConfirm: async () => {
           const retry = await dispatch(null, {
@@ -466,59 +435,100 @@ export default function WorkspaceSafetyTab({
     }
   };
 
+  const executeTemplateImportAttempt = async (
+    tplPath: string,
+    dest: string,
+    projName: string,
+    opts: { overwrite: boolean; allowUnsigned: boolean }
+  ) => {
+    const res = await dispatch(null, {
+      command: "template_import",
+      params: {
+        template_path: tplPath,
+        dest_dir: dest,
+        project_name: projName,
+        overwrite: opts.overwrite,
+        allow_unsigned: opts.allowUnsigned,
+      },
+    });
+    if (res.ok) {
+      setTplFeedback(
+        opts.overwrite
+          ? `已自动备份并安全导入项目至：${dest}`
+          : `已通过安全确认并导入项目至：${dest}`
+      );
+      onSelectProjectDir(dest);
+      onProjectsChanged();
+      return;
+    }
+    if (!opts.allowUnsigned && isUnsignedTemplateError(res.error)) {
+      setPendingL3({
+        title: "警告：模板包缺少数字签名，是否继续导入？",
+        description:
+          "该本地 .tplpkg 模板包没有数字签名，无法验证作者身份与内容完整性。请仅在确认文件来源完全可信时继续导入。",
+        targetSummary: `${tplPath} -> ${dest}（未签名模板包）`,
+        confirmLabel: "确认执行并允许未签名导入",
+        danger: true,
+        onConfirm: async () => {
+          await executeTemplateImportAttempt(tplPath, dest, projName, {
+            overwrite: opts.overwrite,
+            allowUnsigned: true,
+          });
+        },
+      });
+      return;
+    }
+    if (!opts.overwrite && isNonEmptyDirError(res.error)) {
+      setPendingL3({
+        title: "目标目录已有文件，是否先备份再覆盖？",
+        description:
+          "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再导入该本地模板。",
+        targetSummary: `${tplPath} -> ${dest}`,
+        confirmLabel: "确认执行备份并覆盖",
+        danger: true,
+        onConfirm: async () => {
+          await executeTemplateImportAttempt(tplPath, dest, projName, {
+            overwrite: true,
+            allowUnsigned: opts.allowUnsigned,
+          });
+        },
+      });
+      return;
+    }
+    setTplFeedback(`${opts.overwrite ? "覆盖导入失败" : "导入失败"}：${res.error?.message ?? ""}`);
+  };
+
   const handleImportTemplate = () => {
     const tplPath = templateFile.trim();
     const dest = importDestDir.trim();
     const projName = importProjName.trim();
+    if (tplPreview?.signature_trust_level === "unsigned") {
+      setPendingL3({
+        title: "警告：模板包缺少数字签名，是否继续导入？",
+        description:
+          "安全预检显示该 .tplpkg 模板包没有数字签名，无法验证作者身份与文件完整性。请仅在确认文件来源完全可信时继续导入。",
+        targetSummary: `${tplPath} -> ${dest}（未签名模板包）`,
+        confirmLabel: "确认执行并允许未签名导入",
+        danger: true,
+        onConfirm: async () => {
+          await executeTemplateImportAttempt(tplPath, dest, projName, {
+            overwrite: false,
+            allowUnsigned: true,
+          });
+        },
+      });
+      return;
+    }
     setPendingL3({
       title: "确认从 .tplpkg 安全导入新项目",
       description:
         "导入前将再次校验归档路径穿越与权限清单，并向目标目录写入项目骨架与受控文件。",
       targetSummary: `${tplPath} -> ${dest}`,
       onConfirm: async () => {
-        const res = await dispatch(null, {
-          command: "template_import",
-          params: {
-            template_path: tplPath,
-            dest_dir: dest,
-            project_name: projName,
-            overwrite: false,
-          },
+        await executeTemplateImportAttempt(tplPath, dest, projName, {
+          overwrite: false,
+          allowUnsigned: false,
         });
-        if (res.ok) {
-          setTplFeedback(`已通过 L3 安全确认并导入项目至：${dest}`);
-          onSelectProjectDir(dest);
-          onProjectsChanged();
-        } else if (isNonEmptyDirError(res.error)) {
-          setPendingL3({
-            title: "目标目录已有文件，是否先备份再覆盖？",
-            description:
-              "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再导入该本地模板。",
-            targetSummary: `${tplPath} -> ${dest}`,
-            confirmLabel: "确认执行备份并覆盖 (L3)",
-            danger: true,
-            onConfirm: async () => {
-              const retry = await dispatch(null, {
-                command: "template_import",
-                params: {
-                  template_path: tplPath,
-                  dest_dir: dest,
-                  project_name: projName,
-                  overwrite: true,
-                },
-              });
-              if (retry.ok) {
-                setTplFeedback(`已自动备份并安全导入项目至：${dest}`);
-                onSelectProjectDir(dest);
-                onProjectsChanged();
-              } else {
-                setTplFeedback(`覆盖导入失败：${retry.error?.message ?? ""}`);
-              }
-            },
-          });
-        } else {
-          setTplFeedback(`导入失败：${res.error?.message ?? ""}`);
-        }
       },
     });
   };
@@ -575,7 +585,7 @@ export default function WorkspaceSafetyTab({
     const dest = joinOsPath(cloudDestBase.trim(), tpl.slug || tpl.id);
     const projName = cloudProjName.trim() || tpl.name;
     setPendingL3({
-      title: `从云端模板市场安装「${tpl.name}」 (L3)`,
+      title: `从云端模板市场安装「${tpl.name}」`,
       description: `将通过受签发的 CDN/S3 链接下载 .tplpkg（v${tpl.latest_version}）并在完成路径安全校验后实例化到本地目录。`,
       targetSummary: `${tpl.id} -> ${dest}`,
       onConfirm: async () => {
@@ -599,7 +609,7 @@ export default function WorkspaceSafetyTab({
             description:
               "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再安装云端模板。",
             targetSummary: `${tpl.id} -> ${dest}`,
-            confirmLabel: "确认执行备份并覆盖 (L3)",
+            confirmLabel: "确认执行备份并覆盖",
             danger: true,
             onConfirm: async () => {
               const retry = await dispatch(null, {
@@ -764,7 +774,7 @@ export default function WorkspaceSafetyTab({
                   onClick={() => handleInstallCloudTemplate(tpl)}
                   className="mt-3 w-full rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-700"
                 >
-                  下载并创建项目 (L3)
+                  下载并创建项目（需人工确认）
                 </button>
               </div>
             ))}
@@ -778,7 +788,7 @@ export default function WorkspaceSafetyTab({
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <History className="h-5 w-5 text-emerald-600" />
-              <h2 className="text-base font-semibold">影子时光机快照与还原 (`.tar.zst`)</h2>
+              <h2 className="text-base font-semibold">影子时光机快照与还原 (.tar.zst)</h2>
             </div>
             <button
               onClick={() => void loadSafetyData()}
@@ -826,7 +836,7 @@ export default function WorkspaceSafetyTab({
                     onClick={() => void handleRestoreCheckpoint(cp.checkpoint_id)}
                     className="flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-700"
                   >
-                    <RotateCcw className="h-3 w-3" /> 恢复 (L3)
+                    <RotateCcw className="h-3 w-3" /> 恢复（需人工确认）
                   </button>
                 </div>
               ))
@@ -869,7 +879,7 @@ export default function WorkspaceSafetyTab({
               onClick={() => void handleSetSecret()}
               className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
             >
-              加密保存 (L3)
+              加密保存（需人工确认）
             </button>
           </div>
 
@@ -1056,12 +1066,12 @@ export default function WorkspaceSafetyTab({
       <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex items-center gap-2">
           <Archive className="h-5 w-5 text-emerald-600" />
-          <h2 className="text-base font-semibold">活体项目模板包 (`.tplpkg` 打包 · 安全预检 · 平滑升级)</h2>
+          <h2 className="text-base font-semibold">活体项目模板包 (.tplpkg 打包 · 安全预检 · 平滑升级)</h2>
         </div>
 
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <div className="space-y-2.5 text-xs">
-            <div className="font-semibold text-slate-700">1. 从当前项目打包 `.tplpkg`（含自动泄密扫描）</div>
+            <div className="font-semibold text-slate-700">1. 从当前项目打包 .tplpkg（含自动泄密扫描）</div>
             <div className="grid grid-cols-2 gap-2">
               <input
                 value={packId}
@@ -1099,11 +1109,14 @@ export default function WorkspaceSafetyTab({
           </div>
 
           <div className="space-y-2.5 text-xs">
-            <div className="font-semibold text-slate-700">2. 零写入预检 · L3 安全导入 · 平滑升级</div>
+            <div className="font-semibold text-slate-700">2. 零写入预检 · 安全导入 · 平滑升级</div>
             <div className="flex gap-2">
               <input
                 value={templateFile}
-                onChange={(e) => setTemplateFile(e.target.value)}
+                onChange={(e) => {
+                  setTemplateFile(e.target.value);
+                  setTplPreview(null);
+                }}
                 placeholder="输入 .tplpkg 文件路径"
                 className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
               />
@@ -1117,7 +1130,7 @@ export default function WorkspaceSafetyTab({
                 onClick={() => void handleUpgradeTemplate()}
                 className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700"
               >
-                平滑升级 (L3)
+                平滑升级（需人工确认）
               </button>
             </div>
             <div className="grid grid-cols-3 gap-2">
@@ -1138,7 +1151,7 @@ export default function WorkspaceSafetyTab({
               onClick={() => void handleImportTemplate()}
               className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
             >
-              <PackagePlus className="h-3.5 w-3.5" /> 从 `.tplpkg` 新建独立项目 (L3)
+              <PackagePlus className="h-3.5 w-3.5" /> 从 .tplpkg 新建独立项目（需人工确认）
             </button>
           </div>
         </div>
@@ -1199,7 +1212,7 @@ export default function WorkspaceSafetyTab({
                 </ul>
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] font-medium text-amber-900">
                   <span>
-                    如需回退，点击下方「恢复 (L3)」即可一键回到升级前状态（保护快照{" "}
+                    如需回退，点击上方「恢复（需人工确认）」即可一键回到升级前状态（保护快照{" "}
                     <code>{tplUpgrade.safety_checkpoint_id}</code>）。
                   </span>
                   <button
@@ -1220,7 +1233,7 @@ export default function WorkspaceSafetyTab({
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-base font-semibold">桌面端安全自动更新（Track-A Minisign）</h2>
+            <h2 className="text-base font-semibold">桌面端安全自动更新（官方数字签名校验）</h2>
             <p className="text-xs text-slate-500">
               所有原生二进制更新均使用 Minisign 非对称签名验证，离线环境下自动安全保留当前版本。
             </p>

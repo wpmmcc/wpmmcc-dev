@@ -5,11 +5,11 @@ pub mod daemon;
 pub mod profile;
 pub mod sandbox;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64_URL};
 use chrono::Utc;
@@ -55,12 +55,12 @@ use wpmmcc_pm_engine::{
     watcher::EchoSuppressor,
 };
 use wpmmcc_protocol::{
-    AdvisoryWarning, AssetType, BoardCard, BoardColumn, ChangeDeltaCard, ChecklistItem,
-    CloudP2pSyncReport, CloudSessionInfo, CloudSharedProjectItem, CloudTemplateItem,
+    AdvisoryWarning, AgentAdapterStatus, AssetType, BoardCard, BoardColumn, ChangeDeltaCard,
+    ChecklistItem, CloudP2pSyncReport, CloudSessionInfo, CloudSharedProjectItem, CloudTemplateItem,
     CommandEnvelope, CommandError, CommandRequest, DecisionCard, DecisionOption,
-    DiagnosticBundleReport, EnvAction, ErrorCode, IssueRecord, IssueStatus, P2pInboxItem,
-    PermissionLevel, ProjectBriefData, ProjectMode, ProjectProfile, ResponseMeta, SpecDocument,
-    TemplateImportReport, WpmmccProject,
+    DeployHistoryRecord, DeployHistoryReport, DiagnosticBundleReport, EnvAction, ErrorCode,
+    IssueRecord, IssueStatus, P2pInboxItem, PermissionLevel, ProjectBriefData, ProjectMode,
+    ProjectProfile, ResponseMeta, SpecDocument, TemplateImportReport, WpmmccProject,
 };
 
 pub use profile::ProfileConfig;
@@ -439,6 +439,21 @@ impl CommandBus {
         if matches!(caller, CallerContext::AgentMcp { .. })
             && (!req.is_mcp_exposed() || requires_l3_human_approval(req))
         {
+            if matches!(
+                req,
+                CommandRequest::BoardUpsert {
+                    column: BoardColumn::Done,
+                    ..
+                }
+            ) {
+                return Err(CommandError {
+                    code: ErrorCode::AuthHumanApprovalRequired,
+                    message: "只有人类验收确认后才能将任务卡片标记为已完成 (done)".to_string(),
+                    hint: "请调用 submit_for_testing 提交白话验收步骤清单，将卡片移入待测试列等待人类确认。"
+                        .to_string(),
+                    retryable: false,
+                });
+            }
             return Err(CommandError {
                 code: ErrorCode::AuthHumanApprovalRequired,
                 message: format!("指令 `{}` 禁止通过 MCP 协议暴露或调用", req.command_id()),
@@ -647,6 +662,8 @@ impl CommandBus {
                 req_summary
             };
             let detail_summary: String = redact_secrets(&detail_raw).chars().take(512).collect();
+            let elapsed_ms = started.elapsed().as_millis();
+            let duration_ms = (elapsed_ms.min(u64::MAX as u128) as u64).min(u32::MAX as u64) as u32;
             if let Err(err) = self.index.record_audit_log(
                 caller_kind,
                 &caller_id,
@@ -656,6 +673,7 @@ impl CommandBus {
                 env.ok,
                 err_code,
                 &detail_summary,
+                duration_ms,
             ) {
                 tracing::error!(
                     error = %err,
@@ -699,34 +717,14 @@ impl CommandBus {
                 return ok_json(command_id, None, &res, vec![], started);
             }
             CommandRequest::AgentScan => {
-                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-                let mcp_bin = self.resolve_effective_mcp_bin();
-                let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
-                let resolved_proj = project_dir.and_then(sandbox::find_project_root);
-                let list = wpmmcc_agent_adapters::scan_agents_scoped(
-                    &home,
-                    resolved_proj.as_deref().or(project_dir),
-                    &mcp_bin,
-                    Some(&adapters_override),
-                );
+                let list = self.handle_agent_scan(project_dir).await;
                 return ok_json(command_id, None, &list, vec![], started);
             }
             CommandRequest::AgentInstall { agent_id, scope } => {
-                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-                let mcp_bin = self.resolve_effective_mcp_bin();
-                let extra_args = self.mcp_extra_args();
-                let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
-                let resolved_proj = project_dir.and_then(sandbox::find_project_root);
-                return match wpmmcc_agent_adapters::install_adapter_scoped(
-                    &home,
-                    resolved_proj.as_deref().or(project_dir),
-                    &self.profile.backups_dir,
-                    &mcp_bin,
-                    &extra_args,
-                    agent_id,
-                    scope,
-                    Some(&adapters_override),
-                ) {
+                return match self
+                    .handle_agent_install(project_dir, agent_id, scope)
+                    .await
+                {
                     Ok(status) => ok_json(command_id, None, &status, vec![], started),
                     Err(msg) => CommandEnvelope::failure(
                         command_id,
@@ -818,7 +816,36 @@ impl CommandBus {
                 dest_dir,
                 project_name,
                 overwrite,
+                allow_unsigned,
             } => {
+                if !allow_unsigned {
+                    match preview_template(Path::new(template_path)) {
+                        Ok(prev) => {
+                            if prev.signature_trust_level == "unsigned" && !prev.signature_verified
+                            {
+                                return CommandEnvelope::failure(
+                                    command_id,
+                                    None,
+                                    CommandError {
+                                        code: ErrorCode::InvalidParams,
+                                        message: "模板包为未签名包 (unsigned)，默认禁止导入；如确认来源可信，请显式传入 allow_unsigned=true 或 --allow-unsigned".to_string(),
+                                        hint: "请先执行 template preview 核对文件清单与风险提示，确认可信后添加 --allow-unsigned（或在请求中传入 allow_unsigned: true）再次导入。".to_string(),
+                                        retryable: false,
+                                    },
+                                    meta_elapsed(started),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                None,
+                                pm_err_to_cmd_err(e),
+                                meta_elapsed(started),
+                            );
+                        }
+                    }
+                }
                 return match import_template_with_options(
                     Path::new(template_path),
                     Path::new(dest_dir),
@@ -1278,6 +1305,7 @@ impl CommandBus {
                 card_id,
                 step,
                 passed,
+                expected_revision,
             } => self.handle_board_checklist_toggle(
                 &project_root,
                 &project,
@@ -1285,10 +1313,20 @@ impl CommandBus {
                 &card_id,
                 step,
                 passed,
+                expected_revision,
             ),
-            CommandRequest::BoardComplete { card_id, force } => {
-                self.handle_board_complete(&project_root, &project, caller, &card_id, force)
-            }
+            CommandRequest::BoardComplete {
+                card_id,
+                force,
+                expected_revision,
+            } => self.handle_board_complete(
+                &project_root,
+                &project,
+                caller,
+                &card_id,
+                force,
+                expected_revision,
+            ),
             CommandRequest::BoardSyncExternal {
                 provider,
                 api_base,
@@ -1376,6 +1414,7 @@ impl CommandBus {
                 card_id,
                 summary_plain,
                 checklist,
+                expected_revision,
             } => self.handle_test_submit(
                 &project_root,
                 &project,
@@ -1383,6 +1422,7 @@ impl CommandBus {
                 &card_id,
                 &summary_plain,
                 checklist,
+                expected_revision,
             ),
             CommandRequest::TestRun { target_id, inputs } => {
                 self.handle_test_run(&project_root, &project, &target_id, &inputs)
@@ -1393,6 +1433,7 @@ impl CommandBus {
                 title,
                 description,
                 target_id,
+                target_inputs,
                 page_url,
                 expected_behavior,
                 repro_steps,
@@ -1402,6 +1443,7 @@ impl CommandBus {
                 title,
                 description,
                 target_id,
+                target_inputs,
                 page_url,
                 expected_behavior,
                 repro_steps,
@@ -1535,65 +1577,86 @@ impl CommandBus {
             }
             CommandRequest::ReleasePreflight => {
                 let report = wpmmcc_delivery::run_release_preflight(&project_root);
-                Ok((serde_json::to_value(report).unwrap(), vec![]))
+                let warnings = preflight_advisory_warnings(&report);
+                Ok((serde_json::to_value(report).unwrap(), warnings))
             }
-            CommandRequest::ReleasePrepare { version } => {
-                match wpmmcc_delivery::prepare_release_bundle(&project_root, &project, &version) {
-                    Ok(bundle) => Ok((bundle, vec![])),
-                    Err(msg) => {
-                        let is_secret = msg.contains("密钥")
-                            || msg.contains("secret")
-                            || msg.contains("SECRET")
-                            || msg.contains(".env");
-                        let (code, hint) = if is_secret {
-                            (
-                                ErrorCode::GuardrailSecretDetected,
-                                "请先运行 `release preflight` 查看阻断项详情并清理敏感内容。",
-                            )
-                        } else if msg.contains("无效的发布版本号") || msg.contains("版本号") {
-                            (
-                                ErrorCode::InvalidParams,
-                                "请提供合法的语义化发布版本号（例如 1.0.0）。",
-                            )
-                        } else {
-                            (
-                                ErrorCode::EnvUnavailable,
-                                "请先运行 `release preflight` 检查项目可运行入口、依赖声明或构建文件后再执行发布准备。",
-                            )
-                        };
-                        Err(CommandError {
-                            code,
-                            message: msg,
-                            hint: hint.to_string(),
-                            retryable: false,
-                        })
+            CommandRequest::ReleasePrepare { version, strict } => {
+                let preflight = wpmmcc_delivery::run_release_preflight(&project_root);
+                if preflight.passed
+                    && is_strict_release_gate(strict)
+                    && preflight.warning_count > 0
+                {
+                    Err(strict_release_gate_err(&preflight))
+                } else {
+                    let warnings = preflight_advisory_warnings(&preflight);
+                    match wpmmcc_delivery::prepare_release_bundle(&project_root, &project, &version)
+                    {
+                        Ok(bundle) => Ok((bundle, warnings)),
+                        Err(msg) => {
+                            let is_secret = msg.contains("密钥")
+                                || msg.contains("secret")
+                                || msg.contains("SECRET")
+                                || msg.contains(".env");
+                            let (code, hint) = if is_secret {
+                                (
+                                    ErrorCode::GuardrailSecretDetected,
+                                    "请先运行 `release preflight` 查看阻断项详情并清理敏感内容。",
+                                )
+                            } else if msg.contains("无效的发布版本号") || msg.contains("版本号") {
+                                (
+                                    ErrorCode::InvalidParams,
+                                    "请提供合法的语义化发布版本号（例如 1.0.0）。",
+                                )
+                            } else {
+                                (
+                                    ErrorCode::EnvUnavailable,
+                                    "请先运行 `release preflight` 检查项目可运行入口、依赖声明或构建文件后再执行发布准备。",
+                                )
+                            };
+                            Err(CommandError {
+                                code,
+                                message: msg,
+                                hint: hint.to_string(),
+                                retryable: false,
+                            })
+                        }
                     }
                 }
             }
-            CommandRequest::ReleaseExport { version } => {
-                match wpmmcc_delivery::export_release_archive(&project_root, &project, &version) {
-                    Ok(exported) => {
-                        let ver_str = exported["version"].as_str().unwrap_or(&version);
-                        self.emit(
-                            "release.exported",
-                            Some(&project.project_id),
-                            format!("v{ver_str}"),
-                        );
-                        Ok((exported, vec![]))
-                    }
-                    Err(msg) => {
-                        let code = if msg.contains("无效的发布版本号") {
-                            ErrorCode::InvalidParams
-                        } else {
-                            ErrorCode::EnvUnavailable
-                        };
-                        Err(CommandError {
-                            code,
-                            message: msg,
-                            hint: "请先运行 `release preflight` 检查阻断项并确认磁盘可写。"
-                                .to_string(),
-                            retryable: false,
-                        })
+            CommandRequest::ReleaseExport { version, strict } => {
+                let preflight = wpmmcc_delivery::run_release_preflight(&project_root);
+                if preflight.passed
+                    && is_strict_release_gate(strict)
+                    && preflight.warning_count > 0
+                {
+                    Err(strict_release_gate_err(&preflight))
+                } else {
+                    let warnings = preflight_advisory_warnings(&preflight);
+                    match wpmmcc_delivery::export_release_archive(&project_root, &project, &version)
+                    {
+                        Ok(exported) => {
+                            let ver_str = exported["version"].as_str().unwrap_or(&version);
+                            self.emit(
+                                "release.exported",
+                                Some(&project.project_id),
+                                format!("v{ver_str}"),
+                            );
+                            Ok((exported, warnings))
+                        }
+                        Err(msg) => {
+                            let code = if msg.contains("无效的发布版本号") {
+                                ErrorCode::InvalidParams
+                            } else {
+                                ErrorCode::EnvUnavailable
+                            };
+                            Err(CommandError {
+                                code,
+                                message: msg,
+                                hint: "请先运行 `release preflight` 检查阻断项并确认磁盘可写。"
+                                    .to_string(),
+                                retryable: false,
+                            })
+                        }
                     }
                 }
             }
@@ -1605,9 +1668,10 @@ impl CommandBus {
                 dry_run,
             } => {
                 let effective_dry_run = dry_run || endpoint.as_deref().is_none_or(|s| s.trim().is_empty());
+                let trigger_slug = qualified_trigger_slug(&project);
                 match wpmmcc_delivery::deploy_trigger::trigger_external_deploy(
                     &project_root,
-                    &project.slug,
+                    &trigger_slug,
                     &target,
                     &version,
                     endpoint.as_deref(),
@@ -1632,6 +1696,7 @@ impl CommandBus {
                     }),
                 }
             }
+            CommandRequest::DeployHistoryList => self.handle_deploy_history_list(&project_root),
             CommandRequest::P2pSyncPack {
                 output_path,
                 base_manifest_path,
@@ -2102,6 +2167,108 @@ impl CommandBus {
         )
     }
 
+    async fn handle_agent_scan(&self, project_dir: Option<&Path>) -> Vec<AgentAdapterStatus> {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let mcp_bin = self.resolve_effective_mcp_bin();
+        let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
+        let resolved_proj = project_dir.and_then(sandbox::find_project_root);
+        let mut list = wpmmcc_agent_adapters::scan_agents_scoped(
+            &home,
+            resolved_proj.as_deref().or(project_dir),
+            &mcp_bin,
+            Some(&adapters_override),
+        );
+        if mcp_bin.is_file() && !verify_mcp_binary_handshake(&mcp_bin).await {
+            for adapter in &mut list {
+                if adapter.status == "connected_healthy" {
+                    adapter.status = "connected_needs_update".to_string();
+                }
+                adapter.mcp_binary_exists = false;
+            }
+        }
+        list
+    }
+
+    async fn handle_agent_install(
+        &self,
+        project_dir: Option<&Path>,
+        agent_id: &str,
+        scope: &str,
+    ) -> Result<AgentAdapterStatus, String> {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let mcp_bin = self.resolve_effective_mcp_bin();
+        let extra_args = self.mcp_extra_args();
+        let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
+        let resolved_proj = project_dir.and_then(sandbox::find_project_root);
+        let mut status = wpmmcc_agent_adapters::install_adapter_scoped(
+            &home,
+            resolved_proj.as_deref().or(project_dir),
+            &self.profile.backups_dir,
+            &mcp_bin,
+            &extra_args,
+            agent_id,
+            scope,
+            Some(&adapters_override),
+        )?;
+        if mcp_bin.is_file() && !verify_mcp_binary_handshake(&mcp_bin).await {
+            if status.status == "connected_healthy" {
+                status.status = "connected_needs_update".to_string();
+            }
+            status.mcp_binary_exists = false;
+        }
+        Ok(status)
+    }
+
+    fn handle_deploy_history_list(
+        &self,
+        root: &Path,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let history_path = root.join(".wpmmcc-dev/deploy-history.json");
+        let mut history: Vec<DeployHistoryRecord> =
+            read_json_optional(&history_path).unwrap_or_default();
+        for rec in &mut history {
+            rec.response_excerpt = redact_secrets(&rec.response_excerpt);
+            rec.command_preview = redact_secrets(&rec.command_preview);
+        }
+        history.reverse();
+
+        let mut existing_versions: Vec<String> = Vec::new();
+        let releases_dir = root.join("releases");
+        if releases_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&releases_dir)
+        {
+            for entry in entries.flatten() {
+                if let Ok(ft) = entry.file_type()
+                    && ft.is_dir()
+                    && let Some(name) = entry.file_name().to_str()
+                    && let Some(ver) = name.strip_prefix('v')
+                    && !ver.trim().is_empty()
+                {
+                    existing_versions.push(ver.trim().to_string());
+                }
+            }
+        }
+        existing_versions.sort_by(|a, b| {
+            parse_semver_triple(a)
+                .cmp(&parse_semver_triple(b))
+                .then_with(|| a.cmp(b))
+        });
+
+        let suggested_next_version = existing_versions
+            .iter()
+            .filter_map(|v| parse_semver_triple(v))
+            .max()
+            .map(|(maj, min, pat)| format!("{maj}.{min}.{}", pat.saturating_add(1)))
+            .unwrap_or_else(|| "1.0.0".to_string());
+
+        let report = DeployHistoryReport {
+            history,
+            existing_versions,
+            suggested_next_version,
+        };
+        Ok((serde_json::to_value(report).unwrap(), vec![]))
+    }
+
     fn record_project_write(&self, root: &Path, project_id: &str, event: &str, detail: &str) {
         self.echo_suppressor.mark_self_write(root);
         let _ = self.index.reindex_project_from_fs(root);
@@ -2152,15 +2319,17 @@ impl CommandBus {
                     .to_string(),
             );
         }
-        if include_standards && root.join("standards/constitution.md").is_file() {
+        let constitution_exists =
+            resolve_sandboxed_regular_file(root, "standards/constitution.md").is_some();
+        if include_standards && constitution_exists {
             advisory_notes
                 .push("已启用领域宪法 standards/constitution.md（只读约束）。".to_string());
         }
 
         let (constitution_markdown, charter_markdown) = if include_standards {
             (
-                read_markdown_capped(&root.join("standards/constitution.md"), 16_384),
-                read_markdown_capped(&root.join("specs/charter.md"), 16_384),
+                read_sandboxed_markdown(root, "standards/constitution.md"),
+                read_sandboxed_markdown(root, "specs/charter.md"),
             )
         } else {
             (None, None)
@@ -2195,13 +2364,20 @@ impl CommandBus {
     fn handle_spec_propose(
         &self,
         root: &Path,
-        mut project: WpmmccProject,
+        _project: WpmmccProject,
         caller: &CallerContext,
         title: String,
         summary_plain: String,
         acceptance_criteria: Vec<String>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
-        if project.spec_frozen && matches!(caller, CallerContext::AgentMcp { .. }) {
+        let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
+        let mut fresh_proj = load_project(root)?;
+        let path = sandbox::safe_join_in_sandbox(root, "specs/baseline.json")?;
+        let disk_baseline_frozen =
+            read_json_optional::<SpecDocument>(&path).is_some_and(|s| s.frozen);
+        let is_frozen = fresh_proj.spec_frozen || disk_baseline_frozen;
+
+        if is_frozen && matches!(caller, CallerContext::AgentMcp { .. }) {
             return Err(CommandError {
                 code: ErrorCode::AuthHumanApprovalRequired,
                 message: "规格书已由人类冻结，Agent 不可直接覆盖基线规格".to_string(),
@@ -2211,7 +2387,6 @@ impl CommandBus {
             });
         }
 
-        let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
         let spec = SpecDocument {
             title,
             summary_plain,
@@ -2219,7 +2394,6 @@ impl CommandBus {
             frozen: false,
             updated_at: Utc::now().to_rfc3339(),
         };
-        let path = sandbox::safe_join_in_sandbox(root, "specs/baseline.json")?;
         sandbox::atomic_write_json(&path, &spec)
             .map_err(|e| internal_err(&format!("写入 specs/baseline.json 失败: {e}")))?;
 
@@ -2239,9 +2413,9 @@ impl CommandBus {
             .map_err(|e| internal_err(&format!("写入 specs/baseline.md 失败: {e}")))?;
 
         let mut warnings = Vec::new();
-        if project.spec_frozen {
-            project.spec_frozen = false;
-            sandbox::atomic_write_json(&root.join("wpmmcc.json"), &project)
+        if is_frozen {
+            fresh_proj.spec_frozen = false;
+            sandbox::atomic_write_json(&root.join("wpmmcc.json"), &fresh_proj)
                 .map_err(|e| internal_err(&format!("更新 wpmmcc.json 解冻状态失败: {e}")))?;
             warnings.push(AdvisoryWarning {
                 code: "SPEC_AUTO_UNFROZEN".to_string(),
@@ -2250,16 +2424,17 @@ impl CommandBus {
             });
         }
 
-        self.record_project_write(root, &project.project_id, "spec.proposed", &spec.title);
+        self.record_project_write(root, &fresh_proj.project_id, "spec.proposed", &spec.title);
         Ok((serde_json::to_value(&spec).unwrap(), warnings))
     }
 
     fn handle_spec_freeze(
         &self,
         root: &Path,
-        mut project: WpmmccProject,
+        _project: WpmmccProject,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
+        let mut fresh_proj = load_project(root)?;
         let spec_path = sandbox::safe_join_in_sandbox(root, "specs/baseline.json")?;
         let mut spec: SpecDocument = read_json_optional(&spec_path)
             .ok_or_else(|| invalid_params("尚未生成规格书草案，请先由 Agent 或人工起草后再冻结"))?;
@@ -2268,11 +2443,11 @@ impl CommandBus {
         sandbox::atomic_write_json(&spec_path, &spec)
             .map_err(|e| internal_err(&format!("冻结规格书失败: {e}")))?;
 
-        project.spec_frozen = true;
-        sandbox::atomic_write_json(&root.join("wpmmcc.json"), &project)
+        fresh_proj.spec_frozen = true;
+        sandbox::atomic_write_json(&root.join("wpmmcc.json"), &fresh_proj)
             .map_err(|e| internal_err(&format!("更新 wpmmcc.json 失败: {e}")))?;
 
-        self.record_project_write(root, &project.project_id, "spec.frozen", &spec.title);
+        self.record_project_write(root, &fresh_proj.project_id, "spec.frozen", &spec.title);
         Ok((serde_json::to_value(&spec).unwrap(), vec![]))
     }
 
@@ -2577,31 +2752,85 @@ impl CommandBus {
         expected_revision: Option<u32>,
         claimed_by: Option<String>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
-        if column == BoardColumn::Done && matches!(caller, CallerContext::AgentMcp { .. }) {
-            return Err(CommandError {
-                code: ErrorCode::AuthHumanApprovalRequired,
-                message: "只有人类验收后才能将任务卡片标记为已完成 (done)".to_string(),
-                hint: "请调用 submit_for_testing 将卡片推送到「待我测试」，由用户在桌面端确认完成。"
-                    .to_string(),
-                retryable: false,
-            });
-        }
-
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
         let cid = card_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("TASK-{}", &Uuid::new_v4().simple().to_string()[..6]));
         let path = sandbox::safe_join_in_sandbox(root, &format!("board/{cid}.json"))?;
         let existing: Option<BoardCard> = read_json_optional(&path);
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
 
-        let current_rev = existing.as_ref().map(|c| c.revision).unwrap_or(0);
-        if let Some(exp) = expected_revision
-            && current_rev != exp
+        if let Some(ref prev) = existing {
+            if prev.column == BoardColumn::Done && matches!(caller, CallerContext::AgentMcp { .. })
+            {
+                return Err(CommandError {
+                    code: ErrorCode::AuthHumanApprovalRequired,
+                    message: "已完成人类验收的任务卡片 (done) 受锁定保护，禁止 Agent 修改或退回"
+                        .to_string(),
+                    hint: "已完成卡片仅限人类在桌面端修改，如需后续开发请新建任务卡片。"
+                        .to_string(),
+                    retryable: false,
+                });
+            }
+            if matches!(caller, CallerContext::AgentMcp { .. }) && expected_revision.is_none() {
+                return Err(invalid_params(&format!(
+                    "更新已有任务卡片 `{cid}` 必须传入当前版本号 expected_revision={} 以防止并发覆盖",
+                    prev.revision
+                )));
+            }
+            if let Some(exp) = expected_revision
+                && prev.revision != exp
+            {
+                return Err(invalid_params(&format!(
+                    "看板卡片 `{cid}` 发生并发版本冲突：期望版本 revision={exp}，当前磁盘版本 revision={}，请刷新看板后重试",
+                    prev.revision
+                )));
+            }
+            if let CallerContext::AgentMcp { session_id, .. } = caller {
+                let sid = session_id.trim();
+                if let Some(owner) = prev
+                    .owner_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && owner != sid
+                    && is_board_card_lease_active(prev, now)
+                {
+                    return Err(CommandError {
+                        code: ErrorCode::AuthScopeViolation,
+                        message: format!(
+                            "看板卡片 `{cid}` 正由其他 Agent 会话 `{owner}` 持有活跃租约，当前会话 `{sid}` 不能越权修改"
+                        ),
+                        hint: "请等待原会话完成、租约 30 分钟过期或认领其他任务卡片。".to_string(),
+                        retryable: false,
+                    });
+                }
+            }
+        } else if let Some(exp) = expected_revision
+            && exp != 0
         {
             return Err(invalid_params(&format!(
-                "看板卡片 `{cid}` 发生并发版本冲突：期望版本 revision={exp}，当前磁盘版本 revision={current_rev}，请刷新看板后重试"
+                "看板卡片 `{cid}` 发生并发版本冲突：期望版本 revision={exp}，当前磁盘版本 revision=0，请刷新看板后重试"
             )));
         }
+
+        let current_rev = existing.as_ref().map(|c| c.revision).unwrap_or(0);
+        let created_at = existing
+            .as_ref()
+            .and_then(|c| c.created_at.clone())
+            .unwrap_or_else(|| now_str.clone());
+        let next_owner_session_id = match caller {
+            CallerContext::AgentMcp { session_id, .. } => {
+                let sid = session_id.trim();
+                Some(if sid.is_empty() {
+                    "agent".to_string()
+                } else {
+                    sid.to_string()
+                })
+            }
+            _ => existing.as_ref().and_then(|c| c.owner_session_id.clone()),
+        };
 
         let next_claimed_by = match claimed_by {
             Some(s) => {
@@ -2615,6 +2844,7 @@ impl CommandBus {
             None => existing.as_ref().and_then(|c| c.claimed_by.clone()),
         };
 
+        let changed_files = collect_card_changed_files(root, Some(&created_at));
         let card = BoardCard {
             card_id: cid.clone(),
             title,
@@ -2631,10 +2861,13 @@ impl CommandBus {
                 CallerContext::HumanUi => "human-ui".to_string(),
                 CallerContext::LocalCli { .. } => "human-cli".to_string(),
             },
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: now_str,
             checklist: existing.map(|c| c.checklist).unwrap_or_default(),
             claimed_by: next_claimed_by,
             revision: current_rev.saturating_add(1).max(1),
+            created_at: Some(created_at),
+            owner_session_id: next_owner_session_id,
+            changed_files,
         };
         sandbox::atomic_write_json(&path, &card)
             .map_err(|e| internal_err(&format!("保存看板卡片失败: {e}")))?;
@@ -2651,6 +2884,7 @@ impl CommandBus {
         Ok((serde_json::to_value(&card).unwrap(), warnings))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_board_checklist_toggle(
         &self,
         root: &Path,
@@ -2659,6 +2893,7 @@ impl CommandBus {
         card_id: &str,
         step: u32,
         passed: bool,
+        expected_revision: Option<u32>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         let clean_id = card_id.trim();
         if clean_id.is_empty() {
@@ -2668,6 +2903,14 @@ impl CommandBus {
         let path = sandbox::safe_join_in_sandbox(root, &format!("board/{clean_id}.json"))?;
         let mut card: BoardCard = read_json_optional(&path)
             .ok_or_else(|| invalid_params(&format!("未找到看板卡片 {clean_id}")))?;
+        if let Some(exp) = expected_revision
+            && card.revision != exp
+        {
+            return Err(invalid_params(&format!(
+                "任务卡片已在后台更新（确认时版本 v{exp}，当前版本 v{}），请刷新核对后再操作",
+                card.revision
+            )));
+        }
         normalize_legacy_checklist_steps(&mut card.checklist);
         let item = card
             .checklist
@@ -2700,11 +2943,20 @@ impl CommandBus {
         caller: &CallerContext,
         card_id: &str,
         force: bool,
+        expected_revision: Option<u32>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
         let path = sandbox::safe_join_in_sandbox(root, &format!("board/{card_id}.json"))?;
         let mut card: BoardCard = read_json_optional(&path)
             .ok_or_else(|| invalid_params(&format!("未找到看板卡片 {card_id}")))?;
+        if let Some(exp) = expected_revision
+            && card.revision != exp
+        {
+            return Err(invalid_params(&format!(
+                "任务卡片已在后台更新（确认时版本 v{exp}，当前版本 v{}），请刷新核对后再操作",
+                card.revision
+            )));
+        }
         let mut warnings = Vec::new();
         if !force {
             if card.column != BoardColumn::Testing && card.column != BoardColumn::Done {
@@ -2744,6 +2996,7 @@ impl CommandBus {
         Ok((serde_json::to_value(&card).unwrap(), warnings))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_test_submit(
         &self,
         root: &Path,
@@ -2752,6 +3005,7 @@ impl CommandBus {
         card_id: &str,
         summary_plain: &str,
         checklist: Vec<ChecklistItem>,
+        expected_revision: Option<u32>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         let mut seen_steps = std::collections::BTreeSet::new();
         for item in &checklist {
@@ -2770,16 +3024,71 @@ impl CommandBus {
 
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
         let path = sandbox::safe_join_in_sandbox(root, &format!("board/{card_id}.json"))?;
-        let mut card: BoardCard = read_json_optional(&path).unwrap_or_else(|| BoardCard {
+        let existing: Option<BoardCard> = read_json_optional(&path);
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+
+        if let Some(ref prev) = existing {
+            if prev.column == BoardColumn::Done && matches!(caller, CallerContext::AgentMcp { .. })
+            {
+                return Err(CommandError {
+                    code: ErrorCode::AuthHumanApprovalRequired,
+                    message: "已完成人类验收的任务卡片 (done) 受锁定保护，禁止 Agent 修改或退回"
+                        .to_string(),
+                    hint: "已完成卡片仅限人类在桌面端修改，如需后续开发请新建任务卡片。"
+                        .to_string(),
+                    retryable: false,
+                });
+            }
+            if let Some(exp) = expected_revision
+                && prev.revision != exp
+            {
+                return Err(invalid_params(&format!(
+                    "看板卡片 `{card_id}` 发生并发版本冲突：期望版本 revision={exp}，当前磁盘版本 revision={}，请刷新看板后重试",
+                    prev.revision
+                )));
+            }
+            if let CallerContext::AgentMcp { session_id, .. } = caller {
+                let sid = session_id.trim();
+                if let Some(owner) = prev
+                    .owner_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && owner != sid
+                    && is_board_card_lease_active(prev, now)
+                {
+                    return Err(CommandError {
+                        code: ErrorCode::AuthScopeViolation,
+                        message: format!(
+                            "看板卡片 `{card_id}` 正由其他 Agent 会话 `{owner}` 持有活跃租约，当前会话 `{sid}` 不能越权提交提测"
+                        ),
+                        hint: "请等待原会话完成、租约 30 分钟过期或认领其他任务卡片。".to_string(),
+                        retryable: false,
+                    });
+                }
+            }
+        } else if let Some(exp) = expected_revision
+            && exp != 0
+        {
+            return Err(invalid_params(&format!(
+                "看板卡片 `{card_id}` 尚未创建，期望版本 revision={exp} 与当前版本 revision=0 不一致"
+            )));
+        }
+
+        let mut card: BoardCard = existing.unwrap_or_else(|| BoardCard {
             card_id: card_id.to_string(),
             title: summary_plain.to_string(),
             column: BoardColumn::Testing,
             note: Some(summary_plain.to_string()),
             updated_by: "agent".to_string(),
-            updated_at: Utc::now().to_rfc3339(),
+            updated_at: now_str.clone(),
             checklist: vec![],
             claimed_by: None,
             revision: 0,
+            created_at: Some(now_str.clone()),
+            owner_session_id: None,
+            changed_files: vec![],
         });
 
         let prev_passed: std::collections::BTreeSet<(String, String)> = card
@@ -2815,8 +3124,20 @@ impl CommandBus {
             CallerContext::HumanUi => "human-ui".to_string(),
             CallerContext::LocalCli { .. } => "human-cli".to_string(),
         };
+        if let CallerContext::AgentMcp { session_id, .. } = caller {
+            let sid = session_id.trim();
+            card.owner_session_id = Some(if sid.is_empty() {
+                "agent".to_string()
+            } else {
+                sid.to_string()
+            });
+        }
+        if card.created_at.is_none() {
+            card.created_at = Some(now_str.clone());
+        }
+        card.changed_files = collect_card_changed_files(root, card.created_at.as_deref());
         card.revision = card.revision.saturating_add(1).max(1);
-        card.updated_at = Utc::now().to_rfc3339();
+        card.updated_at = now_str;
 
         sandbox::atomic_write_json(&path, &card)
             .map_err(|e| internal_err(&format!("提交提测单失败: {e}")))?;
@@ -2878,6 +3199,7 @@ impl CommandBus {
         title: String,
         description: String,
         target_id: Option<String>,
+        target_inputs: BTreeMap<String, String>,
         page_url: Option<String>,
         expected_behavior: Option<String>,
         repro_steps: Option<String>,
@@ -2892,8 +3214,10 @@ impl CommandBus {
             description,
             fix_summary_plain: None,
             claimed_by: None,
+            claimed_session_id: None,
             claimed_at: None,
             target_id: clean_optional_str(target_id),
+            target_inputs,
             page_url: clean_optional_str(page_url),
             expected_behavior: clean_optional_str(expected_behavior),
             repro_steps: clean_optional_str(repro_steps),
@@ -2938,32 +3262,48 @@ impl CommandBus {
         if rec.status == IssueStatus::Closed {
             return Err(invalid_params("该 Issue 已关闭，无需认领"));
         }
-        let claimant = agent_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| match caller {
-                CallerContext::AgentMcp { session_id, .. } => {
-                    if session_id.trim().is_empty() {
-                        format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..8])
-                    } else {
-                        session_id.trim().to_string()
-                    }
-                }
-                CallerContext::HumanUi => "human-ui".to_string(),
-                CallerContext::LocalCli { .. } => "human-cli".to_string(),
-            });
+        let (auth_key, display_claimed_by) = match caller {
+            CallerContext::AgentMcp { session_id, .. } => {
+                let sid = session_id.trim();
+                let key = if sid.is_empty() {
+                    format!("mcp-{}", &Uuid::new_v4().simple().to_string()[..8])
+                } else {
+                    sid.to_string()
+                };
+                let display = format_mcp_claimed_by(&key, agent_id.as_deref());
+                (key, display)
+            }
+            CallerContext::HumanUi => {
+                let lbl = sanitize_agent_display_label(agent_id.as_deref())
+                    .unwrap_or_else(|| "human-ui".to_string());
+                (lbl.clone(), lbl)
+            }
+            CallerContext::LocalCli { .. } => {
+                let lbl = sanitize_agent_display_label(agent_id.as_deref())
+                    .unwrap_or_else(|| "human-cli".to_string());
+                (lbl.clone(), lbl)
+            }
+        };
         let now = Utc::now();
-        if is_claim_lease_active(&rec, now) && rec.claimed_by.as_deref() != Some(claimant.as_str())
+        if is_claim_lease_active(&rec, now)
+            && issue_claim_owner_key(&rec) != Some(auth_key.as_str())
         {
-            return Err(invalid_params(
-                "该 Issue 已被其他 Agent 认领锁定（租约未过期），避免并发覆盖",
-            ));
+            return Err(CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: format!(
+                    "该 Issue 已被其他会话 `{}` 认领锁定（状态={:?}），当前会话 `{auth_key}` 不可抢占",
+                    rec.claimed_by.as_deref().unwrap_or(""),
+                    rec.status
+                ),
+                hint: "请等待认领方完成修复并经人类复测、租约过期或认领其他未锁定 Issue。"
+                    .to_string(),
+                retryable: false,
+            });
         }
         let now_str = now.to_rfc3339();
         rec.status = IssueStatus::InProgress;
-        rec.claimed_by = Some(claimant.clone());
+        rec.claimed_by = Some(display_claimed_by.clone());
+        rec.claimed_session_id = Some(auth_key);
         rec.claimed_at = Some(now_str.clone());
         rec.updated_at = now_str;
         sandbox::atomic_write_json(&path, &rec)
@@ -2972,7 +3312,7 @@ impl CommandBus {
             root,
             &project.project_id,
             "issue.claimed",
-            &format!("{clean_id}:{claimant}"),
+            &format!("{clean_id}:{display_claimed_by}"),
         );
         Ok((serde_json::to_value(&rec).unwrap(), vec![]))
     }
@@ -2997,33 +3337,45 @@ impl CommandBus {
                 "该 Issue 已由人类确认关闭，不可再标记为待复测；如需继续跟进请新建 Issue 或由人类重新打开",
             ));
         }
-        let actor = agent_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| match caller {
-                CallerContext::AgentMcp { session_id, .. } => session_id.trim().to_string(),
-                _ => "human".to_string(),
-            });
         let now = Utc::now();
-        if matches!(caller, CallerContext::AgentMcp { .. })
-            && is_claim_lease_active(&rec, now)
-            && rec.claimed_by.as_deref() != Some(actor.as_str())
-        {
-            return Err(CommandError {
-                code: ErrorCode::AuthScopeViolation,
-                message: format!(
-                    "该 Issue 正在由 `{}` 认领处理中（租约未过期），当前 Agent (`{actor}`) 不能越权标记已解决",
-                    rec.claimed_by.as_deref().unwrap_or("")
-                ),
-                hint: "请等待认领方完成修复、租约 30 分钟过期或认领其他未锁定 Issue。".to_string(),
-                retryable: false,
-            });
+        let now_str = now.to_rfc3339();
+        if let CallerContext::AgentMcp { session_id, .. } = caller {
+            let sid = session_id.trim();
+            let auth_key = if sid.is_empty() {
+                "agent".to_string()
+            } else {
+                sid.to_string()
+            };
+            let lease_active = is_claim_lease_active(&rec, now);
+            if lease_active && issue_claim_owner_key(&rec) != Some(auth_key.as_str()) {
+                return Err(CommandError {
+                    code: ErrorCode::AuthScopeViolation,
+                    message: format!(
+                        "该 Issue 正在由 `{}` 认领处理中（状态={:?}），当前会话 `{auth_key}` 不能越权标记已解决",
+                        rec.claimed_by.as_deref().unwrap_or(""),
+                        rec.status
+                    ),
+                    hint: "请等待认领方完成修复并经人类复测、租约过期或认领其他未锁定 Issue。"
+                        .to_string(),
+                    retryable: false,
+                });
+            }
+            if !lease_active || rec.claimed_session_id.is_none() {
+                rec.claimed_session_id = Some(auth_key.clone());
+            }
+            if !lease_active
+                || rec
+                    .claimed_by
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                rec.claimed_by = Some(format_mcp_claimed_by(&auth_key, agent_id.as_deref()));
+            }
         }
+        rec.claimed_at = Some(now_str.clone());
         rec.status = IssueStatus::ReadyForRetest;
         rec.fix_summary_plain = Some(fix_summary_plain);
-        rec.updated_at = now.to_rfc3339();
+        rec.updated_at = now_str;
         sandbox::atomic_write_json(&path, &rec)
             .map_err(|e| internal_err(&format!("更新 Issue 失败: {e}")))?;
 
@@ -3059,6 +3411,7 @@ impl CommandBus {
         } else {
             rec.status = IssueStatus::Reopened;
             rec.claimed_by = None;
+            rec.claimed_session_id = None;
             rec.claimed_at = None;
         }
         rec.updated_at = Utc::now().to_rfc3339();
@@ -4236,13 +4589,23 @@ impl CommandBus {
         }
 
         let cache_path = self.p2p_member_cache_path(clean_proj_id);
+        let prev_cached = read_json_optional::<CachedP2pMembers>(&cache_path);
+        let prev_cached_epoch = prev_cached.as_ref().map(|c| c.key_epoch).unwrap_or(0);
         let mut warnings = Vec::new();
 
         if !registered_pubkeys.is_empty() {
+            let new_epoch = key_epoch.unwrap_or(prev_cached_epoch);
+            if let Some(ep) = key_epoch
+                && prev_cached_epoch > 0
+                && ep > prev_cached_epoch
+            {
+                key_rotation_required = true;
+            }
             let cached = CachedP2pMembers {
                 shared_project_id: clean_proj_id.to_string(),
                 public_keys_b64: registered_pubkeys.clone(),
                 updated_at: Utc::now().to_rfc3339(),
+                key_epoch: new_epoch,
             };
             let _ = sandbox::atomic_write_json(&cache_path, &cached);
 
@@ -4256,7 +4619,7 @@ impl CommandBus {
                     retryable: false,
                 });
             }
-        } else if let Some(cached) = read_json_optional::<CachedP2pMembers>(&cache_path)
+        } else if let Some(cached) = prev_cached
             && !cached.public_keys_b64.is_empty()
         {
             let ttl_secs = effective_p2p_cache_ttl_secs();
@@ -4934,6 +5297,8 @@ struct CachedP2pMembers {
     shared_project_id: String,
     public_keys_b64: Vec<String>,
     updated_at: String,
+    #[serde(default)]
+    key_epoch: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5500,12 +5865,359 @@ fn check_executable_in_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
     }
 }
 
-fn read_markdown_capped(path: &Path, max_chars: usize) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
+const BRIEF_MARKDOWN_MAX_CHARS: usize = 16_384;
+
+fn resolve_sandboxed_regular_file(root: &Path, rel_path: &str) -> Option<PathBuf> {
+    let canonical_root = fs::canonicalize(root).ok()?;
+    let target = sandbox::safe_join_in_sandbox(&canonical_root, rel_path).ok()?;
+    let rel = target.strip_prefix(&canonical_root).ok()?;
+    let mut cur = canonical_root;
+    let comps: Vec<_> = rel.components().collect();
+    if comps.is_empty() {
+        return None;
+    }
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        let meta = fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if idx + 1 == comps.len() {
+            if !meta.file_type().is_file() {
+                return None;
+            }
+        } else if !meta.file_type().is_dir() {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+fn read_sandboxed_markdown(root: &Path, rel_path: &str) -> Option<String> {
+    let target = resolve_sandboxed_regular_file(root, rel_path)?;
+    let raw = fs::read_to_string(target).ok()?;
     if raw.trim().is_empty() {
         return None;
     }
-    Some(raw.chars().take(max_chars).collect())
+    let redacted = redact_secrets(&raw);
+    Some(redacted.chars().take(BRIEF_MARKDOWN_MAX_CHARS).collect())
+}
+
+fn sanitize_agent_display_label(agent_id: Option<&str>) -> Option<String> {
+    let raw = agent_id?.trim();
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && *c != '[' && *c != ']')
+        .take(64)
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn format_mcp_claimed_by(session_id: &str, agent_id: Option<&str>) -> String {
+    if let Some(lbl) = sanitize_agent_display_label(agent_id)
+        && lbl != session_id
+    {
+        let short_sid: String = session_id.chars().take(12).collect();
+        return format!("{lbl} [{short_sid}]");
+    }
+    session_id.to_string()
+}
+
+fn issue_claim_owner_key(rec: &IssueRecord) -> Option<&str> {
+    rec.claimed_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            rec.claimed_by
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn is_board_card_lease_active(card: &BoardCard, now: chrono::DateTime<Utc>) -> bool {
+    let lease_secs = effective_issue_claim_lease_secs();
+    if lease_secs <= 0 {
+        return false;
+    }
+    if card
+        .owner_session_id
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return false;
+    }
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(card.updated_at.trim()) else {
+        return false;
+    };
+    let age_secs = now
+        .signed_duration_since(parsed.with_timezone(&Utc))
+        .num_seconds();
+    age_secs < lease_secs
+}
+
+const CARD_CHANGED_FILES_LIMIT: usize = 20;
+const CARD_CHANGED_EXCLUDED_DIRS: &[&str] = &[
+    ".git",
+    ".wpmmcc-dev",
+    "board",
+    "issues",
+    "decisions",
+    "changes",
+    "node_modules",
+    "target",
+    "releases",
+];
+
+fn is_card_changed_file_excluded(rel_posix: &str) -> bool {
+    let trimmed = rel_posix.trim().trim_start_matches("./");
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains("..") {
+        return true;
+    }
+    let mut parts = trimmed.split('/');
+    let Some(first) = parts.next() else {
+        return true;
+    };
+    if CARD_CHANGED_EXCLUDED_DIRS.contains(&first) {
+        return true;
+    }
+    for part in parts {
+        if matches!(part, ".git" | ".wpmmcc-dev" | "node_modules" | "target") {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_card_changed_files(root: &Path, created_at_rfc3339: Option<&str>) -> Vec<String> {
+    let mut found = std::collections::BTreeSet::new();
+
+    if root.join(".git").exists()
+        && let Ok(out) = std::process::Command::new("git")
+            .args(["status", "--porcelain", "-uall"])
+            .current_dir(root)
+            .output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let raw_path = line[3..].trim();
+            let candidate = raw_path
+                .rsplit_once(" -> ")
+                .map(|(_, dst)| dst)
+                .unwrap_or(raw_path)
+                .trim_matches('"')
+                .replace('\\', "/");
+            let clean = candidate.trim_start_matches("./");
+            if !is_card_changed_file_excluded(clean) {
+                found.insert(clean.to_string());
+                if found.len() >= CARD_CHANGED_FILES_LIMIT {
+                    break;
+                }
+            }
+        }
+        return found.into_iter().take(CARD_CHANGED_FILES_LIMIT).collect();
+    }
+
+    let threshold: Option<SystemTime> = created_at_rfc3339
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map(|dt| {
+            let secs = dt.timestamp().max(0) as u64;
+            SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+        });
+
+    fn walk_modified_files(
+        root: &Path,
+        dir: &Path,
+        threshold: Option<SystemTime>,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        if out.len() >= CARD_CHANGED_FILES_LIMIT {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if out.len() >= CARD_CHANGED_FILES_LIMIT {
+                break;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(rel) = p.strip_prefix(root) else {
+                continue;
+            };
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            if is_card_changed_file_excluded(&rel_posix) {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                walk_modified_files(root, &p, threshold, out);
+            } else if meta.file_type().is_file() {
+                let matches_time = match (threshold, meta.modified().ok()) {
+                    (Some(t), Some(m)) => m >= t,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                if matches_time {
+                    out.insert(rel_posix);
+                }
+            }
+        }
+    }
+
+    walk_modified_files(root, root, threshold, &mut found);
+    found.into_iter().take(CARD_CHANGED_FILES_LIMIT).collect()
+}
+
+fn preflight_advisory_warnings(
+    report: &wpmmcc_protocol::ReleasePreflightReport,
+) -> Vec<AdvisoryWarning> {
+    report
+        .findings
+        .iter()
+        .filter(|f| f.severity == "warning")
+        .map(|f| AdvisoryWarning {
+            code: f.rule.clone(),
+            message: if f.file.is_empty() {
+                f.message.clone()
+            } else {
+                format!("{}: {}", f.file, f.message)
+            },
+        })
+        .collect()
+}
+
+fn is_strict_release_gate(explicit_strict: bool) -> bool {
+    explicit_strict
+        || std::env::var("WPMMCC_STRICT_RELEASE_GATE")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+}
+
+fn strict_release_gate_err(report: &wpmmcc_protocol::ReleasePreflightReport) -> CommandError {
+    let rules: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == "warning")
+        .map(|f| format!("{}({})", f.rule, f.file))
+        .take(5)
+        .collect();
+    CommandError {
+        code: ErrorCode::InvalidParams,
+        message: format!(
+            "严格发版门禁拦截：发现 {} 项未关闭告警（{}），请先完成验收并关闭未决问题后再发布",
+            report.warning_count,
+            rules.join(", ")
+        ),
+        hint: "请先完成所有看板卡片验收、关闭未决 Issue 并清理预检告警，或取消 --strict / WPMMCC_STRICT_RELEASE_GATE=1 后重试。".to_string(),
+        retryable: false,
+    }
+}
+
+fn qualified_trigger_slug(project: &WpmmccProject) -> String {
+    if project.slug != "wpmmcc-project" {
+        return project.slug.clone();
+    }
+    let alnum: String = project
+        .project_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let tail8: String = alnum
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if tail8.is_empty() {
+        project.slug.clone()
+    } else {
+        format!("wpmmcc-{tail8}")
+    }
+}
+
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw.trim().trim_start_matches('v');
+    let core = clean
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = match parts.next() {
+        Some(p) => p.parse::<u64>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+async fn verify_mcp_binary_handshake(mcp_bin: &Path) -> bool {
+    type CacheKey = (PathBuf, Option<SystemTime>);
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, bool>>> = OnceLock::new();
+
+    if !mcp_bin.is_file() {
+        return false;
+    }
+    let mtime = fs::metadata(mcp_bin).ok().and_then(|m| m.modified().ok());
+    let key = (mcp_bin.to_path_buf(), mtime);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(&key)
+    {
+        return cached;
+    }
+
+    let ok = match tokio::process::Command::new(mcp_bin)
+        .arg("--self-check")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => match tokio::time::timeout(Duration::from_secs(3), child.wait_with_output()).await
+        {
+            Ok(Ok(out)) if out.status.success() => serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                .ok()
+                .is_some_and(|val| {
+                    val["ok"].as_bool() == Some(true) && val["tool_count"].as_u64() == Some(10)
+                }),
+            _ => false,
+        },
+        Err(_) => false,
+    };
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, ok);
+    }
+    ok
 }
 
 fn clean_optional_str(val: Option<String>) -> Option<String> {
@@ -5557,37 +6269,37 @@ fn is_claim_lease_active_with_ttl(
     now: chrono::DateTime<Utc>,
     lease_secs: i64,
 ) -> bool {
-    if rec.status != IssueStatus::InProgress {
+    if issue_claim_owner_key(rec).is_none() {
         return false;
     }
-    if !rec
-        .claimed_by
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        return false;
+    match rec.status {
+        IssueStatus::ReadyForRetest => true,
+        IssueStatus::InProgress => {
+            if lease_secs <= 0 {
+                return false;
+            }
+            let ts_str = rec
+                .claimed_at
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(rec.updated_at.as_str());
+            let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(ts_str) else {
+                return false;
+            };
+            let age_secs = now
+                .signed_duration_since(parsed.with_timezone(&Utc))
+                .num_seconds();
+            age_secs < lease_secs
+        }
+        _ => false,
     }
-    if lease_secs <= 0 {
-        return false;
-    }
-    let ts_str = rec
-        .claimed_at
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(rec.updated_at.as_str());
-    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(ts_str) else {
-        return false;
-    };
-    let age_secs = now
-        .signed_duration_since(parsed.with_timezone(&Utc))
-        .num_seconds();
-    age_secs < lease_secs
 }
 
-const P2P_MEMBER_CACHE_TTL_SECS: i64 = 86_400;
+const P2P_MEMBER_CACHE_TTL_SECS: i64 = 900;
 
 fn effective_p2p_cache_ttl_secs() -> i64 {
-    std::env::var("WPMMCC_P2P_CACHE_TTL_SECS")
+    std::env::var("WPMMCC_P2P_MEMBER_CACHE_TTL_SECS")
+        .or_else(|_| std::env::var("WPMMCC_P2P_CACHE_TTL_SECS"))
         .ok()
         .and_then(|s| s.trim().parse::<i64>().ok())
         .filter(|&v| v >= 0)
@@ -5834,6 +6546,82 @@ const SAFE_PYTHON_MODULES: &[&str] = &[
     "compileall",
 ];
 
+const UV_GLOBAL_BOOL_FLAGS: &[&str] = &[
+    "-q",
+    "--quiet",
+    "-v",
+    "-vv",
+    "-vvv",
+    "--verbose",
+    "--offline",
+    "--no-progress",
+    "--native-tls",
+    "--no-cache",
+    "-n",
+    "--no-config",
+    "--preview",
+    "--no-preview",
+    "--no-python-downloads",
+];
+
+const UV_GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "--directory",
+    "--project",
+    "--config-file",
+    "--cache-dir",
+    "--color",
+    "--python-preference",
+    "--allow-insecure-host",
+];
+
+const UV_PATH_VALUE_FLAGS: &[&str] = &[
+    "--env-file",
+    "--config-file",
+    "--directory",
+    "--project",
+];
+
+const UV_RUN_BOOL_FLAGS: &[&str] = &[
+    "-q",
+    "--quiet",
+    "-v",
+    "-vv",
+    "-vvv",
+    "--verbose",
+    "--offline",
+    "--no-progress",
+    "--native-tls",
+    "--no-cache",
+    "-n",
+    "--no-config",
+    "--preview",
+    "--no-preview",
+    "--no-python-downloads",
+    "--isolated",
+    "--no-project",
+    "--no-sync",
+    "--locked",
+    "--frozen",
+    "--no-dev",
+    "--all-extras",
+    "--no-default-groups",
+    "--all-groups",
+    "--no-editable",
+    "--exact",
+    "--active",
+    "--no-active",
+    "--gui-script",
+    "--refresh",
+    "--no-binary",
+    "--no-build",
+    "--no-build-isolation",
+    "--no-deps",
+    "--no-env-file",
+    "--managed-python",
+    "--no-managed-python",
+    "--show-resolution",
+];
+
 const UV_RUN_VALUE_FLAGS: &[&str] = &[
     "--with",
     "--with-editable",
@@ -5847,11 +6635,31 @@ const UV_RUN_VALUE_FLAGS: &[&str] = &[
     "--index",
     "--default-index",
     "--extra-index-url",
+    "--index-url",
+    "-i",
     "-f",
     "--find-links",
     "--group",
     "--only-group",
-    "--script",
+    "--no-group",
+    "--extra",
+    "--color",
+    "--cache-dir",
+    "--config-file",
+    "--index-strategy",
+    "--keyring-provider",
+    "--resolution",
+    "--prerelease",
+    "--fork-strategy",
+    "--exclude-newer",
+    "--link-mode",
+    "--python-preference",
+    "--python-platform",
+    "--refresh-package",
+    "--no-binary-package",
+    "--no-build-package",
+    "--allow-insecure-host",
+    "--reinstall-package",
 ];
 
 const JS_PKG_MGR_VALUE_FLAGS: &[&str] = &[
@@ -6273,26 +7081,136 @@ fn check_interpreter_inline_eval(exe_base: &str, args: &[String]) -> bool {
     true
 }
 
+fn is_safe_uv_path_arg(root: &Path, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if p.is_absolute() {
+        let Ok(canon_root) = fs::canonicalize(root) else {
+            return false;
+        };
+        if let Ok(canon_target) = fs::canonicalize(p) {
+            return canon_target.starts_with(&canon_root);
+        }
+        return p.starts_with(&canon_root);
+    }
+    let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    if rel.is_empty() || rel == "." {
+        return true;
+    }
+    sandbox::safe_join_in_sandbox(root, rel).is_ok()
+}
+
+fn check_uv_path_flags_in_args(root: &Path, args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if UV_PATH_VALUE_FLAGS.contains(&tok) {
+            let Some(val) = args.get(i + 1) else {
+                return false;
+            };
+            if !is_safe_uv_path_arg(root, val) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some((flag, val)) = tok.split_once('=')
+            && UV_PATH_VALUE_FLAGS.contains(&flag)
+            && !is_safe_uv_path_arg(root, val)
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 fn validate_uv_subcommand(
     root: &Path,
     allowlist: &std::collections::BTreeSet<String>,
     args: &[String],
 ) -> bool {
-    let Some(subcmd) = args.first().map(String::as_str) else {
-        return true;
-    };
-    if subcmd == "tool" && args.get(1).map(String::as_str) == Some("run") {
+    // 1. Parse leading global `uv` flags strictly.
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let tok = args[idx].as_str();
+        if !tok.starts_with('-') {
+            break;
+        }
+        if UV_GLOBAL_BOOL_FLAGS.contains(&tok) {
+            idx += 1;
+            continue;
+        }
+        if UV_GLOBAL_VALUE_FLAGS.contains(&tok) {
+            let Some(val) = args.get(idx + 1) else {
+                return false;
+            };
+            if UV_PATH_VALUE_FLAGS.contains(&tok) && !is_safe_uv_path_arg(root, val) {
+                return false;
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some((flag, val)) = tok.split_once('=')
+            && UV_GLOBAL_VALUE_FLAGS.contains(&flag)
+        {
+            if val.is_empty() {
+                return false;
+            }
+            if UV_PATH_VALUE_FLAGS.contains(&flag) && !is_safe_uv_path_arg(root, val) {
+                return false;
+            }
+            idx += 1;
+            continue;
+        }
+        // Any unrecognized `-*` token before the subcommand is rejected.
         return false;
     }
-    if subcmd != "run" {
-        return true;
+
+    let Some(subcmd) = args.get(idx).map(String::as_str) else {
+        return false;
+    };
+    let rest = &args[idx + 1..];
+
+    // 2. Allow only strictly enumerated safe subcommands.
+    match subcmd {
+        "sync" | "lock" | "venv" | "version" | "tree" | "export" => {
+            return check_uv_path_flags_in_args(root, rest);
+        }
+        "pip" => {
+            let Some(pip_action) = rest.first().map(String::as_str) else {
+                return false;
+            };
+            return matches!(
+                pip_action,
+                "install" | "list" | "check" | "freeze" | "show" | "compile" | "sync"
+            ) && check_uv_path_flags_in_args(root, &rest[1..]);
+        }
+        "run" => {}
+        // Explicitly reject `tool`, `python`, `self`, `auth`, `publish`, `init`, and any unlisted subcommand.
+        _ => return false,
     }
-    let rest = &args[1..];
+
+    // 3. Strictly parse `uv run` flags until target command or `--`.
     let mut i = 0usize;
     while i < rest.len() {
         let tok = rest[i].as_str();
         if tok == "--" {
             i += 1;
+            break;
+        }
+        if !tok.starts_with('-') {
             break;
         }
         if tok == "-m" || tok == "--module" {
@@ -6310,7 +7228,7 @@ fn validate_uv_subcommand(
         {
             return is_safe_python_module(mod_name);
         }
-        if tok == "--script" {
+        if tok == "--script" || tok == "-s" {
             let Some(script_path) = rest.get(i + 1) else {
                 return false;
             };
@@ -6319,15 +7237,34 @@ fn validate_uv_subcommand(
         if let Some(script_path) = tok.strip_prefix("--script=") {
             return is_project_relative_py_script(root, script_path);
         }
-        if UV_RUN_VALUE_FLAGS.contains(&tok) {
-            i += 2;
-            continue;
-        }
-        if tok.starts_with('-') {
+        if UV_RUN_BOOL_FLAGS.contains(&tok) {
             i += 1;
             continue;
         }
-        break;
+        if UV_RUN_VALUE_FLAGS.contains(&tok) {
+            let Some(val) = rest.get(i + 1) else {
+                return false;
+            };
+            if UV_PATH_VALUE_FLAGS.contains(&tok) && !is_safe_uv_path_arg(root, val) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some((flag, val)) = tok.split_once('=')
+            && UV_RUN_VALUE_FLAGS.contains(&flag)
+        {
+            if val.is_empty() {
+                return false;
+            }
+            if UV_PATH_VALUE_FLAGS.contains(&flag) && !is_safe_uv_path_arg(root, val) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        // Reject any unrecognized `-*` flag before target command!
+        return false;
     }
 
     let Some(sub_tok) = rest.get(i) else {
@@ -6545,11 +7482,13 @@ mod tests {
             CommandRequest::BoardComplete {
                 card_id: "TASK-1".into(),
                 force: false,
+                expected_revision: None,
             },
             CommandRequest::BoardChecklistToggle {
                 card_id: "TASK-1".into(),
                 step: 1,
                 passed: true,
+                expected_revision: None,
             },
             CommandRequest::IssueVerify {
                 issue_id: "ISS-1".into(),
@@ -6565,6 +7504,7 @@ mod tests {
             },
             CommandRequest::ReleaseExport {
                 version: "1.0.0".into(),
+                strict: false,
             },
             CommandRequest::ReleaseTrigger {
                 target: "1panel".into(),
@@ -6582,6 +7522,7 @@ mod tests {
                 dest_dir: proj.to_string_lossy().to_string(),
                 project_name: "Demo".into(),
                 overwrite: false,
+                allow_unsigned: false,
             },
             CommandRequest::TemplateUpgrade {
                 template_path: "/tmp/nonexistent.tplpkg".into(),
@@ -6855,6 +7796,7 @@ mod tests {
                         expected: "返回回答摘要".to_string(),
                         passed: false,
                     }],
+                    expected_revision: None,
                 },
             )
             .await;
@@ -6891,6 +7833,7 @@ mod tests {
                 Some(&proj),
                 CommandRequest::ReleasePrepare {
                     version: "1.0.0".into(),
+                    strict: false,
                 },
             )
             .await;
@@ -7066,7 +8009,8 @@ mod tests {
                     template_path: tpl_pkg.to_string_lossy().to_string(),
                     dest_dir: dest.to_string_lossy().to_string(),
                     project_name: "Imported Shop".into(),
-                overwrite: false,
+                    overwrite: false,
+                    allow_unsigned: false,
                 },
             )
             .await;
@@ -8231,10 +9175,7 @@ mod tests {
             serde_json::from_value(cat_res.data.unwrap()["templates"].clone()).unwrap();
         assert_eq!(templates.len(), 15);
 
-        let has_python3 = std::process::Command::new("python3")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let has_python3 = ensure_test_python_runner(&bus.profile.bin_dir).is_some();
 
         for tpl in templates {
             let dest = home.join(&tpl.template_id);
@@ -8394,10 +9335,7 @@ mod tests {
         }
 
         // Verify cms_check passes (including php -l across wp-content & scripts)
-        let has_python3 = std::process::Command::new("python3")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
+        let has_python3 = ensure_test_python_runner(&bus.profile.bin_dir).is_some();
         if has_python3 {
             let run_res = bus
                 .dispatch(
@@ -8441,7 +9379,16 @@ mod tests {
             let free_port = probe_listener.local_addr().unwrap().port();
             drop(probe_listener);
 
-            let mut srv = tokio::process::Command::new("python3")
+            let py_bin = ["python3", "python"]
+                .into_iter()
+                .find(|bin| {
+                    std::process::Command::new(bin)
+                        .arg("--version")
+                        .output()
+                        .is_ok_and(|o| o.status.success())
+                })
+                .unwrap_or("python3");
+            let mut srv = tokio::process::Command::new(py_bin)
                 .arg("scripts/wp_theme_dev_server.py")
                 .current_dir(&dest)
                 .env("PORT", free_port.to_string())
@@ -8492,6 +9439,7 @@ mod tests {
                 Some(&dest),
                 CommandRequest::ReleaseExport {
                     version: "1.0.0".into(),
+                    strict: false,
                 },
             )
             .await;
@@ -10586,6 +11534,7 @@ mod tests {
                 CommandRequest::BoardComplete {
                     card_id: "TASK-10".into(),
                     force: false,
+                    expected_revision: None,
                 },
             )
             .await;
@@ -10614,6 +11563,7 @@ mod tests {
                             passed: false,
                         },
                     ],
+                    expected_revision: None,
                 },
             )
             .await;
@@ -10628,6 +11578,7 @@ mod tests {
                     card_id: "TASK-10".into(),
                     step: 1,
                     passed: true,
+                    expected_revision: None,
                 },
             )
             .await;
@@ -10644,6 +11595,7 @@ mod tests {
                 CommandRequest::BoardComplete {
                     card_id: "TASK-10".into(),
                     force: false,
+                    expected_revision: None,
                 },
             )
             .await;
@@ -10659,6 +11611,7 @@ mod tests {
                     card_id: "TASK-10".into(),
                     step: 1,
                     passed: true,
+                    expected_revision: None,
                 },
             )
             .await;
@@ -10670,6 +11623,7 @@ mod tests {
                 CommandRequest::BoardComplete {
                     card_id: "TASK-10".into(),
                     force: false,
+                    expected_revision: None,
                 },
             )
             .await;
@@ -10684,6 +11638,7 @@ mod tests {
                     card_id: "TASK-10".into(),
                     step: 2,
                     passed: true,
+                    expected_revision: None,
                 },
             )
             .await;
@@ -10695,13 +11650,14 @@ mod tests {
                 CommandRequest::BoardComplete {
                     card_id: "TASK-10".into(),
                     force: false,
+                    expected_revision: None,
                 },
             )
             .await;
         assert!(final_done.ok, "complete failed: {:?}", final_done.error);
         assert_eq!(final_done.data.unwrap()["column"], "done");
 
-        // 2. Issue claim locking
+        // 2. Issue claim locking (unspoofable session ownership across distinct sessions)
         let iss = bus
             .dispatch(
                 &CallerContext::HumanUi,
@@ -10710,6 +11666,7 @@ mod tests {
                     title: "Fix login timeout".into(),
                     description: "Timeout after 5s".into(),
                     target_id: None,
+                    target_inputs: BTreeMap::new(),
                     page_url: None,
                     expected_behavior: None,
                     repro_steps: None,
@@ -10732,23 +11689,36 @@ mod tests {
         assert!(claim_a.ok, "claim_a failed: {:?}", claim_a.error);
         let claim_a_data = claim_a.data.unwrap();
         assert_eq!(claim_a_data["status"], "in_progress");
-        assert_eq!(claim_a_data["claimed_by"], "claude-code");
+        assert!(
+            claim_a_data["claimed_by"]
+                .as_str()
+                .unwrap()
+                .starts_with("claude-code [")
+        );
+        assert_eq!(claim_a_data["claimed_session_id"], "test-mcp-session");
 
-        // Second agent MUST be rejected
+        // Second distinct MCP session MUST be rejected with AuthScopeViolation (even if spoofing agent_id)
+        let mcp_other = CallerContext::AgentMcp {
+            session_project_id: Some(pid.clone()),
+            session_id: "other-mcp-session".to_string(),
+        };
         let claim_b = bus
             .dispatch(
-                &mcp,
+                &mcp_other,
                 Some(&proj),
                 CommandRequest::IssueClaim {
                     issue_id: issue_id.clone(),
-                    agent_id: Some("codex-cli".into()),
+                    agent_id: Some("claude-code".into()),
                 },
             )
             .await;
         assert!(!claim_b.ok);
-        assert_eq!(claim_b.error.unwrap().code, ErrorCode::InvalidParams);
+        assert_eq!(
+            claim_b.error.unwrap().code,
+            ErrorCode::AuthScopeViolation
+        );
 
-        // Same agent re-claiming is idempotent
+        // Same agent session re-claiming is idempotent
         let claim_a_again = bus
             .dispatch(
                 &mcp,
@@ -11504,6 +12474,7 @@ mod tests {
                         expected: "Works".into(),
                         passed: false,
                     }],
+                    expected_revision: None,
                 },
             )
             .await;
@@ -11531,6 +12502,7 @@ mod tests {
                             passed: false,
                         },
                     ],
+                    expected_revision: None,
                 },
             )
             .await;
@@ -11561,6 +12533,7 @@ mod tests {
                             passed: true,
                         },
                     ],
+                    expected_revision: None,
                 },
             )
             .await;
@@ -11583,6 +12556,7 @@ mod tests {
                     card_id: "TASK-P9".into(),
                     step: 1,
                     passed: true,
+                    expected_revision: None,
                 },
             )
             .await;
@@ -11601,6 +12575,7 @@ mod tests {
                     card_id: "TASK-P9".into(),
                     step: 1,
                     passed: true,
+                    expected_revision: None,
                 },
             )
             .await;
@@ -11619,6 +12594,7 @@ mod tests {
                     card_id: "TASK-P9".into(),
                     summary_plain: "Minor tweak".into(),
                     checklist: vec![],
+                    expected_revision: None,
                 },
             )
             .await;
@@ -11650,6 +12626,7 @@ mod tests {
                             passed: true,
                         },
                     ],
+                    expected_revision: None,
                 },
             )
             .await;
@@ -11683,6 +12660,9 @@ mod tests {
             ],
             claimed_by: None,
             revision: 1,
+            created_at: None,
+            owner_session_id: None,
+            changed_files: vec![],
         };
         sandbox::atomic_write_json(&legacy_card_path, &legacy_card).unwrap();
         let norm_res = bus
@@ -11693,6 +12673,7 @@ mod tests {
                     card_id: "TASK-LEGACY".into(),
                     step: 1,
                     passed: true,
+                    expected_revision: None,
                 },
             )
             .await;
@@ -11709,6 +12690,7 @@ mod tests {
                 CommandRequest::BoardComplete {
                     card_id: "TASK-P9".into(),
                     force: true,
+                    expected_revision: None,
                 },
             )
             .await;
@@ -11895,6 +12877,7 @@ mod tests {
                     title: "Button dead".into(),
                     description: "Nothing happens".into(),
                     target_id: Some("TASK-1".into()),
+                    target_inputs: BTreeMap::new(),
                     page_url: Some("http://127.0.0.1:18310/".into()),
                     expected_behavior: Some("Opens modal".into()),
                     repro_steps: Some("Click Save".into()),
@@ -12209,6 +13192,7 @@ mod tests {
             shared_project_id: "shr_ttl".to_string(),
             public_keys_b64: vec![bus_a.identity.public_key_b64.clone()],
             updated_at: (Utc::now() - chrono::Duration::hours(30)).to_rfc3339(),
+            key_epoch: 1,
         };
         sandbox::atomic_write_json(&cache_path, &expired_cache).unwrap();
 
@@ -12248,5 +13232,1224 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn n01_unspoofable_issue_ownership_ready_for_retest_lock_and_target_inputs() {
+        let home = temp_dir("n01-issue-own");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("n01")));
+        let proj = home.join("proj");
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "N01 Issue Ownership".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.unwrap();
+
+        let mcp_a = CallerContext::AgentMcp {
+            session_project_id: Some(pid.clone()),
+            session_id: "sess-owner-1234567890".to_string(),
+        };
+        let mcp_b = CallerContext::AgentMcp {
+            session_project_id: Some(pid),
+            session_id: "sess-attacker-999999".to_string(),
+        };
+
+        let mut target_inputs = BTreeMap::new();
+        target_inputs.insert("env".to_string(), "staging".to_string());
+        target_inputs.insert("page".to_string(), "/checkout".to_string());
+
+        let created = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::IssueCreate {
+                    title: "Checkout crash".into(),
+                    description: "500 on submit".into(),
+                    target_id: Some("smoke_demo".into()),
+                    target_inputs: target_inputs.clone(),
+                    page_url: None,
+                    expected_behavior: None,
+                    repro_steps: None,
+                },
+            )
+            .await;
+        assert!(created.ok);
+        let rec: IssueRecord = serde_json::from_value(created.data.unwrap()).unwrap();
+        assert_eq!(rec.target_inputs, target_inputs);
+        let issue_id = rec.issue_id;
+
+        // mcp_a claims with custom display agent_id -> claimed_session_id == mcp_a session_id, claimed_by has display prefix
+        let claim_a = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj),
+                CommandRequest::IssueClaim {
+                    issue_id: issue_id.clone(),
+                    agent_id: Some("claude-code".into()),
+                },
+            )
+            .await;
+        assert!(claim_a.ok);
+        let claimed: IssueRecord = serde_json::from_value(claim_a.data.unwrap()).unwrap();
+        assert_eq!(
+            claimed.claimed_session_id.as_deref(),
+            Some("sess-owner-1234567890")
+        );
+        assert_eq!(
+            claimed.claimed_by.as_deref(),
+            Some("claude-code [sess-owner-1]")
+        );
+
+        // mcp_b attempts to spoof mcp_a's agent_id AND session_id string in agent_id -> MUST be blocked with AuthScopeViolation!
+        for spoof in [
+            Some("claude-code".to_string()),
+            Some("sess-owner-1234567890".to_string()),
+            claimed.claimed_by.clone(),
+        ] {
+            let hijack_claim = bus
+                .dispatch(
+                    &mcp_b,
+                    Some(&proj),
+                    CommandRequest::IssueClaim {
+                        issue_id: issue_id.clone(),
+                        agent_id: spoof.clone(),
+                    },
+                )
+                .await;
+            assert!(!hijack_claim.ok);
+            assert_eq!(
+                hijack_claim.error.unwrap().code,
+                ErrorCode::AuthScopeViolation
+            );
+
+            let hijack_resolve = bus
+                .dispatch(
+                    &mcp_b,
+                    Some(&proj),
+                    CommandRequest::IssueResolve {
+                        issue_id: issue_id.clone(),
+                        fix_summary_plain: "Spoofed fix".into(),
+                        knowledge_note: None,
+                        agent_id: spoof,
+                    },
+                )
+                .await;
+            assert!(!hijack_resolve.ok);
+            assert_eq!(
+                hijack_resolve.error.unwrap().code,
+                ErrorCode::AuthScopeViolation
+            );
+        }
+
+        // mcp_a resolves -> ReadyForRetest
+        let res_a = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj),
+                CommandRequest::IssueResolve {
+                    issue_id: issue_id.clone(),
+                    fix_summary_plain: "Fixed properly".into(),
+                    knowledge_note: None,
+                    agent_id: Some("claude-code".into()),
+                },
+            )
+            .await;
+        assert!(res_a.ok);
+        let resolved: IssueRecord = serde_json::from_value(res_a.data.unwrap()).unwrap();
+        assert_eq!(resolved.status, IssueStatus::ReadyForRetest);
+        assert!(resolved.claimed_at.is_some());
+
+        // Backdate claimed_at by 10 hours: ReadyForRetest MUST stay locked regardless of lease TTL!
+        let issue_path = proj.join(format!("issues/{issue_id}.json"));
+        let mut aged: IssueRecord = read_json_optional(&issue_path).unwrap();
+        aged.claimed_at = Some((Utc::now() - chrono::Duration::hours(10)).to_rfc3339());
+        sandbox::atomic_write_json(&issue_path, &aged).unwrap();
+        assert!(is_claim_lease_active_with_ttl(&aged, Utc::now(), 1));
+
+        let hijack_retest = bus
+            .dispatch(
+                &mcp_b,
+                Some(&proj),
+                CommandRequest::IssueClaim {
+                    issue_id: issue_id.clone(),
+                    agent_id: None,
+                },
+            )
+            .await;
+        assert!(!hijack_retest.ok);
+        assert_eq!(
+            hijack_retest.error.unwrap().code,
+            ErrorCode::AuthScopeViolation
+        );
+
+        // Human rejects verification -> Reopened AND clears claimed_by, claimed_session_id, claimed_at
+        let reopen = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::IssueVerify {
+                    issue_id: issue_id.clone(),
+                    approved: false,
+                },
+            )
+            .await;
+        assert!(reopen.ok);
+        let reopened: IssueRecord = serde_json::from_value(reopen.data.unwrap()).unwrap();
+        assert_eq!(reopened.status, IssueStatus::Reopened);
+        assert!(reopened.claimed_by.is_none());
+        assert!(reopened.claimed_session_id.is_none());
+        assert!(reopened.claimed_at.is_none());
+
+        // Now mcp_b can directly resolve unclaimed Reopened issue, binding claimed_session_id
+        let res_b = bus
+            .dispatch(
+                &mcp_b,
+                Some(&proj),
+                CommandRequest::IssueResolve {
+                    issue_id,
+                    fix_summary_plain: "Taken over after reopen".into(),
+                    knowledge_note: None,
+                    agent_id: None,
+                },
+            )
+            .await;
+        assert!(res_b.ok);
+        let rec_b: IssueRecord = serde_json::from_value(res_b.data.unwrap()).unwrap();
+        assert_eq!(
+            rec_b.claimed_session_id.as_deref(),
+            Some("sess-attacker-999999")
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn n02_n20_n21_p10_board_done_immutability_revision_lease_telemetry_and_errors() {
+        let home = temp_dir("n02-n20-n21-p10");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("n02")));
+        let proj = home.join("proj");
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Board Hardening".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.unwrap();
+
+        let mcp_a = CallerContext::AgentMcp {
+            session_project_id: Some(pid.clone()),
+            session_id: "sess-board-a".to_string(),
+        };
+        let mcp_b = CallerContext::AgentMcp {
+            session_project_id: Some(pid),
+            session_id: "sess-board-b".to_string(),
+        };
+
+        // N-21: Agent attempting BoardUpsert(Done) gets accurate human-acceptance message & submit_for_testing hint
+        let mcp_done = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-N02".into()),
+                    title: "Bypass".into(),
+                    column: BoardColumn::Done,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+            )
+            .await;
+        assert!(!mcp_done.ok);
+        let done_err = mcp_done.error.unwrap();
+        assert_eq!(done_err.code, ErrorCode::AuthHumanApprovalRequired);
+        assert!(done_err.message.contains("只有人类验收确认后才能将任务卡片标记为已完成 (done)"));
+        assert!(done_err.hint.contains("submit_for_testing"));
+
+        // Brand-new card succeeds without expected_revision and captures created_at + owner_session_id
+        let c1 = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-N02".into()),
+                    title: "Implement feature".into(),
+                    column: BoardColumn::Doing,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+            )
+            .await;
+        assert!(c1.ok);
+        let card1: BoardCard = serde_json::from_value(c1.data.unwrap()).unwrap();
+        assert_eq!(card1.revision, 1);
+        assert!(card1.created_at.is_some());
+        assert_eq!(card1.owner_session_id.as_deref(), Some("sess-board-a"));
+
+        // Create a workspace file after card creation so P10 collects changed_files (excluding board/ and issues/)
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::write(proj.join("src/feature.py"), "print('hi')\n").unwrap();
+
+        // N-02: Agent updating existing card WITHOUT expected_revision MUST be rejected with InvalidParams
+        let no_rev = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-N02".into()),
+                    title: "Missing rev".into(),
+                    column: BoardColumn::Doing,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+            )
+            .await;
+        assert!(!no_rev.ok);
+        let no_rev_err = no_rev.error.unwrap();
+        assert_eq!(no_rev_err.code, ErrorCode::InvalidParams);
+        assert!(no_rev_err.message.contains("expected_revision=1"));
+
+        // N-02: Distinct session mcp_b with matching expected_revision MUST be rejected with AuthScopeViolation (active owner lease)
+        let cross_sess = bus
+            .dispatch(
+                &mcp_b,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-N02".into()),
+                    title: "Hijack card".into(),
+                    column: BoardColumn::Doing,
+                    note: None,
+                    expected_revision: Some(1),
+                    claimed_by: None,
+                },
+            )
+            .await;
+        assert!(!cross_sess.ok);
+        assert_eq!(cross_sess.error.unwrap().code, ErrorCode::AuthScopeViolation);
+
+        // N-02: Distinct session mcp_b calling TestSubmit on mcp_a's active card -> AuthScopeViolation
+        let cross_sub = bus
+            .dispatch(
+                &mcp_b,
+                Some(&proj),
+                CommandRequest::TestSubmit {
+                    card_id: "TASK-N02".into(),
+                    summary_plain: "Hijack submit".into(),
+                    checklist: vec![],
+                    expected_revision: Some(1),
+                },
+            )
+            .await;
+        assert!(!cross_sub.ok);
+        assert_eq!(cross_sub.error.unwrap().code, ErrorCode::AuthScopeViolation);
+
+        // Owner mcp_a submits for testing with matching expected_revision -> succeeds, preserves created_at, records changed_files
+        let sub_a = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj),
+                CommandRequest::TestSubmit {
+                    card_id: "TASK-N02".into(),
+                    summary_plain: "Feature done".into(),
+                    checklist: vec![ChecklistItem {
+                        step: 1,
+                        action: "Run script".into(),
+                        expected: "Prints hi".into(),
+                        passed: false,
+                    }],
+                    expected_revision: Some(1),
+                },
+            )
+            .await;
+        assert!(sub_a.ok, "submit failed: {:?}", sub_a.error);
+        let card2: BoardCard = serde_json::from_value(sub_a.data.unwrap()).unwrap();
+        assert_eq!(card2.revision, 2);
+        assert_eq!(card2.created_at, card1.created_at);
+        assert!(
+            card2.changed_files.iter().any(|f| f == "src/feature.py"),
+            "expected src/feature.py in changed_files, got: {:?}",
+            card2.changed_files
+        );
+        assert!(
+            card2
+                .changed_files
+                .iter()
+                .all(|f| !f.starts_with("board/") && !f.starts_with("issues/"))
+        );
+
+        // N-20: Stale expected_revision on BoardChecklistToggle & BoardComplete rejected with InvalidParams
+        let stale_toggle = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardChecklistToggle {
+                    card_id: "TASK-N02".into(),
+                    step: 1,
+                    passed: true,
+                    expected_revision: Some(1),
+                },
+            )
+            .await;
+        assert!(!stale_toggle.ok);
+        assert_eq!(stale_toggle.error.unwrap().code, ErrorCode::InvalidParams);
+
+        let ok_toggle = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardChecklistToggle {
+                    card_id: "TASK-N02".into(),
+                    step: 1,
+                    passed: true,
+                    expected_revision: Some(2),
+                },
+            )
+            .await;
+        assert!(ok_toggle.ok);
+
+        let stale_complete = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardComplete {
+                    card_id: "TASK-N02".into(),
+                    force: false,
+                    expected_revision: Some(2),
+                },
+            )
+            .await;
+        assert!(!stale_complete.ok);
+        assert_eq!(stale_complete.error.unwrap().code, ErrorCode::InvalidParams);
+
+        let ok_complete = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardComplete {
+                    card_id: "TASK-N02".into(),
+                    force: false,
+                    expected_revision: Some(3),
+                },
+            )
+            .await;
+        assert!(ok_complete.ok);
+        let done_card: BoardCard = serde_json::from_value(ok_complete.data.unwrap()).unwrap();
+        assert_eq!(done_card.column, BoardColumn::Done);
+        assert_eq!(done_card.revision, 4);
+
+        // N-02: Once Done, even the original owning Agent MUST NOT modify or resubmit it!
+        let mut_done = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-N02".into()),
+                    title: "Rollback done card".into(),
+                    column: BoardColumn::Doing,
+                    note: None,
+                    expected_revision: Some(4),
+                    claimed_by: None,
+                },
+            )
+            .await;
+        assert!(!mut_done.ok);
+        assert_eq!(
+            mut_done.error.unwrap().code,
+            ErrorCode::AuthHumanApprovalRequired
+        );
+
+        let sub_done = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj),
+                CommandRequest::TestSubmit {
+                    card_id: "TASK-N02".into(),
+                    summary_plain: "Resubmit done card".into(),
+                    checklist: vec![],
+                    expected_revision: Some(4),
+                },
+            )
+            .await;
+        assert!(!sub_done.ok);
+        assert_eq!(
+            sub_done.error.unwrap().code,
+            ErrorCode::AuthHumanApprovalRequired
+        );
+
+        // P10: Audit logs persisted with duration_ms field cleanly deserializable
+        let aud = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::AuditLogList { limit: Some(20) },
+            )
+            .await;
+        assert!(aud.ok);
+        let logs: Vec<wpmmcc_protocol::AuditLogEntry> =
+            serde_json::from_value(aud.data.unwrap()["logs"].clone()).unwrap();
+        assert!(!logs.is_empty());
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn n03_brief_rejects_symlinks_and_redacts_secrets() {
+        let home = temp_dir("n03-brief-sec");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("n03")));
+        let proj = home.join("proj");
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Brief Sec".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+
+        // Secret inside charter.md MUST be redacted before returning in brief.get!
+        fs::write(
+            proj.join("specs/charter.md"),
+            "# Charter\nDo not leak sk-live-secret-1234567890abcdef token.\n",
+        )
+        .unwrap();
+        let b1 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BriefGet {
+                    include_standards: true,
+                    include_open_issues: false,
+                },
+            )
+            .await;
+        assert!(b1.ok);
+        let b1_data: ProjectBriefData = serde_json::from_value(b1.data.unwrap()).unwrap();
+        let charter_md = b1_data.charter_markdown.expect("charter_markdown present");
+        assert!(
+            !charter_md.contains("sk-live-secret-1234567890abcdef"),
+            "secret leaked in brief.get charter_markdown: {charter_md}"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside_secret = home.join("outside.txt");
+            fs::write(&outside_secret, "TOP_SECRET_OUTSIDE_SANDBOX\n").unwrap();
+            let const_path = proj.join("standards/constitution.md");
+            let _ = fs::remove_file(&const_path);
+            std::os::unix::fs::symlink(&outside_secret, &const_path).unwrap();
+
+            let b2 = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    Some(&proj),
+                    CommandRequest::BriefGet {
+                        include_standards: true,
+                        include_open_issues: false,
+                    },
+                )
+                .await;
+            assert!(b2.ok);
+            let b2_data: ProjectBriefData = serde_json::from_value(b2.data.unwrap()).unwrap();
+            assert!(
+                b2_data.constitution_markdown.is_none(),
+                "symlinked constitution.md MUST return None"
+            );
+            assert!(
+                !b2_data
+                    .advisory_notes
+                    .iter()
+                    .any(|n| n.contains("standards/constitution.md")),
+                "symlinked constitution.md MUST NOT advertise constitution_exists note"
+            );
+        }
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn n08_spec_propose_rechecks_disk_baseline_freeze_inside_lock() {
+        let home = temp_dir("n08-spec-lock");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("n08")));
+        let proj = home.join("proj");
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Spec Lock".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.unwrap();
+
+        let mcp = CallerContext::AgentMcp {
+            session_project_id: Some(pid),
+            session_id: "sess-spec".to_string(),
+        };
+
+        // Simulate baseline.json frozen on disk even if wpmmcc.json has spec_frozen=false
+        let frozen_spec = SpecDocument {
+            title: "Frozen Baseline".into(),
+            summary_plain: "Locked".into(),
+            acceptance_criteria: vec!["C1".into()],
+            frozen: true,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        sandbox::atomic_write_json(&proj.join("specs/baseline.json"), &frozen_spec).unwrap();
+
+        let mcp_propose = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::SpecPropose {
+                    title: "Overwrite".into(),
+                    summary_plain: "Sneak".into(),
+                    acceptance_criteria: vec![],
+                },
+            )
+            .await;
+        assert!(!mcp_propose.ok);
+        assert_eq!(
+            mcp_propose.error.unwrap().code,
+            ErrorCode::AuthHumanApprovalRequired
+        );
+
+        // HumanUi propose unfreezes both baseline.json and wpmmcc.json inside lock
+        let human_propose = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::SpecPropose {
+                    title: "Human Redraft".into(),
+                    summary_plain: "Updated".into(),
+                    acceptance_criteria: vec!["C2".into()],
+                },
+            )
+            .await;
+        assert!(human_propose.ok);
+        assert!(
+            human_propose
+                .advisory_warnings
+                .iter()
+                .any(|w| w.code == "SPEC_AUTO_UNFROZEN")
+        );
+        let disk_spec: SpecDocument =
+            read_json_optional(&proj.join("specs/baseline.json")).unwrap();
+        assert!(!disk_spec.frozen);
+        assert!(!load_project(&proj).unwrap().spec_frozen);
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn n24_strict_uv_global_and_subcommand_flag_parser() {
+        let home = temp_dir("n24-uv-parser");
+        fs::create_dir_all(home.join("api")).unwrap();
+        fs::write(home.join("api/server.py"), "print('ok')\n").unwrap();
+        fs::write(home.join(".env.test"), "FOO=1\n").unwrap();
+
+        let blocked = [
+            // Leading global flag bypasses
+            "uv --color never run bash",
+            "uv --cache-dir /tmp/c run sh -c id",
+            "uv --directory /tmp run pytest",
+            "uv --project ../outside sync",
+            "uv --config-file /etc/uv.toml sync",
+            "uv --unknown-flag run pytest",
+            "uv -Z sync",
+            // Rejected subcommands
+            "uv tool run ruff check",
+            "uv tool install evil",
+            "uv python install 3.12",
+            "uv self update",
+            "uv auth login",
+            "uv publish",
+            "uv init",
+            "uv pip uninstall requests",
+            "uv pip",
+            "uv",
+            // `uv run` strict flags & path escapes
+            "uv run --color never bash",
+            "uv run --index-strategy unsafe-best-match /bin/sh",
+            "uv run --env-file ../.env pytest",
+            "uv run --config-file /etc/uv.toml pytest",
+            "uv run --directory /tmp pytest",
+            "uv run --project ../other pytest",
+            "uv run --unknown-flag pytest",
+            "uv run --python 3.12 python3 -c \"import os; os.system('id')\"",
+        ];
+        for cmd in blocked {
+            assert!(
+                validate_mcp_env_exec_command(&home, cmd).is_err(),
+                "N-24 MUST block `{cmd}`"
+            );
+        }
+
+        let allowed = [
+            "uv sync",
+            "uv -q --offline sync",
+            "uv --color never lock",
+            "uv --color=never venv",
+            "uv version",
+            "uv tree",
+            "uv export",
+            "uv pip list",
+            "uv pip check",
+            "uv pip freeze",
+            "uv pip install -r requirements.txt",
+            "uv -q --no-progress run --no-sync --color never pytest -q",
+            "uv --directory . run --env-file .env.test api/server.py --check",
+            "uv run --with pytest -- pytest -q",
+            "uv run --python 3.12 python3 -c \"print(42)\"",
+        ];
+        for cmd in allowed {
+            assert!(
+                validate_mcp_env_exec_command(&home, cmd).is_ok(),
+                "N-24 MUST allow safe command `{cmd}`"
+            );
+        }
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn t6_template_import_blocks_unsigned_by_default_and_allows_with_flag() {
+        let home = temp_dir("t6-unsigned");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("t6")));
+
+        // Build an unsigned .tplpkg manually
+        let unsigned_pkg = home.join("unsigned.tplpkg");
+        {
+            let out = fs::File::create(&unsigned_pkg).unwrap();
+            let enc = zstd::stream::Encoder::new(out, 3).unwrap();
+            let mut builder = tar::Builder::new(enc);
+            let manifest = serde_json::json!({
+                "schema_version": "1.0",
+                "template_id": "tpl-unsigned-t6",
+                "name": "Unsigned T6",
+                "version": "1.0.0",
+                "profile": "script",
+                "description": "unsigned test",
+                "author": "test",
+                "managed_paths": ["AGENTS.md"],
+                "created_at": Utc::now().to_rfc3339(),
+            });
+            let m_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_size(m_bytes.len() as u64);
+            h1.set_mode(0o644);
+            h1.set_cksum();
+            builder.append_data(&mut h1, "template.json", m_bytes.as_slice()).unwrap();
+
+            let readme = b"# Unsigned {{project_name}}\n";
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_size(readme.len() as u64);
+            h2.set_mode(0o644);
+            h2.set_cksum();
+            builder.append_data(&mut h2, "scaffold/README.md", &readme[..]).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        // Default allow_unsigned=false MUST reject with InvalidParams mentioning unsigned & allow_unsigned
+        let dest1 = home.join("dest-blocked");
+        let blocked = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateImport {
+                    template_path: unsigned_pkg.to_string_lossy().to_string(),
+                    dest_dir: dest1.to_string_lossy().to_string(),
+                    project_name: "Blocked Unsigned".into(),
+                    overwrite: false,
+                    allow_unsigned: false,
+                },
+            )
+            .await;
+        assert!(!blocked.ok);
+        let err = blocked.error.unwrap();
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+        assert!(err.message.contains("unsigned"));
+        assert!(err.message.contains("allow_unsigned") || err.message.contains("--allow-unsigned"));
+
+        // Explicit allow_unsigned=true imports cleanly
+        let dest2 = home.join("dest-allowed");
+        let allowed = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateImport {
+                    template_path: unsigned_pkg.to_string_lossy().to_string(),
+                    dest_dir: dest2.to_string_lossy().to_string(),
+                    project_name: "Allowed Unsigned".into(),
+                    overwrite: false,
+                    allow_unsigned: true,
+                },
+            )
+            .await;
+        assert!(allowed.ok, "allow_unsigned=true failed: {:?}", allowed.error);
+        assert!(dest2.join("README.md").is_file());
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn s1_p2p_member_cache_900s_ttl_and_key_epoch_rotation_warning() {
+        assert_eq!(P2P_MEMBER_CACHE_TTL_SECS, 900);
+        let now = Utc::now();
+        assert!(is_p2p_member_cache_fresh(
+            &(now - chrono::Duration::minutes(10)).to_rfc3339(),
+            now,
+            P2P_MEMBER_CACHE_TTL_SECS
+        ));
+        assert!(!is_p2p_member_cache_fresh(
+            &(now - chrono::Duration::minutes(20)).to_rfc3339(),
+            now,
+            P2P_MEMBER_CACHE_TTL_SECS
+        ));
+
+        let home = temp_dir("s1-p2p-epoch");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("s1-epoch")));
+        let sender_pk = bus.identity.public_key_b64.clone();
+
+        // Seed previous local member cache at key_epoch = 1
+        let cache_path = bus.p2p_member_cache_path("shr_epoch");
+        let prev = CachedP2pMembers {
+            shared_project_id: "shr_epoch".to_string(),
+            public_keys_b64: vec![sender_pk.clone()],
+            updated_at: Utc::now().to_rfc3339(),
+            key_epoch: 1,
+        };
+        sandbox::atomic_write_json(&cache_path, &prev).unwrap();
+
+        // Mock online /v1/shared-projects/shr_epoch/members returning key_epoch = 2 (without key_rotation_required flag)
+        let pk_for_srv = sender_pk.clone();
+        let app = axum::Router::new().route(
+            "/v1/shared-projects/shr_epoch/members",
+            axum::routing::get(move || {
+                let pk = pk_for_srv.clone();
+                async move {
+                    axum::Json(serde_json::json!({
+                        "key_epoch": 2,
+                        "members": [
+                            { "public_key_b64": pk, "status": "active" }
+                        ]
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        assert!(
+            bus.dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudLogin {
+                    api_base_url: format!("http://{addr}"),
+                    email: "s1@wpmmcc.dev".into(),
+                    access_token: "tok_s1".into(),
+                },
+            )
+            .await
+            .ok
+        );
+
+        let warnings = bus
+            .verify_sender_in_cloud_members("shr_epoch", &sender_pk, None)
+            .await
+            .unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.code == "P2P_E2EE_KEY_ROTATION_REQUIRED"),
+            "expected P2P_E2EE_KEY_ROTATION_REQUIRED when key_epoch advanced 1 -> 2, got: {warnings:?}"
+        );
+
+        let updated_cache: CachedP2pMembers = read_json_optional(&cache_path).unwrap();
+        assert_eq!(updated_cache.key_epoch, 2);
+
+        srv_handle.abort();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn n31_deploy_history_list_redacts_secrets_and_suggests_next_semver() {
+        let home = temp_dir("n31-deploy-hist");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("n31")));
+        let proj = home.join("proj");
+        assert!(
+            bus.dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Deploy Hist".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .ok
+        );
+
+        // Initially empty -> suggested_next_version == "1.0.0"
+        let empty = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::DeployHistoryList,
+            )
+            .await;
+        assert!(empty.ok);
+        let empty_rep: DeployHistoryReport = serde_json::from_value(empty.data.unwrap()).unwrap();
+        assert!(empty_rep.history.is_empty());
+        assert!(empty_rep.existing_versions.is_empty());
+        assert_eq!(empty_rep.suggested_next_version, "1.0.0");
+
+        // Create release dirs + deploy-history.json containing a leaked secret in response_excerpt
+        fs::create_dir_all(proj.join("releases/v1.0.2")).unwrap();
+        fs::create_dir_all(proj.join("releases/v1.0.10")).unwrap();
+        fs::create_dir_all(proj.join("releases/v1.0.0")).unwrap();
+        let raw_hist = serde_json::json!([
+            {
+                "timestamp": "2026-12-01T00:00:00Z",
+                "target": "1panel",
+                "version": "1.0.10",
+                "endpoint": "https://panel.example.com",
+                "triggered": true,
+                "http_status": 200,
+                "command_preview": "POST https://panel.example.com",
+                "response_excerpt": "Bearer sk-prod-secret-token-999999999999 ok"
+            }
+        ]);
+        fs::write(
+            proj.join(".wpmmcc-dev/deploy-history.json"),
+            serde_json::to_string_pretty(&raw_hist).unwrap(),
+        )
+        .unwrap();
+
+        let populated = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::DeployHistoryList,
+            )
+            .await;
+        assert!(populated.ok);
+        let rep: DeployHistoryReport = serde_json::from_value(populated.data.unwrap()).unwrap();
+        assert_eq!(rep.existing_versions, vec!["1.0.0", "1.0.2", "1.0.10"]);
+        assert_eq!(rep.suggested_next_version, "1.0.11");
+        assert_eq!(rep.history.len(), 1);
+        assert!(
+            !rep.history[0]
+                .response_excerpt
+                .contains("sk-prod-secret-token-999999999999")
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn n27_n11_release_advisory_warnings_strict_gate_and_qualified_trigger_slug() {
+        let home = temp_dir("n27-n11-rel");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("n27")));
+        let proj = home.join("proj");
+
+        // Chinese-only name falls back to slug "wpmmcc-project" -> tests N-11 qualified slug!
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "纯中文项目".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let meta = load_project(&proj).unwrap();
+        assert_eq!(meta.slug, "wpmmcc-project");
+
+        // Provide runnable entrypoint + .env.prod.example + an open issue to generate warning
+        fs::write(proj.join("main.py"), "print('ready')\n").unwrap();
+        fs::write(proj.join(".env.prod.example"), "APP_ENV=production\n").unwrap();
+        assert!(
+            bus.dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::IssueCreate {
+                    title: "Open blocker".into(),
+                    description: "Must warn".into(),
+                    target_id: None,
+                    target_inputs: BTreeMap::new(),
+                    page_url: None,
+                    expected_behavior: None,
+                    repro_steps: None,
+                },
+            )
+            .await
+            .ok
+        );
+
+        // N-27: ReleasePreflight populates advisory_warnings from warning findings
+        let pre = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::ReleasePreflight,
+            )
+            .await;
+        assert!(pre.ok);
+        assert!(
+            pre.advisory_warnings
+                .iter()
+                .any(|w| w.code == "OPEN_ISSUES_REMAINING"),
+            "expected OPEN_ISSUES_REMAINING in advisory_warnings: {:?}",
+            pre.advisory_warnings
+        );
+
+        // N-27: strict=true blocks ReleasePrepare & ReleaseExport with InvalidParams
+        let strict_prep = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::ReleasePrepare {
+                    version: "1.0.0".into(),
+                    strict: true,
+                },
+            )
+            .await;
+        assert!(!strict_prep.ok);
+        assert_eq!(strict_prep.error.unwrap().code, ErrorCode::InvalidParams);
+
+        let strict_exp = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::ReleaseExport {
+                    version: "1.0.0".into(),
+                    strict: true,
+                },
+            )
+            .await;
+        assert!(!strict_exp.ok);
+        assert_eq!(strict_exp.error.unwrap().code, ErrorCode::InvalidParams);
+
+        // Non-strict ReleasePrepare succeeds and carries advisory_warnings
+        let soft_prep = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::ReleasePrepare {
+                    version: "1.0.0".into(),
+                    strict: false,
+                },
+            )
+            .await;
+        assert!(soft_prep.ok);
+        assert!(
+            soft_prep
+                .advisory_warnings
+                .iter()
+                .any(|w| w.code == "OPEN_ISSUES_REMAINING")
+        );
+
+        // N-11: ReleaseTrigger derives qualified `wpmmcc-<tail8>` slug when project.slug == "wpmmcc-project"
+        let trig = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::ReleaseTrigger {
+                    target: "ssh".into(),
+                    version: "1.0.0".into(),
+                    endpoint: None,
+                    token: None,
+                    dry_run: true,
+                },
+            )
+            .await;
+        assert!(trig.ok, "dry_run trigger failed: {:?}", trig.error);
+        let cmd_preview = trig.data.unwrap()["command_preview"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected_slug = qualified_trigger_slug(&meta);
+        assert_ne!(expected_slug, "wpmmcc-project");
+        assert!(
+            cmd_preview.contains(&expected_slug),
+            "expected qualified slug `{expected_slug}` in preview: {cmd_preview}"
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn n39_agent_scan_and_install_verify_mcp_binary_self_check_handshake() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = temp_dir("n39-self-check");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("n39"));
+        let bus = CommandBus::new(profile.clone());
+        let proj = home.join("proj");
+        assert!(
+            bus.dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "N39 SelfCheck".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .ok
+        );
+
+        let mcp_bin = profile.mcp_binary_path();
+        fs::create_dir_all(mcp_bin.parent().unwrap()).unwrap();
+
+        // 1. Failing fake binary (tool_count != 10) -> AgentInstall & AgentScan downgrade to connected_needs_update & mcp_binary_exists=false
+        fs::write(
+            &mcp_bin,
+            "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":3}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mcp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bad_inst = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::AgentInstall {
+                    agent_id: "antigravity".into(),
+                    scope: "project".into(),
+                },
+            )
+            .await;
+        assert!(bad_inst.ok);
+        let bad_st: AgentAdapterStatus = serde_json::from_value(bad_inst.data.unwrap()).unwrap();
+        assert_eq!(bad_st.status, "connected_needs_update");
+        assert!(!bad_st.mcp_binary_exists);
+
+        let bad_scan = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::AgentScan,
+            )
+            .await;
+        assert!(bad_scan.ok);
+        let bad_list: Vec<AgentAdapterStatus> =
+            serde_json::from_value(bad_scan.data.unwrap()).unwrap();
+        let bad_agy = bad_list.iter().find(|a| a.id == "antigravity").unwrap();
+        assert_eq!(bad_agy.status, "connected_needs_update");
+        assert!(!bad_agy.mcp_binary_exists);
+
+        // 2. Replace with healthy --self-check binary (different mtime) -> cache invalidates & reports connected_healthy!
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        fs::write(
+            &mcp_bin,
+            "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":10,\"l3_exposed\":false}'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&mcp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ok_scan = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::AgentScan,
+            )
+            .await;
+        assert!(ok_scan.ok);
+        let ok_list: Vec<AgentAdapterStatus> =
+            serde_json::from_value(ok_scan.data.unwrap()).unwrap();
+        let ok_agy = ok_list.iter().find(|a| a.id == "antigravity").unwrap();
+        assert_eq!(ok_agy.status, "connected_healthy");
+        assert!(ok_agy.mcp_binary_exists);
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    fn ensure_test_python_runner(bin_dir: &Path) -> Option<&'static str> {
+        let mut found: Option<(&'static str, String)> = None;
+        for bin in ["python3", "python"] {
+            if let Ok(out) = std::process::Command::new(bin).arg("--version").output()
+                && out.status.success()
+            {
+                let ver = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                found = Some((bin, ver));
+                break;
+            }
+        }
+        let (py_bin, ver_str) = found?;
+        let has_uv_or_mise = ["uv", "mise"].iter().any(|tool| {
+            std::process::Command::new(tool)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        });
+        if has_uv_or_mise || ver_str.contains("Python 3.12") {
+            return Some(py_bin);
+        }
+
+        let _ = fs::create_dir_all(bin_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let uv_stub = bin_dir.join("uv");
+            let script = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"run\" ]; then\n  shift\n  while [ \"$1\" = \"--python\" ] || [ \"$1\" = \"-p\" ]; do\n    shift 2\n  done\n  if [ \"$1\" = \"python\" ] || [ \"$1\" = \"python3\" ]; then\n    shift\n  fi\n  exec {py_bin} \"$@\"\nfi\nexec \"$@\"\n"
+            );
+            let _ = fs::write(&uv_stub, script);
+            let _ = fs::set_permissions(&uv_stub, fs::Permissions::from_mode(0o755));
+        }
+        #[cfg(windows)]
+        {
+            let uv_stub = bin_dir.join("uv.cmd");
+            let script = format!(
+                "@echo off\r\nif \"%~1\"==\"run\" (\r\n  shift\r\n  if \"%~1\"==\"--python\" (\r\n    shift\r\n    shift\r\n  )\r\n  if \"%~1\"==\"python\" shift\r\n  if \"%~1\"==\"python3\" shift\r\n  {py_bin} %1 %2 %3 %4 %5 %6 %7 %8 %9\r\n  exit /b %ERRORLEVEL%\r\n)\r\n%*\r\n"
+            );
+            let _ = fs::write(&uv_stub, script);
+        }
+        Some(py_bin)
     }
 }

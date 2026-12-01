@@ -416,6 +416,7 @@ pub async fn rendezvous(
                 params![proj_id],
                 |r| r.get(0),
             )
+            .optional()?
             .unwrap_or(1);
 
         let mut stmt = conn.prepare(

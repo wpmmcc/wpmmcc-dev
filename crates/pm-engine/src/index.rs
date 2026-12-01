@@ -673,6 +673,7 @@ impl LocalIndex {
         ok: bool,
         error_code: Option<&str>,
         detail_summary: &str,
+        duration_ms: u32,
     ) -> Result<(), PmError> {
         let mut conn = self
             .conn
@@ -683,8 +684,8 @@ impl LocalIndex {
         tx.execute(
             "INSERT INTO command_audit_logs (
                  timestamp_ms, caller_kind, caller_id, command_id, permission_level,
-                 project_scope, ok, error_code, detail_summary
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 project_scope, ok, error_code, detail_summary, duration_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 timestamp_ms,
                 caller_kind,
@@ -695,6 +696,7 @@ impl LocalIndex {
                 i32::from(ok),
                 error_code,
                 detail_summary,
+                i64::from(duration_ms),
             ],
         )?;
         tx.execute(
@@ -725,7 +727,7 @@ impl LocalIndex {
         if let Some(scope) = project_scope.map(str::trim).filter(|s| !s.is_empty()) {
             let mut stmt = conn.prepare(
                 "SELECT id, timestamp_ms, caller_kind, caller_id, command_id, permission_level,
-                        project_scope, ok, error_code, detail_summary
+                        project_scope, ok, error_code, detail_summary, duration_ms
                  FROM command_audit_logs
                  WHERE project_scope = ?1
                  ORDER BY timestamp_ms DESC, id DESC
@@ -738,7 +740,7 @@ impl LocalIndex {
         } else {
             let mut stmt = conn.prepare(
                 "SELECT id, timestamp_ms, caller_kind, caller_id, command_id, permission_level,
-                        project_scope, ok, error_code, detail_summary
+                        project_scope, ok, error_code, detail_summary, duration_ms
                  FROM command_audit_logs
                  ORDER BY timestamp_ms DESC, id DESC
                  LIMIT ?1",
@@ -840,7 +842,8 @@ fn init_schema(conn: &Connection) -> Result<(), PmError> {
                 project_scope TEXT NOT NULL,
                 ok INTEGER NOT NULL,
                 error_code TEXT,
-                detail_summary TEXT NOT NULL
+                detail_summary TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_cmd_audit_ts
@@ -852,6 +855,28 @@ fn init_schema(conn: &Connection) -> Result<(), PmError> {
             COMMIT;
             ",
         )?;
+        version = 2;
+    }
+
+    if version < 3 {
+        let mut has_duration_ms = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(command_audit_logs)")?;
+            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for col in cols {
+                if col? == "duration_ms" {
+                    has_duration_ms = true;
+                    break;
+                }
+            }
+        }
+        if !has_duration_ms {
+            conn.execute(
+                "ALTER TABLE command_audit_logs ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        conn.execute_batch("PRAGMA user_version = 3;")?;
     }
 
     Ok(())
@@ -859,6 +884,7 @@ fn init_schema(conn: &Connection) -> Result<(), PmError> {
 
 fn map_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogEntry> {
     let ok_int: i32 = row.get(7)?;
+    let dur_i64: i64 = row.get(10)?;
     Ok(AuditLogEntry {
         id: row.get(0)?,
         timestamp_ms: row.get(1)?,
@@ -870,6 +896,7 @@ fn map_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogEntry> {
         ok: ok_int != 0,
         error_code: row.get(8)?,
         detail_summary: row.get(9)?,
+        duration_ms: u32::try_from(dur_i64.max(0)).unwrap_or(u32::MAX),
     })
 }
 
@@ -1126,9 +1153,9 @@ mod tests {
             assert_eq!(v0, 0);
         }
 
-        // Opening via LocalIndex::open must cleanly run forward migrations 0 -> 1 -> 2 preserving all rows
+        // Opening via LocalIndex::open must cleanly run forward migrations 0 -> 1 -> 2 -> 3 preserving all rows
         let idx = LocalIndex::open(&db_path).unwrap();
-        assert_eq!(idx.schema_version().unwrap(), 2);
+        assert_eq!(idx.schema_version().unwrap(), 3);
 
         let projects = idx.list_projects().unwrap();
         assert_eq!(projects.len(), 1);
@@ -1140,7 +1167,7 @@ mod tests {
         assert_eq!(leases.len(), 1);
         assert_eq!(leases[0].port, 18345);
 
-        // Persist & list audit logs (both scoped and global)
+        // Persist & list audit logs (both scoped and global) with duration_ms telemetry
         idx.record_audit_log(
             "agent_mcp",
             "proj_legacy",
@@ -1150,6 +1177,7 @@ mod tests {
             false,
             Some("AUTH_HUMAN_APPROVAL_REQUIRED"),
             "blocked rm -rf",
+            42,
         )
         .unwrap();
         idx.record_audit_log(
@@ -1161,6 +1189,7 @@ mod tests {
             true,
             None,
             "card_id=TASK-1",
+            125,
         )
         .unwrap();
 
@@ -1168,6 +1197,7 @@ mod tests {
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].command_id, "env.control");
         assert!(!scoped[0].ok);
+        assert_eq!(scoped[0].duration_ms, 42);
         assert_eq!(
             scoped[0].error_code.as_deref(),
             Some("AUTH_HUMAN_APPROVAL_REQUIRED")
@@ -1177,10 +1207,103 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].command_id, "board.complete");
         assert!(all[0].ok);
+        assert_eq!(all[0].duration_ms, 125);
 
-        // Re-opening is idempotent at schema_version == 2
+        // Re-opening is idempotent at schema_version == 3
         let reopened = LocalIndex::open(&db_path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 2);
+        assert_eq!(reopened.schema_version().unwrap(), 3);
         assert_eq!(reopened.list_audit_logs(None, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn v2_sqlite_without_duration_ms_migrates_idempotently_to_v3() {
+        let g = Guard::new("mig-v2-v3");
+        let db_path = g.0.join("v2-index.sqlite");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE projects (
+                    project_id TEXT PRIMARY KEY,
+                    slug TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    profile TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    root_path TEXT NOT NULL UNIQUE,
+                    spec_frozen INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE port_leases (
+                    project_id TEXT NOT NULL,
+                    service_id TEXT NOT NULL,
+                    port INTEGER NOT NULL UNIQUE,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (project_id, service_id)
+                );
+                CREATE TABLE l3_ui_tickets (
+                    ticket_id TEXT PRIMARY KEY,
+                    command_id TEXT NOT NULL,
+                    project_scope TEXT NOT NULL,
+                    params_sha256 TEXT NOT NULL,
+                    issued_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    consumed_at_ms INTEGER
+                );
+                CREATE TABLE l3_pending_requests (
+                    request_id TEXT PRIMARY KEY,
+                    command_id TEXT NOT NULL,
+                    project_dir TEXT,
+                    project_scope TEXT NOT NULL,
+                    params_sha256 TEXT NOT NULL,
+                    request_json TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    expires_at_ms INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending'
+                );
+                CREATE TABLE command_audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_ms INTEGER NOT NULL,
+                    caller_kind TEXT NOT NULL,
+                    caller_id TEXT NOT NULL,
+                    command_id TEXT NOT NULL,
+                    permission_level TEXT NOT NULL,
+                    project_scope TEXT NOT NULL,
+                    ok INTEGER NOT NULL,
+                    error_code TEXT,
+                    detail_summary TEXT NOT NULL
+                );
+                INSERT INTO command_audit_logs (
+                    timestamp_ms, caller_kind, caller_id, command_id, permission_level,
+                    project_scope, ok, error_code, detail_summary
+                ) VALUES (1700000000000, 'human_ui', 'desktop-ui', 'spec.freeze', 'l3_human_only', 'proj_v2', 1, NULL, 'legacy row');
+                PRAGMA user_version = 2;
+                ",
+            )
+            .unwrap();
+        }
+
+        let idx = LocalIndex::open(&db_path).unwrap();
+        assert_eq!(idx.schema_version().unwrap(), 3);
+        let logs = idx.list_audit_logs(Some("proj_v2"), 10).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].duration_ms, 0);
+        assert_eq!(logs[0].detail_summary, "legacy row");
+
+        idx.record_audit_log(
+            "human_ui",
+            "desktop-ui",
+            "board.complete",
+            "l3_human_only",
+            "proj_v2",
+            true,
+            None,
+            "new row",
+            77,
+        )
+        .unwrap();
+        let logs2 = idx.list_audit_logs(Some("proj_v2"), 10).unwrap();
+        assert_eq!(logs2.len(), 2);
+        assert_eq!(logs2[0].duration_ms, 77);
     }
 }

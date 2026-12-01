@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { History, PackageCheck, Rocket, ShieldAlert, ShieldCheck, Wifi } from "lucide-react";
 import { useI18n } from "../i18n";
 import {
   dispatch,
+  type DeployHistoryRecordDto,
+  type DeployHistoryReportDto,
   type DeployTriggerReportDto,
   type MirrorRaceDto,
   type PreflightReportDto,
@@ -17,21 +19,12 @@ interface RegistryRefreshReportDto {
   verified_ed25519: boolean;
 }
 
-interface DeployHistoryEntry {
-  target: string;
-  version: string;
-  dryRun: boolean;
-  ok: boolean;
-  timestamp: string;
-  detail: string;
-}
-
 interface Props {
   projectDir: string;
 }
 
 function bumpPatchVersion(raw: string): string {
-  const trimmed = raw.trim();
+  const trimmed = raw.trim().replace(/^v/, "");
   const m = trimmed.match(/^(\d+)\.(\d+)\.(\d+)(.*)$/);
   if (!m) {
     return trimmed ? `${trimmed}-1` : "1.0.1";
@@ -42,10 +35,31 @@ function bumpPatchVersion(raw: string): string {
   return `${major}.${minor}.${patch}${m[4] ?? ""}`;
 }
 
+function isPreflightReport(value: unknown): value is PreflightReportDto {
+  if (!value || typeof value !== "object") return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec.passed === "boolean" &&
+    typeof rec.error_count === "number" &&
+    typeof rec.warning_count === "number" &&
+    Array.isArray(rec.findings)
+  );
+}
+
+function formatHistoryTimestamp(ts: string): string {
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? ts : d.toLocaleString();
+}
+
 export default function DeliveryTab({ projectDir }: Props) {
   const { t } = useI18n();
+  const activeProjectRef = useRef(projectDir);
+  const historySeqRef = useRef(0);
+
   const [preflight, setPreflight] = useState<PreflightReportDto | null>(null);
   const [version, setVersion] = useState("1.0.0");
+  const [existingVersions, setExistingVersions] = useState<string[]>([]);
+  const [suggestedNextVersion, setSuggestedNextVersion] = useState("1.0.0");
   const [lastExportedVersion, setLastExportedVersion] = useState<string | null>(null);
   const [bundleOutput, setBundleOutput] = useState<string | null>(null);
   const [mirrorResult, setMirrorResult] = useState<MirrorRaceDto | null>(null);
@@ -60,46 +74,98 @@ export default function DeliveryTab({ projectDir }: Props) {
   const [deployDryRun, setDeployDryRun] = useState(true);
   const [deployResult, setDeployResult] = useState<DeployTriggerReportDto | null>(null);
   const [deployError, setDeployError] = useState<string | null>(null);
-  const [deployHistory, setDeployHistory] = useState<DeployHistoryEntry[]>([]);
+  const [deployHistory, setDeployHistory] = useState<DeployHistoryRecordDto[]>([]);
   const [confirmDeployOpen, setConfirmDeployOpen] = useState(false);
   const [deployBusy, setDeployBusy] = useState(false);
   const [confirmExportOpen, setConfirmExportOpen] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
 
+  const loadDeployHistory = async (targetDir: string, syncSuggestedVersion = false) => {
+    const seq = ++historySeqRef.current;
+    if (!targetDir.trim()) {
+      return;
+    }
+    const res = await dispatch(targetDir, { command: "deploy_history_list" });
+    if (seq !== historySeqRef.current || activeProjectRef.current !== targetDir) {
+      return;
+    }
+    if (res.ok && res.data && typeof res.data === "object") {
+      const report = res.data as DeployHistoryReportDto;
+      setDeployHistory(Array.isArray(report.history) ? report.history : []);
+      setExistingVersions(Array.isArray(report.existing_versions) ? report.existing_versions : []);
+      const suggested =
+        typeof report.suggested_next_version === "string" &&
+        report.suggested_next_version.trim().length > 0
+          ? report.suggested_next_version.trim()
+          : "1.0.0";
+      setSuggestedNextVersion(suggested);
+      if (syncSuggestedVersion) {
+        setVersion(suggested);
+      }
+    }
+  };
+
   useEffect(() => {
+    activeProjectRef.current = projectDir;
+    historySeqRef.current += 1;
     setPreflight(null);
     setBundleOutput(null);
     setLastExportedVersion(null);
     setDeployResult(null);
     setDeployError(null);
     setDeployHistory([]);
+    setExistingVersions([]);
+    setSuggestedNextVersion("1.0.0");
+    setVersion("1.0.0");
+    if (projectDir.trim()) {
+      void loadDeployHistory(projectDir, true);
+    }
   }, [projectDir]);
 
   const handlePreflight = async () => {
-    const res = await dispatch(projectDir, { command: "release_preflight" });
+    const targetDir = projectDir;
+    const res = await dispatch(targetDir, { command: "release_preflight" });
+    if (activeProjectRef.current !== targetDir) return;
     if (res.ok && res.data) {
       setPreflight(res.data as PreflightReportDto);
     }
   };
 
   const handlePrepareBundle = async () => {
-    const res = await dispatch(projectDir, { command: "release_prepare", params: { version } });
+    const targetDir = projectDir;
+    const res = await dispatch(targetDir, { command: "release_prepare", params: { version } });
+    if (activeProjectRef.current !== targetDir) return;
+    if (res.ok && res.data && typeof res.data === "object") {
+      const payload = res.data as Record<string, unknown>;
+      if (isPreflightReport(payload.preflight)) {
+        setPreflight(payload.preflight);
+      }
+    }
     setBundleOutput(
       res.ok
         ? JSON.stringify(res.data, null, 2)
         : `打包被门禁拦截：${res.error?.message ?? "未知错误"}`
     );
+    if (res.ok) {
+      await loadDeployHistory(targetDir, false);
+    }
   };
 
   const executeExportBundle = async () => {
+    const targetDir = projectDir;
+    const targetVer = version.trim();
     setExportBusy(true);
     try {
-      const res = await dispatch(projectDir, {
+      const res = await dispatch(targetDir, {
         command: "release_export",
-        params: { version },
+        params: { version: targetVer },
       });
+      if (activeProjectRef.current !== targetDir) return;
       if (res.ok && res.data && typeof res.data === "object") {
         const payload = res.data as Record<string, unknown>;
+        if (isPreflightReport(payload.preflight)) {
+          setPreflight(payload.preflight);
+        }
         const archivePath =
           (typeof payload.archive_path === "string" && payload.archive_path) ||
           (typeof payload.output_path === "string" && payload.output_path) ||
@@ -121,10 +187,12 @@ export default function DeliveryTab({ projectDir }: Props) {
         setBundleOutput(
           headerLines.length > 0 ? `${headerLines.join("\n")}\n\n${jsonBody}` : jsonBody
         );
-        setLastExportedVersion(version.trim());
+        setLastExportedVersion(targetVer.replace(/^v/, ""));
+        await loadDeployHistory(targetDir, true);
       } else if (res.ok) {
         setBundleOutput(JSON.stringify(res.data, null, 2));
-        setLastExportedVersion(version.trim());
+        setLastExportedVersion(targetVer.replace(/^v/, ""));
+        await loadDeployHistory(targetDir, true);
       } else {
         setBundleOutput(`导出 .tar.gz 失败：${res.error?.message ?? "未知错误"}`);
       }
@@ -166,7 +234,7 @@ export default function DeliveryTab({ projectDir }: Props) {
         setRegistryResult(res.data as RegistryRefreshReportDto);
       } else {
         setRegistryResult(null);
-        setRegistryError(res.error?.message ?? "Track-B registry refresh failed");
+        setRegistryError(res.error?.message ?? "签名清单热更新失败");
       }
     } finally {
       setRegistryBusy(false);
@@ -174,10 +242,11 @@ export default function DeliveryTab({ projectDir }: Props) {
   };
 
   const executeDeployTrigger = async () => {
+    const targetDir = projectDir;
     setDeployBusy(true);
     setDeployError(null);
     try {
-      const res = await dispatch(projectDir, {
+      const res = await dispatch(targetDir, {
         command: "release_trigger",
         params: {
           target: deployTarget,
@@ -187,41 +256,16 @@ export default function DeliveryTab({ projectDir }: Props) {
           dry_run: deployDryRun,
         },
       });
-      const timestamp = new Date().toLocaleTimeString();
+      if (activeProjectRef.current !== targetDir) return;
       if (res.ok && res.data) {
         const report = res.data as DeployTriggerReportDto;
         setDeployResult(report);
-        setDeployHistory((prev) => [
-          {
-            target: report.target,
-            version: report.version,
-            dryRun: report.dry_run,
-            ok: report.dry_run || report.triggered,
-            timestamp,
-            detail: report.dry_run
-              ? "Dry-Run 命令预览成功"
-              : report.triggered
-                ? `已触发 (HTTP/Exit: ${report.http_status ?? "OK"})`
-                : `触发未完成 (${report.http_status ?? "ERR"})`,
-          },
-          ...prev.slice(0, 9),
-        ]);
       } else {
         const errMsg = res.error?.message ?? "触发外部部署失败";
         setDeployResult(null);
         setDeployError(errMsg);
-        setDeployHistory((prev) => [
-          {
-            target: deployTarget,
-            version,
-            dryRun: deployDryRun,
-            ok: false,
-            timestamp,
-            detail: errMsg,
-          },
-          ...prev.slice(0, 9),
-        ]);
       }
+      await loadDeployHistory(targetDir, false);
     } finally {
       setDeployBusy(false);
       setConfirmDeployOpen(false);
@@ -236,8 +280,15 @@ export default function DeliveryTab({ projectDir }: Props) {
     }
   };
 
+  const normalizedTypedVersion = version.trim().replace(/^v/, "");
+  const isExistingVersion =
+    normalizedTypedVersion.length > 0 && existingVersions.includes(normalizedTypedVersion);
   const isSameAsLastExported =
-    lastExportedVersion !== null && lastExportedVersion === version.trim();
+    lastExportedVersion !== null && lastExportedVersion === normalizedTypedVersion;
+  const nextVersionTarget =
+    suggestedNextVersion && suggestedNextVersion !== normalizedTypedVersion
+      ? suggestedNextVersion
+      : bumpPatchVersion(version);
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -246,7 +297,7 @@ export default function DeliveryTab({ projectDir }: Props) {
         <div>
           <div className="flex items-center gap-2">
             <PackageCheck className="h-5 w-5 text-emerald-600" />
-            <h2 className="text-base font-semibold">标准交付打包与 5 项安全门禁 (`delivery`)</h2>
+            <h2 className="text-base font-semibold">标准交付打包与 5 项安全门禁</h2>
           </div>
           <p className="mt-0.5 text-xs text-slate-500">
             发版前自动检查密钥泄露、敏感文件与未修问题，通过后即可生成并导出标准部署归档。
@@ -277,37 +328,80 @@ export default function DeliveryTab({ projectDir }: Props) {
             disabled={exportBusy}
             className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            导出交付包 .tar.gz (L3)
+            导出交付包 .tar.gz（需人工确认）
           </button>
         </div>
 
-        {isSameAsLastExported && (
+        {(isExistingVersion || isSameAsLastExported) && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900">
             <span>
-              提示：当前版本 <code>v{version}</code> 刚已导出，如需再次发布建议递增版本号以免覆盖历史包。
+              {isExistingVersion ? (
+                <>
+                  提示：版本 <code>v{normalizedTypedVersion}</code> 已存在历史交付包，重新打包会自动把旧包备份至{" "}
+                  <code>.wpmmcc-dev/artifacts/release-backups/</code>。建议递增为新版本号。
+                </>
+              ) : (
+                <>
+                  提示：当前版本 <code>v{normalizedTypedVersion}</code> 刚已导出，如需再次发布建议递增版本号以免覆盖历史包。
+                </>
+              )}
             </span>
             <button
               type="button"
-              onClick={() => setVersion(bumpPatchVersion(version))}
+              onClick={() => setVersion(nextVersionTarget)}
               className="rounded border border-amber-300 bg-white px-2 py-0.5 font-mono text-[11px] font-medium text-amber-900 hover:bg-amber-100"
             >
-              版本号 +1 ({bumpPatchVersion(version)})
+              使用建议版本 ({nextVersionTarget})
             </button>
           </div>
         )}
 
         {preflight && (
-          <div className="space-y-2 rounded-xl bg-slate-50 p-3 text-xs">
-            <div className="flex items-center gap-1.5 font-semibold">
-              <ShieldAlert className="h-4 w-4 text-amber-600" />
+          <div
+            data-testid="delivery-preflight-summary"
+            className={`space-y-2 rounded-xl border p-3 text-xs ${
+              !preflight.passed
+                ? "border-rose-200 bg-rose-50/70"
+                : preflight.warning_count > 0
+                  ? "border-amber-200 bg-amber-50/70"
+                  : "border-emerald-200 bg-emerald-50/50"
+            }`}
+          >
+            <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+              <ShieldAlert
+                className={`h-4 w-4 ${
+                  !preflight.passed
+                    ? "text-rose-600"
+                    : preflight.warning_count > 0
+                      ? "text-amber-600"
+                      : "text-emerald-600"
+                }`}
+              />
               {preflight.passed ? "安全门禁通过" : `拦截：${preflight.error_count} 个高危项`}
               （告警 {preflight.warning_count}）
             </div>
-            {preflight.findings.map((f, idx) => (
-              <div key={idx} className="rounded bg-white p-2 text-[11px] text-slate-700">
-                [{f.severity}] {f.rule} · <code>{f.file}</code>: {f.message}
-              </div>
-            ))}
+            {preflight.findings.map((f, idx) => {
+              const isErr = f.severity.toLowerCase() === "error";
+              return (
+                <div
+                  key={idx}
+                  className={`rounded-lg border p-2 text-[11px] ${
+                    isErr
+                      ? "border-rose-200 bg-white text-rose-900"
+                      : "border-amber-200 bg-white text-amber-950"
+                  }`}
+                >
+                  <span
+                    className={`mr-1.5 inline-block rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                      isErr ? "bg-rose-100 text-rose-800" : "bg-amber-100 text-amber-900"
+                    }`}
+                  >
+                    {f.rule}
+                  </span>
+                  <code className="text-slate-600">{f.file}</code>: {f.message}
+                </div>
+              );
+            })}
           </div>
         )}
 
@@ -327,7 +421,7 @@ export default function DeliveryTab({ projectDir }: Props) {
           <div>
             <div className="flex items-center gap-2">
               <Wifi className="h-5 w-5 text-slate-800" />
-              <h2 className="text-base font-semibold">2 秒并发镜像测速 (`runtime-mgr`)</h2>
+              <h2 className="text-base font-semibold">2 秒并发镜像测速</h2>
             </div>
             <p className="mt-0.5 text-xs text-slate-500">
               安装工具或依赖较慢时，一键测试国内外软件源延迟，自动择优加速下载。
@@ -444,11 +538,11 @@ export default function DeliveryTab({ projectDir }: Props) {
             <div className="flex items-center gap-2">
               <Rocket className="h-5 w-5 text-indigo-600" />
               <h2 className="text-base font-semibold">
-                外部运维平台与纯 Rust SSH 发布触发器（L3 人工确认）
+                外部运维平台与纯 Rust SSH 发布触发器（需人工确认）
               </h2>
             </div>
             <p className="mt-0.5 text-xs text-slate-500">
-              将已通过安全体检的版本发布到 1Panel / Coolify / Dokploy 或远程主机；默认开启 Dry-Run 仅预览命令，安全无副作用。
+              将已通过安全体检的版本发布到 1Panel / Coolify / Dokploy 或远程主机；默认只预览命令，不实际部署，安全无副作用。
             </p>
           </div>
           <label className="flex items-center gap-1.5 text-xs text-slate-600">
@@ -458,7 +552,7 @@ export default function DeliveryTab({ projectDir }: Props) {
               onChange={(e) => setDeployDryRun(e.target.checked)}
               className="rounded border-slate-300"
             />
-            Dry-Run 仅预览命令
+            只预览命令，不实际部署
           </label>
         </div>
 
@@ -517,7 +611,7 @@ export default function DeliveryTab({ projectDir }: Props) {
             <div className="font-medium text-slate-800">
               目标：{deployResult.target} · v{deployResult.version} ·{" "}
               {deployResult.dry_run
-                ? "Dry-Run 预演"
+                ? "仅预览命令（未实际部署）"
                 : deployResult.triggered
                   ? `已触发 (HTTP/Exit: ${deployResult.http_status ?? "OK"})`
                   : `未完成 (${deployResult.http_status ?? "错误"})`}
@@ -532,23 +626,41 @@ export default function DeliveryTab({ projectDir }: Props) {
         )}
 
         {deployHistory.length > 0 && (
-          <div className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs">
+          <div
+            data-testid="delivery-deploy-history"
+            className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs"
+          >
             <div className="flex items-center gap-1.5 font-semibold text-slate-700">
               <History className="h-3.5 w-3.5 text-slate-500" />
-              <span>本次会话发布记录 ({deployHistory.length})</span>
+              <span>持久化发布历史记录 ({deployHistory.length})</span>
             </div>
-            <div className="space-y-1">
+            <div className="max-h-56 space-y-1 overflow-auto">
               {deployHistory.map((item, idx) => (
                 <div
-                  key={`${item.timestamp}-${idx}`}
+                  key={`${item.timestamp}-${item.target}-${item.version}-${idx}`}
                   className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-1.5 text-[11px]"
                 >
-                  <span className="font-mono text-slate-700">
-                    {item.timestamp} · {item.target} · v{item.version}
-                    {item.dryRun ? " (Dry-Run)" : ""}
-                  </span>
-                  <span className={item.ok ? "text-emerald-700" : "text-rose-700"}>
-                    {item.detail}
+                  <div className="min-w-0 flex-1">
+                    <span className="font-mono text-slate-700">
+                      {formatHistoryTimestamp(item.timestamp)} · {item.target} · v{item.version}
+                      {item.endpoint ? ` · ${item.endpoint}` : ""}
+                    </span>
+                    {item.response_excerpt && (
+                      <div className="truncate text-[10px] text-slate-500">
+                        {item.response_excerpt}
+                      </div>
+                    )}
+                  </div>
+                  <span
+                    className={
+                      item.triggered ? "font-medium text-emerald-700" : "text-slate-600"
+                    }
+                  >
+                    {item.triggered
+                      ? `已触发 (${item.http_status ?? "OK"})`
+                      : item.http_status != null
+                        ? `未完成 (${item.http_status})`
+                        : "仅预览 / 未触发"}
                   </span>
                 </div>
               ))}
@@ -559,8 +671,8 @@ export default function DeliveryTab({ projectDir }: Props) {
 
       <ConfirmL3Modal
         open={confirmExportOpen}
-        title="确认导出交付包 .tar.gz (L3)"
-        description="本次操作属于 L3 人工授权导出，将打包当前版本交付包为 .tar.gz 归档并输出归档路径与 SHA256 校验值。"
+        title="确认导出交付包 .tar.gz"
+        description="本次操作需人工确认，将打包当前版本交付包为 .tar.gz 归档并输出归档路径与 SHA256 校验值。"
         targetSummary={`release_export · v${version} (${projectDir.trim() || "当前项目目录"})`}
         busy={exportBusy}
         onCancel={() => setConfirmExportOpen(false)}
@@ -569,8 +681,8 @@ export default function DeliveryTab({ projectDir }: Props) {
 
       <ConfirmL3Modal
         open={confirmDeployOpen}
-        title="确认真实触发外部生产部署 (L3)"
-        description="您已关闭 Dry-Run，本次操作将真实向外部运维平台或远程主机发起发布部署请求，请确认版本号与目标地址无误。"
+        title="确认真实触发外部生产部署"
+        description="您已取消「只预览命令」，本次操作将真实向外部运维平台或远程主机发起发布部署请求，请确认版本号与目标地址无误。"
         targetSummary={`${deployTarget} v${version} -> ${deployEndpoint.trim() || "(未填写终点)"}`}
         danger
         busy={deployBusy}

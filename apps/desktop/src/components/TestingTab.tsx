@@ -106,6 +106,8 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
   const [targets, setTargets] = useState<RunTargetDef_Serialize[]>([]);
   const [selectedTarget, setSelectedTarget] = useState<string>("");
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
+  const [lastExecutedTarget, setLastExecutedTarget] = useState<string | null>(null);
+  const [lastExecutedInputs, setLastExecutedInputs] = useState<Record<string, string>>({});
   const [runResult, setRunResult] = useState<RunExecutionDto | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
   const [runningTarget, setRunningTarget] = useState(false);
@@ -159,6 +161,8 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
     setRunError(null);
     setIssueNotice(null);
     setParamValues({});
+    setLastExecutedTarget(null);
+    setLastExecutedInputs({});
     setSelectedTarget("");
     setIssueProblemDesc("");
     setIssueExpected("");
@@ -236,6 +240,19 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
 
   const activeTarget = targets.find((tg) => tg.id === selectedTarget);
 
+  const buildCurrentMergedInputs = (): Record<string, string> => {
+    const mergedInputs: Record<string, string> = {};
+    if (activeTarget?.inputs) {
+      for (const inp of activeTarget.inputs) {
+        mergedInputs[inp.name] = paramValues[inp.name] ?? inp.default ?? "";
+      }
+    }
+    for (const [k, v] of Object.entries(paramValues)) {
+      mergedInputs[k] = v;
+    }
+    return mergedInputs;
+  };
+
   const handleExecuteTarget = async () => {
     if (!selectedTarget) return;
     const targetDir = projectDir;
@@ -243,22 +260,16 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
     setRunError(null);
     setRunResult(null);
     try {
-      const mergedInputs: Record<string, string> = {};
-      if (activeTarget?.inputs) {
-        for (const inp of activeTarget.inputs) {
-          mergedInputs[inp.name] = paramValues[inp.name] ?? inp.default ?? "";
-        }
-      }
-      for (const [k, v] of Object.entries(paramValues)) {
-        mergedInputs[k] = v;
-      }
+      const mergedInputs = buildCurrentMergedInputs();
+      setLastExecutedTarget(selectedTarget);
+      setLastExecutedInputs({ ...mergedInputs });
       const res = await dispatch(targetDir, {
         command: "test_run",
         params: { target_id: selectedTarget, inputs: mergedInputs },
       });
       if (activeProjectRef.current !== targetDir) return;
       if (!res.ok) {
-        const msg = res.error?.message ?? "测试运行失败，请检查项目环境或 run.json 配置。";
+        const msg = res.error?.message ?? "测试运行失败，请检查项目环境或测试配置。";
         const hint = res.error?.hint ? `（建议：${res.error.hint}）` : "";
         setRunError(`${msg}${hint}`);
       } else if (res.data) {
@@ -270,7 +281,7 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
           );
         }
       } else {
-        setRunError("测试命令未返回执行结果，请检查项目目录与 run.json 配置。");
+        setRunError("测试命令未返回执行结果，请检查项目目录与测试配置。");
       }
     } finally {
       setRunningTarget(false);
@@ -311,12 +322,21 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
       ? problemText.slice(0, 80)
       : `测试运行发现异常 (${activeServiceTab})`;
 
+    const effectiveTargetId = runResult?.target_id ?? (selectedTarget || null);
+    const effectiveTargetInputs =
+      effectiveTargetId && lastExecutedTarget === effectiveTargetId
+        ? { ...lastExecutedInputs }
+        : effectiveTargetId
+          ? buildCurrentMergedInputs()
+          : {};
+
     const res = await dispatch(projectDir, {
       command: "issue_create",
       params: {
         title,
         description,
-        target_id: runResult?.target_id ?? (selectedTarget || null),
+        target_id: effectiveTargetId,
+        target_inputs: effectiveTargetInputs,
         page_url: currentUpstream.trim() || null,
         expected_behavior: expectedText || null,
         repro_steps: reproText || null,
@@ -585,7 +605,7 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
 
         {envServices.length === 0 ? (
           <p className="text-xs text-slate-500">
-            请先在顶部选择包含 `workspace.toml` 的项目目录，即可一键预装依赖、启停服务并实时查看日志。
+            请先在顶部选择已初始化的项目目录，即可一键预装依赖、启停服务并实时查看日志。
           </p>
         ) : (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -805,13 +825,13 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
       {/* Declarative run.json Runner */}
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div>
-          <h2 className="text-base font-semibold">脚本与 AI 表单测试台 (`run.json`)</h2>
+          <h2 className="text-base font-semibold">脚本与 AI 参数测试台</h2>
           <p className="mt-0.5 text-xs text-slate-500">
             无需记命令行参数，选好测试项一键在隔离环境运行；若运行报错可直接一键转给 AI 修复。
           </p>
         </div>
         {targets.length === 0 ? (
-          <p className="text-xs text-slate-500">当前项目尚未配置 `run.json` 测试目标。</p>
+          <p className="text-xs text-slate-500">当前项目尚未配置测试任务。</p>
         ) : (
           <div className="space-y-3 text-xs">
             <select
@@ -905,7 +925,7 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
           <div className="flex items-center gap-2">
             <Cpu className="h-5 w-5 text-slate-800" />
             <h2 className="text-base font-semibold">
-              硬件串口监视器与 App / 固件环境探测 (`app_hw`)
+              硬件串口监视器与桌面/固件环境探测
             </h2>
           </div>
           <button

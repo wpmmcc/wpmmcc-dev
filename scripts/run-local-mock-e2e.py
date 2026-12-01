@@ -940,6 +940,13 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
     h.assert_true(rc == 0 and env["ok"], f"free builtin wp failed: {env}")
     h.assert_true((free_wp_dir / "deploy/docker-compose.yml").is_file(), "missing wp docker-compose.yml")
     h.assert_true((free_wp_dir / ".template-lock.json").is_file(), "missing .template-lock.json")
+    wp_wt = free_wp_dir / "workspace.toml"
+    if wp_wt.is_file() and not (shutil.which("uv") or shutil.which("mise")):
+        host_py_mm = f"{sys.version_info.major}.{sys.version_info.minor}"
+        wp_wt.write_text(
+            wp_wt.read_text(encoding="utf-8").replace('python = "3.12"', f'python = "{host_py_mm}"'),
+            encoding="utf-8",
+        )
     rc, env = h.run_cli(
         ["test", "run", "--target", "cms_check"], profile="mock-free", project_dir=free_wp_dir
     )

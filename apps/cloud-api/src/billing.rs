@@ -1234,15 +1234,17 @@ pub(crate) fn record_partial_or_full_refund(
         return Ok("duplicate_partial_refund");
     }
 
-    // R-11: Recompute itemized refunds vs cumulative charge snapshots separately so mixed
+    // R-11 + N-40: Recompute itemized refunds vs cumulative charge snapshots separately so mixed
     // `charge.refunded` + `refund.updated` events (including legacy pre-upgrade `stripe_evt:*`
-    // and `stripe_ch:*` cumulative keys) NEVER double-count the same refund.
+    // and `stripe_ch:*` cumulative keys) NEVER double-count the same refund, and `failed_re:*`
+    // failure tombstones NEVER interfere with refund totals.
     let (itemized_sum, cumulative_floor): (i64, i64) = tx.query_row(
         "SELECT
-             COALESCE(SUM(CASE WHEN refund_key NOT LIKE 'stripe_cum:%' AND refund_key NOT LIKE 'stripe_evt:%' AND refund_key NOT LIKE 'stripe_ch:%' THEN amount_cents ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN refund_key NOT LIKE 'stripe_cum:%' AND refund_key NOT LIKE 'stripe_evt:%' AND refund_key NOT LIKE 'stripe_ch:%' AND refund_key NOT LIKE 'failed_re:%' THEN amount_cents ELSE 0 END), 0),
              COALESCE(MAX(CASE WHEN refund_key LIKE 'stripe_cum:%' OR refund_key LIKE 'stripe_evt:%' OR refund_key LIKE 'stripe_ch:%' THEN amount_cents ELSE 0 END), 0)
          FROM billing_refund_events
-         WHERE order_id = ?1",
+         WHERE order_id = ?1
+           AND refund_key NOT LIKE 'failed_re:%'",
         params![order_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -1512,7 +1514,9 @@ pub(crate) fn apply_order_refund_with_channel(
     Ok(true)
 }
 
-/// S3: Revert an order stuck in `refund_pending` back to `paid` when upstream async refund fails/cancels.
+/// S3 + N-40 + N-41: Revert an order stuck in `refund_pending` back to `paid` when upstream async refund
+/// fails/cancels, recording a durable `failed_re:<id>` tombstone and enforcing strict `refund_provider_id`
+/// matching so stale failure webhooks can NEVER revert or overwrite a newer refund attempt.
 pub(crate) fn revert_failed_refund_pending(
     tx: &rusqlite::Transaction<'_>,
     order_id: &str,
@@ -1526,13 +1530,35 @@ pub(crate) fn revert_failed_refund_pending(
         clean_status
     };
     let clean_prov_id = refund_provider_id.map(str::trim).filter(|s| !s.is_empty());
+
+    // N-40 / N-41: Always record a durable failure tombstone (`amount_cents = 0`) when provider refund ID is present.
+    let tombstone_newly_inserted = if let Some(re_id) = clean_prov_id {
+        let tombstone_key = format!("failed_re:{re_id}");
+        let now_str = Utc::now().to_rfc3339();
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO billing_refund_events (refund_key, order_id, amount_cents, created_at)
+             SELECT ?1, order_id, 0, ?3 FROM billing_orders WHERE order_id = ?2",
+            params![tombstone_key, order_id, now_str],
+        )?;
+        inserted > 0
+    } else {
+        true
+    };
+    let allow_null_provider_match: i64 = if tombstone_newly_inserted { 1 } else { 0 };
+
     let updated = tx.execute(
         "UPDATE billing_orders
          SET status = 'paid',
              refund_channel_status = ?2,
-             refund_provider_id = COALESCE(?3, refund_provider_id)
-         WHERE order_id = ?1 AND status = 'refund_pending'",
-        params![order_id, status_val, clean_prov_id],
+             refund_provider_id = COALESCE(refund_provider_id, ?3)
+         WHERE order_id = ?1
+           AND status = 'refund_pending'
+           AND (
+               ?3 IS NULL
+               OR refund_provider_id = ?3
+               OR (refund_provider_id IS NULL AND ?4 = 1)
+           )",
+        params![order_id, status_val, clean_prov_id, allow_null_provider_match],
     )?;
     Ok(updated > 0)
 }

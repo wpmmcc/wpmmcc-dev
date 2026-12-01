@@ -183,7 +183,7 @@ pub fn redact_secrets(input: &str) -> String {
             ),
             (
                 Regex::new(
-                    r#"(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|PASS|SECRET|API_KEY|TOKEN|PRIVATE_KEY)[A-Z0-9_]*|DATABASE_URL|REDIS_URL)[ \t]*=[ \t]*[^\s,;'"]+"#,
+                    r#"(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|PASS|SECRET|API_KEY|TOKEN|PRIVATE_KEY)[A-Z0-9_]*|DATABASE_URL|REDIS_URL)[ \t]*=[ \t]*(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;'"]+)"#,
                 )
                 .unwrap(),
                 "$1=***REDACTED***",
@@ -1670,24 +1670,46 @@ pub(crate) async fn run_shell_in_service_with_timeout(
         cmd.env(k, v);
     }
 
+    let deadline = tokio::time::Instant::now() + timeout_dur;
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let out_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
+    let out_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let err_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let out_buf_reader = Arc::clone(&out_buf);
+    let err_buf_reader = Arc::clone(&err_buf);
+
+    let mut out_task = tokio::spawn(async move {
         if let Some(mut s) = stdout_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut s, &mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = out_buf_reader.lock() {
+                            guard.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
         }
-        buf
     });
-    let err_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
+    let mut err_task = tokio::spawn(async move {
         if let Some(mut s) = stderr_pipe {
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut s, &mut buf).await;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut s, &mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = err_buf_reader.lock() {
+                            guard.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
         }
-        buf
     });
 
     let status = match tokio::time::timeout(timeout_dur, child.wait()).await {
@@ -1707,8 +1729,37 @@ pub(crate) async fn run_shell_in_service_with_timeout(
         }
     };
 
-    let stdout_bytes = out_task.await.unwrap_or_default();
-    let stderr_bytes = err_task.await.unwrap_or_default();
+    let drain_out_budget = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(Duration::from_millis(1500));
+    let mut pipe_hung = false;
+    if tokio::time::timeout(drain_out_budget, &mut out_task)
+        .await
+        .is_err()
+    {
+        pipe_hung = true;
+        out_task.abort();
+    }
+    let drain_err_budget = if pipe_hung {
+        Duration::from_millis(50)
+    } else {
+        deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_millis(1500))
+    };
+    if tokio::time::timeout(drain_err_budget, &mut err_task)
+        .await
+        .is_err()
+    {
+        pipe_hung = true;
+        err_task.abort();
+    }
+    if pipe_hung && let Some(pid) = child_pid {
+        process_mgr::kill_process_group_force(pid).await;
+    }
+
+    let stdout_bytes = out_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let stderr_bytes = err_buf.lock().map(|g| g.clone()).unwrap_or_default();
     let stdout_raw = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr_raw = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
@@ -2139,6 +2190,7 @@ prepare_cmd = "echo deps-installed"
             started_at: chrono::Utc::now().to_rfc3339(),
             log_path: String::new(),
             command_fingerprint: None,
+            os_start_marker: None,
         };
         fs::write(
             pids_dir.join("theme-dev.json"),
@@ -2161,6 +2213,7 @@ prepare_cmd = "echo deps-installed"
             started_at: chrono::Utc::now().to_rfc3339(),
             log_path: String::new(),
             command_fingerprint: None,
+            os_start_marker: None,
         };
         fs::write(
             pids_dir.join("other.json"),
@@ -3028,6 +3081,94 @@ echo "compose-ok"
             assert!(
                 !is_pid_alive(gpid),
                 "grandchild process {gpid} MUST be killed when shell times out"
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn n04_redact_secrets_scrubs_quoted_and_unquoted_assignments_and_preserves_empty_placeholders() {
+        let input = concat!(
+            "password=\"secret\" ",
+            "WP_DB_PASS='secret' ",
+            "API_TOKEN=\"secret with spaces\" ",
+            "DB_PASS=unquoted\n",
+            "WP_DB_PASS=\n",
+            "# comment\n",
+            "API_KEY=\n"
+        );
+        let redacted = redact_secrets(input);
+        assert!(!redacted.contains("\"secret\""));
+        assert!(!redacted.contains("'secret'"));
+        assert!(!redacted.contains("secret with spaces"));
+        assert!(!redacted.contains("unquoted"));
+        assert!(redacted.contains("password=***REDACTED***"), "redacted={redacted}");
+        assert!(redacted.contains("WP_DB_PASS=***REDACTED***"), "redacted={redacted}");
+        assert!(redacted.contains("API_TOKEN=***REDACTED***"), "redacted={redacted}");
+        assert!(redacted.contains("DB_PASS=***REDACTED***"), "redacted={redacted}");
+        // Empty .env.prod.example placeholders MUST stay untouched!
+        assert!(
+            redacted.contains("\nWP_DB_PASS=\n# comment\nAPI_KEY=\n"),
+            "empty placeholders must remain untouched: {redacted}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn n15_run_shell_reaps_background_grandchild_keeping_pipe_open() {
+        let dir = temp_dir("n15-bg-pipe");
+        let gpid_file = dir.join("bg.pid");
+        let ctx = EnvContext {
+            project_id: "proj_bg".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: BTreeMap::new(),
+        };
+        let spec = ServiceSpec {
+            id: "worker".into(),
+            label: "Worker".into(),
+            provider: "mise".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: None,
+            models: vec![],
+            optional: false,
+            port: None,
+            runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
+        };
+
+        let cmd = format!(
+            "echo before-bg; sleep 30 & echo $! > '{}'; exit 0",
+            gpid_file.display()
+        );
+        let started = std::time::Instant::now();
+        let res = run_shell_in_service_with_timeout(&ctx, &spec, &cmd, Duration::from_secs(6))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            res.stdout.excerpt.contains("before-bg"),
+            "partial stdout before pipe hang should be preserved: {}",
+            res.stdout.excerpt
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "background grandchild holding pipe open must not stall exec: took {elapsed:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        if let Ok(pid_str) = fs::read_to_string(&gpid_file)
+            && let Ok(gpid) = pid_str.trim().parse::<u32>()
+        {
+            assert!(
+                !is_pid_alive(gpid),
+                "background grandchild {gpid} MUST be killed when pipe drain times out"
             );
         }
 

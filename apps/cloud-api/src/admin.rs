@@ -876,28 +876,223 @@ fn refunded_terminal_response(order: &OrderRecord) -> Response {
         .into_response()
 }
 
-/// S-03: Guarded failure recorder that NEVER overwrites an already-`refunded` terminal order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeginRefundAttemptOutcome {
+    Proceed { refund_request_id: String },
+    AlreadyRefunded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkRefundPendingOutcome {
+    Pending,
+    EarlyFailedTombstone,
+    AlreadyTerminal,
+}
+
+/// N-42 + ISS-13: Resolve attempt-scoped refund idempotency key (`refund_request_id`).
+/// - In-flight `refund_pending` (`refund_channel_status = 'pending'`) reuses its existing key.
+/// - On a `paid` order:
+///   * If a prior refund attempt created/cached an upstream refund outcome (`existing_provider_id`
+///     is present, or channel status is terminal `'canceled'`/`'abnormal'`/`'closed'`), rotate
+///     to a fresh `ref_{order_id}_{rand8}` key so Stripe/Alipay/WeChat creates a new refund
+///     instead of replaying the dead cached response (`N-42`).
+///   * Otherwise (first attempt, OR retry after transient 5xx/network failure where no upstream
+///     refund object was created -> `existing_provider_id` is `None`), reuse the deterministic
+///     key (`clean_req.unwrap_or("ref_{order_id}")`) so retrying an uncertain HTTP failure never
+///     causes a duplicate refund (`ISS-13`).
+pub(crate) fn resolve_admin_refund_request_id_from_fields(
+    order_id: &str,
+    status: &str,
+    existing_req_id: Option<&str>,
+    channel_status: Option<&str>,
+    existing_provider_id: Option<&str>,
+) -> String {
+    let clean_req = existing_req_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_chan = channel_status.map(str::trim).filter(|s| !s.is_empty());
+    let clean_prov = existing_provider_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if status == "refund_pending" && clean_chan == Some("pending") {
+        return clean_req
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("ref_{order_id}"));
+    }
+
+    if status == "paid" {
+        let should_rotate = clean_prov.is_some()
+            || matches!(clean_chan, Some("canceled" | "abnormal" | "closed"));
+        if should_rotate {
+            return format!(
+                "ref_{order_id}_{}",
+                &Uuid::new_v4().simple().to_string()[..8]
+            );
+        }
+        return clean_req
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("ref_{order_id}"));
+    }
+
+    clean_req
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("ref_{order_id}"))
+}
+
+/// N-41: Atomically enter `refund_pending` BEFORE calling upstream refund APIs so any early
+/// async failure/cancel webhook has a consistent target state and stale `refund_provider_id`
+/// from a prior failed attempt is cleared on fresh `'paid' -> 'refund_pending'` transitions.
+async fn begin_admin_refund_attempt(
+    state: &CloudState,
+    order_id: &str,
+    candidate_refund_request_id: &str,
+    reason: &str,
+    actor: &str,
+) -> Result<BeginRefundAttemptOutcome, CloudError> {
+    if let Some(pg) = &state.pg_store {
+        pg.admin_begin_refund_attempt(order_id, candidate_refund_request_id, reason, actor)
+            .await
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        let row = tx
+            .query_row(
+                "SELECT status, refund_request_id, refund_channel_status, refund_provider_id
+                 FROM billing_orders
+                 WHERE order_id = ?1",
+                params![order_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((cur_status, cur_req_id, cur_chan_status, cur_prov_id)) = row else {
+            return Err(CloudError::NotFound("订单不存在".to_string()));
+        };
+
+        if cur_status == "refunded" {
+            tx.commit()?;
+            return Ok(BeginRefundAttemptOutcome::AlreadyRefunded);
+        }
+
+        let clean_cur_req = cur_req_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let clean_cur_chan = cur_chan_status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let clean_cur_prov = cur_prov_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let effective_req_id = if cur_status == "paid" {
+            let should_rotate = clean_cur_prov.is_some()
+                || matches!(clean_cur_chan, Some("canceled" | "abnormal" | "closed"));
+            let req_id = if should_rotate && clean_cur_req == Some(candidate_refund_request_id) {
+                format!(
+                    "ref_{order_id}_{}",
+                    &Uuid::new_v4().simple().to_string()[..8]
+                )
+            } else {
+                candidate_refund_request_id.to_string()
+            };
+            tx.execute(
+                "UPDATE billing_orders
+                 SET status = 'refund_pending',
+                     refund_request_id = ?2,
+                     refund_channel_status = 'pending',
+                     refund_provider_id = NULL
+                 WHERE order_id = ?1 AND status = 'paid'",
+                params![order_id, req_id],
+            )?;
+            req_id
+        } else if cur_status == "refund_pending" {
+            let req_id = if clean_cur_chan == Some("pending") {
+                clean_cur_req
+                    .map(str::to_string)
+                    .unwrap_or_else(|| candidate_refund_request_id.to_string())
+            } else {
+                candidate_refund_request_id.to_string()
+            };
+            tx.execute(
+                "UPDATE billing_orders
+                 SET refund_request_id = ?2,
+                     refund_channel_status = 'pending'
+                 WHERE order_id = ?1 AND status = 'refund_pending'",
+                params![order_id, req_id],
+            )?;
+            req_id
+        } else {
+            return Err(CloudError::BadRequest(
+                "仅已支付或退款中的订单可发起上游渠道退款".to_string(),
+            ));
+        };
+
+        insert_sqlite_audit_log(
+            &tx,
+            actor,
+            "order.refund.attempt",
+            order_id,
+            &serde_json::json!({
+                "refund_request_id": effective_req_id,
+                "previous_status": cur_status,
+                "refund_channel_status": "pending",
+                "reason": reason
+            }),
+        )?;
+        tx.commit()?;
+        Ok(BeginRefundAttemptOutcome::Proceed {
+            refund_request_id: effective_req_id,
+        })
+    }
+}
+
+/// S-03 + N-41: Guarded failure recorder that reverts `refund_pending` -> `paid` (and keeps `paid`
+/// as `paid`) with `refund_channel_status = 'failed'`, while NEVER overwriting an already-`refunded`
+/// terminal order or a newer concurrent refund attempt.
 #[allow(clippy::too_many_arguments)]
 async fn record_admin_refund_failure(
     state: &CloudState,
     order_id: &str,
     refund_request_id: &str,
+    provider_refund_id: Option<&str>,
     error: &str,
     reason: &str,
     actor: &str,
     order_status: &str,
 ) -> Result<bool, CloudError> {
+    let clean_prov = provider_refund_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if let Some(pg) = &state.pg_store {
-        pg.admin_record_refund_failure(order_id, refund_request_id, error, reason, actor)
-            .await
+        pg.admin_record_refund_failure(
+            order_id,
+            refund_request_id,
+            clean_prov,
+            error,
+            reason,
+            actor,
+        )
+        .await
     } else {
         let mut conn = state.db.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
         let changed = tx.execute(
             "UPDATE billing_orders
-             SET refund_request_id = ?2, refund_channel_status = 'failed'
-             WHERE order_id = ?1 AND status != 'refunded'",
-            params![order_id, refund_request_id],
+             SET status = 'paid',
+                 refund_request_id = ?2,
+                 refund_channel_status = 'failed',
+                 refund_provider_id = ?3
+             WHERE order_id = ?1
+               AND (
+                   status = 'paid'
+                   OR (status = 'refund_pending' AND (refund_request_id IS NULL OR refund_request_id = ?2))
+               )",
+            params![order_id, refund_request_id, clean_prov],
         )?;
         if changed > 0 {
             insert_sqlite_audit_log(
@@ -908,7 +1103,7 @@ async fn record_admin_refund_failure(
                 &serde_json::json!({
                     "refund_request_id": refund_request_id,
                     "refund_channel_status": "failed",
-                    "order_status": order_status,
+                    "order_status": if order_status == "refund_pending" { "paid" } else { order_status },
                     "error": error,
                     "reason": reason
                 }),
@@ -919,7 +1114,8 @@ async fn record_admin_refund_failure(
     }
 }
 
-/// R-16: Guarded pending marker that NEVER regresses `refunded` -> `refund_pending`.
+/// R-16 + N-41: Guarded pending marker that checks for an early `failed_re:<id>` failure tombstone
+/// BEFORE keeping/marking `refund_pending`, and NEVER regresses `refunded` -> `refund_pending`.
 async fn mark_admin_refund_pending(
     state: &CloudState,
     order_id: &str,
@@ -927,7 +1123,7 @@ async fn mark_admin_refund_pending(
     provider_refund_id: Option<&str>,
     reason: &str,
     actor: &str,
-) -> Result<bool, CloudError> {
+) -> Result<MarkRefundPendingOutcome, CloudError> {
     if let Some(pg) = &state.pg_store {
         pg.admin_mark_refund_pending(
             order_id,
@@ -938,16 +1134,79 @@ async fn mark_admin_refund_pending(
         )
         .await
     } else {
+        let clean_prov_id = provider_refund_id.map(str::trim).filter(|s| !s.is_empty());
         let mut conn = state.db.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
+
+        // N-41: Check if an early failure/cancel webhook tombstone ALREADY arrived for this provider_refund_id!
+        if let Some(re_id) = clean_prov_id {
+            let tombstone_key = format!("failed_re:{re_id}");
+            let has_tombstone: bool = tx
+                .query_row(
+                    "SELECT 1 FROM billing_refund_events WHERE refund_key = ?1 AND order_id = ?2",
+                    params![tombstone_key, order_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if has_tombstone {
+                let changed = tx.execute(
+                    "UPDATE billing_orders
+                     SET status = 'paid',
+                         refund_request_id = ?2,
+                         refund_channel_status = 'failed',
+                         refund_provider_id = ?3
+                     WHERE order_id = ?1
+                       AND (
+                           status = 'paid'
+                           OR (status = 'refund_pending' AND (refund_request_id IS NULL OR refund_request_id = ?2))
+                       )",
+                    params![order_id, refund_request_id, re_id],
+                )?;
+                if changed > 0 {
+                    insert_sqlite_audit_log(
+                        &tx,
+                        actor,
+                        "order.refund.failed",
+                        order_id,
+                        &serde_json::json!({
+                            "refund_request_id": refund_request_id,
+                            "refund_channel_status": "failed",
+                            "refund_provider_id": re_id,
+                            "early_webhook_tombstone": true,
+                            "reason": reason
+                        }),
+                    )?;
+                    tx.commit()?;
+                    return Ok(MarkRefundPendingOutcome::EarlyFailedTombstone);
+                }
+                let cur_status: Option<String> = tx
+                    .query_row(
+                        "SELECT status FROM billing_orders WHERE order_id = ?1",
+                        params![order_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                tx.commit()?;
+                if cur_status.as_deref() == Some("refunded") {
+                    return Ok(MarkRefundPendingOutcome::AlreadyTerminal);
+                }
+                return Ok(MarkRefundPendingOutcome::EarlyFailedTombstone);
+            }
+        }
+
         let changed = tx.execute(
             "UPDATE billing_orders
              SET status = 'refund_pending',
                  refund_request_id = ?2,
                  refund_channel_status = 'pending',
                  refund_provider_id = COALESCE(?3, refund_provider_id)
-             WHERE order_id = ?1 AND status IN ('paid', 'refund_pending')",
-            params![order_id, refund_request_id, provider_refund_id],
+             WHERE order_id = ?1
+               AND (
+                   status = 'paid'
+                   OR (status = 'refund_pending' AND (refund_request_id IS NULL OR refund_request_id = ?2))
+               )",
+            params![order_id, refund_request_id, clean_prov_id],
         )?;
         if changed > 0 {
             insert_sqlite_audit_log(
@@ -958,13 +1217,17 @@ async fn mark_admin_refund_pending(
                 &serde_json::json!({
                     "refund_request_id": refund_request_id,
                     "refund_channel_status": "pending",
-                    "refund_provider_id": provider_refund_id,
+                    "refund_provider_id": clean_prov_id,
                     "reason": reason
                 }),
             )?;
         }
         tx.commit()?;
-        Ok(changed > 0)
+        Ok(if changed > 0 {
+            MarkRefundPendingOutcome::Pending
+        } else {
+            MarkRefundPendingOutcome::AlreadyTerminal
+        })
     }
 }
 
@@ -990,13 +1253,13 @@ pub async fn refund_order(
         return Ok(refunded_terminal_response(&order));
     }
 
-    let refund_request_id = order
-        .refund_request_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("ref_{order_id}"));
+    let candidate_refund_request_id = resolve_admin_refund_request_id_from_fields(
+        &order_id,
+        &order.status,
+        order.refund_request_id.as_deref(),
+        order.refund_channel_status.as_deref(),
+        order.refund_provider_id.as_deref(),
+    );
 
     // R-12: ONLY `sandbox` orders may use local `sandbox_ledger_only` refunds.
     if order.provider != "sandbox" {
@@ -1008,7 +1271,8 @@ pub async fn refund_order(
             let updated = record_admin_refund_failure(
                 &state,
                 &order_id,
-                &refund_request_id,
+                &candidate_refund_request_id,
+                None,
                 &error,
                 &reason,
                 &actor,
@@ -1021,6 +1285,7 @@ pub async fn refund_order(
             {
                 return Ok(refunded_terminal_response(&cur));
             }
+            let reported_status = if updated { "paid" } else { order.status.as_str() };
             return Ok((
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({
@@ -1028,10 +1293,10 @@ pub async fn refund_order(
                     "code": "BAD_GATEWAY",
                     "error": error,
                     "order_id": order_id,
-                    "status": order.status,
-                    "order_status": order.status,
+                    "status": reported_status,
+                    "order_status": reported_status,
                     "refunded": false,
-                    "refund_request_id": refund_request_id,
+                    "refund_request_id": candidate_refund_request_id,
                     "refund_channel_status": "failed"
                 })),
             )
@@ -1044,6 +1309,25 @@ pub async fn refund_order(
             ));
         }
 
+        // N-41: Atomically mark `refund_pending` BEFORE calling upstream refund API.
+        let refund_request_id = match begin_admin_refund_attempt(
+            &state,
+            &order_id,
+            &candidate_refund_request_id,
+            &reason,
+            &actor,
+        )
+        .await?
+        {
+            BeginRefundAttemptOutcome::AlreadyRefunded => {
+                if let Some(cur) = load_order_state(&state, &order_id).await? {
+                    return Ok(refunded_terminal_response(&cur));
+                }
+                return Ok(refunded_terminal_response(&order));
+            }
+            BeginRefundAttemptOutcome::Proceed { refund_request_id } => refund_request_id,
+        };
+
         match payment_providers::execute_upstream_refund(
             &state,
             &order,
@@ -1052,22 +1336,33 @@ pub async fn refund_order(
         )
         .await
         {
-            UpstreamRefundOutcome::Failed { error } => {
+            UpstreamRefundOutcome::Failed {
+                error,
+                provider_refund_id,
+                terminal_attempt,
+            } => {
                 tracing::warn!(
                     actor = %actor,
                     order_id = %order_id,
                     provider = %order.provider,
                     refund_request_id = %refund_request_id,
+                    terminal_attempt = terminal_attempt,
                     "admin.refund.failed"
                 );
+                let persisted_prov_id = if terminal_attempt {
+                    provider_refund_id.as_deref().or(Some("attempt_failed"))
+                } else {
+                    None
+                };
                 let updated = record_admin_refund_failure(
                     &state,
                     &order_id,
                     &refund_request_id,
+                    persisted_prov_id,
                     &error,
                     &reason,
                     &actor,
-                    &order.status,
+                    "paid",
                 )
                 .await?;
                 if !updated
@@ -1083,8 +1378,8 @@ pub async fn refund_order(
                         "code": "BAD_GATEWAY",
                         "error": error,
                         "order_id": order_id,
-                        "status": order.status,
-                        "order_status": order.status,
+                        "status": "paid",
+                        "order_status": "paid",
                         "refunded": false,
                         "refund_request_id": refund_request_id,
                         "refund_channel_status": "failed"
@@ -1100,7 +1395,7 @@ pub async fn refund_order(
                     refund_request_id = %refund_request_id,
                     "admin.refund.pending"
                 );
-                let updated = mark_admin_refund_pending(
+                match mark_admin_refund_pending(
                     &state,
                     &order_id,
                     &refund_request_id,
@@ -1108,27 +1403,86 @@ pub async fn refund_order(
                     &reason,
                     &actor,
                 )
-                .await?;
-                if !updated
-                    && let Some(cur) = load_order_state(&state, &order_id).await?
-                    && cur.status == "refunded"
+                .await?
                 {
-                    return Ok(refunded_terminal_response(&cur));
+                    MarkRefundPendingOutcome::Pending => {
+                        return Ok((
+                            StatusCode::ACCEPTED,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "order_id": order_id,
+                                "refunded": false,
+                                "status": "refund_pending",
+                                "order_status": "refund_pending",
+                                "refund_request_id": refund_request_id,
+                                "refund_channel_status": "pending",
+                                "refund_provider_id": provider_refund_id
+                            })),
+                        )
+                            .into_response());
+                    }
+                    MarkRefundPendingOutcome::EarlyFailedTombstone => {
+                        tracing::warn!(
+                            actor = %actor,
+                            order_id = %order_id,
+                            provider = %order.provider,
+                            refund_request_id = %refund_request_id,
+                            refund_provider_id = ?provider_refund_id,
+                            "admin.refund.early_webhook_failed_tombstone"
+                        );
+                        return Ok((
+                            StatusCode::BAD_GATEWAY,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "code": "BAD_GATEWAY",
+                                "error": "上游退款已在异步回调中失败，订单已恢复为 paid 状态，可重新发起退款",
+                                "order_id": order_id,
+                                "status": "paid",
+                                "order_status": "paid",
+                                "refunded": false,
+                                "refund_request_id": refund_request_id,
+                                "refund_channel_status": "failed",
+                                "refund_provider_id": provider_refund_id
+                            })),
+                        )
+                            .into_response());
+                    }
+                    MarkRefundPendingOutcome::AlreadyTerminal => {
+                        if let Some(cur) = load_order_state(&state, &order_id).await? {
+                            if cur.status == "refunded" {
+                                return Ok(refunded_terminal_response(&cur));
+                            }
+                            return Ok((
+                                StatusCode::ACCEPTED,
+                                Json(serde_json::json!({
+                                    "ok": true,
+                                    "order_id": cur.order_id,
+                                    "refunded": false,
+                                    "status": cur.status,
+                                    "order_status": cur.status,
+                                    "refund_request_id": cur.refund_request_id,
+                                    "refund_channel_status": cur.refund_channel_status,
+                                    "refund_provider_id": cur.refund_provider_id
+                                })),
+                            )
+                                .into_response());
+                        }
+                        return Ok((
+                            StatusCode::ACCEPTED,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "order_id": order_id,
+                                "refunded": false,
+                                "status": "refund_pending",
+                                "order_status": "refund_pending",
+                                "refund_request_id": refund_request_id,
+                                "refund_channel_status": "pending",
+                                "refund_provider_id": provider_refund_id
+                            })),
+                        )
+                            .into_response());
+                    }
                 }
-                return Ok((
-                    StatusCode::ACCEPTED,
-                    Json(serde_json::json!({
-                        "ok": true,
-                        "order_id": order_id,
-                        "refunded": false,
-                        "status": "refund_pending",
-                        "order_status": "refund_pending",
-                        "refund_request_id": refund_request_id,
-                        "refund_channel_status": "pending",
-                        "refund_provider_id": provider_refund_id
-                    })),
-                )
-                    .into_response());
             }
             UpstreamRefundOutcome::Succeeded { provider_refund_id } => {
                 let newly_refunded = if let Some(pg) = &state.pg_store {
@@ -1194,6 +1548,7 @@ pub async fn refund_order(
     }
 
     // Local sandbox order (`provider == "sandbox"` only).
+    let refund_request_id = candidate_refund_request_id;
     let newly_refunded = if let Some(pg) = &state.pg_store {
         pg.admin_refund_order_with_channel(
             &order_id,

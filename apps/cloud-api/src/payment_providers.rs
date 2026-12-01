@@ -41,9 +41,36 @@ const RSA_ALGORITHM_IDENTIFIER_DER: &[u8] = &[
 
 #[derive(Debug, Clone)]
 pub enum UpstreamRefundOutcome {
-    Succeeded { provider_refund_id: Option<String> },
-    Pending { provider_refund_id: Option<String> },
-    Failed { error: String },
+    Succeeded {
+        provider_refund_id: Option<String>,
+    },
+    Pending {
+        provider_refund_id: Option<String>,
+    },
+    Failed {
+        error: String,
+        provider_refund_id: Option<String>,
+        terminal_attempt: bool,
+    },
+}
+
+impl UpstreamRefundOutcome {
+    fn transient_failed(error: String) -> Self {
+        Self::Failed {
+            error,
+            provider_refund_id: None,
+            terminal_attempt: false,
+        }
+    }
+
+    fn terminal_failed(error: String, provider_refund_id: Option<String>) -> Self {
+        Self::Failed {
+            error,
+            provider_refund_id: provider_refund_id
+                .or_else(|| Some("attempt_failed".to_string())),
+            terminal_attempt: true,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -535,9 +562,9 @@ pub async fn execute_upstream_refund(
         "wechat_pay" | "wechat" => {
             execute_wechat_v3_refund(state, order, refund_request_id, reason).await
         }
-        other => UpstreamRefundOutcome::Failed {
-            error: format!("未知支付渠道不支持上游退款: {other}"),
-        },
+        other => UpstreamRefundOutcome::transient_failed(format!(
+            "未知支付渠道不支持上游退款: {other}"
+        )),
     }
 }
 
@@ -698,9 +725,7 @@ async fn execute_stripe_refund(
     reason: &str,
 ) -> UpstreamRefundOutcome {
     let Some(ref sk) = state.stripe_secret_key else {
-        return UpstreamRefundOutcome::Failed {
-            error: "未配置 Stripe Secret Key".to_string(),
-        };
+        return UpstreamRefundOutcome::transient_failed("未配置 Stripe Secret Key".to_string());
     };
     let api_base = state.stripe_api_base.trim_end_matches('/');
 
@@ -711,9 +736,9 @@ async fn execute_stripe_refund(
     {
         Ok(c) => c,
         Err(e) => {
-            return UpstreamRefundOutcome::Failed {
-                error: format!("构建 Stripe 退款客户端失败: {e}"),
-            };
+            return UpstreamRefundOutcome::transient_failed(format!(
+                "构建 Stripe 退款客户端失败: {e}"
+            ));
         }
     };
 
@@ -721,10 +746,9 @@ async fn execute_stripe_refund(
     let Some((target_param, target_id)) =
         resolve_stripe_refund_target(&client, api_base, sk.trim(), order).await
     else {
-        return UpstreamRefundOutcome::Failed {
-            error: "Stripe 订单缺少可退款的 payment_intent/charge 关联，请先完成渠道对账补录"
-                .to_string(),
-        };
+        return UpstreamRefundOutcome::transient_failed(
+            "Stripe 订单缺少可退款的 payment_intent/charge 关联，请先完成渠道对账补录".to_string(),
+        );
     };
 
     let endpoint = format!("{api_base}/v1/refunds");
@@ -746,26 +770,31 @@ async fn execute_stripe_refund(
     {
         Ok(r) => r,
         Err(e) => {
-            return UpstreamRefundOutcome::Failed {
-                error: format!("请求 Stripe 退款 API 网络失败: {e}"),
-            };
+            return UpstreamRefundOutcome::transient_failed(format!(
+                "请求 Stripe 退款 API 网络失败: {e}"
+            ));
         }
     };
 
     let status = resp.status();
     let body_text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return UpstreamRefundOutcome::Failed {
-            error: format!("Stripe 退款 API 返回 HTTP {status}: {body_text}"),
-        };
+        let msg = format!("Stripe 退款 API 返回 HTTP {status}: {body_text}");
+        if status.is_client_error() {
+            return UpstreamRefundOutcome::terminal_failed(
+                msg,
+                Some("http_4xx_cached".to_string()),
+            );
+        }
+        return UpstreamRefundOutcome::transient_failed(msg);
     }
 
     let val: serde_json::Value = match serde_json::from_str(&body_text) {
         Ok(v) => v,
         Err(e) => {
-            return UpstreamRefundOutcome::Failed {
-                error: format!("解析 Stripe 退款响应 JSON 失败: {e}"),
-            };
+            return UpstreamRefundOutcome::transient_failed(format!(
+                "解析 Stripe 退款响应 JSON 失败: {e}"
+            ));
         }
     };
     let provider_refund_id = val["id"]
@@ -775,9 +804,10 @@ async fn execute_stripe_refund(
     match val["status"].as_str().unwrap_or("") {
         "succeeded" => UpstreamRefundOutcome::Succeeded { provider_refund_id },
         "pending" | "requires_action" => UpstreamRefundOutcome::Pending { provider_refund_id },
-        other => UpstreamRefundOutcome::Failed {
-            error: format!("Stripe 退款返回非成功状态 `{other}`: {val}"),
-        },
+        other => UpstreamRefundOutcome::terminal_failed(
+            format!("Stripe 退款返回非成功状态 `{other}`: {val}"),
+            provider_refund_id.or_else(|| Some("sync_failed".to_string())),
+        ),
     }
 }
 
@@ -791,9 +821,9 @@ async fn execute_alipay_refund(
         state.alipay_gateway_url.as_deref(),
         state.alipay_private_key_pem.as_deref(),
     ) else {
-        return UpstreamRefundOutcome::Failed {
-            error: "未完整配置 Alipay Gateway URL 与 RSA2 私钥".to_string(),
-        };
+        return UpstreamRefundOutcome::transient_failed(
+            "未完整配置 Alipay Gateway URL 与 RSA2 私钥".to_string(),
+        );
     };
 
     let refundable_cents = if order.refunded_amount_cents > 0
@@ -835,9 +865,9 @@ async fn execute_alipay_refund(
     let sign = match rsa_sha256_sign_b64(private_key_pem, sign_content.as_bytes()) {
         Ok(s) => s,
         Err(e) => {
-            return UpstreamRefundOutcome::Failed {
-                error: format!("Alipay RSA2 退款签名失败: {e}"),
-            };
+            return UpstreamRefundOutcome::transient_failed(format!(
+                "Alipay RSA2 退款签名失败: {e}"
+            ));
         }
     };
     let mut form_vec: Vec<(&str, String)> = params_map.into_iter().collect();
@@ -850,42 +880,51 @@ async fn execute_alipay_refund(
     {
         Ok(c) => c,
         Err(e) => {
-            return UpstreamRefundOutcome::Failed {
-                error: format!("构建 Alipay 退款客户端失败: {e}"),
-            };
+            return UpstreamRefundOutcome::transient_failed(format!(
+                "构建 Alipay 退款客户端失败: {e}"
+            ));
         }
     };
 
     let resp = match client.post(gateway.trim()).form(&form_vec).send().await {
         Ok(r) => r,
         Err(e) => {
-            return UpstreamRefundOutcome::Failed {
-                error: format!("请求 Alipay 退款接口网络失败: {e}"),
-            };
+            return UpstreamRefundOutcome::transient_failed(format!(
+                "请求 Alipay 退款接口网络失败: {e}"
+            ));
         }
     };
 
     let status = resp.status();
     let body_text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return UpstreamRefundOutcome::Failed {
-            error: format!("Alipay 退款接口返回 HTTP {status}: {body_text}"),
-        };
+        let msg = format!("Alipay 退款接口返回 HTTP {status}: {body_text}");
+        if status.is_client_error() {
+            return UpstreamRefundOutcome::terminal_failed(
+                msg,
+                Some("http_4xx_cached".to_string()),
+            );
+        }
+        return UpstreamRefundOutcome::transient_failed(msg);
     }
 
     let val: serde_json::Value = match serde_json::from_str(&body_text) {
         Ok(v) => v,
         Err(e) => {
-            return UpstreamRefundOutcome::Failed {
-                error: format!("解析 Alipay 退款响应 JSON 失败: {e}"),
-            };
+            return UpstreamRefundOutcome::transient_failed(format!(
+                "解析 Alipay 退款响应 JSON 失败: {e}"
+            ));
         }
     };
     let r = &val["alipay_trade_refund_response"];
     if r["code"].as_str() != Some("10000") {
-        return UpstreamRefundOutcome::Failed {
-            error: format!("Alipay 退款业务失败: {val}"),
-        };
+        return UpstreamRefundOutcome::terminal_failed(
+            format!("Alipay 退款业务失败: {val}"),
+            r["trade_no"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
     }
     let provider_refund_id = r["trade_no"]
         .as_str()
@@ -910,9 +949,9 @@ async fn execute_wechat_v3_refund(
         state.wechat_pay_api_base.as_deref(),
         state.wechat_private_key_pem.as_deref(),
     ) else {
-        return UpstreamRefundOutcome::Failed {
-            error: "未完整配置 WeChat Pay v3 API Base 与商户 RSA 私钥".to_string(),
-        };
+        return UpstreamRefundOutcome::transient_failed(
+            "未完整配置 WeChat Pay v3 API Base 与商户 RSA 私钥".to_string(),
+        );
     };
 
     let canonical_path = "/v3/refund/domestic/refunds";
@@ -953,9 +992,9 @@ async fn execute_wechat_v3_refund(
     ) {
         Ok(h) => h,
         Err(e) => {
-            return UpstreamRefundOutcome::Failed {
-                error: format!("构建 WeChat Pay v3 退款 RSA2048 签名头失败: {e}"),
-            };
+            return UpstreamRefundOutcome::transient_failed(format!(
+                "构建 WeChat Pay v3 退款 RSA2048 签名头失败: {e}"
+            ));
         }
     };
 
@@ -966,9 +1005,9 @@ async fn execute_wechat_v3_refund(
     {
         Ok(c) => c,
         Err(e) => {
-            return UpstreamRefundOutcome::Failed {
-                error: format!("构建 WeChat Pay v3 退款客户端失败: {e}"),
-            };
+            return UpstreamRefundOutcome::transient_failed(format!(
+                "构建 WeChat Pay v3 退款客户端失败: {e}"
+            ));
         }
     };
 
@@ -983,26 +1022,31 @@ async fn execute_wechat_v3_refund(
     {
         Ok(r) => r,
         Err(e) => {
-            return UpstreamRefundOutcome::Failed {
-                error: format!("请求 WeChat Pay v3 退款接口网络失败: {e}"),
-            };
+            return UpstreamRefundOutcome::transient_failed(format!(
+                "请求 WeChat Pay v3 退款接口网络失败: {e}"
+            ));
         }
     };
 
     let status = resp.status();
     let body_text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return UpstreamRefundOutcome::Failed {
-            error: format!("WeChat Pay v3 退款接口返回 HTTP {status}: {body_text}"),
-        };
+        let msg = format!("WeChat Pay v3 退款接口返回 HTTP {status}: {body_text}");
+        if status.is_client_error() {
+            return UpstreamRefundOutcome::terminal_failed(
+                msg,
+                Some("http_4xx_cached".to_string()),
+            );
+        }
+        return UpstreamRefundOutcome::transient_failed(msg);
     }
 
     let val: serde_json::Value = match serde_json::from_str(&body_text) {
         Ok(v) => v,
         Err(e) => {
-            return UpstreamRefundOutcome::Failed {
-                error: format!("解析 WeChat Pay v3 退款响应 JSON 失败: {e}"),
-            };
+            return UpstreamRefundOutcome::transient_failed(format!(
+                "解析 WeChat Pay v3 退款响应 JSON 失败: {e}"
+            ));
         }
     };
     let provider_refund_id = val["refund_id"]
@@ -1012,9 +1056,10 @@ async fn execute_wechat_v3_refund(
     match val["status"].as_str().unwrap_or("") {
         "SUCCESS" => UpstreamRefundOutcome::Succeeded { provider_refund_id },
         "PROCESSING" => UpstreamRefundOutcome::Pending { provider_refund_id },
-        other => UpstreamRefundOutcome::Failed {
-            error: format!("WeChat Pay v3 退款返回非成功状态 `{other}`: {val}"),
-        },
+        other => UpstreamRefundOutcome::terminal_failed(
+            format!("WeChat Pay v3 退款返回非成功状态 `{other}`: {val}"),
+            provider_refund_id.or_else(|| Some("sync_failed".to_string())),
+        ),
     }
 }
 

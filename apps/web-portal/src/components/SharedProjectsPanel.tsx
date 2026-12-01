@@ -264,7 +264,7 @@ export default function SharedProjectsPanel({
       {/* Shared Projects Grid */}
       {!token ? (
         <p className="text-slate-500">
-          登录后可查看已创建或加入的共享协同项目，并一键复制 `shared_project_id` 至桌面端使用。
+          登录后可查看已创建或加入的共享协同项目，并一键复制 shared_project_id 至桌面端使用。
         </p>
       ) : sharedProjects.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-4 text-center text-slate-500">
@@ -356,7 +356,7 @@ export default function SharedProjectsPanel({
                 </span>
               </div>
               <p className="mt-0.5 text-[11px] text-slate-500">
-                查看已加入的协作成员与在线 P2P Node ID；项目所有者 (`owner`) 可移除非所有者成员。
+                查看已加入的协作成员与在线 P2P Node ID；项目所有者 (owner) 可移除非所有者成员。
               </p>
             </div>
             <div className="flex items-center gap-1.5">

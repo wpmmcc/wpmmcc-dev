@@ -396,6 +396,12 @@ pub struct BoardCard {
     pub claimed_by: Option<String>,
     #[serde(default)]
     pub revision: u32,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub owner_session_id: Option<String>,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
 }
 
 /// Human-in-the-loop clarification or architecture choice option.
@@ -439,9 +445,13 @@ pub struct IssueRecord {
     pub fix_summary_plain: Option<String>,
     pub claimed_by: Option<String>,
     #[serde(default)]
+    pub claimed_session_id: Option<String>,
+    #[serde(default)]
     pub claimed_at: Option<String>,
     #[serde(default)]
     pub target_id: Option<String>,
+    #[serde(default)]
+    pub target_inputs: BTreeMap<String, String>,
     #[serde(default)]
     pub page_url: Option<String>,
     #[serde(default)]
@@ -610,6 +620,8 @@ pub struct AuditLogEntry {
     pub ok: bool,
     pub error_code: Option<String>,
     pub detail_summary: String,
+    #[serde(default)]
+    pub duration_ms: u32,
 }
 
 /// Result of importing a `.tplpkg` into a new local project directory (L3).
@@ -927,6 +939,31 @@ pub struct DeployTriggerReport {
     pub response_excerpt: String,
 }
 
+/// Persisted deployment trigger history item (`.wpmmcc-dev/deploy-history.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DeployHistoryRecord {
+    pub timestamp: String,
+    pub target: String,
+    pub version: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    pub triggered: bool,
+    #[serde(default)]
+    pub http_status: Option<u32>,
+    #[serde(default)]
+    pub command_preview: String,
+    #[serde(default)]
+    pub response_excerpt: String,
+}
+
+/// Persisted deployment history & existing release versions summary (`deploy.history.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DeployHistoryReport {
+    pub history: Vec<DeployHistoryRecord>,
+    pub existing_versions: Vec<String>,
+    pub suggested_next_version: String,
+}
+
 /// Discovered host serial/UART port for embedded hardware workflows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct SerialPortInfo {
@@ -1048,11 +1085,15 @@ pub enum CommandRequest {
         card_id: String,
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        expected_revision: Option<u32>,
     },
     TestSubmit {
         card_id: String,
         summary_plain: String,
         checklist: Vec<ChecklistItem>,
+        #[serde(default)]
+        expected_revision: Option<u32>,
     },
     TestRun {
         target_id: String,
@@ -1066,6 +1107,8 @@ pub enum CommandRequest {
         description: String,
         #[serde(default)]
         target_id: Option<String>,
+        #[serde(default)]
+        target_inputs: BTreeMap<String, String>,
         #[serde(default)]
         page_url: Option<String>,
         #[serde(default)]
@@ -1105,9 +1148,13 @@ pub enum CommandRequest {
     ReleasePreflight,
     ReleasePrepare {
         version: String,
+        #[serde(default)]
+        strict: bool,
     },
     ReleaseExport {
         version: String,
+        #[serde(default)]
+        strict: bool,
     },
     ReleaseTrigger {
         target: String,
@@ -1119,6 +1166,7 @@ pub enum CommandRequest {
         #[serde(default)]
         dry_run: bool,
     },
+    DeployHistoryList,
     ProjectDelete {
         project_id: String,
         #[serde(default)]
@@ -1154,6 +1202,8 @@ pub enum CommandRequest {
         project_name: String,
         #[serde(default)]
         overwrite: bool,
+        #[serde(default)]
+        allow_unsigned: bool,
     },
     TemplateUpgrade {
         template_path: String,
@@ -1290,6 +1340,8 @@ pub enum CommandRequest {
         card_id: String,
         step: u32,
         passed: bool,
+        #[serde(default)]
+        expected_revision: Option<u32>,
     },
     AuditLogList {
         #[serde(default)]
@@ -1344,6 +1396,7 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     CommandDescriptor { command_id: "release.prepare", permission: PermissionLevel::L2ControlledEnv, mcp_tool_name: Some("prepare_release_artifacts") },
     CommandDescriptor { command_id: "release.export", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
     CommandDescriptor { command_id: "release.trigger", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
+    CommandDescriptor { command_id: "deploy.history.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
     CommandDescriptor { command_id: "project.delete", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
     CommandDescriptor { command_id: "project.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
     CommandDescriptor { command_id: "project.reindex", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: None },
@@ -1425,6 +1478,7 @@ impl CommandRequest {
             Self::ReleasePrepare { .. } => "release.prepare",
             Self::ReleaseExport { .. } => "release.export",
             Self::ReleaseTrigger { .. } => "release.trigger",
+            Self::DeployHistoryList => "deploy.history.list",
             Self::ProjectDelete { .. } => "project.delete",
             Self::ProjectList => "project.list",
             Self::ProjectReindex => "project.reindex",
@@ -1500,7 +1554,8 @@ impl CommandRequest {
             | Self::HardwareSerialRead { .. }
             | Self::DecisionList
             | Self::WorktreeList
-            | Self::AuditLogList { .. } => PermissionLevel::L0Read,
+            | Self::AuditLogList { .. }
+            | Self::DeployHistoryList => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
@@ -1590,6 +1645,7 @@ impl CommandRequest {
                     | Self::WorktreeList
                     | Self::BoardChecklistToggle { .. }
                     | Self::AuditLogList { .. }
+                    | Self::DeployHistoryList
             )
     }
 }
@@ -1732,10 +1788,16 @@ mod tests {
             card_id: "TASK-1".into(),
             step: 1,
             passed: true,
+            expected_revision: None,
         };
         assert_eq!(toggle.command_id(), "board.checklist.toggle");
         assert_eq!(toggle.permission_level(), PermissionLevel::L3HumanOnly);
         assert!(!toggle.is_mcp_exposed());
+
+        let dep_hist = CommandRequest::DeployHistoryList;
+        assert_eq!(dep_hist.command_id(), "deploy.history.list");
+        assert_eq!(dep_hist.permission_level(), PermissionLevel::L0Read);
+        assert!(!dep_hist.is_mcp_exposed());
 
         let audit = CommandRequest::AuditLogList { limit: Some(25) };
         assert_eq!(audit.command_id(), "audit.log.list");

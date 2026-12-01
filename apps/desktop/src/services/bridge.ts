@@ -40,6 +40,9 @@ export interface BoardCardDto {
   checklist: Array<{ step: number; action: string; expected: string; passed: boolean }>;
   claimed_by?: string | null;
   revision?: number;
+  created_at?: string | null;
+  owner_session_id?: string | null;
+  changed_files?: string[];
 }
 
 export interface AuditLogEntryDto {
@@ -53,6 +56,7 @@ export interface AuditLogEntryDto {
   ok: boolean;
   error_code: string | null;
   detail_summary: string;
+  duration_ms?: number;
 }
 
 export interface IssueRecordDto {
@@ -62,8 +66,10 @@ export interface IssueRecordDto {
   description: string;
   fix_summary_plain: string | null;
   claimed_by: string | null;
+  claimed_session_id?: string | null;
   claimed_at?: string | null;
   target_id?: string | null;
+  target_inputs?: Record<string, string>;
   page_url?: string | null;
   expected_behavior?: string | null;
   repro_steps?: string | null;
@@ -352,6 +358,23 @@ export interface DeployTriggerReportDto {
   http_status: number | null;
   command_preview: string;
   response_excerpt: string;
+}
+
+export interface DeployHistoryRecordDto {
+  timestamp: string;
+  target: string;
+  version: string;
+  endpoint?: string | null;
+  triggered: boolean;
+  http_status?: number | null;
+  command_preview: string;
+  response_excerpt: string;
+}
+
+export interface DeployHistoryReportDto {
+  history: DeployHistoryRecordDto[];
+  existing_versions: string[];
+  suggested_next_version: string;
 }
 
 export interface SerialPortInfoDto {

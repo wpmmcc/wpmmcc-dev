@@ -500,10 +500,11 @@ pub fn upgrade_template(
     let from_version = lock.template_version.clone();
     let to_version = parsed.report.manifest.version.clone();
 
-    let mut allowed_managed: BTreeSet<String> = default_managed_paths().into_iter().collect();
-    for key in lock.managed_files.keys() {
-        allowed_managed.insert(key.clone());
-    }
+    let allowed_managed: BTreeSet<String> = if lock.managed_files.is_empty() {
+        default_managed_paths().into_iter().collect()
+    } else {
+        lock.managed_files.keys().cloned().collect()
+    };
     let requested_managed: BTreeSet<String> =
         parsed.report.manifest.managed_paths.iter().cloned().collect();
     let effective_managed: BTreeSet<String> = requested_managed
@@ -1282,5 +1283,54 @@ mod tests {
         let constitution = fs::read_to_string(dest.join("standards/constitution.md")).unwrap();
         assert!(constitution.contains("安全红线"));
         assert!(constitution.contains("角色权限边界"));
+    }
+
+    #[test]
+    fn n05_upgrade_restricts_managed_paths_to_lock_entries_only() {
+        let g = Guard::new("n05-lock-only");
+        let src_v1 = g.0.join("src-v1");
+        fs::create_dir_all(&src_v1).unwrap();
+        seed_minimal_workspace(&src_v1);
+        let pkg_v1 = g.0.join("v1.tplpkg");
+        pack_template(&src_v1, &pkg_v1, "tpl-n05", "N05", "1.0.0", "v1").unwrap();
+
+        let dest = g.0.join("app");
+        import_template(&pkg_v1, &dest, "N05 App").unwrap();
+
+        // Restrict lock.managed_files to ONLY AGENTS.md (simulate user/v1 opting out of run.json management)
+        let lock_path = dest.join(TEMPLATE_LOCK_FILE);
+        let mut lock: TemplateLock =
+            serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        lock.managed_files.retain(|k, _| k == "AGENTS.md");
+        fs::write(&lock_path, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+
+        // User customizes run.json
+        let custom_run = "{\"schema_version\":\"1.0\",\"targets\":[{\"id\":\"user_owned\"}]}\n";
+        atomic_write_bytes(&dest.join("run.json"), custom_run.as_bytes()).unwrap();
+
+        // v2 updates both AGENTS.md and run.json (both are in default_managed_paths!)
+        atomic_write_bytes(&src_v1.join("AGENTS.md"), b"# AGENTS v2\n").unwrap();
+        atomic_write_bytes(
+            &src_v1.join("run.json"),
+            b"{\"schema_version\":\"1.0\",\"targets\":[{\"id\":\"template_override\"}]}\n",
+        )
+        .unwrap();
+        let pkg_v2 = g.0.join("v2.tplpkg");
+        pack_template(&src_v1, &pkg_v2, "tpl-n05", "N05", "2.0.0", "v2").unwrap();
+
+        let upg = upgrade_template(&dest, &pkg_v2).unwrap();
+        assert!(upg.updated_files.iter().any(|p| p == "AGENTS.md"));
+        assert!(
+            !upg.updated_files.iter().any(|p| p == "run.json"),
+            "run.json was NOT in lock.managed_files and MUST NOT be overwritten"
+        );
+        assert_eq!(fs::read_to_string(dest.join("run.json")).unwrap(), custom_run);
+        assert!(
+            upg.conflict_warnings
+                .iter()
+                .any(|w| w.contains("run.json")),
+            "expected warning for newly-requested unmanaged path run.json, got: {:?}",
+            upg.conflict_warnings
+        );
     }
 }
