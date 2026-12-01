@@ -13,7 +13,7 @@ API integrations (both happy paths AND negative auth / signature / tamper / repl
   4. Transactional Email REST API (`POST /mail/emails`) in zero-leak mode (`WPMMCC_EXPOSE_DEV_TOKENS=0`)
   5. AWS S3 / R2 SigV4 Object Storage (`PUT` + Presigned `GET` tamper rejection + Desktop UI Bridge L3 `cloud install-template`)
   6. External Issue / Kanban Bidirectional Sync (`GitHub` PR-skip + `Plane` + idempotency + Desktop UI Bridge L3)
-  7. External Deployment Webhooks (`1Panel`, `Coolify`, `Dokploy` + `dry_run=true` zero-network guard + real entrypoint)
+  7. Offline Delivery Bundle, Multi-Stack Plan (`R4-01..05`, `R4-09`, `R4-12/13`), `deploy/init-env.sh` & Zero-Server-Connection Guard
   8. Track-B Ed25519 Signed Registry (per-platform 64-hex SHA256) + Mirror Race + HTTP 206 Range Resume
 """
 
@@ -1569,7 +1569,7 @@ class ExternalMockE2EHarness:
         self.test_04_transactional_email_zero_leak(user_email, initial_pw, access_token)
         self.test_05_s3_sigv4_put_and_presigned_get()
         proj_dir = self.test_06_external_board_sync_github_and_plane()
-        self.test_07_external_deploy_webhooks(proj_dir)
+        self.test_07_offline_delivery_bundle_and_zero_server_connection(proj_dir)
         self.test_08_signed_registry_mirror_race_and_range_resume()
 
         with self.mock_state.lock:
@@ -2778,10 +2778,62 @@ class ExternalMockE2EHarness:
         return proj_dir
 
     # ------------------------------------------------------------------
-    # Integration 7: External Deployment Webhooks (1Panel, Coolify, Dokploy)
+    # Integration 7: Offline Delivery Bundle, Multi-Stack Plan (R4-01..05, R4-09, R4-12/13),
+    #                deploy/init-env.sh & Zero-Server-Connection Verification
     # ------------------------------------------------------------------
-    def test_07_external_deploy_webhooks(self, proj_dir: Path) -> None:
-        log("\n[7/8] External Deployment Webhooks (1Panel, Coolify, Dokploy + dry-run guard)")
+    def test_07_offline_delivery_bundle_and_zero_server_connection(self, proj_dir: Path) -> None:
+        log("\n[7/8] Offline Delivery Bundle, Multi-Stack Plan (R4-01..05/09/12/13), init-env.sh & Zero-Server-Connection")
+
+        # 1. Verify `wpmmcc-dev release trigger ...` is physically removed (non-zero CLI exit, 0 HTTP requests)
+        trig_cmd = [
+            str(self.cli_bin),
+            "--json",
+            "--profile",
+            self.profile_name,
+            "--project-dir",
+            str(proj_dir),
+            "release",
+            "trigger",
+            "--target",
+            "1panel",
+            "--version",
+            "1.0.0",
+            "--endpoint",
+            f"{self.mock_base}/hooks/1panel",
+            "--token",
+            ONEPANEL_TOKEN,
+        ]
+        trig_proc = subprocess.run(
+            trig_cmd,
+            env=self._clean_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assert_true(
+            trig_proc.returncode != 0,
+            f"Expected `release trigger` to be rejected by CLI, got rc={trig_proc.returncode} stdout={trig_proc.stdout}",
+        )
+        with self.mock_state.lock:
+            self.assert_true(
+                len(self.mock_state.deploy_hooks) == 0,
+                f"Zero-server-connection violated! Received deploy_hooks={self.mock_state.deploy_hooks}",
+            )
+        self.pass_check("CLI rejected removed `release trigger` command and sent strictly 0 server HTTP requests")
+
+        # Seed `.env.prod.example` with empty internal secret keys so `deploy/init-env.sh` generation is verified
+        env_ex_path = proj_dir / ".env.prod.example"
+        existing_ex = env_ex_path.read_text(encoding="utf-8") if env_ex_path.is_file() else ""
+        if "DB_PASS=" not in existing_ex:
+            env_ex_path.write_text(
+                existing_ex
+                + ("\n" if existing_ex and not existing_ex.endswith("\n") else "")
+                + "APP_PORT=8080\nDB_PASS=\nJWT_SECRET=\nEXTERNAL_API_KEY=\n",
+                encoding="utf-8",
+            )
+
+        # 2. Run `release prepare --version 1.0.0` + L3 UI Bridge approved `release export --version 1.0.0`
         _, prep = self.run_cli(["release", "prepare", "--version", "1.0.0"], project_dir=proj_dir)
         self.assert_true(prep["data"]["version"] == "1.0.0", f"release prepare failed: {prep}")
         self.assert_true(
@@ -2789,83 +2841,169 @@ class ExternalMockE2EHarness:
             "release-manifest.json not generated",
         )
 
-        # Dry-run MUST send 0 HTTP requests
-        _, dry = self.run_cli_interactive_l3(
-            [
-                "release",
-                "trigger",
-                "--target",
-                "1panel",
-                "--version",
-                "1.0.0",
-                "--endpoint",
-                f"{self.mock_base}/hooks/1panel",
-                "--token",
-                ONEPANEL_TOKEN,
-                "--dry-run",
-            ],
+        _, exp = self.run_cli_interactive_l3(
+            ["release", "export", "--version", "1.0.0"],
             project_dir=proj_dir,
         )
+        ed = exp["data"]
         self.assert_true(
-            dry["data"]["dry_run"] is True and dry["data"]["triggered"] is False,
-            f"Unexpected dry-run report: {dry}",
+            ed.get("exported") is True
+            and ed.get("version") == "1.0.0"
+            and bool(ed.get("archive_path"))
+            and bool(ed.get("sha256"))
+            and bool(ed.get("compose_project_name")),
+            f"Unexpected release export report: {ed}",
+        )
+
+        # 3. Verify collision-free `<slug>-<tail8>-v1.0.0-delivery.tar.gz` archive contents (R4-01/03/05/09, N-07)
+        proj_meta = json.loads((proj_dir / "wpmmcc.json").read_text(encoding="utf-8"))
+        alnum_pid = re.sub(r"[^a-z0-9]", "", str(proj_meta["project_id"]).lower())
+        tail8 = alnum_pid[-8:] if len(alnum_pid) >= 8 else alnum_pid
+        deploy_slug = str(ed["compose_project_name"])
+        self.assert_true(
+            deploy_slug.endswith(f"-{tail8}")
+            and len(deploy_slug) <= 64
+            and deploy_slug == deploy_slug.lower(),
+            f"R4-01/05/09 invalid deploy_slug/compose_project_name: {deploy_slug!r} (expected suffix -{tail8})",
+        )
+
+        archive_path = Path(ed["archive_path"])
+        self.assert_true(archive_path.is_file(), f"Exported archive missing: {archive_path}")
+        expected_archive_name = f"{deploy_slug}-v1.0.0-delivery.tar.gz"
+        self.assert_true(
+            archive_path.name == expected_archive_name,
+            f"Expected collision-free archive name {expected_archive_name}, got {archive_path.name}",
+        )
+        self.assert_true(
+            sha256_hex(archive_path.read_bytes()) == ed["sha256"],
+            "Exported archive SHA-256 mismatch",
+        )
+
+        extract_dir = self.tmp_root / "offline-delivery-extract"
+        if extract_dir.exists():
+            shutil.rmtree(extract_dir)
+        extract_dir.mkdir(parents=True, exist_ok=True)
+
+        with tarfile.open(archive_path, "r:gz") as tf:
+            members_by_name = {m.name.removeprefix("./"): m for m in tf.getmembers()}
+            self.assert_true("deploy/init-env.sh" in members_by_name, f"Missing deploy/init-env.sh in {sorted(members_by_name)}")
+            self.assert_true(
+                (members_by_name["deploy/init-env.sh"].mode & 0o111) != 0,
+                f"deploy/init-env.sh is not executable in tar archive: mode={oct(members_by_name['deploy/init-env.sh'].mode)}",
+            )
+            self.assert_true("DEPLOY.md" in members_by_name, "Missing DEPLOY.md in exported archive")
+            self.assert_true(
+                "deploy/docker-compose.prod.yml" in members_by_name,
+                "Missing deploy/docker-compose.prod.yml in exported archive",
+            )
+            deploy_md_txt = tf.extractfile(members_by_name["DEPLOY.md"]).read().decode("utf-8")
+            for kw in ("1Panel", "宝塔", "Coolify", "Docker Compose", "deploy/init-env.sh"):
+                self.assert_true(kw in deploy_md_txt, f"DEPLOY.md missing offline platform instruction `{kw}`")
+            compose_txt = tf.extractfile(members_by_name["deploy/docker-compose.prod.yml"]).read().decode("utf-8")
+            self.assert_true(
+                f"name: {deploy_slug}" in compose_txt,
+                f"docker-compose.prod.yml missing collision-free `name: {deploy_slug}`:\n{compose_txt}",
+            )
+            image_lines = [
+                ln.strip().split(":", 1)[1].strip()
+                for ln in compose_txt.splitlines()
+                if ln.strip().startswith("image:")
+            ]
+            self.assert_true(len(image_lines) >= 1, f"Expected at least 1 image: tag in compose:\n{compose_txt}")
+            for img in image_lines:
+                self.assert_true(
+                    img == img.lower(),
+                    f"R4-03 compose `image:` tag must be strictly lowercase, got {img!r}",
+                )
+            for m in tf.getmembers():
+                if not m.isfile():
+                    continue
+                rel = m.name.removeprefix("./")
+                self.assert_true(".." not in Path(rel).parts, f"Unsafe tar member path: {m.name}")
+                out_p = extract_dir / rel
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                src_f = tf.extractfile(m)
+                assert src_f is not None
+                out_p.write_bytes(src_f.read())
+                if m.mode & 0o111:
+                    out_p.chmod(0o755)
+        self.pass_check(
+            f"Offline delivery archive `{expected_archive_name}` verified (executable init-env.sh, DEPLOY.md guides, lowercase image tags)"
+        )
+
+        # 4. Run `sh deploy/init-env.sh` in isolated extraction dir and verify `.env` (0600) secret generation
+        init_proc = subprocess.run(
+            ["sh", "deploy/init-env.sh"],
+            cwd=extract_dir,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assert_true(
+            init_proc.returncode == 0,
+            f"sh deploy/init-env.sh failed (rc={init_proc.returncode}): stdout={init_proc.stdout} stderr={init_proc.stderr}",
+        )
+        dot_env = extract_dir / ".env"
+        self.assert_true(dot_env.is_file(), "deploy/init-env.sh did not create .env")
+        if os.name == "posix":
+            env_mode = dot_env.stat().st_mode & 0o777
+            self.assert_true(env_mode == 0o600, f"Expected .env mode 0600, got {oct(env_mode)}")
+        env_kv: dict[str, str] = {}
+        for line in dot_env.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            env_kv[k.strip()] = v.strip()
+        self.assert_true(
+            len(env_kv.get("DB_PASS", "")) >= 16 and len(env_kv.get("JWT_SECRET", "")) >= 16,
+            f"deploy/init-env.sh failed to populate DB_PASS / JWT_SECRET: {env_kv}",
+        )
+        self.assert_true(
+            env_kv.get("EXTERNAL_API_KEY", "") == "",
+            f"deploy/init-env.sh should leave non-internal EXTERNAL_API_KEY empty: {env_kv}",
+        )
+        self.pass_check("Offline `sh deploy/init-env.sh` created mode-0600 .env with generated internal secrets")
+
+        # 5. Verify `release history` (deploy.history.list), R4-13 non-SemVer filter & R4-12 corrupt backup recovery
+        (proj_dir / "releases" / "vendor-tools").mkdir(parents=True, exist_ok=True)
+        _, hist = self.run_cli(["release", "history"], project_dir=proj_dir)
+        hd = hist["data"]
+        recs = hd.get("history") or []
+        self.assert_true(
+            any(
+                r.get("version") == "1.0.0"
+                and r.get("archive_path") == ed["archive_path"]
+                and r.get("sha256") == ed["sha256"]
+                and r.get("compose_project_name") == deploy_slug
+                for r in recs
+            ),
+            f"Persisted export history record missing or mismatched: {hd}",
+        )
+        existing_vers = hd.get("existing_versions") or []
+        self.assert_true(
+            "1.0.0" in existing_vers and all("vendor" not in str(v) for v in existing_vers),
+            f"R4-13 `releases/vendor-tools` leaked into existing_versions: {existing_vers}",
+        )
+
+        # Corrupt `.wpmmcc-dev/export-history.json` -> next `release history` must back it up with warning (R4-12)
+        hist_file = proj_dir / ".wpmmcc-dev" / "export-history.json"
+        hist_file.write_text("{corrupt-json-r4-12", encoding="utf-8")
+        _, hist_rec = self.run_cli(["release", "history"], project_dir=proj_dir)
+        hrd = hist_rec["data"]
+        bak_files = list((proj_dir / ".wpmmcc-dev").glob("export-history.corrupt-*.bak"))
+        self.assert_true(
+            bool(hrd.get("corrupt_backup_warning"))
+            and len(bak_files) >= 1
+            and any("{corrupt-json-r4-12" in b.read_text(encoding="utf-8") for b in bak_files),
+            f"R4-12 corrupt export-history.json was not backed up with warning: report={hrd}, baks={bak_files}",
         )
         with self.mock_state.lock:
             self.assert_true(
                 len(self.mock_state.deploy_hooks) == 0,
-                f"dry_run=true sent HTTP requests! {self.mock_state.deploy_hooks}",
+                f"Unexpected remote server hooks sent during offline delivery flow: {self.mock_state.deploy_hooks}",
             )
-        self.pass_check("release trigger --dry-run sent strictly 0 HTTP requests")
-
-        # Live triggers against 1Panel, Coolify, Dokploy
-        for target, tok in (
-            ("1panel", ONEPANEL_TOKEN),
-            ("coolify", COOLIFY_TOKEN),
-            ("dokploy", DOKPLOY_TOKEN),
-        ):
-            _, trig = self.run_cli_interactive_l3(
-                [
-                    "release",
-                    "trigger",
-                    "--target",
-                    target,
-                    "--version",
-                    "1.0.0",
-                    "--endpoint",
-                    f"{self.mock_base}/hooks/{target}",
-                    "--token",
-                    tok,
-                ],
-                project_dir=proj_dir,
-            )
-            td = trig["data"]
-            self.assert_true(
-                td["dry_run"] is False
-                and td["triggered"] is True
-                and td["http_status"] == 200
-                and td["target"] == target,
-                f"Live deploy trigger failed for {target}: {td}",
-            )
-
-        with self.mock_state.lock:
-            hooks = list(self.mock_state.deploy_hooks)
-        self.assert_true(len(hooks) == 3, f"Expected 3 live deploy webhooks, got {len(hooks)}")
-        by_target = {h["target"]: h for h in hooks}
-        self.assert_true(by_target["1panel"]["headers"].get("x-1panel-token") == ONEPANEL_TOKEN, "1Panel header mismatch")
-        self.assert_true(
-            by_target["coolify"]["headers"].get("authorization") == f"Bearer {COOLIFY_TOKEN}",
-            "Coolify header mismatch",
-        )
-        self.assert_true(by_target["dokploy"]["headers"].get("x-api-key") == DOKPLOY_TOKEN, "Dokploy header mismatch")
-        for t in ("1panel", "coolify", "dokploy"):
-            p = by_target[t]["payload"]
-            self.assert_true(
-                bool(p.get("project_slug"))
-                and p.get("version") == "1.0.0"
-                and p.get("compose_file") == "releases/v1.0.0/deploy/docker-compose.prod.yml",
-                f"Unexpected deploy payload for {t}: {p}",
-            )
-        self.pass_check("Live release trigger verified 1Panel (X-1Panel-Token), Coolify (Bearer) & Dokploy (X-API-Key)")
+        self.pass_check("release history persisted export record, filtered `releases/vendor-tools` (R4-13) & backed up corrupt history (R4-12)")
 
     # ------------------------------------------------------------------
     # Integration 8: Track-B Ed25519 Signed Registry + Mirror Race + HTTP 206 Resume

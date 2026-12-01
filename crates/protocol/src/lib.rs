@@ -244,6 +244,10 @@ pub struct MirrorRaceResult {
     pub tested: Vec<MirrorProbe>,
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
 /// External AI Agent adapter status (`agent-adapters`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct AgentAdapterStatus {
@@ -260,6 +264,8 @@ pub struct AgentAdapterStatus {
     pub skills_path: Option<String>,
     #[serde(default)]
     pub mcp_binary_exists: bool,
+    #[serde(default = "default_true_bool")]
+    pub mcp_handshake_ok: bool,
     #[serde(default)]
     pub supported_scopes: String,
     #[serde(default)]
@@ -316,6 +322,10 @@ pub struct RunTargetDef {
     pub inputs: Vec<RunTargetInputDef>,
     #[serde(default)]
     pub smoke_command: Option<String>,
+    #[serde(default)]
+    pub service_id: Option<String>,
+    #[serde(default, alias = "cwd")]
+    pub workdir: Option<String>,
 }
 
 /// Output of executing a `run.json` target safely (`preview-proxy`).
@@ -328,6 +338,8 @@ pub struct RunExecutionResult {
     pub stderr_excerpt: String,
     pub truncated: bool,
     pub full_log_path: Option<String>,
+    #[serde(default)]
+    pub stderr_log_path: Option<String>,
 }
 
 /// Redacted browser telemetry event captured by the Axum preview proxy.
@@ -401,7 +413,13 @@ pub struct BoardCard {
     #[serde(default)]
     pub owner_session_id: Option<String>,
     #[serde(default)]
+    pub lease_expires_at: Option<String>,
+    #[serde(default)]
+    pub baseline_commit: Option<String>,
+    #[serde(default)]
     pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub unattributed_dirty_count: u32,
 }
 
 /// Human-in-the-loop clarification or architecture choice option.
@@ -590,6 +608,29 @@ pub struct TemplateManifest {
     pub signature_b64: Option<String>,
 }
 
+/// Parameter definition extracted from a template's `wizard.schema.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateWizardField {
+    pub key: String,
+    pub title: String,
+    #[serde(default = "default_input_type")]
+    pub field_type: String,
+    #[serde(default)]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// User-modified managed file conflict preserved during template upgrade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateConflictItem {
+    pub path: String,
+    pub new_file_path: String,
+    pub diff_preview: String,
+}
+
 /// Dry-run security and contents inspection of a `.tplpkg` archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplatePreviewReport {
@@ -605,6 +646,10 @@ pub struct TemplatePreviewReport {
     pub signer_public_key_b64: Option<String>,
     #[serde(default)]
     pub signature_trust_level: String,
+    #[serde(default)]
+    pub wizard_fields: Vec<TemplateWizardField>,
+    #[serde(default = "default_true_bool")]
+    pub recipe_valid: bool,
 }
 
 /// Persistent local command execution audit trail record (`command_audit_logs`).
@@ -645,6 +690,12 @@ pub struct TemplateUpgradeReport {
     pub updated_files: Vec<String>,
     pub preserved_user_files: Vec<String>,
     pub conflict_warnings: Vec<String>,
+    #[serde(default)]
+    pub conflicted_files: Vec<TemplateConflictItem>,
+    #[serde(default)]
+    pub pending_managed_paths: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    pub fully_applied: bool,
 }
 
 /// Optional commercial cloud account & relay quota snapshot (`free` stays offline & login-free).
@@ -925,43 +976,29 @@ pub struct RegistryRefreshReport {
     pub verified_ed25519: bool,
 }
 
-/// Output of triggering external deployment panels (`1panel` / `coolify` / `dokploy`) or SSH (`russh`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
-pub struct DeployTriggerReport {
-    pub target: String,
-    pub version: String,
-    pub endpoint: Option<String>,
-    pub dry_run: bool,
-    pub triggered: bool,
-    pub token_configured: bool,
-    pub http_status: Option<u32>,
-    pub command_preview: String,
-    pub response_excerpt: String,
-}
-
-/// Persisted deployment trigger history item (`.wpmmcc-dev/deploy-history.json`).
+/// Persisted local offline delivery archive export record (`.wpmmcc-dev/export-history.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct DeployHistoryRecord {
     pub timestamp: String,
-    pub target: String,
     pub version: String,
     #[serde(default)]
-    pub endpoint: Option<String>,
-    pub triggered: bool,
+    pub archive_path: String,
     #[serde(default)]
-    pub http_status: Option<u32>,
+    pub sha256: String,
     #[serde(default)]
-    pub command_preview: String,
+    pub bundle_dir: String,
     #[serde(default)]
-    pub response_excerpt: String,
+    pub compose_project_name: String,
 }
 
-/// Persisted deployment history & existing release versions summary (`deploy.history.list`).
+/// Persisted local export history & existing release versions summary (`deploy.history.list`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct DeployHistoryReport {
     pub history: Vec<DeployHistoryRecord>,
     pub existing_versions: Vec<String>,
     pub suggested_next_version: String,
+    #[serde(default)]
+    pub corrupt_backup_warning: Option<String>,
 }
 
 /// Discovered host serial/UART port for embedded hardware workflows.
@@ -1156,16 +1193,6 @@ pub enum CommandRequest {
         #[serde(default)]
         strict: bool,
     },
-    ReleaseTrigger {
-        target: String,
-        version: String,
-        #[serde(default)]
-        endpoint: Option<String>,
-        #[serde(default)]
-        token: Option<String>,
-        #[serde(default)]
-        dry_run: bool,
-    },
     DeployHistoryList,
     ProjectDelete {
         project_id: String,
@@ -1192,6 +1219,10 @@ pub enum CommandRequest {
         name: String,
         version: String,
         description: String,
+        #[serde(default = "default_true_bool")]
+        clean_skeleton: bool,
+        #[serde(default)]
+        extra_managed_paths: Vec<String>,
     },
     TemplatePreview {
         template_path: String,
@@ -1204,9 +1235,17 @@ pub enum CommandRequest {
         overwrite: bool,
         #[serde(default)]
         allow_unsigned: bool,
+        #[serde(default)]
+        wizard_answers: BTreeMap<String, String>,
     },
     TemplateUpgrade {
         template_path: String,
+        #[serde(default)]
+        accept_conflicts: Vec<String>,
+        #[serde(default)]
+        accept_new_managed_paths: Vec<String>,
+        #[serde(default)]
+        wizard_answers: BTreeMap<String, String>,
     },
     CloudSessionStatus,
     CloudLogin {
@@ -1352,6 +1391,9 @@ pub enum CommandRequest {
         #[serde(default)]
         agent_id: Option<String>,
     },
+    BoardReleaseLease {
+        card_id: String,
+    },
 }
 
 /// Static descriptor for exhaustive L0-L3 security and contract audits.
@@ -1395,7 +1437,6 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     CommandDescriptor { command_id: "release.preflight", permission: PermissionLevel::L0Read, mcp_tool_name: None },
     CommandDescriptor { command_id: "release.prepare", permission: PermissionLevel::L2ControlledEnv, mcp_tool_name: Some("prepare_release_artifacts") },
     CommandDescriptor { command_id: "release.export", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
-    CommandDescriptor { command_id: "release.trigger", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
     CommandDescriptor { command_id: "deploy.history.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
     CommandDescriptor { command_id: "project.delete", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
     CommandDescriptor { command_id: "project.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
@@ -1440,6 +1481,7 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     CommandDescriptor { command_id: "board.checklist.toggle", permission: PermissionLevel::L3HumanOnly, mcp_tool_name: None },
     CommandDescriptor { command_id: "audit.log.list", permission: PermissionLevel::L0Read, mcp_tool_name: None },
     CommandDescriptor { command_id: "issue.claim", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: Some("manage_issues") },
+    CommandDescriptor { command_id: "board.release_lease", permission: PermissionLevel::L1LocalSoftWrite, mcp_tool_name: None },
 ];
 
 impl CommandRequest {
@@ -1477,7 +1519,6 @@ impl CommandRequest {
             Self::ReleasePreflight => "release.preflight",
             Self::ReleasePrepare { .. } => "release.prepare",
             Self::ReleaseExport { .. } => "release.export",
-            Self::ReleaseTrigger { .. } => "release.trigger",
             Self::DeployHistoryList => "deploy.history.list",
             Self::ProjectDelete { .. } => "project.delete",
             Self::ProjectList => "project.list",
@@ -1522,6 +1563,7 @@ impl CommandRequest {
             Self::BoardChecklistToggle { .. } => "board.checklist.toggle",
             Self::AuditLogList { .. } => "audit.log.list",
             Self::IssueClaim { .. } => "issue.claim",
+            Self::BoardReleaseLease { .. } => "board.release_lease",
         }
     }
 
@@ -1572,7 +1614,8 @@ impl CommandRequest {
             | Self::ProjectReindex
             | Self::ChangeDeltaCreate { .. }
             | Self::P2pSyncPack { .. }
-            | Self::DiagnosticsExport { .. } => PermissionLevel::L1LocalSoftWrite,
+            | Self::DiagnosticsExport { .. }
+            | Self::BoardReleaseLease { .. } => PermissionLevel::L1LocalSoftWrite,
             Self::ProjectInit { .. }
             | Self::EnvControl { .. }
             | Self::TestRun { .. }
@@ -1590,7 +1633,6 @@ impl CommandRequest {
             | Self::SecretSet { .. }
             | Self::VcsCheckpointRestore { .. }
             | Self::ReleaseExport { .. }
-            | Self::ReleaseTrigger { .. }
             | Self::ProjectDelete { .. }
             | Self::TemplateImport { .. }
             | Self::TemplateUpgrade { .. }
@@ -1646,6 +1688,7 @@ impl CommandRequest {
                     | Self::BoardChecklistToggle { .. }
                     | Self::AuditLogList { .. }
                     | Self::DeployHistoryList
+                    | Self::BoardReleaseLease { .. }
             )
     }
 }

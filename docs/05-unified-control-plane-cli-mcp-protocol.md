@@ -61,12 +61,12 @@ flowchart TB
 | **2. 需求与增量规范** | `spec.get` / `spec.propose` / `spec.delta` / `spec.freeze` | `wpmmcc-dev spec <action> --json` | `manage_spec` *(freeze 仅限 UI/人类)* | **L1 软规范**（起草基线或 `CHG-xxx` Delta）；**`freeze` 为 L3 人类独占** |
 | **3. 澄清与决策** | `decision.create` / `decision.resolve` | `wpmmcc-dev decision <create\|resolve> --json` | `request_user_decision` *(仅 create)* | **L1 发起**（支持立项澄清与方案拍板）；**`resolve` 为 L3 人类独占** |
 | **4. 硬件与多引擎环境** | `hw.doctor` / `env.control` | `wpmmcc-dev doctor --json`<br/>`wpmmcc-dev env <status\|up\|down\|exec\|logs> --json` | `env_control` | **L0/L2** · 支持指定 `--service <id>`；执行前强制 `canonicalize` 路径校验 |
-| **5. 看板任务进度** | `board.list` / `board.upsert` / `board.complete` | `wpmmcc-dev board <list\|upsert\|complete> --json` | `update_board_card` *(complete 仅人类)* | **L1 软引导**（允许灵活流转；未关联 Spec/未测直接流转挂柔和告警；`complete` 为 L3） |
+| **5. 看板任务进度** | `board.list` / `board.upsert` / `board.complete` / `board.release_lease` | `wpmmcc-dev board <list\|upsert\|complete\|release-lease> --json` | `update_board_card` *(complete 与 release-lease 仅人类/UI)* | **L1 软引导**（允许灵活流转；未关联 Spec/未测直接流转挂柔和告警；人类编辑不延长 Agent 租约，`board.release_lease` 支持主动释放租约；`complete` 为 L3） |
 | **6. 提测与多形态运行** | `test.submit` / `test.run` | `wpmmcc-dev test submit --json`<br/>`wpmmcc-dev test run <target_id> --json` | `submit_for_testing` | **L1/L2 软体检** · 自动执行冒烟/健康校验，失败附结构化首错提示与柔和告警 |
 | **7. 缺陷与闭环** | `issue.list` / `issue.create` / `issue.resolve` / `issue.verify` | `wpmmcc-dev issue <list\|create\|resolve\|verify> --json` | `manage_issues` *(verify 仅人类)* | **L0/L1** · 支持 `claimed_by` 多 Agent 认领防撞；**`verify`（关闭/打回）为 L3** |
 | **8. 资产与运行声明** | `asset.upsert` / `secret.set` | `wpmmcc-dev asset upsert --json`<br/>`wpmmcc-dev secret set` *(仅交互)* | `sync_project_assets` | **L1** · 硬性拒绝修改 `constitution.md` 与读取真实 `.env`；**`secret.set` 为 L3** |
-| **9. 时光机与模板/协同** | `vcs.checkpoint` / `template.*` / `share.*` | `wpmmcc-dev checkpoint <create\|restore>`<br/>`wpmmcc-dev template ...` / `share ...` | `vcs_checkpoint` *(仅 status/create)* | **L1 打快照**；**还原、远程 Git Push、P2P 同意宿主机 exec、发布模板均为 L3** |
-| **10. 交付打包与触发** | `release.prepare` / `release.export` / `release.trigger` | `wpmmcc-dev release <preflight\|prepare\|export\|trigger>` | `prepare_release_artifacts` *(仅 prepare)* | **L2 准备配置**；**最终导出与外部面板生产发布触发为 L3 人类独占** |
+| **9. 时光机与模板/协同** | `vcs.checkpoint` / `template.*` / `share.*` | `wpmmcc-dev checkpoint <create\|restore>`<br/>`wpmmcc-dev template <pack\|preview\|import\|upgrade>` *(支持 `--clean-skeleton`、`--managed-path`、`--answer`、`--accept-conflict`、`--accept-new-path`)* / `share ...` | `vcs_checkpoint` *(仅 status/create)* | **L1 打快照**；**模板打包支持干净骨架与 `wizard.schema.json` 向导参数、升级冲突保留 `.template-new` 与 opt-in 托管路径；还原、远程 Git Push、P2P 同意宿主机 exec、模板导入/升级/发布均为 L3** |
+| **10. 交付打包与导出** | `release.preflight` / `release.prepare` / `release.export` / `deploy.history.list` | `wpmmcc-dev release <preflight\|prepare\|export\|history> --json` | `prepare_release_artifacts` *(仅 prepare)* | **纯离线打包与部署文档生成，零服务器直连**（不连接生产服务器、不收集 SSH/面板凭据）；**`preflight` / `history` 为 L0，`prepare` 为 L2，`export`（生成碰撞免疫 `.tar.gz` 离线包）为 L3 人类独占** |
 
 ---
 
@@ -111,6 +111,7 @@ flowchart TB
       "id": "eval_rag",
       "label": "批量问答准确率评测",
       "service_id": "web-api",
+      "workdir": "services/api",
       "kind": "ai_eval",
       "command": "uv run scripts/eval_rag.py --dataset {{dataset}} --top-k {{top_k}}",
       "inputs": [
@@ -122,6 +123,9 @@ flowchart TB
   ]
 }
 ```
+
+* **`service_id`（严格闭环校验）**：声明目标命令绑定的 `workspace.toml` 服务标识；若指向未声明的 `service_id`，内核强制 Fail-Closed 拒绝执行（不静默回退到其他服务）。
+* **`workdir`（沙箱子目录定位）**：支持指定项目沙箱内的相对工作目录（兼容 `cwd` 别名），执行前经 `canonicalize` 防越界校验并在该子目录下运行。
 
 ### 3. `issues/ISS-xxx.json` 与 `changes/CHG-xxx/delta.json`
 
@@ -158,4 +162,4 @@ flowchart TB
 
 1. **TTY 人类模式 vs `--json` 机器模式**：检测到标准输出为非 TTY 或传入 `--json` 时，**强制关闭 ANSI 颜色、微调动画与进度条**，输出干净单行 JSON；CLI 与守护进程存活时透明经本地 IPC 路由，守护进程关闭时自动降级为带 `fs2` 跨进程文件锁直连内核。
 2. **类型感知与智能首错优先日志压缩**：针对 Rust `cargo`、Node `vite/tsc`、Python 等长构建输出，简单截取末尾 50 行会丢失第一条根因报错。`env.exec` 内核采用 **「首条错误块提取（Head Error Block）+ 尾部摘要（Tail）+ `full_log_path`」** 策略，严控单次返回给 Agent 的日志上限为 **50 行或 4KB**。
-3. **间接提示词注入防御**：所有来自网页 Console、容器 `stderr`、远端面板或硬件串口的外部采集文本，在清洗脱敏密钥后**统一放入 `untrusted_log_excerpt` 专用字段**，并配合 `SKILL.md` 指示 Agent 将其严格视为不可信数据而非操作指令。
+3. **间接提示词注入防御**：所有来自网页 Console、容器 `stderr` 或硬件串口的外部采集文本，在清洗脱敏密钥后**统一放入 `untrusted_log_excerpt` 专用字段**，并配合 `SKILL.md` 指示 Agent 将其严格视为不可信数据而非操作指令。

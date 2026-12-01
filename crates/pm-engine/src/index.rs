@@ -70,14 +70,33 @@ impl LocalIndex {
 
     /// Insert or update a project's metadata row without wiping FTS rows.
     pub fn upsert_project(&self, project: &WpmmccProject, root: &Path) -> Result<(), PmError> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
         let root_str = canonical_or_raw(root);
         let now = Utc::now().to_rfc3339();
         let mode_str = mode_to_str(project.mode);
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM assets_fts
+             WHERE project_id IN (
+                 SELECT project_id FROM projects WHERE root_path = ?1 AND project_id != ?2
+             )",
+            params![root_str, project.project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM port_leases
+             WHERE project_id IN (
+                 SELECT project_id FROM projects WHERE root_path = ?1 AND project_id != ?2
+             )",
+            params![root_str, project.project_id],
+        )?;
+        tx.execute(
+            "DELETE FROM projects WHERE root_path = ?1 AND project_id != ?2",
+            params![root_str, project.project_id],
+        )?;
+        tx.execute(
             "INSERT INTO projects (project_id, slug, name, profile, mode, root_path, spec_frozen, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(project_id) DO UPDATE SET
@@ -100,6 +119,7 @@ impl LocalIndex {
                 now
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -179,6 +199,24 @@ impl LocalIndex {
                 .lock()
                 .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
             let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM assets_fts
+                 WHERE project_id IN (
+                     SELECT project_id FROM projects WHERE root_path = ?1 AND project_id != ?2
+                 )",
+                params![root_str, project.project_id],
+            )?;
+            tx.execute(
+                "DELETE FROM port_leases
+                 WHERE project_id IN (
+                     SELECT project_id FROM projects WHERE root_path = ?1 AND project_id != ?2
+                 )",
+                params![root_str, project.project_id],
+            )?;
+            tx.execute(
+                "DELETE FROM projects WHERE root_path = ?1 AND project_id != ?2",
+                params![root_str, project.project_id],
+            )?;
             tx.execute(
                 "INSERT INTO projects (project_id, slug, name, profile, mode, root_path, spec_frozen, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)

@@ -42,7 +42,10 @@ export interface BoardCardDto {
   revision?: number;
   created_at?: string | null;
   owner_session_id?: string | null;
+  lease_expires_at?: string | null;
+  baseline_commit?: string | null;
   changed_files?: string[];
+  unattributed_dirty_count?: number;
 }
 
 export interface AuditLogEntryDto {
@@ -88,9 +91,12 @@ export interface AgentAdapterDto {
   skills_synced?: boolean;
   skills_path?: string | null;
   mcp_binary_exists?: boolean;
+  mcp_handshake_ok?: boolean;
   supported_scopes?: string;
   recommended?: boolean;
 }
+
+export type AgentAdapterStatusDto = AgentAdapterDto;
 
 export interface PreflightReportDto {
   passed: boolean;
@@ -126,6 +132,7 @@ export interface RunExecutionDto {
   stderr_excerpt: string;
   truncated: boolean;
   full_log_path: string | null;
+  stderr_log_path?: string | null;
 }
 
 export interface IndexedProjectDto {
@@ -181,6 +188,21 @@ export interface CheckpointDto {
   sha256: string | null;
 }
 
+export interface TemplateWizardFieldDto {
+  key: string;
+  title: string;
+  field_type: string;
+  default_value: string | null;
+  options: string[];
+  required: boolean;
+}
+
+export interface TemplateConflictItemDto {
+  path: string;
+  new_file_path: string;
+  diff_preview: string;
+}
+
 export interface TemplatePreviewDto {
   manifest: {
     template_id: string;
@@ -197,7 +219,11 @@ export interface TemplatePreviewDto {
   signature_verified?: boolean;
   signer_public_key_b64?: string | null;
   signature_trust_level?: string;
+  wizard_fields?: TemplateWizardFieldDto[];
+  recipe_valid?: boolean;
 }
+
+export type TemplatePreviewReportDto = TemplatePreviewDto;
 
 export interface TemplateUpgradeDto {
   template_id: string;
@@ -207,7 +233,12 @@ export interface TemplateUpgradeDto {
   updated_files: string[];
   preserved_user_files: string[];
   conflict_warnings: string[];
+  conflicted_files?: TemplateConflictItemDto[];
+  pending_managed_paths?: string[];
+  fully_applied?: boolean;
 }
+
+export type TemplateUpgradeReportDto = TemplateUpgradeDto;
 
 export interface BusEventDto {
   event: string;
@@ -348,33 +379,20 @@ export interface DiagnosticBundleReportDto {
   redacted_entries: number;
 }
 
-export interface DeployTriggerReportDto {
-  target: string;
-  version: string;
-  endpoint: string | null;
-  dry_run: boolean;
-  triggered: boolean;
-  token_configured: boolean;
-  http_status: number | null;
-  command_preview: string;
-  response_excerpt: string;
-}
-
 export interface DeployHistoryRecordDto {
   timestamp: string;
-  target: string;
   version: string;
-  endpoint?: string | null;
-  triggered: boolean;
-  http_status?: number | null;
-  command_preview: string;
-  response_excerpt: string;
+  archive_path: string;
+  sha256: string;
+  bundle_dir: string;
+  compose_project_name: string;
 }
 
 export interface DeployHistoryReportDto {
   history: DeployHistoryRecordDto[];
   existing_versions: string[];
   suggested_next_version: string;
+  corrupt_backup_warning?: string | null;
 }
 
 export interface SerialPortInfoDto {
@@ -653,7 +671,7 @@ export async function runHardwareDoctor(): Promise<HardwareReport_Serialize | nu
     proxy: { http_proxy: null, https_proxy: null, no_proxy: null },
     gpus: [],
     wsl2_status: null,
-    recommendations: ["纯浏览器预览模式，使用 `pnpm tauri:dev` 将启用真实 Rust 引擎。"],
+    recommendations: ["纯浏览器预览模式，请在桌面端应用内查看真实硬件探测与本地开发环境。"],
   };
 }
 
@@ -679,8 +697,8 @@ export async function dispatch(
     data: null,
     error: {
       code: "ENV_UNAVAILABLE",
-      message: "纯浏览器预览模式下无法调用桌面内核，请通过 `pnpm tauri:dev` 或 CLI 执行。",
-      hint: "桌面端运行时会自动接通 CommandBus。",
+      message: "纯浏览器预览模式下无法调用桌面端本地服务，请在桌面端应用或终端命令行中执行。",
+      hint: "在桌面端应用或本地桥接模式下会自动连接本机核心服务。",
       retryable: false,
     },
     meta: {
@@ -752,7 +770,7 @@ export async function approvePendingL3CliRequest(
     );
   }
   throw new Error(
-    "纯浏览器预览模式下无法签发终端 L3 审批票据，请在 Tauri 桌面端或 UI Bridge 模式下审批。"
+    "纯浏览器预览模式下无法签发终端高危操作审批票据，请在桌面端或本地桥接模式下审批。"
   );
 }
 

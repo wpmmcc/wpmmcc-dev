@@ -554,13 +554,19 @@ pub async fn execute_upstream_refund(
     state: &CloudState,
     order: &OrderRecord,
     refund_request_id: &str,
+    refund_attempt_id: &str,
     reason: &str,
 ) -> UpstreamRefundOutcome {
     match order.provider.as_str() {
-        "stripe" => execute_stripe_refund(state, order, refund_request_id, reason).await,
-        "alipay" => execute_alipay_refund(state, order, refund_request_id, reason).await,
+        "stripe" => {
+            execute_stripe_refund(state, order, refund_request_id, refund_attempt_id, reason).await
+        }
+        "alipay" => {
+            execute_alipay_refund(state, order, refund_request_id, refund_attempt_id, reason).await
+        }
         "wechat_pay" | "wechat" => {
-            execute_wechat_v3_refund(state, order, refund_request_id, reason).await
+            execute_wechat_v3_refund(state, order, refund_request_id, refund_attempt_id, reason)
+                .await
         }
         other => UpstreamRefundOutcome::transient_failed(format!(
             "未知支付渠道不支持上游退款: {other}"
@@ -722,6 +728,7 @@ async fn execute_stripe_refund(
     state: &CloudState,
     order: &OrderRecord,
     refund_request_id: &str,
+    refund_attempt_id: &str,
     reason: &str,
 ) -> UpstreamRefundOutcome {
     let Some(ref sk) = state.stripe_secret_key else {
@@ -756,6 +763,10 @@ async fn execute_stripe_refund(
         ("metadata[order_id]", order.order_id.clone()),
         (target_param, target_id),
     ];
+    let clean_attempt = refund_attempt_id.trim();
+    if !clean_attempt.is_empty() {
+        form_params.push(("metadata[refund_attempt_id]", clean_attempt.to_string()));
+    }
     if !reason.is_empty() {
         form_params.push(("metadata[reason]", reason.to_string()));
     }
@@ -815,6 +826,7 @@ async fn execute_alipay_refund(
     state: &CloudState,
     order: &OrderRecord,
     refund_request_id: &str,
+    refund_attempt_id: &str,
     reason: &str,
 ) -> UpstreamRefundOutcome {
     let (Some(gateway), Some(private_key_pem)) = (
@@ -839,6 +851,10 @@ async fn execute_alipay_refund(
         "refund_amount": format!("{:.2}", refundable_cents as f64 / 100.0),
         "out_request_no": refund_request_id,
     });
+    let clean_attempt = refund_attempt_id.trim();
+    if !clean_attempt.is_empty() {
+        biz_obj["refund_attempt_id"] = serde_json::Value::String(clean_attempt.to_string());
+    }
     if let Some(ref trade_no) = order.provider_trade_no
         && !trade_no.trim().is_empty()
     {
@@ -943,6 +959,7 @@ async fn execute_wechat_v3_refund(
     state: &CloudState,
     order: &OrderRecord,
     refund_request_id: &str,
+    refund_attempt_id: &str,
     reason: &str,
 ) -> UpstreamRefundOutcome {
     let (Some(api_base), Some(private_key_pem)) = (
@@ -972,6 +989,10 @@ async fn execute_wechat_v3_refund(
             "currency": order.currency
         }
     });
+    let clean_attempt = refund_attempt_id.trim();
+    if !clean_attempt.is_empty() {
+        payload["refund_attempt_id"] = serde_json::Value::String(clean_attempt.to_string());
+    }
     if !reason.is_empty() {
         payload["reason"] = serde_json::Value::String(reason.to_string());
     }
@@ -1257,10 +1278,16 @@ async fn revert_failed_refund_pending(
     order_id: &str,
     channel_status: &str,
     refund_provider_id: Option<&str>,
+    refund_attempt_id: Option<&str>,
 ) -> Result<bool, CloudError> {
     let reverted = if let Some(pg) = &state.pg_store {
-        pg.revert_failed_refund_pending(order_id, channel_status, refund_provider_id)
-            .await?
+        pg.revert_failed_refund_pending(
+            order_id,
+            channel_status,
+            refund_provider_id,
+            refund_attempt_id,
+        )
+        .await?
     } else {
         let mut conn = state.db.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
@@ -1269,6 +1296,7 @@ async fn revert_failed_refund_pending(
             order_id,
             channel_status,
             refund_provider_id,
+            refund_attempt_id,
         )?;
         tx.commit()?;
         r
@@ -1361,6 +1389,10 @@ async fn handle_stripe_webhook(
         .get("metadata")
         .and_then(|m| m.as_object())
         .and_then(|m| extract_str(m, "order_id"));
+    let metadata_refund_attempt_id = obj
+        .get("metadata")
+        .and_then(|m| m.as_object())
+        .and_then(|m| extract_str(m, "refund_attempt_id"));
     let client_ref_order_id = extract_str(obj, "client_reference_id");
 
     match event_type {
@@ -1583,6 +1615,7 @@ async fn handle_stripe_webhook(
                     &order_id,
                     &ref_status,
                     refund_id.as_deref(),
+                    metadata_refund_attempt_id.as_deref(),
                 )
                 .await?;
                 return Ok(serde_json::json!({
@@ -2139,6 +2172,11 @@ async fn handle_wechat_v3_webhook(
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let refund_attempt_id = resource_val
+                .get("refund_attempt_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let order_id = match resource_val["out_trade_no"]
                 .as_str()
                 .map(str::trim)
@@ -2156,8 +2194,14 @@ async fn handle_wechat_v3_webhook(
             } else {
                 "failed"
             };
-            let reverted =
-                revert_failed_refund_pending(state, &order_id, chan_status, refund_id).await?;
+            let reverted = revert_failed_refund_pending(
+                state,
+                &order_id,
+                chan_status,
+                refund_id,
+                refund_attempt_id,
+            )
+            .await?;
             Ok(serde_json::json!({
                 "ok": true,
                 "code": "SUCCESS",

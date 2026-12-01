@@ -266,13 +266,13 @@ pub fn render_default_workspace_toml(
 }
 
 /// Render sensible default `run.json` for a given `ProjectProfile`.
-pub fn render_default_run_json(profile: wpmmcc_protocol::ProjectProfile) -> String {
+pub fn render_default_run_json(_profile: wpmmcc_protocol::ProjectProfile) -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "schema_version": "1.0",
         "targets": [
             {
                 "id": "smoke_demo",
-                "label": format!("{} 示例自检任务", profile.as_str()),
+                "label": "示例占位自检（非真实业务测试）",
                 "description": "无需输入参数即可直接验证环境执行能力",
                 "command": "echo wpmmcc-dev smoke check ok",
                 "inputs": [],
@@ -745,7 +745,10 @@ mod tests {
             revision: 1,
             created_at: None,
             owner_session_id: None,
+            lease_expires_at: None,
+            baseline_commit: None,
             changed_files: vec![],
+            unattributed_dirty_count: 0,
         };
         atomic_write_json(&proj_dir.join("board/TASK-101.json"), &card).unwrap();
 
@@ -1244,5 +1247,38 @@ mod tests {
             .unwrap();
         assert_ne!(p2, pref);
         assert!((18100..=18999).contains(&p2));
+    }
+
+    #[test]
+    fn sa08_upsert_and_reindex_replace_stale_root_path_without_unique_conflict() {
+        let dir = TempDirGuard::new("sa08-root-unique");
+        let proj_dir = dir.0.join("shared_dir");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let idx = index::LocalIndex::open(&dir.0.join("index.sqlite")).unwrap();
+
+        let p1 = seed_sample_project(&proj_dir, "First Init");
+        idx.reindex_project_from_fs(&proj_dir).unwrap();
+        assert_eq!(idx.list_projects().unwrap().len(), 1);
+
+        // Re-initialize same directory with a brand-new project_id!
+        let p2 = seed_sample_project(&proj_dir, "Second Init");
+        assert_ne!(p1.project_id, p2.project_id);
+
+        // Both upsert_project AND reindex_project_from_fs MUST succeed with ZERO UNIQUE constraint error!
+        idx.upsert_project(&p2, &proj_dir).unwrap();
+        let listed = idx.list_projects().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].project_id, p2.project_id);
+
+        let p3 = seed_sample_project(&proj_dir, "Third Init");
+        idx.reindex_project_from_fs(&proj_dir).unwrap();
+        let listed2 = idx.list_projects().unwrap();
+        assert_eq!(listed2.len(), 1);
+        assert_eq!(listed2[0].project_id, p3.project_id);
+
+        // Also check placeholder smoke_demo label
+        let run_json = render_default_run_json(ProjectProfile::Web);
+        assert!(run_json.contains("示例占位自检（非真实业务测试）"));
+        assert!(run_json.contains("wpmmcc-dev smoke check ok"));
     }
 }

@@ -639,16 +639,74 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
 #[derive(Debug, Deserialize)]
 struct RunManifestFile {
     #[serde(default)]
+    schema_version: Option<String>,
+    #[serde(default)]
     targets: Vec<RunTargetDef>,
+    #[serde(flatten)]
+    unknown_fields: BTreeMap<String, serde_json::Value>,
 }
 
-/// Load declarative test targets from `<project_root>/run.json`.
+fn validate_relative_workdir_str(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(format!("run.json workdir 禁止使用绝对路径: {trimmed}"));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(format!("run.json workdir 禁止越界路径片段 `..`: {trimmed}"));
+    }
+    Ok(())
+}
+
+/// Parse and strictly validate declarative `run.json` manifest content.
+pub fn parse_and_validate_run_manifest(raw: &str) -> Result<Vec<RunTargetDef>, String> {
+    let parsed: RunManifestFile =
+        serde_json::from_str(raw).map_err(|e| format!("解析 run.json 失败: {e}"))?;
+    if let Some(ref ver) = parsed.schema_version
+        && ver.trim() != "1.0"
+    {
+        return Err(format!(
+            "不支持的 run.json schema_version `{ver}`，当前仅支持 \"1.0\""
+        ));
+    }
+    let bad_keys: Vec<&str> = parsed
+        .unknown_fields
+        .keys()
+        .map(String::as_str)
+        .filter(|k| *k != "extensions")
+        .collect();
+    if !bad_keys.is_empty() {
+        return Err(format!(
+            "run.json 包含不支持的顶级字段: {}（扩展字段请放入 \"extensions\"）",
+            bad_keys.join(", ")
+        ));
+    }
+    for target in &parsed.targets {
+        if let Some(ref wd) = target.workdir {
+            validate_relative_workdir_str(wd)?;
+        }
+    }
+    Ok(parsed.targets)
+}
+
+/// Load and validate declarative test targets from `<project_root>/run.json`.
 pub fn load_run_targets(project_root: &Path) -> Result<Vec<RunTargetDef>, String> {
     let raw = fs::read_to_string(project_root.join("run.json"))
         .map_err(|e| format!("读取 run.json 失败: {e}"))?;
-    let parsed: RunManifestFile =
-        serde_json::from_str(&raw).map_err(|e| format!("解析 run.json 失败: {e}"))?;
-    Ok(parsed.targets)
+    parse_and_validate_run_manifest(&raw)
 }
 
 /// Safely execute a `run.json` target with strict injection & sandbox checks.
@@ -668,11 +726,121 @@ pub async fn execute_run_target(
     .await
 }
 
-async fn execute_run_target_with_timeout(
+/// Safely execute a `run.json` target using an optional `EnvContext` (for allocated ports and container exec).
+pub async fn execute_run_target_in_context(
     project_root: &Path,
     target_id: &str,
     inputs: &BTreeMap<String, String>,
     scoped_env: &BTreeMap<String, String>,
+    env_ctx: Option<&wpmmcc_env_providers::EnvContext>,
+) -> Result<RunExecutionResult, String> {
+    execute_run_target_in_context_with_timeout(
+        project_root,
+        target_id,
+        inputs,
+        scoped_env,
+        env_ctx,
+        Duration::from_secs(30),
+    )
+    .await
+}
+
+/// Safely execute a `run.json` target with an explicit timeout.
+pub async fn execute_run_target_with_timeout(
+    project_root: &Path,
+    target_id: &str,
+    inputs: &BTreeMap<String, String>,
+    scoped_env: &BTreeMap<String, String>,
+    timeout_dur: Duration,
+) -> Result<RunExecutionResult, String> {
+    execute_run_target_in_context_with_timeout(
+        project_root,
+        target_id,
+        inputs,
+        scoped_env,
+        None,
+        timeout_dur,
+    )
+    .await
+}
+
+fn sanitize_log_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "target".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn read_project_id_fallback(project_root: &Path) -> String {
+    fs::read_to_string(project_root.join("wpmmcc.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("project_id").and_then(|id| id.as_str()).map(ToString::to_string))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+fn persist_run_logs_and_build_result(
+    project_root: &Path,
+    target_id: &str,
+    exit_code: i32,
+    duration_ms: u32,
+    stdout_raw: &str,
+    stderr_raw: &str,
+) -> RunExecutionResult {
+    let ts_ms = Utc::now().timestamp_millis();
+    let safe_id = sanitize_log_stem(target_id);
+    let logs_dir = project_root.join(".wpmmcc-dev/logs");
+    let _ = fs::create_dir_all(&logs_dir);
+
+    let combined_doc = format!(
+        "=== target: {target_id} | exit_code: {exit_code} ===\n[stdout]\n{stdout_raw}\n[stderr]\n{stderr_raw}\n"
+    );
+    let redacted_combined = redact_secrets(&combined_doc);
+    let ts_log_file = logs_dir.join(format!("run-{safe_id}-{ts_ms}.log"));
+    let latest_log_file = logs_dir.join(format!("run-{safe_id}.log"));
+    let full_log_path = if fs::write(&ts_log_file, &redacted_combined).is_ok() {
+        let _ = fs::write(&latest_log_file, &redacted_combined);
+        Some(ts_log_file.to_string_lossy().to_string())
+    } else {
+        None
+    };
+
+    let out_comp = compress_build_log(stdout_raw, None);
+    let stderr_dest = (!stderr_raw.is_empty())
+        .then(|| logs_dir.join(format!("run-{safe_id}-{ts_ms}-stderr.log")));
+    let err_comp = compress_build_log(stderr_raw, stderr_dest.as_deref());
+
+    RunExecutionResult {
+        target_id: target_id.to_string(),
+        exit_code,
+        duration_ms,
+        stdout_excerpt: out_comp.excerpt,
+        stderr_excerpt: err_comp.excerpt,
+        truncated: out_comp.truncated || err_comp.truncated || combined_doc.len() > 4096,
+        full_log_path,
+        stderr_log_path: err_comp.full_log_path,
+    }
+}
+
+/// Safely execute a `run.json` target with full service-binding, container exec, and timeout control.
+pub async fn execute_run_target_in_context_with_timeout(
+    project_root: &Path,
+    target_id: &str,
+    inputs: &BTreeMap<String, String>,
+    scoped_env: &BTreeMap<String, String>,
+    env_ctx: Option<&wpmmcc_env_providers::EnvContext>,
     timeout_dur: Duration,
 ) -> Result<RunExecutionResult, String> {
     let targets = load_run_targets(project_root)?;
@@ -680,6 +848,41 @@ async fn execute_run_target_with_timeout(
         .into_iter()
         .find(|t| t.id == target_id)
         .ok_or_else(|| format!("run.json 中未找到目标 `{target_id}`"))?;
+
+    // Resolve bound ServiceSpec up front so we know whether execution targets a POSIX container or host shell.
+    let bound_service: Option<wpmmcc_env_providers::ServiceSpec> =
+        if let Some(svc_id) = target.service_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let recipe = wpmmcc_env_providers::load_workspace_recipe(project_root).map_err(|e| {
+                format!("目标 `{target_id}` 绑定了服务 `{svc_id}`，但加载 workspace.toml 失败: {e}")
+            })?;
+            let svc = recipe
+                .services
+                .into_iter()
+                .find(|s| s.id == svc_id)
+                .ok_or_else(|| {
+                    format!("run.json 目标 `{target_id}` 绑定的服务 `{svc_id}` 未在 workspace.toml 中声明")
+                })?;
+            Some(svc)
+        } else {
+            None
+        };
+
+    let is_container_target = bound_service
+        .as_ref()
+        .is_some_and(|svc| wpmmcc_env_providers::is_compose_provider(&svc.provider));
+
+    // Resolve and strictly validate workdir inside project_root sandbox.
+    let effective_workdir_rel = target
+        .workdir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| bound_service.as_ref().map(|s| s.workdir.as_str()))
+        .unwrap_or(".");
+    validate_relative_workdir_str(effective_workdir_rel)?;
+    let effective_workdir_abs =
+        wpmmcc_env_providers::resolve_workdir_in_project(project_root, effective_workdir_rel)
+            .map_err(|e| e.to_string())?;
 
     let mut cmd_str = target.command.clone();
     let mut input_envs: Vec<(String, String)> = Vec::new();
@@ -697,7 +900,7 @@ async fn execute_run_target_with_timeout(
         validate_safe_input(&field.input_type, &val)?;
         let env_var = format!("WPMMCC_RUN_INPUT_{idx}");
         let placeholder = format!("{{{{{}}}}}", field.name);
-        let env_ref = if cfg!(target_os = "windows") {
+        let env_ref = if !is_container_target && cfg!(target_os = "windows") {
             format!("\"%{env_var}%\"")
         } else {
             format!("\"${env_var}\"")
@@ -714,8 +917,107 @@ async fn execute_run_target_with_timeout(
     }
 
     let started = Instant::now();
+
+    // Container-bound run target: execute strictly inside the OCI container, NEVER falling back to host.
+    if let Some(ref svc) = bound_service
+        && is_container_target
+    {
+        let mut merged_scoped = env_ctx
+            .map(|c| c.scoped_env.clone())
+            .unwrap_or_default();
+        for (k, v) in scoped_env {
+            merged_scoped.insert(k.clone(), v.clone());
+        }
+        let effective_ctx = wpmmcc_env_providers::EnvContext {
+            project_id: env_ctx
+                .map(|c| c.project_id.clone())
+                .unwrap_or_else(|| read_project_id_fallback(project_root)),
+            project_root: project_root.to_path_buf(),
+            scoped_env: merged_scoped,
+            allocated_ports: env_ctx
+                .map(|c| c.allocated_ports.clone())
+                .unwrap_or_default(),
+        };
+        let mut extra_env = BTreeMap::new();
+        for (k, v) in input_envs {
+            extra_env.insert(k, v);
+        }
+        let container_workdir = target
+            .workdir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+            .or_else(|| {
+                svc.extensions
+                    .get("container_workdir")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let exec_res = wpmmcc_env_providers::exec_compose_service_with_options(
+            &effective_ctx,
+            svc,
+            &cmd_str,
+            container_workdir,
+            &extra_env,
+            timeout_dur,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let stdout_full = exec_res
+            .stdout
+            .full_log_path
+            .as_deref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .unwrap_or_else(|| exec_res.stdout.excerpt.clone());
+        let stderr_full = exec_res
+            .stderr
+            .full_log_path
+            .as_deref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .unwrap_or_else(|| exec_res.stderr.excerpt.clone());
+
+        return Ok(persist_run_logs_and_build_result(
+            project_root,
+            target_id,
+            exec_res.exit_code,
+            started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+            &stdout_full,
+            &stderr_full,
+        ));
+    }
+
+    // Local host execution path.
     let mut declared_runtimes: BTreeMap<String, String> = BTreeMap::new();
-    if let Ok(recipe) = wpmmcc_env_providers::load_workspace_recipe(project_root) {
+    let mut effective_env = env_ctx
+        .map(|c| c.scoped_env.clone())
+        .unwrap_or_default();
+    for (k, v) in scoped_env {
+        effective_env.insert(k.clone(), v.clone());
+    }
+
+    if let Some(ref svc) = bound_service {
+        // Use ONLY the bound service's declared runtimes and allocated port!
+        for (k, v) in &svc.runtimes {
+            if !v.trim().is_empty() {
+                declared_runtimes.insert(k.clone(), v.clone());
+            }
+        }
+        let temp_ctx = wpmmcc_env_providers::EnvContext {
+            project_id: env_ctx
+                .map(|c| c.project_id.clone())
+                .unwrap_or_else(|| read_project_id_fallback(project_root)),
+            project_root: project_root.to_path_buf(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: env_ctx
+                .map(|c| c.allocated_ports.clone())
+                .unwrap_or_default(),
+        };
+        for (k, v) in wpmmcc_env_providers::service_port_env_vars(&temp_ctx, svc, None) {
+            effective_env.entry(k).or_insert(v);
+        }
+    } else if let Ok(recipe) = wpmmcc_env_providers::load_workspace_recipe(project_root) {
         for svc in recipe.services {
             for (k, v) in svc.runtimes {
                 if !v.trim().is_empty() {
@@ -725,7 +1027,6 @@ async fn execute_run_target_with_timeout(
         }
     }
 
-    let mut effective_env = scoped_env.clone();
     for (k, v) in input_envs {
         effective_env.insert(k, v);
     }
@@ -757,7 +1058,7 @@ async fn execute_run_target_with_timeout(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    cmd.current_dir(project_root)
+    cmd.current_dir(&effective_workdir_abs)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -855,26 +1156,17 @@ async fn execute_run_target_with_timeout(
 
     let stdout_bytes = out_buf.lock().map(|g| g.clone()).unwrap_or_default();
     let stderr_bytes = err_buf.lock().map(|g| g.clone()).unwrap_or_default();
-
-    let log_file = project_root
-        .join(".wpmmcc-dev/logs")
-        .join(format!("run-{target_id}.log"));
     let stdout_raw = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr_raw = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
-    let combined_raw = format!("{stdout_raw}\n{stderr_raw}");
-    let out_comp = compress_build_log(&stdout_raw, Some(&log_file));
-    let err_comp = compress_build_log(&stderr_raw, None);
-
-    Ok(RunExecutionResult {
-        target_id: target_id.to_string(),
-        exit_code: status.code().unwrap_or(-1),
-        duration_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
-        stdout_excerpt: out_comp.excerpt,
-        stderr_excerpt: err_comp.excerpt,
-        truncated: out_comp.truncated || err_comp.truncated || combined_raw.len() > 4096,
-        full_log_path: out_comp.full_log_path,
-    })
+    Ok(persist_run_logs_and_build_result(
+        project_root,
+        target_id,
+        status.code().unwrap_or(-1),
+        started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+        &stdout_raw,
+        &stderr_raw,
+    ))
 }
 
 fn validate_safe_input(input_type: &str, val: &str) -> Result<(), String> {
@@ -1505,6 +1797,187 @@ python = "3.12"
                 "background grandchild PID {gpid} MUST be killed"
             );
         }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sa04_parse_and_validate_run_manifest_rejects_bad_schema_unknown_fields_and_escaping_workdir() {
+        // 1. Bad schema_version
+        let err = parse_and_validate_run_manifest(r#"{"schema_version":"2.0","targets":[]}"#)
+            .unwrap_err();
+        assert!(err.contains("schema_version"), "err={err}");
+
+        // 2. Unknown top-level field
+        let err = parse_and_validate_run_manifest(
+            r#"{"schema_version":"1.0","targets":[],"bogus":123}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("bogus"), "err={err}");
+
+        // 3. Extensions allowed
+        let ok = parse_and_validate_run_manifest(
+            r#"{"schema_version":"1.0","targets":[],"extensions":{"owner":"qa"}}"#,
+        )
+        .unwrap();
+        assert!(ok.is_empty());
+
+        // 4. Escaping workdir rejected
+        let err = parse_and_validate_run_manifest(
+            r#"{"schema_version":"1.0","targets":[{"id":"t","label":"T","command":"echo hi","workdir":"../outside"}]}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("workdir"), "err={err}");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn sa02_il02_run_target_binds_service_workdir_ports_container_exec_and_persists_combined_and_stderr_logs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("sa02-il02");
+        fs::create_dir_all(dir.join("services/api")).unwrap();
+        fs::create_dir_all(dir.join("deploy")).unwrap();
+        fs::write(
+            dir.join("deploy/docker-compose.yml"),
+            "services:\n  api:\n    image: alpine:3.20\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("workspace.toml"),
+            r#"schema_version = "1.0"
+profile = "monorepo"
+
+[[services]]
+id = "local_api"
+label = "Local API"
+provider = "mise"
+workdir = "services/api"
+port = 18555
+
+[[services]]
+id = "box_api"
+label = "Container API"
+provider = "docker-compose"
+compose_file = "deploy/docker-compose.yml"
+compose_service = "api"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("run.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": "1.0",
+                "targets": [
+                    {
+                        "id": "local_check",
+                        "label": "Local Check",
+                        "service_id": "local_api",
+                        "command": "pwd; echo \"PORT=$PORT\"; echo '{\"token\":\"secret_out_123\"}'; echo '{\"auth_token\":\"secret_err_456\"}' >&2",
+                        "inputs": []
+                    },
+                    {
+                        "id": "missing_svc",
+                        "label": "Missing Svc",
+                        "service_id": "does_not_exist",
+                        "command": "echo hi",
+                        "inputs": []
+                    },
+                    {
+                        "id": "box_check",
+                        "label": "Container Check",
+                        "service_id": "box_api",
+                        "command": "echo \"INPUT={{msg}}\"",
+                        "inputs": [{
+                            "name": "msg",
+                            "label": "Msg",
+                            "type": "string",
+                            "required": true
+                        }]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Bound local service runs in `services/api`, injects allocated port, persists combined + stderr redacted logs
+        let mut alloc = BTreeMap::new();
+        alloc.insert("local_api".to_string(), 18777);
+        let ctx = wpmmcc_env_providers::EnvContext {
+            project_id: "proj_sa02".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: alloc,
+        };
+        let local_res = execute_run_target_in_context(
+            &dir,
+            "local_check",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(&ctx),
+        )
+        .await
+        .unwrap();
+        assert_eq!(local_res.exit_code, 0);
+        assert!(local_res.stdout_excerpt.contains("services/api"), "stdout={}", local_res.stdout_excerpt);
+        assert!(local_res.stdout_excerpt.contains("PORT=18777"), "stdout={}", local_res.stdout_excerpt);
+
+        let full_log = PathBuf::from(local_res.full_log_path.expect("full_log_path"));
+        let stderr_log = PathBuf::from(local_res.stderr_log_path.expect("stderr_log_path"));
+        assert!(full_log.is_file());
+        assert!(stderr_log.is_file());
+        let full_body = fs::read_to_string(&full_log).unwrap();
+        assert!(full_body.contains("[stdout]") && full_body.contains("[stderr]") && full_body.contains("exit_code: 0"));
+        assert!(!full_body.contains("secret_out_123") && !full_body.contains("secret_err_456"));
+        let err_body = fs::read_to_string(&stderr_log).unwrap();
+        assert!(!err_body.contains("secret_err_456") && err_body.contains("***REDACTED***"));
+        assert!(dir.join(".wpmmcc-dev/logs/run-local_check.log").is_file());
+
+        // 2. Missing service_id rejected explicitly
+        let miss_err = execute_run_target(&dir, "missing_svc", &BTreeMap::new(), &BTreeMap::new())
+            .await
+            .unwrap_err();
+        assert!(miss_err.contains("does_not_exist"), "miss_err={miss_err}");
+
+        // 3. Compose service fails closed when CLI missing (NEVER falls back to host!)
+        let mut no_cli_env = BTreeMap::new();
+        no_cli_env.insert("PATH".to_string(), String::new());
+        let mut inputs = BTreeMap::new();
+        inputs.insert("msg".to_string(), "hello_box".to_string());
+        let err_no_cli = execute_run_target(&dir, "box_check", &inputs, &no_cli_env)
+            .await
+            .unwrap_err();
+        assert!(
+            err_no_cli.contains("podman") || err_no_cli.contains("docker"),
+            "err_no_cli={err_no_cli}"
+        );
+
+        // 4. Compose service with mock docker executes inside container forwarding -e WPMMCC_RUN_INPUT_0
+        let fake_bin = dir.join("fakebin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let args_log = dir.join("box_docker.log");
+        let docker_bin = fake_bin.join("docker");
+        fs::write(
+            &docker_bin,
+            format!(
+                "#!/bin/sh\necho \"DOCKER:$*\" >> \"{}\"\necho \"IN_CONTAINER_OK\"\necho \"box_warn\" >&2\nexit 0\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut box_env = BTreeMap::new();
+        box_env.insert("PATH".to_string(), fake_bin.to_string_lossy().to_string());
+        let box_res = execute_run_target_in_context(&dir, "box_check", &inputs, &box_env, Some(&ctx))
+            .await
+            .unwrap();
+        assert_eq!(box_res.exit_code, 0);
+        assert!(box_res.stdout_excerpt.contains("IN_CONTAINER_OK"));
+        assert!(box_res.stderr_log_path.is_some());
+        let recorded = fs::read_to_string(&args_log).unwrap();
+        assert!(recorded.contains("exec -T -e WPMMCC_RUN_INPUT_0=hello_box api sh -lc"), "recorded={recorded}");
 
         let _ = fs::remove_dir_all(dir);
     }

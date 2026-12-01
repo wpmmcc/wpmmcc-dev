@@ -1,9 +1,8 @@
 //! 5-check offline release preflight gate and standard self-contained delivery bundler (DOC-09).
 
-pub mod deploy_trigger;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -13,7 +12,10 @@ use flate2::write::GzEncoder;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
-use wpmmcc_protocol::{PreflightFinding, ReleasePreflightReport, WpmmccProject};
+use wpmmcc_protocol::{
+    DeployHistoryRecord, DeployHistoryReport, PreflightFinding, ReleasePreflightReport,
+    WpmmccProject,
+};
 
 const ANY_DEPTH_SKIP_DIRS: &[&str] = &[
     ".git",
@@ -63,36 +65,272 @@ fn is_symlink_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Derive a deterministic, collision-resistant ASCII Compose namespace.
-/// Projects whose slug fell back to `"wpmmcc-project"` (e.g. non-ASCII names) or is empty
-/// receive a unique `wpmmcc-<last8_alnum>` namespace derived from `project_id`.
-pub(crate) fn effective_compose_namespace(project_slug: &str, project_id: &str) -> String {
-    let clean = project_slug.trim().to_ascii_lowercase();
-    if !clean.is_empty()
-        && clean != "wpmmcc-project"
-        && clean
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && clean
-            .as_bytes()
-            .first()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-    {
-        return clean;
+/// Derive a deterministic, globally collision-free, lowercase ASCII deploy slug (`<= 57` chars)
+/// used consistently for Compose `name:`, Docker image prefixes, release archive filenames,
+/// `release-manifest.json`, and `DEPLOY.md`.
+pub fn effective_deploy_slug(project: &WpmmccProject) -> String {
+    let mut clean = String::new();
+    let mut last_dash = false;
+    for ch in project.slug.chars() {
+        let low = ch.to_ascii_lowercase();
+        if low.is_ascii_lowercase() || low.is_ascii_digit() {
+            clean.push(low);
+            last_dash = false;
+        } else if low == '-' && !clean.is_empty() && !last_dash {
+            clean.push('-');
+            last_dash = true;
+        }
     }
-    let alnum: String = project_id
+    let trimmed_clean = clean.trim_matches('-');
+    let base = if trimmed_clean.is_empty() {
+        "wpmmcc".to_string()
+    } else {
+        trimmed_clean.to_string()
+    };
+
+    let alnum: String = project
+        .project_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    let suffix = if alnum.len() > 8 {
+    let tail8 = if alnum.len() >= 8 {
         &alnum[alnum.len() - 8..]
     } else if !alnum.is_empty() {
         &alnum
     } else {
-        "default"
+        "00000000"
     };
-    format!("wpmmcc-{suffix}")
+
+    let expected_suffix = format!("-{tail8}");
+    if base.ends_with(&expected_suffix) && base.len() <= 64 {
+        return base;
+    }
+
+    let prefix_slice = if base.len() > 48 {
+        &base[..48]
+    } else {
+        base.as_str()
+    };
+    let prefix = prefix_slice.trim_matches('-');
+    let prefix = if prefix.is_empty() { "wpmmcc" } else { prefix };
+    format!("{prefix}-{tail8}")
+}
+
+/// Strictly parse a SemVer release directory name (`v<major>.<minor>.<patch>[-prerelease][+build]`).
+/// Rejects unrelated directories such as `vendor-tools` or `v1.2`.
+pub fn parse_strict_semver_dir(dir_name: &str) -> Option<(u64, u64, u64, String)> {
+    let rest = dir_name.strip_prefix('v')?;
+    parse_strict_semver_value(rest)
+}
+
+fn parse_strict_semver_value(raw: &str) -> Option<(u64, u64, u64, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_idx = trimmed.find(['-', '+']);
+    let (core, suffix) = match split_idx {
+        Some(idx) => (&trimmed[..idx], Some(&trimmed[idx..])),
+        None => (trimmed, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    for p in &parts {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let major = parts[0].parse::<u64>().ok()?;
+    let minor = parts[1].parse::<u64>().ok()?;
+    let patch = parts[2].parse::<u64>().ok()?;
+
+    if let Some(suf) = suffix {
+        let body = &suf[1..];
+        if body.is_empty()
+            || !body
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+            || body.starts_with('.')
+            || body.ends_with('.')
+            || body.contains("..")
+        {
+            return None;
+        }
+    }
+
+    Some((major, minor, patch, trimmed.to_string()))
+}
+
+fn backup_corrupt_history_file(project_root: &Path, history_path: &Path) -> Result<PathBuf, String> {
+    let meta_dir = project_root.join(".wpmmcc-dev");
+    fs::create_dir_all(&meta_dir).map_err(|e| format!("创建 .wpmmcc-dev 目录失败: {e}"))?;
+    let ts = Utc::now().format("%Y%m%d%H%M%S%3f");
+    let mut backup_path = meta_dir.join(format!("export-history.corrupt-{ts}.bak"));
+    let mut suffix = 1u32;
+    while backup_path.exists() {
+        backup_path = meta_dir.join(format!("export-history.corrupt-{ts}-{suffix}.bak"));
+        suffix += 1;
+    }
+    fs::rename(history_path, &backup_path).map_err(|e| {
+        format!(
+            "备份损坏的导出历史文件至 `{}` 失败: {e}",
+            backup_path.display()
+        )
+    })?;
+    Ok(backup_path)
+}
+
+fn write_export_history_atomic(
+    project_root: &Path,
+    records: &[DeployHistoryRecord],
+) -> Result<(), String> {
+    let meta_dir = project_root.join(".wpmmcc-dev");
+    fs::create_dir_all(&meta_dir).map_err(|e| format!("创建 .wpmmcc-dev 目录失败: {e}"))?;
+    let history_path = meta_dir.join("export-history.json");
+    let ts = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let tmp_path = meta_dir.join(format!(".export-history.{ts}.{}.tmp", std::process::id()));
+    let payload = serde_json::to_string_pretty(records)
+        .map_err(|e| format!("序列化导出历史失败: {e}"))?
+        + "\n";
+    {
+        let mut f = File::create(&tmp_path)
+            .map_err(|e| format!("创建导出历史临时文件失败: {e}"))?;
+        f.write_all(payload.as_bytes())
+            .map_err(|e| format!("写入导出历史临时文件失败: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("落盘导出历史临时文件失败: {e}"))?;
+    }
+    fs::rename(&tmp_path, &history_path).map_err(|e| format!("原子提交导出历史失败: {e}"))?;
+    Ok(())
+}
+
+/// Atomically append a local delivery export record to `.wpmmcc-dev/export-history.json`.
+/// If the existing JSON file is corrupted, backs it up to `.wpmmcc-dev/export-history.corrupt-<ts>.bak`
+/// and returns a recovery warning instead of silently wiping data.
+pub fn append_export_history(
+    project_root: &Path,
+    rec: &DeployHistoryRecord,
+) -> Result<Option<String>, String> {
+    let history_path = project_root.join(".wpmmcc-dev/export-history.json");
+    let mut warning: Option<String> = None;
+    let mut records: Vec<DeployHistoryRecord> = if history_path.is_file() {
+        match fs::read_to_string(&history_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<DeployHistoryRecord>>(&raw).ok())
+        {
+            Some(list) => list,
+            None => {
+                let bak = backup_corrupt_history_file(project_root, &history_path)?;
+                warning = Some(format!(
+                    "检测到损坏的 .wpmmcc-dev/export-history.json，已自动备份至 `{}` 并重建历史记录",
+                    bak.display()
+                ));
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    records.push(rec.clone());
+    const MAX_HISTORY_RECORDS: usize = 200;
+    if records.len() > MAX_HISTORY_RECORDS {
+        let drop_n = records.len() - MAX_HISTORY_RECORDS;
+        records.drain(0..drop_n);
+    }
+    write_export_history_atomic(project_root, &records)?;
+    Ok(warning)
+}
+
+/// Read `.wpmmcc-dev/export-history.json` (with corrupt-file backup recovery) and scan
+/// `releases/v*` using strict SemVer filtering to compute `existing_versions` and `suggested_next_version`.
+pub fn read_export_history_with_recovery(project_root: &Path) -> DeployHistoryReport {
+    let history_path = project_root.join(".wpmmcc-dev/export-history.json");
+    let mut corrupt_backup_warning: Option<String> = None;
+    let history: Vec<DeployHistoryRecord> = if history_path.is_file() {
+        match fs::read_to_string(&history_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<DeployHistoryRecord>>(&raw).ok())
+        {
+            Some(list) => list,
+            None => {
+                match backup_corrupt_history_file(project_root, &history_path) {
+                    Ok(bak) => {
+                        corrupt_backup_warning = Some(format!(
+                            "检测到损坏的 .wpmmcc-dev/export-history.json，已备份至 `{}` 并以空历史恢复",
+                            bak.display()
+                        ));
+                    }
+                    Err(e) => {
+                        corrupt_backup_warning = Some(format!(
+                            "检测到损坏的 .wpmmcc-dev/export-history.json（备份失败：{e}）"
+                        ));
+                    }
+                }
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut semver_dirs: Vec<(u64, u64, u64, String)> = Vec::new();
+    let releases_root = project_root.join("releases");
+    if releases_root.is_dir()
+        && let Ok(entries) = fs::read_dir(&releases_root)
+    {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(parsed) = parse_strict_semver_dir(&name) {
+                semver_dirs.push(parsed);
+            }
+        }
+    }
+    semver_dirs.sort_by(|a, b| (a.0, a.1, a.2, &a.3).cmp(&(b.0, b.1, b.2, &b.3)));
+
+    let mut existing_versions = Vec::new();
+    let mut seen_versions = BTreeSet::new();
+    let mut max_triple: Option<(u64, u64, u64)> = None;
+
+    for (maj, min, pat, ver_str) in &semver_dirs {
+        if seen_versions.insert(ver_str.clone()) {
+            existing_versions.push(ver_str.clone());
+        }
+        let triple = (*maj, *min, *pat);
+        if max_triple.is_none_or(|cur| triple > cur) {
+            max_triple = Some(triple);
+        }
+    }
+    for rec in &history {
+        let stripped = rec.version.trim().trim_start_matches('v');
+        if let Some((maj, min, pat, _)) = parse_strict_semver_value(stripped) {
+            let triple = (maj, min, pat);
+            if max_triple.is_none_or(|cur| triple > cur) {
+                max_triple = Some(triple);
+            }
+        }
+    }
+
+    let suggested_next_version = match max_triple {
+        Some((maj, min, pat)) => format!("{maj}.{min}.{}", pat.saturating_add(1)),
+        None => "1.0.0".to_string(),
+    };
+
+    DeployHistoryReport {
+        history,
+        existing_versions,
+        suggested_next_version,
+        corrupt_backup_warning,
+    }
 }
 
 /// Run the 5 offline safety checks before producing a production delivery bundle.
@@ -169,13 +407,14 @@ pub fn prepare_release_bundle(
         ));
     }
 
+    let deploy_slug = effective_deploy_slug(project);
     let plan = detect_deployment_plan(project_root, project, clean_ver)?;
     let env_vars = scan_required_env_vars(project_root);
 
     let release_dir = project_root.join("releases").join(format!("v{clean_ver}"));
     let prior_archive = project_root
         .join("releases")
-        .join(format!("{}-v{clean_ver}-delivery.tar.gz", project.slug));
+        .join(format!("{deploy_slug}-v{clean_ver}-delivery.tar.gz"));
     let backup_dir = if release_dir.exists() {
         Some(backup_prior_release_bundle(
             project_root,
@@ -235,6 +474,16 @@ pub fn prepare_release_bundle(
     fs::write(deploy_dir.join("docker-compose.prod.yml"), &plan.compose_prod)
         .map_err(|e| e.to_string())?;
 
+    // N-07: Generate executable offline secret bootstrap script `deploy/init-env.sh` (`0o755`).
+    let init_env_path = deploy_dir.join("init-env.sh");
+    fs::write(&init_env_path, render_init_env_sh()).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&init_env_path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
+
     let caddy_src = project_root.join("deploy/Caddyfile");
     if caddy_src.is_file() {
         fs::copy(&caddy_src, deploy_dir.join("Caddyfile")).map_err(|e| e.to_string())?;
@@ -257,6 +506,8 @@ pub fn prepare_release_bundle(
         "schema_version": "1.0",
         "project_id": project.project_id,
         "project_slug": project.slug,
+        "deploy_slug": deploy_slug,
+        "compose_project_name": deploy_slug,
         "version": clean_ver,
         "profile": project.profile.as_str(),
         "runtime_kind": plan.runtime_kind,
@@ -264,6 +515,7 @@ pub fn prepare_release_bundle(
         "required_env_keys": required_env_json,
         "deploy_entry": {
             "compose_file": "deploy/docker-compose.prod.yml",
+            "init_env_script": "deploy/init-env.sh",
             "health_check_path": plan.health_check_path,
             "expect_status": 200
         }
@@ -275,6 +527,8 @@ pub fn prepare_release_bundle(
 
     Ok(serde_json::json!({
         "version": clean_ver,
+        "deploy_slug": deploy_slug,
+        "compose_project_name": deploy_slug,
         "release_dir": release_dir.to_string_lossy(),
         "manifest_sha256": manifest_sha,
         "runtime_kind": plan.runtime_kind,
@@ -283,8 +537,9 @@ pub fn prepare_release_bundle(
     }))
 }
 
-/// Enforce release preflight, refresh `releases/v<version>/`, and pack it into a standalone
-/// `releases/<project.slug>-v<version>-delivery.tar.gz` archive with SHA-256 checksum.
+/// Enforce release preflight, refresh `releases/v<version>/`, pack it into a standalone
+/// `releases/<deploy_slug>-v<version>-delivery.tar.gz` archive with SHA-256 checksum,
+/// and atomically record the export in `.wpmmcc-dev/export-history.json`.
 pub fn export_release_archive(
     project_root: &Path,
     project: &WpmmccProject,
@@ -295,10 +550,11 @@ pub fn export_release_archive(
         .as_str()
         .unwrap_or_else(|| version.trim().trim_start_matches('v'))
         .to_string();
+    let deploy_slug = effective_deploy_slug(project);
 
     let releases_root = project_root.join("releases");
     let release_dir = releases_root.join(format!("v{clean_ver}"));
-    let archive_name = format!("{}-v{clean_ver}-delivery.tar.gz", project.slug);
+    let archive_name = format!("{deploy_slug}-v{clean_ver}-delivery.tar.gz");
     let archive_path = releases_root.join(&archive_name);
     let tmp_path = releases_root.join(format!(".{archive_name}.tmp"));
 
@@ -325,9 +581,22 @@ pub fn export_release_archive(
                 .strip_prefix(&release_dir)
                 .map_err(|e| e.to_string())?;
             let rel_posix = rel.to_string_lossy().replace('\\', "/");
-            builder
-                .append_path_with_name(entry.path(), &rel_posix)
-                .map_err(|e| format!("写入交付归档条目 `{rel_posix}` 失败: {e}"))?;
+            if rel_posix == "deploy/init-env.sh" {
+                let data = fs::read(entry.path())
+                    .map_err(|e| format!("读取交付脚本 `{rel_posix}` 失败: {e}"))?;
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o755);
+                header.set_mtime(Utc::now().timestamp().max(0) as u64);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, &rel_posix, data.as_slice())
+                    .map_err(|e| format!("写入可执行脚本 `{rel_posix}` 失败: {e}"))?;
+            } else {
+                builder
+                    .append_path_with_name(entry.path(), &rel_posix)
+                    .map_err(|e| format!("写入交付归档条目 `{rel_posix}` 失败: {e}"))?;
+            }
         }
 
         let encoder = builder
@@ -343,15 +612,28 @@ pub fn export_release_archive(
     let archive_bytes = archive_data.len() as u64;
     let sha256 = sha256_hex(&archive_data);
 
+    let history_rec = DeployHistoryRecord {
+        timestamp: Utc::now().to_rfc3339(),
+        version: clean_ver.clone(),
+        archive_path: archive_path.to_string_lossy().to_string(),
+        sha256: sha256.clone(),
+        bundle_dir: release_dir.to_string_lossy().to_string(),
+        compose_project_name: deploy_slug.clone(),
+    };
+    let history_warning = append_export_history(project_root, &history_rec)?;
+
     Ok(serde_json::json!({
         "version": clean_ver,
         "exported": true,
+        "deploy_slug": deploy_slug,
+        "compose_project_name": deploy_slug,
         "release_dir": release_dir.to_string_lossy(),
         "archive_path": archive_path.to_string_lossy(),
         "archive_bytes": archive_bytes,
         "sha256": sha256,
         "backup_dir": bundle["backup_dir"],
         "preflight": bundle["preflight"],
+        "history_warning": history_warning,
         "note": "L3 人类授权导出已通过"
     }))
 }
@@ -745,7 +1027,7 @@ fn extract_compose_password_var(raw: &str) -> String {
     "PG_PASS".to_string()
 }
 
-fn find_monorepo_api_entry(project_root: &Path) -> String {
+fn find_monorepo_python_api_entry(project_root: &Path) -> Option<String> {
     for candidate in [
         "services/api/server.py",
         "services/api/store_api.py",
@@ -753,7 +1035,7 @@ fn find_monorepo_api_entry(project_root: &Path) -> String {
         "services/api/app.py",
     ] {
         if project_root.join(candidate).is_file() {
-            return candidate.to_string();
+            return Some(candidate.to_string());
         }
     }
     if let Ok(entries) = fs::read_dir(project_root.join("services/api")) {
@@ -770,10 +1052,38 @@ fn find_monorepo_api_entry(project_root: &Path) -> String {
             .collect();
         py_files.sort();
         if let Some(first) = py_files.into_iter().next() {
-            return first;
+            return Some(first);
         }
     }
-    "services/api/server.py".to_string()
+    None
+}
+
+enum MonorepoApiStack {
+    Python,
+    Node,
+    Go,
+}
+
+fn detect_monorepo_api_stack(project_root: &Path) -> Result<MonorepoApiStack, String> {
+    let api_dir = project_root.join("services/api");
+    let has_py_manifest =
+        api_dir.join("pyproject.toml").is_file() || api_dir.join("requirements.txt").is_file();
+    if has_py_manifest {
+        return Ok(MonorepoApiStack::Python);
+    }
+    if api_dir.join("package.json").is_file() {
+        return Ok(MonorepoApiStack::Node);
+    }
+    if api_dir.join("go.mod").is_file() {
+        return Ok(MonorepoApiStack::Go);
+    }
+    if find_monorepo_python_api_entry(project_root).is_some() {
+        return Ok(MonorepoApiStack::Python);
+    }
+    Err(
+        "Monorepo services/api 未检测到受支持的语言依赖或启动入口（package.json / pyproject.toml / requirements.txt / go.mod），请补充后再打包"
+            .to_string(),
+    )
 }
 
 fn build_monorepo_fullstack_plan(
@@ -782,53 +1092,125 @@ fn build_monorepo_fullstack_plan(
     clean_ver: &str,
     existing_compose: &str,
     web_subdir: &str,
-) -> DeploymentPlan {
-    let ns = effective_compose_namespace(&project.slug, &project.project_id);
+) -> Result<DeploymentPlan, String> {
+    let stack = detect_monorepo_api_stack(project_root)?;
+    let ns = effective_deploy_slug(project);
     let declared_runtimes = extract_workspace_runtimes(project_root);
-    let python_ver = declared_runtimes
-        .get("python")
-        .map(String::as_str)
-        .unwrap_or("3.12");
 
-    let api_entry = find_monorepo_api_entry(project_root);
-    let root_req = project_root.join("requirements.txt").is_file();
-    let api_req = project_root.join("services/api/requirements.txt").is_file();
-    let root_pyproj = project_root.join("pyproject.toml").is_file();
-    let api_pyproj = project_root.join("services/api/pyproject.toml").is_file();
+    let (api_dockerfile, api_healthcheck) = match stack {
+        MonorepoApiStack::Python => {
+            let python_ver = declared_runtimes
+                .get("python")
+                .map(String::as_str)
+                .unwrap_or("3.12");
+            let api_entry = find_monorepo_python_api_entry(project_root)
+                .unwrap_or_else(|| "services/api/server.py".to_string());
+            let root_req = project_root.join("requirements.txt").is_file();
+            let api_req = project_root.join("services/api/requirements.txt").is_file();
+            let root_pyproj = project_root.join("pyproject.toml").is_file();
+            let api_pyproj = project_root.join("services/api/pyproject.toml").is_file();
 
-    let deps_text = format!(
-        "{}\n{}\n{}\n{}",
-        fs::read_to_string(project_root.join("requirements.txt")).unwrap_or_default(),
-        fs::read_to_string(project_root.join("services/api/requirements.txt")).unwrap_or_default(),
-        fs::read_to_string(project_root.join("pyproject.toml")).unwrap_or_default(),
-        fs::read_to_string(project_root.join("services/api/pyproject.toml")).unwrap_or_default(),
-    )
-    .to_ascii_lowercase();
-    let is_asgi = deps_text.contains("fastapi") || deps_text.contains("uvicorn");
+            let deps_text = format!(
+                "{}\n{}\n{}\n{}",
+                fs::read_to_string(project_root.join("requirements.txt")).unwrap_or_default(),
+                fs::read_to_string(project_root.join("services/api/requirements.txt"))
+                    .unwrap_or_default(),
+                fs::read_to_string(project_root.join("pyproject.toml")).unwrap_or_default(),
+                fs::read_to_string(project_root.join("services/api/pyproject.toml"))
+                    .unwrap_or_default(),
+            )
+            .to_ascii_lowercase();
+            let is_asgi = deps_text.contains("fastapi") || deps_text.contains("uvicorn");
 
-    let install_step = if root_req {
-        "RUN pip install --no-cache-dir -r requirements.txt\n"
-    } else if api_req {
-        "RUN pip install --no-cache-dir -r services/api/requirements.txt\n"
-    } else if root_pyproj {
-        "RUN pip install --no-cache-dir .\n"
-    } else if api_pyproj {
-        "RUN pip install --no-cache-dir ./services/api\n"
-    } else {
-        ""
+            let install_step = if root_req {
+                "RUN pip install --no-cache-dir -r requirements.txt\n"
+            } else if api_req {
+                "RUN pip install --no-cache-dir -r services/api/requirements.txt\n"
+            } else if root_pyproj {
+                "RUN pip install --no-cache-dir .\n"
+            } else if api_pyproj {
+                "RUN pip install --no-cache-dir ./services/api\n"
+            } else {
+                ""
+            };
+
+            let api_cmd = if is_asgi {
+                let asgi_target = derive_asgi_target(project_root, Some(api_entry.as_str()));
+                format!(
+                    "CMD [\"sh\", \"-c\", \"uvicorn {asgi_target} --host 0.0.0.0 --port ${{PORT:-8080}}\"]"
+                )
+            } else {
+                format!("CMD [\"python3\", {api_entry:?}]")
+            };
+
+            let df = format!(
+                "# Generated by wpmmcc-dev (monorepo-api-python / {profile})\nFROM python:{python_ver}-slim\nWORKDIR /app\nCOPY app/ /app/\n{install_step}RUN useradd -r -u 10001 -m appuser && chown -R appuser:appuser /app\nENV PYTHONUNBUFFERED=1\nENV HOST=0.0.0.0\nENV BIND_HOST=0.0.0.0\nENV PORT=8080\nEXPOSE 8080\nUSER appuser\n{api_cmd}\n",
+                profile = project.profile.as_str(),
+            );
+            let hc = r#"["CMD-SHELL", "python3 -c \"import os, urllib.request; p = os.environ.get('PORT', '8080'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=3)\""]"#;
+            (df, hc)
+        }
+        MonorepoApiStack::Node => {
+            let node_ver = declared_runtimes
+                .get("node")
+                .map(String::as_str)
+                .unwrap_or("20");
+            let pkg_path = project_root.join("services/api/package.json");
+            let pkg: serde_json::Value = fs::read_to_string(&pkg_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let scripts = pkg.get("scripts").and_then(|v| v.as_object());
+            let has_build = scripts.is_some_and(|s| s.contains_key("build"));
+            let has_start = scripts.is_some_and(|s| s.contains_key("start"));
+            let main_field = pkg
+                .get("main")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let build_step = if has_build {
+                "RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi\nRUN npm run build\n"
+            } else {
+                "RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi\n"
+            };
+
+            let api_cmd = if has_start {
+                "CMD [\"npm\", \"run\", \"start\"]".to_string()
+            } else if let Some(main_js) = main_field {
+                format!("CMD [\"node\", {main_js:?}]")
+            } else if let Some(found_js) = ["server.js", "index.js", "dist/index.js"]
+                .into_iter()
+                .find(|rel| project_root.join("services/api").join(rel).is_file())
+            {
+                format!("CMD [\"node\", {found_js:?}]")
+            } else {
+                "CMD [\"npm\", \"start\"]".to_string()
+            };
+
+            let df = format!(
+                "# Generated by wpmmcc-dev (monorepo-api-node / {profile})\nFROM node:{node_ver}-alpine\nWORKDIR /app\nCOPY app/services/api/ /app/\n{build_step}RUN chown -R node:node /app\nENV NODE_ENV=production\nENV HOST=0.0.0.0\nENV BIND_HOST=0.0.0.0\nENV PORT=8080\nEXPOSE 8080\nUSER node\n{api_cmd}\n",
+                profile = project.profile.as_str(),
+            );
+            let hc = r#"["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '8080') + '/health').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))\""]"#;
+            (df, hc)
+        }
+        MonorepoApiStack::Go => {
+            let build_pkg = if project_root.join("services/api/cmd/api/main.go").is_file() {
+                "./cmd/api"
+            } else if project_root.join("services/api/cmd/server/main.go").is_file() {
+                "./cmd/server"
+            } else {
+                "."
+            };
+            let df = format!(
+                "# Generated by wpmmcc-dev (monorepo-api-go / {profile})\nFROM golang:1.22-alpine AS builder\nWORKDIR /src\nCOPY app/services/api/ /src/\nRUN go mod download && CGO_ENABLED=0 GOOS=linux go build -o /out/api {build_pkg}\n\nFROM alpine:3.20\nWORKDIR /app\nRUN adduser -D -u 10001 appuser\nCOPY --from=builder /out/api /usr/local/bin/api\nRUN chown -R appuser:appuser /app\nENV HOST=0.0.0.0\nENV BIND_HOST=0.0.0.0\nENV PORT=8080\nEXPOSE 8080\nUSER appuser\nCMD [\"/usr/local/bin/api\"]\n",
+                profile = project.profile.as_str(),
+            );
+            let hc = r#"["CMD-SHELL", "wget -qO- http://127.0.0.1:${PORT:-8080}/health >/dev/null 2>&1 || exit 1"]"#;
+            (df, hc)
+        }
     };
-
-    let api_cmd = if is_asgi {
-        let asgi_target = derive_asgi_target(project_root, Some(api_entry.as_str()));
-        format!("CMD [\"sh\", \"-c\", \"uvicorn {asgi_target} --host 0.0.0.0 --port ${{PORT:-8080}}\"]")
-    } else {
-        format!("CMD [\"python3\", {api_entry:?}]")
-    };
-
-    let api_dockerfile = format!(
-        "# Generated by wpmmcc-dev (monorepo-api / {profile})\nFROM python:{python_ver}-slim\nWORKDIR /app\nCOPY app/ /app/\n{install_step}RUN useradd -r -u 10001 -m appuser && chown -R appuser:appuser /app\nENV PYTHONUNBUFFERED=1\nENV HOST=0.0.0.0\nENV BIND_HOST=0.0.0.0\nENV PORT=8080\nEXPOSE 8080\nUSER appuser\n{api_cmd}\n",
-        profile = project.profile.as_str(),
-    );
 
     let nginx_conf = render_fullstack_nginx_conf();
     let web_dockerfile = format!(
@@ -841,13 +1223,11 @@ fn build_monorepo_fullstack_plan(
         extract_compose_env_default(existing_compose, "POSTGRES_USER", "app_user");
     let pg_pass_var = extract_compose_password_var(existing_compose);
 
-    let api_healthcheck = r#"["CMD-SHELL", "python3 -c \"import os, urllib.request; p = os.environ.get('PORT', '8080'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=3)\""]"#;
-
     let compose = format!(
         "name: {ns}\nservices:\n  postgres:\n    image: docker.io/library/postgres:16-alpine\n    restart: unless-stopped\n    environment:\n      POSTGRES_DB: ${{POSTGRES_DB:-{pg_db_default}}}\n      POSTGRES_USER: ${{POSTGRES_USER:-{pg_user_default}}}\n      POSTGRES_PASSWORD: ${{{pg_pass_var}:?configure {pg_pass_var} in .env}}\n    volumes:\n      - postgres_data:/var/lib/postgresql/data\n    healthcheck:\n      test: [\"CMD-SHELL\", \"pg_isready -U ${{POSTGRES_USER:-{pg_user_default}}} -d ${{POSTGRES_DB:-{pg_db_default}}}\"]\n      interval: 5s\n      timeout: 3s\n      retries: 8\n  api:\n    image: {ns}-api:{clean_ver}\n    build:\n      context: ..\n      dockerfile: deploy/Dockerfile.api\n    restart: unless-stopped\n    depends_on:\n      postgres:\n        condition: service_healthy\n    environment:\n      HOST: \"0.0.0.0\"\n      BIND_HOST: \"0.0.0.0\"\n      PORT: \"8080\"\n      DATABASE_URL: \"postgresql://${{POSTGRES_USER:-{pg_user_default}}}:${{{pg_pass_var}:?configure {pg_pass_var} in .env}}@postgres:5432/${{POSTGRES_DB:-{pg_db_default}}}\"\n    expose:\n      - \"8080\"\n    healthcheck:\n      test: {api_healthcheck}\n      interval: 30s\n      timeout: 5s\n      retries: 3\n  web:\n    image: {ns}-web:{clean_ver}\n    build:\n      context: ..\n      dockerfile: deploy/Dockerfile.web\n    restart: unless-stopped\n    ports:\n      - \"${{APP_PORT:-8080}}:8080\"\n    depends_on:\n      api:\n        condition: service_healthy\n    healthcheck:\n      test: [\"CMD-SHELL\", \"wget -qO- http://127.0.0.1:8080/ >/dev/null 2>&1 || exit 1\"]\n      interval: 30s\n      timeout: 5s\n      retries: 3\nvolumes:\n  postgres_data:\n"
     );
 
-    DeploymentPlan {
+    Ok(DeploymentPlan {
         runtime_kind: "monorepo-fullstack",
         dockerfile: None,
         extra_deploy_files: vec![
@@ -858,7 +1238,7 @@ fn build_monorepo_fullstack_plan(
         compose_prod: compose,
         health_check_path: "/health",
         include_dist_dir: false,
-    }
+    })
 }
 
 fn detect_deployment_plan(
@@ -866,10 +1246,10 @@ fn detect_deployment_plan(
     project: &WpmmccProject,
     clean_ver: &str,
 ) -> Result<DeploymentPlan, String> {
-    let compose_ns = effective_compose_namespace(&project.slug, &project.project_id);
+    let compose_ns = effective_deploy_slug(project);
 
     // 1. Existing `deploy/docker-compose.yml` -> upgrade monorepo DB-only compose into full Web+API+Postgres
-    //    production bundle (N-13), or adapt project name, build contexts, image tags, and relative mounts.
+    //    production bundle (N-13 / R4-04), or adapt project name, build contexts, image tags, and relative mounts.
     let deploy_compose = project_root.join("deploy/docker-compose.yml");
     if deploy_compose.is_file() {
         let compose_raw = fs::read_to_string(&deploy_compose).map_err(|e| e.to_string())?;
@@ -885,13 +1265,13 @@ fn detect_deployment_plan(
             && !compose_defines_service(&compose_raw, "web")
             && !compose_defines_service(&compose_raw, "api")
         {
-            return Ok(build_monorepo_fullstack_plan(
+            return build_monorepo_fullstack_plan(
                 project_root,
                 project,
                 clean_ver,
                 &compose_raw,
                 web_dir,
-            ));
+            );
         }
 
         let adapted =
@@ -1089,7 +1469,46 @@ fn should_rewrite_bind_subpath(project_root: &Path, subpath: &str) -> bool {
     project_root.join(clean).exists()
 }
 
-fn rewrite_compose_build_path_value(val_raw: &str, volume_src_prefix: &str) -> Option<String> {
+fn normalize_image_service_component(raw_svc_name: &str) -> String {
+    let unquoted = raw_svc_name.trim().trim_matches('"').trim_matches('\'');
+    let cleaned: String = unquoted
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(*c, '.' | '_' | '-'))
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| matches!(c, '.' | '_' | '-'));
+    if trimmed.is_empty() {
+        "service".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn short_hash_u16(input: &str) -> u16 {
+    let digest = Sha256::digest(input.as_bytes());
+    u16::from_be_bytes([digest[0], digest[1]])
+}
+
+fn allocate_unique_image_service_name(
+    raw_svc_name: &str,
+    seen_normalized: &mut BTreeSet<String>,
+) -> String {
+    let norm = normalize_image_service_component(raw_svc_name);
+    if seen_normalized.insert(norm.clone()) {
+        return norm;
+    }
+    let base_hash = short_hash_u16(raw_svc_name);
+    let mut candidate = format!("{norm}-{base_hash:04x}");
+    let mut attempt = 1u16;
+    while !seen_normalized.insert(candidate.clone()) {
+        let rehash = short_hash_u16(&format!("{raw_svc_name}#{attempt}"));
+        candidate = format!("{norm}-{rehash:04x}");
+        attempt = attempt.wrapping_add(1);
+    }
+    candidate
+}
+
+fn rewrite_compose_build_path_value(val_raw: &str, compose_rel_dir: &str) -> Option<String> {
     let trimmed = val_raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -1108,47 +1527,51 @@ fn rewrite_compose_build_path_value(val_raw: &str, volume_src_prefix: &str) -> O
         ("", code, comment)
     };
 
-    let rewritten = if inner == "." {
-        Some("../app".to_string())
-    } else if let Some(sub) = inner.strip_prefix("./") {
-        let clean_sub = sub.trim_matches('/');
-        if clean_sub.is_empty() {
-            Some("../app".to_string())
-        } else {
-            Some(format!("../app/{clean_sub}"))
-        }
-    } else if volume_src_prefix == "../" && inner == ".." {
-        Some("../app".to_string())
-    } else if volume_src_prefix == "../"
-        && let Some(sub) = inner.strip_prefix("../")
+    if inner.is_empty()
+        || inner.starts_with('/')
+        || inner.starts_with('\\')
+        || inner.contains("://")
+        || inner.starts_with("git@")
+        || inner.starts_with('$')
+        || (inner.len() >= 2
+            && inner.as_bytes()[0].is_ascii_alphabetic()
+            && inner.as_bytes()[1] == b':')
     {
-        let clean_sub = sub.trim_matches('/');
-        if clean_sub.is_empty()
-            || clean_sub == "app"
-            || clean_sub.starts_with("app/")
-            || clean_sub == "deploy"
-            || clean_sub.starts_with("deploy/")
-            || clean_sub.contains("..")
-        {
-            None
-        } else {
-            Some(format!("../app/{clean_sub}"))
-        }
-    } else {
-        None
-    };
+        return None;
+    }
 
-    rewritten.map(|r| format!("{quote}{r}{suffix}"))
+    // Resolve `inner` relative to `app/<compose_rel_dir>` inside the project root,
+    // then express it relative to `releases/v<ver>/deploy/`.
+    let mut resolved: Vec<&str> = compose_rel_dir
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    for seg in inner.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                resolved.pop()?;
+            }
+            other => resolved.push(other),
+        }
+    }
+
+    let rewritten = if resolved.is_empty() {
+        "../app".to_string()
+    } else {
+        format!("../app/{}", resolved.join("/"))
+    };
+    Some(format!("{quote}{rewritten}{suffix}"))
 }
 
-fn rewrite_compose_build_line(line: &str, key: &str, volume_src_prefix: &str) -> String {
+fn rewrite_compose_build_line(line: &str, key: &str, compose_rel_dir: &str) -> String {
     let trimmed = line.trim_start();
     let indent = &line[..line.len() - trimmed.len()];
     let prefix = format!("{key}:");
     if let Some(after_key) = trimmed.strip_prefix(&prefix) {
         let val_ws = after_key.trim_start();
         let pad = &after_key[..after_key.len() - val_ws.len()];
-        if let Some(new_val) = rewrite_compose_build_path_value(val_ws, volume_src_prefix) {
+        if let Some(new_val) = rewrite_compose_build_path_value(val_ws, compose_rel_dir) {
             return format!("{indent}{key}:{pad}{new_val}");
         }
     }
@@ -1160,8 +1583,13 @@ fn adapt_compose_for_prod(
     project_root: &Path,
     compose_ns: &str,
     clean_ver: &str,
-    volume_src_prefix: &str,
+    compose_rel_dir: &str,
 ) -> String {
+    let volume_src_prefix = if compose_rel_dir.is_empty() {
+        "./"
+    } else {
+        "../"
+    };
     let lines: Vec<&str> = raw.lines().collect();
     let mut out = String::with_capacity(raw.len() + 192);
     if !has_top_level_compose_name(raw) {
@@ -1173,6 +1601,7 @@ fn adapt_compose_for_prod(
     let mut volumes_indent = 0usize;
     let mut in_build = false;
     let mut build_indent = 0usize;
+    let mut seen_image_services: BTreeSet<String> = BTreeSet::new();
 
     for (idx, raw_line) in lines.iter().enumerate() {
         let mut line = (*raw_line).replace(".env.prod.example", "../.env");
@@ -1199,9 +1628,9 @@ fn adapt_compose_for_prod(
             if in_volumes {
                 line = rewrite_compose_volume_line(&line, project_root, volume_src_prefix);
             } else if in_build && trimmed.starts_with("context:") {
-                line = rewrite_compose_build_line(&line, "context", volume_src_prefix);
+                line = rewrite_compose_build_line(&line, "context", compose_rel_dir);
             } else if indent == 4 && trimmed.starts_with("build:") && trimmed != "build:" {
-                line = rewrite_compose_build_line(&line, "build", volume_src_prefix);
+                line = rewrite_compose_build_line(&line, "build", compose_rel_dir);
             }
         }
 
@@ -1220,7 +1649,7 @@ fn adapt_compose_for_prod(
                 in_build = false;
                 let svc_name = trimmed.trim_end_matches(':').trim();
                 // N-12: NEVER blanket-inject `env_file: ../.env` into services that rely on `environment:`.
-                // N-28: Add versioned `image:` tags on services with `build:` that lack `image:`.
+                // N-28 & R4-03: Add lowercase collision-safe versioned `image:` tags on services with `build:` that lack `image:`.
                 let mut svc_has_image = false;
                 let mut svc_has_build = false;
                 for next_line in &lines[idx + 1..] {
@@ -1240,7 +1669,9 @@ fn adapt_compose_for_prod(
                     }
                 }
                 if svc_has_build && !svc_has_image && !svc_name.is_empty() {
-                    out.push_str(&format!("    image: {compose_ns}-{svc_name}:{clean_ver}\n"));
+                    let safe_svc =
+                        allocate_unique_image_service_name(svc_name, &mut seen_image_services);
+                    out.push_str(&format!("    image: {compose_ns}-{safe_svc}:{clean_ver}\n"));
                 }
             }
         }
@@ -1255,7 +1686,7 @@ fn adapt_deploy_compose_for_prod(
     compose_ns: &str,
     clean_ver: &str,
 ) -> String {
-    adapt_compose_for_prod(raw, project_root, compose_ns, clean_ver, "../")
+    adapt_compose_for_prod(raw, project_root, compose_ns, clean_ver, "deploy")
 }
 
 fn adapt_root_compose_for_prod(
@@ -1264,7 +1695,7 @@ fn adapt_root_compose_for_prod(
     compose_ns: &str,
     clean_ver: &str,
 ) -> String {
-    adapt_compose_for_prod(raw, project_root, compose_ns, clean_ver, "./")
+    adapt_compose_for_prod(raw, project_root, compose_ns, clean_ver, "")
 }
 
 fn is_safe_runtime_image_version(ver: &str) -> bool {
@@ -1620,7 +2051,7 @@ fn detect_python_plan(
             "# Generated by wpmmcc-dev (fullstack-web-nginx / {profile})\nFROM nginx:1.27-alpine\nRUN sed -i 's|/run/nginx.pid|/tmp/nginx.pid|g' /etc/nginx/nginx.conf && chown -R nginx:nginx /var/cache/nginx /var/log/nginx /etc/nginx/conf.d /usr/share/nginx/html\nCOPY deploy/nginx.conf /etc/nginx/conf.d/default.conf\nCOPY app/web/ /usr/share/nginx/html/\nEXPOSE 8080\nUSER nginx\n",
             profile = project.profile.as_str(),
         );
-        let ns = effective_compose_namespace(&project.slug, &project.project_id);
+        let ns = effective_deploy_slug(project);
         let compose = format!(
             "name: {ns}\nservices:\n  web:\n    image: {ns}-web:{clean_ver}\n    build:\n      context: ..\n      dockerfile: deploy/Dockerfile.web\n    restart: unless-stopped\n    env_file:\n      - ../.env\n    ports:\n      - \"${{APP_PORT:-8080}}:8080\"\n    depends_on:\n      api:\n        condition: service_healthy\n    healthcheck:\n      test: [\"CMD-SHELL\", \"wget -qO- http://127.0.0.1:8080/ >/dev/null 2>&1 || exit 1\"]\n      interval: 30s\n      timeout: 5s\n      retries: 3\n  api:\n    image: {ns}-api:{clean_ver}\n    build:\n      context: ..\n      dockerfile: deploy/Dockerfile\n    restart: unless-stopped\n    env_file:\n      - ../.env\n    environment:\n      PORT: \"8080\"\n      APP_PORT: \"8080\"\n    expose:\n      - \"8080\"\n    healthcheck:\n      test: {healthcheck}\n      interval: 30s\n      timeout: 5s\n      retries: 3\n"
         );
@@ -1739,7 +2170,7 @@ fn render_compose_prod(
     container_port: u16,
     healthcheck_test: &str,
 ) -> String {
-    let ns = effective_compose_namespace(&project.slug, &project.project_id);
+    let ns = effective_deploy_slug(project);
     format!(
         "name: {ns}\nservices:\n  {ns}:\n    image: {ns}:{clean_ver}\n    build:\n      context: {context}\n      dockerfile: {dockerfile}\n    restart: unless-stopped\n    env_file:\n      - ../.env\n    ports:\n      - \"${{APP_PORT:-8080}}:{container_port}\"\n    healthcheck:\n      test: {healthcheck_test}\n      interval: 30s\n      timeout: 5s\n      retries: 3\n"
     )
@@ -1970,17 +2401,163 @@ fn render_env_prod_example(vars: &[RequiredEnvVar]) -> String {
     out
 }
 
+fn render_init_env_sh() -> &'static str {
+    r#"#!/bin/sh
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+BUNDLE_DIR="$(dirname -- "$SCRIPT_DIR")"
+cd "$BUNDLE_DIR"
+
+if [ ! -f ".env" ]; then
+  if [ ! -f ".env.prod.example" ]; then
+    echo "[error] 缺少 .env.prod.example 模板文件" >&2
+    exit 1
+  fi
+  cp .env.prod.example .env
+  echo "[init] 已从 .env.prod.example 复制生成 .env"
+else
+  echo "[init] 检测到已有 .env，将保留已填写的值并仅补齐空的内部随机密钥"
+fi
+
+chmod 600 .env
+
+gen_secret() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 16
+  elif [ -r /dev/urandom ]; then
+    od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
+  else
+    date +%s%N 2>/dev/null || date +%s
+  fi
+}
+
+is_auto_internal_secret() {
+  case "$1" in
+    *_PASS|*_PASSWORD|JWT_SECRET|SESSION_SECRET)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+TMP_ENV=".env.init.tmp.$$"
+: > "$TMP_ENV"
+chmod 600 "$TMP_ENV"
+
+PENDING_KEYS=""
+AUTO_FILLED=0
+
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+    ""|\#*)
+      printf '%s\n' "$line" >> "$TMP_ENV"
+      ;;
+    *=*)
+      key="${line%%=*}"
+      val="${line#*=}"
+      clean_key="$(printf '%s' "$key" | tr -d ' \t\r')"
+      clean_val="$(printf '%s' "$val" | tr -d ' \t\r')"
+      if [ -z "$clean_val" ]; then
+        if is_auto_internal_secret "$clean_key"; then
+          secret_val="$(gen_secret)"
+          printf '%s=%s\n' "$clean_key" "$secret_val" >> "$TMP_ENV"
+          echo "[auto] 已生成随机内部密钥: $clean_key"
+          AUTO_FILLED=$((AUTO_FILLED + 1))
+        else
+          printf '%s=\n' "$clean_key" >> "$TMP_ENV"
+          if [ -z "$PENDING_KEYS" ]; then
+            PENDING_KEYS="$clean_key"
+          else
+            PENDING_KEYS="$PENDING_KEYS, $clean_key"
+          fi
+        fi
+      else
+        printf '%s\n' "$line" >> "$TMP_ENV"
+      fi
+      ;;
+    *)
+      printf '%s\n' "$line" >> "$TMP_ENV"
+      ;;
+  esac
+done < .env
+
+mv "$TMP_ENV" .env
+chmod 600 .env
+
+echo "[ok] .env 权限已收紧为 600（自动生成内部密钥 ${AUTO_FILLED} 项）"
+if [ -n "$PENDING_KEYS" ]; then
+  echo "[action] 以下外部密钥仍为空，请先编辑 .env 填写后再启动容器："
+  echo "  $PENDING_KEYS"
+  echo "填写完成后执行："
+  echo "  docker compose -f deploy/docker-compose.prod.yml --env-file .env up -d --build"
+else
+  echo "[ready] 所有必填环境变量已就绪，可执行以下命令启动服务："
+  echo "  docker compose -f deploy/docker-compose.prod.yml --env-file .env up -d --build"
+fi
+"#
+}
+
 fn render_deploy_md(project: &WpmmccProject, version: &str, health_check_path: &str) -> String {
-    let ns = effective_compose_namespace(&project.slug, &project.project_id);
+    let ns = effective_deploy_slug(project);
     let health_path = if health_check_path.starts_with('/') {
         health_check_path.to_string()
     } else {
         format!("/{health_check_path}")
     };
     format!(
-        "# {name} (v{version}) 部署与运行指南\n\n## 1. 服务器最低要求\n- CPU：1 核及以上；内存：1 GB 及以上；开放端口：80 / 443 / 8080。\n\n## 2. 上线前准备清单\n- 在交付包解压目录下执行以下命令生成生产环境配置并填写真实密钥：\n```bash\ncp .env.prod.example .env\n```\n\n## 3. 快速启动命令（支持原生 Docker / 1Panel / 宝塔 / Coolify）\n1. 上传并解压本交付包至服务器目录（例如 `/srv/{slug}/releases/v{version}`）；\n2. 确认 `.env` 已填写完整，随后启动并构建容器：\n```bash\ndocker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build\n```\n3. 若使用面板（1Panel / Coolify / Dokploy），导入 `deploy/docker-compose.prod.yml` 并配置 `.env` 环境变量即可。\n\n## 4. 首次运行验证方法\n- 执行健康检查确认返回 HTTP 200：\n```bash\ncurl -i \"http://127.0.0.1:${{APP_PORT:-8080}}{health_path}\"\n```\n- 线上浏览器访问 `{health_path}` 返回正常响应即表示运行健康。\n\n## 5. 数据备份与版本回滚\n- 升级前请先备份 `.env` 与持久化数据卷；\n- 本次发布镜像已按版本号打标（`{ns}:{version}` 或服务镜像标签），如需回滚至上一版本 `<prev>`，切换回上一版编排文件重新拉起即可：\n```bash\ndocker compose --env-file .env -f releases/v<prev>/deploy/docker-compose.prod.yml up -d\n```\n\n## 6. 常见报错速查\n- 端口被占用：修改 `.env` 中的 `APP_PORT` 后重新执行 `docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d`。\n",
+        "# {name} (v{version}) 部署与运行指南\n\n\
+## 1. 服务器最低要求\n\
+- CPU：1 核及以上；内存：1 GB 及以上；开放端口：80 / 443 / 8080。\n\
+- 已安装 Docker Engine + Docker Compose v2 插件（或 1Panel / 宝塔面板 / Coolify / Dokploy）。\n\n\
+## 2. 上线前准备清单\n\
+- 在交付包解压目录下优先运行离线密钥初始化脚本（自动生成 `.env`、收紧 `chmod 600 .env` 并为内部数据库/缓存/JWT 密码生成高熵随机值）：\n\
+```bash\n\
+sh deploy/init-env.sh\n\
+```\n\
+- 若需手动初始化，也可执行以下备用命令并填写真实密钥：\n\
+```bash\n\
+cp .env.prod.example .env && chmod 600 .env\n\
+```\n\
+- 若 `init-env.sh` 提示仍有未填写的外部第三方 API Key，请编辑 `.env` 补齐后再启动。\n\n\
+## 3. 快速启动命令（标准 Linux Docker Compose / 1Panel / 宝塔面板 / Coolify / Dokploy）\n\
+### 3.1 标准 Linux Docker Compose\n\
+1. 上传并解压离线交付包 `{ns}-v{version}-delivery.tar.gz` 至服务器目录（例如 `/srv/{ns}/releases/v{version}`）；\n\
+2. 运行 `sh deploy/init-env.sh` 初始化 `.env`，确认外部密钥已填写完整；\n\
+3. 启动并构建容器：\n\
+```bash\n\
+docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build\n\
+```\n\
+### 3.2 1Panel 面板离线导入\n\
+1. 在 1Panel「主机 -> 文件」上传 `{ns}-v{version}-delivery.tar.gz` 并解压至 `/opt/1panel/apps/{ns}/v{version}`；\n\
+2. 打开面板终端进入解压目录执行 `sh deploy/init-env.sh`；\n\
+3. 进入「容器 -> 编排 -> 创建编排」，选择路径模式指向 `deploy/docker-compose.prod.yml`，加载同级 `.env` 后启动。\n\
+### 3.3 宝塔面板离线导入\n\
+1. 在宝塔面板「文件」上传并解压 `{ns}-v{version}-delivery.tar.gz` 至 `/www/wwwroot/{ns}/v{version}`；\n\
+2. 在终端执行 `sh deploy/init-env.sh` 生成并检查 `.env`；\n\
+3. 进入「Docker -> Compose -> 添加 Compose 项目」，选择 `deploy/docker-compose.prod.yml` 并启动服务。\n\
+### 3.4 Coolify / Dokploy 导入\n\
+1. 新建 Docker Compose 类型应用，上传/同步本交付目录并指定编排文件路径为 `deploy/docker-compose.prod.yml`；\n\
+2. 将 `.env.prod.example` 中的变量（或本地 `sh deploy/init-env.sh` 生成的值）粘贴至面板 Environment Variables；\n\
+3. 点击 Deploy 完成离线构建与上线。\n\n\
+## 4. 首次运行验证方法\n\
+- 执行健康检查确认返回 HTTP 200：\n\
+```bash\n\
+curl -i \"http://127.0.0.1:${{APP_PORT:-8080}}{health_path}\"\n\
+```\n\
+- 线上浏览器访问 `{health_path}` 返回正常响应即表示运行健康。\n\n\
+## 5. 数据备份与版本回滚\n\
+- 升级前请先备份 `.env` 与持久化数据卷；\n\
+- 本次发布镜像已按统一部署标识 `{ns}` 与版本号打标（`{ns}:{version}` 或 `{ns}-<service>:{version}`），如需回滚至上一版本 `<prev>`，切换回上一版编排文件重新拉起即可：\n\
+```bash\n\
+docker compose --env-file .env -f releases/v<prev>/deploy/docker-compose.prod.yml up -d\n\
+```\n\n\
+## 6. 常见报错速查\n\
+- 端口被占用：修改 `.env` 中的 `APP_PORT` 后重新执行 `docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d`。\n\
+- 缺少必填环境变量：重新执行 `sh deploy/init-env.sh` 查看尚未填写的外部密钥项。\n",
         name = project.name,
-        slug = project.slug,
     )
 }
 
@@ -2099,15 +2676,18 @@ mod tests {
                 .file_name()
                 .unwrap()
                 .to_string_lossy()
-                .ends_with("shop-web-v2.1.0-delivery.tar.gz")
+                .ends_with("shop-web-projdel-v2.1.0-delivery.tar.gz")
         );
 
         let file = File::open(&archive_path).unwrap();
         let mut archive = tar::Archive::new(GzDecoder::new(file));
         let mut entries = std::collections::BTreeMap::new();
+        let mut modes = std::collections::BTreeMap::new();
         for entry in archive.entries().unwrap() {
             let mut e = entry.unwrap();
             let path = e.path().unwrap().to_string_lossy().to_string();
+            let mode = e.header().mode().unwrap_or(0);
+            modes.insert(path.clone(), mode);
             let mut body = String::new();
             let _ = e.read_to_string(&mut body);
             entries.insert(path, body);
@@ -2117,9 +2697,12 @@ mod tests {
             .get("deploy/docker-compose.prod.yml")
             .expect("docker-compose.prod.yml missing");
         assert!(
-            adapted_compose.starts_with("name: shop-web\n"),
+            adapted_compose.starts_with("name: shop-web-projdel\n"),
             "missing project name: {adapted_compose}"
         );
+        // N-07: init-env.sh must exist in tar with executable 0o755 mode
+        assert!(entries.contains_key("deploy/init-env.sh"));
+        assert_eq!(modes.get("deploy/init-env.sh").copied(), Some(0o755));
         // N-12: Do NOT blanket-inject `env_file: ../.env` into WordPress/MariaDB services so WP never receives WP_DB_ROOT_PASS!
         assert!(
             !adapted_compose.contains("env_file:"),
@@ -2443,15 +3026,17 @@ mod tests {
         assert!(nginx_conf.contains("proxy_pass http://api:8080;"));
 
         let compose = fs::read_to_string(rel.join("deploy/docker-compose.prod.yml")).unwrap();
-        assert!(compose.starts_with("name: shop-web\n"), "compose={compose}");
-        assert!(compose.contains("image: shop-web-web:2.0.0"), "compose={compose}");
-        assert!(compose.contains("image: shop-web-api:2.0.0"), "compose={compose}");
+        assert!(compose.starts_with("name: shop-web-projdel\n"), "compose={compose}");
+        assert!(compose.contains("image: shop-web-projdel-web:2.0.0"), "compose={compose}");
+        assert!(compose.contains("image: shop-web-projdel-api:2.0.0"), "compose={compose}");
         assert!(compose.contains("dockerfile: deploy/Dockerfile.web"));
         assert!(compose.contains("dockerfile: deploy/Dockerfile"));
         assert!(compose.contains("/health"), "compose={compose}");
 
         let deploy_md = fs::read_to_string(rel.join("DEPLOY.md")).unwrap();
+        assert!(deploy_md.contains("sh deploy/init-env.sh"));
         assert!(deploy_md.contains("cp .env.prod.example .env"));
+        assert!(deploy_md.contains("1Panel") && deploy_md.contains("宝塔面板") && deploy_md.contains("Coolify") && deploy_md.contains("Dokploy"));
         assert!(deploy_md.contains("docker compose --env-file .env -f deploy/docker-compose.prod.yml up -d --build"));
         assert!(deploy_md.contains("/health"));
         assert!(deploy_md.contains("releases/v<prev>/deploy/docker-compose.prod.yml"));
@@ -2498,7 +3083,7 @@ mod tests {
         let bk_dir = PathBuf::from(bk_dir_str);
         assert!(bk_dir.is_dir());
         assert!(bk_dir.join("bundle/release-manifest.json").is_file());
-        assert!(bk_dir.join("shop-web-v2.0.0-delivery.tar.gz").is_file());
+        assert!(bk_dir.join("shop-web-projdel-v2.0.0-delivery.tar.gz").is_file());
         let bk_raw = fs::read_to_string(bk_dir.join("backup-manifest.json")).unwrap();
         assert!(bk_raw.contains("\"version\": \"2.0.0\""));
         assert!(bk_raw.contains("prior_archive_sha256"));
@@ -2522,8 +3107,8 @@ mod tests {
         let vite_compose =
             fs::read_to_string(vite_dir.join("releases/v1.5.0/deploy/docker-compose.prod.yml"))
                 .unwrap();
-        assert!(vite_compose.starts_with("name: shop-web\n"));
-        assert!(vite_compose.contains("image: shop-web:1.5.0"));
+        assert!(vite_compose.starts_with("name: shop-web-projdel\n"));
+        assert!(vite_compose.contains("image: shop-web-projdel:1.5.0"));
         let _ = fs::remove_dir_all(vite_dir);
 
         // 3. Root compose rewrites `./<subpath>:/...` -> `../app/<subpath>:/...` and adds `name:` (D2)
@@ -2539,7 +3124,7 @@ mod tests {
         let rc_compose =
             fs::read_to_string(rc_dir.join("releases/v1.0.0/deploy/docker-compose.prod.yml"))
                 .unwrap();
-        assert!(rc_compose.starts_with("name: shop-web\n"), "rc_compose={rc_compose}");
+        assert!(rc_compose.starts_with("name: shop-web-projdel\n"), "rc_compose={rc_compose}");
         assert!(
             rc_compose.contains("- ../app/static:/usr/share/nginx/html:ro"),
             "rc_compose={rc_compose}"
@@ -2550,15 +3135,15 @@ mod tests {
     #[test]
     fn n11_chinese_fallback_slug_derives_unique_compose_namespace_from_project_id() {
         let mut p1 = sample_project();
-        p1.slug = "wpmmcc-project".into();
+        p1.slug = "纯中文项目".into();
         p1.project_id = "proj_0192abcd1234".into();
 
         let mut p2 = sample_project();
-        p2.slug = "wpmmcc-project".into();
+        p2.slug = "纯中文项目".into();
         p2.project_id = "proj_0192abcd5678".into();
 
-        let ns1 = effective_compose_namespace(&p1.slug, &p1.project_id);
-        let ns2 = effective_compose_namespace(&p2.slug, &p2.project_id);
+        let ns1 = effective_deploy_slug(&p1);
+        let ns2 = effective_deploy_slug(&p2);
         assert_eq!(ns1, "wpmmcc-abcd1234");
         assert_eq!(ns2, "wpmmcc-abcd5678");
         assert_ne!(ns1, ns2);
@@ -2597,7 +3182,7 @@ mod tests {
 
         let rel = dir.join("releases/v1.0.0");
         let compose = fs::read_to_string(rel.join("deploy/docker-compose.prod.yml")).unwrap();
-        assert!(compose.starts_with("name: shop-web\n"), "compose={compose}");
+        assert!(compose.starts_with("name: shop-web-projdel\n"), "compose={compose}");
         assert!(compose.contains("  postgres:\n"), "compose={compose}");
         assert!(compose.contains("  api:\n"), "compose={compose}");
         assert!(compose.contains("  web:\n"), "compose={compose}");
@@ -2727,13 +3312,13 @@ mod tests {
         let adapted =
             fs::read_to_string(bdir.join("releases/v3.2.1/deploy/docker-compose.prod.yml"))
                 .unwrap();
-        assert!(adapted.contains("    image: shop-web-api:3.2.1\n"), "adapted={adapted}");
+        assert!(adapted.contains("    image: shop-web-projdel-api:3.2.1\n"), "adapted={adapted}");
         assert!(adapted.contains("    build: ../app\n"), "adapted={adapted}");
-        assert!(adapted.contains("    image: shop-web-worker:3.2.1\n"), "adapted={adapted}");
+        assert!(adapted.contains("    image: shop-web-projdel-worker:3.2.1\n"), "adapted={adapted}");
         assert!(adapted.contains("    build: ../app/worker\n"), "adapted={adapted}");
-        assert!(adapted.contains("    image: shop-web-web:3.2.1\n"), "adapted={adapted}");
+        assert!(adapted.contains("    image: shop-web-projdel-web:3.2.1\n"), "adapted={adapted}");
         assert!(adapted.contains("      context: ../app/web\n"), "adapted={adapted}");
-        assert!(!adapted.contains("shop-web-db:3.2.1"), "db already has image:");
+        assert!(!adapted.contains("shop-web-projdel-db:3.2.1"), "db already has image:");
         let _ = fs::remove_dir_all(bdir);
 
         // 4. N-30: Node, Python, and Rust generated Dockerfiles all drop root privileges via USER
@@ -2762,5 +3347,250 @@ mod tests {
         let rs_df = fs::read_to_string(rs_dir.join("releases/v1.0.0/deploy/Dockerfile")).unwrap();
         assert!(rs_df.contains("useradd -r -u 10001 -m appuser") && rs_df.contains("USER appuser"));
         let _ = fs::remove_dir_all(rs_dir);
+    }
+
+    #[test]
+    fn r4_01_05_09_effective_deploy_slug_is_lowercase_bounded_idempotent_and_globally_unique() {
+        let mk = |slug: &str, pid: &str| {
+            let mut p = sample_project();
+            p.slug = slug.to_string();
+            p.project_id = pid.to_string();
+            p
+        };
+
+        let s_upper = effective_deploy_slug(&mk("Shop", "proj_0192abcd1111"));
+        let s_lower = effective_deploy_slug(&mk("shop", "proj_0192abcd2222"));
+        assert_eq!(s_upper, "shop-abcd1111");
+        assert_eq!(s_lower, "shop-abcd2222");
+        assert_ne!(s_upper, s_lower);
+
+        let s_cn_num = effective_deploy_slug(&mk("项目123", "proj_0192abcd3333"));
+        let s_num = effective_deploy_slug(&mk("123", "proj_0192abcd4444"));
+        assert_eq!(s_cn_num, "123-abcd3333");
+        assert_eq!(s_num, "123-abcd4444");
+        assert_ne!(s_cn_num, s_num);
+
+        // Idempotent when already ends with -{tail8} and <= 64 chars
+        let already = effective_deploy_slug(&mk("shop-abcd1111", "proj_0192abcd1111"));
+        assert_eq!(already, "shop-abcd1111");
+
+        // Long slug truncated to <= 57 chars
+        let long_slug = "a".repeat(80);
+        let bounded = effective_deploy_slug(&mk(&long_slug, "proj_0192abcd9999"));
+        assert!(bounded.len() <= 57, "len={} val={bounded}", bounded.len());
+        assert!(bounded.ends_with("-abcd9999"));
+        assert!(bounded
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+
+        // Empty project_id fallback to 00000000
+        let empty_id = effective_deploy_slug(&mk("中文", "---"));
+        assert_eq!(empty_id, "wpmmcc-00000000");
+    }
+
+    #[test]
+    fn r4_02_03_deploy_compose_build_context_rewrite_and_collision_safe_lowercase_images() {
+        let dir = temp_dir("r4-02-03");
+        fs::create_dir_all(dir.join("deploy/api")).unwrap();
+        fs::create_dir_all(dir.join("services/api")).unwrap();
+        fs::write(
+            dir.join("deploy/docker-compose.yml"),
+            concat!(
+                "services:\n",
+                "  MyApi:\n",
+                "    build: ./api\n",
+                "  myapi:\n",
+                "    build:\n",
+                "      context: ../services/api\n",
+                "  DeploySelf:\n",
+                "    build: .\n",
+                "  RootApp:\n",
+                "    build: ..\n",
+            ),
+        )
+        .unwrap();
+
+        prepare_release_bundle(&dir, &sample_project(), "1.0.0").unwrap();
+        let prod =
+            fs::read_to_string(dir.join("releases/v1.0.0/deploy/docker-compose.prod.yml")).unwrap();
+
+        // R4-02 relative paths resolved from app/deploy/ relative to releases/v1.0.0/deploy/
+        assert!(prod.contains("    build: ../app/deploy/api\n"), "prod={prod}");
+        assert!(prod.contains("      context: ../app/services/api\n"), "prod={prod}");
+        assert!(prod.contains("    build: ../app/deploy\n"), "prod={prod}");
+        assert!(prod.contains("    build: ../app\n"), "prod={prod}");
+
+        // R4-03 lowercase & collision-free image tags for MyApi vs myapi
+        let images: Vec<&str> = prod
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("image:").map(str::trim))
+            .collect();
+        assert_eq!(images.len(), 4, "images={images:?}");
+        let unique: BTreeSet<&str> = images.iter().copied().collect();
+        assert_eq!(unique.len(), 4, "image tags MUST be collision-free: {images:?}");
+        for img in &images {
+            let repo = img.split(':').next().unwrap();
+            assert!(
+                repo.bytes().all(|b| b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'.' | b'_' | b'-')),
+                "image repo must be strictly lowercase: {img}"
+            );
+        }
+        assert!(images[0].starts_with("shop-web-projdel-myapi:"));
+        assert!(
+            images[1].starts_with("shop-web-projdel-myapi-") && images[1] != images[0],
+            "second colliding service must get 4-hex suffix: {images:?}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn r4_04_language_aware_monorepo_handles_node_go_and_rejects_unknown_stack() {
+        let db_compose = "services:\n  postgres:\n    image: postgres:16-alpine\n    environment:\n      POSTGRES_PASSWORD: ${PG_PASS:?missing}\n";
+
+        // 1. Node/TS monorepo API -> node:20-alpine + USER node
+        let node_mono = temp_dir("r4-04-node");
+        fs::create_dir_all(node_mono.join("apps/web")).unwrap();
+        fs::create_dir_all(node_mono.join("services/api")).unwrap();
+        fs::create_dir_all(node_mono.join("deploy")).unwrap();
+        fs::write(node_mono.join("apps/web/index.html"), "<h1>Web</h1>").unwrap();
+        fs::write(node_mono.join("deploy/docker-compose.yml"), db_compose).unwrap();
+        fs::write(
+            node_mono.join("services/api/package.json"),
+            r#"{"name":"api","scripts":{"build":"tsc","start":"node dist/index.js"}}"#,
+        )
+        .unwrap();
+        prepare_release_bundle(&node_mono, &sample_project(), "1.0.0").unwrap();
+        let node_df =
+            fs::read_to_string(node_mono.join("releases/v1.0.0/deploy/Dockerfile.api")).unwrap();
+        assert!(node_df.contains("FROM node:20-alpine"), "node_df={node_df}");
+        assert!(node_df.contains("USER node"), "node_df={node_df}");
+        assert!(node_df.contains("CMD [\"npm\", \"run\", \"start\"]"), "node_df={node_df}");
+        let _ = fs::remove_dir_all(node_mono);
+
+        // 2. Go monorepo API -> multi-stage golang + alpine non-root
+        let go_mono = temp_dir("r4-04-go");
+        fs::create_dir_all(go_mono.join("apps/web")).unwrap();
+        fs::create_dir_all(go_mono.join("services/api")).unwrap();
+        fs::create_dir_all(go_mono.join("deploy")).unwrap();
+        fs::write(go_mono.join("apps/web/index.html"), "<h1>Web</h1>").unwrap();
+        fs::write(go_mono.join("deploy/docker-compose.yml"), db_compose).unwrap();
+        fs::write(go_mono.join("services/api/go.mod"), "module example.com/api\n\ngo 1.22\n")
+            .unwrap();
+        fs::write(go_mono.join("services/api/main.go"), "package main\nfunc main() {}\n").unwrap();
+        prepare_release_bundle(&go_mono, &sample_project(), "1.0.0").unwrap();
+        let go_df =
+            fs::read_to_string(go_mono.join("releases/v1.0.0/deploy/Dockerfile.api")).unwrap();
+        assert!(go_df.contains("FROM golang:1.22-alpine AS builder"), "go_df={go_df}");
+        assert!(go_df.contains("USER appuser"), "go_df={go_df}");
+        assert!(go_df.contains("CMD [\"/usr/local/bin/api\"]"), "go_df={go_df}");
+        let _ = fs::remove_dir_all(go_mono);
+
+        // 3. Unsupported / empty services/api -> explicit Err (NEVER fake python3 server.py!)
+        let empty_mono = temp_dir("r4-04-unknown");
+        fs::create_dir_all(empty_mono.join("apps/web")).unwrap();
+        fs::create_dir_all(empty_mono.join("services/api")).unwrap();
+        fs::create_dir_all(empty_mono.join("deploy")).unwrap();
+        fs::write(empty_mono.join("apps/web/index.html"), "<h1>Web</h1>").unwrap();
+        fs::write(empty_mono.join("deploy/docker-compose.yml"), db_compose).unwrap();
+        fs::write(empty_mono.join("services/api/README.md"), "# empty\n").unwrap();
+        let err = prepare_release_bundle(&empty_mono, &sample_project(), "1.0.0").unwrap_err();
+        assert!(
+            err.contains("Monorepo services/api 未检测到受支持的语言依赖或启动入口"),
+            "err={err}"
+        );
+        let _ = fs::remove_dir_all(empty_mono);
+    }
+
+    #[test]
+    fn r4_12_13_n07_export_history_atomic_corrupt_recovery_semver_filter_and_init_env_sh() {
+        let dir = temp_dir("r4-12-13-n07");
+        fs::write(dir.join("index.html"), "<h1>Offline App</h1>").unwrap();
+        fs::write(
+            dir.join(".env.prod.example"),
+            "APP_PORT=8080\nPG_PASS=\nJWT_SECRET=\nOPENAI_API_KEY=\n",
+        )
+        .unwrap();
+
+        // Create non-SemVer directory releases/vendor-tools (MUST be ignored!) and valid prerelease dir
+        fs::create_dir_all(dir.join("releases/vendor-tools")).unwrap();
+        fs::create_dir_all(dir.join("releases/v1.2.3-rc.1")).unwrap();
+        assert!(parse_strict_semver_dir("vendor-tools").is_none());
+        assert!(parse_strict_semver_dir("v1.2").is_none());
+        assert!(parse_strict_semver_dir("v1.2.3-rc.1").is_some());
+
+        // Export v1.0.0 -> appends export-history.json
+        let exp = export_release_archive(&dir, &sample_project(), "1.0.0").unwrap();
+        assert_eq!(exp["compose_project_name"], "shop-web-projdel");
+
+        let report = read_export_history_with_recovery(&dir);
+        assert_eq!(report.history.len(), 1);
+        assert_eq!(report.history[0].version, "1.0.0");
+        assert_eq!(report.history[0].compose_project_name, "shop-web-projdel");
+        assert!(report.corrupt_backup_warning.is_none());
+        assert!(!report.existing_versions.iter().any(|v| v.contains("endor")));
+        assert!(report.existing_versions.contains(&"1.0.0".to_string()));
+        assert!(report.existing_versions.contains(&"1.2.3-rc.1".to_string()));
+        assert_eq!(report.suggested_next_version, "1.2.4");
+
+        // Corrupt export-history.json -> read backs it up to export-history.corrupt-*.bak and emits warning!
+        fs::write(dir.join(".wpmmcc-dev/export-history.json"), "{not-valid-json").unwrap();
+        let recovered = read_export_history_with_recovery(&dir);
+        assert!(recovered.corrupt_backup_warning.is_some());
+        assert!(recovered.history.is_empty());
+        let has_bak = fs::read_dir(dir.join(".wpmmcc-dev"))
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.starts_with("export-history.corrupt-") && n.ends_with(".bak")
+            });
+        assert!(has_bak, "corrupt backup file must exist");
+
+        // Corrupt again and call export_release_archive -> backs up corrupt file and writes clean new record
+        fs::write(dir.join(".wpmmcc-dev/export-history.json"), "[[broken").unwrap();
+        let exp2 = export_release_archive(&dir, &sample_project(), "1.3.0").unwrap();
+        assert!(exp2["history_warning"].as_str().is_some());
+        let after = read_export_history_with_recovery(&dir);
+        assert_eq!(after.history.len(), 1);
+        assert_eq!(after.history[0].version, "1.3.0");
+        assert_eq!(after.suggested_next_version, "1.3.1");
+
+        // N-07: Execute generated deploy/init-env.sh on Unix to verify real bootstrap behavior!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let rel = dir.join("releases/v1.3.0");
+            let init_sh = rel.join("deploy/init-env.sh");
+            assert_eq!(
+                fs::metadata(&init_sh).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            let out = std::process::Command::new("sh")
+                .arg(&init_sh)
+                .current_dir(&rel)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "init-env.sh failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout_str = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout_str.contains("OPENAI_API_KEY"), "stdout={stdout_str}");
+            let env_path = rel.join(".env");
+            assert_eq!(
+                fs::metadata(&env_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let env_body = fs::read_to_string(&env_path).unwrap();
+            assert!(env_body.contains("APP_PORT=8080"));
+            assert!(!env_body.lines().any(|l| l == "PG_PASS="), "PG_PASS should be auto-filled: {env_body}");
+            assert!(!env_body.lines().any(|l| l == "JWT_SECRET="), "JWT_SECRET should be auto-filled: {env_body}");
+            assert!(env_body.lines().any(|l| l == "OPENAI_API_KEY="), "external key must remain empty: {env_body}");
+        }
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

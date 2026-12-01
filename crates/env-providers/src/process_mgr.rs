@@ -1077,13 +1077,34 @@ pub fn shell_command(command: &str) -> tokio::process::Command {
     }
 }
 
-pub(crate) fn resolve_workdir_in_project(
+pub fn resolve_workdir_in_project(
     project_root: &Path,
     rel_workdir: &str,
 ) -> Result<PathBuf, EnvError> {
+    let trimmed = rel_workdir.trim();
+    let rel_path = Path::new(if trimmed.is_empty() { "." } else { trimmed });
+    if rel_path.is_absolute()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(EnvError::Exec(format!(
+            "服务工作目录越出项目沙箱范围: {rel_workdir}"
+        )));
+    }
     let canonical_root = fs::canonicalize(project_root)
         .map_err(|e| EnvError::Exec(format!("无法解析项目根目录: {e}")))?;
-    let candidate = canonical_root.join(rel_workdir);
+    let candidate = canonical_root.join(rel_path);
     if !candidate.is_dir() {
         return Err(EnvError::Exec(format!(
             "服务工作目录不存在: {}",
@@ -1581,6 +1602,9 @@ mod tests {
             port: Some(18999),
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
         let cmd = if cfg!(target_os = "windows") {
             "echo arg={{port}} env=%PORT%"
@@ -1673,6 +1697,9 @@ mod tests {
             port: None,
             runtimes: runtimes.clone(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
 
         let pm = ProcessManager::new();

@@ -22,8 +22,8 @@ export default function ConfirmL3Modal({
   title,
   description,
   targetSummary,
-  confirmLabel = "确认执行",
-  cancelLabel = "取消",
+  confirmLabel,
+  cancelLabel,
   danger = false,
   busy = false,
   confirmDisabled = false,
@@ -33,6 +33,8 @@ export default function ConfirmL3Modal({
 }: ConfirmL3ModalProps) {
   const { t } = useI18n();
   if (!open) return null;
+  const resolvedConfirmLabel = confirmLabel ?? t("confirmActionBtn");
+  const resolvedCancelLabel = cancelLabel ?? t("cancelBtn");
 
   return (
     <div
@@ -61,7 +63,7 @@ export default function ConfirmL3Modal({
             onClick={onCancel}
             disabled={busy}
             className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-            aria-label={cancelLabel}
+            aria-label={resolvedCancelLabel}
           >
             <X className="h-4 w-4" />
           </button>
@@ -83,7 +85,7 @@ export default function ConfirmL3Modal({
             disabled={busy}
             className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
-            {cancelLabel}
+            {resolvedCancelLabel}
           </button>
           <button
             onClick={onConfirm}
@@ -94,7 +96,7 @@ export default function ConfirmL3Modal({
                 : "bg-slate-900 hover:bg-slate-800"
             }`}
           >
-            {busy ? "执行中..." : confirmLabel}
+            {busy ? t("executingEllipsis") : resolvedConfirmLabel}
           </button>
         </div>
       </div>

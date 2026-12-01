@@ -16,8 +16,8 @@ use rmcp::{
 use serde::Deserialize;
 use wpmmcc_core_bus::{CallerContext, CommandBus, ProfileConfig, sandbox};
 use wpmmcc_protocol::{
-    AssetType, BoardCard, BoardColumn, ChecklistItem, CommandRequest, DecisionOption, EnvAction,
-    IssueStatus, WpmmccProject,
+    AssetType, BoardCard, BoardColumn, ChecklistItem, CommandEnvelope, CommandError,
+    CommandRequest, DecisionOption, EnvAction, ErrorCode, IssueStatus, ResponseMeta, WpmmccProject,
 };
 
 #[derive(Parser)]
@@ -179,9 +179,49 @@ impl WpmmccMcpServer {
     }
 
     async fn dispatch_json(&self, req: CommandRequest) -> String {
+        let command_id = req.command_id();
         let env = self.bus.dispatch(&self.caller, Some(&self.project_dir), req).await;
         self.bus.notify_daemon_for_envelope(&env).await;
-        serde_json::to_string(&env).unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":\"{e}\"}}"))
+        serde_json::to_string(&env).unwrap_or_else(|e| {
+            self.invalid_action_envelope(
+                command_id,
+                ErrorCode::InternalError,
+                format!("Failed to serialize CommandEnvelope: {e}"),
+                "请重试该命令或检查本地控制面日志。",
+            )
+        })
+    }
+
+    fn invalid_action_envelope(
+        &self,
+        command_id: &str,
+        code: ErrorCode,
+        message: String,
+        hint: &str,
+    ) -> String {
+        let project_id = match &self.caller {
+            CallerContext::AgentMcp {
+                session_project_id, ..
+            } => session_project_id.clone(),
+            _ => None,
+        };
+        let env: CommandEnvelope<serde_json::Value> = CommandEnvelope::failure(
+            command_id,
+            project_id,
+            CommandError {
+                code,
+                message,
+                hint: hint.to_string(),
+                retryable: false,
+            },
+            ResponseMeta::default(),
+        );
+        serde_json::to_string(&env).unwrap_or_else(|_| {
+            format!(
+                "{{\"protocol_version\":\"{}\",\"ok\":false,\"command_id\":\"{command_id}\",\"project_id\":null,\"advisory_warnings\":[],\"data\":null,\"error\":{{\"code\":\"INVALID_PARAMS\",\"message\":\"invalid action\",\"hint\":\"\",\"retryable\":false}},\"meta\":{{\"duration_ms\":0,\"truncated\":false,\"untrusted_log_excerpt\":null,\"full_log_path\":null}}}}",
+                wpmmcc_protocol::PROTOCOL_VERSION
+            )
+        })
     }
 }
 
@@ -217,11 +257,14 @@ impl WpmmccMcpServer {
                 })
                 .await
             }
-            other => serde_json::json!({
-                "ok": false,
-                "error": format!("Unsupported manage_spec action '{other}'. Allowed: get, propose, list_deltas, propose_delta.")
-            })
-            .to_string(),
+            other => self.invalid_action_envelope(
+                "manage_spec",
+                ErrorCode::InvalidParams,
+                format!(
+                    "Unsupported manage_spec action '{other}'. Allowed: get, propose, list_deltas, propose_delta."
+                ),
+                "请传入合法的 action：get、propose、list_deltas 或 propose_delta（冻结规格书仅限人类 L3 桌面端确认）。",
+            ),
         }
     }
 
@@ -249,7 +292,7 @@ impl WpmmccMcpServer {
     async fn update_board_card(&self, Parameters(p): Parameters<BoardCardParams>) -> String {
         match p.action.as_str() {
             "list" => self.dispatch_json(CommandRequest::BoardList).await,
-            _ => {
+            "upsert" => {
                 let existing: Option<BoardCard> = if p.title.is_none() || p.column.is_none() {
                     p.card_id
                         .as_deref()
@@ -284,6 +327,12 @@ impl WpmmccMcpServer {
                 })
                 .await
             }
+            other => self.invalid_action_envelope(
+                "update_board_card",
+                ErrorCode::InvalidParams,
+                format!("Unsupported update_board_card action '{other}'. Allowed: list, upsert."),
+                "请传入合法的 action：list 或 upsert（提交待测试验收请调用 submit_for_testing）。",
+            ),
         }
     }
 
@@ -330,11 +379,14 @@ impl WpmmccMcpServer {
                 })
                 .await
             }
-            other => serde_json::json!({
-                "ok": false,
-                "error": format!("Unsupported manage_issues action '{other}'. Allowed: list, create, claim, resolve.")
-            })
-            .to_string(),
+            other => self.invalid_action_envelope(
+                "manage_issues",
+                ErrorCode::InvalidParams,
+                format!(
+                    "Unsupported manage_issues action '{other}'. Allowed: list, create, claim, resolve."
+                ),
+                "请传入合法的 action：list、create、claim 或 resolve（复测关闭问题仅限人类 L3 桌面端确认）。",
+            ),
         }
     }
 
@@ -359,11 +411,12 @@ impl WpmmccMcpServer {
                 })
                 .await
             }
-            other => serde_json::json!({
-                "ok": false,
-                "error": format!("Unsupported vcs_checkpoint action '{other}'. Allowed: status, create.")
-            })
-            .to_string(),
+            other => self.invalid_action_envelope(
+                "vcs_checkpoint",
+                ErrorCode::InvalidParams,
+                format!("Unsupported vcs_checkpoint action '{other}'. Allowed: status, create."),
+                "请传入合法的 action：status 或 create（检查点回滚仅限人类 L3 操作）。",
+            ),
         }
     }
 
@@ -813,6 +866,101 @@ mod tests {
         assert_eq!(ok_sub["ok"], true);
         assert_eq!(ok_sub["data"]["column"], "testing");
         assert_eq!(ok_sub["data"]["revision"], 3);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn sa06_mcp_unsupported_actions_return_canonical_command_envelope() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-mcp-sa06-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        fs::create_dir_all(&home).unwrap();
+        let profile = ProfileConfig::resolve_with_home(&home, Some("mcp-sa06"));
+        let bus = CommandBus::new(profile);
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "SA06 MCP".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let expected_pid = init.project_id.clone();
+
+        let srv = WpmmccMcpServer::new(bus, proj);
+
+        let spec_raw = srv
+            .manage_spec(Parameters(ManageSpecParams {
+                action: "freeze".into(),
+                title: None,
+                summary_plain: None,
+                acceptance_criteria: None,
+                impacted_specs: vec![],
+            }))
+            .await;
+        let board_raw = srv
+            .update_board_card(Parameters(BoardCardParams {
+                action: "delete".into(),
+                card_id: Some("TASK-1".into()),
+                title: None,
+                column: None,
+                note: None,
+                expected_revision: None,
+                claimed_by: None,
+            }))
+            .await;
+        let issue_raw = srv
+            .manage_issues(Parameters(ManageIssuesParams {
+                action: "verify".into(),
+                status: None,
+                issue_id: None,
+                agent_id: None,
+                title: None,
+                description: None,
+                target_id: None,
+                target_inputs: BTreeMap::new(),
+                page_url: None,
+                expected_behavior: None,
+                repro_steps: None,
+                fix_summary_plain: None,
+                knowledge_note: None,
+            }))
+            .await;
+        let vcs_raw = srv
+            .vcs_checkpoint(Parameters(VcsCheckpointParams {
+                action: "restore".into(),
+                note: None,
+            }))
+            .await;
+
+        for (raw, expected_cmd, bad_action) in [
+            (spec_raw, "manage_spec", "freeze"),
+            (board_raw, "update_board_card", "delete"),
+            (issue_raw, "manage_issues", "verify"),
+            (vcs_raw, "vcs_checkpoint", "restore"),
+        ] {
+            let env: CommandEnvelope<serde_json::Value> = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("not a canonical CommandEnvelope ({expected_cmd}): {e}\nraw={raw}"));
+            assert_eq!(env.protocol_version, wpmmcc_protocol::PROTOCOL_VERSION);
+            assert!(!env.ok);
+            assert_eq!(env.command_id, expected_cmd);
+            assert_eq!(env.project_id, expected_pid);
+            assert!(env.data.is_none());
+            let err = env.error.expect("canonical CommandError must be present");
+            assert_eq!(err.code, ErrorCode::InvalidParams);
+            assert!(err.message.contains(bad_action));
+            assert!(!err.hint.is_empty());
+            assert!(!err.retryable);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

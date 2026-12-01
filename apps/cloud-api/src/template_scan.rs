@@ -18,10 +18,31 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
 const REQUIRED_CORE_FILES: &[&str] = &[
     "template.json",
-    "scaffold/wpmmcc.json",
     "scaffold/workspace.toml",
     "scaffold/AGENTS.md",
     "scaffold/standards/constitution.md",
+];
+
+const ALLOWED_WORKSPACE_PROVIDERS: &[&str] = &[
+    "mise",
+    "local-process",
+    "native",
+    "uv",
+    "podman-compose",
+    "docker-compose",
+    "compose",
+    "caddy",
+    "ollama",
+    "flutter",
+    "fvm",
+    "gradle-android",
+    "gradle",
+    "android",
+    "platformio",
+    "pio",
+    "embedded-hw",
+    "arduino-cli",
+    "arduino",
 ];
 
 static RE_SECRET_SK: LazyLock<Regex> =
@@ -96,10 +117,19 @@ pub fn scan_tplpkg_bytes_with_spec(
     collect_suspicious_commands(&raw_text, "raw_package", &mut warnings);
 
     let is_zstd_archive = bytes.starts_with(&ZSTD_MAGIC);
+    if strict_spec && !is_zstd_archive {
+        return Err(CloudError::BadRequest(
+            "严格发布模式下必须上传有效的 ZSTD (.tplpkg) 归档包".to_string(),
+        ));
+    }
     let mut entry_count = 0usize;
     let mut total_uncompressed_bytes = bytes.len() as u64;
     let mut archived_files = BTreeSet::new();
     let mut template_json_bytes: Option<Vec<u8>> = None;
+    let mut wpmmcc_json_bytes: Option<Vec<u8>> = None;
+    let mut workspace_toml_bytes: Option<Vec<u8>> = None;
+    let mut run_json_bytes: Option<Vec<u8>> = None;
+    let mut wizard_schema_bytes: Option<Vec<u8>> = None;
 
     if is_zstd_archive {
         let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(bytes))
@@ -164,8 +194,13 @@ pub fn scan_tplpkg_bytes_with_spec(
                 collect_suspicious_commands(&text, &raw_path, &mut warnings);
 
                 let norm_path = normalize_archive_path(&raw_path);
-                if norm_path == "template.json" {
-                    template_json_bytes = Some(entry_buf.clone());
+                match norm_path.as_str() {
+                    "template.json" => template_json_bytes = Some(entry_buf.clone()),
+                    "scaffold/wpmmcc.json" => wpmmcc_json_bytes = Some(entry_buf.clone()),
+                    "scaffold/workspace.toml" => workspace_toml_bytes = Some(entry_buf.clone()),
+                    "scaffold/run.json" => run_json_bytes = Some(entry_buf.clone()),
+                    "wizard.schema.json" => wizard_schema_bytes = Some(entry_buf.clone()),
+                    _ => {}
                 }
                 archived_files.insert(norm_path);
             }
@@ -187,12 +222,18 @@ pub fn scan_tplpkg_bytes_with_spec(
     let mut template_json_err: Option<String> = None;
     let detected_profile: Option<String> = if let Some(ref tj_bytes) = template_json_bytes {
         match serde_json::from_slice::<serde_json::Value>(tj_bytes) {
-            Ok(val) => val
-                .get("profile")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
+            Ok(val) => {
+                if !val.is_object() {
+                    template_json_err = Some("根值必须为 JSON 对象".to_string());
+                    None
+                } else {
+                    val.get("profile")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                }
+            }
             Err(e) => {
                 template_json_err = Some(e.to_string());
                 None
@@ -202,10 +243,32 @@ pub fn scan_tplpkg_bytes_with_spec(
         None
     };
 
-    let spec_compliant =
-        is_zstd_archive && missing_required_files.is_empty() && detected_profile.is_some();
+    let mut recipe_errors = Vec::new();
+    if is_zstd_archive {
+        if let Some(ref bytes) = wpmmcc_json_bytes {
+            validate_wpmmcc_json(bytes, &mut recipe_errors);
+        }
+        if let Some(ref bytes) = workspace_toml_bytes {
+            validate_workspace_toml(bytes, &mut recipe_errors);
+        }
+        if let Some(ref bytes) = run_json_bytes {
+            validate_run_json(bytes, &mut recipe_errors);
+        }
+        if let Some(ref bytes) = wizard_schema_bytes {
+            validate_wizard_schema_json(bytes, &mut recipe_errors);
+        }
+    }
 
-    if strict_spec && is_zstd_archive {
+    let profile_valid = detected_profile
+        .as_deref()
+        .is_some_and(|p| validate_profile_slug(p).is_ok());
+    let spec_compliant = is_zstd_archive
+        && missing_required_files.is_empty()
+        && template_json_err.is_none()
+        && profile_valid
+        && recipe_errors.is_empty();
+
+    if strict_spec {
         if !missing_required_files.is_empty() {
             return Err(CloudError::BadRequest(format!(
                 "模板包不符合 .tplpkg 结构规范，缺少必需文件: {}",
@@ -231,6 +294,12 @@ pub fn scan_tplpkg_bytes_with_spec(
                 )));
             }
         }
+        if !recipe_errors.is_empty() {
+            return Err(CloudError::BadRequest(format!(
+                "模板包配方校验失败: {}",
+                recipe_errors.join("; ")
+            )));
+        }
     }
 
     Ok(ScanReport {
@@ -245,6 +314,113 @@ pub fn scan_tplpkg_bytes_with_spec(
         has_wizard_schema,
         missing_required_files,
     })
+}
+
+fn validate_wpmmcc_json(bytes: &[u8], errors: &mut Vec<String>) {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(val) => {
+            let Some(obj) = val.as_object() else {
+                errors.push("scaffold/wpmmcc.json 必须为 JSON 对象".to_string());
+                return;
+            };
+            if let Some(sv) = obj.get("schema_version")
+                && sv.as_str() != Some("1.0")
+            {
+                errors.push(format!(
+                    "scaffold/wpmmcc.json 的 schema_version 必须为 \"1.0\"（收到: {sv}）"
+                ));
+            }
+        }
+        Err(e) => errors.push(format!("scaffold/wpmmcc.json 不是合法的 JSON: {e}")),
+    }
+}
+
+fn validate_workspace_toml(bytes: &[u8], errors: &mut Vec<String>) {
+    let Ok(toml_str) = std::str::from_utf8(bytes) else {
+        errors.push("scaffold/workspace.toml 必须为有效 UTF-8 文本".to_string());
+        return;
+    };
+    let val = match toml::from_str::<toml::Value>(toml_str) {
+        Ok(v) => v,
+        Err(e) => {
+            errors.push(format!("scaffold/workspace.toml TOML 解析失败: {e}"));
+            return;
+        }
+    };
+    let Some(table) = val.as_table() else {
+        errors.push("scaffold/workspace.toml 根结构必须为 TOML 表".to_string());
+        return;
+    };
+    match table.get("schema_version").and_then(|v| v.as_str()) {
+        Some("1.0") => {}
+        Some(other) => errors.push(format!(
+            "scaffold/workspace.toml 的 schema_version 必须为 \"1.0\"（收到: `{other}`）"
+        )),
+        None => errors.push(
+            "scaffold/workspace.toml 缺少必需的字符串字段 `schema_version = \"1.0\"`".to_string(),
+        ),
+    }
+    if let Some(services_val) = table.get("services") {
+        let Some(services) = services_val.as_array() else {
+            errors.push("scaffold/workspace.toml 的 `services` 字段必须为表数组 `[[services]]`".to_string());
+            return;
+        };
+        for (idx, svc) in services.iter().enumerate() {
+            let Some(svc_tbl) = svc.as_table() else {
+                errors.push(format!(
+                    "scaffold/workspace.toml 的 services[{idx}] 必须为 TOML 表"
+                ));
+                continue;
+            };
+            match svc_tbl
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(prov) if ALLOWED_WORKSPACE_PROVIDERS.contains(&prov) => {}
+                Some(unsupported) => errors.push(format!(
+                    "scaffold/workspace.toml 的 services[{idx}].provider `{unsupported}` 不在受支持白名单内"
+                )),
+                None => errors.push(format!(
+                    "scaffold/workspace.toml 的 services[{idx}] 缺少有效的字符串字段 `provider`"
+                )),
+            }
+        }
+    }
+}
+
+fn validate_run_json(bytes: &[u8], errors: &mut Vec<String>) {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(val) => {
+            let Some(obj) = val.as_object() else {
+                errors.push("scaffold/run.json 必须为 JSON 对象".to_string());
+                return;
+            };
+            if let Some(sv) = obj.get("schema_version")
+                && sv.as_str() != Some("1.0")
+            {
+                errors.push(format!(
+                    "scaffold/run.json 的 schema_version 必须为 \"1.0\"（收到: {sv}）"
+                ));
+            }
+            if !obj.get("targets").is_some_and(|v| v.is_array()) {
+                errors.push("scaffold/run.json 缺少有效的数组字段 `targets`".to_string());
+            }
+        }
+        Err(e) => errors.push(format!("scaffold/run.json 不是合法的 JSON: {e}")),
+    }
+}
+
+fn validate_wizard_schema_json(bytes: &[u8], errors: &mut Vec<String>) {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(val) => {
+            if !val.is_object() {
+                errors.push("wizard.schema.json 必须为 JSON 对象".to_string());
+            }
+        }
+        Err(e) => errors.push(format!("wizard.schema.json 不是合法的 JSON: {e}")),
+    }
 }
 
 fn normalize_archive_path(raw_path: &str) -> String {
@@ -494,8 +670,10 @@ mod tests {
             assert!(validate_profile_slug(invalid).is_err());
         }
 
-        // Non-zstd synthetic mock payload passes even when strict_spec = true
-        let mock_rep = scan_tplpkg_bytes_with_spec(b"mock-tplpkg", Some("web"), true).unwrap();
+        // Non-zstd synthetic mock payload is REJECTED when strict_spec = true,
+        // while non-strict scan still reports `is_zstd_archive = false, spec_compliant = false`.
+        assert!(scan_tplpkg_bytes_with_spec(b"mock-tplpkg", Some("web"), true).is_err());
+        let mock_rep = scan_tplpkg_bytes(b"mock-tplpkg").unwrap();
         assert!(!mock_rep.is_zstd_archive);
         assert!(!mock_rep.spec_compliant);
 
@@ -503,7 +681,7 @@ mod tests {
         let incomplete = build_tar_zst(vec![("README.md", EntryType::Regular, b"# Hi", None)]);
         let non_strict = scan_tplpkg_bytes(&incomplete).unwrap();
         assert!(!non_strict.spec_compliant);
-        assert_eq!(non_strict.missing_required_files.len(), 5);
+        assert_eq!(non_strict.missing_required_files.len(), REQUIRED_CORE_FILES.len());
         assert!(scan_tplpkg_bytes_with_spec(&incomplete, Some("web"), true).is_err());
 
         // Full compliant archive with wizard.schema.json passes strict_spec
@@ -515,8 +693,24 @@ mod tests {
                 None,
             ),
             ("wizard.schema.json", EntryType::Regular, b"{}", None),
-            ("scaffold/wpmmcc.json", EntryType::Regular, b"{}", None),
-            ("scaffold/workspace.toml", EntryType::Regular, b"[workspace]", None),
+            (
+                "scaffold/wpmmcc.json",
+                EntryType::Regular,
+                br#"{"schema_version":"1.0"}"#,
+                None,
+            ),
+            (
+                "scaffold/workspace.toml",
+                EntryType::Regular,
+                b"schema_version = \"1.0\"\n\n[[services]]\nid = \"llm\"\nprovider = \"ollama\"\n",
+                None,
+            ),
+            (
+                "scaffold/run.json",
+                EntryType::Regular,
+                br#"{"schema_version":"1.0","targets":[]}"#,
+                None,
+            ),
             ("scaffold/AGENTS.md", EntryType::Regular, b"# AGENTS", None),
             (
                 "scaffold/standards/constitution.md",
@@ -538,7 +732,12 @@ mod tests {
         let bad_json_pkg = build_tar_zst(vec![
             ("template.json", EntryType::Regular, b"{not-json", None),
             ("scaffold/wpmmcc.json", EntryType::Regular, b"{}", None),
-            ("scaffold/workspace.toml", EntryType::Regular, b"", None),
+            (
+                "scaffold/workspace.toml",
+                EntryType::Regular,
+                b"schema_version = \"1.0\"\n",
+                None,
+            ),
             ("scaffold/AGENTS.md", EntryType::Regular, b"", None),
             ("scaffold/standards/constitution.md", EntryType::Regular, b"", None),
         ]);
@@ -547,10 +746,120 @@ mod tests {
         let no_profile_pkg = build_tar_zst(vec![
             ("template.json", EntryType::Regular, br#"{"name":"x"}"#, None),
             ("scaffold/wpmmcc.json", EntryType::Regular, b"{}", None),
-            ("scaffold/workspace.toml", EntryType::Regular, b"", None),
+            (
+                "scaffold/workspace.toml",
+                EntryType::Regular,
+                b"schema_version = \"1.0\"\n",
+                None,
+            ),
             ("scaffold/AGENTS.md", EntryType::Regular, b"", None),
             ("scaffold/standards/constitution.md", EntryType::Regular, b"", None),
         ]);
         assert!(scan_tplpkg_bytes_with_spec(&no_profile_pkg, None, true).is_err());
+    }
+
+    #[test]
+    fn il06_validates_workspace_toml_providers_and_recipe_schemas() {
+        let make_pkg = |wpmmcc: &[u8], ws_toml: &[u8], run_json: Option<&[u8]>, wiz: Option<&[u8]>| {
+            let mut entries = vec![
+                (
+                    "template.json",
+                    EntryType::Regular,
+                    br#"{"schema_version":"1.0","template_id":"t-il06","profile":"web"}"#.as_slice(),
+                    None,
+                ),
+                ("scaffold/wpmmcc.json", EntryType::Regular, wpmmcc, None),
+                ("scaffold/workspace.toml", EntryType::Regular, ws_toml, None),
+                ("scaffold/AGENTS.md", EntryType::Regular, b"# AGENTS".as_slice(), None),
+                (
+                    "scaffold/standards/constitution.md",
+                    EntryType::Regular,
+                    b"# Rules".as_slice(),
+                    None,
+                ),
+            ];
+            if let Some(rj) = run_json {
+                entries.push(("scaffold/run.json", EntryType::Regular, rj, None));
+            }
+            if let Some(w) = wiz {
+                entries.push(("wizard.schema.json", EntryType::Regular, w, None));
+            }
+            build_tar_zst(entries)
+        };
+
+        // Reject unsupported providers (`pixi`, `conda`, `devcontainer`, `ddev`, `unknown`)
+        for bad_prov in ["pixi", "conda", "devcontainer", "ddev", "unknown-provider"] {
+            let ws = format!(
+                "schema_version = \"1.0\"\n[[services]]\nid = \"svc\"\nprovider = \"{bad_prov}\"\n"
+            );
+            let pkg = make_pkg(b"{}", ws.as_bytes(), None, None);
+            assert!(
+                scan_tplpkg_bytes_with_spec(&pkg, Some("web"), true).is_err(),
+                "provider `{bad_prov}` must be rejected in strict mode"
+            );
+            let rep = scan_tplpkg_bytes(&pkg).unwrap();
+            assert!(!rep.spec_compliant, "provider `{bad_prov}` must set spec_compliant=false");
+        }
+
+        // Accept every allowed provider
+        for good_prov in ALLOWED_WORKSPACE_PROVIDERS {
+            let ws = format!(
+                "schema_version = \"1.0\"\n[[services]]\nid = \"svc\"\nprovider = \"{good_prov}\"\n"
+            );
+            let pkg = make_pkg(b"{}", ws.as_bytes(), None, None);
+            let rep = scan_tplpkg_bytes_with_spec(&pkg, Some("web"), true)
+                .unwrap_or_else(|e| panic!("allowed provider `{good_prov}` should pass: {e}"));
+            assert!(rep.spec_compliant);
+        }
+
+        // Invalid TOML syntax or missing/wrong schema_version in workspace.toml rejected
+        let bad_toml = make_pkg(b"{}", b"schema_version = [unclosed", None, None);
+        assert!(scan_tplpkg_bytes_with_spec(&bad_toml, Some("web"), true).is_err());
+
+        let missing_sv = make_pkg(b"{}", b"[workspace]\nname = \"x\"\n", None, None);
+        assert!(scan_tplpkg_bytes_with_spec(&missing_sv, Some("web"), true).is_err());
+
+        let wrong_sv = make_pkg(b"{}", b"schema_version = \"2.0\"\n", None, None);
+        assert!(scan_tplpkg_bytes_with_spec(&wrong_sv, Some("web"), true).is_err());
+
+        // Invalid scaffold/wpmmcc.json (bad JSON, non-object, wrong schema_version)
+        let bad_wpmmcc = make_pkg(b"{bad", b"schema_version = \"1.0\"\n", None, None);
+        assert!(scan_tplpkg_bytes_with_spec(&bad_wpmmcc, Some("web"), true).is_err());
+        let wrong_wpmmcc_sv = make_pkg(
+            br#"{"schema_version":"2.0"}"#,
+            b"schema_version = \"1.0\"\n",
+            None,
+            None,
+        );
+        assert!(scan_tplpkg_bytes_with_spec(&wrong_wpmmcc_sv, Some("web"), true).is_err());
+
+        // Invalid scaffold/run.json (missing targets, non-array targets, wrong schema_version, bad JSON)
+        let bad_run_no_targets = make_pkg(
+            b"{}",
+            b"schema_version = \"1.0\"\n",
+            Some(br#"{"schema_version":"1.0"}"#),
+            None,
+        );
+        assert!(scan_tplpkg_bytes_with_spec(&bad_run_no_targets, Some("web"), true).is_err());
+        let bad_run_targets_type = make_pkg(
+            b"{}",
+            b"schema_version = \"1.0\"\n",
+            Some(br#"{"targets":"not-an-array"}"#),
+            None,
+        );
+        assert!(scan_tplpkg_bytes_with_spec(&bad_run_targets_type, Some("web"), true).is_err());
+        let bad_run_sv = make_pkg(
+            b"{}",
+            b"schema_version = \"1.0\"\n",
+            Some(br#"{"schema_version":"2.0","targets":[]}"#),
+            None,
+        );
+        assert!(scan_tplpkg_bytes_with_spec(&bad_run_sv, Some("web"), true).is_err());
+
+        // Invalid wizard.schema.json (bad JSON or non-object)
+        let bad_wiz_json = make_pkg(b"{}", b"schema_version = \"1.0\"\n", None, Some(b"{broken"));
+        assert!(scan_tplpkg_bytes_with_spec(&bad_wiz_json, Some("web"), true).is_err());
+        let bad_wiz_array = make_pkg(b"{}", b"schema_version = \"1.0\"\n", None, Some(b"[]"));
+        assert!(scan_tplpkg_bytes_with_spec(&bad_wiz_array, Some("web"), true).is_err());
     }
 }

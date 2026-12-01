@@ -108,6 +108,11 @@ export default function App() {
 
     void subscribeBusEvents((evt) => {
       setLastBusEvent(`${evt.event}: ${evt.detail}`);
+      if (evt.event === "bus.resync_required") {
+        void loadProjects();
+        setRefreshToken((n) => n + 1);
+        return;
+      }
       setRefreshToken((n) => n + 1);
       void loadProjects();
     }).then((fn) => {
@@ -493,7 +498,9 @@ export default function App() {
               onProjectsChanged={() => void loadProjects()}
             />
           )}
-          {activeView === "delivery" && <DeliveryTab projectDir={projectDir} />}
+          {activeView === "delivery" && (
+            <DeliveryTab projectDir={projectDir} refreshToken={refreshToken} />
+          )}
         </div>
       </main>
 

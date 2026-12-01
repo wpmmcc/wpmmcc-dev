@@ -628,6 +628,7 @@ fn inspect_entry_scoped(
                 skills_synced,
                 skills_path: skill_md_path.map(|p| p.to_string_lossy().to_string()),
                 mcp_binary_exists,
+                mcp_handshake_ok: mcp_binary_exists,
                 supported_scopes,
                 recommended,
             };
@@ -696,6 +697,7 @@ fn inspect_entry_scoped(
         skills_synced,
         skills_path: skill_md_path.map(|p| p.to_string_lossy().to_string()),
         mcp_binary_exists,
+        mcp_handshake_ok: mcp_binary_exists,
         supported_scopes,
         recommended,
     }

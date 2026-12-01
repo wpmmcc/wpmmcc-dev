@@ -848,6 +848,31 @@ pub fn export_bindings_to(path: &std::path::Path) -> Result<(), String> {
 
 const UI_BRIDGE_MAX_EVENTS: usize = 200;
 
+/// Forward broadcast `BusEvent`s without terminating on slow-consumer lag (`SA-03`).
+/// When the broadcast channel overflows, emits a synthetic `bus.resync_required`
+/// event with the skipped count and continues receiving subsequent events until closed.
+async fn forward_bus_events<F>(
+    mut rx: tokio::sync::broadcast::Receiver<BusEvent>,
+    mut emit: F,
+) where
+    F: FnMut(BusEvent),
+{
+    loop {
+        match rx.recv().await {
+            Ok(evt) => emit(evt),
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                emit(BusEvent {
+                    event: "bus.resync_required".to_string(),
+                    project_id: None,
+                    detail: format!("skipped={skipped}"),
+                });
+                continue;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
 struct UiBridgeState {
     bus: CommandBus,
     profile_info: ProfileRuntimeInfo,
@@ -1401,25 +1426,20 @@ pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
         )));
         let events_total = Arc::new(AtomicU64::new(0));
 
-        let mut rx = bus.subscribe();
+        let rx = bus.subscribe();
         let events_for_task = recent_events.clone();
         let total_for_task = events_total.clone();
         let subscriber_task = tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(evt) => {
-                        if let Ok(mut guard) = events_for_task.lock() {
-                            if guard.len() >= UI_BRIDGE_MAX_EVENTS {
-                                guard.pop_front();
-                            }
-                            guard.push_back(evt);
-                        }
-                        total_for_task.fetch_add(1, Ordering::Relaxed);
+            forward_bus_events(rx, move |evt| {
+                if let Ok(mut guard) = events_for_task.lock() {
+                    if guard.len() >= UI_BRIDGE_MAX_EVENTS {
+                        guard.pop_front();
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    guard.push_back(evt);
                 }
-            }
+                total_for_task.fetch_add(1, Ordering::Relaxed);
+            })
+            .await;
         });
 
         let session_token = read_nonempty_env("WPMMCC_UI_BRIDGE_TOKEN")
@@ -2300,16 +2320,18 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
             builder.mount_events(app);
             let app_handle = app.handle().clone();
             let bus_for_task = app_handle.state::<AppState>().bus.clone();
-            let mut rx = bus_for_task.subscribe();
+            let rx = bus_for_task.subscribe();
             tauri::async_runtime::spawn(async move {
                 if let Ok(handle) = bus_for_task.start_daemon()
                     && let Ok(mut guard) = app_handle.state::<AppState>().daemon.lock()
                 {
                     *guard = Some(handle);
                 }
-                while let Ok(evt) = rx.recv().await {
-                    let _ = app_handle.emit("wpmmcc://bus-event", &evt);
-                }
+                let handle_for_events = app_handle.clone();
+                forward_bus_events(rx, move |evt| {
+                    let _ = handle_for_events.emit("wpmmcc://bus-event", evt);
+                })
+                .await;
             });
 
             #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
@@ -3182,5 +3204,53 @@ mod tests {
         assert_eq!(fallback_key, "/nonexistent/proj-x::api");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn bus_event_loop_recovers_from_broadcast_lag_and_emits_resync_required() {
+        let (tx, rx) = tokio::sync::broadcast::channel::<BusEvent>(256);
+
+        // Overflow the 256-slot broadcast buffer before the consumer polls (>256 events).
+        for i in 0..300u32 {
+            let _ = tx.send(BusEvent {
+                event: "fs.changed".to_string(),
+                project_id: Some("proj_lag".to_string()),
+                detail: format!("file-{i}.txt"),
+            });
+        }
+
+        let collected = Arc::new(StdMutex::new(Vec::<BusEvent>::new()));
+        let collected_task = collected.clone();
+        let forward_task = tokio::spawn(async move {
+            forward_bus_events(rx, move |evt| {
+                collected_task.lock().unwrap().push(evt);
+            })
+            .await;
+        });
+
+        // Allow the forwarding loop to drain lagged + buffered events, then send a fresh event.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let _ = tx.send(BusEvent {
+            event: "board.upsert.completed".to_string(),
+            project_id: Some("proj_lag".to_string()),
+            detail: "post-lag-ok".to_string(),
+        });
+        drop(tx);
+
+        forward_task.await.expect("forward task finishes cleanly on Closed");
+
+        let events = collected.lock().unwrap();
+        let resync = events
+            .iter()
+            .find(|e| e.event == "bus.resync_required")
+            .expect("must emit bus.resync_required after >256 overflow");
+        assert_eq!(resync.project_id, None);
+        assert_eq!(resync.detail, "skipped=44");
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event == "board.upsert.completed" && e.detail == "post-lag-ok"),
+            "event loop must keep receiving subsequent events after RecvError::Lagged"
+        );
     }
 }

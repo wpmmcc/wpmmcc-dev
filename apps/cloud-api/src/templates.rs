@@ -435,6 +435,12 @@ pub async fn admin_publish_official_version(
     ensure_version_not_duplicate(&state, &tpl_id, version, &target.latest_version).await?;
 
     let scan_report = scan_tplpkg_bytes_with_spec(&pkg_bytes, Some(&target.profile), true)?;
+    if !scan_report.is_zstd_archive || !scan_report.spec_compliant {
+        return Err(CloudError::BadRequest(
+            "严格发布模式下必须上传通过结构与配方规范校验的有效 ZSTD (.tplpkg) 归档包"
+                .to_string(),
+        ));
+    }
     if scan_report.flagged_for_review {
         return Err(CloudError::BadRequest(format!(
             "官方模板安全扫描发现可疑脚本或高危命令，禁止上架: {}",
@@ -537,6 +543,12 @@ pub async fn publish_template_version(
     ensure_version_not_duplicate(&state, &tpl_id, version, &target.latest_version).await?;
 
     let scan_report = scan_tplpkg_bytes_with_spec(&pkg_bytes, Some(&target.profile), true)?;
+    if !scan_report.is_zstd_archive || !scan_report.spec_compliant {
+        return Err(CloudError::BadRequest(
+            "严格发布模式下必须上传通过结构与配方规范校验的有效 ZSTD (.tplpkg) 归档包"
+                .to_string(),
+        ));
+    }
     let scan_json = serde_json::to_string(&scan_report)?;
     let (status, review_status) = if scan_report.flagged_for_review {
         ("pending_review", "pending_review")
@@ -629,6 +641,12 @@ async fn publish_template_bytes(
     validate_profile_slug(profile)?;
 
     let scan_report = scan_tplpkg_bytes_with_spec(pkg_bytes, Some(profile), true)?;
+    if !scan_report.is_zstd_archive || !scan_report.spec_compliant {
+        return Err(CloudError::BadRequest(
+            "严格发布模式下必须上传通过结构与配方规范校验的有效 ZSTD (.tplpkg) 归档包"
+                .to_string(),
+        ));
+    }
     let scan_json = serde_json::to_string(&scan_report)?;
     let (status, review_status) = if scan_report.flagged_for_review {
         ("pending_review", "pending_review")
@@ -749,6 +767,12 @@ async fn publish_official_template_bytes(
     validate_profile_slug(profile)?;
 
     let scan_report = scan_tplpkg_bytes_with_spec(pkg_bytes, Some(profile), true)?;
+    if !scan_report.is_zstd_archive || !scan_report.spec_compliant {
+        return Err(CloudError::BadRequest(
+            "严格发布模式下必须上传通过结构与配方规范校验的有效 ZSTD (.tplpkg) 归档包"
+                .to_string(),
+        ));
+    }
     if scan_report.flagged_for_review {
         return Err(CloudError::BadRequest(format!(
             "官方模板安全扫描发现可疑脚本或高危命令，禁止上架: {}",

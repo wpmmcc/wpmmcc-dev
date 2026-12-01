@@ -150,12 +150,6 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "release_export"; params: {
 	version: string,
 	strict?: boolean,
-} } | { command: "release_trigger"; params: {
-	target: string,
-	version: string,
-	endpoint?: string | null,
-	token?: string | null,
-	dry_run?: boolean,
 } } | { command: "deploy_history_list" } | { command: "project_delete"; params: {
 	project_id: string,
 	purge_files?: boolean,
@@ -173,6 +167,8 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	name: string,
 	version: string,
 	description: string,
+	clean_skeleton?: boolean,
+	extra_managed_paths?: string[],
 } } | { command: "template_preview"; params: {
 	template_path: string,
 } } | { command: "template_import"; params: {
@@ -181,8 +177,12 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	project_name: string,
 	overwrite?: boolean,
 	allow_unsigned?: boolean,
+	wizard_answers?: { [key in string]: string },
 } } | { command: "template_upgrade"; params: {
 	template_path: string,
+	accept_conflicts?: string[],
+	accept_new_managed_paths?: string[],
+	wizard_answers?: { [key in string]: string },
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
 	api_base_url: string,
 	email: string,
@@ -276,6 +276,8 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "issue_claim"; params: {
 	issue_id: string,
 	agent_id?: string | null,
+} } | { command: "board_release_lease"; params: {
+	card_id: string,
 } };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
@@ -366,12 +368,6 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "release_export"; params: {
 	version: string,
 	strict: boolean,
-} } | { command: "release_trigger"; params: {
-	target: string,
-	version: string,
-	endpoint: string | null,
-	token: string | null,
-	dry_run: boolean,
 } } | { command: "deploy_history_list" } | { command: "project_delete"; params: {
 	project_id: string,
 	purge_files: boolean,
@@ -389,6 +385,8 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	name: string,
 	version: string,
 	description: string,
+	clean_skeleton: boolean,
+	extra_managed_paths: string[],
 } } | { command: "template_preview"; params: {
 	template_path: string,
 } } | { command: "template_import"; params: {
@@ -397,8 +395,12 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	project_name: string,
 	overwrite: boolean,
 	allow_unsigned: boolean,
+	wizard_answers: { [key in string]: string },
 } } | { command: "template_upgrade"; params: {
 	template_path: string,
+	accept_conflicts: string[],
+	accept_new_managed_paths: string[],
+	wizard_answers: { [key in string]: string },
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
 	api_base_url: string,
 	email: string,
@@ -492,6 +494,8 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "issue_claim"; params: {
 	issue_id: string,
 	agent_id: string | null,
+} } | { command: "board_release_lease"; params: {
+	card_id: string,
 } };
 
 /**  Human-in-the-loop clarification or architecture choice option. */
@@ -801,7 +805,12 @@ export type RunTargetDef_Deserialize = {
 	command: string,
 	inputs?: RunTargetInputDef_Deserialize[],
 	smoke_command?: string | null,
-};
+	service_id?: string | null,
+} & ({
+	workdir?: string | null,
+} & {
+	cwd?: string | null,
+});
 
 /**  Target task declaration inside `run.json` (`preview-proxy`). */
 export type RunTargetDef_Serialize = {
@@ -811,6 +820,8 @@ export type RunTargetDef_Serialize = {
 	command: string,
 	inputs: RunTargetInputDef_Serialize[],
 	smoke_command: string | null,
+	service_id: string | null,
+	workdir: string | null,
 };
 
 /**  Input field schema inside declarative `run.json` (`preview-proxy`). */

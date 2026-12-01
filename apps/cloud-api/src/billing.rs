@@ -1514,14 +1514,16 @@ pub(crate) fn apply_order_refund_with_channel(
     Ok(true)
 }
 
-/// S3 + N-40 + N-41: Revert an order stuck in `refund_pending` back to `paid` when upstream async refund
+/// S3 + N-40 + N-41 + R4-15: Revert an order stuck in `refund_pending` back to `paid` when upstream async refund
 /// fails/cancels, recording a durable `failed_re:<id>` tombstone and enforcing strict `refund_provider_id`
-/// matching so stale failure webhooks can NEVER revert or overwrite a newer refund attempt.
+/// or `refund_attempt_id` correlation so stale/unattributed failure webhooks can NEVER revert or overwrite
+/// a newer refund attempt (even while `refund_provider_id IS NULL`).
 pub(crate) fn revert_failed_refund_pending(
     tx: &rusqlite::Transaction<'_>,
     order_id: &str,
     channel_status: &str,
     refund_provider_id: Option<&str>,
+    refund_attempt_id: Option<&str>,
 ) -> Result<bool, CloudError> {
     let clean_status = channel_status.trim();
     let status_val = if clean_status.is_empty() {
@@ -1530,21 +1532,18 @@ pub(crate) fn revert_failed_refund_pending(
         clean_status
     };
     let clean_prov_id = refund_provider_id.map(str::trim).filter(|s| !s.is_empty());
+    let clean_attempt_id = refund_attempt_id.map(str::trim).filter(|s| !s.is_empty());
 
-    // N-40 / N-41: Always record a durable failure tombstone (`amount_cents = 0`) when provider refund ID is present.
-    let tombstone_newly_inserted = if let Some(re_id) = clean_prov_id {
+    // N-40 / N-41 / R4-15: Always record a durable failure tombstone (`amount_cents = 0`) when provider refund ID is present.
+    if let Some(re_id) = clean_prov_id {
         let tombstone_key = format!("failed_re:{re_id}");
         let now_str = Utc::now().to_rfc3339();
-        let inserted = tx.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO billing_refund_events (refund_key, order_id, amount_cents, created_at)
              SELECT ?1, order_id, 0, ?3 FROM billing_orders WHERE order_id = ?2",
             params![tombstone_key, order_id, now_str],
         )?;
-        inserted > 0
-    } else {
-        true
-    };
-    let allow_null_provider_match: i64 = if tombstone_newly_inserted { 1 } else { 0 };
+    }
 
     let updated = tx.execute(
         "UPDATE billing_orders
@@ -1554,11 +1553,10 @@ pub(crate) fn revert_failed_refund_pending(
          WHERE order_id = ?1
            AND status = 'refund_pending'
            AND (
-               ?3 IS NULL
-               OR refund_provider_id = ?3
-               OR (refund_provider_id IS NULL AND ?4 = 1)
+               (?3 IS NOT NULL AND refund_provider_id IS NOT NULL AND refund_provider_id = ?3)
+               OR (?4 IS NOT NULL AND refund_attempt_id IS NOT NULL AND refund_attempt_id = ?4)
            )",
-        params![order_id, status_val, clean_prov_id, allow_null_provider_match],
+        params![order_id, status_val, clean_prov_id, clean_attempt_id],
     )?;
     Ok(updated > 0)
 }

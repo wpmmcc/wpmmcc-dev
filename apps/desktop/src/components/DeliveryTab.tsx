@@ -1,11 +1,20 @@
 import { useEffect, useRef, useState } from "react";
-import { History, PackageCheck, Rocket, ShieldAlert, ShieldCheck, Wifi } from "lucide-react";
+import {
+  AlertTriangle,
+  BookOpen,
+  Check,
+  Copy,
+  History,
+  PackageCheck,
+  ShieldAlert,
+  ShieldCheck,
+  Wifi,
+} from "lucide-react";
 import { useI18n } from "../i18n";
 import {
   dispatch,
   type DeployHistoryRecordDto,
   type DeployHistoryReportDto,
-  type DeployTriggerReportDto,
   type MirrorRaceDto,
   type PreflightReportDto,
 } from "../services/bridge";
@@ -21,7 +30,10 @@ interface RegistryRefreshReportDto {
 
 interface Props {
   projectDir: string;
+  refreshToken?: number;
 }
+
+type OfflineGuideTab = "docker_compose" | "1panel" | "baota" | "coolify_dokploy";
 
 function bumpPatchVersion(raw: string): string {
   const trimmed = raw.trim().replace(/^v/, "");
@@ -51,7 +63,13 @@ function formatHistoryTimestamp(ts: string): string {
   return Number.isNaN(d.getTime()) ? ts : d.toLocaleString();
 }
 
-export default function DeliveryTab({ projectDir }: Props) {
+function fileBasename(rawPath: string): string {
+  const normalized = rawPath.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+export default function DeliveryTab({ projectDir, refreshToken }: Props) {
   const { t } = useI18n();
   const activeProjectRef = useRef(projectDir);
   const historySeqRef = useRef(0);
@@ -68,15 +86,10 @@ export default function DeliveryTab({ projectDir }: Props) {
   const [registryBusy, setRegistryBusy] = useState(false);
   const [registryResult, setRegistryResult] = useState<RegistryRefreshReportDto | null>(null);
   const [registryError, setRegistryError] = useState<string | null>(null);
-  const [deployTarget, setDeployTarget] = useState("1panel");
-  const [deployEndpoint, setDeployEndpoint] = useState("");
-  const [deployToken, setDeployToken] = useState("");
-  const [deployDryRun, setDeployDryRun] = useState(true);
-  const [deployResult, setDeployResult] = useState<DeployTriggerReportDto | null>(null);
-  const [deployError, setDeployError] = useState<string | null>(null);
   const [deployHistory, setDeployHistory] = useState<DeployHistoryRecordDto[]>([]);
-  const [confirmDeployOpen, setConfirmDeployOpen] = useState(false);
-  const [deployBusy, setDeployBusy] = useState(false);
+  const [corruptHistoryWarning, setCorruptHistoryWarning] = useState<string | null>(null);
+  const [guideTab, setGuideTab] = useState<OfflineGuideTab>("docker_compose");
+  const [copiedGuideKey, setCopiedGuideKey] = useState<string | null>(null);
   const [confirmExportOpen, setConfirmExportOpen] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
 
@@ -93,6 +106,12 @@ export default function DeliveryTab({ projectDir }: Props) {
       const report = res.data as DeployHistoryReportDto;
       setDeployHistory(Array.isArray(report.history) ? report.history : []);
       setExistingVersions(Array.isArray(report.existing_versions) ? report.existing_versions : []);
+      setCorruptHistoryWarning(
+        typeof report.corrupt_backup_warning === "string" &&
+          report.corrupt_backup_warning.trim().length > 0
+          ? report.corrupt_backup_warning.trim()
+          : null
+      );
       const suggested =
         typeof report.suggested_next_version === "string" &&
         report.suggested_next_version.trim().length > 0
@@ -111,9 +130,8 @@ export default function DeliveryTab({ projectDir }: Props) {
     setPreflight(null);
     setBundleOutput(null);
     setLastExportedVersion(null);
-    setDeployResult(null);
-    setDeployError(null);
     setDeployHistory([]);
+    setCorruptHistoryWarning(null);
     setExistingVersions([]);
     setSuggestedNextVersion("1.0.0");
     setVersion("1.0.0");
@@ -121,6 +139,12 @@ export default function DeliveryTab({ projectDir }: Props) {
       void loadDeployHistory(projectDir, true);
     }
   }, [projectDir]);
+
+  useEffect(() => {
+    if (refreshToken && projectDir.trim()) {
+      void loadDeployHistory(projectDir, false);
+    }
+  }, [refreshToken]);
 
   const handlePreflight = async () => {
     const targetDir = projectDir;
@@ -133,7 +157,10 @@ export default function DeliveryTab({ projectDir }: Props) {
 
   const handlePrepareBundle = async () => {
     const targetDir = projectDir;
-    const res = await dispatch(targetDir, { command: "release_prepare", params: { version } });
+    const res = await dispatch(targetDir, {
+      command: "release_prepare",
+      params: { version, strict: false },
+    });
     if (activeProjectRef.current !== targetDir) return;
     if (res.ok && res.data && typeof res.data === "object") {
       const payload = res.data as Record<string, unknown>;
@@ -158,7 +185,7 @@ export default function DeliveryTab({ projectDir }: Props) {
     try {
       const res = await dispatch(targetDir, {
         command: "release_export",
-        params: { version: targetVer },
+        params: { version: targetVer, strict: false },
       });
       if (activeProjectRef.current !== targetDir) return;
       if (res.ok && res.data && typeof res.data === "object") {
@@ -241,42 +268,15 @@ export default function DeliveryTab({ projectDir }: Props) {
     }
   };
 
-  const executeDeployTrigger = async () => {
-    const targetDir = projectDir;
-    setDeployBusy(true);
-    setDeployError(null);
+  const handleCopyGuideCommand = async (key: string, text: string) => {
     try {
-      const res = await dispatch(targetDir, {
-        command: "release_trigger",
-        params: {
-          target: deployTarget,
-          version,
-          endpoint: deployEndpoint.trim() || null,
-          token: deployToken.trim() || null,
-          dry_run: deployDryRun,
-        },
-      });
-      if (activeProjectRef.current !== targetDir) return;
-      if (res.ok && res.data) {
-        const report = res.data as DeployTriggerReportDto;
-        setDeployResult(report);
-      } else {
-        const errMsg = res.error?.message ?? "触发外部部署失败";
-        setDeployResult(null);
-        setDeployError(errMsg);
-      }
-      await loadDeployHistory(targetDir, false);
-    } finally {
-      setDeployBusy(false);
-      setConfirmDeployOpen(false);
-    }
-  };
-
-  const handleDeployTrigger = () => {
-    if (deployDryRun) {
-      void executeDeployTrigger();
-    } else {
-      setConfirmDeployOpen(true);
+      await navigator.clipboard.writeText(text);
+      setCopiedGuideKey(key);
+      window.setTimeout(() => {
+        setCopiedGuideKey((prev) => (prev === key ? null : prev));
+      }, 2000);
+    } catch {
+      // Clipboard API may be unavailable in restricted headless environments.
     }
   };
 
@@ -290,6 +290,106 @@ export default function DeliveryTab({ projectDir }: Props) {
       ? suggestedNextVersion
       : bumpPatchVersion(version);
 
+  const guideVersion = normalizedTypedVersion || lastExportedVersion || "1.0.0";
+  const matchedHistoryRecord =
+    [...deployHistory]
+      .reverse()
+      .find((rec) => rec.version.replace(/^v/, "") === guideVersion) ??
+    deployHistory[deployHistory.length - 1] ??
+    null;
+  const archiveName =
+    matchedHistoryRecord?.archive_path
+      ? fileBasename(matchedHistoryRecord.archive_path)
+      : `release-v${guideVersion}.tar.gz`;
+  const targetDirName = `release-v${guideVersion}`;
+
+  const standardComposeCmd = [
+    `mkdir -p ${targetDirName}`,
+    `tar -xzf ${archiveName} -C ${targetDirName}`,
+    `cd ${targetDirName}`,
+    `sh deploy/init-env.sh`,
+    `docker compose -f deploy/docker-compose.prod.yml --env-file .env up -d --build`,
+  ].join("\n");
+
+  const onePanelCmd = [
+    `# 1. 在 1Panel「文件」中上传并解压 ${archiveName} 至 /opt/apps/${targetDirName}`,
+    `cd /opt/apps/${targetDirName}`,
+    `sh deploy/init-env.sh`,
+    `# 2. 进入 1Panel「容器 -> 编排 -> 创建编排」，选择路径模式指向:`,
+    `#    /opt/apps/${targetDirName}/deploy/docker-compose.prod.yml`,
+    `#    并加载同级 .env 后点击确认启动`,
+  ].join("\n");
+
+  const baotaCmd = [
+    `# 1. 在宝塔面板「文件」上传 ${archiveName} 并解压至 /www/wwwroot/${targetDirName}`,
+    `cd /www/wwwroot/${targetDirName}`,
+    `sh deploy/init-env.sh`,
+    `# 2. 进入宝塔「Docker -> Compose -> 添加 Compose 项目」`,
+    `#    选择 /www/wwwroot/${targetDirName}/deploy/docker-compose.prod.yml 并启动`,
+    `#    或直接在终端运行:`,
+    `docker compose -f deploy/docker-compose.prod.yml --env-file .env up -d --build`,
+  ].join("\n");
+
+  const coolifyDokployCmd = [
+    `# 1. 先在本机或目标机解压并生成安全随机密钥模板:`,
+    `tar -xzf ${archiveName} -C ${targetDirName} && cd ${targetDirName}`,
+    `sh deploy/init-env.sh`,
+    `# 2. 在 Coolify / Dokploy 新建 Docker Compose 应用:`,
+    `#    - Compose 文件路径填写: deploy/docker-compose.prod.yml`,
+    `#    - 将 .env 中生成的环境变量复制粘贴到面板 Environment Variables`,
+    `#    - 点击 Deploy 启动（全程无需向 wpmmcc-dev 提供任何服务器地址或凭据）`,
+  ].join("\n");
+
+  const guideTabs: Array<{
+    id: OfflineGuideTab;
+    label: string;
+    steps: string[];
+    command: string;
+  }> = [
+    {
+      id: "docker_compose",
+      label: "标准 Linux Docker Compose",
+      steps: [
+        `1. 使用您自己的 scp / SFTP / 跳板机工具将 ${archiveName} 上传至目标 Linux 服务器（建议先校验 SHA256）。`,
+        `2. 解压归档并运行 sh deploy/init-env.sh 自动生成安全随机数据库/会话口令并写入 .env（如有外部第三方 API Key 按提示补齐）。`,
+        "3. 执行下方 docker compose 命令以后台模式构建并启动容器编排。",
+      ],
+      command: standardComposeCmd,
+    },
+    {
+      id: "1panel",
+      label: "1Panel 面板",
+      steps: [
+        `1. 登录您自己的 1Panel 面板，在「文件」中上传 ${archiveName} 并解压。`,
+        "2. 在面板终端进入解压目录执行 sh deploy/init-env.sh 初始化 .env 并检查外部密钥。",
+        "3. 进入「容器 -> 编排 -> 创建编排」，以路径模式指向 deploy/docker-compose.prod.yml 并加载同级 .env 后启动。",
+      ],
+      command: onePanelCmd,
+    },
+    {
+      id: "baota",
+      label: "宝塔面板",
+      steps: [
+        `1. 在宝塔面板「文件」中上传 ${archiveName} 并解压至站点/应用目录。`,
+        "2. 打开宝塔终端执行 sh deploy/init-env.sh 生成 .env 生产环境变量。",
+        "3. 进入「Docker -> Compose -> 添加 Compose 项目」，指向 deploy/docker-compose.prod.yml 启动服务。",
+      ],
+      command: baotaCmd,
+    },
+    {
+      id: "coolify_dokploy",
+      label: "Coolify & Dokploy",
+      steps: [
+        "1. 在 Coolify 或 Dokploy 面板中新建 Docker Compose 类型应用，上传或同步本交付目录。",
+        "2. 指定 Compose 编排文件路径为 deploy/docker-compose.prod.yml。",
+        "3. 将 .env.prod.example 或 sh deploy/init-env.sh 生成的变量填入面板 Environment Variables 后点击部署。",
+      ],
+      command: coolifyDokployCmd,
+    },
+  ];
+
+  const activeGuide = guideTabs.find((g) => g.id === guideTab) ?? guideTabs[0];
+
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
       {/* Delivery Preflight & Bundler */}
@@ -300,7 +400,7 @@ export default function DeliveryTab({ projectDir }: Props) {
             <h2 className="text-base font-semibold">标准交付打包与 5 项安全门禁</h2>
           </div>
           <p className="mt-0.5 text-xs text-slate-500">
-            发版前自动检查密钥泄露、敏感文件与未修问题，通过后即可生成并导出标准部署归档。
+            发版前自动检查密钥泄露、敏感文件与未修问题，通过后即可生成并导出标准离线部署归档与文档。
           </p>
         </div>
 
@@ -531,142 +631,167 @@ export default function DeliveryTab({ projectDir }: Props) {
         </div>
       </section>
 
-      {/* External Deployment Triggers (1Panel / Coolify / Dokploy / SSH) */}
-      <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div>
-            <div className="flex items-center gap-2">
-              <Rocket className="h-5 w-5 text-indigo-600" />
-              <h2 className="text-base font-semibold">
-                外部运维平台与纯 Rust SSH 发布触发器（需人工确认）
-              </h2>
-            </div>
-            <p className="mt-0.5 text-xs text-slate-500">
-              将已通过安全体检的版本发布到 1Panel / Coolify / Dokploy 或远程主机；默认只预览命令，不实际部署，安全无副作用。
-            </p>
+      {/* Pure Offline Export History & Deployment Guides (ZERO server connection / credential inputs) */}
+      <section
+        data-testid="delivery-offline-guides"
+        className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2"
+      >
+        <div>
+          <div className="flex items-center gap-2">
+            <BookOpen className="h-5 w-5 text-emerald-600" />
+            <h2 className="text-base font-semibold">本地已导出交付包记录 &amp; 离线部署文档速查</h2>
           </div>
-          <label className="flex items-center gap-1.5 text-xs text-slate-600">
-            <input
-              type="checkbox"
-              checked={deployDryRun}
-              onChange={(e) => setDeployDryRun(e.target.checked)}
-              className="rounded border-slate-300"
-            />
-            只预览命令，不实际部署
-          </label>
-        </div>
-
-        <div className="grid grid-cols-1 gap-2 text-xs md:grid-cols-4">
-          <select
-            value={deployTarget}
-            onChange={(e) => setDeployTarget(e.target.value)}
-            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium"
-          >
-            <option value="1panel">1Panel Webhook</option>
-            <option value="coolify">Coolify Webhook</option>
-            <option value="dokploy">Dokploy API</option>
-            <option value="ssh">SSH / Compose (russh)</option>
-          </select>
-          <input
-            value={deployEndpoint}
-            onChange={(e) => setDeployEndpoint(e.target.value)}
-            placeholder={
-              deployTarget === "ssh"
-                ? "ssh://deploy@host:22"
-                : "https://panel.example.com/api/v1/deploy"
-            }
-            className="rounded-lg border border-slate-200 px-3 py-1.5 font-mono md:col-span-2"
-          />
-          <input
-            type="password"
-            value={deployToken}
-            onChange={(e) => setDeployToken(e.target.value)}
-            placeholder={deployTarget === "ssh" ? "SSH 密码或私钥路径" : "Webhook / API Token"}
-            className="rounded-lg border border-slate-200 px-3 py-1.5 font-mono"
-          />
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3">
-          <button
-            onClick={() => void handleDeployTrigger()}
-            className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
-          >
-            {deployDryRun ? "预览外部触发计划 (v" + version + ")" : "确认触发外部部署"}
-          </button>
-          <span className="text-[11px] text-slate-500">
-            除本机回环地址外强制要求 HTTPS；SSH 使用纯 Rust russh（零 OpenSSL）。
-          </span>
-        </div>
-
-        <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
-          <span className="font-semibold text-slate-700">发版回滚指引：</span>
-          若发布后发现线上异常，可先到「安全与模板」页还原发版前的时光机快照，或将上方版本号改为上一个稳定版本重新导出交付包并触发部署。
-        </div>
-
-        {deployError && (
-          <div className="rounded-lg bg-rose-50 p-2.5 text-xs text-rose-700">{deployError}</div>
-        )}
-        {deployResult && (
-          <div className="space-y-1.5 rounded-xl bg-slate-50 p-3 text-xs">
-            <div className="font-medium text-slate-800">
-              目标：{deployResult.target} · v{deployResult.version} ·{" "}
-              {deployResult.dry_run
-                ? "仅预览命令（未实际部署）"
-                : deployResult.triggered
-                  ? `已触发 (HTTP/Exit: ${deployResult.http_status ?? "OK"})`
-                  : `未完成 (${deployResult.http_status ?? "错误"})`}
-            </div>
-            <pre className="overflow-auto rounded bg-slate-900 p-2 font-mono text-[11px] text-slate-100">
-              {deployResult.command_preview}
-            </pre>
-            {deployResult.response_excerpt && (
-              <div className="text-[11px] text-slate-600">{deployResult.response_excerpt}</div>
-            )}
+          <div className="mt-2 flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-950">
+            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+            <span>
+              <strong>安全边界说明：</strong>wpmmcc-dev 专注本地开发、测试与生成离线可直接部署的标准交付包（含{" "}
+              <code>deploy/docker-compose.prod.yml</code>、<code>deploy/init-env.sh</code> 与{" "}
+              <code>DEPLOY.md</code>），<strong>永不连接您的生产服务器，也绝不收集或存储任何服务器地址、SSH 密钥、密码或运维面板 Token。</strong>
+            </span>
           </div>
-        )}
+        </div>
 
-        {deployHistory.length > 0 && (
+        {corruptHistoryWarning && (
           <div
-            data-testid="delivery-deploy-history"
-            className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs"
+            data-testid="delivery-corrupt-history-warning"
+            className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950"
           >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            <span>{corruptHistoryWarning}</span>
+          </div>
+        )}
+
+        {/* Persisted Local Export History */}
+        <div
+          data-testid="delivery-deploy-history"
+          className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs"
+        >
+          <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-semibold text-slate-700">
               <History className="h-3.5 w-3.5 text-slate-500" />
-              <span>持久化发布历史记录 ({deployHistory.length})</span>
+              <span>本地已导出交付包历史记录 ({deployHistory.length})</span>
             </div>
-            <div className="max-h-56 space-y-1 overflow-auto">
-              {deployHistory.map((item, idx) => (
+            {existingVersions.length > 0 && (
+              <span className="font-mono text-[11px] text-slate-500">
+                已有版本：{existingVersions.map((v) => `v${v}`).join(", ")}
+              </span>
+            )}
+          </div>
+          {deployHistory.length === 0 ? (
+            <p className="text-[11px] text-slate-500">
+              尚未导出本地交付归档；点击上方「导出交付包 .tar.gz（需人工确认）」后，导出的路径、项目名与 SHA256 校验值将持久化记录在此。
+            </p>
+          ) : (
+            <div className="max-h-56 space-y-1.5 overflow-auto">
+              {[...deployHistory].reverse().map((item, idx) => (
                 <div
-                  key={`${item.timestamp}-${item.target}-${item.version}-${idx}`}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white px-2.5 py-1.5 text-[11px]"
+                  key={`${item.timestamp}-${item.version}-${idx}`}
+                  className="space-y-1 rounded-lg border border-slate-200/70 bg-white px-3 py-2 text-[11px]"
                 >
-                  <div className="min-w-0 flex-1">
-                    <span className="font-mono text-slate-700">
-                      {formatHistoryTimestamp(item.timestamp)} · {item.target} · v{item.version}
-                      {item.endpoint ? ` · ${item.endpoint}` : ""}
-                    </span>
-                    {item.response_excerpt && (
-                      <div className="truncate text-[10px] text-slate-500">
-                        {item.response_excerpt}
-                      </div>
-                    )}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono">
+                      <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-semibold text-emerald-800">
+                        v{item.version.replace(/^v/, "")}
+                      </span>
+                      {item.compose_project_name && (
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">
+                          {item.compose_project_name}
+                        </span>
+                      )}
+                      <span className="text-slate-500">{formatHistoryTimestamp(item.timestamp)}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setVersion(item.version.replace(/^v/, ""))}
+                      className="rounded border border-slate-200 px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50"
+                    >
+                      以此版本预览部署命令
+                    </button>
                   </div>
-                  <span
-                    className={
-                      item.triggered ? "font-medium text-emerald-700" : "text-slate-600"
-                    }
-                  >
-                    {item.triggered
-                      ? `已触发 (${item.http_status ?? "OK"})`
-                      : item.http_status != null
-                        ? `未完成 (${item.http_status})`
-                        : "仅预览 / 未触发"}
-                  </span>
+                  {item.archive_path && (
+                    <div className="break-all font-mono text-[10px] text-slate-700">
+                      归档路径：{item.archive_path}
+                    </div>
+                  )}
+                  {item.bundle_dir && (
+                    <div className="break-all font-mono text-[10px] text-slate-500">
+                      交付目录：{item.bundle_dir}
+                    </div>
+                  )}
+                  {item.sha256 && (
+                    <div className="break-all font-mono text-[10px] text-slate-500">
+                      SHA256：{item.sha256}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
+          )}
+        </div>
+
+        {/* Interactive Offline Deployment Guide Tabs */}
+        <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/50 p-3.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-1.5">
+              {guideTabs.map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setGuideTab(tab.id)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    guideTab === tab.id
+                      ? "bg-slate-900 text-white"
+                      : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <span className="font-mono text-[11px] text-slate-500">
+              当前命令版本：v{guideVersion}
+            </span>
           </div>
-        )}
+
+          <ol className="space-y-1 text-[11px] leading-relaxed text-slate-700">
+            {activeGuide.steps.map((step, i) => (
+              <li key={i}>{step}</li>
+            ))}
+          </ol>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-slate-600">
+                离线部署参考命令（完整细节亦已自动写入交付包内 <code>DEPLOY.md</code>）
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCopyGuideCommand(activeGuide.id, activeGuide.command)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+              >
+                {copiedGuideKey === activeGuide.id ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-600" /> 已复制命令
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" /> 复制部署命令
+                  </>
+                )}
+              </button>
+            </div>
+            <pre className="overflow-auto rounded-xl bg-slate-900 p-3 font-mono text-[11px] text-slate-100">
+              {activeGuide.command}
+            </pre>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-600">
+            <span className="font-semibold text-slate-700">发版回滚指引：</span>
+            若上线后发现异常，可直接使用上一个稳定版本的交付目录执行{" "}
+            <code>docker compose -f deploy/docker-compose.prod.yml --env-file .env up -d</code>{" "}
+            快速回滚，并可在本机「安全与模板」页还原发版前的影子时光机快照。
+          </div>
+        </div>
       </section>
 
       <ConfirmL3Modal
@@ -677,17 +802,6 @@ export default function DeliveryTab({ projectDir }: Props) {
         busy={exportBusy}
         onCancel={() => setConfirmExportOpen(false)}
         onConfirm={() => void executeExportBundle()}
-      />
-
-      <ConfirmL3Modal
-        open={confirmDeployOpen}
-        title="确认真实触发外部生产部署"
-        description="您已取消「只预览命令」，本次操作将真实向外部运维平台或远程主机发起发布部署请求，请确认版本号与目标地址无误。"
-        targetSummary={`${deployTarget} v${version} -> ${deployEndpoint.trim() || "(未填写终点)"}`}
-        danger
-        busy={deployBusy}
-        onCancel={() => setConfirmDeployOpen(false)}
-        onConfirm={() => void executeDeployTrigger()}
       />
     </div>
   );

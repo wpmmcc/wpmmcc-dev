@@ -7,17 +7,17 @@ pub mod process_mgr;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 pub use process_mgr::{
     detect_binary_in_path, is_pid_alive, quote_executable_for_shell, quote_shell_arg,
-    resolve_binary_in_dirs, rewrite_command_for_managed_runtimes, shell_command,
-    validate_declared_runtimes_satisfiable,
+    resolve_binary_in_dirs, resolve_workdir_in_project, rewrite_command_for_managed_runtimes,
+    shell_command, validate_declared_runtimes_satisfiable,
 };
-use process_mgr::{ProcessManager, read_pid_record, read_service_logs, resolve_workdir_in_project};
+use process_mgr::{ProcessManager, read_pid_record, read_service_logs};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -36,6 +36,8 @@ pub enum EnvError {
     Exec(String),
     #[error("Runtime missing: {0}")]
     RuntimeMissing(String),
+    #[error("Environment unavailable: {0}")]
+    Unavailable(String),
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -44,6 +46,10 @@ pub struct WorkspaceRecipe {
     pub profile: ProjectProfile,
     #[serde(default)]
     pub services: Vec<ServiceSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, toml::Value>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_unknown_fields: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -61,6 +67,8 @@ pub struct ServiceSpec {
     pub health_url: Option<String>,
     #[serde(default)]
     pub compose_file: Option<String>,
+    #[serde(default, alias = "service_name")]
+    pub compose_service: Option<String>,
     #[serde(default)]
     pub models: Vec<String>,
     #[serde(default)]
@@ -71,6 +79,10 @@ pub struct ServiceSpec {
     pub runtimes: BTreeMap<String, String>,
     #[serde(default)]
     pub exec_allowlist: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, toml::Value>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_unknown_fields: BTreeMap<String, toml::Value>,
 }
 
 fn default_workdir() -> String {
@@ -130,10 +142,135 @@ pub trait EnvironmentProvider: Send + Sync {
     async fn health(&self, ctx: &EnvContext, spec: &ServiceSpec) -> ServiceHealth;
 }
 
-/// Parse `<project_root>/workspace.toml`.
+/// Return true if `provider` refers to an OCI Compose provider (`podman-compose`, `docker-compose`, or `compose`).
+pub fn is_compose_provider(provider: &str) -> bool {
+    matches!(provider.trim(), "podman-compose" | "docker-compose" | "compose")
+}
+
+/// Normalize supported provider names & aliases, explicitly rejecting unsupported or unimplemented engines.
+pub fn normalize_provider_name(provider: &str) -> Result<&'static str, EnvError> {
+    match provider.trim() {
+        "mise" | "local-process" | "native" => Ok("mise"),
+        "uv" => Ok("uv"),
+        "podman-compose" | "docker-compose" | "compose" => Ok("podman-compose"),
+        "caddy" => Ok("caddy"),
+        "ollama" => Ok("ollama"),
+        "flutter" | "fvm" => Ok("flutter"),
+        "gradle-android" | "gradle" | "android" => Ok("gradle-android"),
+        "platformio" | "pio" | "embedded-hw" => Ok("platformio"),
+        "arduino-cli" | "arduino" => Ok("arduino-cli"),
+        other => Err(EnvError::Recipe(format!(
+            "不支持或未实现的环境引擎 `{other}`；仅支持 mise / uv / podman-compose / docker-compose / compose / caddy / ollama / flutter / gradle-android / platformio / arduino-cli"
+        ))),
+    }
+}
+
+fn validate_relative_recipe_path(raw: &str, field_name: &str, service_id: &str) -> Result<(), EnvError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(EnvError::Recipe(format!(
+            "服务 `{service_id}` 的 `{field_name}` 不能为空"
+        )));
+    }
+    if trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(EnvError::Recipe(format!(
+            "服务 `{service_id}` 的 `{field_name}` 必须为项目内相对路径，禁止绝对路径: {trimmed}"
+        )));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+    {
+        return Err(EnvError::Recipe(format!(
+            "服务 `{service_id}` 的 `{field_name}` 包含越界路径片段 `..`: {trimmed}"
+        )));
+    }
+    Ok(())
+}
+
+/// Strictly validate a parsed `WorkspaceRecipe` (schema version, unknown fields, supported providers, sandbox paths).
+pub fn validate_workspace_recipe(recipe: &WorkspaceRecipe) -> Result<(), EnvError> {
+    if recipe.schema_version.trim() != "1.0" {
+        return Err(EnvError::Recipe(format!(
+            "不支持的 workspace.toml schema_version `{}`，当前仅支持 \"1.0\"",
+            recipe.schema_version
+        )));
+    }
+    if !recipe.extra_unknown_fields.is_empty() {
+        let keys: Vec<&str> = recipe
+            .extra_unknown_fields
+            .keys()
+            .map(String::as_str)
+            .collect();
+        return Err(EnvError::Recipe(format!(
+            "workspace.toml 包含不支持的顶级字段: {}（扩展元数据请放入 [extensions]）",
+            keys.join(", ")
+        )));
+    }
+    for svc in &recipe.services {
+        if svc.id.trim().is_empty() {
+            return Err(EnvError::Recipe("workspace.toml 服务 id 不能为空".to_string()));
+        }
+        if !svc.extra_unknown_fields.is_empty() {
+            let keys: Vec<&str> = svc
+                .extra_unknown_fields
+                .keys()
+                .map(String::as_str)
+                .collect();
+            return Err(EnvError::Recipe(format!(
+                "workspace.toml 服务 `{}` 包含不支持的字段: {}（扩展字段请放入 [services.extensions]）",
+                svc.id,
+                keys.join(", ")
+            )));
+        }
+        normalize_provider_name(&svc.provider)?;
+        validate_relative_recipe_path(&svc.workdir, "workdir", &svc.id)?;
+        if let Some(cf) = svc.compose_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_relative_recipe_path(cf, "compose_file", &svc.id)?;
+        }
+        if let Some(cs) = svc
+            .compose_service
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && (cs.starts_with('-')
+                || !cs
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+        {
+            return Err(EnvError::Recipe(format!(
+                "服务 `{}` 的 compose_service `{cs}` 包含非法字符",
+                svc.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Parse and strictly validate raw `workspace.toml` text.
+pub fn parse_and_validate_workspace_recipe(raw: &str) -> Result<WorkspaceRecipe, EnvError> {
+    let recipe: WorkspaceRecipe =
+        toml::from_str(raw).map_err(|e| EnvError::Recipe(e.to_string()))?;
+    validate_workspace_recipe(&recipe)?;
+    Ok(recipe)
+}
+
+/// Parse and strictly validate `<project_root>/workspace.toml`.
 pub fn load_workspace_recipe(project_root: &Path) -> Result<WorkspaceRecipe, EnvError> {
     let raw = fs::read_to_string(project_root.join("workspace.toml"))?;
-    toml::from_str(&raw).map_err(|e| EnvError::Recipe(e.to_string()))
+    parse_and_validate_workspace_recipe(&raw)
 }
 
 /// Extract unique required environment variable names from `${VAR:?...}` interpolation patterns
@@ -190,7 +327,7 @@ pub fn redact_secrets(input: &str) -> String {
             ),
             (
                 Regex::new(
-                    r#"(?i)"(password|passwd|secret|api_key|access_token|refresh_token|client_secret|private_key)"\s*:\s*"[^"]+""#,
+                    r#"(?i)"(password|passwd|secret|api_key|apikey|api_secret|access_token|refresh_token|auth_token|id_token|session_token|webhook_token|bearer_token|csrf_token|token|jwt|client_secret|client_key|private_key)"\s*:\s*"[^"]+""#,
                 )
                 .unwrap(),
                 "\"$1\":\"***REDACTED***\"",
@@ -420,10 +557,8 @@ pub(crate) async fn start_managed_provider(
         ))
     } else {
         Ok(format!(
-            "{label} `{}` 就绪 ({}{})",
-            spec.id,
-            spec.workdir,
-            port.map(|p| format!(", PORT {p}")).unwrap_or_default()
+            "{label} `{}` 仅已登记环境配方（未配置 start_cmd，未启动后台进程）",
+            spec.id
         ))
     }
 }
@@ -475,11 +610,7 @@ impl EnvironmentProvider for UvPixiProvider {
         "uv"
     }
     async fn detect(&self, ctx: &EnvContext) -> ProviderStatus {
-        let uv = detect_binary("uv", ctx);
-        if uv.available {
-            return uv;
-        }
-        detect_binary("pixi", ctx)
+        detect_binary("uv", ctx)
     }
     async fn up(&self, ctx: &EnvContext, spec: &ServiceSpec) -> Result<String, EnvError> {
         start_managed_provider(&self.pm, ctx, spec, "Python/AI runtime").await
@@ -536,7 +667,21 @@ impl EnvironmentProvider for PodmanComposeProvider {
         spec: &ServiceSpec,
         command: &str,
     ) -> Result<ExecResult, EnvError> {
-        run_shell_in_service(ctx, spec, command).await
+        let container_workdir = spec
+            .extensions
+            .get("container_workdir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        exec_compose_service_with_options(
+            ctx,
+            spec,
+            command,
+            container_workdir,
+            &BTreeMap::new(),
+            Duration::from_secs(60),
+        )
+        .await
     }
     async fn health(&self, ctx: &EnvContext, spec: &ServiceSpec) -> ServiceHealth {
         compose_service_health(self.id(), ctx, spec).await
@@ -782,27 +927,39 @@ impl Default for EnvOrchestrator {
 }
 
 impl EnvOrchestrator {
-    pub fn resolve(&self, provider_name: &str) -> &dyn EnvironmentProvider {
-        let normalized = match provider_name {
-            "pixi" | "conda" => "uv",
-            "local-process" => "mise",
-            "fvm" => "flutter",
-            "gradle" | "android" => "gradle-android",
-            "pio" | "embedded-hw" => "platformio",
-            "arduino" => "arduino-cli",
-            other => other,
-        };
+    /// Strictly resolve a provider name or alias, returning `EnvError::Recipe` for unsupported engines.
+    pub fn try_resolve(&self, provider_name: &str) -> Result<&dyn EnvironmentProvider, EnvError> {
+        let normalized = normalize_provider_name(provider_name)?;
         self.providers
             .iter()
             .find(|p| p.id() == normalized)
             .map(|p| p.as_ref())
-            .unwrap_or_else(|| self.providers[0].as_ref())
+            .ok_or_else(|| {
+                EnvError::Recipe(format!("不支持或未注册的环境引擎 `{provider_name}`"))
+            })
+    }
+
+    pub fn resolve(&self, provider_name: &str) -> &dyn EnvironmentProvider {
+        self.try_resolve(provider_name)
+            .unwrap_or_else(|_| self.providers[0].as_ref())
     }
 
     pub async fn status(&self, ctx: &EnvContext, recipe: &WorkspaceRecipe) -> Vec<ServiceHealth> {
         let mut out = Vec::new();
         for svc in &recipe.services {
-            let p = self.resolve(&svc.provider);
+            let p = match self.try_resolve(&svc.provider) {
+                Ok(prov) => prov,
+                Err(err) => {
+                    out.push(ServiceHealth {
+                        service_id: svc.id.clone(),
+                        provider: svc.provider.clone(),
+                        healthy: false,
+                        detail: err.to_string(),
+                        port: effective_service_port(ctx, svc),
+                    });
+                    continue;
+                }
+            };
             let det = p.detect(ctx).await;
             let mut h = p.health(ctx, svc).await;
             if !det.available && !h.healthy {
@@ -836,14 +993,19 @@ impl EnvOrchestrator {
                 start_cmd: None,
                 health_url: None,
                 compose_file: None,
+                compose_service: None,
                 models: vec![],
                 optional: false,
                 port: None,
                 runtimes: BTreeMap::new(),
                 exec_allowlist: Vec::new(),
+                extensions: BTreeMap::new(),
+                extra_unknown_fields: BTreeMap::new(),
             }),
         };
-        self.resolve(&spec.provider).exec(ctx, &spec, command).await
+        self.try_resolve(&spec.provider)?
+            .exec(ctx, &spec, command)
+            .await
     }
 
     /// Run `prepare_cmd` or infer safe dependency installation for a service (or all services).
@@ -871,6 +1033,7 @@ impl EnvOrchestrator {
 
         let mut results = Vec::with_capacity(targets.len());
         for svc in targets {
+            let provider = self.try_resolve(&svc.provider)?;
             let inferred_cmd = infer_prepare_command(ctx, svc)?;
             let Some(cmd) = inferred_cmd else {
                 results.push(serde_json::json!({
@@ -883,7 +1046,7 @@ impl EnvOrchestrator {
                 }));
                 continue;
             };
-            let res = self.resolve(&svc.provider).exec(ctx, svc, &cmd).await?;
+            let res = provider.exec(ctx, svc, &cmd).await?;
             let ok = res.exit_code == 0;
             results.push(serde_json::json!({
                 "service_id": svc.id,
@@ -926,7 +1089,7 @@ impl EnvOrchestrator {
             .or_else(|| recipe.services.first().map(|s| s.id.as_str()))
             .unwrap_or("default");
         if let Some(spec) = recipe.services.iter().find(|s| s.id == sid)
-            && spec.provider == "podman-compose"
+            && is_compose_provider(&spec.provider)
             && let Some(compose_rel) = spec
                 .compose_file
                 .as_deref()
@@ -934,10 +1097,10 @@ impl EnvOrchestrator {
                 .filter(|s| !s.is_empty())
             && let Some((_engine_name, bin_path)) = resolve_compose_engine(ctx)
             && let Ok(workdir) = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)
-            && let Ok(canonical_root) = fs::canonicalize(&ctx.project_root)
-            && let Ok(compose_path) = fs::canonicalize(workdir.join(compose_rel))
-            && compose_path.starts_with(&canonical_root)
+            && let Ok(compose_path) = resolve_compose_file_path(&ctx.project_root, &workdir, compose_rel)
         {
+            let target_svc =
+                resolve_compose_target_service_for_lifecycle(ctx, spec, &compose_path, Some(recipe));
             let mut cmd = std::process::Command::new(&bin_path);
             let project_slug = format!("wpmmcc-{}", ctx.project_id);
             cmd.arg("compose")
@@ -945,8 +1108,11 @@ impl EnvOrchestrator {
                 .arg(&compose_path)
                 .arg("-p")
                 .arg(&project_slug)
-                .args(["logs", "--no-color", "--tail", "80"])
-                .current_dir(&workdir);
+                .args(["logs", "--no-color", "--tail", "80"]);
+            if let Some(ref svc_name) = target_svc {
+                cmd.arg(svc_name);
+            }
+            cmd.current_dir(&workdir);
             for (k, v) in &ctx.scoped_env {
                 cmd.env(k, v);
             }
@@ -1002,8 +1168,9 @@ fn infer_prepare_command(ctx: &EnvContext, spec: &ServiceSpec) -> Result<Option<
     }
     let workdir = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)?;
     let is_windows = cfg!(target_os = "windows");
-    let cmd = match spec.provider.as_str() {
-        "uv" | "pixi" | "conda" => {
+    let normalized = normalize_provider_name(&spec.provider)?;
+    let cmd = match normalized {
+        "uv" => {
             let has_pyproject = workdir.join("pyproject.toml").is_file();
             let has_requirements = workdir.join("requirements.txt").is_file();
             if !has_pyproject && !has_requirements {
@@ -1023,7 +1190,7 @@ fn infer_prepare_command(ctx: &EnvContext, spec: &ServiceSpec) -> Result<Option<
                 }
             }
         }
-        "mise" | "local-process" => {
+        "mise" => {
             if !workdir.join("package.json").is_file() {
                 None
             } else {
@@ -1045,7 +1212,7 @@ fn infer_prepare_command(ctx: &EnvContext, spec: &ServiceSpec) -> Result<Option<
                 }
             }
         }
-        "flutter" | "fvm" => {
+        "flutter" => {
             let fl = detect_binary("flutter", ctx);
             if workdir.join("pubspec.yaml").is_file() && fl.available {
                 let fl_bin = quote_executable_for_shell(Path::new(&fl.detail), is_windows);
@@ -1054,7 +1221,7 @@ fn infer_prepare_command(ctx: &EnvContext, spec: &ServiceSpec) -> Result<Option<
                 None
             }
         }
-        "platformio" | "pio" | "embedded-hw" => {
+        "platformio" => {
             let pio = detect_binary("pio", ctx);
             if workdir.join("platformio.ini").is_file() && pio.available {
                 let pio_bin = quote_executable_for_shell(Path::new(&pio.detail), is_windows);
@@ -1148,6 +1315,388 @@ fn json_field_ci<'a>(val: &'a serde_json::Value, key: &str) -> &'a str {
         .trim()
 }
 
+fn parse_compose_service_names(compose_raw: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut in_services = false;
+    let mut child_indent: Option<usize> = None;
+
+    for raw_line in compose_raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        let code = trimmed.split('#').next().unwrap_or("").trim();
+        if indent == 0 {
+            in_services = code == "services:";
+            child_indent = None;
+            continue;
+        }
+        if !in_services || code.starts_with('-') || !code.ends_with(':') {
+            continue;
+        }
+        if child_indent.is_none() {
+            child_indent = Some(indent);
+        }
+        if Some(indent) == child_indent {
+            let svc = code
+                .trim_end_matches(':')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !svc.is_empty() && !names.iter().any(|existing| existing == svc) {
+                names.push(svc.to_string());
+            }
+        }
+    }
+    names
+}
+
+fn resolve_compose_file_path(
+    project_root: &Path,
+    workdir: &Path,
+    compose_rel: &str,
+) -> Result<PathBuf, EnvError> {
+    let canonical_root = fs::canonicalize(project_root)?;
+    let candidate = if workdir.join(compose_rel).exists() {
+        workdir.join(compose_rel)
+    } else {
+        canonical_root.join(compose_rel)
+    };
+    let compose_path = fs::canonicalize(&candidate)
+        .map_err(|_| EnvError::Recipe(format!("Compose 文件不存在: {compose_rel}")))?;
+    if !compose_path.starts_with(&canonical_root) {
+        return Err(EnvError::Recipe("Compose 文件越出项目沙箱范围".to_string()));
+    }
+    Ok(compose_path)
+}
+
+fn resolve_compose_target_service_for_lifecycle(
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+    compose_path: &Path,
+    recipe_opt: Option<&WorkspaceRecipe>,
+) -> Option<String> {
+    if let Some(explicit) = spec
+        .compose_service
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(explicit.to_string());
+    }
+
+    let loaded_recipe;
+    let recipe = match recipe_opt {
+        Some(r) => Some(r),
+        None => {
+            loaded_recipe = load_workspace_recipe(&ctx.project_root).ok();
+            loaded_recipe.as_ref()
+        }
+    };
+
+    if let Some(r) = recipe {
+        let mut sharing_count = 0usize;
+        for other in &r.services {
+            if !is_compose_provider(&other.provider) {
+                continue;
+            }
+            let Some(other_cf) = other
+                .compose_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let other_work = resolve_workdir_in_project(&ctx.project_root, &other.workdir)
+                .unwrap_or_else(|_| ctx.project_root.clone());
+            if let Ok(other_path) = resolve_compose_file_path(&ctx.project_root, &other_work, other_cf)
+                && other_path == compose_path
+            {
+                sharing_count += 1;
+            }
+        }
+        if sharing_count > 1 {
+            if let Ok(raw) = fs::read_to_string(compose_path) {
+                let declared = parse_compose_service_names(&raw);
+                if declared.iter().any(|s| s == &spec.id) {
+                    return Some(spec.id.clone());
+                }
+            }
+            return Some(spec.id.clone());
+        }
+    }
+
+    None
+}
+
+fn resolve_compose_exec_target_service(
+    spec: &ServiceSpec,
+    compose_path: &Path,
+) -> Result<String, EnvError> {
+    if let Some(explicit) = spec
+        .compose_service
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(explicit.to_string());
+    }
+    let raw = fs::read_to_string(compose_path).map_err(|e| {
+        EnvError::Recipe(format!(
+            "无法读取 Compose 文件 `{}`: {e}",
+            compose_path.display()
+        ))
+    })?;
+    let declared = parse_compose_service_names(&raw);
+    if declared.iter().any(|s| s == &spec.id) {
+        return Ok(spec.id.clone());
+    }
+    if let Some(first) = declared.into_iter().next() {
+        return Ok(first);
+    }
+    Err(EnvError::Recipe(format!(
+        "Compose 文件 `{}` 未声明任何 services，无法定位容器目标服务",
+        compose_path.display()
+    )))
+}
+
+fn looks_like_container_unavailable(stderr: &str, stdout: &str) -> bool {
+    let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    combined.contains("is not running")
+        || combined.contains("not running")
+        || combined.contains("no container")
+        || combined.contains("no such container")
+        || combined.contains("no such service")
+        || combined.contains("cannot connect to")
+        || combined.contains("is the docker daemon running")
+        || combined.contains("podman machine")
+        || combined.contains("connection refused")
+        || combined.contains("service not found")
+}
+
+fn apply_compose_env(
+    cmd: &mut tokio::process::Command,
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+    port: Option<u32>,
+    compose_path: &Path,
+    missing_var_placeholder: Option<&str>,
+) {
+    for (k, v) in &ctx.scoped_env {
+        cmd.env(k, v);
+    }
+    if let Some(p) = port {
+        let port_str = p.to_string();
+        if !ctx.scoped_env.contains_key("PORT") {
+            cmd.env("PORT", &port_str);
+        }
+        if !ctx.scoped_env.contains_key("APP_PORT") {
+            cmd.env("APP_PORT", &port_str);
+        }
+    }
+    for (k, v) in service_port_env_vars(ctx, spec, port) {
+        if !ctx.scoped_env.contains_key(&k) {
+            cmd.env(k, v);
+        }
+    }
+    if let Some(placeholder) = missing_var_placeholder
+        && let Ok(raw) = fs::read_to_string(compose_path)
+    {
+        for var in extract_required_compose_vars(&raw) {
+            if !ctx.scoped_env.contains_key(&var) {
+                cmd.env(&var, placeholder);
+            }
+        }
+    }
+}
+
+/// Execute a command strictly inside an OCI Compose service container (`compose exec -T`).
+/// Never falls back to executing on the host shell if the engine or container is unavailable.
+pub async fn exec_compose_service_with_options(
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+    command: &str,
+    container_workdir: Option<&str>,
+    extra_env: &BTreeMap<String, String>,
+    timeout_dur: Duration,
+) -> Result<ExecResult, EnvError> {
+    let Some(compose_rel) = spec
+        .compose_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(EnvError::Unavailable(format!(
+            "OCI Compose 服务 `{}` 未配置 compose_file，无法在容器内执行命令",
+            spec.id
+        )));
+    };
+
+    let workdir = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)?;
+    let compose_path = resolve_compose_file_path(&ctx.project_root, &workdir, compose_rel)?;
+
+    let Some((engine_name, bin_path)) = resolve_compose_engine(ctx) else {
+        return Err(EnvError::Unavailable(format!(
+            "runtime missing: OCI Compose `{}` 无法在容器内执行命令：本机未检测到 podman 或 docker CLI",
+            spec.id
+        )));
+    };
+
+    let target_svc = resolve_compose_exec_target_service(spec, &compose_path)?;
+    let interpolated = interpolate_service_placeholders(command, ctx, spec);
+    let project_slug = format!("wpmmcc-{}", ctx.project_id);
+
+    let mut cmd = tokio::process::Command::new(&bin_path);
+    cmd.arg("compose")
+        .arg("-f")
+        .arg(&compose_path)
+        .arg("-p")
+        .arg(&project_slug)
+        .args(["exec", "-T"]);
+    for (k, v) in extra_env {
+        cmd.arg("-e").arg(format!("{k}={v}"));
+    }
+    if let Some(cw) = container_workdir.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("-w").arg(cw);
+    }
+    cmd.arg(&target_svc)
+        .args(["sh", "-lc", &interpolated])
+        .current_dir(&workdir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let port = effective_service_port(ctx, spec);
+    apply_compose_env(&mut cmd, ctx, spec, port, &compose_path, Some("__wpmmcc_exec__"));
+
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    let mut child = cmd.spawn().map_err(|e| {
+        EnvError::Unavailable(format!("启动 {engine_name} compose exec 失败: {e}"))
+    })?;
+    let child_pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let err_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let out_buf_reader = Arc::clone(&out_buf);
+    let err_buf_reader = Arc::clone(&err_buf);
+
+    let mut out_task = tokio::spawn(async move {
+        if let Some(mut s) = stdout_pipe {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut s, &mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = out_buf_reader.lock() {
+                            guard.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let mut err_task = tokio::spawn(async move {
+        if let Some(mut s) = stderr_pipe {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut s, &mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = err_buf_reader.lock() {
+                            guard.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let status = match tokio::time::timeout(timeout_dur, child.wait()).await {
+        Ok(res) => res.map_err(|e| {
+            EnvError::Unavailable(format!("等待 {engine_name} compose exec 进程失败: {e}"))
+        })?,
+        Err(_) => {
+            if let Some(pid) = child_pid {
+                process_mgr::kill_process_group_force(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
+            return Err(EnvError::Exec(format!(
+                "容器命令执行超时 ({}s)",
+                timeout_dur.as_secs().max(1)
+            )));
+        }
+    };
+
+    let drain_out_budget = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(Duration::from_millis(1500));
+    let mut pipe_hung = false;
+    if tokio::time::timeout(drain_out_budget, &mut out_task)
+        .await
+        .is_err()
+    {
+        pipe_hung = true;
+        out_task.abort();
+    }
+    let drain_err_budget = if pipe_hung {
+        Duration::from_millis(50)
+    } else {
+        deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_millis(1500))
+    };
+    if tokio::time::timeout(drain_err_budget, &mut err_task)
+        .await
+        .is_err()
+    {
+        pipe_hung = true;
+        err_task.abort();
+    }
+    if pipe_hung && let Some(pid) = child_pid {
+        process_mgr::kill_process_group_force(pid).await;
+    }
+
+    let stdout_bytes = out_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let stderr_bytes = err_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let stdout_raw = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr_raw = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    let ts_ms = chrono::Utc::now().timestamp_millis();
+    let log_dir = ctx.project_root.join(".wpmmcc-dev/logs");
+    let stdout_dest = (!stdout_raw.is_empty())
+        .then(|| log_dir.join(format!("exec-{}-{ts_ms}-stdout.log", spec.id)));
+    let stderr_dest = (!stderr_raw.is_empty())
+        .then(|| log_dir.join(format!("exec-{}-{ts_ms}-stderr.log", spec.id)));
+    let stdout = compress_build_log(&stdout_raw, stdout_dest.as_deref());
+    let stderr = compress_build_log(&stderr_raw, stderr_dest.as_deref());
+
+    if !status.success() && looks_like_container_unavailable(&stderr_raw, &stdout_raw) {
+        let detail = if !stderr.excerpt.trim().is_empty() {
+            stderr.excerpt.trim().to_string()
+        } else {
+            stdout.excerpt.trim().to_string()
+        };
+        return Err(EnvError::Unavailable(format!(
+            "容器服务 `{target_svc}` 未运行或容器引擎不可用: {detail}"
+        )));
+    }
+
+    Ok(ExecResult {
+        exit_code: status.code().unwrap_or(-1),
+        stdout,
+        stderr,
+    })
+}
+
 async fn compose_service_health(
     provider: &str,
     ctx: &EnvContext,
@@ -1175,21 +1724,9 @@ async fn compose_service_health(
             };
         }
     };
-    let canonical_root = match fs::canonicalize(&ctx.project_root) {
-        Ok(r) => r,
-        Err(e) => {
-            return ServiceHealth {
-                service_id: spec.id.clone(),
-                provider: provider.to_string(),
-                healthy: false,
-                detail: format!("无法解析项目根目录: {e}"),
-                port,
-            };
-        }
-    };
-    let compose_path = match fs::canonicalize(workdir.join(compose_rel)) {
-        Ok(p) if p.starts_with(&canonical_root) => p,
-        _ => {
+    let compose_path = match resolve_compose_file_path(&ctx.project_root, &workdir, compose_rel) {
+        Ok(p) => p,
+        Err(_) => {
             return ServiceHealth {
                 service_id: spec.id.clone(),
                 provider: provider.to_string(),
@@ -1210,6 +1747,7 @@ async fn compose_service_health(
         };
     };
 
+    let target_svc = resolve_compose_target_service_for_lifecycle(ctx, spec, &compose_path, None);
     let mut cmd = tokio::process::Command::new(&bin_path);
     let project_slug = format!("wpmmcc-{}", ctx.project_id);
     cmd.arg("compose")
@@ -1217,32 +1755,12 @@ async fn compose_service_health(
         .arg(&compose_path)
         .arg("-p")
         .arg(&project_slug)
-        .args(["ps", "--format", "json"])
-        .current_dir(&workdir);
-    for (k, v) in &ctx.scoped_env {
-        cmd.env(k, v);
+        .args(["ps", "--format", "json"]);
+    if let Some(ref svc_name) = target_svc {
+        cmd.arg(svc_name);
     }
-    if let Some(p) = port {
-        let port_str = p.to_string();
-        if !ctx.scoped_env.contains_key("PORT") {
-            cmd.env("PORT", &port_str);
-        }
-        if !ctx.scoped_env.contains_key("APP_PORT") {
-            cmd.env("APP_PORT", &port_str);
-        }
-    }
-    for (k, v) in service_port_env_vars(ctx, spec, port) {
-        if !ctx.scoped_env.contains_key(&k) {
-            cmd.env(k, v);
-        }
-    }
-    if let Ok(raw) = fs::read_to_string(&compose_path) {
-        for var in extract_required_compose_vars(&raw) {
-            if !ctx.scoped_env.contains_key(&var) {
-                cmd.env(&var, "__wpmmcc_ps__");
-            }
-        }
-    }
+    cmd.current_dir(&workdir);
+    apply_compose_env(&mut cmd, ctx, spec, port, &compose_path, Some("__wpmmcc_ps__"));
 
     let out = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
         Ok(Ok(o)) => o,
@@ -1283,7 +1801,7 @@ async fn compose_service_health(
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let entries = match parse_compose_ps_json(&stdout) {
+    let mut entries = match parse_compose_ps_json(&stdout) {
         Ok(list) => list,
         Err(msg) => {
             return ServiceHealth {
@@ -1295,6 +1813,15 @@ async fn compose_service_health(
             };
         }
     };
+
+    if let Some(ref svc_name) = target_svc {
+        let has_service_field = entries
+            .iter()
+            .any(|e| !json_field_ci(e, "Service").is_empty());
+        if has_service_field {
+            entries.retain(|e| json_field_ci(e, "Service") == svc_name.as_str());
+        }
+    }
 
     if entries.is_empty() {
         return ServiceHealth {
@@ -1433,18 +1960,13 @@ async fn run_compose_subcommand(
 ) -> Result<String, EnvError> {
     let Some(compose_rel) = spec.compose_file.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Ok(format!(
-            "OCI Compose `{}` configured (label com.wpmmcc.project_id={})",
-            spec.id, ctx.project_id
+            "OCI Compose `{}` 仅已登记环境配方（未配置 compose_file，未启动容器）",
+            spec.id
         ));
     };
 
     let workdir = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)?;
-    let canonical_root = fs::canonicalize(&ctx.project_root)?;
-    let compose_path = fs::canonicalize(workdir.join(compose_rel))
-        .map_err(|_| EnvError::Recipe(format!("Compose 文件不存在: {compose_rel}")))?;
-    if !compose_path.starts_with(&canonical_root) {
-        return Err(EnvError::Recipe("Compose 文件越出项目沙箱范围".to_string()));
-    }
+    let compose_path = resolve_compose_file_path(&ctx.project_root, &workdir, compose_rel)?;
 
     let Some((engine_name, bin_path)) = resolve_compose_engine(ctx) else {
         if up {
@@ -1459,8 +1981,87 @@ async fn run_compose_subcommand(
         )));
     };
 
-    let mut cmd = tokio::process::Command::new(&bin_path);
+    let target_svc = resolve_compose_target_service_for_lifecycle(ctx, spec, &compose_path, None);
     let project_slug = format!("wpmmcc-{}", ctx.project_id);
+    let port = effective_service_port(ctx, spec);
+
+    if !up && let Some(ref svc_name) = target_svc {
+        // Service-scoped down: stop + rm ONLY the target service so sibling containers stay alive!
+        let mut stop_cmd = tokio::process::Command::new(&bin_path);
+        stop_cmd
+            .arg("compose")
+            .arg("-f")
+            .arg(&compose_path)
+            .arg("-p")
+            .arg(&project_slug)
+            .args(["stop", svc_name])
+            .current_dir(&workdir);
+        apply_compose_env(
+            &mut stop_cmd,
+            ctx,
+            spec,
+            port,
+            &compose_path,
+            Some("__wpmmcc_down__"),
+        );
+        let stop_out = tokio::time::timeout(Duration::from_secs(60), stop_cmd.output())
+            .await
+            .map_err(|_| EnvError::Exec("Compose stop 命令超时 (60s)".to_string()))??;
+        let stop_combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&stop_out.stdout),
+            String::from_utf8_lossy(&stop_out.stderr)
+        );
+        if !stop_out.status.success() {
+            let log = compress_build_log(&stop_combined, None);
+            return Err(EnvError::Exec(format!(
+                "{engine_name} compose stop {svc_name} 执行失败: {}",
+                log.excerpt.trim()
+            )));
+        }
+
+        let mut rm_cmd = tokio::process::Command::new(&bin_path);
+        rm_cmd
+            .arg("compose")
+            .arg("-f")
+            .arg(&compose_path)
+            .arg("-p")
+            .arg(&project_slug)
+            .args(["rm", "-f", "-s", svc_name])
+            .current_dir(&workdir);
+        apply_compose_env(
+            &mut rm_cmd,
+            ctx,
+            spec,
+            port,
+            &compose_path,
+            Some("__wpmmcc_down__"),
+        );
+        let rm_out = tokio::time::timeout(Duration::from_secs(60), rm_cmd.output())
+            .await
+            .map_err(|_| EnvError::Exec("Compose rm 命令超时 (60s)".to_string()))??;
+        let rm_combined = format!(
+            "{}{}\n{}{}",
+            stop_combined,
+            if stop_combined.is_empty() { "" } else { "\n" },
+            String::from_utf8_lossy(&rm_out.stdout),
+            String::from_utf8_lossy(&rm_out.stderr)
+        );
+        let log = compress_build_log(&rm_combined, None);
+        if rm_out.status.success() {
+            return Ok(format!(
+                "OCI Compose `{}` (stop+rm {svc_name}) 成功：{}",
+                spec.id,
+                log.excerpt.trim()
+            ));
+        }
+        return Err(EnvError::Exec(format!(
+            "{engine_name} compose rm {svc_name} 执行失败: {}",
+            log.excerpt.trim()
+        )));
+    }
+
+    let mut cmd = tokio::process::Command::new(&bin_path);
     cmd.arg("compose")
         .arg("-f")
         .arg(&compose_path)
@@ -1468,37 +2069,21 @@ async fn run_compose_subcommand(
         .arg(&project_slug);
     if up {
         cmd.args(["up", "-d"]);
+        if let Some(ref svc_name) = target_svc {
+            cmd.arg(svc_name);
+        }
     } else {
         cmd.arg("down");
     }
     cmd.current_dir(&workdir);
-    for (k, v) in &ctx.scoped_env {
-        cmd.env(k, v);
-    }
-    let port = effective_service_port(ctx, spec);
-    if let Some(p) = port {
-        let port_str = p.to_string();
-        if !ctx.scoped_env.contains_key("PORT") {
-            cmd.env("PORT", &port_str);
-        }
-        if !ctx.scoped_env.contains_key("APP_PORT") {
-            cmd.env("APP_PORT", &port_str);
-        }
-    }
-    for (k, v) in service_port_env_vars(ctx, spec, port) {
-        if !ctx.scoped_env.contains_key(&k) {
-            cmd.env(k, v);
-        }
-    }
-    if !up
-        && let Ok(raw) = fs::read_to_string(&compose_path)
-    {
-        for var in extract_required_compose_vars(&raw) {
-            if !ctx.scoped_env.contains_key(&var) {
-                cmd.env(&var, "__wpmmcc_down__");
-            }
-        }
-    }
+    apply_compose_env(
+        &mut cmd,
+        ctx,
+        spec,
+        port,
+        &compose_path,
+        (!up).then_some("__wpmmcc_down__"),
+    );
 
     let timeout_secs = if up { 240 } else { 60 };
     let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
@@ -1593,8 +2178,8 @@ pub async fn check_service_health(
     ServiceHealth {
         service_id: spec.id.clone(),
         provider: provider.to_string(),
-        healthy: true,
-        detail: "配方就绪（未配置常驻进程或 HTTP 探针）".to_string(),
+        healthy: false,
+        detail: "仅登记配方，未配置启动命令 (configured_only)".to_string(),
         port,
     }
 }
@@ -1763,14 +2348,14 @@ pub(crate) async fn run_shell_in_service_with_timeout(
     let stdout_raw = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr_raw = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
+    let ts_ms = chrono::Utc::now().timestamp_millis();
     let log_dir = ctx.project_root.join(".wpmmcc-dev/logs");
-    let stdout = compress_build_log(&stdout_raw, None);
-    let stderr = compress_build_log(
-        &stderr_raw,
-        (!stderr_raw.is_empty())
-            .then(|| log_dir.join(format!("exec-{}.log", spec.id)))
-            .as_deref(),
-    );
+    let stdout_dest = (!stdout_raw.is_empty())
+        .then(|| log_dir.join(format!("exec-{}-{ts_ms}-stdout.log", spec.id)));
+    let stderr_dest = (!stderr_raw.is_empty())
+        .then(|| log_dir.join(format!("exec-{}-{ts_ms}-stderr.log", spec.id)));
+    let stdout = compress_build_log(&stdout_raw, stdout_dest.as_deref());
+    let stderr = compress_build_log(&stderr_raw, stderr_dest.as_deref());
 
     Ok(ExecResult {
         exit_code: status.code().unwrap_or(-1),
@@ -1878,6 +2463,9 @@ provider = "podman-compose"
             port: None,
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
         let health = provider.health(&ctx, &spec).await;
         assert!(health.healthy);
@@ -1936,11 +2524,16 @@ provider = "podman-compose"
             port: None,
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
         let recipe = WorkspaceRecipe {
             schema_version: "1.0".into(),
             profile: ProjectProfile::Web,
             services: vec![spec.clone()],
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
         let mut allocated_ports = BTreeMap::new();
         allocated_ports.insert("api".to_string(), 18421);
@@ -2024,6 +2617,9 @@ provider = "podman-compose"
             port: None,
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
         let ctx = EnvContext {
             project_id: "proj_caddy".into(),
@@ -2102,6 +2698,9 @@ provider = "podman-compose"
             port: None,
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
 
         let msg = provider.up(&ctx, &spec).await.unwrap();
@@ -2174,6 +2773,9 @@ prepare_cmd = "echo deps-installed"
             port: None,
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
 
         // Without a live PID record, managed local service MUST report unhealthy even if port responds!
@@ -2341,11 +2943,16 @@ echo "compose-ok"
             port: Some(18332),
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
         let recipe = WorkspaceRecipe {
             schema_version: "1.0".into(),
             profile: ProjectProfile::Monorepo,
             services: vec![spec.clone()],
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
         let ctx = EnvContext {
             project_id: "proj_compose".into(),
@@ -2463,6 +3070,9 @@ echo "compose-ok"
             port: Some(8080),
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
 
         let mut ports_a = BTreeMap::new();
@@ -2551,6 +3161,9 @@ echo "compose-ok"
             port: Some(occupied_port),
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
         let ctx = EnvContext {
             project_id: "proj_pid".into(),
@@ -2637,11 +3250,16 @@ echo "compose-ok"
             port: None,
             runtimes,
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
         let recipe = WorkspaceRecipe {
             schema_version: "1.0".into(),
             profile: ProjectProfile::Script,
             services: vec![spec],
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
         let ctx = EnvContext {
             project_id: "proj_uv_rt".into(),
@@ -2848,6 +3466,9 @@ echo "compose-ok"
             port: None,
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
 
         let inferred = infer_prepare_command(&ctx, &spec).unwrap().unwrap();
@@ -2888,6 +3509,9 @@ echo "compose-ok"
             port: None,
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
 
         let provider = PodmanComposeProvider;
@@ -3008,6 +3632,9 @@ echo "compose-ok"
             port: None,
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
         assert_eq!(infer_prepare_command(&ctx, &uv_spec).unwrap(), None);
 
@@ -3060,6 +3687,9 @@ echo "compose-ok"
             port: None,
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
 
         let cmd = format!(
@@ -3139,6 +3769,9 @@ echo "compose-ok"
             port: None,
             runtimes: BTreeMap::new(),
             exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
 
         let cmd = format!(
@@ -3171,6 +3804,367 @@ echo "compose-ok"
                 "background grandchild {gpid} MUST be killed when pipe drain times out"
             );
         }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tl02_sa04_workspace_recipe_validation_rejects_bad_schema_unknown_fields_and_unsupported_providers() {
+        // 1. Unsupported schema_version
+        let bad_ver = "schema_version = \"99.0\"\nprofile = \"web\"\n";
+        let err = parse_and_validate_workspace_recipe(bad_ver).unwrap_err();
+        assert!(err.to_string().contains("99.0"), "err={err}");
+
+        // 2. Unknown top-level field
+        let bad_top = "schema_version = \"1.0\"\nprofile = \"web\"\nunknown_flag = true\n";
+        let err = parse_and_validate_workspace_recipe(bad_top).unwrap_err();
+        assert!(err.to_string().contains("unknown_flag"), "err={err}");
+
+        // 3. Unknown service field (e.g. internal_port)
+        let bad_svc = r#"
+schema_version = "1.0"
+profile = "web"
+
+[[services]]
+id = "api"
+label = "API"
+provider = "uv"
+internal_port = 8000
+"#;
+        let err = parse_and_validate_workspace_recipe(bad_svc).unwrap_err();
+        assert!(err.to_string().contains("internal_port"), "err={err}");
+
+        // 4. Unsupported providers (pixi, conda, devcontainer, ddev, typos)
+        for bad_prov in ["pixi", "conda", "devcontainer", "ddev", "docker_typo"] {
+            let raw = format!(
+                "schema_version = \"1.0\"\nprofile = \"web\"\n\n[[services]]\nid = \"s\"\nlabel = \"S\"\nprovider = \"{bad_prov}\"\n"
+            );
+            let err = parse_and_validate_workspace_recipe(&raw).unwrap_err();
+            assert!(
+                err.to_string().contains(bad_prov),
+                "expected error mentioning {bad_prov}, got {err}"
+            );
+            let orch = EnvOrchestrator::default();
+            assert!(orch.try_resolve(bad_prov).is_err());
+        }
+
+        // 5. Supported aliases + compose_service + extensions pass cleanly
+        let good = r#"
+schema_version = "1.0"
+profile = "monorepo"
+
+[extensions]
+team = "platform"
+
+[[services]]
+id = "api"
+label = "API"
+provider = "native"
+workdir = "services/api"
+
+[[services]]
+id = "db"
+label = "Postgres"
+provider = "docker-compose"
+compose_file = "deploy/docker-compose.yml"
+service_name = "postgres"
+
+[services.extensions]
+container_workdir = "/app"
+"#;
+        let parsed = parse_and_validate_workspace_recipe(good).unwrap();
+        assert_eq!(parsed.services.len(), 2);
+        assert_eq!(parsed.services[1].compose_service.as_deref(), Some("postgres"));
+        assert!(is_compose_provider(&parsed.services[1].provider));
+        assert_eq!(normalize_provider_name("native").unwrap(), "mise");
+        assert_eq!(normalize_provider_name("compose").unwrap(), "podman-compose");
+
+        // 6. Path traversal in workdir / compose_file rejected
+        let bad_work = r#"
+schema_version = "1.0"
+profile = "web"
+
+[[services]]
+id = "api"
+label = "API"
+provider = "uv"
+workdir = "../outside"
+"#;
+        assert!(parse_and_validate_workspace_recipe(bad_work).is_err());
+
+        let bad_cf = r#"
+schema_version = "1.0"
+profile = "web"
+
+[[services]]
+id = "db"
+label = "DB"
+provider = "podman-compose"
+compose_file = "/etc/docker-compose.yml"
+"#;
+        assert!(parse_and_validate_workspace_recipe(bad_cf).is_err());
+    }
+
+    #[tokio::test]
+    async fn tl05_configured_only_service_reports_not_healthy_and_honest_up_message() {
+        let dir = temp_dir("tl05-configured-only");
+        let spec = ServiceSpec {
+            id: "worker".into(),
+            label: "Worker".into(),
+            provider: "mise".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: None,
+            compose_service: None,
+            models: vec![],
+            optional: false,
+            port: None,
+            runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
+        };
+        let ctx = EnvContext {
+            project_id: "proj_tl05".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: BTreeMap::new(),
+        };
+        let orch = EnvOrchestrator::default();
+        let prov = orch.try_resolve("mise").unwrap();
+
+        let up_msg = prov.up(&ctx, &spec).await.unwrap();
+        assert!(
+            up_msg.contains("仅已登记环境配方（未配置 start_cmd，未启动后台进程）"),
+            "up_msg={up_msg}"
+        );
+
+        let health = prov.health(&ctx, &spec).await;
+        assert!(!health.healthy, "configured-only service must NOT report healthy: {health:?}");
+        assert!(
+            health.detail.contains("configured_only"),
+            "health={health:?}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn tl01_tl03_compose_exec_runs_in_container_never_falls_back_and_targets_single_service() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("tl01-tl03-compose");
+        fs::create_dir_all(dir.join("deploy")).unwrap();
+        fs::write(
+            dir.join("deploy/docker-compose.yml"),
+            "services:\n  api:\n    image: alpine:3.20\n  db:\n    image: postgres:16-alpine\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("workspace.toml"),
+            r#"schema_version = "1.0"
+profile = "monorepo"
+
+[[services]]
+id = "api"
+label = "API"
+provider = "docker-compose"
+compose_file = "deploy/docker-compose.yml"
+compose_service = "api"
+
+[[services]]
+id = "db"
+label = "DB"
+provider = "podman-compose"
+compose_file = "deploy/docker-compose.yml"
+"#,
+        )
+        .unwrap();
+
+        // 1. Without docker/podman CLI, PodmanComposeProvider::exec MUST return Err(Unavailable) and NEVER run on host!
+        let host_canary = dir.join("host_canary.txt");
+        let mut empty_path_env = BTreeMap::new();
+        empty_path_env.insert("PATH".to_string(), String::new());
+        let ctx_no_cli = EnvContext {
+            project_id: "proj_tl01".into(),
+            project_root: dir.clone(),
+            scoped_env: empty_path_env,
+            allocated_ports: BTreeMap::new(),
+        };
+        let recipe = load_workspace_recipe(&dir).unwrap();
+        let orch = EnvOrchestrator::default();
+        let err = orch
+            .exec_service(
+                &ctx_no_cli,
+                &recipe,
+                Some("api"),
+                &format!("touch '{}'", host_canary.display()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EnvError::Unavailable(_)),
+            "expected Unavailable when engine missing, got {err:?}"
+        );
+        assert!(
+            !host_canary.exists(),
+            "host canary MUST NOT be created when container engine is absent!"
+        );
+
+        // 2. With mock docker CLI: verify exec -T, service-scoped up/stop+rm/ps/logs, and dual redacted logs
+        let fake_bin = dir.join("fakebin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let args_log = dir.join("docker_args.log");
+        let fail_flag = dir.join("not_running.flag");
+        let docker_script = format!(
+            r#"#!/bin/sh
+echo "CMD:$*" >> "{}"
+for a in "$@"; do
+  if [ "$a" = "exec" ]; then
+    if [ -f "{}" ]; then
+      echo "service \"api\" is not running" >&2
+      exit 1
+    fi
+    echo "CONTAINER_OUT token=sk-secretcontainer1234567890"
+    echo '{{"auth_token":"secret_json_tok_999"}}' >&2
+    exit 0
+  fi
+  if [ "$a" = "ps" ]; then
+    echo '[{{"Service":"api","State":"running","Health":"healthy"}},{{"Service":"db","State":"exited","Status":"Exited (1)"}}]'
+    exit 0
+  fi
+  if [ "$a" = "logs" ]; then
+    echo "api-logs-only"
+    exit 0
+  fi
+done
+echo "ok"
+"#,
+            args_log.display(),
+            fail_flag.display()
+        );
+        let docker_bin = fake_bin.join("docker");
+        fs::write(&docker_bin, docker_script).unwrap();
+        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert("PATH".to_string(), fake_bin.to_string_lossy().to_string());
+        let ctx = EnvContext {
+            project_id: "proj_tl01".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports: BTreeMap::new(),
+        };
+
+        // Container running: exec succeeds, passes `exec -T api sh -lc ...`, persists BOTH redacted stdout & stderr!
+        let res = orch
+            .exec_service(&ctx, &recipe, Some("api"), "echo hello")
+            .await
+            .unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert!(res.stdout.excerpt.contains("CONTAINER_OUT"));
+        assert!(!res.stdout.excerpt.contains("sk-secretcontainer1234567890"));
+        assert!(!res.stderr.excerpt.contains("secret_json_tok_999"));
+        let out_log = PathBuf::from(res.stdout.full_log_path.expect("stdout full_log_path"));
+        let err_log = PathBuf::from(res.stderr.full_log_path.expect("stderr full_log_path"));
+        assert!(out_log.is_file());
+        assert!(err_log.is_file());
+        assert!(!fs::read_to_string(&out_log).unwrap().contains("sk-secretcontainer1234567890"));
+        assert!(!fs::read_to_string(&err_log).unwrap().contains("secret_json_tok_999"));
+
+        // Container NOT running: exec returns Err(Unavailable) and NEVER falls back to host!
+        fs::write(&fail_flag, "1").unwrap();
+        let down_err = orch
+            .exec_service(&ctx, &recipe, Some("api"), "echo hello")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(down_err, EnvError::Unavailable(_)),
+            "expected Unavailable when container not running, got {down_err:?}"
+        );
+        let _ = fs::remove_file(&fail_flag);
+
+        // Service-scoped lifecycle: up -d api, stop api + rm -f -s api (NO compose down!), ps api, logs api!
+        let prov = orch.try_resolve("docker-compose").unwrap();
+        prov.up(&ctx, &recipe.services[0]).await.unwrap();
+        let h_api = prov.health(&ctx, &recipe.services[0]).await;
+        assert!(h_api.healthy, "api should be healthy even when sibling db exited: {h_api:?}");
+        let _ = orch.logs(&ctx, &recipe, Some("api"));
+        prov.down(&ctx, &recipe.services[0]).await.unwrap();
+
+        // Also test implicit multi-service sharing on `db` (no explicit compose_service, shares compose_file!)
+        let prov_db = orch.try_resolve("podman-compose").unwrap();
+        prov_db.down(&ctx, &recipe.services[1]).await.unwrap();
+
+        let recorded = fs::read_to_string(&args_log).unwrap();
+        assert!(recorded.contains("exec -T api sh -lc echo hello"), "recorded={recorded}");
+        assert!(recorded.contains("up -d api"), "recorded={recorded}");
+        assert!(recorded.contains("stop api"), "recorded={recorded}");
+        assert!(recorded.contains("rm -f -s api"), "recorded={recorded}");
+        assert!(recorded.contains("stop db"), "recorded={recorded}");
+        assert!(recorded.contains("rm -f -s db"), "recorded={recorded}");
+        assert!(recorded.contains("ps --format json api"), "recorded={recorded}");
+        assert!(recorded.contains("logs --no-color --tail 80 api"), "recorded={recorded}");
+        assert!(!recorded.contains(" down"), "must NEVER run global compose down for shared compose_file: {recorded}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn il03_il04_dual_redacted_exec_logs_and_expanded_json_token_redaction() {
+        let json_sample = r#"{"apikey":"ak_111","api_secret":"as_222","auth_token":"at_333","id_token":"it_444","session_token":"st_555","webhook_token":"wt_666","bearer_token":"bt_777","csrf_token":"ct_888","token":"t_999","jwt":"jwt_000","client_key":"ck_111","ok":"visible"}"#;
+        let scrubbed = redact_secrets(json_sample);
+        for leaked in [
+            "ak_111", "as_222", "at_333", "it_444", "st_555", "wt_666", "bt_777", "ct_888",
+            "t_999", "jwt_000", "ck_111",
+        ] {
+            assert!(!scrubbed.contains(leaked), "leaked `{leaked}` in {scrubbed}");
+        }
+        assert!(scrubbed.contains(r#""ok":"visible""#));
+
+        let dir = temp_dir("il03-dual-logs");
+        let ctx = EnvContext {
+            project_id: "proj_il03".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: BTreeMap::new(),
+        };
+        let spec = ServiceSpec {
+            id: "svc".into(),
+            label: "Svc".into(),
+            provider: "mise".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: None,
+            compose_service: None,
+            models: vec![],
+            optional: false,
+            port: None,
+            runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
+        };
+        let cmd = if cfg!(target_os = "windows") {
+            "echo {\"jwt\":\"secret_out_jwt\"} & echo {\"auth_token\":\"secret_err_tok\"} 1>&2"
+        } else {
+            "echo '{\"jwt\":\"secret_out_jwt\"}'; echo '{\"auth_token\":\"secret_err_tok\"}' >&2"
+        };
+        let res = run_shell_in_service(&ctx, &spec, cmd).await.unwrap();
+        let out_path = PathBuf::from(res.stdout.full_log_path.expect("stdout full_log_path"));
+        let err_path = PathBuf::from(res.stderr.full_log_path.expect("stderr full_log_path"));
+        assert!(out_path.to_string_lossy().ends_with("-stdout.log"));
+        assert!(err_path.to_string_lossy().ends_with("-stderr.log"));
+        let out_disk = fs::read_to_string(&out_path).unwrap();
+        let err_disk = fs::read_to_string(&err_path).unwrap();
+        assert!(!out_disk.contains("secret_out_jwt"), "out_disk={out_disk}");
+        assert!(!err_disk.contains("secret_err_tok"), "err_disk={err_disk}");
+        assert!(out_disk.contains("***REDACTED***"));
+        assert!(err_disk.contains("***REDACTED***"));
 
         let _ = fs::remove_dir_all(dir);
     }

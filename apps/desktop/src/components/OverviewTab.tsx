@@ -43,6 +43,7 @@ import {
   type RuntimeInstallReportDto,
   type StorageMigrationReportDto,
   type TemplatePreviewDto,
+  type TemplateWizardFieldDto,
   type WslAssistReportDto,
 } from "../services/bridge";
 import { defaultBaseDir, joinOsPath } from "../utils/paths";
@@ -144,6 +145,7 @@ export default function OverviewTab({
     joinOsPath(defaultBaseDir(profileInfo), "my-starter.tplpkg")
   );
   const [localTplPreview, setLocalTplPreview] = useState<TemplatePreviewDto | null>(null);
+  const [localWizardAnswers, setLocalWizardAnswers] = useState<Record<string, string>>({});
   const [wizardBusy, setWizardBusy] = useState(false);
 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -737,10 +739,25 @@ export default function OverviewTab({
       params: { template_path: path },
     });
     if (res.ok && res.data) {
-      setLocalTplPreview(res.data as TemplatePreviewDto);
+      const preview = res.data as TemplatePreviewDto;
+      setLocalTplPreview(preview);
+      const initialAnswers: Record<string, string> = {};
+      for (const field of (preview.wizard_fields ?? []) as TemplateWizardFieldDto[]) {
+        if (field.default_value != null) {
+          initialAnswers[field.key] = field.default_value;
+        } else if (Array.isArray(field.options) && field.options.length > 0) {
+          initialAnswers[field.key] = field.options[0];
+        } else if (field.field_type === "boolean") {
+          initialAnswers[field.key] = "false";
+        } else {
+          initialAnswers[field.key] = "";
+        }
+      }
+      setLocalWizardAnswers(initialAnswers);
       setStatusMsg(null);
     } else {
       setLocalTplPreview(null);
+      setLocalWizardAnswers({});
       setStatusMsg(`预检失败：${res.error?.message ?? ""}`);
     }
   };
@@ -749,7 +766,7 @@ export default function OverviewTab({
     tplPath: string,
     dest: string,
     projName: string,
-    opts: { overwrite: boolean; allowUnsigned: boolean }
+    opts: { overwrite: boolean; allowUnsigned: boolean; answers: Record<string, string> }
   ) => {
     const res = await dispatch(null, {
       command: "template_import",
@@ -759,6 +776,7 @@ export default function OverviewTab({
         project_name: projName,
         overwrite: opts.overwrite,
         allow_unsigned: opts.allowUnsigned,
+        wizard_answers: opts.answers,
       },
     });
     if (res.ok) {
@@ -783,6 +801,7 @@ export default function OverviewTab({
           await executeLocalTemplateImportAttempt(tplPath, dest, projName, {
             overwrite: opts.overwrite,
             allowUnsigned: true,
+            answers: opts.answers,
           });
         },
       });
@@ -800,6 +819,7 @@ export default function OverviewTab({
           await executeLocalTemplateImportAttempt(tplPath, dest, projName, {
             overwrite: true,
             allowUnsigned: opts.allowUnsigned,
+            answers: opts.answers,
           });
         },
       });
@@ -813,6 +833,20 @@ export default function OverviewTab({
     const dest = initDir.trim();
     const projName = initName.trim() || localTplPreview?.manifest.name || "导入项目";
     if (!tplPath || !dest) return;
+    if (localTplPreview?.recipe_valid === false) {
+      setStatusMsg("模板环境配置语法校验失败，禁止导入。");
+      return;
+    }
+    const missingRequired = (localTplPreview?.wizard_fields ?? []).filter(
+      (f) => f.required && !(localWizardAnswers[f.key] ?? "").trim()
+    );
+    if (missingRequired.length > 0) {
+      setStatusMsg(
+        `请先填写必填模板向导参数：${missingRequired.map((f) => f.title || f.key).join("、")}`
+      );
+      return;
+    }
+    const answersSnapshot = { ...localWizardAnswers };
     if (localTplPreview?.signature_trust_level === "unsigned") {
       setPendingL3({
         title: "警告：模板包缺少数字签名，是否继续导入？",
@@ -825,6 +859,7 @@ export default function OverviewTab({
           await executeLocalTemplateImportAttempt(tplPath, dest, projName, {
             overwrite: false,
             allowUnsigned: true,
+            answers: answersSnapshot,
           });
         },
       });
@@ -839,6 +874,7 @@ export default function OverviewTab({
         await executeLocalTemplateImportAttempt(tplPath, dest, projName, {
           overwrite: false,
           allowUnsigned: false,
+          answers: answersSnapshot,
         });
       },
     });
@@ -1704,6 +1740,7 @@ export default function OverviewTab({
                         onChange={(e) => {
                           setLocalTplPath(e.target.value);
                           setLocalTplPreview(null);
+                          setLocalWizardAnswers({});
                         }}
                         className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
                       />
@@ -1719,35 +1756,131 @@ export default function OverviewTab({
 
                   {localTplPreview && (() => {
                     const trust = signatureTrustBadge(localTplPreview.signature_trust_level);
+                    const wizardFields = Array.isArray(localTplPreview.wizard_fields)
+                      ? localTplPreview.wizard_fields
+                      : [];
+                    const recipeInvalid = localTplPreview.recipe_valid === false;
                     return (
-                      <div className="rounded-xl border border-slate-200 bg-white p-3">
+                      <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3">
                         <div className="flex flex-wrap items-center gap-2 font-semibold">
-                          <ShieldAlert className="h-4 w-4 text-emerald-600" />
+                          <ShieldAlert
+                            className={`h-4 w-4 ${
+                              recipeInvalid || !localTplPreview.safe_to_import
+                                ? "text-rose-600"
+                                : "text-emerald-600"
+                            }`}
+                          />
                           <span>
                             {localTplPreview.manifest.name} v{localTplPreview.manifest.version} ·{" "}
                             {localTplPreview.file_count} files
                           </span>
                           <span
                             className={`rounded px-1.5 py-0.5 text-[10px] ${
-                              localTplPreview.safe_to_import
+                              localTplPreview.safe_to_import && !recipeInvalid
                                 ? "bg-emerald-100 text-emerald-800"
                                 : "bg-rose-100 text-rose-800"
                             }`}
                           >
-                            {localTplPreview.safe_to_import
+                            {localTplPreview.safe_to_import && !recipeInvalid
                               ? t("wizardSafePassBadge")
                               : t("wizardSafeBlockedBadge")}
                           </span>
                           <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${trust.className}`}>
                             {trust.label}
                           </span>
+                          {recipeInvalid && (
+                            <span className="rounded border border-rose-300 bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
+                              配置语法校验失败
+                            </span>
+                          )}
                         </div>
+                        {recipeInvalid && (
+                          <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800">
+                            模板内的环境配置语法校验未通过，已禁止导入。
+                          </div>
+                        )}
                         {localTplPreview.safety_warnings.length > 0 && (
-                          <ul className="mt-1.5 list-disc pl-5 text-amber-800">
+                          <ul className="list-disc pl-5 text-amber-800">
                             {localTplPreview.safety_warnings.map((w, i) => (
                               <li key={i}>{w}</li>
                             ))}
                           </ul>
+                        )}
+                        {wizardFields.length > 0 && (
+                          <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+                            <div className="font-semibold text-slate-700">
+                              模板向导参数配置
+                            </div>
+                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                              {wizardFields.map((field) => {
+                                const val = localWizardAnswers[field.key] ?? "";
+                                const hasOptions =
+                                  Array.isArray(field.options) && field.options.length > 0;
+                                const isBool = field.field_type === "boolean";
+                                return (
+                                  <div key={field.key} className="space-y-1">
+                                    <label className="block text-[11px] font-medium text-slate-700">
+                                      {field.title || field.key}
+                                      {field.required && (
+                                        <span className="ml-0.5 text-rose-600">*</span>
+                                      )}
+                                    </label>
+                                    {hasOptions ? (
+                                      <select
+                                        value={val}
+                                        onChange={(e) =>
+                                          setLocalWizardAnswers((prev) => ({
+                                            ...prev,
+                                            [field.key]: e.target.value,
+                                          }))
+                                        }
+                                        className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                                      >
+                                        {!field.required && <option value="">（留空）</option>}
+                                        {field.options.map((opt) => (
+                                          <option key={opt} value={opt}>
+                                            {opt}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    ) : isBool ? (
+                                      <select
+                                        value={val || "false"}
+                                        onChange={(e) =>
+                                          setLocalWizardAnswers((prev) => ({
+                                            ...prev,
+                                            [field.key]: e.target.value,
+                                          }))
+                                        }
+                                        className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                                      >
+                                        <option value="true">true</option>
+                                        <option value="false">false</option>
+                                      </select>
+                                    ) : (
+                                      <input
+                                        type={
+                                          field.field_type === "number" ||
+                                          field.field_type === "integer"
+                                            ? "number"
+                                            : "text"
+                                        }
+                                        value={val}
+                                        onChange={(e) =>
+                                          setLocalWizardAnswers((prev) => ({
+                                            ...prev,
+                                            [field.key]: e.target.value,
+                                          }))
+                                        }
+                                        placeholder={field.default_value ?? field.key}
+                                        className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                                      />
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
                         )}
                       </div>
                     );
@@ -1755,7 +1888,10 @@ export default function OverviewTab({
 
                   <button
                     type="button"
-                    disabled={localTplPreview !== null && !localTplPreview.safe_to_import}
+                    disabled={
+                      localTplPreview !== null &&
+                      (!localTplPreview.safe_to_import || localTplPreview.recipe_valid === false)
+                    }
                     onClick={() => handleImportLocalTemplate()}
                     className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
                   >

@@ -116,7 +116,7 @@ def make_valid_web_tplpkg(template_id: str, version: str = "1.0.0", extra_note: 
             "template.json": json.dumps(
                 {"profile": "web", "template_id": template_id, "version": version}
             ).encode("utf-8"),
-            "scaffold/wpmmcc.json": json.dumps({"name": template_id, "profile": "web"}).encode("utf-8"),
+            "scaffold/wpmmcc.json": json.dumps({"schema_version": "1.0", "name": template_id, "profile": "web"}).encode("utf-8"),
             "scaffold/workspace.toml": b'schema_version = "1.0"\nprofile = "web"\n',
             "scaffold/AGENTS.md": f"# AGENTS ({template_id} {version})\n{extra_note}\n".encode("utf-8"),
             "scaffold/standards/constitution.md": b"# Constitution\nKeep secrets out of git.\n",

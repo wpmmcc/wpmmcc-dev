@@ -215,10 +215,10 @@ def create_valid_tplpkg(
             indent=2,
         ).encode("utf-8"),
         "scaffold/wpmmcc.json": json.dumps(
-            {"name": slug, "profile": profile, "version": version}, indent=2
+            {"schema_version": "1.0", "name": slug, "profile": profile, "version": version}, indent=2
         ).encode("utf-8"),
         "scaffold/workspace.toml": (
-            f'[workspace]\nname = "{slug}"\nprofile = "{profile}"\nversion = "{version}"\n'
+            f'schema_version = "1.0"\nprofile = "{profile}"\n\n[workspace]\nname = "{slug}"\nprofile = "{profile}"\nversion = "{version}"\n'
         ).encode("utf-8"),
         "scaffold/AGENTS.md": (
             f"# {name}\n\nClean zero-secret template archive for browser E2E verification.\n"

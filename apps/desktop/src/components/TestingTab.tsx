@@ -390,10 +390,12 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
       }
 
       if (action === "up") {
-        setMissingSecretsPrompt((prev) => (prev?.serviceId === serviceId ? null : prev));
-        if (res.advisory_warnings && res.advisory_warnings.length > 0) {
-          setEnvAdvisories(res.advisory_warnings);
-        }
+        setMissingSecretsPrompt((prev) =>
+          prev && (serviceId === "all" || prev.serviceId === serviceId) ? null : prev
+        );
+      }
+      if (res.advisory_warnings && res.advisory_warnings.length > 0) {
+        setEnvAdvisories(res.advisory_warnings);
       }
 
       if (action === "logs" && res.data && typeof res.data === "object" && "logs" in res.data) {
@@ -402,9 +404,20 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
         const msg =
           "message" in res.data && typeof res.data.message === "string"
             ? res.data.message
-            : `${serviceId} ${action} 执行完成`;
+            : serviceId === "all"
+              ? action === "up"
+                ? "全部服务启动完成"
+                : action === "down"
+                  ? "全部服务停止完成"
+                  : `全部服务 ${action} 执行完成`
+              : `${serviceId} ${action} 执行完成`;
         setEnvFeedback(msg);
-        if (action === "up" && "port" in res.data && typeof res.data.port === "number") {
+        if (
+          action === "up" &&
+          serviceId !== "all" &&
+          "port" in res.data &&
+          typeof res.data.port === "number"
+        ) {
           const url = `http://127.0.0.1:${res.data.port}`;
           const svcKey = buildScopedPreviewKey(targetDir, serviceId);
           setUpstreamMap((prev) => ({ ...prev, [svcKey]: url }));
@@ -484,12 +497,37 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
             </div>
             <p className="mt-0.5 text-xs text-slate-500">{t("envContainerSubtitle")}</p>
           </div>
-          <button
-            onClick={() => void loadEnvStatus(projectDir)}
-            className="flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium hover:bg-slate-50"
-          >
-            <RefreshCw className="h-3.5 w-3.5" /> 刷新服务健康状态
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {envServices.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  data-testid="env-start-all-btn"
+                  disabled={envBusyId !== null}
+                  onClick={() => void handleEnvAction("all", "up")}
+                  className="flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5" /> {t("envStartAllBtn")}
+                </button>
+                <button
+                  type="button"
+                  data-testid="env-stop-all-btn"
+                  disabled={envBusyId !== null}
+                  onClick={() => void handleEnvAction("all", "down")}
+                  className="flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                >
+                  <Square className="h-3.5 w-3.5" /> {t("envStopAllBtn")}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => void loadEnvStatus(projectDir)}
+              className="flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium hover:bg-slate-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> 刷新服务健康状态
+            </button>
+          </div>
         </div>
 
         {envFeedback && (
@@ -912,6 +950,22 @@ export default function TestingTab({ projectDir, refreshToken }: Props) {
                   <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-rose-300">
                     {runResult.stderr_excerpt}
                   </pre>
+                )}
+                {(runResult.full_log_path || runResult.stderr_log_path) && (
+                  <div className="space-y-1 border-t border-slate-700/80 pt-2 font-sans text-[11px] text-slate-300">
+                    {runResult.full_log_path && (
+                      <div data-testid="test-run-full-log-path" className="break-all">
+                        <span className="text-slate-400">{t("testFullLogLabel")}</span>
+                        <code className="font-mono text-slate-100">{runResult.full_log_path}</code>
+                      </div>
+                    )}
+                    {runResult.stderr_log_path && (
+                      <div data-testid="test-run-stderr-log-path" className="break-all">
+                        <span className="text-rose-300">{t("testStderrLogLabel")}</span>
+                        <code className="font-mono text-rose-200">{runResult.stderr_log_path}</code>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             )}

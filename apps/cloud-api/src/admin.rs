@@ -878,7 +878,10 @@ fn refunded_terminal_response(order: &OrderRecord) -> Response {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeginRefundAttemptOutcome {
-    Proceed { refund_request_id: String },
+    Proceed {
+        refund_request_id: String,
+        refund_attempt_id: String,
+    },
     AlreadyRefunded,
 }
 
@@ -938,9 +941,9 @@ pub(crate) fn resolve_admin_refund_request_id_from_fields(
         .unwrap_or_else(|| format!("ref_{order_id}"))
 }
 
-/// N-41: Atomically enter `refund_pending` BEFORE calling upstream refund APIs so any early
-/// async failure/cancel webhook has a consistent target state and stale `refund_provider_id`
-/// from a prior failed attempt is cleared on fresh `'paid' -> 'refund_pending'` transitions.
+/// N-41 / R4-15: Atomically enter `refund_pending` BEFORE calling upstream refund APIs,
+/// generating & persisting a per-attempt `refund_attempt_id = ratt_<uuid>` and clearing stale
+/// `refund_provider_id = NULL` on fresh `'paid' -> 'refund_pending'` transitions.
 async fn begin_admin_refund_attempt(
     state: &CloudState,
     order_id: &str,
@@ -956,7 +959,7 @@ async fn begin_admin_refund_attempt(
         let tx = conn.transaction()?;
         let row = tx
             .query_row(
-                "SELECT status, refund_request_id, refund_channel_status, refund_provider_id
+                "SELECT status, refund_request_id, refund_channel_status, refund_provider_id, refund_attempt_id
                  FROM billing_orders
                  WHERE order_id = ?1",
                 params![order_id],
@@ -966,11 +969,12 @@ async fn begin_admin_refund_attempt(
                         r.get::<_, Option<String>>(1)?,
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((cur_status, cur_req_id, cur_chan_status, cur_prov_id)) = row else {
+        let Some((cur_status, cur_req_id, cur_chan_status, cur_prov_id, cur_attempt_id)) = row else {
             return Err(CloudError::NotFound("订单不存在".to_string()));
         };
 
@@ -988,8 +992,12 @@ async fn begin_admin_refund_attempt(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let clean_cur_attempt = cur_attempt_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        let effective_req_id = if cur_status == "paid" {
+        let (effective_req_id, effective_attempt_id) = if cur_status == "paid" {
             let should_rotate = clean_cur_prov.is_some()
                 || matches!(clean_cur_chan, Some("canceled" | "abnormal" | "closed"));
             let req_id = if should_rotate && clean_cur_req == Some(candidate_refund_request_id) {
@@ -1000,32 +1008,49 @@ async fn begin_admin_refund_attempt(
             } else {
                 candidate_refund_request_id.to_string()
             };
+            let attempt_id = format!("ratt_{}", Uuid::new_v4().simple());
             tx.execute(
                 "UPDATE billing_orders
                  SET status = 'refund_pending',
                      refund_request_id = ?2,
                      refund_channel_status = 'pending',
-                     refund_provider_id = NULL
+                     refund_provider_id = NULL,
+                     refund_attempt_id = ?3
                  WHERE order_id = ?1 AND status = 'paid'",
-                params![order_id, req_id],
+                params![order_id, req_id, attempt_id],
             )?;
-            req_id
+            (req_id, attempt_id)
         } else if cur_status == "refund_pending" {
-            let req_id = if clean_cur_chan == Some("pending") {
-                clean_cur_req
+            if clean_cur_chan == Some("pending") {
+                let req_id = clean_cur_req
                     .map(str::to_string)
-                    .unwrap_or_else(|| candidate_refund_request_id.to_string())
+                    .unwrap_or_else(|| candidate_refund_request_id.to_string());
+                let attempt_id = clean_cur_attempt
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("ratt_{}", Uuid::new_v4().simple()));
+                tx.execute(
+                    "UPDATE billing_orders
+                     SET refund_request_id = ?2,
+                         refund_channel_status = 'pending',
+                         refund_attempt_id = ?3
+                     WHERE order_id = ?1 AND status = 'refund_pending'",
+                    params![order_id, req_id, attempt_id],
+                )?;
+                (req_id, attempt_id)
             } else {
-                candidate_refund_request_id.to_string()
-            };
-            tx.execute(
-                "UPDATE billing_orders
-                 SET refund_request_id = ?2,
-                     refund_channel_status = 'pending'
-                 WHERE order_id = ?1 AND status = 'refund_pending'",
-                params![order_id, req_id],
-            )?;
-            req_id
+                let req_id = candidate_refund_request_id.to_string();
+                let attempt_id = format!("ratt_{}", Uuid::new_v4().simple());
+                tx.execute(
+                    "UPDATE billing_orders
+                     SET refund_request_id = ?2,
+                         refund_channel_status = 'pending',
+                         refund_provider_id = NULL,
+                         refund_attempt_id = ?3
+                     WHERE order_id = ?1 AND status = 'refund_pending'",
+                    params![order_id, req_id, attempt_id],
+                )?;
+                (req_id, attempt_id)
+            }
         } else {
             return Err(CloudError::BadRequest(
                 "仅已支付或退款中的订单可发起上游渠道退款".to_string(),
@@ -1039,6 +1064,7 @@ async fn begin_admin_refund_attempt(
             order_id,
             &serde_json::json!({
                 "refund_request_id": effective_req_id,
+                "refund_attempt_id": effective_attempt_id,
                 "previous_status": cur_status,
                 "refund_channel_status": "pending",
                 "reason": reason
@@ -1047,13 +1073,15 @@ async fn begin_admin_refund_attempt(
         tx.commit()?;
         Ok(BeginRefundAttemptOutcome::Proceed {
             refund_request_id: effective_req_id,
+            refund_attempt_id: effective_attempt_id,
         })
     }
 }
 
-/// S-03 + N-41: Guarded failure recorder that reverts `refund_pending` -> `paid` (and keeps `paid`
-/// as `paid`) with `refund_channel_status = 'failed'`, while NEVER overwriting an already-`refunded`
-/// terminal order or a newer concurrent refund attempt.
+/// S-03 + N-41 + R4-15: Guarded failure recorder that reverts `refund_pending` -> `paid` (and keeps `paid`
+/// as `paid`) with `refund_channel_status = 'failed'`, tombstones any failed `provider_refund_id`
+/// immediately via `failed_re:{re_id}`, and NEVER overwrites an already-`refunded` terminal order
+/// or a newer concurrent refund attempt.
 #[allow(clippy::too_many_arguments)]
 async fn record_admin_refund_failure(
     state: &CloudState,
@@ -1081,6 +1109,19 @@ async fn record_admin_refund_failure(
     } else {
         let mut conn = state.db.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
+        // R4-15: Immediately tombstone any real upstream provider_refund_id (`re_...`, etc.)
+        // so late async failure webhooks for this failed attempt are already tombstoned.
+        if let Some(re_id) = clean_prov
+            && !matches!(re_id, "http_4xx_cached" | "sync_failed" | "attempt_failed")
+        {
+            let tombstone_key = format!("failed_re:{re_id}");
+            let now_str = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT OR IGNORE INTO billing_refund_events (refund_key, order_id, amount_cents, created_at)
+                 SELECT ?1, order_id, 0, ?3 FROM billing_orders WHERE order_id = ?2",
+                params![tombstone_key, order_id, now_str],
+            )?;
+        }
         let changed = tx.execute(
             "UPDATE billing_orders
              SET status = 'paid',
@@ -1309,8 +1350,8 @@ pub async fn refund_order(
             ));
         }
 
-        // N-41: Atomically mark `refund_pending` BEFORE calling upstream refund API.
-        let refund_request_id = match begin_admin_refund_attempt(
+        // N-41 / R4-15: Atomically mark `refund_pending` & mint `refund_attempt_id` BEFORE calling upstream refund API.
+        let (refund_request_id, refund_attempt_id) = match begin_admin_refund_attempt(
             &state,
             &order_id,
             &candidate_refund_request_id,
@@ -1325,13 +1366,17 @@ pub async fn refund_order(
                 }
                 return Ok(refunded_terminal_response(&order));
             }
-            BeginRefundAttemptOutcome::Proceed { refund_request_id } => refund_request_id,
+            BeginRefundAttemptOutcome::Proceed {
+                refund_request_id,
+                refund_attempt_id,
+            } => (refund_request_id, refund_attempt_id),
         };
 
         match payment_providers::execute_upstream_refund(
             &state,
             &order,
             &refund_request_id,
+            &refund_attempt_id,
             &reason,
         )
         .await

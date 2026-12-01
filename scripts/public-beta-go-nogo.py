@@ -628,6 +628,33 @@ def check_gate_04_postgres_s3_and_dr(root: pathlib.Path) -> GateResult:
             )
         )
 
+    mig_09 = root / "apps" / "cloud-api" / "migrations" / "0009_refund_attempt_id.sql"
+    if mig_09.is_file():
+        sql9 = _read_text(mig_09)
+        has_09 = (
+            "refund_attempt_id" in sql9
+            and "PRAGMA " not in sql9.upper()
+            and "0009_refund_attempt_id.sql" in pg_txt
+            and "PG_MIGRATION_0009" in pg_txt
+        )
+        checks.append(
+            CheckItem(
+                "0009_refund_attempt_id.sql exists & referenced in pg_store.rs",
+                has_09,
+                str(mig_09.relative_to(root)) + " (referenced in apps/cloud-api/src/pg_store.rs)"
+                if has_09
+                else f"sql_ok={'refund_attempt_id' in sql9 and 'PRAGMA ' not in sql9.upper()}, pg_store_ref={'0009_refund_attempt_id.sql' in pg_txt and 'PG_MIGRATION_0009' in pg_txt}",
+            )
+        )
+    else:
+        checks.append(
+            CheckItem(
+                "0009_refund_attempt_id.sql exists",
+                False,
+                f"Missing {mig_09}",
+            )
+        )
+
     checks.append(
         CheckItem(
             "PostgreSQL sqlx store (pg_advisory_xact_lock) & S3/R2 SigV4 object store",
@@ -1211,7 +1238,7 @@ REPORT_TITLE = "Engineering Asset & Static Compliance Audit (NOT a Production Pu
 DYNAMIC_LOCAL_SUITES: tuple[tuple[str, str], ...] = (
     (
         "scripts/verify-beginner-workflow-e2e.py",
-        "Beginner full-lifecycle & Round 3 hardening E2E suite (T1–T6, T8, P1–P7, P9, F1–F3, F6, F9, MCP env exec, D1–D5, D9–D10, A1–A4, R-10 + 0008 historical repair, R-11, S1–S3, N-01–N-42 + multi-template live container delivery)",
+        "Beginner full-lifecycle, Round 3 + Phase 1/2 hardening E2E suite (T1–T6, T8, TL-01..TL-09, P1–P7, P9, F1–F3, F6, F9, MCP env exec, SA-01..SA-06, IL-01..IL-06, R4-01..R4-16 offline delivery bundles, A1–A4, R-10 + 0008/0009 billing, R-11, S1–S3, N-01–N-42 + multi-template live container delivery)",
     ),
     (
         "scripts/verify-fix-review-r01-17.py",
@@ -1227,7 +1254,7 @@ DYNAMIC_LOCAL_SUITES: tuple[tuple[str, str], ...] = (
     ),
     (
         "scripts/run-external-api-mock-e2e.py",
-        "8-provider external API protocol mock E2E (Stripe, Alipay RSA2 CNY, WeChat v3 AEAD CNY, Mail, S3, Board, Deploy, Track-B)",
+        "External API protocol mock & offline delivery E2E (Stripe, Alipay RSA2 CNY, WeChat v3 AEAD CNY, Mail, S3, Board, Offline Delivery Bundle + Zero-Server-Connection, Track-B)",
     ),
     (
         "scripts/run-local-mock-e2e.py",

@@ -102,7 +102,7 @@ enum Commands {
         #[command(subcommand)]
         action: EnvSub,
     },
-    /// Run release preflight, prepare standard packages, export, or trigger external panels.
+    /// Run release preflight, prepare standard packages, export archives, or view export history.
     Release {
         #[command(subcommand)]
         action: ReleaseSub,
@@ -306,6 +306,10 @@ enum BoardSub {
         token: String,
         #[arg(long, default_value = "both")]
         direction: String,
+    },
+    ReleaseLease {
+        #[arg(long, visible_alias = "card-id")]
+        id: String,
     },
 }
 
@@ -512,18 +516,6 @@ enum ReleaseSub {
         #[arg(long, default_value_t = false)]
         strict: bool,
     },
-    Trigger {
-        #[arg(long)]
-        target: String,
-        #[arg(long)]
-        version: String,
-        #[arg(long)]
-        endpoint: Option<String>,
-        #[arg(long)]
-        token: Option<String>,
-        #[arg(long, default_value_t = false)]
-        dry_run: bool,
-    },
     History,
 }
 
@@ -586,6 +578,16 @@ enum TemplateSub {
         version: String,
         #[arg(long, default_value = "")]
         description: String,
+        #[arg(
+            long = "clean-skeleton",
+            default_value_t = true,
+            default_missing_value = "true",
+            num_args = 0..=1,
+            action = clap::ArgAction::Set
+        )]
+        clean_skeleton: bool,
+        #[arg(long = "managed-path")]
+        managed_paths: Vec<String>,
     },
     Preview {
         #[arg(long)]
@@ -602,10 +604,18 @@ enum TemplateSub {
         overwrite: bool,
         #[arg(long = "allow-unsigned", default_value_t = false)]
         allow_unsigned: bool,
+        #[arg(long = "answer")]
+        answers: Vec<String>,
     },
     Upgrade {
         #[arg(long)]
         file: String,
+        #[arg(long = "accept-conflict")]
+        accept_conflicts: Vec<String>,
+        #[arg(long = "accept-new-path")]
+        accept_new_paths: Vec<String>,
+        #[arg(long = "answer")]
+        answers: Vec<String>,
     },
     OfficialList,
     OfficialUse {
@@ -929,6 +939,7 @@ async fn main() {
                 token,
                 direction,
             },
+            BoardSub::ReleaseLease { id } => CommandRequest::BoardReleaseLease { card_id: id },
         },
         Commands::Decision { action } => match action {
             DecisionSub::List => CommandRequest::DecisionList,
@@ -1081,19 +1092,6 @@ async fn main() {
             ReleaseSub::Export { version, strict } => {
                 CommandRequest::ReleaseExport { version, strict }
             }
-            ReleaseSub::Trigger {
-                target,
-                version,
-                endpoint,
-                token,
-                dry_run,
-            } => CommandRequest::ReleaseTrigger {
-                target,
-                version,
-                endpoint,
-                token,
-                dry_run,
-            },
             ReleaseSub::History => CommandRequest::DeployHistoryList,
         },
         Commands::Projects { action } => match action {
@@ -1139,12 +1137,16 @@ async fn main() {
                 name,
                 version,
                 description,
+                clean_skeleton,
+                managed_paths,
             } => CommandRequest::TemplatePack {
                 output_path: output,
                 template_id: id,
                 name,
                 version,
                 description,
+                clean_skeleton,
+                extra_managed_paths: managed_paths,
             },
             TemplateSub::Preview { file } => CommandRequest::TemplatePreview { template_path: file },
             TemplateSub::Import {
@@ -1153,14 +1155,26 @@ async fn main() {
                 name,
                 overwrite,
                 allow_unsigned,
+                answers,
             } => CommandRequest::TemplateImport {
                 template_path: file,
                 dest_dir: dir,
                 project_name: name,
                 overwrite,
                 allow_unsigned,
+                wizard_answers: parse_kv_params(&answers),
             },
-            TemplateSub::Upgrade { file } => CommandRequest::TemplateUpgrade { template_path: file },
+            TemplateSub::Upgrade {
+                file,
+                accept_conflicts,
+                accept_new_paths,
+                answers,
+            } => CommandRequest::TemplateUpgrade {
+                template_path: file,
+                accept_conflicts,
+                accept_new_managed_paths: accept_new_paths,
+                wizard_answers: parse_kv_params(&answers),
+            },
             TemplateSub::OfficialList => CommandRequest::TemplateCatalogOfficial,
             TemplateSub::OfficialUse {
                 id,
@@ -1744,6 +1758,115 @@ mod tests {
             Commands::Release {
                 action: ReleaseSub::Export { strict: true, .. }
             }
+        ));
+
+        // ReleaseTrigger has been removed in favor of offline export history.
+        assert!(
+            Cli::try_parse_from([
+                "wpmmcc-dev",
+                "release",
+                "trigger",
+                "--target",
+                "ssh",
+                "--version",
+                "1.0.0",
+            ])
+            .is_err()
+        );
+
+        let c20 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "board",
+            "release-lease",
+            "--id",
+            "TASK-99",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c20.command,
+            Commands::Board {
+                action: BoardSub::ReleaseLease { ref id }
+            } if id == "TASK-99"
+        ));
+
+        let c21 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "pack",
+            "--output",
+            "/tmp/out.tplpkg",
+            "--id",
+            "demo-tpl",
+            "--name",
+            "Demo Tpl",
+            "--clean-skeleton",
+            "false",
+            "--managed-path",
+            "deploy/Caddyfile",
+            "--managed-path",
+            "specs/charter.md",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c21.command,
+            Commands::Template {
+                action: TemplateSub::Pack {
+                    clean_skeleton: false,
+                    ref managed_paths,
+                    ..
+                }
+            } if managed_paths == &vec!["deploy/Caddyfile".to_string(), "specs/charter.md".to_string()]
+        ));
+
+        let c22 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "import",
+            "--file",
+            "/tmp/a.tplpkg",
+            "--dir",
+            "/tmp/out",
+            "--name",
+            "WizardApp",
+            "--answer",
+            "db=postgres",
+            "--answer",
+            "port=8080",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c22.command,
+            Commands::Template {
+                action: TemplateSub::Import { ref answers, .. }
+            } if answers == &vec!["db=postgres".to_string(), "port=8080".to_string()]
+        ));
+
+        let c23 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "upgrade",
+            "--file",
+            "/tmp/b.tplpkg",
+            "--accept-conflict",
+            "workspace.toml",
+            "--accept-new-path",
+            "deploy/Caddyfile",
+            "--answer",
+            "db=mysql",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c23.command,
+            Commands::Template {
+                action: TemplateSub::Upgrade {
+                    ref accept_conflicts,
+                    ref accept_new_paths,
+                    ref answers,
+                    ..
+                }
+            } if accept_conflicts == &vec!["workspace.toml".to_string()]
+                && accept_new_paths == &vec!["deploy/Caddyfile".to_string()]
+                && answers == &vec!["db=mysql".to_string()]
         ));
     }
 }

@@ -32,6 +32,7 @@ import {
   type SecretKeyStatusDto,
   type TemplatePreviewDto,
   type TemplateUpgradeDto,
+  type TemplateWizardFieldDto,
   type UpdateCheckDto,
   type UpdateInstallDto,
 } from "../services/bridge";
@@ -76,6 +77,23 @@ function formatCountdownMs(remainingMs: number, expiredLabel: string): string {
   return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
 }
 
+function buildInitialWizardAnswers(fields?: TemplateWizardFieldDto[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!Array.isArray(fields)) return out;
+  for (const field of fields) {
+    if (field.default_value != null) {
+      out[field.key] = field.default_value;
+    } else if (Array.isArray(field.options) && field.options.length > 0) {
+      out[field.key] = field.options[0];
+    } else if (field.field_type === "boolean") {
+      out[field.key] = "false";
+    } else {
+      out[field.key] = "";
+    }
+  }
+  return out;
+}
+
 export default function WorkspaceSafetyTab({
   projectDir,
   refreshToken,
@@ -110,6 +128,8 @@ export default function WorkspaceSafetyTab({
   const [packId, setPackId] = useState("my-starter");
   const [packName, setPackName] = useState("我的标准模板");
   const [packVersion, setPackVersion] = useState("1.0.0");
+  const [packCleanSkeleton, setPackCleanSkeleton] = useState(true);
+  const [packExtraManagedPaths, setPackExtraManagedPaths] = useState("");
   const [templateFile, setTemplateFile] = useState(() =>
     joinOsPath(defaultBaseDir(profileInfo), "my-starter.tplpkg")
   );
@@ -118,7 +138,10 @@ export default function WorkspaceSafetyTab({
   );
   const [importProjName, setImportProjName] = useState("模板新建项目");
   const [tplPreview, setTplPreview] = useState<TemplatePreviewDto | null>(null);
+  const [wizardAnswers, setWizardAnswers] = useState<Record<string, string>>({});
   const [tplUpgrade, setTplUpgrade] = useState<TemplateUpgradeDto | null>(null);
+  const [selectedAcceptConflicts, setSelectedAcceptConflicts] = useState<string[]>([]);
+  const [selectedAcceptNewManaged, setSelectedAcceptNewManaged] = useState<string[]>([]);
   const [tplFeedback, setTplFeedback] = useState<string | null>(null);
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckDto | null>(null);
   const [updateInstall, setUpdateInstall] = useState<UpdateInstallDto | null>(null);
@@ -219,6 +242,8 @@ export default function WorkspaceSafetyTab({
     setCpFeedback(null);
     setSecretFeedback(null);
     setTplUpgrade(null);
+    setSelectedAcceptConflicts([]);
+    setSelectedAcceptNewManaged([]);
   }, [projectDir]);
 
   useEffect(() => {
@@ -404,6 +429,10 @@ export default function WorkspaceSafetyTab({
   };
 
   const handlePackTemplate = async () => {
+    const extraManaged = packExtraManagedPaths
+      .split(/[,\n]/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
     const res = await dispatch(projectDir, {
       command: "template_pack",
       params: {
@@ -412,10 +441,14 @@ export default function WorkspaceSafetyTab({
         name: packName.trim(),
         version: packVersion.trim(),
         description: "由当前项目打包的可升级 .tplpkg 模板",
+        clean_skeleton: packCleanSkeleton,
+        extra_managed_paths: extraManaged,
       },
     });
     if (res.ok) {
       setTemplateFile(packOutput.trim());
+      setTplPreview(null);
+      setWizardAnswers({});
       setTplFeedback(`已脱敏校验并生成模板包：${packOutput.trim()}`);
     } else {
       setTplFeedback(`打包拦截：${res.error?.message ?? ""}`);
@@ -428,9 +461,13 @@ export default function WorkspaceSafetyTab({
       params: { template_path: templateFile.trim() },
     });
     if (res.ok && res.data) {
-      setTplPreview(res.data as TemplatePreviewDto);
+      const preview = res.data as TemplatePreviewDto;
+      setTplPreview(preview);
+      setWizardAnswers(buildInitialWizardAnswers(preview.wizard_fields));
       setTplFeedback(null);
     } else {
+      setTplPreview(null);
+      setWizardAnswers({});
       setTplFeedback(`预检失败：${res.error?.message ?? ""}`);
     }
   };
@@ -439,7 +476,7 @@ export default function WorkspaceSafetyTab({
     tplPath: string,
     dest: string,
     projName: string,
-    opts: { overwrite: boolean; allowUnsigned: boolean }
+    opts: { overwrite: boolean; allowUnsigned: boolean; answers: Record<string, string> }
   ) => {
     const res = await dispatch(null, {
       command: "template_import",
@@ -449,6 +486,7 @@ export default function WorkspaceSafetyTab({
         project_name: projName,
         overwrite: opts.overwrite,
         allow_unsigned: opts.allowUnsigned,
+        wizard_answers: opts.answers,
       },
     });
     if (res.ok) {
@@ -473,6 +511,7 @@ export default function WorkspaceSafetyTab({
           await executeTemplateImportAttempt(tplPath, dest, projName, {
             overwrite: opts.overwrite,
             allowUnsigned: true,
+            answers: opts.answers,
           });
         },
       });
@@ -490,6 +529,7 @@ export default function WorkspaceSafetyTab({
           await executeTemplateImportAttempt(tplPath, dest, projName, {
             overwrite: true,
             allowUnsigned: opts.allowUnsigned,
+            answers: opts.answers,
           });
         },
       });
@@ -502,6 +542,20 @@ export default function WorkspaceSafetyTab({
     const tplPath = templateFile.trim();
     const dest = importDestDir.trim();
     const projName = importProjName.trim();
+    if (tplPreview?.recipe_valid === false) {
+      setTplFeedback("模板环境配置语法校验失败（recipe_valid = false），禁止导入。");
+      return;
+    }
+    const missingRequired = (tplPreview?.wizard_fields ?? []).filter(
+      (f) => f.required && !(wizardAnswers[f.key] ?? "").trim()
+    );
+    if (missingRequired.length > 0) {
+      setTplFeedback(
+        `请先填写必填模板向导参数：${missingRequired.map((f) => f.title || f.key).join("、")}`
+      );
+      return;
+    }
+    const answersSnapshot = { ...wizardAnswers };
     if (tplPreview?.signature_trust_level === "unsigned") {
       setPendingL3({
         title: "警告：模板包缺少数字签名，是否继续导入？",
@@ -514,6 +568,7 @@ export default function WorkspaceSafetyTab({
           await executeTemplateImportAttempt(tplPath, dest, projName, {
             overwrite: false,
             allowUnsigned: true,
+            answers: answersSnapshot,
           });
         },
       });
@@ -528,32 +583,57 @@ export default function WorkspaceSafetyTab({
         await executeTemplateImportAttempt(tplPath, dest, projName, {
           overwrite: false,
           allowUnsigned: false,
+          answers: answersSnapshot,
         });
       },
     });
   };
 
-  const handleUpgradeTemplate = () => {
+  const requestTemplateUpgrade = (acceptConflicts: string[], acceptNewManaged: string[]) => {
     const tplPath = templateFile.trim();
+    const answersSnapshot = { ...wizardAnswers };
+    const isFollowUpReview = acceptConflicts.length > 0 || acceptNewManaged.length > 0;
     setPendingL3({
-      title: "确认活体模板平滑升级",
-      description:
-        "升级将自动生成升级前时光机快照，仅更新模板 managed_paths 骨架文件，严格保留您的业务源码。",
+      title: isFollowUpReview ? "确认应用已审核的模板冲突与新增受控路径" : "确认活体模板平滑升级",
+      description: isFollowUpReview
+        ? `本次将按您勾选的 ${acceptConflicts.length} 项冲突覆盖和 ${acceptNewManaged.length} 项新增受控路径重新执行升级，并自动生成保护快照；未勾选项仍保持安全保留。`
+        : "升级将自动生成升级前时光机快照，仅更新模板 managed_paths 骨架文件，严格保留您的业务源码；如遇本地改动冲突或新增受控路径将暂停等待您逐项审核。",
       targetSummary: `${projectDir} <= ${tplPath}`,
+      danger: isFollowUpReview,
       onConfirm: async () => {
         const res = await dispatch(projectDir, {
           command: "template_upgrade",
-          params: { template_path: tplPath },
+          params: {
+            template_path: tplPath,
+            accept_conflicts: acceptConflicts,
+            accept_new_managed_paths: acceptNewManaged,
+            wizard_answers: answersSnapshot,
+          },
         });
         if (res.ok && res.data) {
-          setTplUpgrade(res.data as TemplateUpgradeDto);
-          setTplFeedback("平滑升级完成：已更新模板受控骨架并保留全部用户业务代码。");
+          const rep = res.data as TemplateUpgradeDto;
+          setTplUpgrade(rep);
+          setSelectedAcceptConflicts([]);
+          setSelectedAcceptNewManaged([]);
+          const fullyApplied =
+            rep.fully_applied !== false &&
+            (rep.conflicted_files?.length ?? 0) === 0 &&
+            (rep.pending_managed_paths?.length ?? 0) === 0;
+          setTplFeedback(
+            fullyApplied
+              ? "平滑升级完成：已更新模板受控骨架并保留全部用户业务代码。"
+              : "升级暂挂待审核：检测到本地受控文件冲突或新增受控路径，当前项目模板锁仍保留原版本，请在下方勾选确认后继续应用。"
+          );
           await loadSafetyData();
         } else {
           setTplFeedback(`升级失败：${res.error?.message ?? ""}`);
         }
       },
     });
+  };
+
+  const handleUpgradeTemplate = () => {
+    requestTemplateUpgrade([], []);
   };
 
   const handleLoadCloudTemplates = async () => {
@@ -1092,6 +1172,23 @@ export default function WorkspaceSafetyTab({
               placeholder="模板显示名称"
               className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5"
             />
+            <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] text-slate-700">
+              <input
+                type="checkbox"
+                data-testid="template-pack-clean-skeleton"
+                checked={packCleanSkeleton}
+                onChange={(e) => setPackCleanSkeleton(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+              />
+              <span>纯净骨架导出（自动过滤个人任务卡片/问题记录并参数化项目名）</span>
+            </label>
+            <input
+              data-testid="template-pack-extra-managed"
+              value={packExtraManagedPaths}
+              onChange={(e) => setPackExtraManagedPaths(e.target.value)}
+              placeholder="额外模板受控路径（选填，逗号分隔，如 deploy/nginx.conf, scripts/check.sh）"
+              className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-[11px]"
+            />
             <div className="flex gap-2">
               <input
                 value={packOutput}
@@ -1116,6 +1213,7 @@ export default function WorkspaceSafetyTab({
                 onChange={(e) => {
                   setTemplateFile(e.target.value);
                   setTplPreview(null);
+                  setWizardAnswers({});
                 }}
                 placeholder="输入 .tplpkg 文件路径"
                 className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
@@ -1149,7 +1247,11 @@ export default function WorkspaceSafetyTab({
             </div>
             <button
               onClick={() => void handleImportTemplate()}
-              className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
+              disabled={
+                tplPreview !== null &&
+                (!tplPreview.safe_to_import || tplPreview.recipe_valid === false)
+              }
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <PackagePlus className="h-3.5 w-3.5" /> 从 .tplpkg 新建独立项目（需人工确认）
             </button>
@@ -1162,71 +1264,334 @@ export default function WorkspaceSafetyTab({
 
         {tplPreview && (() => {
           const trust = signatureTrustBadge(tplPreview.signature_trust_level);
+          const wizardFields = Array.isArray(tplPreview.wizard_fields)
+            ? tplPreview.wizard_fields
+            : [];
+          const recipeInvalid = tplPreview.recipe_valid === false;
           return (
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
+            <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
               <div className="flex flex-wrap items-center gap-2 font-semibold">
-                <ShieldAlert className="h-4 w-4 text-emerald-600" />
+                <ShieldAlert
+                  className={`h-4 w-4 ${
+                    recipeInvalid || !tplPreview.safe_to_import
+                      ? "text-rose-600"
+                      : "text-emerald-600"
+                  }`}
+                />
                 <span>
                   预检：{tplPreview.manifest.name} v{tplPreview.manifest.version} · 共{" "}
                   {tplPreview.file_count} 文件 ·{" "}
-                  {tplPreview.safe_to_import ? "安全校验通过" : "发现高危拦截项"}
+                  {tplPreview.safe_to_import && !recipeInvalid
+                    ? "安全校验通过"
+                    : "发现高危拦截项"}
                 </span>
                 <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${trust.className}`}>
                   {trust.label}
                 </span>
+                {recipeInvalid && (
+                  <span
+                    data-testid="template-recipe-invalid-badge"
+                    className="rounded border border-rose-300 bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800"
+                  >
+                    配置语法校验失败
+                  </span>
+                )}
               </div>
+
+              {recipeInvalid && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-rose-800">
+                  模板内的环境配置（如 workspace.toml、run.json 或 wizard.schema.json）未通过语法校验，已禁止导入。请联系模板作者修复后再试。
+                </div>
+              )}
+
               {tplPreview.safety_warnings.length > 0 && (
-                <ul className="mt-1.5 list-disc pl-5 text-amber-800">
+                <ul className="list-disc pl-5 text-amber-800">
                   {tplPreview.safety_warnings.map((w, i) => (
                     <li key={i}>{w}</li>
                   ))}
                 </ul>
               )}
+
+              {wizardFields.length > 0 && (
+                <div
+                  data-testid="template-wizard-fields"
+                  className="space-y-2 rounded-lg border border-slate-200 bg-white p-3"
+                >
+                  <div className="font-semibold text-slate-800">
+                    模板向导参数配置（导入时自动渲染替换）
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {wizardFields.map((field) => {
+                      const val = wizardAnswers[field.key] ?? "";
+                      const hasOptions = Array.isArray(field.options) && field.options.length > 0;
+                      const isBool = field.field_type === "boolean";
+                      return (
+                        <div key={field.key} className="space-y-1">
+                          <label className="block text-[11px] font-medium text-slate-700">
+                            {field.title || field.key}
+                            {field.required && <span className="ml-0.5 text-rose-600">*</span>}
+                            <span className="ml-1 font-mono text-[10px] text-slate-400">
+                              ({field.key})
+                            </span>
+                          </label>
+                          {hasOptions ? (
+                            <select
+                              value={val}
+                              onChange={(e) =>
+                                setWizardAnswers((prev) => ({
+                                  ...prev,
+                                  [field.key]: e.target.value,
+                                }))
+                              }
+                              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                            >
+                              {!field.required && <option value="">（留空）</option>}
+                              {field.options.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                          ) : isBool ? (
+                            <select
+                              value={val || "false"}
+                              onChange={(e) =>
+                                setWizardAnswers((prev) => ({
+                                  ...prev,
+                                  [field.key]: e.target.value,
+                                }))
+                              }
+                              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                            >
+                              <option value="true">true</option>
+                              <option value="false">false</option>
+                            </select>
+                          ) : (
+                            <input
+                              type={
+                                field.field_type === "number" || field.field_type === "integer"
+                                  ? "number"
+                                  : "text"
+                              }
+                              value={val}
+                              onChange={(e) =>
+                                setWizardAnswers((prev) => ({
+                                  ...prev,
+                                  [field.key]: e.target.value,
+                                }))
+                              }
+                              placeholder={field.default_value ?? field.key}
+                              className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-xs"
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           );
         })()}
 
-        {tplUpgrade && (
-          <div className="space-y-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-950">
-            <div>
-              已从 v{tplUpgrade.from_version} 升级到 v{tplUpgrade.to_version} · 保护快照{" "}
-              <code>{tplUpgrade.safety_checkpoint_id}</code>
-            </div>
-            <div>
-              更新受控文件 ({tplUpgrade.updated_files.length}):{" "}
-              {tplUpgrade.updated_files.join(", ") || "无"}
-            </div>
-            <div>
-              完整保留业务文件 ({tplUpgrade.preserved_user_files.length}):{" "}
-              {tplUpgrade.preserved_user_files.slice(0, 8).join(", ")}
-            </div>
-            {tplUpgrade.conflict_warnings.length > 0 && (
-              <div className="space-y-1.5 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-amber-950">
-                <div className="font-semibold text-amber-900">
-                  升级差异与人工留意提醒 ({tplUpgrade.conflict_warnings.length})
+        {tplUpgrade && (() => {
+          const conflictedFiles = Array.isArray(tplUpgrade.conflicted_files)
+            ? tplUpgrade.conflicted_files
+            : [];
+          const pendingManagedPaths = Array.isArray(tplUpgrade.pending_managed_paths)
+            ? tplUpgrade.pending_managed_paths
+            : [];
+          const fullyApplied =
+            tplUpgrade.fully_applied !== false &&
+            conflictedFiles.length === 0 &&
+            pendingManagedPaths.length === 0;
+          const hasReviewItems = conflictedFiles.length > 0 || pendingManagedPaths.length > 0;
+          const totalSelected =
+            selectedAcceptConflicts.length + selectedAcceptNewManaged.length;
+          const allSelected =
+            hasReviewItems &&
+            selectedAcceptConflicts.length === conflictedFiles.length &&
+            selectedAcceptNewManaged.length === pendingManagedPaths.length;
+
+          return (
+            <div
+              data-testid="template-upgrade-result"
+              className={`space-y-2.5 rounded-xl border p-3.5 text-xs ${
+                fullyApplied
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-950"
+                  : "border-amber-300 bg-amber-50/80 text-amber-950"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                <span>
+                  {fullyApplied
+                    ? `已完成升级：v${tplUpgrade.from_version} -> v${tplUpgrade.to_version}`
+                    : `升级待人工审核：当前仍锁定 v${tplUpgrade.from_version}（目标 v${tplUpgrade.to_version} 尚未完全应用）`}
+                </span>
+                <span className="font-mono text-[11px] font-normal">
+                  保护快照 <code>{tplUpgrade.safety_checkpoint_id}</code>
+                </span>
+              </div>
+              <div>
+                本次已更新受控文件 ({tplUpgrade.updated_files.length}):{" "}
+                {tplUpgrade.updated_files.join(", ") || "无"}
+              </div>
+              <div>
+                完整保留业务文件 ({tplUpgrade.preserved_user_files.length}):{" "}
+                {tplUpgrade.preserved_user_files.slice(0, 8).join(", ") || "无"}
+              </div>
+
+              {conflictedFiles.length > 0 && (
+                <div
+                  data-testid="template-upgrade-conflicts"
+                  className="space-y-2 rounded-lg border border-amber-300 bg-white p-3 text-slate-800"
+                >
+                  <div className="font-semibold text-amber-900">
+                    本地改动冲突文件审核 ({conflictedFiles.length}) — 已安全保留您的原文件，新模板版本另存为 .template-new
+                  </div>
+                  <div className="space-y-2">
+                    {conflictedFiles.map((item) => {
+                      const checked = selectedAcceptConflicts.includes(item.path);
+                      return (
+                        <div
+                          key={item.path}
+                          className="space-y-1.5 rounded-lg border border-amber-200 bg-amber-50/40 p-2.5"
+                        >
+                          <label className="flex cursor-pointer items-start gap-2 text-[11px]">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                const on = e.target.checked;
+                                setSelectedAcceptConflicts((prev) =>
+                                  on
+                                    ? Array.from(new Set([...prev, item.path]))
+                                    : prev.filter((p) => p !== item.path)
+                                );
+                              }}
+                              className="mt-0.5 rounded border-amber-400 text-amber-600 focus:ring-amber-500"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="font-mono font-semibold text-slate-900">
+                                {item.path}
+                              </div>
+                              <div className="font-mono text-[10px] text-slate-600">
+                                新模板文件：{item.new_file_path}（勾选表示同意用新模板覆盖本地版本）
+                              </div>
+                            </div>
+                          </label>
+                          {item.diff_preview && (
+                            <pre className="max-h-36 overflow-auto rounded bg-slate-900 p-2 font-mono text-[10px] whitespace-pre-wrap text-slate-100">
+                              {item.diff_preview}
+                            </pre>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
-                <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
-                  {tplUpgrade.conflict_warnings.map((warn, idx) => (
-                    <li key={idx}>{warn}</li>
-                  ))}
-                </ul>
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] font-medium text-amber-900">
-                  <span>
-                    如需回退，点击上方「恢复（需人工确认）」即可一键回到升级前状态（保护快照{" "}
-                    <code>{tplUpgrade.safety_checkpoint_id}</code>）。
-                  </span>
+              )}
+
+              {pendingManagedPaths.length > 0 && (
+                <div
+                  data-testid="template-upgrade-pending-paths"
+                  className="space-y-2 rounded-lg border border-amber-300 bg-white p-3 text-slate-800"
+                >
+                  <div className="font-semibold text-amber-900">
+                    新版本模板新增受控路径确认 ({pendingManagedPaths.length}) — 默认不自动写入，需逐项授权接管
+                  </div>
+                  <div className="space-y-1.5">
+                    {pendingManagedPaths.map((path) => {
+                      const checked = selectedAcceptNewManaged.includes(path);
+                      return (
+                        <label
+                          key={path}
+                          className="flex cursor-pointer items-center gap-2 rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px]"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const on = e.target.checked;
+                              setSelectedAcceptNewManaged((prev) =>
+                                on
+                                  ? Array.from(new Set([...prev, path]))
+                                  : prev.filter((p) => p !== path)
+                              );
+                            }}
+                            className="rounded border-amber-400 text-amber-600 focus:ring-amber-500"
+                          />
+                          <span>{path}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {hasReviewItems && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() => handleRestoreCheckpoint(tplUpgrade.safety_checkpoint_id)}
-                    className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-700"
+                    onClick={() => {
+                      if (allSelected) {
+                        setSelectedAcceptConflicts([]);
+                        setSelectedAcceptNewManaged([]);
+                      } else {
+                        setSelectedAcceptConflicts(conflictedFiles.map((c) => c.path));
+                        setSelectedAcceptNewManaged([...pendingManagedPaths]);
+                      }
+                    }}
+                    className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100"
                   >
-                    <RotateCcw className="h-3 w-3" /> 立即还原升级前快照
+                    {allSelected ? "取消全选" : "全选以上待审核项"}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="template-upgrade-apply-resolutions-btn"
+                    disabled={totalSelected === 0}
+                    onClick={() =>
+                      requestTemplateUpgrade(selectedAcceptConflicts, selectedAcceptNewManaged)
+                    }
+                    className="rounded-md bg-slate-900 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    按已勾选 {totalSelected} 项继续完成升级（需人工确认）
                   </button>
                 </div>
-              </div>
-            )}
-          </div>
-        )}
+              )}
+
+              {(tplUpgrade.conflict_warnings.length > 0 || !fullyApplied) && (
+                <div className="space-y-1.5 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-amber-950">
+                  {tplUpgrade.conflict_warnings.length > 0 && (
+                    <>
+                      <div className="font-semibold text-amber-900">
+                        升级差异与人工留意提醒 ({tplUpgrade.conflict_warnings.length})
+                      </div>
+                      <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
+                        {tplUpgrade.conflict_warnings.map((warn, idx) => (
+                          <li key={idx}>{warn}</li>
+                        ))}
+                      </ul>
+                    </>
+                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] font-medium text-amber-900">
+                    <span>
+                      如需回退，点击右侧按钮或上方「恢复（需人工确认）」即可一键回到升级前状态（保护快照{" "}
+                      <code>{tplUpgrade.safety_checkpoint_id}</code>）。
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRestoreCheckpoint(tplUpgrade.safety_checkpoint_id)}
+                      className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-700"
+                    >
+                      <RotateCcw className="h-3 w-3" /> 立即还原升级前快照
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </section>
 
       {/* Track-A Desktop Auto-Updater */}
