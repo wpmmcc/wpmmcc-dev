@@ -22,8 +22,18 @@ use crate::e2ee::{
 };
 use crate::identity::{DeviceIdentity, derive_node_id, verify_ed25519};
 
-const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_TRANSPORT_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DIRECT_LINE_BYTES: usize = 2048;
+
+pub fn max_transport_bundle_bytes_from_env() -> u64 {
+    if let Ok(raw) = std::env::var("WPMMCC_P2P_MAX_BUNDLE_BYTES")
+        && let Ok(v) = raw.trim().parse::<u64>()
+        && v > 0
+    {
+        return v;
+    }
+    DEFAULT_MAX_TRANSPORT_BUNDLE_BYTES
+}
 pub const DIRECT_PULL_MAX_SKEW_SECS: i64 = 60;
 pub const DIRECT_PULL_REPLAY_TTL_SECS: i64 = 120;
 pub const MAX_DIRECT_PULL_NONCES: usize = 4096;
@@ -128,11 +138,15 @@ impl DirectPeerServer {
                     if stream.read_exact(&mut len_buf).await.is_err() {
                         return;
                     }
-                    let len = u32::from_be_bytes(len_buf) as usize;
-                    if len == 0 || len > MAX_FRAME_BYTES {
+                    let len = u32::from_be_bytes(len_buf) as u64;
+                    let limit = max_transport_bundle_bytes_from_env();
+                    if len == 0 || len > limit {
                         return;
                     }
-                    let mut body = vec![0u8; len];
+                    let Ok(alloc_len) = usize::try_from(len) else {
+                        return;
+                    };
+                    let mut body = vec![0u8; alloc_len];
                     if stream.read_exact(&mut body).await.is_err() {
                         return;
                     }
@@ -523,6 +537,22 @@ impl DirectSyncListener {
         key_resolver: Option<ProjectKeyResolver>,
         member_verifier: Option<DirectPullMemberVerifier>,
     ) -> Result<Self, P2pError> {
+        Self::bind_with_limits(
+            listen_addr,
+            key_resolver,
+            member_verifier,
+            max_transport_bundle_bytes_from_env(),
+        )
+        .await
+    }
+
+    pub async fn bind_with_limits(
+        listen_addr: &str,
+        key_resolver: Option<ProjectKeyResolver>,
+        member_verifier: Option<DirectPullMemberVerifier>,
+        max_bundle_bytes: u64,
+    ) -> Result<Self, P2pError> {
+        let max_bundle_bytes = max_bundle_bytes.max(1);
         let listener = TcpListener::bind(listen_addr)
             .await
             .map_err(|e| P2pError::Transport(format!("绑定 P2P 同步直连端口失败: {e}")))?;
@@ -546,8 +576,15 @@ impl DirectSyncListener {
                 let verifier = member_verifier.clone();
                 let replay = replay_cache.clone();
                 tokio::spawn(async move {
-                    let _ =
-                        handle_direct_sync_conn(stream, store, resolver, verifier, replay).await;
+                    let _ = handle_direct_sync_conn(
+                        stream,
+                        store,
+                        resolver,
+                        verifier,
+                        replay,
+                        max_bundle_bytes,
+                    )
+                    .await;
                 });
             }
         });
@@ -643,6 +680,7 @@ async fn handle_direct_sync_conn(
     key_resolver: Option<ProjectKeyResolver>,
     member_verifier: Option<DirectPullMemberVerifier>,
     replay_cache: Arc<Mutex<NonceReplayCache>>,
+    max_bundle_bytes: u64,
 ) -> Result<(), P2pError> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -658,13 +696,21 @@ async fn handle_direct_sync_conn(
         ["PUSH", shared_project_id, transfer_id, files_packed_s, len_s] => {
             let files_packed = files_packed_s.parse::<u32>().unwrap_or(0);
             let len = len_s
-                .parse::<usize>()
+                .parse::<u64>()
                 .map_err(|_| P2pError::Transport("无效的 PUSH 长度".to_string()))?;
-            if len == 0 || len > MAX_FRAME_BYTES {
+            if len == 0 {
                 write_direct_err(reader.get_mut(), b"ERR INVALID_LEN\n").await;
                 return Ok(());
             }
-            let mut body = vec![0u8; len];
+            if len > max_bundle_bytes {
+                write_direct_err(reader.get_mut(), b"ERR BUNDLE_TOO_LARGE\n").await;
+                return Ok(());
+            }
+            let Ok(alloc_len) = usize::try_from(len) else {
+                write_direct_err(reader.get_mut(), b"ERR BUNDLE_TOO_LARGE\n").await;
+                return Ok(());
+            };
+            let mut body = vec![0u8; alloc_len];
             tokio::time::timeout(Duration::from_secs(15), reader.read_exact(&mut body))
                 .await
                 .map_err(|_| P2pError::Transport("直连读取同步包超时".to_string()))?
@@ -841,6 +887,33 @@ pub async fn direct_push_bundle(
     files_packed: u32,
     wire_bytes: &[u8],
 ) -> Result<String, P2pError> {
+    direct_push_bundle_with_limit(
+        addr,
+        shared_project_id,
+        transfer_id,
+        files_packed,
+        wire_bytes,
+        max_transport_bundle_bytes_from_env(),
+    )
+    .await
+}
+
+/// Push an encrypted `WPME2EE1` wire bundle directly with explicit `max_bundle_bytes` bound.
+pub async fn direct_push_bundle_with_limit(
+    addr: &str,
+    shared_project_id: &str,
+    transfer_id: &str,
+    files_packed: u32,
+    wire_bytes: &[u8],
+    max_bundle_bytes: u64,
+) -> Result<String, P2pError> {
+    if (wire_bytes.len() as u64) > max_bundle_bytes {
+        return Err(P2pError::SyncBundle(format!(
+            "SYNC_BUNDLE_TOO_LARGE: 直连推送包体积 {} bytes 超出上限 {} bytes",
+            wire_bytes.len(),
+            max_bundle_bytes
+        )));
+    }
     let stream = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(addr))
         .await
         .map_err(|_| P2pError::Transport(format!("直连节点 {addr} 超时")))?
@@ -891,7 +964,7 @@ pub async fn direct_pull_bundle(
     transfer_id: &str,
 ) -> Result<Vec<u8>, P2pError> {
     let req = format!("PULL {shared_project_id} {transfer_id}\n");
-    send_direct_pull_line(addr, &req).await
+    send_direct_pull_line(addr, &req, max_transport_bundle_bytes_from_env()).await
 }
 
 /// Pull an encrypted `WPME2EE1` wire bundle directly from a peer's `DirectSyncListener` over TCP
@@ -902,6 +975,26 @@ pub async fn direct_pull_bundle_v2(
     transfer_id: &str,
     identity: &DeviceIdentity,
     key_epoch: u64,
+) -> Result<Vec<u8>, P2pError> {
+    direct_pull_bundle_v2_with_limit(
+        addr,
+        shared_project_id,
+        transfer_id,
+        identity,
+        key_epoch,
+        max_transport_bundle_bytes_from_env(),
+    )
+    .await
+}
+
+/// Pull an encrypted `WPME2EE1` wire bundle directly (`PULL_V2`) with explicit `max_bundle_bytes` bound.
+pub async fn direct_pull_bundle_v2_with_limit(
+    addr: &str,
+    shared_project_id: &str,
+    transfer_id: &str,
+    identity: &DeviceIdentity,
+    key_epoch: u64,
+    max_bundle_bytes: u64,
 ) -> Result<Vec<u8>, P2pError> {
     let ts_unix = Utc::now().timestamp();
     let nonce = Uuid::new_v4().simple().to_string();
@@ -918,10 +1011,14 @@ pub async fn direct_pull_bundle_v2(
         "PULL_V2 {shared_project_id} {transfer_id} {} {key_epoch} {ts_unix} {nonce} {sig_b64}\n",
         identity.node_id
     );
-    send_direct_pull_line(addr, &req).await
+    send_direct_pull_line(addr, &req, max_bundle_bytes).await
 }
 
-async fn send_direct_pull_line(addr: &str, req: &str) -> Result<Vec<u8>, P2pError> {
+async fn send_direct_pull_line(
+    addr: &str,
+    req: &str,
+    max_bundle_bytes: u64,
+) -> Result<Vec<u8>, P2pError> {
     let stream = tokio::time::timeout(Duration::from_millis(1500), TcpStream::connect(addr))
         .await
         .map_err(|_| P2pError::Transport(format!("直连节点 {addr} 超时")))?
@@ -944,12 +1041,22 @@ async fn send_direct_pull_line(addr: &str, req: &str) -> Result<Vec<u8>, P2pErro
         )));
     };
     let len = len_s
-        .parse::<usize>()
+        .parse::<u64>()
         .map_err(|_| P2pError::Transport(format!("直连拉取返回无效长度: {len_s}")))?;
-    if len == 0 || len > MAX_FRAME_BYTES {
+    if len == 0 {
         return Err(P2pError::Transport(format!("直连同步包大小非法: {len}")));
     }
-    let mut body = vec![0u8; len];
+    if len > max_bundle_bytes {
+        return Err(P2pError::SyncBundle(format!(
+            "SYNC_BUNDLE_TOO_LARGE: 直连拉取包体积 {len} bytes 超出上限 {max_bundle_bytes} bytes"
+        )));
+    }
+    let Ok(alloc_len) = usize::try_from(len) else {
+        return Err(P2pError::SyncBundle(format!(
+            "SYNC_BUNDLE_TOO_LARGE: 直连拉取包体积 {len} bytes 超出平台内存寻址限制"
+        )));
+    };
+    let mut body = vec![0u8; alloc_len];
     tokio::time::timeout(Duration::from_secs(15), reader.read_exact(&mut body))
         .await
         .map_err(|_| P2pError::Transport(format!("直连读取同步包体超时 ({addr})")))?

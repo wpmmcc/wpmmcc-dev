@@ -5,7 +5,7 @@ use std::time::Duration as StdDuration;
 
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::{Path as AxumPath, Query, State},
     http::HeaderMap,
     response::IntoResponse,
 };
@@ -13,12 +13,13 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::{Duration, Utc};
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
     CloudError, CloudState,
+    admin::{self, AdminRole},
     db::{
         MAX_ACTIVE_DEVICES_PER_USER, MAX_MEMBERS_PER_SHARED_PROJECT, MAX_PUBLISHED_TEMPLATES,
         MAX_RELAY_BPS, MAX_SHARED_PROJECTS_PER_USER, count_user_published_templates,
@@ -400,8 +401,11 @@ pub async fn request_email_verify(
     let html = format!(
         "<p>Verify your wpmmcc-dev account email.</p><p>Verification token: <code>{verify_token}</code></p><p>Expires at: {exp_str}</p>"
     );
-    dispatch_transactional_email(
+    let idem_key = format!("email_verify:{verify_token}");
+    dispatch_transactional_email_outbox(
         &state,
+        Some(&authed.user_id),
+        &idem_key,
         &authed.email,
         "Verify your wpmmcc-dev email",
         &html,
@@ -535,8 +539,11 @@ pub async fn password_reset_request(
     let html = format!(
         "<p>A password reset was requested for your wpmmcc-dev account.</p><p>Reset token: <code>{reset_token}</code></p><p>Expires at: {exp_str}</p>"
     );
-    dispatch_transactional_email(
+    let idem_key = format!("password_reset:{reset_token}");
+    dispatch_transactional_email_outbox(
         &state,
+        Some(&user_id),
+        &idem_key,
         &email,
         "Reset your wpmmcc-dev password",
         &html,
@@ -564,55 +571,626 @@ pub async fn password_reset_request(
     })))
 }
 
-async fn dispatch_transactional_email(
+#[derive(Debug, Clone)]
+pub struct EmailOutboxRecord {
+    pub id: String,
+    pub idempotency_key: String,
+    pub user_id: Option<String>,
+    pub to_email: String,
+    pub from_email: String,
+    pub subject: String,
+    pub html_body: String,
+    pub category: String,
+    pub attempt_count: i32,
+    pub max_attempts: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmailOutboxAdminItem {
+    pub id: String,
+    pub idempotency_key: String,
+    pub user_id: Option<String>,
+    pub to_email: String,
+    pub from_email: String,
+    pub subject: String,
+    pub category: String,
+    pub status: String,
+    pub attempt_count: i32,
+    pub max_attempts: i32,
+    pub next_attempt_at: String,
+    pub last_error: String,
+    pub provider_message_id: Option<String>,
+    pub sent_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EmailOutboxDrainStats {
+    pub claimed: u64,
+    pub sent: u64,
+    pub retried: u64,
+    pub failed: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EmailOutboxStatusCounts {
+    pub pending: i64,
+    pub sent: i64,
+    pub failed: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminEmailOutboxQuery {
+    pub status: Option<String>,
+    pub limit: Option<i64>,
+}
+
+pub fn compute_email_backoff_secs(
+    attempt_count: i32,
+    base_secs: u64,
+    retry_after_secs: Option<u64>,
+) -> i64 {
+    let shift = attempt_count.saturating_sub(1).clamp(0, 10) as u32;
+    let exp = base_secs.saturating_mul(1u64 << shift);
+    let bounded = exp.max(retry_after_secs.unwrap_or(0)).min(3600);
+    bounded as i64
+}
+
+pub async fn enqueue_email_outbox(
     state: &CloudState,
+    user_id: Option<&str>,
+    idempotency_key: &str,
+    to_email: &str,
+    subject: &str,
+    html: &str,
+    category: &str,
+) -> Result<Option<EmailOutboxRecord>, CloudError> {
+    let clean_key = idempotency_key.trim();
+    if clean_key.is_empty() {
+        return Err(CloudError::BadRequest(
+            "email_outbox idempotency_key 不能为空".to_string(),
+        ));
+    }
+    let id = format!("eml_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now_str = Utc::now().to_rfc3339();
+    let max_attempts = state.email_max_attempts.max(1);
+
+    let inserted = if let Some(pg) = &state.pg_store {
+        pg.enqueue_email_outbox(
+            &id,
+            clean_key,
+            user_id,
+            to_email,
+            &state.mail_from,
+            subject,
+            html,
+            category,
+            max_attempts,
+            &now_str,
+        )
+        .await?
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        let rows = conn.execute(
+            "INSERT INTO email_outbox
+             (id, idempotency_key, user_id, to_email, from_email, subject, html_body, category,
+              status, attempt_count, max_attempts, next_attempt_at, last_error, provider_message_id, sent_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', 0, ?9, ?10, '', NULL, NULL, ?10, ?10)
+             ON CONFLICT (idempotency_key) DO NOTHING",
+            params![
+                id,
+                clean_key,
+                user_id,
+                to_email,
+                state.mail_from,
+                subject,
+                html,
+                category,
+                max_attempts,
+                now_str
+            ],
+        )?;
+        rows > 0
+    };
+
+    if inserted {
+        Ok(Some(EmailOutboxRecord {
+            id,
+            idempotency_key: clean_key.to_string(),
+            user_id: user_id.map(str::to_string),
+            to_email: to_email.to_string(),
+            from_email: state.mail_from.clone(),
+            subject: subject.to_string(),
+            html_body: html.to_string(),
+            category: category.to_string(),
+            attempt_count: 0,
+            max_attempts,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn dispatch_transactional_email_outbox(
+    state: &CloudState,
+    user_id: Option<&str>,
+    idempotency_key: &str,
     to_email: &str,
     subject: &str,
     html: &str,
     category: &str,
 ) -> Result<(), CloudError> {
-    let Some(ref api_base) = state.mail_api_url else {
+    if !state.has_mail_delivery() {
         return Ok(());
+    }
+    let Some(item) = enqueue_email_outbox(
+        state,
+        user_id,
+        idempotency_key,
+        to_email,
+        subject,
+        html,
+        category,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+
+    // Perform attempt #1 immediately so 200 responses still deliver synchronously when upstream is healthy,
+    // while keeping transient 429/5xx/network failures durably queued in `pending` for retry.
+    let _ = attempt_single_outbox_item(state, &item).await?;
+    Ok(())
+}
+
+enum DeliveryAttemptOutcome {
+    Sent {
+        provider_message_id: Option<String>,
+    },
+    Retryable {
+        error: String,
+        retry_after_secs: Option<u64>,
+    },
+    PermanentFailed {
+        error: String,
+    },
+}
+
+enum OutboxFinalState {
+    Sent,
+    Retried,
+    Failed,
+}
+
+async fn send_outbox_http(state: &CloudState, item: &EmailOutboxRecord) -> DeliveryAttemptOutcome {
+    let Some(ref api_base) = state.mail_api_url else {
+        return DeliveryAttemptOutcome::Retryable {
+            error: "WPMMCC_MAIL_API_URL 未配置".to_string(),
+            retry_after_secs: None,
+        };
     };
     let trimmed_base = api_base.trim().trim_end_matches('/');
     if trimmed_base.is_empty() {
-        return Ok(());
+        return DeliveryAttemptOutcome::Retryable {
+            error: "WPMMCC_MAIL_API_URL 为空".to_string(),
+            retry_after_secs: None,
+        };
     }
 
     let endpoint = format!("{trimmed_base}/emails");
-    let client = reqwest::Client::builder()
-        .timeout(StdDuration::from_secs(10))
-        .no_proxy()
-        .build()
-        .map_err(|e| CloudError::Internal(format!("构建事务邮件 HTTP 客户端失败: {e}")))?;
-
     let payload = serde_json::json!({
-        "from": state.mail_from,
-        "to": [to_email],
-        "subject": subject,
-        "html": html,
-        "tags": [{ "name": "category", "value": category }]
+        "from": item.from_email,
+        "to": [item.to_email],
+        "subject": item.subject,
+        "html": item.html_body,
+        "tags": [{ "name": "category", "value": item.category }]
     });
 
-    let mut req = client.post(&endpoint).json(&payload);
+    let mut req = state
+        .http_client
+        .post(&endpoint)
+        .header("Idempotency-Key", &item.idempotency_key)
+        .json(&payload);
     if let Some(ref key) = state.mail_api_key
         && !key.trim().is_empty()
     {
         req = req.bearer_auth(key.trim());
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| CloudError::Internal(format!("发送事务邮件请求失败: {e}")))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(CloudError::Internal(format!(
-            "事务邮件 API 返回 {status}: {body}"
-        )));
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let retry_after_secs = resp
+                .headers()
+                .get("Retry-After")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let body = resp.text().await.unwrap_or_default();
+            if status.is_success() {
+                let provider_message_id = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_string));
+                DeliveryAttemptOutcome::Sent {
+                    provider_message_id,
+                }
+            } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                || status.is_server_error()
+            {
+                DeliveryAttemptOutcome::Retryable {
+                    error: format!("事务邮件 API 返回 {status}: {body}"),
+                    retry_after_secs,
+                }
+            } else {
+                DeliveryAttemptOutcome::PermanentFailed {
+                    error: format!("事务邮件 API 永久拒绝 {status}: {body}"),
+                }
+            }
+        }
+        Err(err) => DeliveryAttemptOutcome::Retryable {
+            error: format!("发送事务邮件请求失败: {err}"),
+            retry_after_secs: None,
+        },
     }
-    Ok(())
+}
+
+async fn attempt_single_outbox_item(
+    state: &CloudState,
+    item: &EmailOutboxRecord,
+) -> Result<OutboxFinalState, CloudError> {
+    let outcome = send_outbox_http(state, item).await;
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let new_attempts = item.attempt_count + 1;
+
+    let (final_state, new_status, next_attempt_str, last_error, prov_id, sent_at) = match outcome {
+        DeliveryAttemptOutcome::Sent {
+            provider_message_id,
+        } => (
+            OutboxFinalState::Sent,
+            "sent",
+            now_str.clone(),
+            String::new(),
+            provider_message_id,
+            Some(now_str.clone()),
+        ),
+        DeliveryAttemptOutcome::Retryable {
+            error,
+            retry_after_secs,
+        } => {
+            if new_attempts >= item.max_attempts {
+                tracing::error!(
+                    outbox_id = %item.id,
+                    attempt_count = new_attempts,
+                    error = %error,
+                    "email_outbox.exhausted_retries"
+                );
+                (
+                    OutboxFinalState::Failed,
+                    "failed",
+                    now_str.clone(),
+                    error,
+                    None,
+                    None,
+                )
+            } else {
+                let backoff = compute_email_backoff_secs(
+                    new_attempts,
+                    state.email_retry_base_secs,
+                    retry_after_secs,
+                );
+                let next_at = (now + Duration::seconds(backoff)).to_rfc3339();
+                tracing::warn!(
+                    outbox_id = %item.id,
+                    attempt_count = new_attempts,
+                    backoff_secs = backoff,
+                    error = %error,
+                    "email_outbox.scheduled_retry"
+                );
+                (
+                    OutboxFinalState::Retried,
+                    "pending",
+                    next_at,
+                    error,
+                    None,
+                    None,
+                )
+            }
+        }
+        DeliveryAttemptOutcome::PermanentFailed { error } => {
+            tracing::error!(
+                outbox_id = %item.id,
+                attempt_count = new_attempts,
+                error = %error,
+                "email_outbox.permanent_failure"
+            );
+            (
+                OutboxFinalState::Failed,
+                "failed",
+                now_str.clone(),
+                error,
+                None,
+                None,
+            )
+        }
+    };
+
+    if let Some(pg) = &state.pg_store {
+        pg.finalize_email_outbox_attempt(
+            &item.id,
+            new_status,
+            new_attempts,
+            &next_attempt_str,
+            &last_error,
+            prov_id.as_deref(),
+            sent_at.as_deref(),
+            &now_str,
+        )
+        .await?;
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        conn.execute(
+            "UPDATE email_outbox
+             SET status = ?2,
+                 attempt_count = ?3,
+                 next_attempt_at = ?4,
+                 last_error = ?5,
+                 provider_message_id = COALESCE(?6, provider_message_id),
+                 sent_at = COALESCE(?7, sent_at),
+                 updated_at = ?8
+             WHERE id = ?1",
+            params![
+                item.id,
+                new_status,
+                new_attempts,
+                next_attempt_str,
+                last_error,
+                prov_id,
+                sent_at,
+                now_str
+            ],
+        )?;
+    }
+
+    match final_state {
+        OutboxFinalState::Sent => state.metrics.inc_email_outbox_sent(),
+        OutboxFinalState::Failed => state.metrics.inc_email_outbox_failed(),
+        OutboxFinalState::Retried => {}
+    }
+
+    Ok(final_state)
+}
+
+pub async fn process_email_outbox_once(
+    state: &CloudState,
+    limit: i64,
+) -> Result<EmailOutboxDrainStats, CloudError> {
+    if !state.has_mail_delivery() {
+        return Ok(EmailOutboxDrainStats::default());
+    }
+    let clamped_limit = limit.clamp(1, 200);
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let lease_until_str = (now + Duration::seconds(60)).to_rfc3339();
+
+    let claimed_items = if let Some(pg) = &state.pg_store {
+        pg.claim_due_email_outbox(clamped_limit).await?
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let items: Vec<EmailOutboxRecord> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, idempotency_key, user_id, to_email, from_email, subject, html_body,
+                        category, attempt_count, max_attempts
+                 FROM email_outbox
+                 WHERE status = 'pending' AND next_attempt_at <= ?1
+                 ORDER BY next_attempt_at ASC, created_at ASC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![now_str, clamped_limit], |r| {
+                Ok(EmailOutboxRecord {
+                    id: r.get(0)?,
+                    idempotency_key: r.get(1)?,
+                    user_id: r.get(2)?,
+                    to_email: r.get(3)?,
+                    from_email: r.get(4)?,
+                    subject: r.get(5)?,
+                    html_body: r.get(6)?,
+                    category: r.get(7)?,
+                    attempt_count: r.get(8)?,
+                    max_attempts: r.get(9)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for item in &items {
+            tx.execute(
+                "UPDATE email_outbox SET next_attempt_at = ?2, updated_at = ?3 WHERE id = ?1",
+                params![item.id, lease_until_str, now_str],
+            )?;
+        }
+        tx.commit()?;
+        items
+    };
+
+    let mut stats = EmailOutboxDrainStats {
+        claimed: claimed_items.len() as u64,
+        ..Default::default()
+    };
+
+    for item in &claimed_items {
+        match attempt_single_outbox_item(state, item).await? {
+            OutboxFinalState::Sent => stats.sent += 1,
+            OutboxFinalState::Retried => stats.retried += 1,
+            OutboxFinalState::Failed => stats.failed += 1,
+        }
+    }
+
+    Ok(stats)
+}
+
+pub fn spawn_email_outbox_worker(
+    state: CloudState,
+    poll_interval: StdDuration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if !state.has_mail_delivery() {
+            return;
+        }
+        let mut ticker = tokio::time::interval(poll_interval);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            if let Err(err) = process_email_outbox_once(&state, 50).await {
+                tracing::warn!(error = %err, "email_outbox.worker_tick_failed");
+            }
+        }
+    })
+}
+
+pub async fn compute_email_outbox_counts(
+    state: &CloudState,
+) -> Result<EmailOutboxStatusCounts, CloudError> {
+    if let Some(pg) = &state.pg_store {
+        return pg.email_outbox_status_counts().await;
+    }
+    let conn = state.db.conn.lock().expect("db lock");
+    let mut counts = EmailOutboxStatusCounts::default();
+    let mut stmt =
+        conn.prepare("SELECT status, COUNT(*) FROM email_outbox GROUP BY status")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    for row in rows {
+        let (st, cnt) = row?;
+        match st.as_str() {
+            "pending" => counts.pending = cnt,
+            "sent" => counts.sent = cnt,
+            "failed" => counts.failed = cnt,
+            _ => {}
+        }
+    }
+    Ok(counts)
+}
+
+pub async fn admin_list_email_outbox(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    Query(q): Query<AdminEmailOutboxQuery>,
+) -> Result<impl IntoResponse, CloudError> {
+    let _authed = admin::verify_admin_role(&state, &headers, &[AdminRole::SuperAdmin]).await?;
+    let status_filter = q
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(st) = status_filter
+        && !matches!(st, "pending" | "sent" | "failed")
+    {
+        return Err(CloudError::BadRequest(
+            "status 仅支持 pending / sent / failed".to_string(),
+        ));
+    }
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+
+    // Strictly omit `html_body` from admin inspection output so verification/reset tokens are never leaked.
+    let items = if let Some(pg) = &state.pg_store {
+        pg.admin_list_email_outbox(status_filter, limit).await?
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        let mut out = Vec::new();
+        if let Some(st) = status_filter {
+            let mut stmt = conn.prepare(
+                "SELECT id, idempotency_key, user_id, to_email, from_email, subject, category,
+                        status, attempt_count, max_attempts, next_attempt_at, last_error,
+                        provider_message_id, sent_at, created_at, updated_at
+                 FROM email_outbox
+                 WHERE status = ?1
+                 ORDER BY created_at DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![st, limit], map_sqlite_email_outbox_admin_item)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, idempotency_key, user_id, to_email, from_email, subject, category,
+                        status, attempt_count, max_attempts, next_attempt_at, last_error,
+                        provider_message_id, sent_at, created_at, updated_at
+                 FROM email_outbox
+                 ORDER BY created_at DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], map_sqlite_email_outbox_admin_item)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        out
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "items": items
+    })))
+}
+
+fn map_sqlite_email_outbox_admin_item(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<EmailOutboxAdminItem> {
+    Ok(EmailOutboxAdminItem {
+        id: r.get(0)?,
+        idempotency_key: r.get(1)?,
+        user_id: r.get(2)?,
+        to_email: r.get(3)?,
+        from_email: r.get(4)?,
+        subject: r.get(5)?,
+        category: r.get(6)?,
+        status: r.get(7)?,
+        attempt_count: r.get(8)?,
+        max_attempts: r.get(9)?,
+        next_attempt_at: r.get(10)?,
+        last_error: r.get(11)?,
+        provider_message_id: r.get(12)?,
+        sent_at: r.get(13)?,
+        created_at: r.get(14)?,
+        updated_at: r.get(15)?,
+    })
+}
+
+pub async fn admin_drain_email_outbox(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = admin::verify_admin_role(&state, &headers, &[AdminRole::SuperAdmin]).await?;
+    let stats = process_email_outbox_once(&state, 50).await?;
+    let detail = serde_json::json!({
+        "claimed": stats.claimed,
+        "sent": stats.sent,
+        "retried": stats.retried,
+        "failed": stats.failed
+    });
+    if let Some(pg) = &state.pg_store {
+        pg.admin_insert_audit_log(&authed.actor, "email_outbox.drain", "email_outbox", &detail)
+            .await?;
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        admin::insert_sqlite_audit_log(
+            &conn,
+            &authed.actor,
+            "email_outbox.drain",
+            "email_outbox",
+            &detail,
+        )?;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "claimed": stats.claimed,
+        "sent": stats.sent,
+        "retried": stats.retried,
+        "failed": stats.failed
+    })))
 }
 
 pub async fn password_reset_confirm(
@@ -997,6 +1575,16 @@ pub async fn delete_account(
             params![authed.user_id],
         )?;
         tx.execute(
+            "DELETE FROM email_outbox WHERE user_id = ?1",
+            params![authed.user_id],
+        )?;
+        tx.execute(
+            "UPDATE shared_project_invitations
+             SET status = 'revoked', responded_at = ?2
+             WHERE (inviter_user_id = ?1 OR invitee_user_id = ?1) AND status = 'pending'",
+            params![authed.user_id, now_str],
+        )?;
+        tx.execute(
             "UPDATE users
              SET email = ?2,
                  password_hash = '!ACCOUNT_DELETED!',
@@ -1136,7 +1724,7 @@ pub async fn authenticate_required(
         .ok_or_else(|| CloudError::Unauthorized("需要有效的登录 Bearer Token".to_string()))
 }
 
-fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())?;

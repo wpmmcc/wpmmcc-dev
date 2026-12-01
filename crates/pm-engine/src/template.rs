@@ -19,7 +19,8 @@ use walkdir::WalkDir;
 use wpmmcc_env_providers::redact_secrets;
 use wpmmcc_protocol::{
     ProjectMode, ProjectProfile, TemplateConflictItem, TemplateImportReport, TemplateManifest,
-    TemplatePreviewReport, TemplateUpgradeReport, TemplateWizardField, WpmmccProject,
+    TemplateMigrations, TemplatePendingRename, TemplatePreviewReport, TemplateRenameRule,
+    TemplateUpgradeReport, TemplateWizardField, WizardVisibleWhen, WpmmccProject,
     parse_and_validate_run_manifest,
 };
 
@@ -49,6 +50,10 @@ pub struct TemplateLock {
     pub pending_target_version: Option<String>,
     #[serde(default)]
     pub pending_managed_paths: Vec<String>,
+    #[serde(default)]
+    pub removed_managed_paths: Vec<String>,
+    #[serde(default)]
+    pub pending_renames: Vec<TemplateRenameRule>,
 }
 
 /// Options controlling `.tplpkg` packing (clean skeleton stripping & managed path extension).
@@ -57,6 +62,7 @@ pub struct TemplatePackOptions {
     pub clean_skeleton: bool,
     pub extra_managed_paths: Vec<String>,
     pub include_deploy_managed: bool,
+    pub migrations: Option<TemplateMigrations>,
 }
 
 impl Default for TemplatePackOptions {
@@ -65,6 +71,7 @@ impl Default for TemplatePackOptions {
             clean_skeleton: false,
             extra_managed_paths: Vec::new(),
             include_deploy_managed: true,
+            migrations: None,
         }
     }
 }
@@ -77,11 +84,13 @@ pub struct TemplateImportOptions {
     pub wizard_answers: BTreeMap<String, String>,
 }
 
-/// Options controlling living `.tplpkg` upgrade (conflict acceptance, opt-in managed paths, wizard overrides).
+/// Options controlling living `.tplpkg` upgrade (conflict acceptance, opt-in managed paths, deletions, renames, wizard overrides).
 #[derive(Debug, Clone, Default)]
 pub struct TemplateUpgradeOptions {
     pub accept_conflicts: Vec<String>,
     pub accept_new_managed_paths: Vec<String>,
+    pub accept_delete_paths: Vec<String>,
+    pub accept_renames: Vec<String>,
     pub wizard_answers: BTreeMap<String, String>,
 }
 
@@ -345,6 +354,37 @@ pub fn pack_template_with_options(
         }
     }
 
+    // Validate optional migrations.renames[] rules before packing.
+    let mut normalized_migrations: Option<TemplateMigrations> = None;
+    if let Some(ref mig) = opts.migrations {
+        let mut clean_renames = Vec::with_capacity(mig.renames.len());
+        for r in &mig.renames {
+            let from_norm = normalize_safe_rel_path(Path::new(r.from.trim()))?;
+            let to_norm = normalize_safe_rel_path(Path::new(r.to.trim()))?;
+            if from_norm == to_norm {
+                return Err(PmError::InvalidParam(format!(
+                    "模板迁移重命名规则无效 (`from` == `to`: `{from_norm}`)"
+                )));
+            }
+            if !is_safe_template_manageable_path(&from_norm)
+                || !is_safe_template_manageable_path(&to_norm)
+            {
+                return Err(PmError::SecurityBlocked(format!(
+                    "migrations.renames 禁止重命名非受控业务代码路径: `{from_norm}` -> `{to_norm}`"
+                )));
+            }
+            clean_renames.push(TemplateRenameRule {
+                from: from_norm,
+                to: to_norm,
+            });
+        }
+        if !clean_renames.is_empty() {
+            normalized_migrations = Some(TemplateMigrations {
+                renames: clean_renames,
+            });
+        }
+    }
+
     let mut manifest = TemplateManifest {
         schema_version: "1.0".to_string(),
         template_id: clean_id,
@@ -358,6 +398,7 @@ pub fn pack_template_with_options(
         content_blake3: None,
         signer_public_key_b64: None,
         signature_b64: None,
+        migrations: normalized_migrations,
     };
 
     let wizard_bytes = match custom_wizard_bytes {
@@ -778,6 +819,8 @@ pub fn import_template_with_wizard(
         wizard_answers: effective_answers,
         pending_target_version: None,
         pending_managed_paths: Vec::new(),
+        removed_managed_paths: Vec::new(),
+        pending_renames: Vec::new(),
     };
     let lock_bytes = format!("{}\n", serde_json::to_string_pretty(&lock)?);
     atomic_write_bytes_in_sandbox(&canonical_dest, TEMPLATE_LOCK_FILE, lock_bytes.as_bytes())?;
@@ -802,7 +845,7 @@ pub fn upgrade_template(
 }
 
 /// Perform a living upgrade on an imported project with conflict acceptance, opt-in new managed paths,
-/// and saved/overridden wizard answers.
+/// managed path deletions, declarative renames, and saved/overridden wizard answers.
 pub fn upgrade_template_with_options(
     project_root: &Path,
     tplpkg_path: &Path,
@@ -860,21 +903,74 @@ pub fn upgrade_template_with_options(
         .iter()
         .map(String::as_str)
         .collect();
+    let accept_delete_set: BTreeSet<&str> = opts
+        .accept_delete_paths
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let accept_renames_set: BTreeSet<&str> =
+        opts.accept_renames.iter().map(String::as_str).collect();
 
-    let scaffold_paths: BTreeSet<&str> = parsed
+    let scaffold_map: BTreeMap<&str, &[u8]> = parsed
         .scaffold_files
         .iter()
-        .map(|(p, _)| p.as_str())
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
         .collect();
+
+    // Collect declarative renames from manifest (`migrations.renames[]`).
+    let mut active_renames: Vec<TemplateRenameRule> = Vec::new();
+    let mut rename_from_set: BTreeSet<String> = BTreeSet::new();
+    let mut rename_to_set: BTreeSet<String> = BTreeSet::new();
+    if let Some(ref mig) = parsed.report.manifest.migrations {
+        for r in &mig.renames {
+            let from_norm = normalize_safe_rel_path(Path::new(r.from.trim()))?;
+            let to_norm = normalize_safe_rel_path(Path::new(r.to.trim()))?;
+            if !is_safe_template_manageable_path(&from_norm)
+                || !is_safe_template_manageable_path(&to_norm)
+            {
+                return Err(PmError::SecurityBlocked(format!(
+                    "模板迁移重命名越权: `{from_norm}` -> `{to_norm}`"
+                )));
+            }
+            let from_abs = resolve_sandbox_path_no_symlink(&canonical_root, &from_norm)?;
+            resolve_sandbox_path_no_symlink(&canonical_root, &to_norm)?;
+            resolve_sandbox_path_no_symlink(&canonical_root, &format!("{to_norm}.template-new"))?;
+            let has_old_state = lock.managed_files.contains_key(&from_norm) || from_abs.is_file();
+            let already_migrated =
+                !from_abs.is_file() && lock.managed_files.contains_key(&to_norm);
+            if has_old_state && !already_migrated && scaffold_map.contains_key(to_norm.as_str()) {
+                rename_from_set.insert(from_norm.clone());
+                rename_to_set.insert(to_norm.clone());
+                active_renames.push(TemplateRenameRule {
+                    from: from_norm,
+                    to: to_norm,
+                });
+            }
+        }
+    }
+
+    // Identify managed paths removed in the new template version (excluding active rename sources).
+    let mut removed_candidates: Vec<String> = Vec::new();
+    for old_path in lock.managed_files.keys() {
+        if !requested_managed.contains(old_path) && !rename_from_set.contains(old_path) {
+            resolve_sandbox_path_no_symlink(&canonical_root, old_path)?;
+            removed_candidates.push(old_path.clone());
+        }
+    }
+
     let mut effective_managed: BTreeSet<String> = BTreeSet::new();
     let mut pending_managed_paths: Vec<String> = Vec::new();
     let mut unauthorized_overreach: Vec<String> = Vec::new();
 
     for path in &requested_managed {
+        if rename_to_set.contains(path) {
+            // Handled explicitly via active_renames flow below so it isn't double-reported as pending new path.
+            continue;
+        }
         if lock_managed.contains(path) {
             effective_managed.insert(path.clone());
         } else if is_safe_template_manageable_path(path) {
-            if !scaffold_paths.contains(path.as_str()) {
+            if !scaffold_map.contains_key(path.as_str()) {
                 continue;
             }
             if accept_new_set.contains(path.as_str()) {
@@ -927,6 +1023,50 @@ pub fn upgrade_template_with_options(
         });
     }
 
+    struct PreparedRenameEntry {
+        rule: TemplateRenameRule,
+        rendered_to: Vec<u8>,
+        old_user_modified_bytes: Option<Vec<u8>>,
+        accepted: bool,
+    }
+    let mut prepared_renames: Vec<PreparedRenameEntry> = Vec::new();
+    for r in active_renames {
+        let raw_to = scaffold_map
+            .get(r.to.as_str())
+            .copied()
+            .unwrap_or_default();
+        let rendered_to = render_template_file_bytes(
+            &r.to,
+            raw_to,
+            &project.name,
+            &project.slug,
+            &effective_answers,
+        );
+        let from_abs = resolve_sandbox_path_no_symlink(&canonical_root, &r.from)?;
+        let old_user_modified_bytes = if from_abs.is_file()
+            && let Some(prev_hash) = lock.managed_files.get(&r.from)
+        {
+            let cur_bytes = fs::read(&from_abs)?;
+            if &sha256_hex(&cur_bytes) != prev_hash {
+                Some(cur_bytes)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let arrow = format!("{}->{}", r.from, r.to);
+        let accepted = accept_renames_set.contains(r.from.as_str())
+            || accept_renames_set.contains(r.to.as_str())
+            || accept_renames_set.contains(arrow.as_str());
+        prepared_renames.push(PreparedRenameEntry {
+            rule: r,
+            rendered_to,
+            old_user_modified_bytes,
+            accepted,
+        });
+    }
+
     let mut post_warnings = Vec::new();
     for entry in &prepared_entries {
         if matches!(
@@ -939,6 +1079,21 @@ pub fn upgrade_template_with_options(
             return Err(PmError::InvalidParam(format!(
                 "模板升级渲染后 `{}` 校验失败: {}",
                 entry.rel_posix,
+                post_warnings.join("; ")
+            )));
+        }
+    }
+    for pr in &prepared_renames {
+        if matches!(
+            pr.rule.to.as_str(),
+            "wpmmcc.json" | "workspace.toml" | "run.json"
+        ) && !validate_template_recipes(
+            &[(pr.rule.to.clone(), pr.rendered_to.clone())],
+            &mut post_warnings,
+        ) {
+            return Err(PmError::InvalidParam(format!(
+                "模板迁移重命名目标 `{}` 校验失败: {}",
+                pr.rule.to,
                 post_warnings.join("; ")
             )));
         }
@@ -992,6 +1147,10 @@ pub fn upgrade_template_with_options(
     let mut updated_files = Vec::new();
     let mut conflict_warnings = Vec::new();
     let mut conflicted_files: Vec<TemplateConflictItem> = Vec::new();
+    let mut removed_managed_paths: Vec<String> = Vec::new();
+    let mut deleted_files: Vec<String> = Vec::new();
+    let mut pending_renames: Vec<TemplatePendingRename> = Vec::new();
+    let mut renamed_files: Vec<TemplateRenameRule> = Vec::new();
 
     for path in &unauthorized_overreach {
         conflict_warnings.push(format!(
@@ -1042,6 +1201,90 @@ pub fn upgrade_template_with_options(
         }
     }
 
+    // Execute opt-in managed renames (never silently delete dirty `from` without `accept_conflicts`).
+    for pr in prepared_renames {
+        let from = &pr.rule.from;
+        let to = &pr.rule.to;
+        let is_dirty = pr.old_user_modified_bytes.is_some();
+        if !pr.accepted {
+            pending_renames.push(TemplatePendingRename {
+                from: from.clone(),
+                to: to.clone(),
+                local_modified: is_dirty,
+            });
+            conflict_warnings.push(format!(
+                "模板建议将受控文件 `{from}` 重命名为 `{to}`，默认不自动迁移；确认后请通过 accept_renames 授权（回滚命令：wpmmcc-dev checkpoint restore --id {}）",
+                safety_cp.checkpoint_id
+            ));
+            continue;
+        }
+        if let Some(cur_bytes) = pr.old_user_modified_bytes {
+            let conflict_accepted = accept_conflicts_set.contains(from.as_str())
+                || accept_conflicts_set.contains(to.as_str());
+            if !conflict_accepted {
+                let new_rel = format!("{to}.template-new");
+                atomic_write_bytes_in_sandbox(&canonical_root, &new_rel, &pr.rendered_to)?;
+                let diff_preview =
+                    build_concise_unified_diff(from, &cur_bytes, &pr.rendered_to);
+                conflicted_files.push(TemplateConflictItem {
+                    path: from.clone(),
+                    new_file_path: new_rel.clone(),
+                    diff_preview,
+                });
+                pending_renames.push(TemplatePendingRename {
+                    from: from.clone(),
+                    to: to.clone(),
+                    local_modified: true,
+                });
+                conflict_warnings.push(format!(
+                    "受控重命名源文件 `{from}` 存在本地改动，已保留原文件并将新内容写入 `{new_rel}`；审核后需同时传入 accept_conflicts 与 accept_renames 完成迁移（回滚命令：wpmmcc-dev checkpoint restore --id {}）",
+                    safety_cp.checkpoint_id
+                ));
+                continue;
+            }
+        }
+        atomic_write_bytes_in_sandbox(&canonical_root, to, &pr.rendered_to)?;
+        let _ = remove_file_in_sandbox(&canonical_root, from)?;
+        let _ = remove_file_in_sandbox(&canonical_root, &format!("{to}.template-new"));
+        lock.managed_files.remove(from);
+        lock.managed_files
+            .insert(to.clone(), sha256_hex(&pr.rendered_to));
+        updated_files.push(to.clone());
+        renamed_files.push(pr.rule);
+    }
+
+    // Execute opt-in deletions for managed paths removed upstream (never silently delete dirty files).
+    for old_path in removed_candidates {
+        let abs = resolve_sandbox_path_no_symlink(&canonical_root, &old_path)?;
+        if !abs.is_file() {
+            lock.managed_files.remove(&old_path);
+            continue;
+        }
+        let cur_bytes = fs::read(&abs)?;
+        let locally_modified = lock
+            .managed_files
+            .get(&old_path)
+            .is_some_and(|prev_hash| &sha256_hex(&cur_bytes) != prev_hash);
+        if accept_delete_set.contains(old_path.as_str()) {
+            if locally_modified && !accept_conflicts_set.contains(old_path.as_str()) {
+                removed_managed_paths.push(old_path.clone());
+                conflict_warnings.push(format!(
+                    "上游已移除受控文件 `{old_path}`，但检测到本地改动；未传 accept_conflicts 时绝不删除，已保留原文件（回滚命令：wpmmcc-dev checkpoint restore --id {}）",
+                    safety_cp.checkpoint_id
+                ));
+            } else if remove_file_in_sandbox(&canonical_root, &old_path)? {
+                lock.managed_files.remove(&old_path);
+                deleted_files.push(old_path);
+            }
+        } else {
+            removed_managed_paths.push(old_path.clone());
+            conflict_warnings.push(format!(
+                "上游模板已移除受控文件 `{old_path}`，默认保留于本地；确认清理后请通过 accept_delete_paths 授权（回滚命令：wpmmcc-dev checkpoint restore --id {}）",
+                safety_cp.checkpoint_id
+            ));
+        }
+    }
+
     let updated_set: BTreeSet<&str> = updated_files.iter().map(String::as_str).collect();
     let preserved_user_files = collect_template_source_files(&canonical_root)?
         .into_iter()
@@ -1051,7 +1294,9 @@ pub fn upgrade_template_with_options(
 
     let fully_applied = conflicted_files.is_empty()
         && pending_managed_paths.is_empty()
-        && unauthorized_overreach.is_empty();
+        && unauthorized_overreach.is_empty()
+        && removed_managed_paths.is_empty()
+        && pending_renames.is_empty();
 
     lock.template_id = parsed.report.manifest.template_id;
     lock.wizard_answers = effective_answers;
@@ -1059,10 +1304,20 @@ pub fn upgrade_template_with_options(
         lock.template_version = to_version.clone();
         lock.pending_target_version = None;
         lock.pending_managed_paths.clear();
+        lock.removed_managed_paths.clear();
+        lock.pending_renames.clear();
     } else {
         lock.template_version = from_version.clone();
         lock.pending_target_version = Some(to_version.clone());
         lock.pending_managed_paths = pending_managed_paths.clone();
+        lock.removed_managed_paths = removed_managed_paths.clone();
+        lock.pending_renames = pending_renames
+            .iter()
+            .map(|p| TemplateRenameRule {
+                from: p.from.clone(),
+                to: p.to.clone(),
+            })
+            .collect();
     }
     lock.source_path = tplpkg_path.to_string_lossy().to_string();
     lock.updated_at = Utc::now().to_rfc3339();
@@ -1080,6 +1335,10 @@ pub fn upgrade_template_with_options(
         conflicted_files,
         pending_managed_paths,
         fully_applied,
+        removed_managed_paths,
+        deleted_files,
+        pending_renames,
+        renamed_files,
     })
 }
 
@@ -1090,6 +1349,202 @@ fn json_scalar_to_string(val: &serde_json::Value) -> Option<String> {
         serde_json::Value::Bool(b) => Some(b.to_string()),
         _ => None,
     }
+}
+
+fn parse_u32_constraint(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    snake: &str,
+    camel: &str,
+    key: &str,
+) -> Result<Option<u32>, String> {
+    let Some(val) = obj.get(snake).or_else(|| obj.get(camel)) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = val.as_u64() else {
+        return Err(format!(
+            "wizard.schema.json 字段 `{key}` 的 `{snake}` 必须为非负整数"
+        ));
+    };
+    u32::try_from(n)
+        .map(Some)
+        .map_err(|_| format!("wizard.schema.json 字段 `{key}` 的 `{snake}` 超出 u32 范围"))
+}
+
+fn parse_f64_constraint(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    name: &str,
+    key: &str,
+) -> Result<Option<f64>, String> {
+    let Some(val) = obj.get(name) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = val.as_f64() else {
+        return Err(format!(
+            "wizard.schema.json 字段 `{key}` 的 `{name}` 必须为数字"
+        ));
+    };
+    if !n.is_finite() {
+        return Err(format!(
+            "wizard.schema.json 字段 `{key}` 的 `{name}` 必须为有限数字"
+        ));
+    }
+    Ok(Some(n))
+}
+
+fn parse_visible_when(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<WizardVisibleWhen>, String> {
+    let Some(val) = obj.get("visible_when").or_else(|| obj.get("x-visible-if")) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(cobj) = val.as_object() else {
+        return Err(format!(
+            "wizard.schema.json 字段 `{key}` 的 `visible_when` 必须为对象 {{key, equals}}"
+        ));
+    };
+    let cond_key = cobj
+        .get("key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("wizard.schema.json 字段 `{key}` 的 `visible_when` 缺少 `key`"))?
+        .to_string();
+    let equals = cobj
+        .get("equals")
+        .and_then(json_scalar_to_string)
+        .ok_or_else(|| {
+            format!("wizard.schema.json 字段 `{key}` 的 `visible_when` 缺少标量 `equals`")
+        })?;
+    Ok(Some(WizardVisibleWhen {
+        key: cond_key,
+        equals,
+    }))
+}
+
+fn build_and_validate_wizard_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: String,
+    title: String,
+    field_type: String,
+    default_value: Option<String>,
+    options: Vec<String>,
+    required: bool,
+) -> Result<TemplateWizardField, String> {
+    let pattern = match obj.get("pattern") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => {
+            let pat = v
+                .as_str()
+                .ok_or_else(|| format!("wizard.schema.json 字段 `{key}` 的 `pattern` 必须为字符串"))?
+                .to_string();
+            regex::Regex::new(&pat).map_err(|e| {
+                format!("wizard.schema.json 字段 `{key}` 的 `pattern` 正则无效: {e}")
+            })?;
+            Some(pat)
+        }
+    };
+    let min_length = parse_u32_constraint(obj, "min_length", "minLength", &key)?;
+    let max_length = parse_u32_constraint(obj, "max_length", "maxLength", &key)?;
+    if let (Some(min_l), Some(max_l)) = (min_length, max_length)
+        && min_l > max_l
+    {
+        return Err(format!(
+            "wizard.schema.json 字段 `{key}` 约束无效: min_length ({min_l}) > max_length ({max_l})"
+        ));
+    }
+    let minimum = parse_f64_constraint(obj, "minimum", &key)?;
+    let maximum = parse_f64_constraint(obj, "maximum", &key)?;
+    if let (Some(min_v), Some(max_v)) = (minimum, maximum)
+        && min_v > max_v
+    {
+        return Err(format!(
+            "wizard.schema.json 字段 `{key}` 约束无效: minimum ({min_v}) > maximum ({max_v})"
+        ));
+    }
+    let visible_when = parse_visible_when(obj, &key)?;
+
+    Ok(TemplateWizardField {
+        key,
+        title,
+        field_type,
+        default_value,
+        options,
+        required,
+        pattern,
+        min_length,
+        max_length,
+        minimum,
+        maximum,
+        visible_when,
+    })
+}
+
+fn parse_wizard_field_array(arr: &[serde_json::Value]) -> Result<Vec<TemplateWizardField>, String> {
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(fobj) = item.as_object() else {
+            continue;
+        };
+        let key = fobj
+            .get("key")
+            .or_else(|| fobj.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "wizard.schema.json 字段缺少 `key`".to_string())?
+            .to_string();
+        let title = fobj
+            .get("title")
+            .or_else(|| fobj.get("label"))
+            .or_else(|| fobj.get("label_zh"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&key)
+            .to_string();
+        let field_type = fobj
+            .get("field_type")
+            .or_else(|| fobj.get("type"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("string")
+            .to_string();
+        let default_value = fobj
+            .get("default_value")
+            .or_else(|| fobj.get("default"))
+            .and_then(json_scalar_to_string);
+        let options = fobj
+            .get("options")
+            .or_else(|| fobj.get("enum"))
+            .and_then(|v| v.as_array())
+            .map(|opts| opts.iter().filter_map(json_scalar_to_string).collect())
+            .unwrap_or_default();
+        let required = fobj
+            .get("required")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        out.push(build_and_validate_wizard_field(
+            fobj,
+            key,
+            title,
+            field_type,
+            default_value,
+            options,
+            required,
+        )?);
+    }
+    Ok(out)
 }
 
 fn parse_wizard_schema(bytes: &[u8]) -> Result<Vec<TemplateWizardField>, String> {
@@ -1104,57 +1559,19 @@ fn parse_wizard_schema(bytes: &[u8]) -> Result<Vec<TemplateWizardField>, String>
         let Some(arr) = fields_val.as_array() else {
             return Err("wizard.schema.json `fields` 必须为数组".to_string());
         };
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let Some(fobj) = item.as_object() else {
-                continue;
-            };
-            let key = fobj
-                .get("key")
-                .or_else(|| fobj.get("name"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "wizard.schema.json 字段缺少 `key`".to_string())?
-                .to_string();
-            let title = fobj
-                .get("title")
-                .or_else(|| fobj.get("label"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&key)
-                .to_string();
-            let field_type = fobj
-                .get("field_type")
-                .or_else(|| fobj.get("type"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("string")
-                .to_string();
-            let default_value = fobj
-                .get("default_value")
-                .or_else(|| fobj.get("default"))
-                .and_then(json_scalar_to_string);
-            let options = fobj
-                .get("options")
-                .or_else(|| fobj.get("enum"))
-                .and_then(|v| v.as_array())
-                .map(|opts| opts.iter().filter_map(json_scalar_to_string).collect())
-                .unwrap_or_default();
-            let required = fobj
-                .get("required")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            out.push(TemplateWizardField {
-                key,
-                title,
-                field_type,
-                default_value,
-                options,
-                required,
-            });
+        return parse_wizard_field_array(arr);
+    }
+
+    // Format C: `{"steps": [{"fields": [...]}]}`
+    if let Some(steps_val) = obj.get("steps") {
+        let Some(steps_arr) = steps_val.as_array() else {
+            return Err("wizard.schema.json `steps` 必须为数组".to_string());
+        };
+        let mut out = Vec::new();
+        for step in steps_arr {
+            if let Some(fields_arr) = step.get("fields").and_then(|v| v.as_array()) {
+                out.extend(parse_wizard_field_array(fields_arr)?);
+            }
         }
         return Ok(out);
     }
@@ -1180,6 +1597,7 @@ fn parse_wizard_schema(bytes: &[u8]) -> Result<Vec<TemplateWizardField>, String>
             };
             let title = pobj
                 .get("title")
+                .or_else(|| pobj.get("label_zh"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1200,17 +1618,81 @@ fn parse_wizard_schema(bytes: &[u8]) -> Result<Vec<TemplateWizardField>, String>
                 .map(|opts| opts.iter().filter_map(json_scalar_to_string).collect())
                 .unwrap_or_default();
             let required = required_set.contains(key);
-            out.push(TemplateWizardField {
-                key: key.clone(),
+            out.push(build_and_validate_wizard_field(
+                pobj,
+                key.clone(),
                 title,
                 field_type,
                 default_value,
                 options,
                 required,
-            });
+            )?);
         }
     }
     Ok(out)
+}
+
+fn effective_field_candidate(
+    key: &str,
+    fields_by_key: &BTreeMap<&str, &TemplateWizardField>,
+    provided: &BTreeMap<String, String>,
+    project_name: &str,
+    project_slug: &str,
+) -> Option<String> {
+    provided
+        .get(key)
+        .cloned()
+        .filter(|v| !v.is_empty())
+        .or_else(|| match key {
+            "project_name" => Some(project_name.to_string()),
+            "project_slug" => Some(project_slug.to_string()),
+            _ => fields_by_key
+                .get(key)
+                .and_then(|f| f.default_value.clone()),
+        })
+}
+
+fn is_wizard_field_visible(
+    key: &str,
+    fields_by_key: &BTreeMap<&str, &TemplateWizardField>,
+    provided: &BTreeMap<String, String>,
+    project_name: &str,
+    project_slug: &str,
+    visiting: &mut BTreeSet<String>,
+) -> bool {
+    let Some(field) = fields_by_key.get(key) else {
+        return true;
+    };
+    let Some(ref cond) = field.visible_when else {
+        return true;
+    };
+    if !visiting.insert(key.to_string()) {
+        return false;
+    }
+    let parent_visible = if fields_by_key.contains_key(cond.key.as_str()) {
+        is_wizard_field_visible(
+            &cond.key,
+            fields_by_key,
+            provided,
+            project_name,
+            project_slug,
+            visiting,
+        )
+    } else {
+        true
+    };
+    visiting.remove(key);
+    if !parent_visible {
+        return false;
+    }
+    effective_field_candidate(
+        &cond.key,
+        fields_by_key,
+        provided,
+        project_name,
+        project_slug,
+    )
+    .is_some_and(|v| v == cond.equals)
 }
 
 fn resolve_and_validate_wizard_answers(
@@ -1223,16 +1705,29 @@ fn resolve_and_validate_wizard_answers(
     resolved.insert("project_name".to_string(), project_name.to_string());
     resolved.insert("project_slug".to_string(), project_slug.to_string());
 
+    let fields_by_key: BTreeMap<&str, &TemplateWizardField> =
+        wizard_fields.iter().map(|f| (f.key.as_str(), f)).collect();
+
     for field in wizard_fields {
-        let candidate = provided
-            .get(&field.key)
-            .cloned()
-            .filter(|v| !v.is_empty())
-            .or_else(|| match field.key.as_str() {
-                "project_name" => Some(project_name.to_string()),
-                "project_slug" => Some(project_slug.to_string()),
-                _ => field.default_value.clone(),
-            });
+        let mut visiting = BTreeSet::new();
+        if !is_wizard_field_visible(
+            &field.key,
+            &fields_by_key,
+            provided,
+            project_name,
+            project_slug,
+            &mut visiting,
+        ) {
+            continue;
+        }
+
+        let candidate = effective_field_candidate(
+            &field.key,
+            &fields_by_key,
+            provided,
+            project_name,
+            project_slug,
+        );
 
         if field.required
             && candidate
@@ -1254,6 +1749,76 @@ fn resolve_and_validate_wizard_answers(
                     field.key,
                     field.options.join(", ")
                 )));
+            }
+            let char_len = val.chars().count();
+            if let Some(min_l) = field.min_length
+                && char_len < min_l as usize
+            {
+                return Err(PmError::InvalidParam(format!(
+                    "模板向导参数 `{}` ({}) 长度 {char_len} 小于最小长度 {min_l}",
+                    field.title, field.key
+                )));
+            }
+            if let Some(max_l) = field.max_length
+                && char_len > max_l as usize
+            {
+                return Err(PmError::InvalidParam(format!(
+                    "模板向导参数 `{}` ({}) 长度 {char_len} 超过最大长度 {max_l}",
+                    field.title, field.key
+                )));
+            }
+            if let Some(ref pat) = field.pattern {
+                let re = regex::Regex::new(pat).map_err(|e| {
+                    PmError::InvalidParam(format!(
+                        "模板向导参数 `{}` ({}) 正则 `{pat}` 无效: {e}",
+                        field.title, field.key
+                    ))
+                })?;
+                if !re.is_match(&val) {
+                    return Err(PmError::InvalidParam(format!(
+                        "模板向导参数 `{}` ({}) 的值 `{val}` 不符合校验规则 `{pat}`",
+                        field.title, field.key
+                    )));
+                }
+            }
+            if field.minimum.is_some()
+                || field.maximum.is_some()
+                || field.field_type == "integer"
+            {
+                let num = val.trim().parse::<f64>().map_err(|_| {
+                    PmError::InvalidParam(format!(
+                        "模板向导参数 `{}` ({}) 的值 `{val}` 不是有效数字",
+                        field.title, field.key
+                    ))
+                })?;
+                if !num.is_finite() {
+                    return Err(PmError::InvalidParam(format!(
+                        "模板向导参数 `{}` ({}) 必须为有限数字",
+                        field.title, field.key
+                    )));
+                }
+                if field.field_type == "integer" && val.trim().parse::<i64>().is_err() {
+                    return Err(PmError::InvalidParam(format!(
+                        "模板向导参数 `{}` ({}) 必须为整数",
+                        field.title, field.key
+                    )));
+                }
+                if let Some(min_v) = field.minimum
+                    && num < min_v
+                {
+                    return Err(PmError::InvalidParam(format!(
+                        "模板向导参数 `{}` ({}) 的值 {num} 小于最小值 {min_v}",
+                        field.title, field.key
+                    )));
+                }
+                if let Some(max_v) = field.maximum
+                    && num > max_v
+                {
+                    return Err(PmError::InvalidParam(format!(
+                        "模板向导参数 `{}` ({}) 的值 {num} 超过最大值 {max_v}",
+                        field.title, field.key
+                    )));
+                }
             }
             resolved.insert(field.key.clone(), val);
         }
@@ -1548,6 +2113,28 @@ fn inspect_archive_bytes(bytes: &[u8]) -> Result<ParsedTemplateArchive, PmError>
         security_fatal = true;
     }
 
+    // Validate optional migrations.renames[] rules in manifest.
+    if let Some(ref mig) = manifest.migrations {
+        for r in &mig.renames {
+            let valid_from = normalize_safe_rel_path(Path::new(r.from.trim()))
+                .ok()
+                .filter(|p| is_safe_template_manageable_path(p));
+            let valid_to = normalize_safe_rel_path(Path::new(r.to.trim()))
+                .ok()
+                .filter(|p| is_safe_template_manageable_path(p));
+            match (valid_from, valid_to) {
+                (Some(f), Some(t)) if f != t => {}
+                _ => {
+                    security_fatal = true;
+                    safety_warnings.push(format!(
+                        "模板声明了非法或越权的 migrations.renames 规则: `{}` -> `{}`",
+                        r.from, r.to
+                    ));
+                }
+            }
+        }
+    }
+
     let official_pub = std::env::var("WPMMCC_TEMPLATE_REGISTRY_PUBKEY").ok();
     let signature_trust_level = classify_signature_trust_level(
         has_sig_metadata,
@@ -1641,6 +2228,16 @@ fn compute_template_content_blake3(
     for (rel_posix, bytes) in sorted {
         hash_len_prefixed(&mut hasher, rel_posix.as_bytes());
         hash_len_prefixed(&mut hasher, bytes);
+    }
+    if let Some(ref mig) = manifest.migrations
+        && !mig.renames.is_empty()
+    {
+        hasher.update(b"migrations-renames-v1\n");
+        hasher.update(&(mig.renames.len() as u64).to_le_bytes());
+        for r in &mig.renames {
+            hash_len_prefixed(&mut hasher, r.from.as_bytes());
+            hash_len_prefixed(&mut hasher, r.to.as_bytes());
+        }
     }
     hasher.finalize().to_hex().to_string()
 }
@@ -2733,6 +3330,7 @@ mod tests {
             clean_skeleton: true,
             extra_managed_paths: vec![],
             include_deploy_managed: true,
+            migrations: None,
         };
         let m1 = pack_template_with_options(
             &author_dir,
@@ -2868,6 +3466,7 @@ mod tests {
                 accept_conflicts: vec!["AGENTS.md".into()],
                 accept_new_managed_paths: vec!["deploy/Caddyfile".into()],
                 wizard_answers: override_ans,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2950,6 +3549,7 @@ mod tests {
             clean_skeleton: true,
             extra_managed_paths: vec![],
             include_deploy_managed: false,
+            migrations: None,
         };
         pack_template_with_options(
             &author_v1,
@@ -3027,6 +3627,7 @@ mod tests {
                 accept_conflicts: vec!["workspace.toml".into(), "run.json".into()],
                 accept_new_managed_paths: vec![],
                 wizard_answers: upg_ans,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3078,6 +3679,7 @@ mod tests {
             clean_skeleton: true,
             extra_managed_paths: vec![],
             include_deploy_managed: false,
+            migrations: None,
         };
         pack_template_with_options(
             &author_v1,
@@ -3158,6 +3760,7 @@ mod tests {
                 accept_conflicts: vec![],
                 accept_new_managed_paths: vec![],
                 wizard_answers: bad_upg_ans,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -3203,6 +3806,7 @@ mod tests {
                 clean_skeleton: true,
                 extra_managed_paths: vec![],
                 include_deploy_managed: false,
+                migrations: None,
             },
         )
         .unwrap();
@@ -3271,6 +3875,7 @@ mod tests {
                 clean_skeleton: true,
                 extra_managed_paths: vec![],
                 include_deploy_managed: false,
+                migrations: None,
             },
         )
         .unwrap();
@@ -3361,6 +3966,7 @@ mod tests {
                 clean_skeleton: true,
                 extra_managed_paths: vec![],
                 include_deploy_managed: false,
+                migrations: None,
             },
         )
         .unwrap();
@@ -3395,5 +4001,336 @@ mod tests {
         assert_eq!(ext.get("fourth_after_q4").and_then(|v| v.as_str()), Some("bad \" quote"));
         assert_eq!(ext.get("only_q_5q").and_then(|v| v.as_str()), Some("\"\"\""));
         assert_eq!(ext.get("fifth_after_q5").and_then(|v| v.as_str()), Some("bad \" quote"));
+    }
+
+    #[test]
+    fn wizard_schema_constraints_and_visible_when_enforced_and_invalid_regex_rejected() {
+        let g = Guard::new("m3b-wiz-schema");
+
+        // 1. Invalid regex in wizard.schema.json MUST be rejected at preview_template time
+        let bad_author = g.0.join("bad_author");
+        fs::create_dir_all(&bad_author).unwrap();
+        atomic_write_bytes(
+            &bad_author.join("workspace.toml"),
+            b"schema_version = \"1.0\"\nprofile = \"web\"\n[[services]]\nid = \"web\"\nlabel = \"Web\"\nprovider = \"mise\"\nworkdir = \".\"\n",
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &bad_author.join("wizard.schema.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "fields": [
+                    {
+                        "key": "slug_code",
+                        "title": "Slug Code",
+                        "type": "string",
+                        "pattern": "[unclosed-regex("
+                    }
+                ]
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let bad_pkg = g.0.join("bad-regex.tplpkg");
+        pack_template_with_options(
+            &bad_author,
+            &bad_pkg,
+            "bad-regex",
+            "Bad Regex",
+            "1.0.0",
+            "v1",
+            None,
+            &TemplatePackOptions::default(),
+        )
+        .unwrap();
+        let bad_prev = preview_template(&bad_pkg).unwrap();
+        assert!(!bad_prev.recipe_valid);
+        assert!(!bad_prev.safe_to_import);
+        assert!(import_template(&bad_pkg, &g.0.join("bad_dest"), "X").is_err());
+
+        // 2. Valid schema with pattern, min/max length, minimum/maximum, and visible_when
+        let ok_author = g.0.join("ok_author");
+        fs::create_dir_all(&ok_author).unwrap();
+        atomic_write_bytes(
+            &ok_author.join("workspace.toml"),
+            b"schema_version = \"1.0\"\nprofile = \"web\"\n[[services]]\nid = \"web\"\nlabel = \"{{app_code}}\"\nprovider = \"mise\"\nworkdir = \".\"\n",
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &ok_author.join("wizard.schema.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "steps": [
+                    {
+                        "id": "s1",
+                        "fields": [
+                            {
+                                "key": "app_code",
+                                "title": "App Code",
+                                "type": "string",
+                                "required": true,
+                                "min_length": 3,
+                                "max_length": 12,
+                                "pattern": "^[a-z][a-z0-9-]+$"
+                            },
+                            {
+                                "key": "replicas",
+                                "title": "Replicas",
+                                "type": "integer",
+                                "default": 2,
+                                "minimum": 1,
+                                "maximum": 10
+                            },
+                            {
+                                "key": "deploy_mode",
+                                "title": "Deploy Mode",
+                                "type": "select",
+                                "options": ["local", "cloud"],
+                                "default": "local"
+                            },
+                            {
+                                "key": "cloud_region",
+                                "title": "Cloud Region",
+                                "type": "string",
+                                "required": true,
+                                "visible_when": { "key": "deploy_mode", "equals": "cloud" },
+                                "pattern": "^[a-z]{2}-[a-z]+-[0-9]+$"
+                            }
+                        ]
+                    }
+                ]
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        let ok_pkg = g.0.join("ok-wiz.tplpkg");
+        pack_template_with_options(
+            &ok_author,
+            &ok_pkg,
+            "ok-wiz",
+            "Ok Wiz",
+            "1.0.0",
+            "v1",
+            None,
+            &TemplatePackOptions::default(),
+        )
+        .unwrap();
+        let ok_prev = preview_template(&ok_pkg).unwrap();
+        assert!(ok_prev.safe_to_import && ok_prev.recipe_valid);
+        assert_eq!(ok_prev.wizard_fields.len(), 4);
+
+        // Hidden `cloud_region` is bypassed when deploy_mode=local
+        let mut ans_local = BTreeMap::new();
+        ans_local.insert("app_code".into(), "shop-api".into());
+        ans_local.insert("replicas".into(), "3".into());
+        ans_local.insert("deploy_mode".into(), "local".into());
+        let dest_local = g.0.join("dest_local");
+        import_template_with_wizard(
+            &ok_pkg,
+            &dest_local,
+            "Local Shop",
+            &[],
+            &TemplateImportOptions {
+                overwrite: false,
+                require_signature: false,
+                wizard_answers: ans_local,
+            },
+        )
+        .unwrap();
+
+        // Visible `cloud_region` enforces required + pattern when deploy_mode=cloud
+        let mut ans_cloud_missing = BTreeMap::new();
+        ans_cloud_missing.insert("app_code".into(), "shop-api".into());
+        ans_cloud_missing.insert("deploy_mode".into(), "cloud".into());
+        assert!(
+            import_template_with_wizard(
+                &ok_pkg,
+                &g.0.join("dest_cloud_miss"),
+                "Cloud Miss",
+                &[],
+                &TemplateImportOptions {
+                    overwrite: false,
+                    require_signature: false,
+                    wizard_answers: ans_cloud_missing,
+                },
+            )
+            .is_err()
+        );
+
+        // Pattern, length, and numeric bounds reject invalid values
+        let mut ans_bad_bounds = BTreeMap::new();
+        ans_bad_bounds.insert("app_code".into(), "AB".into()); // too short + uppercase
+        assert!(
+            import_template_with_wizard(
+                &ok_pkg,
+                &g.0.join("dest_bad_len"),
+                "Bad Len",
+                &[],
+                &TemplateImportOptions {
+                    overwrite: false,
+                    require_signature: false,
+                    wizard_answers: ans_bad_bounds,
+                },
+            )
+            .is_err()
+        );
+        let mut ans_bad_num = BTreeMap::new();
+        ans_bad_num.insert("app_code".into(), "shop-api".into());
+        ans_bad_num.insert("replicas".into(), "99".into()); // > maximum 10
+        assert!(
+            import_template_with_wizard(
+                &ok_pkg,
+                &g.0.join("dest_bad_num"),
+                "Bad Num",
+                &[],
+                &TemplateImportOptions {
+                    overwrite: false,
+                    require_signature: false,
+                    wizard_answers: ans_bad_num,
+                },
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn living_upgrade_rename_and_delete_migrations_preserve_dirty_files_and_checkpoint() {
+        let g = Guard::new("m3b-living-mig");
+        let author_v1 = g.0.join("author_v1");
+        fs::create_dir_all(author_v1.join("deploy")).unwrap();
+        atomic_write_bytes(
+            &author_v1.join("workspace.toml"),
+            b"schema_version = \"1.0\"\nprofile = \"web\"\n[[services]]\nid = \"web\"\nlabel = \"Web\"\nprovider = \"mise\"\nworkdir = \".\"\n",
+        )
+        .unwrap();
+        atomic_write_bytes(&author_v1.join("deploy/old-name.yml"), b"version: 1\n").unwrap();
+        atomic_write_bytes(&author_v1.join("deploy/obsolete-clean.yml"), b"legacy: clean\n").unwrap();
+        atomic_write_bytes(&author_v1.join("deploy/obsolete-dirty.yml"), b"legacy: dirty\n").unwrap();
+
+        let pkg_v1 = g.0.join("mig-v1.tplpkg");
+        pack_template_with_options(
+            &author_v1,
+            &pkg_v1,
+            "mig-tpl",
+            "MigTpl",
+            "1.0.0",
+            "v1",
+            None,
+            &TemplatePackOptions {
+                clean_skeleton: true,
+                extra_managed_paths: vec![],
+                include_deploy_managed: true,
+                migrations: None,
+            },
+        )
+        .unwrap();
+
+        let dest = g.0.join("dest");
+        import_template(&pkg_v1, &dest, "Mig App").unwrap();
+        // User modifies obsolete-dirty.yml locally -> MUST NEVER be silently deleted!
+        fs::write(dest.join("deploy/obsolete-dirty.yml"), b"user-customized-keep\n").unwrap();
+
+        // v2 renames deploy/old-name.yml -> deploy/new-name.yml and removes both obsolete-* files
+        let author_v2 = g.0.join("author_v2");
+        fs::create_dir_all(author_v2.join("deploy")).unwrap();
+        atomic_write_bytes(
+            &author_v2.join("workspace.toml"),
+            b"schema_version = \"1.0\"\nprofile = \"web\"\n[[services]]\nid = \"web\"\nlabel = \"Web\"\nprovider = \"mise\"\nworkdir = \".\"\n",
+        )
+        .unwrap();
+        atomic_write_bytes(&author_v2.join("deploy/new-name.yml"), b"version: 2\n").unwrap();
+
+        let pkg_v2 = g.0.join("mig-v2.tplpkg");
+        pack_template_with_options(
+            &author_v2,
+            &pkg_v2,
+            "mig-tpl",
+            "MigTpl",
+            "2.0.0",
+            "v2",
+            None,
+            &TemplatePackOptions {
+                clean_skeleton: true,
+                extra_managed_paths: vec![],
+                include_deploy_managed: true,
+                migrations: Some(TemplateMigrations {
+                    renames: vec![TemplateRenameRule {
+                        from: "deploy/old-name.yml".into(),
+                        to: "deploy/new-name.yml".into(),
+                    }],
+                }),
+            },
+        )
+        .unwrap();
+
+        // Step 1: Upgrade without opt-in -> surfaces pending_renames & removed_managed_paths, deletes/renames NOTHING
+        let upg1 = upgrade_template(&dest, &pkg_v2).unwrap();
+        assert!(!upg1.fully_applied);
+        assert!(upg1.safety_checkpoint_id.starts_with("CP-"));
+        assert_eq!(upg1.pending_renames.len(), 1);
+        assert_eq!(upg1.pending_renames[0].from, "deploy/old-name.yml");
+        assert!(upg1.removed_managed_paths.contains(&"deploy/obsolete-clean.yml".to_string()));
+        assert!(upg1.removed_managed_paths.contains(&"deploy/obsolete-dirty.yml".to_string()));
+        assert!(dest.join("deploy/old-name.yml").is_file());
+        assert!(!dest.join("deploy/new-name.yml").exists());
+        assert!(dest.join("deploy/obsolete-clean.yml").is_file());
+        assert!(dest.join("deploy/obsolete-dirty.yml").is_file());
+
+        // Step 2: Opt-in rename + both deletes WITHOUT accept_conflicts:
+        // clean delete succeeds, rename succeeds, dirty obsolete-dirty.yml is STILL preserved!
+        let upg2 = upgrade_template_with_options(
+            &dest,
+            &pkg_v2,
+            &TemplateUpgradeOptions {
+                accept_conflicts: vec![],
+                accept_new_managed_paths: vec![],
+                accept_delete_paths: vec![
+                    "deploy/obsolete-clean.yml".into(),
+                    "deploy/obsolete-dirty.yml".into(),
+                ],
+                accept_renames: vec!["deploy/old-name.yml->deploy/new-name.yml".into()],
+                wizard_answers: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        assert!(!upg2.fully_applied);
+        assert!(!dest.join("deploy/old-name.yml").exists());
+        assert_eq!(
+            fs::read_to_string(dest.join("deploy/new-name.yml")).unwrap(),
+            "version: 2\n"
+        );
+        assert_eq!(upg2.renamed_files.len(), 1);
+        assert!(!dest.join("deploy/obsolete-clean.yml").exists());
+        assert_eq!(upg2.deleted_files, vec!["deploy/obsolete-clean.yml".to_string()]);
+        assert_eq!(
+            fs::read_to_string(dest.join("deploy/obsolete-dirty.yml")).unwrap(),
+            "user-customized-keep\n"
+        );
+        assert_eq!(
+            upg2.removed_managed_paths,
+            vec!["deploy/obsolete-dirty.yml".to_string()]
+        );
+
+        // Step 3: Explicit accept_conflicts + accept_delete_paths deletes dirty obsolete-dirty.yml and completes upgrade
+        let upg3 = upgrade_template_with_options(
+            &dest,
+            &pkg_v2,
+            &TemplateUpgradeOptions {
+                accept_conflicts: vec!["deploy/obsolete-dirty.yml".into()],
+                accept_new_managed_paths: vec![],
+                accept_delete_paths: vec!["deploy/obsolete-dirty.yml".into()],
+                accept_renames: vec![],
+                wizard_answers: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        assert!(upg3.fully_applied, "upg3={upg3:?}");
+        assert!(!dest.join("deploy/obsolete-dirty.yml").exists());
+        let lock_final: TemplateLock =
+            serde_json::from_str(&fs::read_to_string(dest.join(TEMPLATE_LOCK_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(lock_final.template_version, "2.0.0");
+        assert!(lock_final.removed_managed_paths.is_empty());
+        assert!(lock_final.pending_renames.is_empty());
     }
 }

@@ -1079,6 +1079,325 @@ paths:
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
+  /v1/admin/auth/login:
+    post:
+      tags: [Admin]
+      summary: Authenticate an admin user and issue an adm_ bearer session token
+      operationId: adminLogin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminLoginReq"
+      responses:
+        "200":
+          description: Admin session issued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminLoginResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/auth/me:
+    get:
+      tags: [Admin]
+      summary: Inspect current authenticated admin identity and role
+      operationId: adminMe
+      security:
+        - BearerAuth: []
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      responses:
+        "200":
+          description: Current admin identity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminMeResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/auth/logout:
+    post:
+      tags: [Admin]
+      summary: Revoke current adm_ bearer admin session
+      operationId: adminLogout
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Admin session revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminLogoutResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/admin-users:
+    get:
+      tags: [Admin]
+      summary: List all admin accounts (super_admin only)
+      operationId: adminListAdminUsers
+      security:
+        - BearerAuth: []
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      responses:
+        "200":
+          description: Admin users list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminUsersAccountsResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Admin]
+      summary: Create a scoped admin account (super_admin only)
+      operationId: adminCreateAdminUser
+      security:
+        - BearerAuth: []
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAdminUserReq"
+      responses:
+        "200":
+          description: Admin account created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateAdminUserResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/admin-users/{id}/status:
+    post:
+      tags: [Admin]
+      summary: Enable or disable an admin user account (super_admin only)
+      operationId: adminUpdateAdminUserStatus
+      security:
+        - BearerAuth: []
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateAdminUserStatusReq"
+      responses:
+        "200":
+          description: Admin account status updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdateAdminUserStatusResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/billing/wechat-certs:
+    get:
+      tags: [Admin]
+      summary: List configured WeChat Pay platform certificates and expiry telemetry
+      operationId: adminListWechatCerts
+      security:
+        - BearerAuth: []
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      responses:
+        "200":
+          description: WeChat platform certificate summaries and telemetry
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminWechatCertsResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/billing/wechat-certs/reload:
+    post:
+      tags: [Admin]
+      summary: Atomically validate and hot-reload WeChat Pay platform certificates
+      operationId: adminReloadWechatCerts
+      security:
+        - BearerAuth: []
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReloadWechatCertsReq"
+      responses:
+        "200":
+          description: WeChat platform certificates reloaded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReloadWechatCertsResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/email-outbox:
+    get:
+      tags: [Admin]
+      summary: List transactional email outbox records without leaking html_body
+      operationId: adminListEmailOutbox
+      security:
+        - BearerAuth: []
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [pending, sent, failed]
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        "200":
+          description: Email outbox records
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminEmailOutboxListResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/email-outbox/drain:
+    post:
+      tags: [Admin]
+      summary: Manually trigger one transactional email outbox retry drain pass
+      operationId: adminDrainEmailOutbox
+      security:
+        - BearerAuth: []
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      responses:
+        "200":
+          description: Email outbox drain summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminEmailOutboxDrainResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/admin/storage/orphan-cleanup:
+    post:
+      tags: [Admin]
+      summary: Scan or clean up unreferenced template objects under templates/ (dry_run defaults to true)
+      operationId: adminStorageOrphanCleanup
+      security:
+        - BearerAuth: []
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StorageOrphanCleanupReq"
+      responses:
+        "200":
+          description: Orphan scan or deletion result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StorageOrphanCleanupResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
   /v1/admin/templates/{id}/suspend:
     post:
       tags: [Admin]
@@ -1852,6 +2171,222 @@ paths:
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
+  /v1/shared-projects/invitations:
+    get:
+      tags: [Collaboration]
+      summary: List incoming shared project invitations for the authenticated user
+      operationId: listMySharedProjectInvitations
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Incoming invitations
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MyInvitationsListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/shared-projects/invitations/accept:
+    post:
+      tags: [Collaboration]
+      summary: Accept a pending shared project invitation using its single-use invite token
+      operationId: acceptSharedProjectInvitation
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AcceptInvitationReq"
+      responses:
+        "200":
+          description: Invitation accepted and user added as collaborator
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AcceptInvitationResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/shared-projects/{id}/invitations:
+    get:
+      tags: [Collaboration]
+      summary: List invitations created for a shared project (owner only)
+      operationId: listSharedProjectInvitations
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Project invitations list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectInvitationsListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Collaboration]
+      summary: Create a single-use collaborator invitation for a paid member (owner only)
+      operationId: createSharedProjectInvitation
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateInvitationReq"
+      responses:
+        "200":
+          description: Invitation created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateInvitationResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/shared-projects/{id}/invitations/{invitation_id}:
+    delete:
+      tags: [Collaboration]
+      summary: Revoke a pending shared project invitation (owner only)
+      operationId: revokeSharedProjectInvitation
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: invitation_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Invitation revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeInvitationResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/shared-projects/{id}/leave:
+    post:
+      tags: [Collaboration]
+      summary: Voluntarily leave a shared project as a non-owner collaborator and bump key_epoch
+      operationId: leaveSharedProject
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Left shared project and rotated key_epoch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LeaveSharedProjectResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/shared-projects/{id}/transfer-ownership:
+    post:
+      tags: [Collaboration]
+      summary: Transfer shared project ownership to an active paid collaborator and bump key_epoch
+      operationId: transferSharedProjectOwnership
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TransferOwnershipReq"
+      responses:
+        "200":
+          description: Ownership transferred and key_epoch rotated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransferOwnershipResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
 components:
   securitySchemes:
     BearerAuth:
@@ -1893,6 +2428,12 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
     ErrorUnauthorized:
       description: Missing, invalid, or unauthorized credentials or signature
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ErrorForbidden:
+      description: Authenticated actor lacks required admin RBAC role
       content:
         application/json:
           schema:
@@ -1956,6 +2497,7 @@ components:
       enum:
         - BAD_REQUEST
         - UNAUTHORIZED
+        - FORBIDDEN
         - PAYMENT_REQUIRED
         - QUOTA_EXCEEDED
         - NOT_FOUND
@@ -3767,3 +4309,574 @@ components:
           $ref: "#/components/schemas/RelayTicket"
         relay_pub_b64:
           type: string
+
+    AdminLoginReq:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+        totp_code:
+          type: string
+          nullable: true
+
+    AdminLoginResp:
+      type: object
+      required: [ok, admin_id, email, role, access_token, expires_at]
+      properties:
+        ok:
+          type: boolean
+        admin_id:
+          type: string
+        email:
+          type: string
+        role:
+          type: string
+          enum: [super_admin, billing_admin, template_reviewer]
+        access_token:
+          type: string
+        expires_at:
+          type: string
+
+    AdminMeResp:
+      type: object
+      required: [ok, admin_id, email, role, auth_method]
+      properties:
+        ok:
+          type: boolean
+        admin_id:
+          type: string
+        email:
+          type: string
+        role:
+          type: string
+          enum: [super_admin, billing_admin, template_reviewer]
+        auth_method:
+          type: string
+          enum: [session, bootstrap_secret]
+
+    AdminLogoutResp:
+      type: object
+      required: [ok, logged_out]
+      properties:
+        ok:
+          type: boolean
+        logged_out:
+          type: boolean
+
+    AdminAccountItem:
+      type: object
+      required: [id, email, role, status, has_totp, created_at, updated_at]
+      properties:
+        id:
+          type: string
+        email:
+          type: string
+        role:
+          type: string
+          enum: [super_admin, billing_admin, template_reviewer]
+        status:
+          type: string
+          enum: [active, disabled]
+        has_totp:
+          type: boolean
+        created_at:
+          type: string
+        updated_at:
+          type: string
+
+    AdminUsersAccountsResp:
+      type: object
+      required: [ok, admin_users]
+      properties:
+        ok:
+          type: boolean
+        admin_users:
+          type: array
+          items:
+            $ref: "#/components/schemas/AdminAccountItem"
+
+    CreateAdminUserReq:
+      type: object
+      required: [email, password, role]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 6
+        role:
+          type: string
+          enum: [super_admin, billing_admin, template_reviewer]
+        totp_secret:
+          type: string
+          nullable: true
+
+    CreateAdminUserResp:
+      type: object
+      required: [ok, admin_user]
+      properties:
+        ok:
+          type: boolean
+        admin_user:
+          $ref: "#/components/schemas/AdminAccountItem"
+
+    UpdateAdminUserStatusReq:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [active, disabled]
+
+    UpdateAdminUserStatusResp:
+      type: object
+      required: [ok, admin_id, status]
+      properties:
+        ok:
+          type: boolean
+        admin_id:
+          type: string
+        status:
+          type: string
+
+    WechatPlatformCertEntry:
+      type: object
+      required: [serial_no, public_key_pem]
+      properties:
+        serial_no:
+          type: string
+        public_key_pem:
+          type: string
+        status:
+          type: string
+          enum: [active, grace, retired]
+        effective_at:
+          type: integer
+          format: int64
+          nullable: true
+        expires_at:
+          type: integer
+          format: int64
+          nullable: true
+        grace_until:
+          type: integer
+          format: int64
+          nullable: true
+
+    WechatCertSummary:
+      type: object
+      required: [serial_no, status, spki_sha256]
+      properties:
+        serial_no:
+          type: string
+        status:
+          type: string
+          enum: [active, grace, retired]
+        effective_at:
+          type: integer
+          format: int64
+          nullable: true
+        expires_at:
+          type: integer
+          format: int64
+          nullable: true
+        grace_until:
+          type: integer
+          format: int64
+          nullable: true
+        seconds_until_expiry:
+          type: integer
+          format: int64
+          nullable: true
+        spki_sha256:
+          type: string
+
+    WechatCertTelemetry:
+      type: object
+      required: [active_count, grace_count, retired_count, expiring_soon_count]
+      properties:
+        active_count:
+          type: integer
+        grace_count:
+          type: integer
+        retired_count:
+          type: integer
+        expiring_soon_count:
+          type: integer
+        min_expiry_seconds:
+          type: integer
+          format: int64
+          nullable: true
+
+    AdminWechatCertsResp:
+      type: object
+      required: [ok, certs, telemetry]
+      properties:
+        ok:
+          type: boolean
+        certs:
+          type: array
+          items:
+            $ref: "#/components/schemas/WechatCertSummary"
+        telemetry:
+          $ref: "#/components/schemas/WechatCertTelemetry"
+        configured_path:
+          type: string
+          nullable: true
+
+    ReloadWechatCertsReq:
+      type: object
+      properties:
+        certs:
+          type: array
+          nullable: true
+          items:
+            $ref: "#/components/schemas/WechatPlatformCertEntry"
+        certs_map:
+          type: object
+          nullable: true
+          additionalProperties:
+            type: string
+        from_configured_path:
+          type: boolean
+          default: false
+
+    ReloadWechatCertsResp:
+      type: object
+      required: [ok, reloaded_count, certs, telemetry]
+      properties:
+        ok:
+          type: boolean
+        reloaded_count:
+          type: integer
+        certs:
+          type: array
+          items:
+            $ref: "#/components/schemas/WechatCertSummary"
+        telemetry:
+          $ref: "#/components/schemas/WechatCertTelemetry"
+
+    EmailOutboxAdminItem:
+      type: object
+      required:
+        - id
+        - idempotency_key
+        - to_email
+        - from_email
+        - subject
+        - category
+        - status
+        - attempt_count
+        - max_attempts
+        - next_attempt_at
+        - last_error
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        idempotency_key:
+          type: string
+        user_id:
+          type: string
+          nullable: true
+        to_email:
+          type: string
+        from_email:
+          type: string
+        subject:
+          type: string
+        category:
+          type: string
+        status:
+          type: string
+          enum: [pending, sent, failed]
+        attempt_count:
+          type: integer
+        max_attempts:
+          type: integer
+        next_attempt_at:
+          type: string
+        last_error:
+          type: string
+        provider_message_id:
+          type: string
+          nullable: true
+        sent_at:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+        updated_at:
+          type: string
+
+    AdminEmailOutboxListResp:
+      type: object
+      required: [ok, items]
+      properties:
+        ok:
+          type: boolean
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/EmailOutboxAdminItem"
+
+    AdminEmailOutboxDrainResp:
+      type: object
+      required: [ok, claimed, sent, retried, failed]
+      properties:
+        ok:
+          type: boolean
+        claimed:
+          type: integer
+          format: int64
+        sent:
+          type: integer
+          format: int64
+        retried:
+          type: integer
+          format: int64
+        failed:
+          type: integer
+          format: int64
+
+    StorageOrphanCleanupReq:
+      type: object
+      properties:
+        dry_run:
+          type: boolean
+          default: true
+        min_age_secs:
+          type: integer
+          format: int64
+          nullable: true
+        prefix:
+          type: string
+          nullable: true
+
+    StorageOrphanCleanupResp:
+      type: object
+      required:
+        - ok
+        - dry_run
+        - prefix
+        - min_age_secs
+        - scanned_count
+        - referenced_count
+        - orphan_keys
+        - deleted_count
+        - deleted_keys
+      properties:
+        ok:
+          type: boolean
+        dry_run:
+          type: boolean
+        prefix:
+          type: string
+        min_age_secs:
+          type: integer
+          format: int64
+        scanned_count:
+          type: integer
+        referenced_count:
+          type: integer
+        orphan_keys:
+          type: array
+          items:
+            type: string
+        deleted_count:
+          type: integer
+        deleted_keys:
+          type: array
+          items:
+            type: string
+
+    CreateInvitationReq:
+      type: object
+      required: [email_or_id]
+      properties:
+        email_or_id:
+          type: string
+        expires_in_hours:
+          type: integer
+          format: int64
+          nullable: true
+
+    CreateInvitationResp:
+      type: object
+      required:
+        - ok
+        - invitation_id
+        - shared_project_id
+        - invitee_user_id
+        - invitee_email
+        - invite_token
+        - status
+        - expires_at
+      properties:
+        ok:
+          type: boolean
+        invitation_id:
+          type: string
+        shared_project_id:
+          type: string
+        invitee_user_id:
+          type: string
+        invitee_email:
+          type: string
+        invite_token:
+          type: string
+        status:
+          type: string
+        expires_at:
+          type: string
+
+    SharedProjectInvitationItem:
+      type: object
+      required:
+        - invitation_id
+        - shared_project_id
+        - project_name
+        - inviter_user_id
+        - invitee_user_id
+        - invitee_email
+        - status
+        - expires_at
+        - created_at
+      properties:
+        invitation_id:
+          type: string
+        shared_project_id:
+          type: string
+        project_name:
+          type: string
+        inviter_user_id:
+          type: string
+        invitee_user_id:
+          type: string
+        invitee_email:
+          type: string
+        status:
+          type: string
+          enum: [pending, accepted, revoked, expired]
+        expires_at:
+          type: string
+        created_at:
+          type: string
+        responded_at:
+          type: string
+          nullable: true
+
+    ProjectInvitationsListResp:
+      type: object
+      required: [ok, shared_project_id, invitations]
+      properties:
+        ok:
+          type: boolean
+        shared_project_id:
+          type: string
+        invitations:
+          type: array
+          items:
+            $ref: "#/components/schemas/SharedProjectInvitationItem"
+
+    MyInvitationsListResp:
+      type: object
+      required: [ok, invitations]
+      properties:
+        ok:
+          type: boolean
+        invitations:
+          type: array
+          items:
+            $ref: "#/components/schemas/SharedProjectInvitationItem"
+
+    RevokeInvitationResp:
+      type: object
+      required: [ok, invitation_id, shared_project_id, status]
+      properties:
+        ok:
+          type: boolean
+        invitation_id:
+          type: string
+        shared_project_id:
+          type: string
+        status:
+          type: string
+
+    AcceptInvitationReq:
+      type: object
+      required: [invite_token]
+      properties:
+        invite_token:
+          type: string
+
+    AcceptInvitationResp:
+      type: object
+      required: [ok, invitation_id, shared_project_id, member_user_id, role, key_epoch]
+      properties:
+        ok:
+          type: boolean
+        invitation_id:
+          type: string
+        shared_project_id:
+          type: string
+        member_user_id:
+          type: string
+        role:
+          type: string
+        key_epoch:
+          type: integer
+          format: int64
+
+    LeaveSharedProjectResp:
+      type: object
+      required: [ok, shared_project_id, left_user_id, key_rotation_required, key_epoch]
+      properties:
+        ok:
+          type: boolean
+        shared_project_id:
+          type: string
+        left_user_id:
+          type: string
+        key_rotation_required:
+          type: boolean
+        key_epoch:
+          type: integer
+          format: int64
+
+    TransferOwnershipReq:
+      type: object
+      required: [new_owner_user_id]
+      properties:
+        new_owner_user_id:
+          type: string
+
+    TransferOwnershipResp:
+      type: object
+      required:
+        - ok
+        - shared_project_id
+        - previous_owner_user_id
+        - new_owner_user_id
+        - key_rotation_required
+        - key_epoch
+      properties:
+        ok:
+          type: boolean
+        shared_project_id:
+          type: string
+        previous_owner_user_id:
+          type: string
+        new_owner_user_id:
+          type: string
+        key_rotation_required:
+          type: boolean
+        key_epoch:
+          type: integer
+          format: int64

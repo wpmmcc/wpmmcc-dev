@@ -59,7 +59,7 @@ my-template.tplpkg/
 }
 ```
 
-### 2. `wizard.schema.json` 向导动态表单示例
+### 2. `wizard.schema.json` 向导动态表单示例与受支持校验子集
 
 ```json
 {
@@ -69,14 +69,23 @@ my-template.tplpkg/
       "id": "basic",
       "title_zh": "给你的知识库起个名字",
       "fields": [
-        { "key": "project_name", "type": "string", "label_zh": "项目名称", "required": true },
+        { "key": "project_name", "type": "string", "label_zh": "项目名称", "required": true, "min_length": 2, "max_length": 64 },
         { "key": "llm_mode", "type": "select", "label_zh": "模型运行方式", "options": ["local_ollama", "cloud_api"], "default": "local_ollama" },
+        { "key": "api_slug", "type": "string", "label_zh": "云端服务标识", "required": true, "pattern": "^[a-z][a-z0-9-]+$", "visible_when": { "key": "llm_mode", "equals": "cloud_api" } },
+        { "key": "max_concurrency", "type": "integer", "label_zh": "并发数", "default": 2, "minimum": 1, "maximum": 16 },
         { "key": "enable_web_ui", "type": "boolean", "label_zh": "附带网页问答界面", "default": true }
       ]
     }
   ]
 }
 ```
+
+#### 受支持的 `wizard.schema.json` 校验与条件显隐子集（`crates/pm-engine`）
+为保证桌面端、CLI 与安全预览的确定性执行，内核支持以下 JSON Schema 校验子集（兼容 `fields[]`、`steps[].fields[]` 与 `properties` + `required` 三种结构）：
+- **`pattern`**：ECMA/Rust `regex` 正则表达式校验；`template.preview` 阶段若检测到非法正则，直接判定 `recipe_valid = false` 并阻止导入。
+- **`min_length` / `minLength`、`max_length` / `maxLength`**：按 Unicode 字符数限制字符串长度；解析期校验 `min_length <= max_length`。
+- **`minimum`、`maximum`**：有限数值区间校验（`field_type = "integer"` 时同步校验整数格式）；解析期校验 `minimum <= maximum`。
+- **`visible_when` / `x-visible-if`**（`{ "key": "<parent_key>", "equals": "<scalar>" }`）：仅当父字段可见且当前有效值等于 `equals` 时，当前字段才展示并强制校验 `required` 与数值/正则约束；隐藏字段自动跳过校验。
 
 ---
 
@@ -110,10 +119,15 @@ my-template.tplpkg/
 }
 ```
 
-### 安全受控升级流程
+### 安全受控升级与活迁移流程（新增 / 冲突 / 重命名 / 删除）
 1. 检测到云端存在 `v1.3.0` 时，项目顶部显示温和提示「模板有更新（修复了容器启动兼容并增强 AI 规范）」。
 2. 用户点确认升级 → 内核首先利用 `gitoxide` 创建**自动时光机影子快照**。
-3. **三方比对（3-Way Merge）**：严格只针对 `managed_files` 范围内的环境、宪法、Skills 与交付模板执行更新；**对用户自己修改过的业务代码（`scaffold/` 衍生文件）绝不强行覆盖**，若 `managed_files` 曾被用户手工微调则弹出直观差异合并确认。
+3. **三方比对（3-Way Merge）**：严格只针对 `managed_files` 范围内的环境、宪法、Skills 与交付模板执行更新；**对用户自己修改过的业务代码（`scaffold/` 衍生文件）绝不强行覆盖**，若 `managed_files` 曾被用户手工微调则保留本地文件并生成 `.template-new` 与差异预览，仅在显式 `accept_conflicts` 授权后覆盖。
+4. **受控路径重命名与移除迁移（`migrations.renames[]` & `removed_managed_paths[]`）**：
+   - `template.json` 可声明 `migrations: { "renames": [{ "from": "deploy/old.yml", "to": "deploy/new.yml" }] }`（所有 `from`/`to` 必须位于受控治理/交付路径白名单内，严禁触及业务源码）。
+   - 未传入 `accept_renames` 时，重命名仅记录在 `pending_renames[]` 并置 `fully_applied = false`；若源文件 `from` 存在本地修改，未同时传入 `accept_conflicts` 时绝不删除 `from`（生成 `to.template-new` 提示人工审核）。
+   - 上游模板不再包含的旧受控路径默认保留于本地并在 `removed_managed_paths[]` 提示；仅当用户显式传入 `accept_delete_paths`（且若本地有修改还需同时传入 `accept_conflicts`）时才执行删除并清理 `.template-lock.json` 记录。
+   - CLI / 桌面端可通过 `template.upgrade_with_migrations` 传入 `accept_delete_paths` 与 `accept_renames`。
 
 ---
 

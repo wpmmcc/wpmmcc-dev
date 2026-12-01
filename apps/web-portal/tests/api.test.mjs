@@ -988,3 +988,85 @@ test("A-04 LegalComplianceModal clarifies Forgejo/Plane issue sync and omits ret
   assert.match(modalSrc, /Forgejo.*Plane[\s\S]*Issue 同步/);
   assert.match(modalSrc, /绝不连接用户生产服务器或发起远程面板部署触发/);
 });
+
+
+test("M3C AdminConsolePanel removes client-supplied X-Admin-Actor and wires session auth + RBAC role gating", async () => {
+  const adminSrc = readFileSync(
+    new URL("../src/components/AdminConsolePanel.tsx", import.meta.url),
+    "utf8"
+  );
+
+  // 1. Zero client-supplied X-Admin-Actor state, input, or header usage
+  assert.doesNotMatch(adminSrc, /X-Admin-Actor/);
+  assert.doesNotMatch(adminSrc, /const\s+\[actor,\s*setActor\]/);
+
+  // 2. Session Login + Me + Logout endpoints and Bootstrap placeholders preserved
+  assert.match(adminSrc, /\/v1\/admin\/auth\/login/);
+  assert.match(adminSrc, /\/v1\/admin\/auth\/me/);
+  assert.match(adminSrc, /\/v1\/admin\/auth\/logout/);
+  assert.match(adminSrc, /X-Admin-Secret（必填）/);
+  assert.match(adminSrc, /X-Admin-Totp（可选 6 位 MFA 验证码）/);
+  assert.match(adminSrc, /验证并进入管理后台/);
+  assert.match(adminSrc, /审计日志/);
+  assert.match(adminSrc, /data-testid="admin-identity-badge"/);
+  assert.match(adminSrc, /data-testid="admin-role-badge"/);
+  assert.match(adminSrc, /data-testid="admin-rbac-error"/);
+
+  // 3. Role-gated initial fanout (zero 403 fanout on unlock) & ban/unban guard
+  assert.match(adminSrc, /roleCaps\.canTemplates\s*\?\s*adminGet/);
+  assert.match(adminSrc, /roleCaps\.canUsersRead\s*\?\s*adminGet/);
+  assert.match(adminSrc, /roleCaps\.canOrders\s*\?\s*adminGet/);
+  assert.match(adminSrc, /roleCaps\.canAuditLogs\s*\?\s*adminGet/);
+  assert.match(adminSrc, /caps\.canUsersBan\s*&&/);
+
+  // 4. Execute getAdminRoleCapabilities extracted from AdminConsolePanel.tsx
+  const ts = (await import("typescript")).default;
+  const fnMatch = adminSrc.match(
+    /export function getAdminRoleCapabilities[\s\S]*?\n\}\n/
+  );
+  assert.ok(fnMatch, "Expected exported getAdminRoleCapabilities function");
+  const { outputText } = ts.transpileModule(fnMatch[0], {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  });
+  const mod = await import(
+    `data:text/javascript;base64,${Buffer.from(outputText).toString("base64")}`
+  );
+  const { getAdminRoleCapabilities } = mod;
+
+  assert.deepStrictEqual(getAdminRoleCapabilities("super_admin"), {
+    canOverview: true,
+    canTemplates: true,
+    canUsersRead: true,
+    canUsersGrant: true,
+    canUsersBan: true,
+    canOrders: true,
+    canAuditLogs: true,
+  });
+  assert.deepStrictEqual(getAdminRoleCapabilities("billing_admin"), {
+    canOverview: true,
+    canTemplates: false,
+    canUsersRead: true,
+    canUsersGrant: true,
+    canUsersBan: false,
+    canOrders: true,
+    canAuditLogs: false,
+  });
+  assert.deepStrictEqual(getAdminRoleCapabilities("template_reviewer"), {
+    canOverview: true,
+    canTemplates: true,
+    canUsersRead: false,
+    canUsersGrant: false,
+    canUsersBan: false,
+    canOrders: false,
+    canAuditLogs: false,
+  });
+  assert.deepStrictEqual(getAdminRoleCapabilities("unknown_role"), {
+    canOverview: false,
+    canTemplates: false,
+    canUsersRead: false,
+    canUsersGrant: false,
+    canUsersBan: false,
+    canOrders: false,
+    canAuditLogs: false,
+  });
+});

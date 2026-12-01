@@ -125,13 +125,13 @@ export default function WorkspaceSafetyTab({
             <input
               value={state.officialProjName}
               onChange={(e) => controller.setOfficialProjName(e.target.value)}
-              placeholder="新项目名"
+              placeholder={t("safetyOfficialNamePlaceholder")}
               className="w-36 rounded-lg border border-slate-200 px-2.5 py-1"
             />
             <input
               value={state.officialDestDir}
               onChange={(e) => controller.setOfficialDestDir(e.target.value)}
-              placeholder="基础父目录"
+              placeholder={t("safetyOfficialDirPlaceholder")}
               className="w-52 rounded-lg border border-slate-200 px-2.5 py-1 font-mono"
             />
             <button
@@ -179,7 +179,7 @@ export default function WorkspaceSafetyTab({
             <input
               value={state.cloudApiUrl}
               onChange={(e) => controller.setCloudApiUrl(e.target.value)}
-              placeholder="Cloud API 地址 (如 https://api.wpmmcc.dev)"
+              placeholder={t("wizardCloudApiPlaceholder")}
               className="w-56 rounded-lg border border-slate-200 px-2.5 py-1 font-mono"
             />
             <button
@@ -188,7 +188,7 @@ export default function WorkspaceSafetyTab({
               className="flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${state.cloudLoading ? "animate-spin" : ""}`} />
-              拉取云端模板
+              {t("safetyCloudFetchBtn")}
             </button>
           </div>
         </div>
@@ -197,13 +197,13 @@ export default function WorkspaceSafetyTab({
           <input
             value={state.cloudProjName}
             onChange={(e) => controller.setCloudProjName(e.target.value)}
-            placeholder="新项目名"
+            placeholder={t("safetyOfficialNamePlaceholder")}
             className="w-40 rounded-lg border border-slate-200 px-2.5 py-1"
           />
           <input
             value={state.cloudDestBase}
             onChange={(e) => controller.setCloudDestBase(e.target.value)}
-            placeholder="安装基础父目录"
+            placeholder={t("safetyCloudBasePlaceholder")}
             className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1 font-mono"
           />
           <button
@@ -229,8 +229,10 @@ export default function WorkspaceSafetyTab({
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-slate-900">{tpl.name}</span>
                     <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800">
-                      {tpl.visibility === "free_public" ? "公开免费" : "付费授权"} · {tpl.profile} · v
-                      {tpl.latest_version}
+                      {tpl.visibility === "free_public"
+                        ? t("safetyCloudFreeBadge")
+                        : t("safetyCloudPaidBadge")}{" "}
+                      · {tpl.profile} · v{tpl.latest_version}
                     </span>
                   </div>
                   <p className="mt-1 text-slate-600">{tpl.description || tpl.slug}</p>
@@ -240,7 +242,7 @@ export default function WorkspaceSafetyTab({
                   onClick={() => controller.handleInstallCloudTemplate(tpl)}
                   className="mt-3 w-full rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-700"
                 >
-                  下载并创建项目（需人工确认）
+                  {t("safetyCloudInstallBtn")}
                 </button>
               </div>
             ))}
@@ -254,13 +256,13 @@ export default function WorkspaceSafetyTab({
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <History className="h-5 w-5 text-emerald-600" />
-              <h2 className="text-base font-semibold">影子时光机快照与还原 (.tar.zst)</h2>
+              <h2 className="text-base font-semibold">{t("safetyCpTitle")}</h2>
             </div>
             <button
               onClick={() => void controller.loadSafetyData()}
               className="flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs"
             >
-              <RefreshCw className="h-3.5 w-3.5" /> 刷新
+              <RefreshCw className="h-3.5 w-3.5" /> {t("refreshBtn")}
             </button>
           </div>
 
@@ -268,14 +270,14 @@ export default function WorkspaceSafetyTab({
             <input
               value={state.cpNote}
               onChange={(e) => controller.setCpNote(e.target.value)}
-              placeholder="快照备注..."
+              placeholder={t("safetyCpNotePlaceholder")}
               className="flex-1 rounded-lg border border-slate-200 px-3 py-1.5"
             />
             <button
               onClick={() => void controller.handleCreateCheckpoint()}
               className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
             >
-              立即打快照
+              {t("safetyCpCreateBtn")}
             </button>
           </div>
 
@@ -293,7 +295,7 @@ export default function WorkspaceSafetyTab({
 
           <div className="max-h-60 space-y-2 overflow-y-auto pr-1 text-xs">
             {state.checkpoints.length === 0 ? (
-              <p className="text-slate-500">当前项目暂无历史快照（可在重大改动前点击上方打快照）。</p>
+              <p className="text-slate-500">{t("safetyCpEmpty")}</p>
             ) : (
               state.checkpoints.map((cp) => (
                 <div
@@ -303,14 +305,14 @@ export default function WorkspaceSafetyTab({
                   <div>
                     <div className="font-mono font-semibold text-slate-800">{cp.checkpoint_id}</div>
                     <div className="text-[11px] text-slate-600">
-                      {cp.note} · {cp.file_count} 文件
+                      {t("safetyCpFilesCount", { note: cp.note, count: cp.file_count })}
                     </div>
                   </div>
                   <button
                     onClick={() => controller.handleRestoreCheckpoint(cp.checkpoint_id)}
                     className="flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-700"
                   >
-                    <RotateCcw className="h-3 w-3" /> 恢复（需人工确认）
+                    <RotateCcw className="h-3 w-3" /> {t("safetyCpRestoreBtn")}
                   </button>
                 </div>
               ))
@@ -322,16 +324,16 @@ export default function WorkspaceSafetyTab({
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <KeyRound className="h-5 w-5 text-slate-800" />
-              <h2 className="text-base font-semibold">多套环境密钥托管 (OS Keyring)</h2>
+              <h2 className="text-base font-semibold">{t("safetySecretsTitle")}</h2>
             </div>
             <select
               value={state.envProfile}
               onChange={(e) => controller.setEnvProfile(e.target.value)}
               className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs"
             >
-              <option value="dev">dev (开发)</option>
-              <option value="staging">staging (预发)</option>
-              <option value="prod">prod (生产)</option>
+              <option value="dev">{t("safetySecretsDevOpt")}</option>
+              <option value="staging">{t("safetySecretsStagingOpt")}</option>
+              <option value="prod">{t("safetySecretsProdOpt")}</option>
             </select>
           </div>
 
@@ -339,21 +341,21 @@ export default function WorkspaceSafetyTab({
             <input
               value={state.secretKeyInput}
               onChange={(e) => controller.setSecretKeyInput(e.target.value)}
-              placeholder="变量名 如 OPENAI_API_KEY"
+              placeholder={t("safetySecretsKeyPlaceholder")}
               className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
             />
             <input
               type="password"
               value={state.secretValueInput}
               onChange={(e) => controller.setSecretValueInput(e.target.value)}
-              placeholder="真实密钥值（仅进钥匙串）"
+              placeholder={t("safetySecretsValPlaceholder")}
               className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
             />
             <button
               onClick={() => void controller.handleSetSecret()}
               className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
             >
-              加密保存（需人工确认）
+              {t("safetySecretsSaveBtn")}
             </button>
           </div>
 
@@ -371,7 +373,9 @@ export default function WorkspaceSafetyTab({
 
           <div className="max-h-52 space-y-1.5 overflow-y-auto text-xs">
             {state.secretKeys.length === 0 ? (
-              <p className="text-slate-500">当前环境 ({state.envProfile}) 尚未配置密钥变量。</p>
+              <p className="text-slate-500">
+                {t("safetySecretsEmpty", { profile: state.envProfile })}
+              </p>
             ) : (
               state.secretKeys.map((k) => (
                 <div
@@ -380,7 +384,9 @@ export default function WorkspaceSafetyTab({
                 >
                   <span className="font-mono font-semibold text-slate-800">{k.key}</span>
                   <span className="text-[11px] text-emerald-700">
-                    {k.configured ? `已托管 · rev.${k.revision}（明文对 Agent 不可见）` : "未配置"}
+                    {k.configured
+                      ? t("safetySecretsManaged", { rev: k.revision })
+                      : t("safetySecretsUnset")}
                   </span>
                 </div>
               ))
@@ -518,7 +524,7 @@ export default function WorkspaceSafetyTab({
                       </span>
                     </div>
                     <div className="truncate font-mono text-[11px] text-slate-600">
-                      作用域：{req.project_dir || req.project_scope}
+                      {t("l3QueueScopeLabel")} {req.project_dir || req.project_scope}
                     </div>
                     <pre className="max-h-24 overflow-auto rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[10px] whitespace-pre-wrap break-all text-slate-700">
                       {req.request_json}
@@ -546,30 +552,30 @@ export default function WorkspaceSafetyTab({
       <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex items-center gap-2">
           <Archive className="h-5 w-5 text-emerald-600" />
-          <h2 className="text-base font-semibold">活体项目模板包 (.tplpkg 打包 · 安全预检 · 平滑升级)</h2>
+          <h2 className="text-base font-semibold">{t("safetyTplTitle")}</h2>
         </div>
 
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <div className="space-y-2.5 text-xs">
-            <div className="font-semibold text-slate-700">1. 从当前项目打包 .tplpkg（含自动泄密扫描）</div>
+            <div className="font-semibold text-slate-700">{t("safetyTplPackHeading")}</div>
             <div className="grid grid-cols-2 gap-2">
               <input
                 value={state.packId}
                 onChange={(e) => controller.setPackId(e.target.value)}
-                placeholder="模板 ID"
+                placeholder={t("safetyTplIdPlaceholder")}
                 className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
               />
               <input
                 value={state.packVersion}
                 onChange={(e) => controller.setPackVersion(e.target.value)}
-                placeholder="版本号如 1.0.0"
+                placeholder={t("safetyTplVersionPlaceholder")}
                 className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
               />
             </div>
             <input
               value={state.packName}
               onChange={(e) => controller.setPackName(e.target.value)}
-              placeholder="模板显示名称"
+              placeholder={t("safetyTplNamePlaceholder")}
               className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5"
             />
             <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] text-slate-700">
@@ -580,64 +586,64 @@ export default function WorkspaceSafetyTab({
                 onChange={(e) => controller.setPackCleanSkeleton(e.target.checked)}
                 className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
               />
-              <span>纯净骨架导出（自动过滤个人任务卡片/问题记录并参数化项目名）</span>
+              <span>{t("safetyTplCleanSkeleton")}</span>
             </label>
             <input
               data-testid="template-pack-extra-managed"
               value={state.packExtraManagedPaths}
               onChange={(e) => controller.setPackExtraManagedPaths(e.target.value)}
-              placeholder="额外模板受控路径（选填，逗号分隔，如 deploy/nginx.conf, scripts/check.sh）"
+              placeholder={t("safetyTplExtraManagedPlaceholder")}
               className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-[11px]"
             />
             <div className="flex gap-2">
               <input
                 value={state.packOutput}
                 onChange={(e) => controller.setPackOutput(e.target.value)}
-                placeholder="输出 .tplpkg 路径"
+                placeholder={t("safetyTplOutPathPlaceholder")}
                 className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
               />
               <button
                 onClick={() => void controller.handlePackTemplate()}
                 className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
               >
-                打包模板
+                {t("safetyTplPackBtn")}
               </button>
             </div>
           </div>
 
           <div className="space-y-2.5 text-xs">
-            <div className="font-semibold text-slate-700">2. 零写入预检 · 安全导入 · 平滑升级</div>
+            <div className="font-semibold text-slate-700">{t("safetyTplPreviewHeading")}</div>
             <div className="flex gap-2">
               <input
                 value={state.templateFile}
                 onChange={(e) => controller.setTemplateFile(e.target.value)}
-                placeholder="输入 .tplpkg 文件路径"
+                placeholder={t("safetyTplFilePlaceholder")}
                 className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
               />
               <button
                 onClick={() => void controller.handlePreviewTemplate()}
                 className="rounded-lg border border-slate-200 px-3 py-1.5 font-medium hover:bg-slate-50"
               >
-                安全预检
+                {t("wizardPreviewBtn")}
               </button>
               <button
                 onClick={() => controller.handleUpgradeTemplate()}
                 className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700"
               >
-                平滑升级（需人工确认）
+                {t("safetyTplUpgradeBtn")}
               </button>
             </div>
             <div className="grid grid-cols-3 gap-2">
               <input
                 value={state.importProjName}
                 onChange={(e) => controller.setImportProjName(e.target.value)}
-                placeholder="新项目名"
+                placeholder={t("safetyOfficialNamePlaceholder")}
                 className="rounded-lg border border-slate-200 px-2.5 py-1.5"
               />
               <input
                 value={state.importDestDir}
                 onChange={(e) => controller.setImportDestDir(e.target.value)}
-                placeholder="导入目标目录"
+                placeholder={t("safetyTplImportDirPlaceholder")}
                 className="col-span-2 rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
               />
             </div>
@@ -649,7 +655,7 @@ export default function WorkspaceSafetyTab({
               }
               className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <PackagePlus className="h-3.5 w-3.5" /> 从 .tplpkg 新建独立项目（需人工确认）
+              <PackagePlus className="h-3.5 w-3.5" /> {t("safetyTplImportBtn")}
             </button>
           </div>
         </div>
@@ -662,7 +668,7 @@ export default function WorkspaceSafetyTab({
 
         {state.tplPreview && (() => {
           const preview = state.tplPreview;
-          const trust = signatureTrustBadge(preview.signature_trust_level);
+          const trust = signatureTrustBadge(preview.signature_trust_level, t);
           const wizardFields = Array.isArray(preview.wizard_fields)
             ? preview.wizard_fields
             : [];
@@ -678,11 +684,15 @@ export default function WorkspaceSafetyTab({
                   }`}
                 />
                 <span>
-                  预检：{preview.manifest.name} v{preview.manifest.version} · 共{" "}
-                  {preview.file_count} 文件 ·{" "}
-                  {preview.safe_to_import && !recipeInvalid
-                    ? "安全校验通过"
-                    : "发现高危拦截项"}
+                  {t("safetyTplPreviewLine", {
+                    name: preview.manifest.name,
+                    version: preview.manifest.version,
+                    count: preview.file_count,
+                    status:
+                      preview.safe_to_import && !recipeInvalid
+                        ? t("wizardSafePassBadge")
+                        : t("wizardSafeBlockedBadge"),
+                  })}
                 </span>
                 <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${trust.className}`}>
                   {trust.label}
@@ -692,14 +702,14 @@ export default function WorkspaceSafetyTab({
                     data-testid="template-recipe-invalid-badge"
                     className="rounded border border-rose-300 bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800"
                   >
-                    配置语法校验失败
+                    {t("wizardRecipeInvalidBadge")}
                   </span>
                 )}
               </div>
 
               {recipeInvalid && (
                 <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[11px] text-rose-800">
-                  模板内的环境配置（如 workspace.toml、run.json 或 wizard.schema.json）未通过语法校验，已禁止导入。请联系模板作者修复后再试。
+                  {t("wizardRecipeInvalidDetail")}
                 </div>
               )}
 
@@ -717,7 +727,7 @@ export default function WorkspaceSafetyTab({
                   className="space-y-2 rounded-lg border border-slate-200 bg-white p-3"
                 >
                   <div className="font-semibold text-slate-800">
-                    模板向导参数配置（导入时自动渲染替换）
+                    {t("wizardParamsHeadingWithHint")}
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     {wizardFields.map((field) => {
@@ -741,7 +751,9 @@ export default function WorkspaceSafetyTab({
                               }
                               className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
                             >
-                              {!field.required && <option value="">（留空）</option>}
+                              {!field.required && (
+                                <option value="">{t("wizardSelectEmptyOption")}</option>
+                              )}
                               {field.options.map((opt) => (
                                 <option key={opt} value={opt}>
                                   {opt}
@@ -816,20 +828,31 @@ export default function WorkspaceSafetyTab({
               <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
                 <span>
                   {fullyApplied
-                    ? `已完成升级：v${upgrade.from_version} -> v${upgrade.to_version}`
-                    : `升级待人工审核：当前仍锁定 v${upgrade.from_version}（目标 v${upgrade.to_version} 尚未完全应用）`}
+                    ? t("safetyTplUpgradeDoneHeader", {
+                        from: upgrade.from_version,
+                        to: upgrade.to_version,
+                      })
+                    : t("safetyTplUpgradePendingHeader", {
+                        from: upgrade.from_version,
+                        to: upgrade.to_version,
+                      })}
                 </span>
                 <span className="font-mono text-[11px] font-normal">
-                  保护快照 <code>{upgrade.safety_checkpoint_id}</code>
+                  {t("safetyTplUpgradeSnapshotPrefix")}{" "}
+                  <code>{upgrade.safety_checkpoint_id}</code>
                 </span>
               </div>
               <div>
-                本次已更新受控文件 ({upgrade.updated_files.length}):{" "}
-                {upgrade.updated_files.join(", ") || "无"}
+                {t("safetyTplUpgradeUpdated", {
+                  count: upgrade.updated_files.length,
+                  files: upgrade.updated_files.join(", ") || t("p2pNoneText"),
+                })}
               </div>
               <div>
-                完整保留业务文件 ({upgrade.preserved_user_files.length}):{" "}
-                {upgrade.preserved_user_files.slice(0, 8).join(", ") || "无"}
+                {t("safetyTplUpgradePreserved", {
+                  count: upgrade.preserved_user_files.length,
+                  files: upgrade.preserved_user_files.slice(0, 8).join(", ") || t("p2pNoneText"),
+                })}
               </div>
 
               {conflictedFiles.length > 0 && (
@@ -838,7 +861,7 @@ export default function WorkspaceSafetyTab({
                   className="space-y-2 rounded-lg border border-amber-300 bg-white p-3 text-slate-800"
                 >
                   <div className="font-semibold text-amber-900">
-                    本地改动冲突文件审核 ({conflictedFiles.length}) — 已安全保留您的原文件，新模板版本另存为 .template-new
+                    {t("safetyTplUpgradeConflictsTitle", { count: conflictedFiles.length })}
                   </div>
                   <div className="space-y-2">
                     {conflictedFiles.map((item) => {
@@ -867,7 +890,7 @@ export default function WorkspaceSafetyTab({
                                 {item.path}
                               </div>
                               <div className="font-mono text-[10px] text-slate-600">
-                                新模板文件：{item.new_file_path}（勾选表示同意用新模板覆盖本地版本）
+                                {t("safetyTplUpgradeConflictNewFile", { path: item.new_file_path })}
                               </div>
                             </div>
                           </label>
@@ -889,7 +912,9 @@ export default function WorkspaceSafetyTab({
                   className="space-y-2 rounded-lg border border-amber-300 bg-white p-3 text-slate-800"
                 >
                   <div className="font-semibold text-amber-900">
-                    新版本模板新增受控路径确认 ({pendingManagedPaths.length}) — 默认不自动写入，需逐项授权接管
+                    {t("safetyTplUpgradePendingPathsTitle", {
+                      count: pendingManagedPaths.length,
+                    })}
                   </div>
                   <div className="space-y-1.5">
                     {pendingManagedPaths.map((path) => {
@@ -935,7 +960,9 @@ export default function WorkspaceSafetyTab({
                     }}
                     className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100"
                   >
-                    {allSelected ? "取消全选" : "全选以上待审核项"}
+                    {allSelected
+                      ? t("safetyTplUpgradeDeselectAll")
+                      : t("safetyTplUpgradeSelectAll")}
                   </button>
                   <button
                     type="button"
@@ -949,7 +976,7 @@ export default function WorkspaceSafetyTab({
                     }
                     className="rounded-md bg-slate-900 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    按已勾选 {totalSelected} 项继续完成升级（需人工确认）
+                    {t("safetyTplUpgradeApplySelected", { count: totalSelected })}
                   </button>
                 </div>
               )}
@@ -959,7 +986,9 @@ export default function WorkspaceSafetyTab({
                   {upgrade.conflict_warnings.length > 0 && (
                     <>
                       <div className="font-semibold text-amber-900">
-                        升级差异与人工留意提醒 ({upgrade.conflict_warnings.length})
+                        {t("safetyTplUpgradeWarningsTitle", {
+                          count: upgrade.conflict_warnings.length,
+                        })}
                       </div>
                       <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
                         {upgrade.conflict_warnings.map((warn, idx) => (
@@ -970,15 +999,15 @@ export default function WorkspaceSafetyTab({
                   )}
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] font-medium text-amber-900">
                     <span>
-                      如需回退，点击右侧按钮或上方「恢复（需人工确认）」即可一键回到升级前状态（保护快照{" "}
-                      <code>{upgrade.safety_checkpoint_id}</code>）。
+                      {t("safetyTplUpgradeRollbackHintPrefix")}{" "}
+                      <code>{upgrade.safety_checkpoint_id}</code>).
                     </span>
                     <button
                       type="button"
                       onClick={() => controller.handleRestoreCheckpoint(upgrade.safety_checkpoint_id)}
                       className="inline-flex items-center gap-1 rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-700"
                     >
-                      <RotateCcw className="h-3 w-3" /> 立即还原升级前快照
+                      <RotateCcw className="h-3 w-3" /> {t("safetyTplUpgradeRollbackBtn")}
                     </button>
                   </div>
                 </div>
@@ -992,10 +1021,8 @@ export default function WorkspaceSafetyTab({
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-base font-semibold">桌面端安全自动更新（官方数字签名校验）</h2>
-            <p className="text-xs text-slate-500">
-              所有原生二进制更新均使用 Minisign 非对称签名验证，离线环境下自动安全保留当前版本。
-            </p>
+            <h2 className="text-base font-semibold">{t("safetyUpdaterTitle")}</h2>
+            <p className="text-xs text-slate-500">{t("safetyUpdaterDesc")}</p>
           </div>
           <button
             type="button"
@@ -1003,17 +1030,17 @@ export default function WorkspaceSafetyTab({
             onClick={() => void controller.handleCheckUpdate()}
             className="flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50 disabled:opacity-50"
           >
-            <RefreshCw className="h-3.5 w-3.5" /> 检查桌面端更新
+            <RefreshCw className="h-3.5 w-3.5" /> {t("safetyUpdaterCheckBtn")}
           </button>
         </div>
         {state.updateCheck && (
           <div className="space-y-2 rounded-xl bg-slate-50 p-3 text-xs text-slate-800">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                当前版本：<code>v{state.updateCheck.current_version}</code> ·{" "}
+                {t("safetyUpdaterCurrentVer")} <code>v{state.updateCheck.current_version}</code> ·{" "}
                 {state.updateCheck.update_available
-                  ? `可用新版本：v${state.updateCheck.latest_version ?? ""}`
-                  : "未检测到强制更新"}{" "}
+                  ? t("safetyUpdaterNewVer", { ver: state.updateCheck.latest_version ?? "" })
+                  : t("safetyUpdaterNoUpdate")}{" "}
                 · {state.updateCheck.detail}
               </div>
               {state.updateCheck.update_available && (
@@ -1025,7 +1052,9 @@ export default function WorkspaceSafetyTab({
                   className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
                 >
                   <Download className="h-3.5 w-3.5" />
-                  {state.installingUpdate ? "正在下载并验签安装..." : "下载并安装更新"}
+                  {state.installingUpdate
+                    ? t("safetyUpdaterInstalling")
+                    : t("safetyUpdaterInstallBtn")}
                 </button>
               )}
             </div>
@@ -1039,8 +1068,12 @@ export default function WorkspaceSafetyTab({
                 }`}
               >
                 {state.updateInstall.installed
-                  ? `更新已安装${state.updateInstall.version ? `（v${state.updateInstall.version}）` : ""}：`
-                  : "更新安装未完成："}
+                  ? t("safetyUpdaterInstalled", {
+                      verPart: state.updateInstall.version
+                        ? ` (v${state.updateInstall.version})`
+                        : "",
+                    })
+                  : t("safetyUpdaterInstallFailed")}
                 {state.updateInstall.detail}
               </div>
             )}

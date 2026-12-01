@@ -128,10 +128,10 @@ export default function OverviewTab({
   // 3-Step Project Creation Wizard
   const [wizardStep, setWizardStep] = useState<WizardStep>(1);
   const [initProfile, setInitProfile] = useState<ProjectProfile>("web");
-  const [initName, setInitName] = useState("我的第一个应用");
+  const [initName, setInitName] = useState(() => t("wizardDefaultProjectName"));
   const [dirManuallyEdited, setDirManuallyEdited] = useState(false);
   const [initDir, setInitDir] = useState(() =>
-    defaultBaseDir(profileInfo, slugifyProjectName("我的第一个应用", "web"))
+    defaultBaseDir(profileInfo, slugifyProjectName(t("wizardDefaultProjectName"), "web"))
   );
   const [templateMode, setTemplateMode] = useState<TemplateMode>("official");
   const [officialTpls, setOfficialTpls] = useState<OfficialTemplateSummaryDto[]>([]);
@@ -314,7 +314,11 @@ export default function OverviewTab({
       }
     } else {
       setBriefData(null);
-      setBriefSummary(`读取摘要失败：${briefRes.error?.message ?? "请检查项目路径"}`);
+      setBriefSummary(
+        t("overviewBriefLoadFailed", {
+          message: briefRes.error?.message ?? t("overviewBriefCheckPathHint"),
+        })
+      );
     }
     if (
       deltaRes.ok &&
@@ -385,7 +389,10 @@ export default function OverviewTab({
   const handleInstallRuntime = (rt: RuntimeCatalogItemDto) => {
     if (isGuidedSystemPkg(rt)) {
       setRuntimeFeedback(
-        `${rt.display_name} 属于系统级安装包，请通过官方安装引导安装：${rt.download_url_official}`
+        t("runtimeGuidedNotice", {
+          name: rt.display_name,
+          url: rt.download_url_official,
+        })
       );
       return;
     }
@@ -395,9 +402,8 @@ export default function OverviewTab({
     }
     const verifiedSha256 = rt.expected_sha256;
     setPendingL3({
-      title: `确认托管安装 ${rt.display_name}`,
-      description:
-        "系统将在隔离的 profile 运行时目录下载该工具并强制校验当前平台 SHA256 摘要，绝不污染宿主机全局环境。",
+      title: t("runtimeConfirmTitle", { name: rt.display_name }),
+      description: t("runtimeConfirmDesc"),
       targetSummary: `${rt.tool_id} ${rt.version} · SHA256 ${verifiedSha256.slice(0, 16)}...`,
       onConfirm: async () => {
         setInstallingTool(rt.tool_id);
@@ -419,7 +425,7 @@ export default function OverviewTab({
             );
             await loadRuntimes();
           } else {
-            setRuntimeFeedback(`${rt.tool_id}: ${res.error?.message ?? "安装失败"}`);
+            setRuntimeFeedback(`${rt.tool_id}: ${res.error?.message ?? t("runtimeInstallFailed")}`);
           }
         } finally {
           setInstallingTool(null);
@@ -444,9 +450,8 @@ export default function OverviewTab({
     const target = migrateTarget.trim();
     if (!target) return;
     setPendingL3({
-      title: "确认迁移 Runtimes 与模型存储目录",
-      description:
-        "该操作需人工确认，会将本机隔离运行时与模型缓存复制到目标目录并持久化重定向配置，可缓解系统主盘空间压力。",
+      title: t("storageMigrateConfirmTitle"),
+      description: t("storageMigrateConfirmDesc"),
       targetSummary: target,
       onConfirm: async () => {
         const res = await dispatch(null, {
@@ -459,7 +464,7 @@ export default function OverviewTab({
             `OK -> ${rep.new_runtimes_dir} (${rep.migrated_files} files, ${rep.migrated_kb} KB)`
           );
         } else {
-          setMigrateMsg(res.error?.message ?? "迁移失败");
+          setMigrateMsg(res.error?.message ?? t("storageMigrateFailed"));
         }
       },
     });
@@ -481,9 +486,8 @@ export default function OverviewTab({
       return;
     }
     setPendingL3({
-      title: "确认启用或修复 Windows WSL2",
-      description:
-        "该操作需人工确认，将在 Windows 宿主机执行 WSL2 虚拟化组件启用命令（可能触发系统重启提示）。",
+      title: t("wsl2ConfirmTitle"),
+      description: t("wsl2ConfirmDesc"),
       targetSummary: "wsl --install / wsl --update",
       onConfirm: async () => {
         await executeWslAssist(true);
@@ -508,18 +512,22 @@ export default function OverviewTab({
     });
     if (activeProjectRef.current !== targetDir) return;
     if (res.ok) {
-      setStatusMsg("已更新项目规格书草案并写入 specs/baseline.json。");
+      setStatusMsg(t("overviewSpecSaveOk"));
       await handleLoadBrief(targetDir, true);
     } else {
-      setStatusMsg(`保存规格书草案失败：${res.error?.message ?? ""}`);
+      setStatusMsg(t("overviewSpecSaveFail", { message: res.error?.message ?? "" }));
     }
   };
 
   const handleResolveDecision = (card: DecisionCardDto, optionId: string, optionLabel: string) => {
     const targetDir = projectDir;
     setPendingL3({
-      title: `拍板决策单 ${card.decision_id}`,
-      description: `问题：${card.question_plain}\n确认选定方案「${optionLabel}」？结果将写入 decisions/${card.decision_id}.json 并实时通知外部 Agent。`,
+      title: t("overviewDecisionConfirmTitle", { id: card.decision_id }),
+      description: t("overviewDecisionConfirmDesc", {
+        question: card.question_plain,
+        option: optionLabel,
+        id: card.decision_id,
+      }),
       targetSummary: `${card.decision_id} -> ${optionId} (${optionLabel})`,
       onConfirm: async () => {
         const res = await dispatch(targetDir, {
@@ -528,10 +536,14 @@ export default function OverviewTab({
         });
         if (activeProjectRef.current !== targetDir) return;
         if (res.ok) {
-          setDecisionFeedback(`已拍板 ${card.decision_id}：${optionLabel}`);
+          setDecisionFeedback(
+            t("overviewDecisionResolvedMsg", { id: card.decision_id, option: optionLabel })
+          );
           await handleLoadBrief(targetDir, false);
         } else {
-          setDecisionFeedback(`拍板失败：${res.error?.message ?? ""}`);
+          setDecisionFeedback(
+            t("overviewDecisionFailedMsg", { message: res.error?.message ?? "" })
+          );
         }
       },
     });
@@ -550,14 +562,13 @@ export default function OverviewTab({
       if (res.ok) {
         onSelectProjectDir(dest);
         onProjectsChanged();
-        setStatusMsg(`已初始化项目并绑定目录：${dest}`);
+        setStatusMsg(t("wizardInitDone", { dest }));
       } else if (isNonEmptyDirError(res.error)) {
         setPendingL3({
-          title: "目标目录已有文件，是否先备份再覆盖？",
-          description:
-            "目标目录已有文件，是否先自动创建安全快照再覆盖？系统会自动保留原有项目编号与备份快照，不覆盖您修改过的 AI 规则。",
+          title: t("safetyCtrlOverwriteTitle"),
+          description: t("safetyCtrlOverwriteOfficialDesc"),
           targetSummary: dest,
-          confirmLabel: "确认执行备份并覆盖",
+          confirmLabel: t("safetyCtrlOverwriteConfirmBtn"),
           danger: true,
           onConfirm: async () => {
             const retry = await dispatch(null, {
@@ -567,14 +578,20 @@ export default function OverviewTab({
             if (retry.ok) {
               onSelectProjectDir(dest);
               onProjectsChanged();
-              setStatusMsg(`已自动备份并覆盖初始化项目：${dest}`);
+              setStatusMsg(t("wizardInitOverwriteDone", { dest }));
             } else {
-              setStatusMsg(`覆盖初始化失败：${retry.error?.message ?? "未知错误"}`);
+              setStatusMsg(
+                t("wizardInitOverwriteFailed", {
+                  message: retry.error?.message ?? t("issuesUnknownError"),
+                })
+              );
             }
           },
         });
       } else {
-        setStatusMsg(`初始化失败：${res.error?.message ?? "未知错误"}`);
+        setStatusMsg(
+          t("wizardInitFailed", { message: res.error?.message ?? t("issuesUnknownError") })
+        );
       }
     } finally {
       setWizardBusy(false);
@@ -599,14 +616,13 @@ export default function OverviewTab({
       if (res.ok) {
         onSelectProjectDir(dest);
         onProjectsChanged();
-        setStatusMsg(`已从官方免费模板「${tpl.name}」创建项目至：${dest}`);
+        setStatusMsg(t("wizardOfficialCreated", { name: tpl.name, dest }));
       } else if (isNonEmptyDirError(res.error)) {
         setPendingL3({
-          title: "目标目录已有文件，是否先备份再覆盖？",
-          description:
-            "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再套用官方模板。",
+          title: t("safetyCtrlOverwriteTitle"),
+          description: t("safetyCtrlOverwriteOfficialDesc"),
           targetSummary: `${tpl.template_id} -> ${dest}`,
-          confirmLabel: "确认执行备份并覆盖",
+          confirmLabel: t("safetyCtrlOverwriteConfirmBtn"),
           danger: true,
           onConfirm: async () => {
             const retry = await dispatch(null, {
@@ -621,14 +637,16 @@ export default function OverviewTab({
             if (retry.ok) {
               onSelectProjectDir(dest);
               onProjectsChanged();
-              setStatusMsg(`已自动备份并从官方模板「${tpl.name}」覆盖创建项目至：${dest}`);
+              setStatusMsg(t("wizardOfficialOverwriteCreated", { name: tpl.name, dest }));
             } else {
-              setStatusMsg(`覆盖创建失败：${retry.error?.message ?? ""}`);
+              setStatusMsg(
+                t("wizardInitOverwriteFailed", { message: retry.error?.message ?? "" })
+              );
             }
           },
         });
       } else {
-        setStatusMsg(`实例化官方模板失败：${res.error?.message ?? ""}`);
+        setStatusMsg(t("wizardOfficialFailed", { message: res.error?.message ?? "" }));
       }
     } finally {
       setWizardBusy(false);
@@ -658,14 +676,18 @@ export default function OverviewTab({
         const list = (res.data as { templates: CloudTemplateItemDto[] }).templates;
         if (sourceKind === "official") {
           setCloudOfficialTpls(list.filter((item) => item.is_official || sourceKind === "official"));
-          setStatusMsg(`已同步 ${list.length} 个云端官方模板（${initProfile}）。`);
+          setStatusMsg(t("wizardCloudOfficialSynced", { count: list.length, profile: initProfile }));
         } else {
           setCloudCommunityTpls(list);
-          setStatusMsg(`已拉取 ${list.length} 个云端模板（${initProfile}）。`);
+          setStatusMsg(
+            t("wizardCloudCommunityLoaded", { count: list.length, profile: initProfile })
+          );
         }
       } else {
         setStatusMsg(
-          `拉取云端模板失败：${res.error?.message ?? "请检查云端 API 地址或网络连接"}`
+          t("wizardCloudLoadFailed", {
+            message: res.error?.message ?? t("wizardCloudLoadFallbackHint"),
+          })
         );
       }
     } finally {
@@ -678,8 +700,8 @@ export default function OverviewTab({
     const projName = initName.trim() || tpl.name;
     if (!dest) return;
     setPendingL3({
-      title: `从云端安装模板「${tpl.name}」`,
-      description: `将通过受签发的 CDN/S3 链接下载 .tplpkg（v${tpl.latest_version}）并在完成路径安全校验后实例化到本地目录。`,
+      title: t("wizardCloudInstallTitle", { name: tpl.name }),
+      description: t("wizardCloudInstallDesc", { version: tpl.latest_version }),
       targetSummary: `${tpl.id} -> ${dest}`,
       onConfirm: async () => {
         const res = await dispatch(null, {
@@ -693,16 +715,15 @@ export default function OverviewTab({
           },
         });
         if (res.ok) {
-          setStatusMsg(`云端模板安装成功：${dest}`);
+          setStatusMsg(t("wizardCloudInstalled", { dest }));
           onSelectProjectDir(dest);
           onProjectsChanged();
         } else if (isNonEmptyDirError(res.error)) {
           setPendingL3({
-            title: "目标目录已有文件，是否先备份再覆盖？",
-            description:
-              "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再安装云端模板。",
+            title: t("safetyCtrlOverwriteTitle"),
+            description: t("safetyCtrlOverwriteCloudDesc"),
             targetSummary: `${tpl.id} -> ${dest}`,
-            confirmLabel: "确认执行备份并覆盖",
+            confirmLabel: t("safetyCtrlOverwriteConfirmBtn"),
             danger: true,
             onConfirm: async () => {
               const retry = await dispatch(null, {
@@ -716,16 +737,18 @@ export default function OverviewTab({
                 },
               });
               if (retry.ok) {
-                setStatusMsg(`已自动备份并安装云端模板至：${dest}`);
+                setStatusMsg(t("wizardCloudOverwriteInstalled", { dest }));
                 onSelectProjectDir(dest);
                 onProjectsChanged();
               } else {
-                setStatusMsg(`覆盖安装失败：${retry.error?.message ?? ""}`);
+                setStatusMsg(
+                  t("wizardInitOverwriteFailed", { message: retry.error?.message ?? "" })
+                );
               }
             },
           });
         } else {
-          setStatusMsg(`安装失败：${res.error?.message ?? ""}`);
+          setStatusMsg(t("wizardCloudInstallFailed", { message: res.error?.message ?? "" }));
         }
       },
     });
@@ -758,7 +781,7 @@ export default function OverviewTab({
     } else {
       setLocalTplPreview(null);
       setLocalWizardAnswers({});
-      setStatusMsg(`预检失败：${res.error?.message ?? ""}`);
+      setStatusMsg(t("safetyCtrlPreviewFail", { message: res.error?.message ?? "" }));
     }
   };
 
@@ -782,8 +805,8 @@ export default function OverviewTab({
     if (res.ok) {
       setStatusMsg(
         opts.overwrite
-          ? `已自动备份并安全导入项目至：${dest}`
-          : `已通过安全确认并导入项目至：${dest}`
+          ? t("safetyCtrlImportOverwriteOk", { dest })
+          : t("safetyCtrlImportOk", { dest })
       );
       onSelectProjectDir(dest);
       onProjectsChanged();
@@ -791,11 +814,10 @@ export default function OverviewTab({
     }
     if (!opts.allowUnsigned && isUnsignedTemplateError(res.error)) {
       setPendingL3({
-        title: "警告：模板包缺少数字签名，是否继续导入？",
-        description:
-          "该本地 .tplpkg 模板包没有数字签名，无法验证作者身份与内容完整性。请仅在确认文件来源完全可信时继续导入。",
-        targetSummary: `${tplPath} -> ${dest}（未签名模板包）`,
-        confirmLabel: "确认执行并允许未签名导入",
+        title: t("safetyCtrlUnsignedTitle"),
+        description: t("safetyCtrlUnsignedDesc"),
+        targetSummary: t("safetyCtrlUnsignedTarget", { tplPath, dest }),
+        confirmLabel: t("safetyCtrlUnsignedConfirmBtn"),
         danger: true,
         onConfirm: async () => {
           await executeLocalTemplateImportAttempt(tplPath, dest, projName, {
@@ -809,11 +831,10 @@ export default function OverviewTab({
     }
     if (!opts.overwrite && isNonEmptyDirError(res.error)) {
       setPendingL3({
-        title: "目标目录已有文件，是否先备份再覆盖？",
-        description:
-          "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再导入该本地模板。",
+        title: t("safetyCtrlOverwriteTitle"),
+        description: t("safetyCtrlOverwriteLocalDesc"),
         targetSummary: `${tplPath} -> ${dest}`,
-        confirmLabel: "确认执行备份并覆盖",
+        confirmLabel: t("safetyCtrlOverwriteConfirmBtn"),
         danger: true,
         onConfirm: async () => {
           await executeLocalTemplateImportAttempt(tplPath, dest, projName, {
@@ -825,16 +846,21 @@ export default function OverviewTab({
       });
       return;
     }
-    setStatusMsg(`${opts.overwrite ? "覆盖导入失败" : "导入失败"}：${res.error?.message ?? ""}`);
+    setStatusMsg(
+      opts.overwrite
+        ? t("safetyCtrlImportOverwriteFail", { message: res.error?.message ?? "" })
+        : t("safetyCtrlImportFail", { message: res.error?.message ?? "" })
+    );
   };
 
   const handleImportLocalTemplate = () => {
     const tplPath = localTplPath.trim();
     const dest = initDir.trim();
-    const projName = initName.trim() || localTplPreview?.manifest.name || "导入项目";
+    const projName =
+      initName.trim() || localTplPreview?.manifest.name || t("wizardLocalDefaultProjName");
     if (!tplPath || !dest) return;
     if (localTplPreview?.recipe_valid === false) {
-      setStatusMsg("模板环境配置语法校验失败，禁止导入。");
+      setStatusMsg(t("wizardRecipeInvalidBanner"));
       return;
     }
     const missingRequired = (localTplPreview?.wizard_fields ?? []).filter(
@@ -842,18 +868,19 @@ export default function OverviewTab({
     );
     if (missingRequired.length > 0) {
       setStatusMsg(
-        `请先填写必填模板向导参数：${missingRequired.map((f) => f.title || f.key).join("、")}`
+        t("wizardMissingRequiredParams", {
+          fields: missingRequired.map((f) => f.title || f.key).join(", "),
+        })
       );
       return;
     }
     const answersSnapshot = { ...localWizardAnswers };
     if (localTplPreview?.signature_trust_level === "unsigned") {
       setPendingL3({
-        title: "警告：模板包缺少数字签名，是否继续导入？",
-        description:
-          "安全预检显示该本地 .tplpkg 模板包没有数字签名，无法验证作者身份与文件完整性。请仅在确认文件来源完全可信时继续导入。",
-        targetSummary: `${tplPath} -> ${dest}（未签名模板包）`,
-        confirmLabel: "确认执行并允许未签名导入",
+        title: t("safetyCtrlUnsignedTitle"),
+        description: t("safetyCtrlUnsignedDesc"),
+        targetSummary: t("safetyCtrlUnsignedTarget", { tplPath, dest }),
+        confirmLabel: t("safetyCtrlUnsignedConfirmBtn"),
         danger: true,
         onConfirm: async () => {
           await executeLocalTemplateImportAttempt(tplPath, dest, projName, {
@@ -866,9 +893,8 @@ export default function OverviewTab({
       return;
     }
     setPendingL3({
-      title: "确认从本地 .tplpkg 安全导入新项目",
-      description:
-        "导入前将再次校验归档路径穿越与权限清单，并向目标目录写入项目骨架与 .template-lock.json。",
+      title: t("wizardLocalConfirmTitle"),
+      description: t("wizardLocalConfirmDesc"),
       targetSummary: `${tplPath} -> ${dest}`,
       onConfirm: async () => {
         await executeLocalTemplateImportAttempt(tplPath, dest, projName, {
@@ -883,14 +909,17 @@ export default function OverviewTab({
   const handleFreezeSpec = () => {
     const targetDir = projectDir;
     setPendingL3({
-      title: "确认拍板冻结规格基线",
-      description:
-        "冻结后 specs/baseline.json 将标记为正式基线，后续重大变更将通过 OpenSpec changes/ 增量提案管理。",
+      title: t("overviewFreezeConfirmTitle"),
+      description: t("overviewFreezeConfirmDesc"),
       targetSummary: targetDir,
       onConfirm: async () => {
         const res = await dispatch(targetDir, { command: "spec_freeze" });
         if (activeProjectRef.current !== targetDir) return;
-        setStatusMsg(res.ok ? "规格书已由人类拍板冻结。" : `冻结提示：${res.error?.message ?? ""}`);
+        setStatusMsg(
+          res.ok
+            ? t("overviewFreezeSuccess")
+            : t("overviewFreezeNoticePrefix", { message: res.error?.message ?? "" })
+        );
         await handleLoadBrief(targetDir, true);
       },
     });
@@ -911,10 +940,10 @@ export default function OverviewTab({
     if (res.ok) {
       setDeltaTitle("");
       setDeltaSummary("");
-      setStatusMsg("已创建 OpenSpec 需求变更提案并自动写入 FTS5 索引。");
+      setStatusMsg(t("overviewDeltaCreated"));
       await handleLoadBrief(targetDir, false);
     } else {
-      setStatusMsg(`创建变更提案失败：${res.error?.message ?? ""}`);
+      setStatusMsg(t("overviewDeltaFailed", { message: res.error?.message ?? "" }));
     }
   };
 
@@ -927,53 +956,59 @@ export default function OverviewTab({
   const mainlineSteps = [
     {
       num: "①",
-      label: "建项目",
+      label: t("overviewStep1Label"),
       done: Boolean(projectDir.trim() && briefData),
-      status: briefData ? briefData.project.name : "待创建/选择",
+      status: briefData ? briefData.project.name : t("overviewStep1Pending"),
       onClick: () => wizardSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
     },
     {
       num: "②",
-      label: "连 AI 工具",
+      label: t("overviewStep2Label"),
       done: connectedAgentsCount > 0,
-      status: connectedAgentsCount > 0 ? `已连 ${connectedAgentsCount} 个` : "前往一键接入",
+      status:
+        connectedAgentsCount > 0
+          ? t("overviewStep2Done", { count: connectedAgentsCount })
+          : t("overviewStep2Pending"),
       onClick: () => onNavigate?.("issues"),
     },
     {
       num: "③",
-      label: "定需求",
+      label: t("overviewStep3Label"),
       done: Boolean(briefData?.spec),
       status: briefData?.project.spec_frozen
-        ? "规格已冻结"
+        ? t("overviewStep3Frozen")
         : briefData?.spec
-          ? "草案已保存"
-          : "待写大白话需求",
+          ? t("overviewStep3Draft")
+          : t("overviewStep3Pending"),
       onClick: () => specSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
     },
     {
       num: "④",
-      label: "等 AI 提测",
+      label: t("overviewStep4Label"),
       done: testingCardsCount > 0 || doneCardsCount > 0,
       status:
         testingCardsCount > 0
-          ? `${testingCardsCount} 张待测`
+          ? t("overviewStep4Testing", { count: testingCardsCount })
           : boardCards.length > 0
-            ? `进行中 ${boardCards.length} 张`
-            : "前往看板查看",
+            ? t("overviewStep4Doing", { count: boardCards.length })
+            : t("overviewStep4Pending"),
       onClick: () => onNavigate?.("board"),
     },
     {
       num: "⑤",
-      label: "点验收",
+      label: t("overviewStep5Label"),
       done: doneCardsCount > 0,
-      status: doneCardsCount > 0 ? `已验收 ${doneCardsCount} 张` : "去预览与复测",
+      status:
+        doneCardsCount > 0
+          ? t("overviewStep5Done", { count: doneCardsCount })
+          : t("overviewStep5Pending"),
       onClick: () => onNavigate?.(testingCardsCount > 0 ? "board" : "preview"),
     },
     {
       num: "⑥",
-      label: "打包交付",
+      label: t("overviewStep6Label"),
       done: false,
-      status: "体检与导出",
+      status: t("overviewStep6Status"),
       onClick: () => onNavigate?.("delivery"),
     },
   ];
@@ -985,9 +1020,9 @@ export default function OverviewTab({
         <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-emerald-950">
             <Sparkles className="h-4 w-4 text-emerald-600" />
-            <span>新手 6 步主线引导</span>
+            <span>{t("overviewMainlineTitle")}</span>
             <span className="text-xs font-normal text-emerald-800">
-              （按顺序点击即可走通从建项目到上线交付全流程）
+              {t("overviewMainlineSubtitle")}
             </span>
           </div>
           {briefData && briefData.open_issues_count > 0 && (
@@ -996,7 +1031,7 @@ export default function OverviewTab({
               onClick={() => onNavigate?.("issues")}
               className="rounded-full bg-rose-100 px-2.5 py-0.5 text-[11px] font-medium text-rose-800 hover:bg-rose-200"
             >
-              待修问题 {briefData.open_issues_count} 条 →
+              {t("overviewOpenIssuesBadge", { count: briefData.open_issues_count })}
             </button>
           )}
         </div>
@@ -1185,7 +1220,7 @@ export default function OverviewTab({
             </div>
           </div>
         ) : (
-          <p className="text-sm text-slate-500">正在探测本机硬件配置...</p>
+          <p className="text-sm text-slate-500">{t("hwDoctorProbing")}</p>
         )}
       </section>
 
@@ -1271,7 +1306,10 @@ export default function OverviewTab({
                         rel="noopener noreferrer"
                         onClick={() =>
                           setRuntimeFeedback(
-                            `${rt.display_name} 官方系统安装指南：${rt.download_url_official}（安装完成后点击顶部「刷新体检」自动识别）`
+                            t("runtimeGuidedLinkFeedback", {
+                              name: rt.display_name,
+                              url: rt.download_url_official,
+                            })
                           )
                         }
                         className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium text-slate-800 hover:bg-slate-100"
@@ -1755,7 +1793,7 @@ export default function OverviewTab({
                   </div>
 
                   {localTplPreview && (() => {
-                    const trust = signatureTrustBadge(localTplPreview.signature_trust_level);
+                    const trust = signatureTrustBadge(localTplPreview.signature_trust_level, t);
                     const wizardFields = Array.isArray(localTplPreview.wizard_fields)
                       ? localTplPreview.wizard_fields
                       : [];
@@ -1790,13 +1828,13 @@ export default function OverviewTab({
                           </span>
                           {recipeInvalid && (
                             <span className="rounded border border-rose-300 bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
-                              配置语法校验失败
+                              {t("wizardRecipeInvalidBadge")}
                             </span>
                           )}
                         </div>
                         {recipeInvalid && (
                           <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800">
-                            模板内的环境配置语法校验未通过，已禁止导入。
+                            {t("wizardRecipeInvalidBanner")}
                           </div>
                         )}
                         {localTplPreview.safety_warnings.length > 0 && (
@@ -1809,7 +1847,7 @@ export default function OverviewTab({
                         {wizardFields.length > 0 && (
                           <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5">
                             <div className="font-semibold text-slate-700">
-                              模板向导参数配置
+                              {t("wizardParamsHeading")}
                             </div>
                             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                               {wizardFields.map((field) => {
@@ -1836,7 +1874,9 @@ export default function OverviewTab({
                                         }
                                         className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
                                       >
-                                        {!field.required && <option value="">（留空）</option>}
+                                        {!field.required && (
+                                          <option value="">{t("wizardSelectEmptyOption")}</option>
+                                        )}
                                         {field.options.map((opt) => (
                                           <option key={opt} value={opt}>
                                             {opt}
@@ -1926,20 +1966,20 @@ export default function OverviewTab({
           <div className="mb-4 flex items-center justify-between">
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-5 w-5 text-emerald-600" />
-              <h2 className="text-base font-semibold">当前项目规范与白话概览</h2>
+              <h2 className="text-base font-semibold">{t("overviewSpecSectionTitle")}</h2>
             </div>
             <div className="flex gap-2">
               <button
                 onClick={() => void handleLoadBrief(projectDir, true)}
                 className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium hover:bg-slate-50"
               >
-                读取 Brief
+                {t("overviewReadBriefBtn")}
               </button>
               <button
                 onClick={() => handleFreezeSpec()}
                 className="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-700"
               >
-                拍板冻结基线（需人工确认）
+                {t("overviewFreezeSpecBtn")}
               </button>
             </div>
           </div>
@@ -1948,28 +1988,30 @@ export default function OverviewTab({
             <div className="space-y-3 text-xs">
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <div className="rounded-xl bg-slate-50 p-2.5">
-                  <div className="text-[11px] text-slate-500">类型与规格状态</div>
+                  <div className="text-[11px] text-slate-500">{t("overviewProfileStateLabel")}</div>
                   <div className="mt-0.5 font-semibold text-slate-800">
                     {briefData.project.profile} ·{" "}
-                    {briefData.project.spec_frozen ? "已冻结" : "草拟中"}
+                    {briefData.project.spec_frozen
+                      ? t("overviewSpecFrozen")
+                      : t("overviewSpecDrafting")}
                   </div>
                 </div>
                 <div className="rounded-xl bg-slate-50 p-2.5">
-                  <div className="text-[11px] text-slate-500">任务卡片</div>
+                  <div className="text-[11px] text-slate-500">{t("overviewCardsLabel")}</div>
                   <div className="mt-0.5 font-semibold text-slate-800">
-                    {briefData.board_cards_count} 张
+                    {t("overviewCardsCount", { count: briefData.board_cards_count })}
                   </div>
                 </div>
                 <div className="rounded-xl bg-slate-50 p-2.5">
-                  <div className="text-[11px] text-slate-500">待办决策</div>
+                  <div className="text-[11px] text-slate-500">{t("overviewDecisionsLabel")}</div>
                   <div className="mt-0.5 font-semibold text-amber-700">
-                    {briefData.pending_decisions_count} 条
+                    {t("overviewCountItems", { count: briefData.pending_decisions_count })}
                   </div>
                 </div>
                 <div className="rounded-xl bg-slate-50 p-2.5">
-                  <div className="text-[11px] text-slate-500">待修 Issue</div>
+                  <div className="text-[11px] text-slate-500">{t("overviewOpenIssuesLabel")}</div>
                   <div className="mt-0.5 font-semibold text-rose-700">
-                    {briefData.open_issues_count} 条
+                    {t("overviewCountItems", { count: briefData.open_issues_count })}
                   </div>
                 </div>
               </div>
@@ -1989,24 +2031,24 @@ export default function OverviewTab({
 
               {/* Plain Spec Editor */}
               <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
-                <div className="font-semibold text-slate-800">项目规格书 (specs/baseline.json)</div>
+                <div className="font-semibold text-slate-800">{t("overviewSpecEditorTitle")}</div>
                 <input
                   value={specTitle}
                   onChange={(e) => setSpecTitle(e.target.value)}
-                  placeholder="规格书标题（如：电商后台 MVP 规格）"
+                  placeholder={t("overviewSpecTitlePlaceholder")}
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
                 />
                 <input
                   value={specSummary}
                   onChange={(e) => setSpecSummary(e.target.value)}
-                  placeholder="一句话大白话说明产品目标"
+                  placeholder={t("overviewSpecSummaryPlaceholder")}
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
                 />
                 <textarea
                   rows={2}
                   value={specCriteria}
                   onChange={(e) => setSpecCriteria(e.target.value)}
-                  placeholder="白话验收标准（每行一条）"
+                  placeholder={t("overviewSpecCriteriaPlaceholder")}
                   className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
                 />
                 <div className="flex items-center justify-between">
@@ -2014,13 +2056,13 @@ export default function OverviewTab({
                     onClick={() => void handleProposeSpec()}
                     className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
                   >
-                    保存规格书草案
+                    {t("overviewSaveSpecBtn")}
                   </button>
                   <button
                     onClick={() => setShowRawBrief((v) => !v)}
                     className="text-[11px] text-slate-500 underline hover:text-slate-800"
                   >
-                    {showRawBrief ? "隐藏原始 Brief JSON" : "展开原始 Brief JSON"}
+                    {showRawBrief ? t("overviewHideRawBrief") : t("overviewShowRawBrief")}
                   </button>
                 </div>
               </div>
@@ -2037,7 +2079,7 @@ export default function OverviewTab({
             </pre>
           ) : (
             <p className="text-xs text-slate-500">
-              在顶部输入或创建项目目录后，点击「读取 Brief」查看规格冻结状态、环境健康、端口租约与待办统计。
+              {t("overviewBriefEmptyHint")}
             </p>
           )}
 
@@ -2054,7 +2096,7 @@ export default function OverviewTab({
             </div>
             {decisions.length === 0 ? (
               <p className="text-[11px] text-slate-400">
-                暂无 Agent 发起的待决策卡片；当外部 Agent 遇需求歧义调用 request_user_decision 时将自动出现在这里。
+                {t("overviewDecisionEmptyHint")}
               </p>
             ) : (
               <div className="max-h-48 space-y-2 overflow-y-auto pr-1 text-xs">
@@ -2072,7 +2114,9 @@ export default function OverviewTab({
                             : "bg-amber-100 text-amber-800"
                         }`}
                       >
-                        {card.status === "resolved" ? "已拍板" : "待你选择"}
+                        {card.status === "resolved"
+                          ? t("overviewDecisionResolved")
+                          : t("overviewDecisionPending")}
                       </span>
                     </div>
                     {card.context_plain && (
@@ -2112,26 +2156,26 @@ export default function OverviewTab({
           <div className="mt-4 space-y-2 border-t border-slate-100 pt-3">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
               <FileDiff className="h-4 w-4 text-emerald-600" />
-              变更增量提案 (changes/ · {deltas.length})
+              {t("overviewDeltaTitle", { count: deltas.length })}
             </div>
             <div className="flex gap-2 text-xs">
               <input
                 value={deltaTitle}
                 onChange={(e) => setDeltaTitle(e.target.value)}
-                placeholder="新增变更标题（如：增加导出账单）"
+                placeholder={t("overviewDeltaTitlePlaceholder")}
                 className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1"
               />
               <input
                 value={deltaSummary}
                 onChange={(e) => setDeltaSummary(e.target.value)}
-                placeholder="白话改动说明"
+                placeholder={t("overviewDeltaSummaryPlaceholder")}
                 className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1"
               />
               <button
                 onClick={() => void handleProposeDelta()}
                 className="rounded-lg bg-slate-900 px-2.5 py-1 text-white hover:bg-slate-800"
               >
-                提交提案
+                {t("overviewDeltaSubmitBtn")}
               </button>
             </div>
             {deltas.length > 0 && (

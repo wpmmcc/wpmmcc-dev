@@ -68,7 +68,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 ADMIN_SECRET = "portal-e2e-admin"
 ADMIN_TOTP_SECRET = "JBSWY3DPEHPK3PXP"
-ADMIN_ACTOR = "portal-e2e-admin@wpmmcc.dev"
+BOOTSTRAP_ADMIN_ACTOR = "bootstrap:root-admin"
 BILLING_HMAC_SECRET = "portal-e2e-billing"
 
 CREATOR_EMAIL = "creator@portal-e2e.test"
@@ -1566,18 +1566,27 @@ class PortalBrowserE2E:
             desc="AdminConsolePanel rendered",
         )
 
+        has_client_actor_input = cdp.eval_js(
+            'Boolean(document.querySelector(\'input[placeholder*="X-Admin-Actor"]\'))'
+        )
+        self.assert_true(
+            not has_client_actor_input,
+            "AdminConsolePanel must not render client-supplied X-Admin-Actor input",
+        )
+
         totp_code = compute_totp(ADMIN_TOTP_SECRET)
         cdp.set_input_value('input[placeholder="X-Admin-Secret（必填）"]', ADMIN_SECRET)
         cdp.set_input_value('input[placeholder="X-Admin-Totp（可选 6 位 MFA 验证码）"]', totp_code)
-        cdp.set_input_value('input[placeholder="X-Admin-Actor（审计操作人标识）"]', ADMIN_ACTOR)
         cdp.click_button_text("验证并进入管理后台", exact=True)
 
         cdp.wait_for(
             'document.body.innerText.includes("已验证解锁") && '
+            'document.querySelector(\'[data-testid="admin-identity-badge"]\')?.innerText?.includes("bootstrap:root-admin") && '
+            'document.querySelector(\'[data-testid="admin-role-badge"]\')?.innerText?.includes("super_admin") && '
             'document.body.innerText.includes("$30.00") && '
             'document.body.innerText.includes("¥0.00") && '
             'Boolean(document.querySelector("pre"))',
-            desc="Admin Console unlocked and USD/CNY separated overview KPI cards rendered",
+            desc="Admin Console unlocked with server-derived identity/role and USD/CNY KPI cards rendered",
         )
         overview_raw = cdp.eval_js('document.querySelector("pre")?.innerText || ""')
         overview_data = json.loads(str(overview_raw))
@@ -1643,17 +1652,202 @@ class PortalBrowserE2E:
         )
         self.pass_check(f"Uploaded Official System Template `{official_slug}` via Admin Console file input")
 
-        # Switch to Audit Logs tab and verify table renders audit entries
+        # Switch to Audit Logs tab and verify table renders server-derived bootstrap actor
         cdp.click_button_text("审计日志", exact=False)
         audit_rows_count = cdp.wait_for(
             f"""(() => {{
                 const rows = Array.from(document.querySelectorAll("table tbody tr"));
-                const hasActor = rows.some((r) => (r.innerText || "").includes({json.dumps(ADMIN_ACTOR)}));
+                const hasActor = rows.some((r) => (r.innerText || "").includes({json.dumps(BOOTSTRAP_ADMIN_ACTOR)}));
                 return hasActor ? rows.length : 0;
             }})()""",
-            desc="Admin Audit Logs table populated",
+            desc="Admin Audit Logs table populated with bootstrap:root-admin",
         )
-        self.pass_check(f"Verified Admin Audit Logs table rendered ({audit_rows_count} entries with actor `{ADMIN_ACTOR}`)")
+        self.pass_check(
+            f"Verified Admin Audit Logs table rendered ({audit_rows_count} entries with server-derived `{BOOTSTRAP_ADMIN_ACTOR}`)"
+        )
+
+        # Panel 6B: Multi-Admin Session Login + RBAC 403 Boundary & Spoofed X-Admin-Actor Rejection
+        super_email = "e2e-super@wpmmcc.dev"
+        super_pass = "SuperAdminE2E!2026"
+        billing_email = "e2e-billing@wpmmcc.dev"
+        billing_pass = "BillingAdminE2E!2026"
+        reviewer_email = "e2e-reviewer@wpmmcc.dev"
+        reviewer_pass = "ReviewerE2E!2026"
+
+        bootstrap_hdrs = {
+            "X-Admin-Secret": ADMIN_SECRET,
+            "X-Admin-Totp": compute_totp(ADMIN_TOTP_SECRET),
+        }
+        for adm_email, adm_pw, adm_role in (
+            (super_email, super_pass, "super_admin"),
+            (billing_email, billing_pass, "billing_admin"),
+            (reviewer_email, reviewer_pass, "template_reviewer"),
+        ):
+            st, body = http_json(
+                f"{self.cloud_url}/v1/admin/admin-users",
+                method="POST",
+                json_body={"email": adm_email, "password": adm_pw, "role": adm_role},
+                headers=bootstrap_hdrs,
+            )
+            self.assert_true(
+                st in (200, 201) and body.get("ok"),
+                f"Failed to create admin user {adm_email} ({adm_role}): HTTP {st} {body}",
+            )
+
+        # Negative RBAC checks via Python http_json (keeps Chrome CDP network_log_errors clean)
+        st, billing_login = http_json(
+            f"{self.cloud_url}/v1/admin/auth/login",
+            method="POST",
+            json_body={"email": billing_email, "password": billing_pass},
+        )
+        self.assert_true(
+            st == 200 and str(billing_login.get("access_token", "")).startswith("adm_"),
+            f"billing_admin login failed: HTTP {st} {billing_login}",
+        )
+        billing_token = billing_login["access_token"]
+        st_forbidden_tpl, body_forbidden_tpl = http_json(
+            f"{self.cloud_url}/v1/admin/templates",
+            method="GET",
+            token=billing_token,
+        )
+        self.assert_true(
+            st_forbidden_tpl == 403 and body_forbidden_tpl.get("code") == "FORBIDDEN",
+            f"Expected billing_admin GET /v1/admin/templates -> 403 FORBIDDEN, got HTTP {st_forbidden_tpl} {body_forbidden_tpl}",
+        )
+        st_allowed_ord, _ = http_json(
+            f"{self.cloud_url}/v1/admin/orders",
+            method="GET",
+            token=billing_token,
+        )
+        self.assert_true(
+            st_allowed_ord == 200,
+            f"Expected billing_admin GET /v1/admin/orders -> 200, got HTTP {st_allowed_ord}",
+        )
+
+        st, reviewer_login = http_json(
+            f"{self.cloud_url}/v1/admin/auth/login",
+            method="POST",
+            json_body={"email": reviewer_email, "password": reviewer_pass},
+        )
+        self.assert_true(
+            st == 200 and str(reviewer_login.get("access_token", "")).startswith("adm_"),
+            f"template_reviewer login failed: HTTP {st} {reviewer_login}",
+        )
+        reviewer_token = reviewer_login["access_token"]
+        st_forbidden_ord, body_forbidden_ord = http_json(
+            f"{self.cloud_url}/v1/admin/orders",
+            method="GET",
+            token=reviewer_token,
+        )
+        self.assert_true(
+            st_forbidden_ord == 403 and body_forbidden_ord.get("code") == "FORBIDDEN",
+            f"Expected template_reviewer GET /v1/admin/orders -> 403 FORBIDDEN, got HTTP {st_forbidden_ord} {body_forbidden_ord}",
+        )
+
+        # Spoofed X-Admin-Actor header MUST be ignored in favor of server-derived admin_users.email
+        st, super_login = http_json(
+            f"{self.cloud_url}/v1/admin/auth/login",
+            method="POST",
+            json_body={"email": super_email, "password": super_pass},
+        )
+        self.assert_true(
+            st == 200 and str(super_login.get("access_token", "")).startswith("adm_"),
+            f"super_admin login failed: HTTP {st} {super_login}",
+        )
+        super_token = super_login["access_token"]
+        spoofed_actor = "spoofed-evil@attacker.test"
+        st_spoof, body_spoof = http_json(
+            f"{self.cloud_url}/v1/admin/admin-users",
+            method="POST",
+            json_body={
+                "email": "e2e-audit-target@wpmmcc.dev",
+                "password": "TargetPass!2026",
+                "role": "template_reviewer",
+            },
+            headers={"X-Admin-Actor": spoofed_actor},
+            token=super_token,
+        )
+        self.assert_true(
+            st_spoof in (200, 201) and body_spoof.get("ok"),
+            f"super_admin create admin user failed: HTTP {st_spoof} {body_spoof}",
+        )
+        st_logs, logs_body = http_json(
+            f"{self.cloud_url}/v1/admin/audit-logs",
+            method="GET",
+            token=super_token,
+        )
+        self.assert_true(st_logs == 200, f"GET /v1/admin/audit-logs failed: HTTP {st_logs}")
+        audit_items = logs_body.get("logs") or logs_body.get("audit_logs") or []
+        self.assert_true(
+            all(spoofed_actor not in json.dumps(item) for item in audit_items),
+            f"Spoofed X-Admin-Actor leaked into audit logs: {audit_items}",
+        )
+        self.assert_true(
+            any(
+                (item.get("admin_actor") or item.get("actor")) == super_email
+                for item in audit_items
+            ),
+            f"Expected server-derived `{super_email}` in audit logs, got: {audit_items[:5]}",
+        )
+        self.pass_check(
+            "Verified RBAC 403 boundaries (billing_admin / template_reviewer) and spoofed X-Admin-Actor rejection"
+        )
+
+        # Browser UI Session Login as template_reviewer (role-gated tabs, zero 403 browser fetches)
+        cdp.click_button_text("锁定后台", exact=False)
+        cdp.wait_for(
+            'document.body.innerText.includes("验证并进入管理后台")',
+            desc="Admin Console locked cleanly",
+        )
+        cdp.click_selector('[data-testid="admin-auth-mode-session"]')
+        cdp.wait_for(
+            'Boolean(document.querySelector(\'input[placeholder="管理员邮箱 (Admin Email)"]\'))',
+            desc="Admin Session Login inputs rendered",
+        )
+        cdp.set_input_value('input[placeholder="管理员邮箱 (Admin Email)"]', reviewer_email)
+        cdp.set_input_value('input[placeholder="管理员密码 (Password)"]', reviewer_pass)
+        cdp.click_button_text("登录并进入管理后台", exact=True)
+        cdp.wait_for(
+            f'document.querySelector(\'[data-testid="admin-identity-badge"]\')?.innerText?.includes({json.dumps(reviewer_email)}) && '
+            'document.querySelector(\'[data-testid="admin-role-badge"]\')?.innerText?.includes("template_reviewer") && '
+            'Boolean(document.querySelector(\'[data-testid="admin-tab-templates"]\')) && '
+            '!document.querySelector(\'[data-testid="admin-tab-users"]\') && '
+            '!document.querySelector(\'[data-testid="admin-tab-orders"]\') && '
+            '!document.querySelector(\'[data-testid="admin-tab-audit"]\')',
+            desc="template_reviewer session UI unlocked with strict RBAC tab gating",
+        )
+        self.pass_check(
+            f"Verified UI Session Login as `{reviewer_email}` (role=template_reviewer) hides unpermitted tabs with zero 403 calls"
+        )
+
+        # Browser UI Session Login as super_admin -> verify admin_users.email in Audit Logs
+        cdp.click_button_text("锁定后台", exact=False)
+        cdp.wait_for(
+            'Boolean(document.querySelector(\'[data-testid="admin-auth-mode-session"]\'))',
+            desc="Admin Console locked after reviewer session",
+        )
+        cdp.click_selector('[data-testid="admin-auth-mode-session"]')
+        cdp.set_input_value('input[placeholder="管理员邮箱 (Admin Email)"]', super_email)
+        cdp.set_input_value('input[placeholder="管理员密码 (Password)"]', super_pass)
+        cdp.click_button_text("登录并进入管理后台", exact=True)
+        cdp.wait_for(
+            f'document.querySelector(\'[data-testid="admin-identity-badge"]\')?.innerText?.includes({json.dumps(super_email)}) && '
+            'document.querySelector(\'[data-testid="admin-role-badge"]\')?.innerText?.includes("super_admin") && '
+            'Boolean(document.querySelector(\'[data-testid="admin-tab-audit"]\'))',
+            desc="super_admin session UI unlocked with full RBAC tabs",
+        )
+        cdp.click_button_text("审计日志", exact=False)
+        super_audit_rows = cdp.wait_for(
+            f"""(() => {{
+                const rows = Array.from(document.querySelectorAll("table tbody tr"));
+                const hasSuperEmail = rows.some((r) => (r.innerText || "").includes({json.dumps(super_email)}));
+                return hasSuperEmail ? rows.length : 0;
+            }})()""",
+            desc="Audit Logs table shows session super_admin email",
+        )
+        self.pass_check(
+            f"Verified UI Session Login as `{super_email}` (role=super_admin) and Audit Logs shows `{super_email}` ({super_audit_rows} entries)"
+        )
 
         # Final zero-error assertions
         self.assert_true(

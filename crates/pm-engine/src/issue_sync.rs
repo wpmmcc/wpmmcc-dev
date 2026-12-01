@@ -315,6 +315,9 @@ pub async fn sync_external_board(
                     baseline_commit: None,
                     changed_files: vec![],
                     unattributed_dirty_count: 0,
+                    attributed_files: vec![],
+                    heuristic_mtime_files: vec![],
+                    unattributed_dirty_files: vec![],
                 };
                 atomic_write_json(&card_path, &card)?;
                 pulled_count += 1;
@@ -425,6 +428,9 @@ mod tests {
             baseline_commit: None,
             changed_files: vec![],
             unattributed_dirty_count: 0,
+            attributed_files: vec![],
+            heuristic_mtime_files: vec![],
+            unattributed_dirty_files: vec![],
         };
         atomic_write_json(&dir.join("board/TASK-LOCAL-1.json"), &local_card).unwrap();
 

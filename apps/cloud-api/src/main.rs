@@ -1,10 +1,14 @@
 //! Executable entrypoint for the `wpmmcc-cloud-api` lightweight commercial control plane.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
 use tokio::net::TcpListener;
-use wpmmcc_cloud_api::{CloudState, build_router, db::CloudDb, pg_store::PgMirrorStore};
+use wpmmcc_cloud_api::{
+    CloudState, admin, auth, build_router, db::CloudDb, payment_providers,
+    pg_store::PgMirrorStore,
+};
 
 #[derive(Parser)]
 #[command(name = "wpmmcc-cloud-api", version)]
@@ -70,6 +74,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         state = state.with_pg_store(pg);
     }
+
+    admin::seed_bootstrap_admin_from_env(&state).await?;
+    let _email_worker = if state.has_mail_delivery() {
+        Some(auth::spawn_email_outbox_worker(
+            state.clone(),
+            Duration::from_secs(15),
+        ))
+    } else {
+        None
+    };
+    let _wechat_cert_reloader = if state.wechat_platform_certs_path.is_some() {
+        Some(payment_providers::spawn_wechat_cert_reloader(
+            state.clone(),
+            Duration::from_secs(30),
+        ))
+    } else {
+        None
+    };
 
     let listener = TcpListener::bind(&cli.listen).await?;
     tracing::info!(

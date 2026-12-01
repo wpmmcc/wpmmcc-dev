@@ -4,7 +4,9 @@
 //! - WeChat Pay v3: Official `WECHATPAY2-SHA256-RSA2048` + `AEAD_AES_256_GCM` decryption
 //! - Custom HMAC Proxy: strictly isolated under `custom_hmac_proxy` / `/v1/billing/webhook/custom-hmac-proxy`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::sync::RwLock;
 use std::time::Duration as StdDuration;
 
 use axum::{
@@ -22,13 +24,14 @@ use ring::rand::SystemRandom;
 use ring::signature::{
     RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256, RsaKeyPair, UnparsedPublicKey,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
     CloudError, CloudState,
+    admin::{self, AdminRole},
     billing::{self, OrderRecord},
-    storage::hmac_sha256_hex,
+    storage::{hmac_sha256_hex, sha256_hex},
 };
 
 const MAX_REPLAY_SKEW_SECS: i64 = 300;
@@ -94,6 +97,444 @@ struct CustomHmacProxyPayload {
     pub order_id: String,
     pub provider_trade_no: Option<String>,
     pub refund_provider_id: Option<String>,
+}
+
+// =============================================================================
+// WeChat Pay Platform Certificate Rotation Lifecycle Store
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WechatCertStatus {
+    Active,
+    Grace,
+    Retired,
+}
+
+fn default_wechat_cert_active() -> WechatCertStatus {
+    WechatCertStatus::Active
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WechatPlatformCertEntry {
+    pub serial_no: String,
+    pub public_key_pem: String,
+    #[serde(default = "default_wechat_cert_active")]
+    pub status: WechatCertStatus,
+    #[serde(default)]
+    pub effective_at: Option<i64>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub grace_until: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WechatCertSummary {
+    pub serial_no: String,
+    pub status: WechatCertStatus,
+    pub effective_at: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub grace_until: Option<i64>,
+    pub seconds_until_expiry: Option<i64>,
+    pub spki_sha256: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WechatCertTelemetry {
+    pub active_count: usize,
+    pub grace_count: usize,
+    pub retired_count: usize,
+    pub expiring_soon_count: usize,
+    pub min_expiry_seconds: Option<i64>,
+}
+
+#[derive(Debug, Default)]
+pub struct WechatCertStore {
+    inner: RwLock<BTreeMap<String, WechatPlatformCertEntry>>,
+}
+
+impl WechatCertStore {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.read().expect("wechat cert store lock").is_empty()
+    }
+
+    pub fn parse_certs_json(raw: &str) -> Result<Vec<WechatPlatformCertEntry>, CloudError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| CloudError::BadRequest(format!("微信平台证书 JSON 解析失败: {e}")))?;
+
+        if let Some(arr) = val.as_array() {
+            let entries: Vec<WechatPlatformCertEntry> =
+                serde_json::from_value(serde_json::Value::Array(arr.clone())).map_err(|e| {
+                    CloudError::BadRequest(format!("微信平台证书列表格式无效: {e}"))
+                })?;
+            return Ok(entries);
+        }
+
+        if let Some(obj) = val.as_object() {
+            if let Some(certs_val) = obj.get("certs") {
+                let entries: Vec<WechatPlatformCertEntry> =
+                    serde_json::from_value(certs_val.clone()).map_err(|e| {
+                        CloudError::BadRequest(format!("微信平台证书 certs 数组格式无效: {e}"))
+                    })?;
+                return Ok(entries);
+            }
+
+            let mut entries = Vec::with_capacity(obj.len());
+            for (serial, entry_val) in obj {
+                if let Some(pem) = entry_val.as_str() {
+                    entries.push(WechatPlatformCertEntry {
+                        serial_no: serial.clone(),
+                        public_key_pem: pem.to_string(),
+                        status: WechatCertStatus::Active,
+                        effective_at: None,
+                        expires_at: None,
+                        grace_until: None,
+                    });
+                } else if entry_val.is_object() {
+                    let mut obj_clone = entry_val.clone();
+                    if let Some(m) = obj_clone.as_object_mut()
+                        && m.get("serial_no")
+                            .and_then(|v| v.as_str())
+                            .is_none_or(|s| s.trim().is_empty())
+                    {
+                        m.insert(
+                            "serial_no".to_string(),
+                            serde_json::Value::String(serial.clone()),
+                        );
+                    }
+                    let entry: WechatPlatformCertEntry =
+                        serde_json::from_value(obj_clone).map_err(|e| {
+                            CloudError::BadRequest(format!(
+                                "微信平台证书 `{serial}` 格式无效: {e}"
+                            ))
+                        })?;
+                    entries.push(entry);
+                } else {
+                    return Err(CloudError::BadRequest(format!(
+                        "微信平台证书 `{serial}` 值类型无效"
+                    )));
+                }
+            }
+            return Ok(entries);
+        }
+
+        Err(CloudError::BadRequest(
+            "微信平台证书 JSON 必须为数组或对象映射".to_string(),
+        ))
+    }
+
+    pub fn replace_entries(
+        &self,
+        entries: Vec<WechatPlatformCertEntry>,
+    ) -> Result<Vec<WechatCertSummary>, CloudError> {
+        let mut validated = BTreeMap::new();
+        let mut seen = HashSet::new();
+        for mut entry in entries {
+            entry.serial_no = entry.serial_no.trim().to_string();
+            entry.public_key_pem = entry.public_key_pem.trim().to_string();
+            if entry.serial_no.is_empty() {
+                return Err(CloudError::BadRequest(
+                    "微信平台证书 serial_no 不能为空".to_string(),
+                ));
+            }
+            if !seen.insert(entry.serial_no.clone()) {
+                return Err(CloudError::BadRequest(format!(
+                    "微信平台证书序列号重复: {}",
+                    entry.serial_no
+                )));
+            }
+            if let (Some(eff), Some(exp)) = (entry.effective_at, entry.expires_at)
+                && eff > exp
+            {
+                return Err(CloudError::BadRequest(format!(
+                    "微信平台证书 `{}` effective_at 不能晚于 expires_at",
+                    entry.serial_no
+                )));
+            }
+            // Atomic validate-then-swap: parse every PEM before acquiring write lock.
+            let _ = parse_rsa_public_key_pkcs1_der(&entry.public_key_pem)?;
+            validated.insert(entry.serial_no.clone(), entry);
+        }
+
+        {
+            let mut guard = self.inner.write().expect("wechat cert store write lock");
+            *guard = validated;
+        }
+        Ok(self.list_summaries(Utc::now().timestamp()))
+    }
+
+    pub fn reload_from_json(&self, raw: &str) -> Result<Vec<WechatCertSummary>, CloudError> {
+        let entries = Self::parse_certs_json(raw)?;
+        self.replace_entries(entries)
+    }
+
+    pub fn reload_from_file(&self, path: &Path) -> Result<Vec<WechatCertSummary>, CloudError> {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            CloudError::BadRequest(format!(
+                "读取微信平台证书文件 `{}` 失败: {e}",
+                path.display()
+            ))
+        })?;
+        self.reload_from_json(&raw)
+    }
+
+    pub fn resolve_pem_for_serial(
+        &self,
+        serial: &str,
+        now: i64,
+    ) -> Result<Option<String>, CloudError> {
+        let guard = self.inner.read().expect("wechat cert store read lock");
+        if guard.is_empty() {
+            return Ok(None);
+        }
+        let Some(entry) = guard.get(serial) else {
+            return Err(CloudError::Unauthorized(format!(
+                "未知的微信支付平台证书序列号 Wechatpay-Serial: {serial}"
+            )));
+        };
+
+        if entry.status == WechatCertStatus::Retired {
+            return Err(CloudError::Unauthorized(format!(
+                "微信支付平台证书已退役: {serial}"
+            )));
+        }
+        if entry.effective_at.is_some_and(|eff| now < eff) {
+            return Err(CloudError::Unauthorized(format!(
+                "微信支付平台证书尚未生效: {serial}"
+            )));
+        }
+        match entry.status {
+            WechatCertStatus::Active => {
+                if entry.expires_at.is_some_and(|exp| now > exp)
+                    && !entry.grace_until.is_some_and(|g| now <= g)
+                {
+                    return Err(CloudError::Unauthorized(format!(
+                        "微信支付平台证书已过期且超过宽限期: {serial}"
+                    )));
+                }
+            }
+            WechatCertStatus::Grace => {
+                if let Some(g) = entry.grace_until {
+                    if now > g {
+                        return Err(CloudError::Unauthorized(format!(
+                            "微信支付平台证书宽限期已过: {serial}"
+                        )));
+                    }
+                } else if entry.expires_at.is_some_and(|exp| now > exp) {
+                    return Err(CloudError::Unauthorized(format!(
+                        "微信支付平台证书已过期: {serial}"
+                    )));
+                }
+            }
+            WechatCertStatus::Retired => unreachable!(),
+        }
+
+        Ok(Some(entry.public_key_pem.clone()))
+    }
+
+    pub fn list_summaries(&self, now: i64) -> Vec<WechatCertSummary> {
+        let guard = self.inner.read().expect("wechat cert store read lock");
+        guard
+            .values()
+            .map(|e| {
+                let spki_sha256 = parse_rsa_public_key_pkcs1_der(&e.public_key_pem)
+                    .map(|der| sha256_hex(&der))
+                    .unwrap_or_default();
+                WechatCertSummary {
+                    serial_no: e.serial_no.clone(),
+                    status: e.status,
+                    effective_at: e.effective_at,
+                    expires_at: e.expires_at,
+                    grace_until: e.grace_until,
+                    seconds_until_expiry: e.expires_at.map(|exp| exp - now),
+                    spki_sha256,
+                }
+            })
+            .collect()
+    }
+
+    pub fn telemetry(&self, now: i64) -> WechatCertTelemetry {
+        let guard = self.inner.read().expect("wechat cert store read lock");
+        let mut t = WechatCertTelemetry::default();
+        for e in guard.values() {
+            match e.status {
+                WechatCertStatus::Active => t.active_count += 1,
+                WechatCertStatus::Grace => t.grace_count += 1,
+                WechatCertStatus::Retired => t.retired_count += 1,
+            }
+            if matches!(e.status, WechatCertStatus::Active | WechatCertStatus::Grace)
+                && let Some(exp) = e.expires_at
+            {
+                let rem = exp - now;
+                if (0..=7 * 86_400).contains(&rem) {
+                    t.expiring_soon_count += 1;
+                }
+                t.min_expiry_seconds = Some(match t.min_expiry_seconds {
+                    Some(prev) => prev.min(rem),
+                    None => rem,
+                });
+            }
+        }
+        t
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ReloadWechatCertsReq {
+    #[serde(default)]
+    pub certs: Option<Vec<WechatPlatformCertEntry>>,
+    #[serde(default)]
+    pub certs_map: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub from_configured_path: bool,
+}
+
+pub async fn admin_list_wechat_certs(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, CloudError> {
+    let _authed = admin::verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::BillingAdmin],
+    )
+    .await?;
+    let now = Utc::now().timestamp();
+    let certs = state.wechat_cert_store.list_summaries(now);
+    let telemetry = state.wechat_cert_store.telemetry(now);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "certs": certs,
+        "telemetry": telemetry,
+        "configured_path": state.wechat_platform_certs_path.as_ref().map(|p| p.display().to_string()),
+    })))
+}
+
+pub async fn admin_reload_wechat_certs(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<ReloadWechatCertsReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = admin::verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::BillingAdmin],
+    )
+    .await?;
+
+    let certs = if let Some(entries) = req.certs {
+        state.wechat_cert_store.replace_entries(entries)?
+    } else if let Some(map) = req.certs_map {
+        let entries = map
+            .into_iter()
+            .map(|(serial_no, public_key_pem)| WechatPlatformCertEntry {
+                serial_no,
+                public_key_pem,
+                status: WechatCertStatus::Active,
+                effective_at: None,
+                expires_at: None,
+                grace_until: None,
+            })
+            .collect();
+        state.wechat_cert_store.replace_entries(entries)?
+    } else if req.from_configured_path {
+        let Some(ref path) = state.wechat_platform_certs_path else {
+            return Err(CloudError::BadRequest(
+                "服务端未配置 WPMMCC_WECHAT_PLATFORM_CERTS_PATH".to_string(),
+            ));
+        };
+        state.wechat_cert_store.reload_from_file(path)?
+    } else {
+        return Err(CloudError::BadRequest(
+            "请提供 certs、certs_map 或设置 from_configured_path=true".to_string(),
+        ));
+    };
+
+    state.metrics.inc_wechat_cert_reloads();
+    let now = Utc::now().timestamp();
+    let telemetry = state.wechat_cert_store.telemetry(now);
+    let detail = serde_json::json!({
+        "reloaded_count": certs.len(),
+        "active_count": telemetry.active_count,
+        "grace_count": telemetry.grace_count,
+        "retired_count": telemetry.retired_count,
+        "serials": certs.iter().map(|c| c.serial_no.clone()).collect::<Vec<_>>()
+    });
+    if let Some(ref pg) = state.pg_store {
+        pg.admin_insert_audit_log(&authed.actor, "wechat_certs.reload", "wechat_certs", &detail)
+            .await?;
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        admin::insert_sqlite_audit_log(
+            &conn,
+            &authed.actor,
+            "wechat_certs.reload",
+            "wechat_certs",
+            &detail,
+        )?;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "reloaded_count": certs.len(),
+        "certs": certs,
+        "telemetry": telemetry,
+    })))
+}
+
+pub fn spawn_wechat_cert_reloader(
+    state: CloudState,
+    poll_interval: StdDuration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Some(path) = state.wechat_platform_certs_path.clone() else {
+            return;
+        };
+        let mut last_mtime = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok();
+        let mut ticker = tokio::time::interval(poll_interval);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let cur_mtime = match std::fs::metadata(&path).and_then(|m| m.modified()) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if last_mtime.is_some_and(|prev| prev == cur_mtime) {
+                continue;
+            }
+            match state.wechat_cert_store.reload_from_file(&path) {
+                Ok(summaries) => {
+                    last_mtime = Some(cur_mtime);
+                    state.metrics.inc_wechat_cert_reloads();
+                    tracing::info!(
+                        path = %path.display(),
+                        count = summaries.len(),
+                        "wechat.certs.hot_reloaded"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "wechat.certs.hot_reload_failed"
+                    );
+                }
+            }
+        }
+    })
 }
 
 // =============================================================================
@@ -1947,41 +2388,39 @@ async fn handle_wechat_v3_webhook(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| CloudError::Unauthorized("缺少 Wechatpay-Serial 头".to_string()))?;
 
-    let platform_pub_pem: &str = if !state.wechat_platform_certs.is_empty() {
-        state
-            .wechat_platform_certs
-            .get(serial)
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                CloudError::Unauthorized(format!(
-                    "未知的微信支付平台证书序列号 Wechatpay-Serial: {serial}"
-                ))
-            })?
-    } else {
-        if let Some(ref expected_serial) = state.wechat_platform_serial_no
-            && serial != expected_serial.trim()
-        {
-            return Err(CloudError::Unauthorized(format!(
-                "微信支付平台证书序列号 Wechatpay-Serial 不匹配: {serial}"
-            )));
+    let resolved_pem = match state.wechat_cert_store.resolve_pem_for_serial(serial, now) {
+        Ok(Some(pem)) => pem,
+        Ok(None) => {
+            if let Some(ref expected_serial) = state.wechat_platform_serial_no
+                && serial != expected_serial.trim()
+            {
+                state.metrics.inc_wechat_cert_unknown_serial();
+                return Err(CloudError::Unauthorized(format!(
+                    "微信支付平台证书序列号 Wechatpay-Serial 不匹配: {serial}"
+                )));
+            }
+            state
+                .wechat_platform_public_key_pem
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    CloudError::Unauthorized(
+                        "服务端未配置 WPMMCC_WECHAT_PLATFORM_PUBLIC_KEY_PEM，拒绝微信支付回调"
+                            .to_string(),
+                    )
+                })?
+                .to_string()
         }
-        state
-            .wechat_platform_public_key_pem
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                CloudError::Unauthorized(
-                    "服务端未配置 WPMMCC_WECHAT_PLATFORM_PUBLIC_KEY_PEM，拒绝微信支付回调"
-                        .to_string(),
-                )
-            })?
+        Err(err) => {
+            state.metrics.inc_wechat_cert_unknown_serial();
+            return Err(err);
+        }
     };
 
     let mut message = format!("{ts_str}\n{nonce}\n").into_bytes();
     message.extend_from_slice(body);
     message.push(b'\n');
-    rsa_sha256_verify_b64(platform_pub_pem, &message, sig)?;
+    rsa_sha256_verify_b64(&resolved_pem, &message, sig)?;
 
     let envelope: WechatV3Envelope = serde_json::from_slice(body).map_err(|_| {
         CloudError::BadRequest(

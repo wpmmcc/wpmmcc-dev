@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 use axum::{
     Json, Router,
@@ -32,9 +33,10 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use thiserror::Error;
 
 use crate::db::CloudDb;
+use crate::payment_providers::{WechatCertStatus, WechatCertStore, WechatPlatformCertEntry};
 use crate::pg_store::PgMirrorStore;
 use crate::security::{
-    CloudMetrics, SecurityMiddlewareState, SlidingWindowRateLimiter, build_cors_layer,
+    CloudMetrics, SecurityMiddlewareState, SharedRateLimiter, build_cors_layer,
     default_cors_origins_from_env, default_rate_limit_from_env, prometheus_metrics,
     rate_limit_middleware,
 };
@@ -52,6 +54,8 @@ pub enum CloudError {
     BadRequest(String),
     #[error("认证或权限校验失败: {0}")]
     Unauthorized(String),
+    #[error("权限不足: {0}")]
+    Forbidden(String),
     #[error("余额或流量配额不足: {0}")]
     PaymentRequired(String),
     #[error("超出商业配额或权限限制: {0}")]
@@ -73,6 +77,7 @@ impl IntoResponse for CloudError {
         let (status, code) = match &self {
             Self::BadRequest(_) | Self::Json(_) => (StatusCode::BAD_REQUEST, "BAD_REQUEST"),
             Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
+            Self::Forbidden(_) => (StatusCode::FORBIDDEN, "FORBIDDEN"),
             Self::PaymentRequired(_) => (StatusCode::PAYMENT_REQUIRED, "PAYMENT_REQUIRED"),
             Self::ForbiddenQuota(_) => (StatusCode::FORBIDDEN, "QUOTA_EXCEEDED"),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
@@ -125,10 +130,15 @@ pub struct CloudState {
     pub wechat_platform_public_key_pem: Option<String>,
     pub wechat_platform_serial_no: Option<String>,
     pub wechat_platform_certs: BTreeMap<String, String>,
+    pub wechat_platform_certs_path: Option<PathBuf>,
+    pub wechat_cert_store: Arc<WechatCertStore>,
     pub wechat_notify_url: Option<String>,
     pub mail_api_url: Option<String>,
     pub mail_api_key: Option<String>,
     pub mail_from: String,
+    pub email_retry_base_secs: u64,
+    pub email_max_attempts: i32,
+    pub http_client: reqwest::Client,
     pub expose_dev_tokens: bool,
     pub allow_mock_checkout_fallback: bool,
     pub reservation_reclaim_grace_secs: i64,
@@ -208,21 +218,51 @@ impl CloudState {
             env_first_nonempty(&["WPMMCC_WECHAT_PLATFORM_PUBLIC_KEY_PEM"]);
         let wechat_platform_serial_no =
             env_first_nonempty(&["WPMMCC_WECHAT_PLATFORM_SERIAL_NO"]);
-        let wechat_platform_certs: BTreeMap<String, String> =
-            env_first_nonempty(&["WPMMCC_WECHAT_PLATFORM_CERTS_JSON"])
-                .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
-                .map(|m| {
-                    m.into_iter()
-                        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-                        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
+        let wechat_platform_certs_path =
+            env_first_nonempty(&["WPMMCC_WECHAT_PLATFORM_CERTS_PATH"]).map(PathBuf::from);
+        let wechat_cert_store = Arc::new(WechatCertStore::new());
+        let mut wechat_platform_certs: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(ref path) = wechat_platform_certs_path
+            && path.is_file()
+        {
+            let summaries = wechat_cert_store.reload_from_file(path)?;
+            for s in summaries {
+                if let Ok(Some(pem)) = wechat_cert_store
+                    .resolve_pem_for_serial(&s.serial_no, chrono::Utc::now().timestamp())
+                {
+                    wechat_platform_certs.insert(s.serial_no, pem);
+                }
+            }
+        } else if let Some(raw_json) = env_first_nonempty(&["WPMMCC_WECHAT_PLATFORM_CERTS_JSON"])
+            && let Ok(entries) = WechatCertStore::parse_certs_json(&raw_json)
+        {
+            for e in &entries {
+                if !e.serial_no.trim().is_empty() && !e.public_key_pem.trim().is_empty() {
+                    wechat_platform_certs.insert(
+                        e.serial_no.trim().to_string(),
+                        e.public_key_pem.trim().to_string(),
+                    );
+                }
+            }
+            let _ = wechat_cert_store.replace_entries(entries);
+        }
         let wechat_notify_url = env_first_nonempty(&["WPMMCC_WECHAT_NOTIFY_URL"]);
         let mail_api_url = env_first_nonempty(&["WPMMCC_MAIL_API_URL"]);
         let mail_api_key = env_first_nonempty(&["WPMMCC_MAIL_API_KEY"]);
         let mail_from = env_first_nonempty(&["WPMMCC_MAIL_FROM"])
             .unwrap_or_else(|| "noreply@wpmmcc.dev".to_string());
+        let email_retry_base_secs = env_first_nonempty(&["WPMMCC_EMAIL_RETRY_BASE_SECS"])
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(5);
+        let email_max_attempts = env_first_nonempty(&["WPMMCC_EMAIL_MAX_ATTEMPTS"])
+            .and_then(|s| s.parse::<i32>().ok())
+            .map(|n| n.max(1))
+            .unwrap_or(5);
+        let http_client = reqwest::Client::builder()
+            .timeout(StdDuration::from_secs(10))
+            .no_proxy()
+            .build()
+            .map_err(|e| CloudError::Internal(format!("构建云端 HTTP 客户端失败: {e}")))?;
         let expose_dev_tokens = std::env::var("WPMMCC_EXPOSE_DEV_TOKENS")
             .ok()
             .is_some_and(|s| matches!(s.trim(), "1" | "true" | "TRUE"));
@@ -234,6 +274,8 @@ impl CloudState {
                 .and_then(|s| s.parse::<i64>().ok())
                 .filter(|&v| v >= 0)
                 .unwrap_or(db::DEFAULT_RESERVATION_RECLAIM_GRACE_SECS);
+
+        admin::seed_sqlite_bootstrap_admin_from_env(&db)?;
 
         Ok(Self {
             db,
@@ -265,10 +307,15 @@ impl CloudState {
             wechat_platform_public_key_pem,
             wechat_platform_serial_no,
             wechat_platform_certs,
+            wechat_platform_certs_path,
+            wechat_cert_store,
             wechat_notify_url,
             mail_api_url,
             mail_api_key,
             mail_from,
+            email_retry_base_secs,
+            email_max_attempts,
+            http_client,
             expose_dev_tokens,
             allow_mock_checkout_fallback,
             reservation_reclaim_grace_secs,
@@ -456,6 +503,39 @@ impl CloudState {
             .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
             .filter(|(k, v)| !k.is_empty() && !v.is_empty())
             .collect();
+        let entries: Vec<WechatPlatformCertEntry> = self
+            .wechat_platform_certs
+            .iter()
+            .map(|(serial_no, public_key_pem)| WechatPlatformCertEntry {
+                serial_no: serial_no.clone(),
+                public_key_pem: public_key_pem.clone(),
+                status: WechatCertStatus::Active,
+                effective_at: None,
+                expires_at: None,
+                grace_until: None,
+            })
+            .collect();
+        let _ = self.wechat_cert_store.replace_entries(entries);
+        self
+    }
+
+    pub fn with_wechat_cert_entries(self, entries: Vec<WechatPlatformCertEntry>) -> Self {
+        let _ = self.wechat_cert_store.replace_entries(entries);
+        self
+    }
+
+    pub fn with_wechat_platform_certs_path(mut self, path: Option<PathBuf>) -> Self {
+        self.wechat_platform_certs_path = path;
+        self
+    }
+
+    pub fn with_email_retry_base_secs(mut self, secs: u64) -> Self {
+        self.email_retry_base_secs = secs;
+        self
+    }
+
+    pub fn with_email_max_attempts(mut self, max_attempts: i32) -> Self {
+        self.email_max_attempts = max_attempts.max(1);
         self
     }
 
@@ -591,7 +671,7 @@ pub fn is_loopback_listen_addr(listen_addr: &str) -> bool {
 
 pub fn build_router(state: CloudState) -> Router {
     let sec_state = SecurityMiddlewareState {
-        limiter: Arc::new(SlidingWindowRateLimiter::new(state.rate_limit_per_min)),
+        limiter: Arc::new(SharedRateLimiter::from_state(&state)),
         metrics: state.metrics.clone(),
     };
     let cors_layer = build_cors_layer(&state.cors_origins);
@@ -670,7 +750,35 @@ pub fn build_router(state: CloudState) -> Router {
             "/v1/cdn/templates/{id}/{version}",
             get(templates::cdn_download),
         )
-        // Admin RBAC/TOTP Console & Audit Logs
+        // Admin RBAC/TOTP Console, Multi-Admin Auth & Ops Controls
+        .route("/v1/admin/auth/login", post(admin::admin_login))
+        .route("/v1/admin/auth/me", get(admin::admin_me))
+        .route("/v1/admin/auth/logout", post(admin::admin_logout))
+        .route(
+            "/v1/admin/admin-users",
+            get(admin::list_admin_users).post(admin::create_admin_user),
+        )
+        .route(
+            "/v1/admin/admin-users/{id}/status",
+            post(admin::update_admin_user_status),
+        )
+        .route(
+            "/v1/admin/billing/wechat-certs",
+            get(payment_providers::admin_list_wechat_certs),
+        )
+        .route(
+            "/v1/admin/billing/wechat-certs/reload",
+            post(payment_providers::admin_reload_wechat_certs),
+        )
+        .route("/v1/admin/email-outbox", get(auth::admin_list_email_outbox))
+        .route(
+            "/v1/admin/email-outbox/drain",
+            post(auth::admin_drain_email_outbox),
+        )
+        .route(
+            "/v1/admin/storage/orphan-cleanup",
+            post(templates::admin_orphan_storage_cleanup),
+        )
         .route(
             "/v1/admin/templates/{id}/suspend",
             post(templates::admin_suspend_template),
@@ -710,10 +818,34 @@ pub fn build_router(state: CloudState) -> Router {
         .route("/v1/admin/orders", get(admin::list_orders))
         .route("/v1/admin/orders/{id}/refund", post(admin::refund_order))
         .route("/v1/admin/audit-logs", get(admin::list_audit_logs))
-        // Shared Projects (100 x 5), Rendezvous & Relay Tickets
+        // Shared Projects (100 x 5), Invitations, Leave, Transfer, Rendezvous & Relay Tickets
         .route(
             "/v1/shared-projects",
             get(collab::list_shared_projects).post(collab::create_shared_project),
+        )
+        .route(
+            "/v1/shared-projects/invitations",
+            get(collab::list_my_invitations),
+        )
+        .route(
+            "/v1/shared-projects/invitations/accept",
+            post(collab::accept_invitation),
+        )
+        .route(
+            "/v1/shared-projects/{id}/invitations",
+            get(collab::list_project_invitations).post(collab::create_invitation),
+        )
+        .route(
+            "/v1/shared-projects/{id}/invitations/{invitation_id}",
+            delete(collab::revoke_invitation),
+        )
+        .route(
+            "/v1/shared-projects/{id}/leave",
+            post(collab::leave_shared_project),
+        )
+        .route(
+            "/v1/shared-projects/{id}/transfer-ownership",
+            post(collab::transfer_ownership),
         )
         .route(
             "/v1/shared-projects/{id}/members",
@@ -2428,7 +2560,8 @@ mod tests {
             .unwrap();
         let log_arr = logs["audit_logs"].as_array().unwrap();
         assert_eq!(log_arr.len(), 2);
-        assert!(log_arr.iter().all(|l| l["admin_actor"] == "sec-ops-1"));
+        // Server-derived admin_actor on bootstrap X-Admin-Secret path strictly ignores spoofed X-Admin-Actor header.
+        assert!(log_arr.iter().all(|l| l["admin_actor"] == "bootstrap:root-admin"));
 
         handle.abort();
     }
@@ -11972,6 +12105,1422 @@ mod tests {
         cloud_handle.abort();
     }
 
+    #[tokio::test]
+    async fn stage3_m3a_collab_invite_accept_revoke_expire_cap_leave_and_transfer_ownership() {
+        let (_dir, state, base, handle) = spawn_cloud("m3a-collab").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (owner_uid, owner_tok) = register_and_pay(&client, &base, "owner@collab.test", true).await;
+        let (c1_uid, c1_tok) = register_and_pay(&client, &base, "c1@collab.test", true).await;
+        let (c2_uid, c2_tok) = register_and_pay(&client, &base, "c2@collab.test", true).await;
+        let (_c3_uid, c3_tok) = register_and_pay(&client, &base, "c3@collab.test", true).await;
+        let (_c4_uid, c4_tok) = register_and_pay(&client, &base, "c4@collab.test", true).await;
+        let (_c5_uid, c5_tok) = register_and_pay(&client, &base, "c5@collab.test", true).await;
+
+        let sp: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "name": "Lifecycle Repo" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
+        assert_eq!(sp["key_epoch"], 1);
+
+        // 1. Invite c1 -> pending -> wrong user rejected 401 -> revoke -> accept rejected 409
+        let inv1: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/invitations"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "email_or_id": "c1@collab.test", "expires_in_hours": 24 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(inv1["ok"], true);
+        assert_eq!(inv1["status"], "pending");
+        let inv1_id = inv1["invitation_id"].as_str().unwrap().to_string();
+        let inv1_tok = inv1["invite_token"].as_str().unwrap().to_string();
+        assert!(inv1_tok.starts_with("spi_"));
+
+        let my_invs: serde_json::Value = client
+            .get(format!("{base}/v1/shared-projects/invitations"))
+            .bearer_auth(&c1_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(my_invs["invitations"].as_array().unwrap().len(), 1);
+
+        let wrong_accept = client
+            .post(format!("{base}/v1/shared-projects/invitations/accept"))
+            .bearer_auth(&c2_tok)
+            .json(&serde_json::json!({ "invite_token": inv1_tok }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_accept.status(), StatusCode::UNAUTHORIZED);
+
+        let rev_resp = client
+            .delete(format!(
+                "{base}/v1/shared-projects/{sp_id}/invitations/{inv1_id}"
+            ))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rev_resp.status(), StatusCode::OK);
+
+        let revoked_accept = client
+            .post(format!("{base}/v1/shared-projects/invitations/accept"))
+            .bearer_auth(&c1_tok)
+            .json(&serde_json::json!({ "invite_token": inv1_tok }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked_accept.status(), StatusCode::CONFLICT);
+
+        // 2. Re-invite c1 -> accept -> replay rejected 409
+        let inv2: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/invitations"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "email_or_id": c1_uid }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let inv2_tok = inv2["invite_token"].as_str().unwrap().to_string();
+
+        let acc2: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects/invitations/accept"))
+            .bearer_auth(&c1_tok)
+            .json(&serde_json::json!({ "invite_token": inv2_tok }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(acc2["ok"], true);
+        assert_eq!(acc2["role"], "collaborator");
+
+        let replay = client
+            .post(format!("{base}/v1/shared-projects/invitations/accept"))
+            .bearer_auth(&c1_tok)
+            .json(&serde_json::json!({ "invite_token": inv2_tok }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::CONFLICT);
+
+        // 3. Expired invite rejected 400
+        let inv_exp: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/invitations"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "email_or_id": "c2@collab.test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let inv_exp_id = inv_exp["invitation_id"].as_str().unwrap().to_string();
+        let inv_exp_tok = inv_exp["invite_token"].as_str().unwrap().to_string();
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let past = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+            conn.execute(
+                "UPDATE shared_project_invitations SET expires_at = ?2 WHERE id = ?1",
+                params![inv_exp_id, past],
+            )
+            .unwrap();
+        }
+        let exp_accept = client
+            .post(format!("{base}/v1/shared-projects/invitations/accept"))
+            .bearer_auth(&c2_tok)
+            .json(&serde_json::json!({ "invite_token": inv_exp_tok }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exp_accept.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Create invite for c5 while at 2/5, then fill remaining 3 slots (c2, c3, c4 -> 5/5), then c5 accept hits 403 cap
+        let inv_c5: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/invitations"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "email_or_id": "c5@collab.test" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let inv_c5_tok = inv_c5["invite_token"].as_str().unwrap().to_string();
+
+        for email in ["c2@collab.test", "c3@collab.test", "c4@collab.test"] {
+            let r = client
+                .post(format!("{base}/v1/shared-projects/{sp_id}/members"))
+                .bearer_auth(&owner_tok)
+                .json(&serde_json::json!({ "email_or_id": email }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        let cap_accept = client
+            .post(format!("{base}/v1/shared-projects/invitations/accept"))
+            .bearer_auth(&c5_tok)
+            .json(&serde_json::json!({ "invite_token": inv_c5_tok }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cap_accept.status(), StatusCode::FORBIDDEN);
+
+        // 5. Owner cannot self-leave (400); c1 leaves -> key_epoch bumps (1 -> 2), rendezvous rejects c1
+        let owner_leave = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/leave"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(owner_leave.status(), StatusCode::BAD_REQUEST);
+
+        let c1_leave: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/leave"))
+            .bearer_auth(&c1_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(c1_leave["ok"], true);
+        assert_eq!(c1_leave["key_rotation_required"], true);
+        assert_eq!(c1_leave["key_epoch"], 2);
+
+        let c1_rdv = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/rendezvous"))
+            .bearer_auth(&c1_tok)
+            .json(&serde_json::json!({ "node_id": "node-c1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(c1_rdv.status(), StatusCode::UNAUTHORIZED);
+
+        // 6. Owner transfers ownership to c2 -> key_epoch bumps (2 -> 3), roles flip, old owner can now leave (3 -> 4)
+        let xfer: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/transfer-ownership"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "new_owner_user_id": c2_uid }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(xfer["ok"], true);
+        assert_eq!(xfer["previous_owner_user_id"], owner_uid);
+        assert_eq!(xfer["new_owner_user_id"], c2_uid);
+        assert_eq!(xfer["key_rotation_required"], true);
+        assert_eq!(xfer["key_epoch"], 3);
+
+        let old_owner_leave: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/leave"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(old_owner_leave["key_epoch"], 4);
+
+        // New owner c2 can now list project invitations & delete_account revokes pending invites
+        let proj_invs = client
+            .get(format!("{base}/v1/shared-projects/{sp_id}/invitations"))
+            .bearer_auth(&c2_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(proj_invs.status(), StatusCode::OK);
+
+        let del_c5 = client
+            .delete(format!("{base}/v1/account"))
+            .bearer_auth(&c5_tok)
+            .json(&serde_json::json!({ "password": "password123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_c5.status(), StatusCode::OK);
+
+        let proj_invs_after: serde_json::Value = client
+            .get(format!("{base}/v1/shared-projects/{sp_id}/invitations"))
+            .bearer_auth(&c2_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let c5_inv = proj_invs_after["invitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["invitee_email"] == "c5@collab.test")
+            .unwrap();
+        assert_eq!(c5_inv["status"], "revoked");
+
+        let _ = (c3_tok, c4_tok);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn stage3_m3a_multi_admin_rbac_and_server_derived_actor() {
+        let (_dir, _state, base, handle) = spawn_cloud("m3a-rbac").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Seed a paid user + sandbox order for refund test
+        let (uid, tok) = register_and_pay(&client, &base, "buyer@rbac.test", false).await;
+        let chk: serde_json::Value = client
+            .post(format!("{base}/v1/billing/checkout"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "sandbox" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ord_id = chk["order_id"].as_str().unwrap().to_string();
+        settle_order_internal(&client, &base, &ord_id, None).await;
+
+        // Bootstrap secret creates billing_admin & template_reviewer
+        let create_billing: serde_json::Value = client
+            .post(format!("{base}/v1/admin/admin-users"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({
+                "email": "billing.ops@wpmmcc.dev",
+                "password": "adm_password_1",
+                "role": "billing_admin"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(create_billing["ok"], true);
+        let billing_adm_id = create_billing["admin_user"]["id"].as_str().unwrap().to_string();
+
+        let create_reviewer: serde_json::Value = client
+            .post(format!("{base}/v1/admin/admin-users"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({
+                "email": "tpl.reviewer@wpmmcc.dev",
+                "password": "adm_password_2",
+                "role": "template_reviewer"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(create_reviewer["ok"], true);
+
+        // Login as billing_admin -> inspect /me
+        let billing_login: serde_json::Value = client
+            .post(format!("{base}/v1/admin/auth/login"))
+            .json(&serde_json::json!({
+                "email": "billing.ops@wpmmcc.dev",
+                "password": "adm_password_1"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let billing_tok = billing_login["access_token"].as_str().unwrap().to_string();
+        assert!(billing_tok.starts_with("adm_"));
+        assert_eq!(billing_login["role"], "billing_admin");
+
+        let billing_me: serde_json::Value = client
+            .get(format!("{base}/v1/admin/auth/me"))
+            .bearer_auth(&billing_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(billing_me["role"], "billing_admin");
+        assert_eq!(billing_me["email"], "billing.ops@wpmmcc.dev");
+
+        // billing_admin refunds order while passing spoofed X-Admin-Actor header -> succeeds, server records billing.ops@wpmmcc.dev
+        let refund_r = client
+            .post(format!("{base}/v1/admin/orders/{ord_id}/refund"))
+            .bearer_auth(&billing_tok)
+            .header("X-Admin-Actor", "spoofed-boss@evil.test")
+            .json(&serde_json::json!({ "reason": "rbac test" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refund_r.status(), StatusCode::OK);
+
+        // billing_admin is FORBIDDEN (403) on template review, storage cleanup, email outbox, admin-users, audit-logs
+        for (method, path) in [
+            ("GET", "/v1/admin/admin-users"),
+            ("GET", "/v1/admin/audit-logs"),
+            ("GET", "/v1/admin/email-outbox"),
+            ("POST", "/v1/admin/storage/orphan-cleanup"),
+            ("GET", "/v1/admin/templates"),
+        ] {
+            let req = match method {
+                "GET" => client.get(format!("{base}{path}")),
+                _ => client
+                    .post(format!("{base}{path}"))
+                    .json(&serde_json::json!({})),
+            };
+            let r = req.bearer_auth(&billing_tok).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{method} {path}");
+            let body: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(body["code"], "FORBIDDEN");
+        }
+
+        // Login as template_reviewer -> allowed on official template publish + orphan-cleanup, FORBIDDEN on billing/users
+        let rev_login: serde_json::Value = client
+            .post(format!("{base}/v1/admin/auth/login"))
+            .json(&serde_json::json!({
+                "email": "tpl.reviewer@wpmmcc.dev",
+                "password": "adm_password_2"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rev_tok = rev_login["access_token"].as_str().unwrap().to_string();
+
+        let tpl_bytes = make_spec_tplpkg("web", vec![]);
+        let pub_off = client
+            .post(format!("{base}/v1/admin/templates"))
+            .bearer_auth(&rev_tok)
+            .json(&serde_json::json!({
+                "slug": "rbac-official-web",
+                "name": "RBAC Official",
+                "profile": "web",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&tpl_bytes)
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub_off.status(), StatusCode::OK);
+
+        let gc_dry = client
+            .post(format!("{base}/v1/admin/storage/orphan-cleanup"))
+            .bearer_auth(&rev_tok)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gc_dry.status(), StatusCode::OK);
+
+        for (method, path) in [
+            ("GET", "/v1/admin/orders"),
+            ("GET", "/v1/admin/billing/wechat-certs"),
+            ("GET", "/v1/admin/users"),
+        ] {
+            let r = client
+                .get(format!("{base}{path}"))
+                .bearer_auth(&rev_tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        let ban_forbidden = client
+            .post(format!("{base}/v1/admin/users/{uid}/status"))
+            .bearer_auth(&rev_tok)
+            .json(&serde_json::json!({ "status": "banned" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ban_forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Verify audit logs recorded server-derived actor ("billing.ops@wpmmcc.dev"), NOT spoofed X-Admin-Actor
+        let logs: serde_json::Value = client
+            .get(format!("{base}/v1/admin/audit-logs"))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let refund_log = logs["audit_logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["action"] == "order.refund")
+            .unwrap();
+        assert_eq!(refund_log["admin_actor"], "billing.ops@wpmmcc.dev");
+
+        // Disable billing_admin -> existing session immediately rejected 401
+        let dis = client
+            .post(format!("{base}/v1/admin/admin-users/{billing_adm_id}/status"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({ "status": "disabled" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dis.status(), StatusCode::OK);
+
+        let disabled_me = client
+            .get(format!("{base}/v1/admin/auth/me"))
+            .bearer_auth(&billing_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disabled_me.status(), StatusCode::UNAUTHORIZED);
+
+        // Logout revokes template_reviewer token
+        let lo = client
+            .post(format!("{base}/v1/admin/auth/logout"))
+            .bearer_auth(&rev_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lo.status(), StatusCode::OK);
+        let after_lo = client
+            .get(format!("{base}/v1/admin/auth/me"))
+            .bearer_auth(&rev_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_lo.status(), StatusCode::UNAUTHORIZED);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn stage3_m3a_shared_rate_limiter_across_two_concurrent_instances() {
+        let dir = TempDir::new("m3a-shared-rl");
+        let db_path = dir.0.join("shared-cloud.sqlite");
+        let storage_dir = dir.0.join("storage");
+
+        let db_a = CloudDb::open(&db_path).unwrap();
+        let state_a = CloudState::new(
+            db_a,
+            storage_dir.clone(),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_rate_limit_per_min(4);
+        let (base_a, handle_a) = spawn_cloud_with_state(state_a).await;
+
+        let db_b = CloudDb::open(&db_path).unwrap();
+        let state_b = CloudState::new(
+            db_b,
+            storage_dir,
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_rate_limit_per_min(4);
+        let (base_b, handle_b) = spawn_cloud_with_state(state_b).await;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Sequential cross-instance check: 2 on A + 2 on B = 4 allowed, 5th on A & 6th on B both 429
+        for url in [&base_a, &base_a, &base_b, &base_b] {
+            let r = client
+                .post(format!("{url}/v1/auth/login"))
+                .header("X-Forwarded-For", "198.51.100.10")
+                .json(&serde_json::json!({
+                    "email": "nobody@rl.test",
+                    "password": "badpassword"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        for url in [&base_a, &base_b] {
+            let r = client
+                .post(format!("{url}/v1/auth/login"))
+                .header("X-Forwarded-For", "198.51.100.10")
+                .json(&serde_json::json!({
+                    "email": "nobody@rl.test",
+                    "password": "badpassword"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(r.headers().get("Retry-After").is_some());
+            let body: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(body["code"], "RATE_LIMITED");
+        }
+
+        // Concurrent burst across both instances for a fresh IP -> strictly <= 4 pass
+        let mut futs = Vec::new();
+        for i in 0..8 {
+            let url = if i % 2 == 0 { &base_a } else { &base_b };
+            let c = client.clone();
+            let target = format!("{url}/v1/auth/login");
+            futs.push(tokio::spawn(async move {
+                c.post(target)
+                    .header("X-Forwarded-For", "203.0.113.77")
+                    .json(&serde_json::json!({
+                        "email": "burst@rl.test",
+                        "password": "badpassword"
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }));
+        }
+        let mut allowed = 0usize;
+        let mut limited = 0usize;
+        for f in futs {
+            match f.await.unwrap() {
+                StatusCode::UNAUTHORIZED => allowed += 1,
+                StatusCode::TOO_MANY_REQUESTS => limited += 1,
+                other => panic!("unexpected status in shared rate limit burst: {other}"),
+            }
+        }
+        assert_eq!(allowed, 4);
+        assert_eq!(limited, 4);
+
+        handle_a.abort();
+        handle_b.abort();
+    }
+
+    #[tokio::test]
+    async fn stage3_m3a_wechat_cert_rotation_grace_overlap_and_metrics() {
+        use crate::payment_providers::{
+            WechatCertStatus, WechatPlatformCertEntry,
+            test_keys::{MERCHANT_PKCS8_PRIV, MERCHANT_SPKI_PUB, PLATFORM_PKCS8_PRIV, PLATFORM_SPKI_PUB},
+        };
+
+        let dir = TempDir::new("m3a-wx-rot");
+        let db = CloudDb::open(&dir.0.join("cloud.sqlite")).unwrap();
+        let api_v3_key = "0123456789abcdef0123456789abcdef";
+        let now = Utc::now().timestamp();
+
+        let state = CloudState::new(
+            db,
+            dir.0.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_allow_mock_checkout_fallback(true)
+        .with_wechat_pay_v3_config(
+            None,
+            Some("1900009999".into()),
+            Some("wx9999888877776666".into()),
+            Some("MERCH_SER_1".into()),
+            Some(api_v3_key.into()),
+            Some(MERCHANT_PKCS8_PRIV.into()),
+            None,
+            None,
+        )
+        .with_wechat_cert_entries(vec![WechatPlatformCertEntry {
+            serial_no: "CERT_A".into(),
+            public_key_pem: PLATFORM_SPKI_PUB.into(),
+            status: WechatCertStatus::Active,
+            effective_at: Some(now - 600),
+            expires_at: Some(now + 86_400 * 30),
+            grace_until: None,
+        }]);
+
+        let (base, handle) = spawn_cloud_with_state(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, tok) = register_and_pay(&client, &base, "wxrot@pay.test", false).await;
+
+        let make_order = |c: &reqwest::Client, b: &str, t: &str| {
+            let c = c.clone();
+            let b = b.to_string();
+            let t = t.to_string();
+            async move {
+                let v: serde_json::Value = c
+                    .post(format!("{b}/v1/billing/checkout"))
+                    .bearer_auth(&t)
+                    .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "wechat_pay" }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                v["order_id"].as_str().unwrap().to_string()
+            }
+        };
+
+        let sign_wechat_with_key = |priv_pem: &str, ord_id: &str, tx_id: &str| {
+            let plain = serde_json::to_vec(&serde_json::json!({
+                "mchid": "1900009999",
+                "appid": "wx9999888877776666",
+                "out_trade_no": ord_id,
+                "transaction_id": tx_id,
+                "trade_state": "SUCCESS",
+                "amount": { "total": 10800, "currency": "CNY" }
+            }))
+            .unwrap();
+            let ct = payment_providers::wechat_aead_aes_256_gcm_encrypt(
+                api_v3_key,
+                "wxrotnc12345",
+                "transaction",
+                &plain,
+            )
+            .unwrap();
+            let env = serde_json::to_vec(&serde_json::json!({
+                "id": format!("EV-WX-{}", Uuid::new_v4().simple()),
+                "event_type": "TRANSACTION.SUCCESS",
+                "resource_type": "encrypt-resource",
+                "resource": {
+                    "algorithm": "AEAD_AES_256_GCM",
+                    "ciphertext": ct,
+                    "associated_data": "transaction",
+                    "nonce": "wxrotnc12345"
+                }
+            }))
+            .unwrap();
+            let ts_str = now.to_string();
+            let hdr_nonce = "hdrnonce1";
+            let mut msg = format!("{ts_str}\n{hdr_nonce}\n").into_bytes();
+            msg.extend_from_slice(&env);
+            msg.push(b'\n');
+            let sig = payment_providers::rsa_sha256_sign_b64(priv_pem, &msg).unwrap();
+            (env, ts_str, hdr_nonce.to_string(), sig)
+        };
+
+        // 1. Unknown serial fails 401; CERT_A succeeds 200
+        let ord1 = make_order(&client, &base, &tok).await;
+        let (env1, ts1, hn1, sig1) = sign_wechat_with_key(PLATFORM_PKCS8_PRIV, &ord1, "wx_tx_a1");
+        let bad_serial = client
+            .post(format!("{base}/v1/billing/webhook/wechat_pay"))
+            .header("Wechatpay-Timestamp", &ts1)
+            .header("Wechatpay-Nonce", &hn1)
+            .header("Wechatpay-Signature", &sig1)
+            .header("Wechatpay-Serial", "UNKNOWN_SERIAL")
+            .header("Content-Type", "application/json")
+            .body(env1.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_serial.status(), StatusCode::UNAUTHORIZED);
+
+        let ok_a = client
+            .post(format!("{base}/v1/billing/webhook/wechat_pay"))
+            .header("Wechatpay-Timestamp", &ts1)
+            .header("Wechatpay-Nonce", &hn1)
+            .header("Wechatpay-Signature", &sig1)
+            .header("Wechatpay-Serial", "CERT_A")
+            .header("Content-Type", "application/json")
+            .body(env1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_a.status(), StatusCode::OK);
+
+        // 2. Hot-reload overlap window: CERT_A in Grace (expired expires_at, future grace_until), CERT_B Active (expiring in 2 days)
+        let reload_overlap = client
+            .post(format!("{base}/v1/admin/billing/wechat-certs/reload"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({
+                "certs": [
+                    {
+                        "serial_no": "CERT_A",
+                        "public_key_pem": PLATFORM_SPKI_PUB,
+                        "status": "grace",
+                        "effective_at": now - 1000,
+                        "expires_at": now - 60,
+                        "grace_until": now + 3600
+                    },
+                    {
+                        "serial_no": "CERT_B",
+                        "public_key_pem": MERCHANT_SPKI_PUB,
+                        "status": "active",
+                        "effective_at": now - 60,
+                        "expires_at": now + 2 * 86_400
+                    }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reload_overlap.status(), StatusCode::OK);
+
+        // Both CERT_A (grace) and CERT_B (active) verify 200
+        let ord2 = make_order(&client, &base, &tok).await;
+        let (env2, ts2, hn2, sig2) = sign_wechat_with_key(PLATFORM_PKCS8_PRIV, &ord2, "wx_tx_a2");
+        let ok_grace = client
+            .post(format!("{base}/v1/billing/webhook/wechat_pay"))
+            .header("Wechatpay-Timestamp", &ts2)
+            .header("Wechatpay-Nonce", &hn2)
+            .header("Wechatpay-Signature", &sig2)
+            .header("Wechatpay-Serial", "CERT_A")
+            .header("Content-Type", "application/json")
+            .body(env2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_grace.status(), StatusCode::OK);
+
+        let ord3 = make_order(&client, &base, &tok).await;
+        let (env3, ts3, hn3, sig3) = sign_wechat_with_key(MERCHANT_PKCS8_PRIV, &ord3, "wx_tx_b1");
+        let ok_b = client
+            .post(format!("{base}/v1/billing/webhook/wechat_pay"))
+            .header("Wechatpay-Timestamp", &ts3)
+            .header("Wechatpay-Nonce", &hn3)
+            .header("Wechatpay-Signature", &sig3)
+            .header("Wechatpay-Serial", "CERT_B")
+            .header("Content-Type", "application/json")
+            .body(env3.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_b.status(), StatusCode::OK);
+
+        // 3. Invalid PEM reload fails 400 and atomically preserves previous store
+        let bad_reload = client
+            .post(format!("{base}/v1/admin/billing/wechat-certs/reload"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({
+                "certs": [{
+                    "serial_no": "CERT_BROKEN",
+                    "public_key_pem": "-----BEGIN PUBLIC KEY-----\nNOT_VALID_DER\n-----END PUBLIC KEY-----"
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_reload.status(), StatusCode::BAD_REQUEST);
+
+        let list_certs: serde_json::Value = client
+            .get(format!("{base}/v1/admin/billing/wechat-certs"))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list_certs["certs"].as_array().unwrap().len(), 2);
+        assert_eq!(list_certs["telemetry"]["active_count"], 1);
+        assert_eq!(list_certs["telemetry"]["grace_count"], 1);
+        assert_eq!(list_certs["telemetry"]["expiring_soon_count"], 1);
+
+        // Check /metrics exposes WeChat cert gauges & counters
+        let metrics_text = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(metrics_text.contains("wpmmcc_cloud_wechat_platform_certs_active 1"));
+        assert!(metrics_text.contains("wpmmcc_cloud_wechat_platform_certs_grace 1"));
+        assert!(metrics_text.contains("wpmmcc_cloud_wechat_platform_certs_expiring_soon 1"));
+        assert!(metrics_text.contains("wpmmcc_cloud_wechat_cert_reloads_total 1"));
+        assert!(metrics_text.contains("wpmmcc_cloud_wechat_cert_unknown_serial_total 1"));
+        assert!(metrics_text.contains("wpmmcc_cloud_wechat_platform_cert_min_expiry_seconds "));
+
+        // 4. Retire CERT_A and expire grace on CERT_C -> both rejected 401
+        let retire_reload = client
+            .post(format!("{base}/v1/admin/billing/wechat-certs/reload"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({
+                "certs": [
+                    {
+                        "serial_no": "CERT_A",
+                        "public_key_pem": PLATFORM_SPKI_PUB,
+                        "status": "retired"
+                    },
+                    {
+                        "serial_no": "CERT_C",
+                        "public_key_pem": PLATFORM_SPKI_PUB,
+                        "status": "grace",
+                        "expires_at": now - 1000,
+                        "grace_until": now - 10
+                    },
+                    {
+                        "serial_no": "CERT_B",
+                        "public_key_pem": MERCHANT_SPKI_PUB,
+                        "status": "active",
+                        "expires_at": now + 30 * 86_400
+                    }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retire_reload.status(), StatusCode::OK);
+
+        for rejected_serial in ["CERT_A", "CERT_C"] {
+            let ord_rej = make_order(&client, &base, &tok).await;
+            let (env_r, ts_r, hn_r, sig_r) =
+                sign_wechat_with_key(PLATFORM_PKCS8_PRIV, &ord_rej, "wx_tx_rej");
+            let r = client
+                .post(format!("{base}/v1/billing/webhook/wechat_pay"))
+                .header("Wechatpay-Timestamp", &ts_r)
+                .header("Wechatpay-Nonce", &hn_r)
+                .header("Wechatpay-Signature", &sig_r)
+                .header("Wechatpay-Serial", rejected_serial)
+                .header("Content-Type", "application/json")
+                .body(env_r)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn stage3_m3a_email_outbox_retries_429_5xx_to_200_idempotency_and_gdpr_scrub() {
+        use axum::routing::post as axum_post;
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let call_num = Arc::new(AtomicUsize::new(0));
+        let inbox: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let call_ref = call_num.clone();
+        let inbox_ref = inbox.clone();
+
+        let mock_mail = Router::new().route(
+            "/mail/emails",
+            axum_post(move |Json(body): Json<serde_json::Value>| {
+                let n = call_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                let inbox_store = inbox_ref.clone();
+                async move {
+                    match n {
+                        1 => (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [("Retry-After", "0")],
+                            Json(serde_json::json!({ "error": "rate_limited" })),
+                        )
+                            .into_response(),
+                        2 => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({ "error": "upstream_500" })),
+                        )
+                            .into_response(),
+                        3 => {
+                            inbox_store.lock().unwrap().push(body);
+                            (StatusCode::OK, Json(serde_json::json!({ "id": "msg_ok_1" })))
+                                .into_response()
+                        }
+                        _ => (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({ "error": "permanent_400" })),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        );
+
+        let mail_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mail_addr = mail_listener.local_addr().unwrap();
+        let mail_srv = tokio::spawn(async move {
+            let _ = axum::serve(mail_listener, mock_mail).await;
+        });
+
+        let dir = TempDir::new("m3a-email-outbox");
+        let db = CloudDb::open(&dir.0.join("cloud.sqlite")).unwrap();
+        let state = CloudState::new(
+            db,
+            dir.0.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_mail_api_config(
+            Some(format!("http://{mail_addr}/mail")),
+            Some("re_key_outbox".into()),
+            Some("noreply@wpmmcc.dev".into()),
+        )
+        .with_email_retry_base_secs(0)
+        .with_email_max_attempts(5)
+        .with_expose_dev_tokens(false);
+        let state_ref = state.clone();
+        let (base, handle) = spawn_cloud_with_state(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (uid, tok) = register_and_pay(&client, &base, "outbox@mail.test", false).await;
+
+        // 1. Attempt #1 hits 429 -> HTTP 200 returned, outbox stays pending (attempt_count=1), inbox empty
+        let req_ver = client
+            .post(format!("{base}/v1/auth/request-email-verify"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(req_ver.status(), StatusCode::OK);
+        assert!(inbox.lock().unwrap().is_empty());
+
+        let list1: serde_json::Value = client
+            .get(format!("{base}/v1/admin/email-outbox"))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let items1 = list1["items"].as_array().unwrap();
+        assert_eq!(items1.len(), 1);
+        assert_eq!(items1[0]["status"], "pending");
+        assert_eq!(items1[0]["attempt_count"], 1);
+        assert!(
+            items1[0].get("html_body").is_none(),
+            "admin email-outbox API must omit html_body"
+        );
+        let idem_key = items1[0]["idempotency_key"].as_str().unwrap().to_string();
+
+        // Duplicate idempotency_key enqueue is a no-op
+        let dup = auth::enqueue_email_outbox(
+            &state_ref,
+            Some(&uid),
+            &idem_key,
+            "outbox@mail.test",
+            "dup",
+            "<p>dup</p>",
+            "email_verify",
+        )
+        .await
+        .unwrap();
+        assert!(dup.is_none());
+
+        // 2. Drain #1 -> hits 500 -> stays pending (attempt_count=2)
+        let d1: serde_json::Value = client
+            .post(format!("{base}/v1/admin/email-outbox/drain"))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(d1["claimed"], 1);
+        assert_eq!(d1["retried"], 1);
+        assert_eq!(d1["sent"], 0);
+
+        // 3. Drain #2 -> hits 200 -> sent (attempt_count=3) & delivered exact 1 email
+        let d2: serde_json::Value = client
+            .post(format!("{base}/v1/admin/email-outbox/drain"))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(d2["claimed"], 1);
+        assert_eq!(d2["sent"], 1);
+
+        let delivered = inbox.lock().unwrap().clone();
+        assert_eq!(delivered.len(), 1);
+        let emv_re = regex::Regex::new(r"emv_[0-9a-f]{32}").unwrap();
+        let token_str = emv_re
+            .find(delivered[0]["html"].as_str().unwrap())
+            .unwrap()
+            .as_str()
+            .to_string();
+        let ver_ok = client
+            .post(format!("{base}/v1/auth/verify-email"))
+            .json(&serde_json::json!({ "token": token_str }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ver_ok.status(), StatusCode::OK);
+
+        // 4. Call #4 returns permanent 400 -> password_reset_request marks outbox row `failed` immediately
+        let pr_req = client
+            .post(format!("{base}/v1/auth/password-reset/request"))
+            .json(&serde_json::json!({ "email": "outbox@mail.test" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pr_req.status(), StatusCode::OK);
+
+        let failed_list: serde_json::Value = client
+            .get(format!("{base}/v1/admin/email-outbox?status=failed"))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(failed_list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(failed_list["items"][0]["status"], "failed");
+
+        let metrics_txt = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(metrics_txt.contains("wpmmcc_cloud_email_outbox_count{status=\"sent\"} 1"));
+        assert!(metrics_txt.contains("wpmmcc_cloud_email_outbox_count{status=\"failed\"} 1"));
+        assert!(metrics_txt.contains("wpmmcc_cloud_email_sent_total 1"));
+        assert!(metrics_txt.contains("wpmmcc_cloud_email_failed_total 1"));
+
+        // 5. Account deletion scrubs email_outbox rows
+        let del = client
+            .delete(format!("{base}/v1/account"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "password": "password123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+
+        let after_del: serde_json::Value = client
+            .get(format!("{base}/v1/admin/email-outbox"))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(after_del["items"].as_array().unwrap().is_empty());
+
+        handle.abort();
+        mail_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stage3_m3a_storage_delete_and_orphan_cleanup_dry_run_default_local_and_mock_s3() {
+        use axum::{
+            body::Bytes,
+            extract::{Path as AxumPath, Query as AxumQuery},
+            routing::{get as axum_get, put as axum_put},
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        // --- Part A: LocalDisk ---
+        let dir = TempDir::new("m3a-gc-local");
+        let db = CloudDb::open(&dir.0.join("cloud.sqlite")).unwrap();
+        let storage_dir = dir.0.join("storage");
+        let state = CloudState::new(
+            db,
+            storage_dir.clone(),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_allow_mock_checkout_fallback(true);
+        let (base, handle) = spawn_cloud_with_state(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (_uid, tok) = register_and_pay(&client, &base, "gc@local.test", true).await;
+        let tpl_bytes = make_spec_tplpkg("web", vec![]);
+        let pub_r: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "slug": "valid-referenced-tpl",
+                "name": "Valid Template",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&tpl_bytes)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ref_tpl_id = pub_r["template_id"].as_str().unwrap().to_string();
+
+        // Create explicit orphan inside templates/
+        let orphan_rel = "templates/tpl_orphan_local/ver_orphan.tplpkg";
+        let orphan_path = storage_dir.join(orphan_rel);
+        fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
+        fs::write(&orphan_path, b"orphan_bytes").unwrap();
+        assert!(storage_dir.join("cloud-relay-ed25519.pkcs8").is_file());
+
+        // Reject prefix outside templates/
+        let bad_prefix = client
+            .post(format!("{base}/v1/admin/storage/orphan-cleanup"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({ "prefix": "cloud-relay", "dry_run": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_prefix.status(), StatusCode::BAD_REQUEST);
+
+        // Default `{}` MUST default to dry_run = true and delete 0 objects
+        let dry_resp: serde_json::Value = client
+            .post(format!("{base}/v1/admin/storage/orphan-cleanup"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({ "min_age_secs": 0 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dry_resp["dry_run"], true);
+        assert_eq!(dry_resp["deleted_count"], 0);
+        assert_eq!(
+            dry_resp["orphan_keys"],
+            serde_json::json!([orphan_rel])
+        );
+        assert!(orphan_path.is_file());
+
+        // Execute with dry_run = false, min_age_secs = 0
+        let exec_resp: serde_json::Value = client
+            .post(format!("{base}/v1/admin/storage/orphan-cleanup"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({ "dry_run": false, "min_age_secs": 0 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(exec_resp["dry_run"], false);
+        assert_eq!(exec_resp["deleted_count"], 1);
+        assert_eq!(exec_resp["deleted_keys"], serde_json::json!([orphan_rel]));
+        assert!(!orphan_path.exists());
+        assert!(storage_dir.join("cloud-relay-ed25519.pkcs8").is_file());
+
+        // Referenced template still acquirable
+        let acq = client
+            .post(format!("{base}/v1/templates/{ref_tpl_id}/acquire"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(acq.status(), StatusCode::OK);
+        handle.abort();
+
+        // --- Part B: Isolated Mock S3 (PUT, ListObjectsV2, DELETE with SigV4 checks) ---
+        let s3_objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        s3_objects
+            .lock()
+            .unwrap()
+            .insert("cloud-relay-ed25519.pkcs8".to_string(), b"pkcs8-secret".to_vec());
+        s3_objects.lock().unwrap().insert(
+            "templates/tpl_s3_orphan/unreferenced.tplpkg".to_string(),
+            b"orphan-s3-bytes".to_vec(),
+        );
+        let deleted_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let s3_store_list = s3_objects.clone();
+        let s3_store_put = s3_objects.clone();
+        let s3_store_del = s3_objects.clone();
+        let del_log = deleted_calls.clone();
+
+        let mock_s3 = Router::new()
+            .route(
+                "/wpmmcc-tpls",
+                axum_get(
+                    move |headers: axum::http::HeaderMap,
+                          AxumQuery(params): AxumQuery<BTreeMap<String, String>>| {
+                        let store = s3_store_list.clone();
+                        async move {
+                            let auth = headers
+                                .get("Authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            assert!(auth.starts_with("AWS4-HMAC-SHA256"));
+                            assert_eq!(params.get("list-type").map(String::as_str), Some("2"));
+                            let prefix = params.get("prefix").map(String::as_str).unwrap_or("");
+                            let guard = store.lock().unwrap();
+                            let mut xml = String::from(
+                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>",
+                            );
+                            for (k, v) in guard.iter() {
+                                if k.starts_with(prefix) {
+                                    xml.push_str(&format!(
+                                        "<Contents><Key>{k}</Key><Size>{}</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents>",
+                                        v.len()
+                                    ));
+                                }
+                            }
+                            xml.push_str("</ListBucketResult>");
+                            (
+                                StatusCode::OK,
+                                [("Content-Type", "application/xml")],
+                                xml,
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/wpmmcc-tpls/{*key}",
+                axum_put(
+                    move |headers: axum::http::HeaderMap,
+                          AxumPath(key): AxumPath<String>,
+                          body: Bytes| {
+                        let store = s3_store_put.clone();
+                        async move {
+                            let auth = headers
+                                .get("Authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            assert!(auth.starts_with("AWS4-HMAC-SHA256"));
+                            store.lock().unwrap().insert(key, body.to_vec());
+                            StatusCode::OK
+                        }
+                    },
+                )
+                .delete(
+                    move |headers: axum::http::HeaderMap, AxumPath(key): AxumPath<String>| {
+                        let store = s3_store_del.clone();
+                        let log = del_log.clone();
+                        async move {
+                            let auth = headers
+                                .get("Authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            assert!(auth.starts_with("AWS4-HMAC-SHA256"));
+                            log.lock().unwrap().push(key.clone());
+                            if store.lock().unwrap().remove(&key).is_some() {
+                                StatusCode::NO_CONTENT
+                            } else {
+                                StatusCode::NOT_FOUND
+                            }
+                        }
+                    },
+                ),
+            );
+
+        let s3_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s3_addr = s3_listener.local_addr().unwrap();
+        let s3_srv = tokio::spawn(async move {
+            let _ = axum::serve(s3_listener, mock_s3).await;
+        });
+
+        let dir_s3 = TempDir::new("m3a-gc-s3");
+        let db_s3 = CloudDb::open(&dir_s3.0.join("cloud.sqlite")).unwrap();
+        let s3_store = TemplateObjectStore::s3(storage::S3Config {
+            endpoint: format!("http://{s3_addr}"),
+            bucket: "wpmmcc-tpls".into(),
+            region: "auto".into(),
+            access_key: "AKIA_TEST".into(),
+            secret_key: "SECRET_TEST".into(),
+            public_base_url: None,
+        })
+        .unwrap();
+        let state_s3 = CloudState::with_object_store(
+            db_s3,
+            dir_s3.0.join("storage"),
+            s3_store,
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_allow_mock_checkout_fallback(true);
+        let (base_s3, handle_s3) = spawn_cloud_with_state(state_s3).await;
+
+        let (_uid2, tok2) = register_and_pay(&client, &base_s3, "s3gc@s3.test", true).await;
+        let pub_s3: serde_json::Value = client
+            .post(format!("{base_s3}/v1/templates"))
+            .bearer_auth(&tok2)
+            .json(&serde_json::json!({
+                "slug": "s3-valid-tpl",
+                "name": "S3 Valid",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&tpl_bytes)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pub_s3["ok"], true);
+
+        // Omitting dry_run defaults to dry_run = true -> 0 DELETE calls
+        let s3_dry: serde_json::Value = client
+            .post(format!("{base_s3}/v1/admin/storage/orphan-cleanup"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(s3_dry["dry_run"], true);
+        assert_eq!(s3_dry["deleted_count"], 0);
+        assert_eq!(
+            s3_dry["orphan_keys"],
+            serde_json::json!(["templates/tpl_s3_orphan/unreferenced.tplpkg"])
+        );
+        assert!(deleted_calls.lock().unwrap().is_empty());
+
+        // Execute dry_run = false -> deletes ONLY test orphan, preserves referenced template & pkcs8
+        let s3_exec: serde_json::Value = client
+            .post(format!("{base_s3}/v1/admin/storage/orphan-cleanup"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({ "dry_run": false }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(s3_exec["dry_run"], false);
+        assert_eq!(s3_exec["deleted_count"], 1);
+        assert_eq!(
+            deleted_calls.lock().unwrap().as_slice(),
+            ["templates/tpl_s3_orphan/unreferenced.tplpkg"]
+        );
+        let remaining_keys: Vec<String> = s3_objects.lock().unwrap().keys().cloned().collect();
+        assert!(remaining_keys.contains(&"cloud-relay-ed25519.pkcs8".to_string()));
+        assert_eq!(remaining_keys.len(), 2);
+
+        handle_s3.abort();
+        s3_srv.abort();
+    }
+
     #[derive(Debug, Clone, PartialEq)]
     enum YamlVal {
         Null,
@@ -12629,8 +14178,8 @@ mod tests {
         let router_ops = extract_axum_router_operations(lib_src);
         let router_paths: std::collections::BTreeSet<String> =
             router_ops.iter().map(|(_, p)| p.clone()).collect();
-        assert_eq!(router_paths.len(), 49, "expected 49 Axum route paths");
-        assert_eq!(router_ops.len(), 53, "expected 53 Axum HTTP operations");
+        assert_eq!(router_paths.len(), 65, "expected 65 Axum route paths");
+        assert_eq!(router_ops.len(), 71, "expected 71 Axum HTTP operations");
 
         let paths_map = doc
             .get("paths")
@@ -12789,7 +14338,7 @@ mod tests {
 
         // Verify 1:1 parity of emitted error codes against components.schemas.ErrorCode.enum.
         let actual_error_codes = extract_emitted_error_codes(lib_src, sec_src);
-        assert_eq!(actual_error_codes.len(), 10, "expected 10 emitted error codes");
+        assert_eq!(actual_error_codes.len(), 11, "expected 11 emitted error codes");
 
         let schemas = doc
             .get("components")

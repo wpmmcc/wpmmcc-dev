@@ -2,6 +2,8 @@ import { listen } from "@tauri-apps/api/event";
 import {
   commands,
   type AdvisoryWarning,
+  type AgentRunRecord_Serialize,
+  type AgentRunStatus,
   type BusEvent_Serialize,
   type CommandDescriptorDto_Serialize,
   type CommandError,
@@ -29,9 +31,12 @@ import {
   type UpdateInstallDto_Serialize,
   type WorkspaceServiceBrief_Serialize,
 } from "../bindings";
+import { getCurrentLocale, translate } from "../i18n";
 
 export type {
   AdvisoryWarning,
+  AgentRunRecord_Serialize as AgentRunRecordDto,
+  AgentRunStatus,
   BusEvent_Serialize as BusEvent,
   CommandDescriptorDto_Serialize as CommandDescriptorDto,
   CommandError,
@@ -67,6 +72,9 @@ export interface BoardCardDto {
   lease_expires_at?: string | null;
   baseline_commit?: string | null;
   changed_files?: string[];
+  attributed_files?: string[];
+  heuristic_mtime_files?: string[];
+  unattributed_dirty_files?: string[];
   unattributed_dirty_count?: number;
 }
 
@@ -787,7 +795,7 @@ export async function runHardwareDoctor(): Promise<HardwareReport_Serialize | nu
     arch: "wasm-host",
     os_version: "Vite Preview Mode",
     hostname: "localhost",
-    cpu_brand: "请在 Tauri 桌面端查看真实硬件探测",
+    cpu_brand: translate(getCurrentLocale(), "bridgePreviewCpuHint"),
     cpu_physical_cores: 8,
     cpu_logical_cores: 16,
     ram_total_mb: 16384,
@@ -797,7 +805,7 @@ export async function runHardwareDoctor(): Promise<HardwareReport_Serialize | nu
     proxy: { http_proxy: null, https_proxy: null, no_proxy: null },
     gpus: [],
     wsl2_status: null,
-    recommendations: ["纯浏览器预览模式，请在桌面端应用内查看真实硬件探测与本地开发环境。"],
+    recommendations: [translate(getCurrentLocale(), "bridgePreviewRecommend")],
   };
 }
 
@@ -814,6 +822,7 @@ export async function dispatch(
       request,
     });
   }
+  const locale = getCurrentLocale();
   return {
     protocol_version: "1.0",
     ok: false,
@@ -823,8 +832,8 @@ export async function dispatch(
     data: null,
     error: {
       code: "ENV_UNAVAILABLE",
-      message: "纯浏览器预览模式下无法调用桌面端本地服务，请在桌面端应用或终端命令行中执行。",
-      hint: "在桌面端应用或本地桥接模式下会自动连接本机核心服务。",
+      message: translate(locale, "bridgePreviewDispatchMsg"),
+      hint: translate(locale, "bridgePreviewDispatchHint"),
       retryable: false,
     },
     meta: {
@@ -834,6 +843,49 @@ export async function dispatch(
       full_log_path: null,
     },
   };
+}
+
+export interface AgentRunListOptions {
+  status?: AgentRunStatus | null;
+  limit?: number | null;
+}
+
+export interface AgentRunListResult {
+  ok: boolean;
+  runs: AgentRunRecord_Serialize[];
+  errorMessage?: string;
+}
+
+export async function listAgentRuns(
+  projectDir?: string | null,
+  options?: AgentRunListOptions
+): Promise<AgentRunListResult> {
+  if (!isTauriRuntime() && !hasUiBridge()) {
+    return { ok: true, runs: [] };
+  }
+  const normalizedDir = projectDir?.trim() ? projectDir.trim() : null;
+  const res = await dispatch(normalizedDir, {
+    command: "agent_run_list",
+    params: {
+      status: options?.status ?? null,
+      limit: options?.limit ?? 50,
+    },
+  });
+  if (!res.ok) {
+    return {
+      ok: false,
+      runs: [],
+      errorMessage: res.error?.message,
+    };
+  }
+  const runs =
+    res.data &&
+    typeof res.data === "object" &&
+    "runs" in res.data &&
+    Array.isArray((res.data as { runs?: unknown }).runs)
+      ? ((res.data as { runs: AgentRunRecord_Serialize[] }).runs)
+      : [];
+  return { ok: true, runs };
 }
 
 export interface P2pNetPushParams {
@@ -880,7 +932,7 @@ export async function approvePendingL3CliRequest(
 ): Promise<L3ApprovalTicketDto_Serialize> {
   const cleanId = requestId.trim();
   if (!cleanId) {
-    throw new Error("request_id 不能为空");
+    throw new Error(translate(getCurrentLocale(), "bridgePreviewL3ReqIdRequired"));
   }
   if (isTauriRuntime()) {
     return commands.approvePendingL3CliRequest(cleanId, ttlSecs ?? null);
@@ -895,9 +947,7 @@ export async function approvePendingL3CliRequest(
       }
     );
   }
-  throw new Error(
-    "纯浏览器预览模式下无法签发终端高危操作审批票据，请在桌面端或本地桥接模式下审批。"
-  );
+  throw new Error(translate(getCurrentLocale(), "bridgePreviewL3ApproveMsg"));
 }
 
 export async function listRunTargets(projectDir: string): Promise<RunTargetDef_Serialize[]> {
@@ -1056,7 +1106,7 @@ export async function checkDesktopUpdate(): Promise<UpdateCheckDto> {
       update_available: false,
       latest_version: null,
       endpoint_configured: true,
-      detail: "浏览器预览模式：请在 Tauri 桌面端内检测 Minisign 签名更新。",
+      detail: translate(getCurrentLocale(), "bridgePreviewUpdateCheck"),
     };
   }
   return commands.checkDesktopUpdate();
@@ -1067,7 +1117,7 @@ export async function installDesktopUpdate(): Promise<UpdateInstallDto_Serialize
     return {
       installed: false,
       version: null,
-      detail: "浏览器预览模式：请在 Tauri 桌面端内下载并安装 Minisign 签名更新。",
+      detail: translate(getCurrentLocale(), "bridgePreviewUpdateInstall"),
     };
   }
   return commands.installDesktopUpdate();

@@ -1,8 +1,8 @@
 //! BLAKE3-verified resumable chunked relay transport & read-only conflict diff preview (`DOC-08`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,7 +12,8 @@ use wpmmcc_protocol::{SyncDiffEntry, SyncDiffReport};
 
 use crate::P2pError;
 use crate::sync_bundle::{
-    SyncManifest, is_protected_sync_target, verify_omitted_baseline_files,
+    SyncApplyOptions, SyncManifest, is_protected_sync_target, read_bounded_json_entry,
+    stream_blake3_file, stream_hash_workspace_file, verify_omitted_baseline_files_with_bounds,
 };
 use crate::transport::RelayTicket;
 
@@ -220,25 +221,44 @@ pub fn diff_sync_bundle_against_workspace(
     root: &Path,
     bundle_path: &Path,
 ) -> Result<SyncDiffReport, P2pError> {
+    diff_sync_bundle_against_workspace_with_options(root, bundle_path, &SyncApplyOptions::default())
+}
+
+/// Preview incoming `.tar.zst` sync bundle changes & conflicts using streaming bounds and optional 3-way base manifest.
+pub fn diff_sync_bundle_against_workspace_with_options(
+    root: &Path,
+    bundle_path: &Path,
+    opts: &SyncApplyOptions,
+) -> Result<SyncDiffReport, P2pError> {
     if !bundle_path.is_file() {
         return Err(P2pError::SyncBundle(format!(
             "同步包不存在: {}",
             bundle_path.display()
         )));
     }
+    let bundle_len = fs::metadata(bundle_path)?.len();
+    if bundle_len > opts.bounds.max_bundle_bytes {
+        return Err(P2pError::SyncBundle(format!(
+            "SYNC_BUNDLE_TOO_LARGE: 同步包体积 {bundle_len} bytes 超出上限 {} bytes",
+            opts.bounds.max_bundle_bytes
+        )));
+    }
     let canonical_root = fs::canonicalize(root)?;
-    let raw = fs::read(bundle_path)?;
-    let bundle_blake3 = blake3::hash(&raw).to_hex().to_string();
+    let chunk_size = opts.bounds.stream_chunk_bytes.max(4096);
+    let (_, bundle_blake3) = stream_blake3_file(bundle_path, chunk_size)?;
 
-    let decoder = zstd::stream::Decoder::new(raw.as_slice())
+    let file = BufReader::with_capacity(chunk_size, File::open(bundle_path)?);
+    let decoder = zstd::stream::Decoder::new(file)
         .map_err(|e| P2pError::SyncBundle(format!("解压 zstd 同步包失败: {e}")))?;
     let mut archive = tar::Archive::new(decoder);
 
-    let mut incoming: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut incoming: BTreeMap<String, (u64, String)> = BTreeMap::new();
     let mut incoming_rel_paths: BTreeSet<String> = BTreeSet::new();
     let mut sync_manifest: Option<SyncManifest> = None;
     let mut deleted: Vec<String> = Vec::new();
     let mut skipped_protected: Vec<String> = Vec::new();
+    let mut running_uncompressed: u64 = 0;
+    let mut stream_buf = vec![0u8; chunk_size];
 
     for entry_res in archive
         .entries()
@@ -259,20 +279,56 @@ pub fn diff_sync_bundle_against_workspace(
         if kind.is_dir() {
             continue;
         }
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
+        let declared_size = entry
+            .header()
+            .size()
+            .map_err(|e| P2pError::SyncBundle(format!("读取归档文件大小失败: {e}")))?;
 
         if norm == "sync-manifest.json" {
+            let buf = read_bounded_json_entry(entry, opts.bounds.max_metadata_json_bytes, &norm)?;
             sync_manifest = Some(serde_json::from_slice(&buf)?);
         } else if norm == "deleted.json" {
+            let buf = read_bounded_json_entry(entry, opts.bounds.max_metadata_json_bytes, &norm)?;
             deleted = serde_json::from_slice(&buf)?;
         } else if let Some(rel) = norm.strip_prefix("files/") {
+            if declared_size > opts.bounds.max_file_bytes {
+                return Err(P2pError::SyncBundle(format!(
+                    "SYNC_FILE_TOO_LARGE: 归档文件 `{rel}` 体积 {declared_size} bytes 超出单文件上限 {} bytes",
+                    opts.bounds.max_file_bytes
+                )));
+            }
             let safe_rel = normalize_safe_rel_path(Path::new(rel))?;
             incoming_rel_paths.insert(safe_rel.clone());
             if is_protected_sync_target(&safe_rel) {
                 skipped_protected.push(safe_rel);
             } else {
-                incoming.insert(safe_rel, buf);
+                let mut hasher = blake3::Hasher::new();
+                let mut actual_size: u64 = 0;
+                loop {
+                    let n = entry.read(&mut stream_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    actual_size = actual_size.saturating_add(n as u64);
+                    if actual_size > opts.bounds.max_file_bytes {
+                        return Err(P2pError::SyncBundle(format!(
+                            "SYNC_FILE_TOO_LARGE: 归档文件 `{safe_rel}` 实际体积超出单文件上限 {} bytes",
+                            opts.bounds.max_file_bytes
+                        )));
+                    }
+                    running_uncompressed = running_uncompressed.saturating_add(n as u64);
+                    if running_uncompressed > opts.bounds.max_uncompressed_total_bytes {
+                        return Err(P2pError::SyncBundle(format!(
+                            "SYNC_BUNDLE_TOO_LARGE: 归档解压总体积超出上限 {} bytes",
+                            opts.bounds.max_uncompressed_total_bytes
+                        )));
+                    }
+                    hasher.update(&stream_buf[..n]);
+                }
+                incoming.insert(
+                    safe_rel,
+                    (actual_size, hasher.finalize().to_hex().to_string()),
+                );
             }
         }
     }
@@ -283,24 +339,31 @@ pub fn diff_sync_bundle_against_workspace(
     let mut conflict_count = 0u32;
     let mut entries = Vec::new();
 
-    for (rel, inc_bytes) in incoming {
-        let inc_hash = blake3::hash(&inc_bytes).to_hex().to_string();
-        let inc_len = inc_bytes.len().min(u32::MAX as usize) as u32;
+    for (rel, (inc_len, inc_hash)) in incoming {
         let local_path = resolve_sandbox_path_no_symlink(&canonical_root, &rel)
             .map_err(|e| P2pError::Security(e.to_string()))?;
         if let Ok(meta) = fs::symlink_metadata(&local_path)
             && meta.is_file()
         {
-            let local_norm = read_normalized_lf(&local_path)?;
-            let local_hash = blake3::hash(&local_norm).to_hex().to_string();
-            let local_len = local_norm.len().min(u32::MAX as usize) as u32;
-            if local_hash != inc_hash {
+            let local_stats = stream_hash_workspace_file(&local_path, chunk_size)?;
+            let local_hash = local_stats.effective_blake3().to_string();
+            let local_len = local_stats.effective_len();
+            if !local_hash.eq_ignore_ascii_case(&inc_hash) {
                 modified_count = modified_count.saturating_add(1);
-                conflict_count = conflict_count.saturating_add(1);
+                let is_conflict = match &opts.local_base_manifest {
+                    Some(base) => !base
+                        .files
+                        .get(&rel)
+                        .is_some_and(|e| e.blake3.eq_ignore_ascii_case(&local_hash)),
+                    None => true,
+                };
+                if is_conflict {
+                    conflict_count = conflict_count.saturating_add(1);
+                }
                 entries.push(SyncDiffEntry {
                     path: rel,
                     action: "modify".to_string(),
-                    conflict: true,
+                    conflict: is_conflict,
                     local_bytes: Some(local_len),
                     incoming_bytes: Some(inc_len),
                     local_blake3: Some(local_hash),
@@ -333,15 +396,24 @@ pub fn diff_sync_bundle_against_workspace(
         if let Ok(meta) = fs::symlink_metadata(&local_path)
             && meta.is_file()
         {
-            let local_norm = read_normalized_lf(&local_path)?;
-            let local_hash = blake3::hash(&local_norm).to_hex().to_string();
-            let local_len = local_norm.len().min(u32::MAX as usize) as u32;
+            let local_stats = stream_hash_workspace_file(&local_path, chunk_size)?;
+            let local_hash = local_stats.effective_blake3().to_string();
+            let local_len = local_stats.effective_len();
             deleted_count = deleted_count.saturating_add(1);
-            conflict_count = conflict_count.saturating_add(1);
+            let is_conflict = match &opts.local_base_manifest {
+                Some(base) => !base
+                    .files
+                    .get(&safe_rel)
+                    .is_some_and(|e| e.blake3.eq_ignore_ascii_case(&local_hash)),
+                None => true,
+            };
+            if is_conflict {
+                conflict_count = conflict_count.saturating_add(1);
+            }
             entries.push(SyncDiffEntry {
                 path: safe_rel,
                 action: "delete".to_string(),
-                conflict: true,
+                conflict: is_conflict,
                 local_bytes: Some(local_len),
                 incoming_bytes: None,
                 local_blake3: Some(local_hash),
@@ -353,7 +425,12 @@ pub fn diff_sync_bundle_against_workspace(
     // S-05 dry-run completeness check: verify omitted baseline files exist locally with matching hash.
     let manifest = sync_manifest
         .ok_or_else(|| P2pError::SyncBundle("同步包缺少 sync-manifest.json".to_string()))?;
-    verify_omitted_baseline_files(&canonical_root, &manifest, &incoming_rel_paths)?;
+    verify_omitted_baseline_files_with_bounds(
+        &canonical_root,
+        &manifest,
+        &incoming_rel_paths,
+        opts.bounds,
+    )?;
 
     Ok(SyncDiffReport {
         bundle_blake3,
@@ -364,14 +441,6 @@ pub fn diff_sync_bundle_against_workspace(
         skipped_protected_files: skipped_protected,
         entries,
     })
-}
-
-fn read_normalized_lf(path: &Path) -> Result<Vec<u8>, P2pError> {
-    let raw = fs::read(path)?;
-    match std::str::from_utf8(&raw) {
-        Ok(text) if text.contains("\r\n") => Ok(text.replace("\r\n", "\n").into_bytes()),
-        _ => Ok(raw),
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

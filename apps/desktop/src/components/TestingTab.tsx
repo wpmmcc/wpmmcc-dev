@@ -124,7 +124,7 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
               onClick={() => void controller.loadEnvStatus(state.projectDir)}
               className="flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium hover:bg-slate-50"
             >
-              <RefreshCw className="h-3.5 w-3.5" /> 刷新服务健康状态
+              <RefreshCw className="h-3.5 w-3.5" /> {t("envRefreshHealthBtn")}
             </button>
           </div>
         </div>
@@ -239,9 +239,7 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
         )}
 
         {state.envServices.length === 0 ? (
-          <p className="text-xs text-slate-500">
-            请先在顶部选择已初始化的项目目录，即可一键预装依赖、启停服务并实时查看日志。
-          </p>
+          <p className="text-xs text-slate-500">{t("envEmptyHint")}</p>
         ) : (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {state.envServices.map((svc) => (
@@ -264,7 +262,7 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
                           : "bg-amber-100 text-amber-800"
                       }`}
                     >
-                      {svc.healthy ? "就绪/运行中" : "未启动"}
+                      {svc.healthy ? t("envStatusRunning") : t("envStatusStopped")}
                       {svc.port ? ` · :${svc.port}` : ""}
                     </span>
                   </div>
@@ -276,28 +274,28 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
                     disabled={state.envBusyId !== null}
                     className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50"
                   >
-                    <Wrench className="h-3 w-3" /> 预装依赖
+                    <Wrench className="h-3 w-3" /> {t("envActionPrepare")}
                   </button>
                   <button
                     onClick={() => void controller.handleEnvAction(svc.service_id, "up")}
                     disabled={state.envBusyId !== null}
                     className="flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
                   >
-                    <Play className="h-3 w-3" /> 启动
+                    <Play className="h-3 w-3" /> {t("envActionStart")}
                   </button>
                   <button
                     onClick={() => void controller.handleEnvAction(svc.service_id, "down")}
                     disabled={state.envBusyId !== null}
                     className="flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50"
                   >
-                    <Square className="h-3 w-3" /> 停止
+                    <Square className="h-3 w-3" /> {t("envActionStop")}
                   </button>
                   <button
                     onClick={() => void controller.handleEnvAction(svc.service_id, "logs")}
                     disabled={state.envBusyId !== null}
                     className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50"
                   >
-                    <ScrollText className="h-3 w-3" /> 查看日志
+                    <ScrollText className="h-3 w-3" /> {t("envActionLogs")}
                   </button>
                 </div>
               </div>
@@ -309,15 +307,16 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
           <div className="space-y-1 rounded-xl border border-slate-200 bg-slate-900 p-3 text-[11px] text-slate-100">
             <div className="flex items-center justify-between text-slate-400">
               <span>
-                服务日志：<code>{state.envLogs.service_id}</code>
+                {t("envLogsPrefix")}
+                <code>{state.envLogs.service_id}</code>
                 {state.envLogs.logs.full_log_path ? ` (${state.envLogs.logs.full_log_path})` : ""}
               </span>
               <button onClick={() => controller.clearEnvLogs()} className="underline hover:text-white">
-                收起
+                {t("envLogsCollapse")}
               </button>
             </div>
             <pre className="max-h-40 overflow-auto font-mono whitespace-pre-wrap">
-              {state.envLogs.logs.excerpt || "（日志为空）"}
+              {state.envLogs.logs.excerpt || t("envLogsEmpty")}
             </pre>
           </div>
         )}
@@ -328,21 +327,21 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Globe className="h-5 w-5 text-emerald-600" />
-            <h2 className="text-base font-semibold">Web 反代预览与探针抓错</h2>
+            <h2 className="text-base font-semibold">{t("testProxySectionTitle")}</h2>
           </div>
           {currentProxy.running ? (
             <button
               onClick={() => void controller.handleStopProxy()}
               className="flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1 text-xs text-white"
             >
-              <Square className="h-3 w-3" /> 停止代理
+              <Square className="h-3 w-3" /> {t("testProxyStopBtn")}
             </button>
           ) : (
             <button
               onClick={() => void controller.handleStartProxy()}
               className="flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1 text-xs text-white"
             >
-              <Play className="h-3 w-3" /> 启动本地反代
+              <Play className="h-3 w-3" /> {t("testProxyStartBtn")}
             </button>
           )}
         </div>
@@ -378,14 +377,14 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
         <input
           value={currentUpstream}
           onChange={(e) => controller.setUpstream(scopedKey, e.target.value)}
-          placeholder="上游站点地址，如 http://127.0.0.1:3000"
+          placeholder={t("testProxyUpstreamPlaceholder")}
           className="w-full rounded-lg border border-slate-200 px-3 py-1.5 font-mono text-xs"
         />
 
         {currentProxy.running && currentProxy.proxy_url ? (
           <div className="space-y-2">
             <div className="text-xs text-emerald-700">
-              [{state.activeServiceTab}] 反代就绪（已剥离 X-Frame-Options/CSP）：
+              {t("testProxyReadyPrefix", { tab: state.activeServiceTab })}
               <code>{currentProxy.proxy_url}</code>
             </div>
             <iframe
@@ -396,32 +395,30 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
           </div>
         ) : (
           <div className="rounded-xl border border-dashed border-slate-200 p-6 text-center text-xs text-slate-400">
-            启动反代后将在此加载本地站点 [{state.activeServiceTab}]，并自动收集脱敏 Console/HTTP 报错。
+            {t("testProxyPlaceholder", { tab: state.activeServiceTab })}
           </div>
         )}
 
-        {/* Plain-Chinese Inline Feedback Inputs (F4 - all optional so 1-click still works immediately) */}
+        {/* Plain-Language Inline Feedback Inputs (F4 - all optional so 1-click still works immediately) */}
         <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/80 p-3 text-xs">
-          <div className="font-medium text-slate-700">
-            发现哪里不对？用大白话补充说明后点「一键转为 Issue」（全部选填）
-          </div>
+          <div className="font-medium text-slate-700">{t("testFeedbackPrompt")}</div>
           <input
             value={state.issueProblemDesc}
             onChange={(e) => controller.setIssueProblemDesc(e.target.value)}
-            placeholder="哪里不对 / 问题现象（选填，例如：点击提交按钮没反应）"
+            placeholder={t("testFeedbackDescPlaceholder")}
             className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
           />
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <input
               value={state.issueExpected}
               onChange={(e) => controller.setIssueExpected(e.target.value)}
-              placeholder="期望效果（选填，例如：弹出成功提示并刷新列表）"
+              placeholder={t("testFeedbackExpectedPlaceholder")}
               className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
             />
             <input
               value={state.issueReproSteps}
               onChange={(e) => controller.setIssueReproSteps(e.target.value)}
-              placeholder="复现步骤（选填，例如：打开首页 -> 点击保存）"
+              placeholder={t("testFeedbackReproPlaceholder")}
               className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
             />
           </div>
@@ -432,21 +429,21 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
             onClick={() => void controller.handleRefreshTelemetry()}
             className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs hover:bg-slate-50"
           >
-            拉取捕获报错 ({currentTelemetry.length})
+            {t("testFetchTelemetryBtn", { count: currentTelemetry.length })}
           </button>
           <button
             onClick={() => void controller.handleCreateIssueFromFailure()}
             disabled={state.creatingIssue}
             className="flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-xs text-white hover:bg-amber-700 disabled:opacity-50"
           >
-            <Bug className="h-3.5 w-3.5" /> 一键转为 Issue
+            <Bug className="h-3.5 w-3.5" /> {t("testCreateIssueBtn")}
           </button>
         </div>
 
         {state.issueNotice && (
           <p
             className={`rounded-lg px-2.5 py-1.5 text-xs ${
-              state.issueNotice.startsWith("生成失败")
+              state.issueNotice !== t("testIssueCreatedNotice")
                 ? "border border-rose-200 bg-rose-50 text-rose-800"
                 : "border border-emerald-200 bg-emerald-50 text-emerald-800"
             }`}
@@ -459,13 +456,11 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
       {/* Declarative run.json Runner */}
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div>
-          <h2 className="text-base font-semibold">脚本与 AI 参数测试台</h2>
-          <p className="mt-0.5 text-xs text-slate-500">
-            无需记命令行参数，选好测试项一键在隔离环境运行；若运行报错可直接一键转给 AI 修复。
-          </p>
+          <h2 className="text-base font-semibold">{t("testRunnerTitle")}</h2>
+          <p className="mt-0.5 text-xs text-slate-500">{t("testRunnerSubtitle")}</p>
         </div>
         {state.targets.length === 0 ? (
-          <p className="text-xs text-slate-500">当前项目尚未配置测试任务。</p>
+          <p className="text-xs text-slate-500">{t("testRunnerEmpty")}</p>
         ) : (
           <div className="space-y-3 text-xs">
             <select
@@ -496,7 +491,7 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
               disabled={state.runningTarget}
               className="w-full rounded-lg bg-slate-900 px-4 py-2 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
             >
-              {state.runningTarget ? "正在隔离环境中运行..." : "在隔离环境中运行测试"}
+              {state.runningTarget ? t("testRunnerRunningBtn") : t("testRunnerRunBtn")}
             </button>
 
             {state.runError && (
@@ -522,17 +517,20 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
                     {state.runResult.exit_code === 0 ? (
                       <>
                         <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                        <span className="text-emerald-300">测试通过</span>
+                        <span className="text-emerald-300">{t("testPassedBadge")}</span>
                       </>
                     ) : (
                       <>
                         <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
-                        <span className="text-rose-300">运行失败</span>
+                        <span className="text-rose-300">{t("testFailedBadge")}</span>
                       </>
                     )}
                   </span>
                   <span className="text-slate-300">
-                    退出码: {state.runResult.exit_code} · 耗时: {state.runResult.duration_ms} ms
+                    {t("testExitCodeDuration", {
+                      code: state.runResult.exit_code,
+                      ms: state.runResult.duration_ms,
+                    })}
                   </span>
                 </div>
                 {state.runResult.stdout_excerpt && (
@@ -572,15 +570,13 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Cpu className="h-5 w-5 text-slate-800" />
-            <h2 className="text-base font-semibold">
-              硬件串口监视器与桌面/固件环境探测
-            </h2>
+            <h2 className="text-base font-semibold">{t("testSerialTitle")}</h2>
           </div>
           <button
             onClick={() => void controller.scanSerialPorts()}
             className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium hover:bg-slate-50"
           >
-            扫描本机串口 ({state.serialPorts.length})
+            {t("testSerialScanBtn", { count: state.serialPorts.length })}
           </button>
         </div>
 
@@ -588,14 +584,14 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
           <input
             value={state.serialTarget}
             onChange={(e) => controller.setSerialTarget(e.target.value)}
-            placeholder="/dev/cu.usbserial-... 或模拟串口日志路径"
+            placeholder={t("testSerialPlaceholder")}
             className="flex-1 rounded-lg border border-slate-200 px-3 py-1.5 font-mono"
           />
           <button
             onClick={() => void controller.readSerialLines()}
             className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
           >
-            抓取最新 50 行串口输出
+            {t("testSerialReadBtn")}
           </button>
         </div>
 

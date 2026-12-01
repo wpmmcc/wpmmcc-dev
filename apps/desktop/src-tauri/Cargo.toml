@@ -35,9 +35,15 @@ axum = { workspace = true }
 uuid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
 wpmmcc-protocol = { workspace = true }
 wpmmcc-hw-advisor = { workspace = true }
 wpmmcc-env-providers = { workspace = true }
 wpmmcc-preview-proxy = { workspace = true }
 wpmmcc-pm-engine = { workspace = true }
 wpmmcc-core-bus = { workspace = true }
+
+[dev-dependencies]
+tauri = { workspace = true, features = ["test"] }
+ring = { workspace = true }

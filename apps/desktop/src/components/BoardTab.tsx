@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -12,13 +13,16 @@ import {
   Trash2,
   Unlock,
 } from "lucide-react";
-import { useI18n, type Locale, type MessageKey } from "../i18n";
+import { useI18n, type MessageKey, type TranslateFn } from "../i18n";
 import {
   formatBoardErrorMessage,
   isStaleRevisionError,
 } from "../controllers/boardController";
 import {
   dispatch,
+  listAgentRuns,
+  type AgentRunRecordDto,
+  type AgentRunStatus,
   type AuditLogEntryDto,
   type BoardCardDto,
   type IssueSyncReportDto,
@@ -29,6 +33,8 @@ import ConfirmL3Modal from "./ConfirmL3Modal";
 interface Props {
   projectDir: string;
   refreshToken?: number;
+  initialCards?: BoardCardDto[];
+  initialAgentRuns?: AgentRunRecordDto[];
 }
 
 const COLUMN_DEFS: Array<{ key: BoardCardDto["column"]; labelKey: MessageKey }> = [
@@ -38,65 +44,65 @@ const COLUMN_DEFS: Array<{ key: BoardCardDto["column"]; labelKey: MessageKey }> 
   { key: "done", labelKey: "boardColDone" },
 ];
 
-const AUDIT_COMMAND_LABELS: Record<string, { zh: string; en: string }> = {
-  "test.submit": { zh: "提交测试验收", en: "Submit for Testing" },
-  "board.checklist.toggle": { zh: "勾选验收步骤", en: "Toggle Checklist Step" },
-  "board.complete": { zh: "验收通过卡片", en: "Complete Task Card" },
-  "board.upsert": { zh: "更新任务卡片", en: "Update Task Card" },
-  "board.list": { zh: "查看任务看板", en: "List Board Cards" },
-  "board.release_lease": { zh: "释放 Agent 卡片占用", en: "Release Agent Card Lease" },
-  "board.sync.external": { zh: "同步外部看板", en: "Sync External Board" },
-  "issue.create": { zh: "新建问题反馈", en: "Create Issue" },
-  "issue.claim": { zh: "认领问题", en: "Claim Issue" },
-  "issue.resolve": { zh: "提交问题修复", en: "Resolve Issue" },
-  "issue.verify": { zh: "复测验收问题", en: "Verify Issue Fix" },
-  "issue.list": { zh: "查看问题列表", en: "List Issues" },
-  "spec.propose": { zh: "起草需求规格", en: "Propose Spec" },
-  "spec.freeze": { zh: "拍板冻结需求规格", en: "Freeze Spec Baseline" },
-  "spec.get": { zh: "查看需求规格", en: "View Spec" },
-  "decision.create": { zh: "发起澄清提问", en: "Request Clarification" },
-  "decision.resolve": { zh: "拍板决策方案", en: "Resolve Decision" },
-  "asset.upsert": { zh: "更新项目文档资产", en: "Update Project Asset" },
-  "env.control": { zh: "控制开发环境服务", en: "Control Dev Services" },
-  "test.run": { zh: "运行隔离测试", en: "Run Isolated Test" },
-  "secret.set": { zh: "保存加密密钥", en: "Save Vault Secret" },
-  "vcs.checkpoint.create": { zh: "创建时光机快照", en: "Create Checkpoint" },
-  "vcs.checkpoint.restore": { zh: "还原时光机快照", en: "Restore Checkpoint" },
-  "release.preflight": { zh: "运行发版安全体检", en: "Run Release Preflight" },
-  "release.prepare": { zh: "生成标准交付包", en: "Prepare Delivery Bundle" },
-  "release.export": { zh: "导出交付归档", en: "Export Delivery Archive" },
-  "project.init": { zh: "初始化项目", en: "Initialize Project" },
-  "project.delete": { zh: "移除项目", en: "Remove Project" },
-  "project.reindex": { zh: "重建本地项目索引", en: "Reindex Local Projects" },
-  "template.pack": { zh: "打包项目模板", en: "Pack Template" },
-  "template.preview": { zh: "安全预检模板", en: "Preview Template" },
-  "template.import": { zh: "导入本地模板", en: "Import Local Template" },
-  "template.upgrade": { zh: "平滑升级模板", en: "Upgrade Template" },
-  "template.instantiate.official": { zh: "基于官方模板建项目", en: "Instantiate Official Template" },
-  "cloud.template.install": { zh: "安装云端模板", en: "Install Cloud Template" },
-  "adapter.install": { zh: "接入 AI 编程工具", en: "Connect AI Agent" },
-  "adapter.uninstall": { zh: "卸载 AI 编程工具", en: "Disconnect AI Agent" },
-  "worktree.create": { zh: "创建并行工作树", en: "Create Git Worktree" },
-  "worktree.remove": { zh: "回收并行工作树", en: "Remove Git Worktree" },
-  "change.delta.create": { zh: "提交需求变更提案", en: "Propose Change Delta" },
-  "brief.get": { zh: "读取项目概览", en: "Read Project Brief" },
+const AUDIT_COMMAND_LABEL_KEYS: Record<string, MessageKey> = {
+  "test.submit": "boardAuditCmdTestSubmit",
+  "board.checklist.toggle": "boardAuditCmdBoardChecklistToggle",
+  "board.complete": "boardAuditCmdBoardComplete",
+  "board.upsert": "boardAuditCmdBoardUpsert",
+  "board.list": "boardAuditCmdBoardList",
+  "board.release_lease": "boardAuditCmdBoardReleaseLease",
+  "board.sync.external": "boardAuditCmdBoardSyncExternal",
+  "issue.create": "boardAuditCmdIssueCreate",
+  "issue.claim": "boardAuditCmdIssueClaim",
+  "issue.resolve": "boardAuditCmdIssueResolve",
+  "issue.verify": "boardAuditCmdIssueVerify",
+  "issue.list": "boardAuditCmdIssueList",
+  "spec.propose": "boardAuditCmdSpecPropose",
+  "spec.freeze": "boardAuditCmdSpecFreeze",
+  "spec.get": "boardAuditCmdSpecGet",
+  "decision.create": "boardAuditCmdDecisionCreate",
+  "decision.resolve": "boardAuditCmdDecisionResolve",
+  "asset.upsert": "boardAuditCmdAssetUpsert",
+  "env.control": "boardAuditCmdEnvControl",
+  "test.run": "boardAuditCmdTestRun",
+  "secret.set": "boardAuditCmdSecretSet",
+  "vcs.checkpoint.create": "boardAuditCmdVcsCheckpointCreate",
+  "vcs.checkpoint.restore": "boardAuditCmdVcsCheckpointRestore",
+  "release.preflight": "boardAuditCmdReleasePreflight",
+  "release.prepare": "boardAuditCmdReleasePrepare",
+  "release.export": "boardAuditCmdReleaseExport",
+  "project.init": "boardAuditCmdProjectInit",
+  "project.delete": "boardAuditCmdProjectDelete",
+  "project.reindex": "boardAuditCmdProjectReindex",
+  "template.pack": "boardAuditCmdTemplatePack",
+  "template.preview": "boardAuditCmdTemplatePreview",
+  "template.import": "boardAuditCmdTemplateImport",
+  "template.upgrade": "boardAuditCmdTemplateUpgrade",
+  "template.instantiate.official": "boardAuditCmdTemplateInstantiateOfficial",
+  "cloud.template.install": "boardAuditCmdCloudTemplateInstall",
+  "adapter.install": "boardAuditCmdAdapterInstall",
+  "adapter.uninstall": "boardAuditCmdAdapterUninstall",
+  "worktree.create": "boardAuditCmdWorktreeCreate",
+  "worktree.remove": "boardAuditCmdWorktreeRemove",
+  "change.delta.create": "boardAuditCmdChangeDeltaCreate",
+  "brief.get": "boardAuditCmdBriefGet",
 };
 
-function formatAuditCommand(commandId: string, lang: Locale): string {
-  const entry = AUDIT_COMMAND_LABELS[commandId];
-  return entry ? entry[lang] : commandId;
+function formatAuditCommand(commandId: string, t: TranslateFn): string {
+  const key = AUDIT_COMMAND_LABEL_KEYS[commandId];
+  return key ? t(key) : commandId;
 }
 
-function formatAuditHumanSummary(entry: AuditLogEntryDto, lang: Locale): string {
-  const action = formatAuditCommand(entry.command_id, lang);
+function formatAuditHumanSummary(entry: AuditLogEntryDto, t: TranslateFn): string {
+  const action = formatAuditCommand(entry.command_id, t);
   const raw = (entry.detail_summary || "").trim();
   if (!raw) {
-    if (lang === "en") {
-      return entry.ok
-        ? `${action} completed`
-        : `${action} failed (${entry.error_code ?? "unknown error"})`;
-    }
-    return entry.ok ? `${action}完成` : `${action}失败（${entry.error_code ?? "未知原因"}）`;
+    return entry.ok
+      ? t("boardAuditCompletedSuffix", { action })
+      : t("boardAuditFailedSuffix", {
+          action,
+          reason: entry.error_code ?? t("boardAuditUnknownReason"),
+        });
   }
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -104,62 +110,49 @@ function formatAuditHumanSummary(entry: AuditLogEntryDto, lang: Locale): string 
       const obj = parsed as Record<string, unknown>;
       const highlights: string[] = [];
       if (typeof obj.card_id === "string" && obj.card_id) {
-        highlights.push(lang === "en" ? `Card ${obj.card_id}` : `卡片 ${obj.card_id}`);
+        highlights.push(t("boardAuditCardItem", { id: obj.card_id }));
       }
       if (typeof obj.issue_id === "string" && obj.issue_id) {
-        highlights.push(lang === "en" ? `Issue ${obj.issue_id}` : `问题 ${obj.issue_id}`);
+        highlights.push(t("boardAuditIssueItem", { id: obj.issue_id }));
       }
       if (typeof obj.title === "string" && obj.title) {
-        highlights.push(lang === "en" ? `"${obj.title}"` : `「${obj.title}」`);
+        highlights.push(t("boardAuditTitleItem", { title: obj.title }));
       }
       if (typeof obj.column === "string" && obj.column) {
-        highlights.push(lang === "en" ? `Column: ${obj.column}` : `列: ${obj.column}`);
+        highlights.push(t("boardAuditColumnItem", { col: obj.column }));
       }
       if (typeof obj.step === "number") {
         const stateText =
           typeof obj.passed === "boolean"
-            ? lang === "en"
-              ? obj.passed
-                ? " passed"
-                : " unchecked"
-              : obj.passed
-                ? " 已通过"
-                : " 取消勾选"
+            ? obj.passed
+              ? t("boardAuditStepPassed")
+              : t("boardAuditStepUnchecked")
             : "";
-        highlights.push(
-          lang === "en" ? `Step #${obj.step}${stateText}` : `步骤 #${obj.step}${stateText}`
-        );
+        highlights.push(t("boardAuditStepItem", { step: obj.step, state: stateText }));
       }
       if (obj.force === true) {
-        highlights.push(lang === "en" ? "Force approved" : "人工强制通过");
+        highlights.push(t("boardAuditForceApproved"));
       }
       if (typeof obj.approved === "boolean") {
-        highlights.push(
-          lang === "en"
-            ? obj.approved
-              ? "Verified fixed"
-              : "Reopened"
-            : obj.approved
-              ? "确认已修好"
-              : "打回重修"
-        );
+        highlights.push(obj.approved ? t("boardAuditVerifiedFixed") : t("boardAuditReopened"));
       }
       if (typeof obj.agent_id === "string" && obj.agent_id) {
-        highlights.push(lang === "en" ? `Agent ${obj.agent_id}` : `工具 ${obj.agent_id}`);
+        highlights.push(t("boardAuditAgentItem", { id: obj.agent_id }));
       }
       if (typeof obj.version === "string" && obj.version) {
-        highlights.push(lang === "en" ? `Version v${obj.version}` : `版本 v${obj.version}`);
+        highlights.push(t("boardAuditVersionItem", { ver: obj.version }));
       }
       if (typeof obj.target_id === "string" && obj.target_id) {
-        highlights.push(lang === "en" ? `Target ${obj.target_id}` : `目标 ${obj.target_id}`);
+        highlights.push(t("boardAuditTargetItem", { id: obj.target_id }));
       }
       if (typeof obj.note === "string" && obj.note) {
         highlights.push(obj.note);
       }
       if (highlights.length > 0) {
-        return lang === "en"
-          ? `${action}: ${highlights.join(" · ")}`
-          : `${action}：${highlights.join(" · ")}`;
+        return t("boardAuditSummaryJoin", {
+          action,
+          details: highlights.join(" · "),
+        });
       }
     }
   } catch {
@@ -183,8 +176,21 @@ function permissionBadgeClass(level: string): string {
   return "bg-slate-100 text-slate-700 border-slate-200";
 }
 
+function agentRunStatusBadgeClass(status: AgentRunStatus): string {
+  switch (status) {
+    case "active":
+      return "border-emerald-200 bg-emerald-100 text-emerald-800";
+    case "completed":
+      return "border-sky-200 bg-sky-100 text-sky-800";
+    case "abandoned":
+      return "border-amber-200 bg-amber-100 text-amber-900";
+    default:
+      return "border-slate-300 bg-slate-200 text-slate-700";
+  }
+}
+
 function formatElapsedDuration(
-  lang: Locale,
+  t: TranslateFn,
   createdAt?: string | null,
   updatedAt?: string | null
 ): string | null {
@@ -195,31 +201,34 @@ function formatElapsedDuration(
     return null;
   }
   const diffSec = Math.round((endMs - startMs) / 1000);
-  if (lang === "en") {
-    if (diffSec < 60) return `${diffSec}s`;
-    const mins = Math.floor(diffSec / 60);
-    const secs = diffSec % 60;
-    if (mins < 60) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
-    const hours = Math.floor(mins / 60);
-    const remMins = mins % 60;
-    return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
-  }
-  if (diffSec < 60) return `${diffSec}秒`;
+  if (diffSec < 60) return t("boardDurationSec", { s: diffSec });
   const mins = Math.floor(diffSec / 60);
   const secs = diffSec % 60;
-  if (mins < 60) return secs > 0 ? `${mins}分${secs}秒` : `${mins}分钟`;
+  if (mins < 60) {
+    return secs > 0
+      ? t("boardDurationMinSec", { m: mins, s: secs })
+      : t("boardDurationMin", { m: mins });
+  }
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
-  return remMins > 0 ? `${hours}小时${remMins}分` : `${hours}小时`;
+  return remMins > 0
+    ? t("boardDurationHourMin", { h: hours, m: remMins })
+    : t("boardDurationHour", { h: hours });
 }
 
-export default function BoardTab({ projectDir, refreshToken }: Props) {
+export default function BoardTab({
+  projectDir,
+  refreshToken,
+  initialCards,
+  initialAgentRuns,
+}: Props) {
   const { t, lang } = useI18n();
   const reqSeqRef = useRef(0);
   const auditSeqRef = useRef(0);
   const activeProjectRef = useRef(projectDir);
 
-  const [cards, setCards] = useState<BoardCardDto[]>([]);
+  const [cards, setCards] = useState<BoardCardDto[]>(initialCards ?? []);
+  const [agentRuns, setAgentRuns] = useState<AgentRunRecordDto[]>(initialAgentRuns ?? []);
   const [newTitle, setNewTitle] = useState("");
   const [advisory, setAdvisory] = useState<string | null>(null);
   const [boardError, setBoardError] = useState<string | null>(null);
@@ -308,9 +317,10 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
       await auditPromise;
       return;
     }
-    const [cardsRes, wtRes] = await Promise.all([
+    const [cardsRes, wtRes, runsRes] = await Promise.all([
       dispatch(targetDir, { command: "board_list" }),
       dispatch(targetDir, { command: "worktree_list" }),
+      listAgentRuns(targetDir, { limit: 50 }),
       auditPromise,
     ]);
     if (seq !== reqSeqRef.current || activeProjectRef.current !== targetDir) {
@@ -322,6 +332,9 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
     if (wtRes.ok && wtRes.data && typeof wtRes.data === "object" && "worktrees" in wtRes.data) {
       setWorktrees((wtRes.data as { worktrees: WorktreeInfoDto[] }).worktrees);
     }
+    if (runsRes.ok) {
+      setAgentRuns(runsRes.runs);
+    }
   };
 
   // P8: Immediately invalidate in-flight responses and clear stale state on projectDir switch
@@ -330,6 +343,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
     reqSeqRef.current += 1;
     auditSeqRef.current += 1;
     setCards([]);
+    setAgentRuns([]);
     setWorktrees([]);
     setPendingCompleteCard(null);
     setPendingCompleteForce(false);
@@ -356,14 +370,10 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
     });
     if (activeProjectRef.current !== targetDir) return;
     if (!res.ok) {
-      const formatted = formatBoardErrorMessage(
-        res.error,
-        lang === "en" ? "Failed to create card" : "新建卡片失败",
-        t
-      );
+      const formatted = formatBoardErrorMessage(res.error, t("boardCreateCardFail"), t);
       setBoardError(formatted.message);
     } else if (res.advisory_warnings.length > 0) {
-      setAdvisory(res.advisory_warnings.map((w) => w.message).join(lang === "en" ? "; " : "；"));
+      setAdvisory(res.advisory_warnings.map((w) => w.message).join(lang === "en" ? "; " : "; "));
     }
     setNewTitle("");
     await loadCards(targetDir);
@@ -382,18 +392,12 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
       if (!res.ok) {
         const formatted = formatBoardErrorMessage(
           res.error,
-          lang === "en"
-            ? `Failed to release agent lease for ${card.card_id}`
-            : `释放卡片 ${card.card_id} 的 Agent 占用失败`,
+          t("boardReleaseLeaseFail", { cardId: card.card_id }),
           t
         );
         setBoardError(formatted.message);
       } else {
-        setAdvisory(
-          lang === "en"
-            ? `Released agent lease on ${card.card_id}; another agent or user can claim it now.`
-            : `已释放卡片 ${card.card_id} 的 Agent 占用，现在可由其他 Agent 或人工继续处理。`
-        );
+        setAdvisory(t("boardReleaseLeaseOk", { cardId: card.card_id }));
       }
       await loadCards(targetDir);
     } finally {
@@ -424,9 +428,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
       if (!res.ok) {
         const formatted = formatBoardErrorMessage(
           res.error,
-          lang === "en"
-            ? `Failed to update checklist step #${step}`
-            : `更新验收步骤 #${step} 失败`,
+          t("boardToggleStepFail", { step }),
           t
         );
         setBoardError(formatted.message);
@@ -466,11 +468,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
       });
       if (activeProjectRef.current !== targetDir) return;
       if (!res.ok) {
-        const formatted = formatBoardErrorMessage(
-          res.error,
-          lang === "en" ? "Failed to approve card" : "验收通过操作失败",
-          t
-        );
+        const formatted = formatBoardErrorMessage(res.error, t("boardApproveCardFail"), t);
         if (formatted.closeCompleteModal || isStaleRevisionError(res.error)) {
           setPendingCompleteCard(null);
           setPendingCompleteForce(false);
@@ -478,7 +476,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
         }
         setBoardError(formatted.message);
       } else if (res.advisory_warnings.length > 0) {
-        setAdvisory(res.advisory_warnings.map((w) => w.message).join(lang === "en" ? "; " : "；"));
+        setAdvisory(res.advisory_warnings.map((w) => w.message).join("; "));
       }
       await loadCards(targetDir);
     } finally {
@@ -510,7 +508,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
       await loadCards(targetDir);
     } else {
       setSyncReport(null);
-      setSyncError(res.error?.message ?? (lang === "en" ? "Sync failed" : "同步失败"));
+      setSyncError(res.error?.message ?? t("boardSyncFailed"));
     }
   };
 
@@ -525,16 +523,10 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
     });
     if (activeProjectRef.current !== targetDir) return;
     if (res.ok) {
-      setWtNotice(
-        lang === "en"
-          ? `Created isolated worktree for ${targetCard}`
-          : `已为 ${targetCard} 创建隔离 Worktree`
-      );
+      setWtNotice(t("boardWorktreeCreatedMsg", { cardId: targetCard }));
       await loadCards(targetDir);
     } else {
-      setWtNotice(
-        res.error?.message ?? (lang === "en" ? "Failed to create worktree" : "创建 Worktree 失败")
-      );
+      setWtNotice(res.error?.message ?? t("boardWorktreeCreateFailMsg"));
     }
   };
 
@@ -555,16 +547,10 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
       });
       if (activeProjectRef.current !== targetDir) return;
       if (res.ok) {
-        setWtNotice(
-          lang === "en"
-            ? `Removed worktree for ${target.cardId}`
-            : `已安全回收 ${target.cardId} Worktree`
-        );
+        setWtNotice(t("boardWorktreeRemovedMsg", { cardId: target.cardId }));
         await loadCards(targetDir);
       } else {
-        setWtNotice(
-          res.error?.message ?? (lang === "en" ? "Failed to remove worktree" : "回收 Worktree 失败")
-        );
+        setWtNotice(res.error?.message ?? t("boardWorktreeRemoveFailMsg"));
       }
     } finally {
       setWtBusy(false);
@@ -638,12 +624,32 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                   const hasUnpassed = unpassedCount > 0;
                   const revisionNum =
                     typeof card.revision === "number" && card.revision > 0 ? card.revision : 1;
-                  const elapsedLabel = formatElapsedDuration(lang, card.created_at, card.updated_at);
-                  const changedFiles = Array.isArray(card.changed_files) ? card.changed_files : [];
-                  const unattributedDirtyCount =
+                  const elapsedLabel = formatElapsedDuration(t, card.created_at, card.updated_at);
+
+                  const attributedFiles = Array.isArray(card.attributed_files)
+                    ? card.attributed_files
+                    : [];
+                  const rawHeuristicFiles = Array.isArray(card.heuristic_mtime_files)
+                    ? card.heuristic_mtime_files
+                    : [];
+                  const legacyChangedFallback =
+                    attributedFiles.length === 0 &&
+                    rawHeuristicFiles.length === 0 &&
+                    Array.isArray(card.changed_files)
+                      ? card.changed_files
+                      : [];
+                  const heuristicFiles =
+                    rawHeuristicFiles.length > 0 ? rawHeuristicFiles : legacyChangedFallback;
+                  const unattributedFiles = Array.isArray(card.unattributed_dirty_files)
+                    ? card.unattributed_dirty_files
+                    : [];
+                  const unattributedDirtyCount = Math.max(
                     typeof card.unattributed_dirty_count === "number"
                       ? card.unattributed_dirty_count
-                      : 0;
+                      : 0,
+                    unattributedFiles.length
+                  );
+                  const linkedRuns = agentRuns.filter((r) => r.card_id === card.card_id);
                   const hasActiveLease =
                     Boolean(card.owner_session_id && card.owner_session_id.trim()) &&
                     card.column !== "done";
@@ -731,42 +737,150 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                         </div>
                       )}
 
-                      {changedFiles.length > 0 && (
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px]">
-                          <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-medium text-indigo-800">
-                            {t("boardChangedFiles")} ({changedFiles.length})
+                      {/* Tier 1: Worktree / Run Verified Attribution */}
+                      {attributedFiles.length > 0 && (
+                        <div
+                          data-testid={`card-attributed-files-${card.card_id}`}
+                          className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px]"
+                        >
+                          <span
+                            title={t("boardAttrWorktreeVerifiedHint")}
+                            className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 font-medium text-emerald-800"
+                          >
+                            {t("boardAttrWorktreeVerified")} ({attributedFiles.length})
                           </span>
-                          {changedFiles.slice(0, 3).map((fp) => {
+                          {attributedFiles.slice(0, 3).map((fp) => {
                             const shortName = fp.split(/[\\/]/).pop() || fp;
                             return (
                               <span
-                                key={fp}
+                                key={`attr-${fp}`}
                                 title={fp}
-                                className="max-w-[140px] truncate rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[9px] text-slate-600"
+                                className="max-w-[140px] truncate rounded border border-emerald-200 bg-white px-1.5 py-0.5 font-mono text-[9px] text-emerald-900"
                               >
                                 {shortName}
                               </span>
                             );
                           })}
-                          {changedFiles.length > 3 && (
+                          {attributedFiles.length > 3 && (
                             <span
-                              title={changedFiles.join("\n")}
-                              className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-[9px] text-slate-600"
+                              title={attributedFiles.join("\n")}
+                              className="rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[9px] text-emerald-800"
                             >
-                              +{changedFiles.length - 3}
+                              +{attributedFiles.length - 3}
                             </span>
                           )}
                         </div>
                       )}
 
+                      {/* Tier 2: Mtime Heuristic (never labeled verified) */}
+                      {heuristicFiles.length > 0 && (
+                        <div
+                          data-testid={`card-heuristic-files-${card.card_id}`}
+                          className="mt-1.5 flex flex-wrap items-center gap-1 text-[10px]"
+                        >
+                          <span
+                            title={t("boardAttrMtimeHeuristicHint")}
+                            className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-medium text-amber-900"
+                          >
+                            {t("boardAttrMtimeHeuristic")} ({heuristicFiles.length})
+                          </span>
+                          {heuristicFiles.slice(0, 3).map((fp) => {
+                            const shortName = fp.split(/[\\/]/).pop() || fp;
+                            return (
+                              <span
+                                key={`heur-${fp}`}
+                                title={fp}
+                                className="max-w-[140px] truncate rounded border border-amber-200 bg-white px-1.5 py-0.5 font-mono text-[9px] text-amber-950"
+                              >
+                                {shortName}
+                              </span>
+                            );
+                          })}
+                          {heuristicFiles.length > 3 && (
+                            <span
+                              title={heuristicFiles.join("\n")}
+                              className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[9px] text-amber-900"
+                            >
+                              +{heuristicFiles.length - 3}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Tier 3: Unattributed Pre-existing Dirty Files */}
                       {unattributedDirtyCount > 0 && (
                         <div
                           data-testid={`card-unattributed-dirty-${card.card_id}`}
-                          className="mt-1 text-[10px] leading-snug text-slate-500"
+                          className="mt-1.5 space-y-1 text-[10px] leading-snug text-slate-600"
                         >
-                          {t("boardUnattributedDirtyPrefix")}
-                          {unattributedDirtyCount}
-                          {t("boardUnattributedDirtySuffix")}
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span
+                              title={t("boardAttrUnattributedPreexistingHint")}
+                              className="rounded border border-slate-300 bg-slate-200/70 px-1.5 py-0.5 font-medium text-slate-700"
+                            >
+                              {t("boardAttrUnattributedPreexisting")} ({unattributedDirtyCount})
+                            </span>
+                            {unattributedFiles.slice(0, 3).map((fp) => {
+                              const shortName = fp.split(/[\\/]/).pop() || fp;
+                              return (
+                                <span
+                                  key={`unattr-${fp}`}
+                                  title={fp}
+                                  className="max-w-[140px] truncate rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[9px] text-slate-600"
+                                >
+                                  {shortName}
+                                </span>
+                              );
+                            })}
+                            {unattributedFiles.length > 3 && (
+                              <span
+                                title={unattributedFiles.join("\n")}
+                                className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-[9px] text-slate-600"
+                              >
+                                +{unattributedFiles.length - 3}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            {t("boardUnattributedDirtySummary", { count: unattributedDirtyCount })}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Linked External-Agent Runs (Read-only observability) */}
+                      {linkedRuns.length > 0 && (
+                        <div
+                          data-testid={`card-agent-runs-${card.card_id}`}
+                          className="mt-1.5 space-y-1 rounded-lg border border-slate-200 bg-white p-1.5 text-[10px]"
+                        >
+                          <div className="flex items-center gap-1 font-medium text-slate-600">
+                            <Bot className="h-3 w-3 text-indigo-600" />
+                            <span>
+                              {t("boardLinkedAgentRuns")} ({linkedRuns.length})
+                            </span>
+                          </div>
+                          {linkedRuns.slice(0, 3).map((run) => (
+                            <div
+                              key={run.run_id}
+                              className="flex flex-wrap items-center justify-between gap-1 rounded bg-slate-50 px-1.5 py-0.5 font-mono text-[9px]"
+                            >
+                              <span className="truncate text-slate-700" title={run.run_id}>
+                                {run.agent_id} · {run.run_id}
+                              </span>
+                              <div className="flex items-center gap-1">
+                                <span
+                                  className={`rounded border px-1 py-0.2 font-sans font-semibold ${agentRunStatusBadgeClass(
+                                    run.status
+                                  )}`}
+                                >
+                                  {run.status}
+                                </span>
+                                <span className="text-slate-500">
+                                  {t("boardLinkedRunCommands", { count: run.command_count })}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
                         </div>
                       )}
 
@@ -819,9 +933,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                           {hasUnpassed ? (
                             <>
                               <div className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800">
-                                {t("boardUncheckedPrefix")}
-                                {unpassedCount}
-                                {t("boardUncheckedSuffix")}
+                                {t("boardUncheckedSummary", { count: unpassedCount })}
                               </div>
                               <button
                                 type="button"
@@ -847,9 +959,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                         <div className="mt-2 space-y-1">
                           {hasUnpassed && (
                             <div className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[10px] text-amber-800">
-                              {t("boardUncheckedPrefix")}
-                              {unpassedCount}
-                              {t("boardUncheckedSuffix")}
+                              {t("boardUncheckedSummary", { count: unpassedCount })}
                             </div>
                           )}
                           <button
@@ -934,9 +1044,13 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
         {syncError && <div className="text-rose-600">{syncError}</div>}
         {syncReport && (
           <div className="rounded-lg bg-emerald-50 p-2 text-emerald-900">
-            {lang === "en"
-              ? `[${syncReport.provider}] Pulled ${syncReport.pulled_count} · Updated ${syncReport.updated_count} · Pushed ${syncReport.pushed_count} · Skipped ${syncReport.skipped_count}`
-              : `[${syncReport.provider}] 新增拉取 ${syncReport.pulled_count} · 更新 ${syncReport.updated_count} · 推送 ${syncReport.pushed_count} · 跳过未变更 ${syncReport.skipped_count}`}
+            {t("boardSyncSummary", {
+              provider: syncReport.provider,
+              pulled: syncReport.pulled_count,
+              updated: syncReport.updated_count,
+              pushed: syncReport.pushed_count,
+              skipped: syncReport.skipped_count,
+            })}
           </div>
         )}
       </section>
@@ -1079,7 +1193,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                         </td>
                         <td className="whitespace-nowrap px-2.5 py-1.5 text-slate-800">
                           <div className="font-medium">
-                            {formatAuditCommand(entry.command_id, lang)}
+                            {formatAuditCommand(entry.command_id, t)}
                           </div>
                           <div className="font-mono text-[9px] text-slate-400">
                             {entry.command_id}
@@ -1110,7 +1224,7 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                           {typeof entry.duration_ms === "number" ? `${entry.duration_ms}ms` : "-"}
                         </td>
                         <td className="max-w-sm px-2.5 py-1.5 text-slate-700">
-                          <div className="leading-snug">{formatAuditHumanSummary(entry, lang)}</div>
+                          <div className="leading-snug">{formatAuditHumanSummary(entry, t)}</div>
                           {entry.detail_summary && (
                             <details className="mt-1">
                               <summary className="cursor-pointer select-none text-[10px] text-slate-400 hover:text-slate-600">
@@ -1145,22 +1259,25 @@ export default function BoardTab({ projectDir, refreshToken }: Props) {
                 const colLabel =
                   columns.find((c) => c.key === pendingCompleteCard.column)?.label ??
                   pendingCompleteCard.column;
-                if (lang === "en") {
-                  const notePart = pendingCompleteCard.note
-                    ? ` Summary: ${pendingCompleteCard.note}.`
-                    : "";
-                  if (pendingCompleteForce) {
-                    return `Card "${pendingCompleteCard.title}" is in "${colLabel}" with ${pendingPassed}/${pendingChecklist.length} checks passed (${pendingUnpassed} unchecked).${notePart} If you verified it externally, check the box below to force-approve as project owner.`;
-                  }
-                  return `Move task "${pendingCompleteCard.title}" to Done?${notePart} ${pendingPassed}/${pendingChecklist.length} acceptance steps passed (requires your final approval).`;
-                }
                 const notePart = pendingCompleteCard.note
-                  ? `提测摘要：${pendingCompleteCard.note}。`
+                  ? t("boardModalCompleteSummaryNote", { note: pendingCompleteCard.note })
                   : "";
                 if (pendingCompleteForce) {
-                  return `任务「${pendingCompleteCard.title}」当前处于「${colLabel}」列，验收步骤已通过 ${pendingPassed}/${pendingChecklist.length} 项（仍有 ${pendingUnpassed} 项未勾选）。${notePart}如您已通过其他方式确认功能满足要求，可在下方勾选确认后以项目负责人身份强制验收通过。`;
+                  return t("boardModalForceCompleteDesc", {
+                    title: pendingCompleteCard.title,
+                    column: colLabel,
+                    passed: pendingPassed,
+                    total: pendingChecklist.length,
+                    unchecked: pendingUnpassed,
+                    notePart,
+                  });
                 }
-                return `确认将任务「${pendingCompleteCard.title}」移入「已完成」列？${notePart}验收步骤已通过 ${pendingPassed}/${pendingChecklist.length} 项（需由你最终确认）。`;
+                return t("boardModalCompleteDesc", {
+                  title: pendingCompleteCard.title,
+                  notePart,
+                  passed: pendingPassed,
+                  total: pendingChecklist.length,
+                });
               })()
             : ""
         }

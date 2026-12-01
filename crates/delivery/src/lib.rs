@@ -13,8 +13,8 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 use wpmmcc_protocol::{
-    DeployHistoryRecord, DeployHistoryReport, PreflightFinding, ReleasePreflightReport,
-    WpmmccProject,
+    DeployHistoryRecord, DeployHistoryReport, PreflightFinding, ProjectProfile,
+    ReleasePreflightReport, WpmmccProject,
 };
 
 const ANY_DEPTH_SKIP_DIRS: &[&str] = &[
@@ -615,7 +615,9 @@ pub fn prepare_release_bundle(
         fs::copy(&caddy_src, deploy_dir.join("Caddyfile")).map_err(|e| e.to_string())?;
     }
 
-    let deploy_md = render_deploy_md(project, clean_ver, plan.health_check_path);
+    let guide_ctx = collect_deploy_guide_context(project_root, plan.runtime_kind, &env_vars);
+    let deploy_md =
+        render_deploy_md_with_context(project, clean_ver, plan.health_check_path, &guide_ctx);
     fs::write(release_dir.join("DEPLOY.md"), deploy_md).map_err(|e| e.to_string())?;
 
     let required_env_json: Vec<serde_json::Value> = env_vars
@@ -3941,18 +3943,460 @@ fi
     )
 }
 
+/// Domain & workspace metadata used to tailor `DEPLOY.md` per `ProjectProfile` and `WorkspaceRecipe`.
+#[derive(Debug, Clone, Default)]
+pub struct DeployGuideContext {
+    pub recipe: Option<wpmmcc_env_providers::WorkspaceRecipe>,
+    pub runtime_kind: String,
+    pub has_models_lock: bool,
+    pub has_schedule_example: bool,
+    pub has_firmware_dir: bool,
+    pub has_platformio_ini: bool,
+    pub has_run_json: bool,
+    pub has_pubspec: bool,
+    pub has_tauri_conf: bool,
+    pub env_keys: Vec<String>,
+}
+
+fn safe_rel_exists(project_root: &Path, rel: &str, expect_dir: bool) -> bool {
+    if ensure_no_symlink_components_and_contained(project_root, rel, false).is_err() {
+        return false;
+    }
+    let p = project_root.join(rel);
+    if expect_dir { p.is_dir() } else { p.is_file() }
+}
+
+fn collect_deploy_guide_context(
+    project_root: &Path,
+    runtime_kind: &str,
+    env_vars: &[RequiredEnvVar],
+) -> DeployGuideContext {
+    let recipe = if safe_rel_exists(project_root, "workspace.toml", false) {
+        wpmmcc_env_providers::load_workspace_recipe(project_root).ok()
+    } else {
+        None
+    };
+    DeployGuideContext {
+        recipe,
+        runtime_kind: runtime_kind.to_string(),
+        has_models_lock: safe_rel_exists(project_root, "models.lock", false)
+            || safe_rel_exists(project_root, "deploy/models.lock", false),
+        has_schedule_example: safe_rel_exists(project_root, "schedule.example", false)
+            || safe_rel_exists(project_root, "deploy/schedule.example", false),
+        has_firmware_dir: safe_rel_exists(project_root, "deploy/firmware", true),
+        has_platformio_ini: safe_rel_exists(project_root, "platformio.ini", false),
+        has_run_json: safe_rel_exists(project_root, "run.json", false),
+        has_pubspec: safe_rel_exists(project_root, "pubspec.yaml", false),
+        has_tauri_conf: safe_rel_exists(project_root, "src-tauri/tauri.conf.json", false)
+            || safe_rel_exists(project_root, "apps/desktop/src-tauri/tauri.conf.json", false),
+        env_keys: env_vars.iter().map(|v| v.key.clone()).collect(),
+    }
+}
+
+fn collect_recipe_ports(ctx: &DeployGuideContext) -> Vec<u32> {
+    let mut ports = BTreeSet::new();
+    if let Some(ref r) = ctx.recipe {
+        for svc in &r.services {
+            if let Some(p) = svc.port {
+                ports.insert(p);
+            }
+        }
+    }
+    ports.into_iter().collect()
+}
+
+fn collect_recipe_models(ctx: &DeployGuideContext) -> Vec<String> {
+    let mut models = BTreeSet::new();
+    if let Some(ref r) = ctx.recipe {
+        for svc in &r.services {
+            for m in &svc.models {
+                let clean = m.trim();
+                if !clean.is_empty() {
+                    models.insert(clean.to_string());
+                }
+            }
+        }
+    }
+    models.into_iter().collect()
+}
+
+fn lookup_ext_str<V: serde::Serialize>(
+    exts: &BTreeMap<String, V>,
+    keys: &[&str],
+) -> Option<String> {
+    let json_map = serde_json::to_value(exts).ok()?;
+    let obj = json_map.as_object()?;
+    for k in keys {
+        if let Some(v) = obj.get(*k) {
+            match v {
+                serde_json::Value::String(s) if !s.trim().is_empty() => {
+                    return Some(s.trim().to_string());
+                }
+                serde_json::Value::Number(n) => return Some(n.to_string()),
+                serde_json::Value::Array(arr) => {
+                    let parts: Vec<String> = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                        .map(ToString::to_string)
+                        .collect();
+                    if !parts.is_empty() {
+                        return Some(parts.join(" / "));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn collect_ext_hint(ctx: &DeployGuideContext, keys: &[&str]) -> Option<String> {
+    if let Some(ref r) = ctx.recipe {
+        if let Some(v) = lookup_ext_str(&r.extensions, keys) {
+            return Some(v);
+        }
+        for svc in &r.services {
+            if let Some(v) = lookup_ext_str(&svc.extensions, keys) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 fn render_deploy_md(project: &WpmmccProject, version: &str, health_check_path: &str) -> String {
+    render_deploy_md_with_context(
+        project,
+        version,
+        health_check_path,
+        &DeployGuideContext::default(),
+    )
+}
+
+/// Render strictly offline, 6-section `DEPLOY.md` tailored by `ProjectProfile` & `DeployGuideContext`.
+pub fn render_deploy_md_with_context(
+    project: &WpmmccProject,
+    version: &str,
+    health_check_path: &str,
+    ctx: &DeployGuideContext,
+) -> String {
     let ns = effective_deploy_slug(project);
     let health_path = if health_check_path.starts_with('/') {
         health_check_path.to_string()
     } else {
         format!("/{health_check_path}")
     };
+    let effective_profile = ctx
+        .recipe
+        .as_ref()
+        .map(|r| r.profile)
+        .unwrap_or(project.profile);
+
+    let declared_ports = collect_recipe_ports(ctx);
+    let ports_display = if declared_ports.is_empty() {
+        match effective_profile {
+            ProjectProfile::Web | ProjectProfile::Monorepo => "80 / 443 / 8080".to_string(),
+            ProjectProfile::AiLlm => "8080 / 11434 (Ollama)".to_string(),
+            ProjectProfile::Script => "无强制入站端口（按需暴露监控端口 8080）".to_string(),
+            ProjectProfile::App => "按发行通道而定（本地构建/更新源无需入站端口）".to_string(),
+            ProjectProfile::Hardware => "USB-UART 串口设备（按需 8080 遥测端口）".to_string(),
+        }
+    } else {
+        declared_ports
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let primary_port = declared_ports.first().copied().unwrap_or(8080);
+
+    let models = collect_recipe_models(ctx);
+    let vram_hint = collect_ext_hint(ctx, &["min_vram_gb", "vram_gb", "vram"]);
+    let gpu_hint = collect_ext_hint(ctx, &["gpu_backends", "gpu", "accelerator"]);
+    let schedule_hint = collect_ext_hint(ctx, &["schedule", "cron", "systemd_timer"]);
+    let fqbn_hint = collect_ext_hint(ctx, &["fqbn", "board", "mcu"]);
+    let baud_hint = collect_ext_hint(ctx, &["baud", "baud_rate"]);
+    let abi_hint = collect_ext_hint(ctx, &["abi", "targets", "platforms"]);
+
+    let services_block = match ctx.recipe.as_ref().filter(|r| !r.services.is_empty()) {
+        Some(r) => {
+            let mut lines = Vec::new();
+            for svc in &r.services {
+                let port_s = svc
+                    .port
+                    .map(|p| format!("端口 `{p}`"))
+                    .unwrap_or_else(|| "无独立端口".to_string());
+                let health_s = svc
+                    .health_url
+                    .as_deref()
+                    .map(|u| format!("，健康探针 `{u}`"))
+                    .unwrap_or_default();
+                let opt_s = if svc.optional { "（可选）" } else { "" };
+                let models_s = if svc.models.is_empty() {
+                    String::new()
+                } else {
+                    format!("，模型 `{}`", svc.models.join(", "))
+                };
+                lines.push(format!(
+                    "- 服务 `{id}` ({label}) [{provider}]{opt_s}：{port_s}{health_s}{models_s}",
+                    id = svc.id,
+                    label = svc.label,
+                    provider = svc.provider,
+                ));
+            }
+            lines.join("\n")
+        }
+        None => String::new(),
+    };
+
+    let (sec1_extra, sec2_extra, sec3_extra, sec4_extra, sec5_extra, sec6_extra) = match effective_profile {
+        ProjectProfile::Web => (
+            format!(
+                "- 项目形态：`web`（Web 全栈 / 站点）；运行时：`{rt}`。\n\
+                 - CPU：1 核及以上；内存：1 GB 及以上（含数据库建议 2 GB+）；开放端口：{ports_display}。\n\
+                 - 需准备域名与反向代理（内置 `deploy/Caddyfile` 或 Nginx/Caddy 自动签发 HTTPS）。",
+                rt = if ctx.runtime_kind.is_empty() { "web-container" } else { &ctx.runtime_kind }
+            ),
+            "- 若使用独立域名上线，请检查 `deploy/Caddyfile` 与 `.env` 中的 `APP_PORT` / 数据库连接串（切勿硬编码 `localhost`）。".to_string(),
+            String::new(),
+            format!(
+                "- 执行 HTTP 健康检查确认返回 `200 OK`：\n\
+                 ```bash\n\
+                 curl -i \"http://127.0.0.1:${{APP_PORT:-{primary_port}}}{health_path}\"\n\
+                 ```\n\
+                 - 通过浏览器访问 `{health_path}`，确认静态资源加载正常且控制台无报错。"
+            ),
+            "- 升级前请先备份 `.env` 与数据库/持久化数据卷（如 `postgres_data`、`uploads`）；".to_string(),
+            format!(
+                "- 端口被占用：修改 `.env` 中的 `APP_PORT` 后重新执行 `docker compose -p {ns} --env-file .env -f deploy/docker-compose.prod.yml up -d`。\n\
+                 - 反向代理 502 Bad Gateway：检查上游容器是否处于健康状态（`docker compose -p {ns} ps`）以及 `Caddyfile` 端口是否与 `.env` 一致。\n\
+                 - 缺少必填环境变量：重新执行 `sh deploy/init-env.sh` 查看尚未填写的外部密钥项。"
+            ),
+        ),
+        ProjectProfile::Script => (
+            format!(
+                "- 项目形态：`script`（自动化脚本 / 定时任务）；运行时：`{rt}`。\n\
+                 - CPU：1 核及以上；内存：512 MB–1 GB；网络/端口：{ports_display}。\n\
+                 - 宿主机或容器需支持定时调度（`cron` / `systemd` timer）或持久化容器重启策略。",
+                rt = if ctx.runtime_kind.is_empty() { "python/cli" } else { &ctx.runtime_kind }
+            ),
+            format!(
+                "- 检查脚本参数与环境变量（严禁在脚本中硬编码宿主机绝对路径）；\n\
+                 {sched}{run_note}",
+                sched = if ctx.has_schedule_example || schedule_hint.is_some() {
+                    format!(
+                        "- 已检测到调度模板（`schedule.example`{hint}），请按需调整执行周期与超时阈值；\n",
+                        hint = schedule_hint
+                            .as_deref()
+                            .map(|s| format!(" / `{s}`"))
+                            .unwrap_or_default()
+                    )
+                } else {
+                    "- 如需定时运行，请在导入后配置 `cron` 或 `systemd` timer（或使用 Compose 常驻调度）；\n".to_string()
+                },
+                run_note = if ctx.has_run_json {
+                    "- 交付前请确认 `run.json` 中的测试/自检目标可无交互通过。"
+                } else {
+                    "- 确认入口脚本支持 `--self-check` 或无交互单次运行模式。"
+                }
+            ),
+            format!(
+                "### 3.5 离线调度示例（cron / systemd timer）\n\
+                 若目标环境不使用常驻容器，也可在激活隔离虚拟环境后挂载定时任务：\n\
+                 ```cron\n\
+                 {cron_expr} cd /srv/{ns}/releases/v{version} && docker compose -p {ns} --env-file .env -f deploy/docker-compose.prod.yml run --rm app --self-check >> /var/log/{ns}.log 2>&1\n\
+                 ```",
+                cron_expr = schedule_hint.as_deref().unwrap_or("0 * * * *")
+            ),
+            format!(
+                "- 运行一次性自检并确认退出码为 `0`（若配置了 HTTP 健康端点则同步探活）：\n\
+                 ```bash\n\
+                 docker compose -p {ns} --env-file .env -f deploy/docker-compose.prod.yml ps\n\
+                 curl -fsS \"http://127.0.0.1:${{APP_PORT:-{primary_port}}}{health_path}\" || true\n\
+                 ```\n\
+                 - 检查调度日志输出目录已正常写入且无路径权限错误。"
+            ),
+            "- 升级前请先备份 `.env`、脚本输出数据目录及 `cron` / `systemd` 调度配置；".to_string(),
+            format!(
+                "- 虚拟环境或命令未找到：确认通过项目隔离虚拟环境（`.venv` / `uv` / 容器入口）执行，勿依赖系统全局 `python`。\n\
+                 - `cron` 任务未生效：检查 `.env` 是否被显式加载以及工作目录是否为 `/srv/{ns}/releases/v{version}`。\n\
+                 - 缺少必填环境变量：重新执行 `sh deploy/init-env.sh` 查看尚未填写的外部密钥项。"
+            ),
+        ),
+        ProjectProfile::AiLlm => {
+            let model_list = if models.is_empty() {
+                "请在 `workspace.toml` / `models.lock` 中确认所需模型标签".to_string()
+            } else {
+                models.join(", ")
+            };
+            let vram_s = vram_hint.as_deref().unwrap_or("6 GB+（纯 CPU 推理建议 16 GB+ 系统内存）");
+            let gpu_s = gpu_hint.as_deref().unwrap_or("cuda / metal / cpu-fallback");
+            let pull_cmds = if models.is_empty() {
+                "ollama pull <model-tag>".to_string()
+            } else {
+                models
+                    .iter()
+                    .map(|m| format!("ollama pull {m}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            (
+                format!(
+                    "- 项目形态：`ai-llm`（AI / 大模型应用）；运行时：`{rt}`。\n\
+                     - CPU：4 核及以上；系统内存：16 GB 及以上；显存（VRAM）：{vram_s}；加速后端：{gpu_s}。\n\
+                     - 开放端口：{ports_display}；预留至少 15–30 GB 磁盘空间用于本地模型权重缓存（模型权重严禁打入源码交付包）。",
+                    rt = if ctx.runtime_kind.is_empty() { "ai-llm" } else { &ctx.runtime_kind }
+                ),
+                format!(
+                    "- 确认本地推理服务（如 Ollama）与模型清单：`{model_list}`{lock_note}；\n\
+                     - 离线部署前请在目标机预先准备或导入模型权重并执行拉取校验：\n\
+                     ```bash\n\
+                     {pull_cmds}\n\
+                     ```\n\
+                     - 严禁在应用日志中打印外部大模型 API Key（统一通过 `.env` 注入）。",
+                    lock_note = if ctx.has_models_lock { "（已检测到 `models.lock` 清单）" } else { "" }
+                ),
+                String::new(),
+                format!(
+                    "- 验证推理引擎与模型列表接口及应用健康状态：\n\
+                     ```bash\n\
+                     curl -fsS http://127.0.0.1:11434/api/tags || true\n\
+                     curl -i \"http://127.0.0.1:${{APP_PORT:-{primary_port}}}{health_path}\"\n\
+                     ```\n\
+                     - 发送一条轻量推理/评测样本，确认首字延迟（TTFT）与响应状态正常。"
+                ),
+                "- 升级前请先备份 `.env`、向量库持久化卷（如 Chroma/Qdrant/PGVector）及 `models.lock` 版本记录（保留模型权重卷避免重复下载）；".to_string(),
+                "- 模型 OOM 或显存不足：切换更小量化版本（如 `q4_K_M`）或回退至 CPU/混合推理，并检查 `min_vram_gb` 要求。\n\
+                     - Ollama 连接失败：确认 Ollama 服务正在运行且容器内通过 `OLLAMA_HOST` / 服务名可达（勿在容器内写死 `127.0.0.1`）。\n\
+                     - 缺少 API Key 或环境变量：重新执行 `sh deploy/init-env.sh` 检查 `.env` 中第三方模型密钥。"
+                    .to_string(),
+            )
+        }
+        ProjectProfile::App => {
+            let abi_s = abi_hint.as_deref().unwrap_or("x86_64 / arm64（按目标桌面或移动平台 ABI 矩阵构建）");
+            let stack_hint = if ctx.has_tauri_conf {
+                "Tauri 2 桌面端"
+            } else if ctx.has_pubspec {
+                "Flutter 跨端应用"
+            } else {
+                "桌面 / 移动客户端构建交付"
+            };
+            (
+                format!(
+                    "- 项目形态：`app`（{stack_hint}）；运行时：`{rt}`。\n\
+                     - 构建机要求：4 核 CPU / 8 GB+ 内存 / 20 GB+ 磁盘；目标架构与 ABI：{abi_s}。\n\
+                     - 端口说明：{ports_display}（离线构建包主要交付编译产物与签名流水线配置）。",
+                    rt = if ctx.runtime_kind.is_empty() { "app-toolchain" } else { &ctx.runtime_kind }
+                ),
+                "- 提前在构建机离线配置目标平台 SDK（如 Flutter / Android SDK / Xcode / Rust 工具链）；\n\
+                 - 准备正式签名证书或 Keystore（**生产签名私钥与测试签名密钥绝不随源码交付包分发**，仅在本地或 CI 密钥库注入）。".to_string(),
+                "### 3.5 离线构建与制品签名校验\n\
+                 若本包用于桌面/移动客户端离线打包或 CI 发布流水线，请在目标构建机执行：\n\
+                 ```bash\n\
+                 shasum -a 256 -c *.sha256 2>/dev/null || sha256sum -c *.sha256\n\
+                 ```".to_string(),
+                format!(
+                    "- 校验构建制品 SHA-256 摘要，并在对应平台模拟器或干净测试机完成冷启动冒烟验证；\n\
+                     - 如伴随本地服务，可执行健康探活：\n\
+                     ```bash\n\
+                     curl -i \"http://127.0.0.1:${{APP_PORT:-{primary_port}}}{health_path}\"\n\
+                     ```"
+                ),
+                "- 升级前请备份 `.env`、正式签名 Keystore/证书指纹及各版本离线制品校验清单；回滚时重新分发上一版本已签名的离线安装包（`v<prev>`）。".to_string(),
+                "- ABI / 架构不匹配：核对构建目标 `--target`（`x64` / `arm64`）与目标终端设备架构是否一致。\n\
+                 - 签名校验失败：确认构建环境已注入正式签名环境变量，严禁将测试私钥写入 `tauri.conf.json`。\n\
+                 - 缺少运行配置：重新执行 `sh deploy/init-env.sh` 补齐构建与端侧所需公开配置。".to_string(),
+            )
+        }
+        ProjectProfile::Hardware => {
+            let fqbn_s = fqbn_hint.as_deref().unwrap_or("请在 workspace.toml / platformio.ini 中锁定目标板卡 FQBN");
+            let baud_s = baud_hint.as_deref().unwrap_or("115200");
+            let fw_note = if ctx.has_firmware_dir {
+                "已包含 `deploy/firmware/` 固件目录"
+            } else if ctx.has_platformio_ini {
+                "已检测到 `platformio.ini` 工程配置"
+            } else {
+                "请先导出 `.bin`/`.hex` 固件产物至 `deploy/firmware/`"
+            };
+            (
+                format!(
+                    "- 项目形态：`hardware`（智能硬件 / IoT 固件与上位机）；运行时：`{rt}`。\n\
+                     - 开发/烧录主机：1 核及以上 CPU、1 GB+ 内存、可用 USB-UART 串口；目标板卡：{fqbn_s}；串口波特率：`{baud_s}`。\n\
+                     - Linux 主机需具备串口访问权限（`dialout` / `uucp` 用户组或配置 `udev` 规则）。",
+                    rt = if ctx.runtime_kind.is_empty() { "platformio/arduino" } else { &ctx.runtime_kind }
+                ),
+                format!(
+                    "- 核对板卡型号（FQBN）、引脚映射表与供电电压，确认 {fw_note}；\n\
+                     - Linux 宿主机如提示串口权限不足，请将当前用户加入 `dialout` 组或配置 `udev` 规则后再连接硬件。"
+                ),
+                "### 3.5 离线固件烧录（PlatformIO / Arduino CLI）\n\
+                     除容器化上位机/遥测服务外，离线烧录已校验的 `.bin` / `.hex` 固件：\n\
+                     ```bash\n\
+                     # PlatformIO 本地烧录\n\
+                     pio run -t upload\n\
+                     # 或使用 Arduino CLI 指定端口与 FQBN 烧录\n\
+                     arduino-cli upload -p /dev/ttyUSB0 --fqbn <FQBN> deploy/firmware\n\
+                     ```"
+                    .to_string(),
+                format!(
+                    "- 烧录完成后核对 Flash / RAM 占用无溢出，并按波特率 `{baud_s}` 打开串口监视器确认启动心跳报文正常：\n\
+                     ```bash\n\
+                     pio device monitor --baud {baud_s}\n\
+                     curl -i \"http://127.0.0.1:${{APP_PORT:-{primary_port}}}{health_path}\" || true\n\
+                     ```"
+                ),
+                "- 升级前请保留上一稳定版本 `.bin`/`.hex` 固件备份及 `.env` 配置；若新固件异常，使用上一版本镜像重新执行烧录即可回滚：".to_string(),
+                format!(
+                    "- 串口权限被拒绝（Permission denied）：检查 `/dev/ttyUSB*` 或 `/dev/ttyACM*` 权限并配置 `udev` / `dialout` 组。\n\
+                     - 串口输出乱码：确认上位机监视波特率与固件配置 `{baud_s}` 完全一致。\n\
+                     - 烧录端口被占用：先关闭已打开的串口监视器或诊断读取进程再重试烧录。"
+                ),
+            )
+        }
+        ProjectProfile::Monorepo => (
+            format!(
+                "- 项目形态：`monorepo`（多服务复合工作台）；运行时：`{rt}`。\n\
+                 - CPU：2 核及以上；内存：2 GB–4 GB 及以上（按子服务总和预留）；开放端口：{ports_display}。\n\
+                 - 已安装 Docker Engine + Docker Compose v2 插件（或 1Panel / 宝塔面板 / Coolify / Dokploy）。",
+                rt = if ctx.runtime_kind.is_empty() { "multi-service" } else { &ctx.runtime_kind }
+            ),
+            "- 多服务联动前请检查各子服务的端口矩阵与共享 `.env` 变量，确认基础依赖服务（数据库/缓存）先于后端 API 与前端 Web 就绪。".to_string(),
+            String::new(),
+            format!(
+                "- 确认所有编排子服务状态均处于 `healthy` / `running`，并逐一探活健康检查端点：\n\
+                 ```bash\n\
+                 docker compose -p {ns} --env-file .env -f deploy/docker-compose.prod.yml ps\n\
+                 curl -i \"http://127.0.0.1:${{APP_PORT:-{primary_port}}}{health_path}\"\n\
+                 ```"
+            ),
+            "- 升级前请先备份 `.env` 与全部跨服务共享数据卷（数据库、缓存与静态文件卷），多服务必须按同一发布版本号联合回滚：".to_string(),
+            format!(
+                "- 子服务启动依赖竞争：在 `docker-compose.prod.yml` 中确认 `depends_on` 与 `healthcheck` 就绪后重启失败服务。\n\
+                 - 多服务端口冲突：核对 `.env` 中各服务端口映射不重叠后执行 `docker compose -p {ns} --env-file .env -f deploy/docker-compose.prod.yml up -d`。\n\
+                 - 跨服务代理或 CORS 异常：检查反向代理路由前缀与内部服务域名（勿在容器内互连写 `127.0.0.1`）。"
+            ),
+        ),
+    };
+
+    let services_section = if services_block.is_empty() {
+        String::new()
+    } else {
+        format!("\n### 已声明服务清单（来自 `workspace.toml`）\n{services_block}\n")
+    };
+    let extra_start_block = if sec3_extra.is_empty() {
+        String::new()
+    } else {
+        format!("\n{sec3_extra}\n")
+    };
+
     format!(
         "# {name} (v{version}) 部署与运行指南\n\n\
 ## 1. 服务器最低要求\n\
-- CPU：1 核及以上；内存：1 GB 及以上；开放端口：80 / 443 / 8080。\n\
-- 已安装 Docker Engine + Docker Compose v2 插件（或 1Panel / 宝塔面板 / Coolify / Dokploy）。\n\n\
+{sec1_extra}\n\
+- 已安装 Docker Engine + Docker Compose v2 插件（或 1Panel / 宝塔面板 / Coolify / Dokploy）。\n\
+{services_section}\n\
 ## 2. 上线前准备清单\n\
 - 在交付包解压目录下优先运行离线密钥初始化脚本（自动生成 `.env`、收紧 `chmod 600 .env` 并为内部数据库/缓存/JWT 密码生成高熵随机值）：\n\
 ```bash\n\
@@ -3962,7 +4406,8 @@ sh deploy/init-env.sh\n\
 ```bash\n\
 cp .env.prod.example .env && chmod 600 .env\n\
 ```\n\
-- 若 `init-env.sh` 提示仍有未填写的外部第三方 API Key，请编辑 `.env` 补齐后再启动。\n\n\
+- 若 `init-env.sh` 提示仍有未填写的外部第三方 API Key，请编辑 `.env` 补齐后再启动。\n\
+{sec2_extra}\n\n\
 ## 3. 快速启动命令（标准 Linux Docker Compose / 1Panel / 宝塔面板 / Coolify / Dokploy）\n\
 ### 3.1 标准 Linux Docker Compose\n\
 1. 上传并解压离线交付包 `{ns}-v{version}-delivery.tar.gz` 至服务器目录（例如 `/srv/{ns}/releases/v{version}`）；\n\
@@ -3982,22 +4427,18 @@ docker compose -p {ns} --env-file .env -f deploy/docker-compose.prod.yml up -d -
 ### 3.4 Coolify / Dokploy 导入\n\
 1. 新建 Docker Compose 类型应用，上传/同步本交付目录并指定编排文件路径为 `deploy/docker-compose.prod.yml`；\n\
 2. 将 `.env.prod.example` 中的变量（或本地 `sh deploy/init-env.sh` 生成的值）粘贴至面板 Environment Variables；\n\
-3. 点击 Deploy 完成离线构建与上线。\n\n\
+3. 点击 Deploy 完成离线构建与上线。\n\
+{extra_start_block}\n\
 ## 4. 首次运行验证方法\n\
-- 执行健康检查确认返回 HTTP 200：\n\
-```bash\n\
-curl -i \"http://127.0.0.1:${{APP_PORT:-8080}}{health_path}\"\n\
-```\n\
-- 线上浏览器访问 `{health_path}` 返回正常响应即表示运行健康。\n\n\
+{sec4_extra}\n\n\
 ## 5. 数据备份与版本回滚\n\
-- 升级前请先备份 `.env` 与持久化数据卷；\n\
+{sec5_extra}\n\
 - 本次发布镜像已按统一部署标识 `{ns}` 与版本号打标（`{ns}:{version}` 或 `{ns}-<service>:{version}`），如需回滚至上一版本 `<prev>`，切换回上一版编排文件重新拉起即可：\n\
 ```bash\n\
 docker compose -p {ns} --env-file .env -f releases/v<prev>/deploy/docker-compose.prod.yml up -d\n\
 ```\n\n\
 ## 6. 常见报错速查\n\
-- 端口被占用：修改 `.env` 中的 `APP_PORT` 后重新执行 `docker compose -p {ns} --env-file .env -f deploy/docker-compose.prod.yml up -d`。\n\
-- 缺少必填环境变量：重新执行 `sh deploy/init-env.sh` 查看尚未填写的外部密钥项。\n",
+{sec6_extra}\n",
         name = project.name,
     )
 }
@@ -5509,5 +5950,115 @@ mod tests {
         assert!(clean_dir.join("releases/v1.0.0/app/dist/index.html").is_file());
         assert!(clean_dir.join("releases/v1.0.0/app/dist/app.js").is_file());
         let _ = fs::remove_dir_all(clean_dir);
+    }
+
+    #[test]
+    fn deploy_md_tailors_all_six_profiles_and_stays_strictly_offline() {
+        let required_headings = [
+            "## 1. 服务器最低要求",
+            "## 2. 上线前准备清单",
+            "## 3. 快速启动命令（标准 Linux Docker Compose / 1Panel / 宝塔面板 / Coolify / Dokploy）",
+            "## 4. 首次运行验证方法",
+            "## 5. 数据备份与版本回滚",
+            "## 6. 常见报错速查",
+        ];
+        let forbidden_remote_tokens = [
+            "SSH 私钥",
+            "ssh-rsa",
+            "panel_token",
+            "1Panel API",
+            "宝塔 API",
+            "release.trigger",
+        ];
+
+        // 1. AiLlm with WorkspaceRecipe (ollama models + VRAM + models.lock)
+        let ai_dir = temp_dir("deploy-md-aillm");
+        fs::write(
+            ai_dir.join("workspace.toml"),
+            r#"
+schema_version = "1.0"
+profile = "ai-llm"
+
+[extensions]
+min_vram_gb = 12
+gpu_backends = ["cuda", "metal"]
+
+[[services]]
+id = "ollama"
+label = "Ollama"
+provider = "ollama"
+port = 11434
+models = ["qwen2.5:7b", "bge-m3"]
+health_url = "http://127.0.0.1:11434/api/tags"
+"#,
+        )
+        .unwrap();
+        fs::write(ai_dir.join("models.lock"), "qwen2.5:7b\n").unwrap();
+        let mut ai_proj = sample_project();
+        ai_proj.profile = ProjectProfile::AiLlm;
+        let expected_p = format!("-p {}", effective_deploy_slug(&ai_proj));
+        let ai_ctx = collect_deploy_guide_context(&ai_dir, "ai-llm", &[]);
+        let ai_md = render_deploy_md_with_context(&ai_proj, "1.0.0", "/health", &ai_ctx);
+        for h in required_headings {
+            assert!(ai_md.contains(h), "AiLlm missing heading {h}");
+        }
+        assert!(ai_md.contains(&expected_p));
+        assert!(ai_md.contains("qwen2.5:7b"));
+        assert!(ai_md.contains("models.lock"));
+        assert!(ai_md.contains("显存（VRAM）：12"));
+        assert!(ai_md.contains("cuda / metal"));
+
+        // 2. Script with schedule.example & run.json
+        let script_dir = temp_dir("deploy-md-script");
+        fs::write(script_dir.join("schedule.example"), "0 2 * * *\n").unwrap();
+        fs::write(script_dir.join("run.json"), "{\"schema_version\":\"1.0\",\"targets\":[]}\n").unwrap();
+        let mut script_proj = sample_project();
+        script_proj.profile = ProjectProfile::Script;
+        let script_ctx = collect_deploy_guide_context(&script_dir, "python-uv", &[]);
+        let script_md = render_deploy_md_with_context(&script_proj, "1.0.0", "/health", &script_ctx);
+        assert!(script_md.contains("schedule.example"));
+        assert!(script_md.contains("cron"));
+        assert!(script_md.contains("--self-check"));
+
+        // 3. Hardware with platformio.ini & deploy/firmware
+        let hw_dir = temp_dir("deploy-md-hw");
+        fs::create_dir_all(hw_dir.join("deploy/firmware")).unwrap();
+        fs::write(hw_dir.join("platformio.ini"), "[env:esp32]\n").unwrap();
+        fs::write(
+            hw_dir.join("workspace.toml"),
+            "schema_version = \"1.0\"\nprofile = \"hardware\"\n[extensions]\nfqbn = \"esp32:esp32:esp32s3\"\nbaud = 921600\n",
+        )
+        .unwrap();
+        let mut hw_proj = sample_project();
+        hw_proj.profile = ProjectProfile::Hardware;
+        let hw_ctx = collect_deploy_guide_context(&hw_dir, "hardware", &[]);
+        let hw_md = render_deploy_md_with_context(&hw_proj, "1.0.0", "/health", &hw_ctx);
+        assert!(hw_md.contains("esp32:esp32:esp32s3"));
+        assert!(hw_md.contains("921600"));
+        assert!(hw_md.contains("deploy/firmware/"));
+        assert!(hw_md.contains("udev"));
+
+        // 4. Web, App, Monorepo
+        for prof in [ProjectProfile::Web, ProjectProfile::App, ProjectProfile::Monorepo] {
+            let mut p = sample_project();
+            p.profile = prof;
+            let md = render_deploy_md_with_context(&p, "1.0.0", "/health", &DeployGuideContext::default());
+            for h in required_headings {
+                assert!(md.contains(h), "{prof:?} missing heading {h}");
+            }
+            assert!(md.contains(&expected_p));
+            for bad in forbidden_remote_tokens {
+                assert!(!md.contains(bad), "{prof:?} leaked remote token {bad}");
+            }
+        }
+        for bad in forbidden_remote_tokens {
+            assert!(!ai_md.contains(bad));
+            assert!(!script_md.contains(bad));
+            assert!(!hw_md.contains(bad));
+        }
+
+        let _ = fs::remove_dir_all(ai_dir);
+        let _ = fs::remove_dir_all(script_dir);
+        let _ = fs::remove_dir_all(hw_dir);
     }
 }

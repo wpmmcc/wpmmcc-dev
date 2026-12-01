@@ -34,7 +34,8 @@ use wpmmcc_p2p_sync::{
     P2pError,
     assist::{propose_assist, resolve_assist},
     chunked::{
-        DEFAULT_CHUNK_BYTES, diff_sync_bundle_against_workspace, download_chunked_via_relay,
+        DEFAULT_CHUNK_BYTES, diff_sync_bundle_against_workspace,
+        diff_sync_bundle_against_workspace_with_options, download_chunked_via_relay,
         send_chunked_via_relay,
     },
     e2ee::{
@@ -43,9 +44,9 @@ use wpmmcc_p2p_sync::{
     },
     identity::{DeviceIdentity, derive_node_id},
     sync_bundle::{
-        SyncManifest, apply_sync_bundle_safe, compute_manifest_blake3,
-        extract_sync_manifest_from_bytes, pack_incremental_sync_bundle,
-        pack_incremental_sync_bundle_with_manifest,
+        SyncApplyOptions, SyncBoundsConfig, SyncManifest, apply_sync_bundle_safe,
+        apply_sync_bundle_with_options, compute_manifest_blake3, extract_sync_manifest_from_bytes,
+        pack_incremental_sync_bundle, pack_incremental_sync_bundle_with_manifest,
     },
     transport::{
         DirectPullMemberVerifier, DirectPullVerifyError, DirectSyncListener, ProjectKeyResolver,
@@ -70,9 +71,9 @@ use wpmmcc_pm_engine::{
 };
 use wpmmcc_preview_proxy::PreviewProxyServer;
 use wpmmcc_protocol::{
-    AdvisoryWarning, AgentAdapterStatus, AssetType, BoardCard, BoardColumn, ChangeDeltaCard,
-    ChecklistItem, CloudP2pSyncReport, CloudSessionInfo, CloudSharedProjectItem, CloudTemplateItem,
-    CommandEnvelope, CommandError, CommandRequest, DecisionCard, DecisionOption,
+    AdvisoryWarning, AgentAdapterStatus, AgentRunStatus, AssetType, BoardCard, BoardColumn,
+    ChangeDeltaCard, ChecklistItem, CloudP2pSyncReport, CloudSessionInfo, CloudSharedProjectItem,
+    CloudTemplateItem, CommandEnvelope, CommandError, CommandRequest, DecisionCard, DecisionOption,
     DiagnosticBundleReport, EnvAction, ErrorCode, EventsPollResponse, ExecutionRecord, IssueRecord,
     IssueStatus, OperationState, P2pInboxItem, PermissionLevel, PreviewProxyInfo,
     PreviewTelemetryEvent, ProjectBriefData, ProjectMode, ProjectProfile, ResponseMeta,
@@ -1689,6 +1690,21 @@ impl CommandBus {
                     ),
                 };
             }
+            CommandRequest::AgentRunList { limit, status } => {
+                let scoped_pid = project_dir
+                    .and_then(sandbox::find_project_root)
+                    .and_then(|root| load_project(&root).ok())
+                    .map(|p| p.project_id);
+                return match self.handle_agent_run_list(scoped_pid.as_deref(), *status, *limit) {
+                    Ok(data) => ok_json(command_id, scoped_pid, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        scoped_pid,
+                        e,
+                        meta_elapsed(started),
+                    ),
+                };
+            }
             _ => {}
         }
 
@@ -1767,7 +1783,26 @@ impl CommandBus {
             }
         }
 
-        let pid = Some(project.project_id.clone());
+        let agent_obs = if self.storage_init_error.is_none() {
+            self.extract_agent_run_hook(caller, &project_root, &req)
+        } else {
+            None
+        };
+        if let Some(ref obs) = agent_obs {
+            let now_ms = Utc::now().timestamp_millis();
+            let _ = self.index.record_agent_run_activity(
+                &project.project_id,
+                &obs.session_id,
+                &obs.agent_id,
+                obs.card_id.as_deref(),
+                obs.issue_id.as_deref(),
+                obs.worktree_path.as_deref(),
+                now_ms,
+            );
+        }
+
+        let project_id_str = project.project_id.clone();
+        let pid = Some(project_id_str.clone());
         let res = match req {
             CommandRequest::BriefGet {
                 include_standards,
@@ -2126,6 +2161,7 @@ impl CommandBus {
                             clean_skeleton,
                             extra_managed_paths,
                             include_deploy_managed: true,
+                            migrations: None,
                         };
                         match pack_template_with_options(
                             &project_root,
@@ -2148,33 +2184,42 @@ impl CommandBus {
                 accept_conflicts,
                 accept_new_managed_paths,
                 wizard_answers,
-            } => match ProjectWriteLock::acquire(&project_root) {
-                Err(e) => Err(pm_err_to_cmd_err(e)),
-                Ok(_lock) => {
-                    let upg_opts = TemplateUpgradeOptions {
-                        accept_conflicts,
-                        accept_new_managed_paths,
-                        wizard_answers,
-                    };
-                    match upgrade_template_with_options(
-                        &project_root,
-                        Path::new(&template_path),
-                        &upg_opts,
-                    ) {
-                        Ok(rep) => {
-                            self.echo_suppressor.mark_self_write(&project_root);
-                            let _ = self.index.reindex_project_from_fs(&project_root);
-                            self.emit(
-                                "template.upgraded",
-                                Some(&project.project_id),
-                                &rep.to_version,
-                            );
-                            Ok((serde_json::to_value(rep).unwrap(), vec![]))
-                        }
-                        Err(e) => Err(pm_err_to_cmd_err(e)),
-                    }
-                }
-            },
+            } => {
+                let upg_opts = TemplateUpgradeOptions {
+                    accept_conflicts,
+                    accept_new_managed_paths,
+                    wizard_answers,
+                    ..Default::default()
+                };
+                self.handle_template_upgrade_inner(
+                    &project_root,
+                    &project,
+                    &template_path,
+                    &upg_opts,
+                )
+            }
+            CommandRequest::TemplateUpgradeWithMigrations {
+                template_path,
+                accept_conflicts,
+                accept_new_managed_paths,
+                accept_delete_paths,
+                accept_renames,
+                wizard_answers,
+            } => {
+                let upg_opts = TemplateUpgradeOptions {
+                    accept_conflicts,
+                    accept_new_managed_paths,
+                    accept_delete_paths,
+                    accept_renames,
+                    wizard_answers,
+                };
+                self.handle_template_upgrade_inner(
+                    &project_root,
+                    &project,
+                    &template_path,
+                    &upg_opts,
+                )
+            }
             CommandRequest::ReleasePreflight => {
                 let report = wpmmcc_delivery::run_release_preflight(&project_root);
                 let warnings = preflight_advisory_warnings(&report);
@@ -2410,8 +2455,39 @@ impl CommandBus {
             | CommandRequest::RegistryRefresh { .. }
             | CommandRequest::HardwareSerialList
             | CommandRequest::HardwareSerialRead { .. }
-            | CommandRequest::AuditLogList { .. } => unreachable!(),
+            | CommandRequest::AuditLogList { .. }
+            | CommandRequest::AgentRunList { .. } => unreachable!(),
         };
+
+        if let Some(ref obs) = agent_obs
+            && let Ok((ref data, _)) = res
+        {
+            let now_ms = Utc::now().timestamp_millis();
+            if command_id == "board.upsert"
+                && obs.card_id.is_none()
+                && let Some(new_cid) = data.get("card_id").and_then(|v| v.as_str())
+            {
+                let _ = self.index.record_agent_run_activity(
+                    &project_id_str,
+                    &obs.session_id,
+                    &obs.agent_id,
+                    Some(new_cid),
+                    obs.issue_id.as_deref(),
+                    obs.worktree_path.as_deref(),
+                    now_ms,
+                );
+            }
+            if obs.completes_run {
+                let _ = self.index.complete_agent_runs_for_session(
+                    &project_id_str,
+                    &obs.session_id,
+                    obs.card_id.as_deref(),
+                    obs.issue_id.as_deref(),
+                    AgentRunStatus::Completed,
+                    now_ms,
+                );
+            }
+        }
 
         match res {
             Ok((data, warnings)) => {
@@ -3811,10 +3887,22 @@ impl CommandBus {
         let pre_baseline = captured_baseline
             .clone()
             .or_else(|| pre_existing.as_ref().and_then(|c| c.baseline_commit.clone()));
-        let (changed_files, unattributed_dirty_count) = collect_card_changed_files_async(
+        let agent_wt_path = if self.storage_init_error.is_none() {
+            self.index
+                .find_agent_run_for_card(&project.project_id, &cid)
+                .ok()
+                .flatten()
+                .and_then(|r| r.worktree_path)
+                .map(PathBuf::from)
+        } else {
+            None
+        };
+        let attribution = collect_card_changed_files_async(
             root.to_path_buf(),
+            Some(cid.clone()),
             Some(pre_created_at.clone()),
             pre_baseline.clone(),
+            agent_wt_path,
         )
         .await;
 
@@ -3954,8 +4042,11 @@ impl CommandBus {
             owner_session_id: next_owner_session_id,
             lease_expires_at: next_lease_expires_at,
             baseline_commit: next_baseline_commit,
-            changed_files,
-            unattributed_dirty_count,
+            changed_files: attribution.changed_files,
+            unattributed_dirty_count: attribution.unattributed_dirty_count,
+            attributed_files: attribution.attributed_files,
+            heuristic_mtime_files: attribution.heuristic_mtime_files,
+            unattributed_dirty_files: attribution.unattributed_dirty_files,
         };
         sandbox::atomic_write_json(&path, &card)
             .map_err(|e| internal_err(&format!("保存看板卡片失败: {e}")))?;
@@ -4170,10 +4261,22 @@ impl CommandBus {
             .as_ref()
             .and_then(|c| c.baseline_commit.clone())
             .or_else(|| captured_baseline.clone());
-        let (changed_files, unattributed_dirty_count) = collect_card_changed_files_async(
+        let agent_wt_path = if self.storage_init_error.is_none() {
+            self.index
+                .find_agent_run_for_card(&project.project_id, card_id)
+                .ok()
+                .flatten()
+                .and_then(|r| r.worktree_path)
+                .map(PathBuf::from)
+        } else {
+            None
+        };
+        let attribution = collect_card_changed_files_async(
             root.to_path_buf(),
+            Some(card_id.to_string()),
             Some(pre_created_at),
             pre_baseline,
+            agent_wt_path,
         )
         .await;
 
@@ -4252,6 +4355,9 @@ impl CommandBus {
             baseline_commit: captured_baseline.clone(),
             changed_files: vec![],
             unattributed_dirty_count: 0,
+            attributed_files: vec![],
+            heuristic_mtime_files: vec![],
+            unattributed_dirty_files: vec![],
         });
 
         let prev_passed: BTreeSet<(String, String)> = card
@@ -4310,8 +4416,11 @@ impl CommandBus {
         if card.baseline_commit.is_none() {
             card.baseline_commit = captured_baseline;
         }
-        card.changed_files = changed_files;
-        card.unattributed_dirty_count = unattributed_dirty_count;
+        card.changed_files = attribution.changed_files;
+        card.unattributed_dirty_count = attribution.unattributed_dirty_count;
+        card.attributed_files = attribution.attributed_files;
+        card.heuristic_mtime_files = attribution.heuristic_mtime_files;
+        card.unattributed_dirty_files = attribution.unattributed_dirty_files;
         card.revision = card.revision.saturating_add(1).max(1);
         card.updated_at = now_str;
 
@@ -6499,9 +6608,11 @@ impl CommandBus {
 
         // R-09: Verify sender Ed25519 public key against active cloud shared project members whitelist.
         let baseline_path = sync_baseline_path(project_root, &clean_proj_id);
-        let current_baseline_b3 = read_json_optional::<SyncManifest>(&baseline_path)
-            .map(|m| compute_manifest_blake3(&m));
-        let advisory_warnings = self
+        let local_base_manifest = read_json_optional::<SyncManifest>(&baseline_path);
+        let current_baseline_b3 = local_base_manifest
+            .as_ref()
+            .map(compute_manifest_blake3);
+        let mut advisory_warnings = self
             .verify_sender_in_cloud_members(
                 &clean_proj_id,
                 &opened.sender_public_key_b64,
@@ -6517,9 +6628,20 @@ impl CommandBus {
         fs::write(&tmp_bundle, &opened.plaintext)
             .map_err(|e| internal_err(&format!("写入临时解密同步包失败: {e}")))?;
 
+        let sync_opts = SyncApplyOptions {
+            local_base_manifest,
+            conflict_node_id: Some(opened.sender_node_id.clone()),
+            preserve_unbased_conflicts: false,
+            bounds: SyncBoundsConfig::from_env(),
+        };
+
         if !apply_now {
-            let diff = diff_sync_bundle_against_workspace(project_root, &tmp_bundle)
-                .map_err(p2p_err_to_cmd_err)?;
+            let diff = diff_sync_bundle_against_workspace_with_options(
+                project_root,
+                &tmp_bundle,
+                &sync_opts,
+            )
+            .map_err(p2p_err_to_cmd_err)?;
             return Ok((
                 CloudP2pSyncReport {
                     direction: "pull".to_string(),
@@ -6546,8 +6668,18 @@ impl CommandBus {
         }
 
         let _lock = ProjectWriteLock::acquire(project_root).map_err(pm_err_to_cmd_err)?;
-        let apply_report =
-            apply_sync_bundle_safe(project_root, &tmp_bundle).map_err(p2p_err_to_cmd_err)?;
+        let apply_report = apply_sync_bundle_with_options(project_root, &tmp_bundle, &sync_opts)
+            .map_err(p2p_err_to_cmd_err)?;
+        if !apply_report.conflict_copies.is_empty() {
+            advisory_warnings.push(AdvisoryWarning {
+                code: "P2P_SYNC_CONFLICTS_PRESERVED".to_string(),
+                message: format!(
+                    "检测到 {} 个同步分歧文件，已保留本地版本并生成冲突副本：{}",
+                    apply_report.conflict_copies.len(),
+                    apply_report.conflict_files.join(", ")
+                ),
+            });
+        }
 
         // R-02: Persist exact applied sync-manifest.json from the bundle as our new baseline
         // and best-effort publish workspace_manifest_blake3 to cloud rendezvous.
@@ -6612,6 +6744,184 @@ impl CommandBus {
             advisory_warnings,
         ))
     }
+
+    fn handle_template_upgrade_inner(
+        &self,
+        project_root: &Path,
+        project: &WpmmccProject,
+        template_path: &str,
+        upg_opts: &TemplateUpgradeOptions,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        match ProjectWriteLock::acquire(project_root) {
+            Err(e) => Err(pm_err_to_cmd_err(e)),
+            Ok(_lock) => match upgrade_template_with_options(
+                project_root,
+                Path::new(template_path),
+                upg_opts,
+            ) {
+                Ok(rep) => {
+                    self.echo_suppressor.mark_self_write(project_root);
+                    let _ = self.index.reindex_project_from_fs(project_root);
+                    self.emit(
+                        "template.upgraded",
+                        Some(&project.project_id),
+                        &rep.to_version,
+                    );
+                    Ok((serde_json::to_value(rep).unwrap(), vec![]))
+                }
+                Err(e) => Err(pm_err_to_cmd_err(e)),
+            },
+        }
+    }
+
+    fn handle_agent_run_list(
+        &self,
+        project_id: Option<&str>,
+        status: Option<AgentRunStatus>,
+        limit: Option<u32>,
+    ) -> Result<serde_json::Value, CommandError> {
+        if let Some(ref msg) = self.storage_init_error {
+            return Err(internal_err(&format!("本地控制状态库不可用: {msg}")));
+        }
+        let stale_secs = std::env::var("WPMMCC_AGENT_RUN_STALE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(1800);
+        let now_ms = Utc::now().timestamp_millis();
+        let stale_before_ms = now_ms.saturating_sub(stale_secs.saturating_mul(1000));
+        let _ = self
+            .index
+            .reconcile_stale_agent_runs(stale_before_ms, now_ms);
+        let runs = self
+            .index
+            .list_agent_runs(project_id, status, limit.unwrap_or(50))
+            .map_err(pm_err_to_cmd_err)?;
+        Ok(serde_json::json!({ "runs": runs }))
+    }
+
+    fn extract_agent_run_hook(
+        &self,
+        caller: &CallerContext,
+        project_root: &Path,
+        req: &CommandRequest,
+    ) -> Option<AgentRunHookInfo> {
+        let (session_id, mut agent_id) = match caller {
+            CallerContext::AgentMcp { session_id, .. } => {
+                let sid = if session_id.trim().is_empty() {
+                    "mcp-session".to_string()
+                } else {
+                    session_id.trim().to_string()
+                };
+                let derived_agent = sid
+                    .split('-')
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("mcp-agent")
+                    .to_string();
+                (sid, derived_agent)
+            }
+            CallerContext::LocalCli { .. } => {
+                let env_agent = std::env::var("WPMMCC_AGENT_ID")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())?;
+                if !matches!(
+                    req,
+                    CommandRequest::BoardUpsert { .. }
+                        | CommandRequest::TestSubmit { .. }
+                        | CommandRequest::IssueClaim { .. }
+                        | CommandRequest::IssueResolve { .. }
+                        | CommandRequest::BoardReleaseLease { .. }
+                ) {
+                    return None;
+                }
+                (format!("cli-{env_agent}"), env_agent)
+            }
+            CallerContext::HumanUi => return None,
+        };
+
+        let mut card_id: Option<String> = None;
+        let mut issue_id: Option<String> = None;
+        let mut completes_run = false;
+
+        match req {
+            CommandRequest::BoardUpsert {
+                card_id: cid,
+                claimed_by,
+                ..
+            } => {
+                card_id = cid.clone();
+                if let Some(cb) = claimed_by
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    agent_id = cb.to_string();
+                }
+            }
+            CommandRequest::TestSubmit { card_id: cid, .. } => {
+                card_id = Some(cid.clone());
+                completes_run = true;
+            }
+            CommandRequest::BoardReleaseLease { card_id: cid } => {
+                card_id = Some(cid.clone());
+            }
+            CommandRequest::IssueClaim {
+                issue_id: iid,
+                agent_id: aid,
+            } => {
+                issue_id = Some(iid.clone());
+                if let Some(a) = aid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    agent_id = a.to_string();
+                }
+            }
+            CommandRequest::IssueResolve {
+                issue_id: iid,
+                agent_id: aid,
+                ..
+            } => {
+                issue_id = Some(iid.clone());
+                if let Some(a) = aid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    agent_id = a.to_string();
+                }
+                completes_run = true;
+            }
+            _ => {}
+        }
+
+        let mut worktree_path: Option<String> = None;
+        if let Some((wt_card_id, _)) = detect_card_worktree_context(project_root) {
+            if card_id.is_none() {
+                card_id = Some(wt_card_id);
+            }
+            worktree_path = Some(project_root.to_string_lossy().to_string());
+        } else if let Some(ref cid) = card_id {
+            let wt_dir = project_root.join(".wpmmcc-dev/worktrees").join(cid);
+            if wt_dir.is_dir() {
+                worktree_path = Some(wt_dir.to_string_lossy().to_string());
+            }
+        }
+
+        Some(AgentRunHookInfo {
+            session_id,
+            agent_id,
+            card_id,
+            issue_id,
+            worktree_path,
+            completes_run,
+        })
+    }
+}
+
+struct AgentRunHookInfo {
+    session_id: String,
+    agent_id: String,
+    card_id: Option<String>,
+    issue_id: Option<String>,
+    worktree_path: Option<String>,
+    completes_run: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -7708,11 +8018,72 @@ async fn run_git_capture_bounded(
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[derive(Debug, Clone, Default)]
+struct CardAttributionResult {
+    changed_files: Vec<String>,
+    attributed_files: Vec<String>,
+    heuristic_mtime_files: Vec<String>,
+    unattributed_dirty_count: u32,
+    unattributed_dirty_files: Vec<String>,
+}
+
+async fn collect_git_worktree_attributed_files(
+    wt_root: &Path,
+    baseline_commit: Option<&str>,
+) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    if !wt_root.join(".git").exists() {
+        return found;
+    }
+    if let Some(base) = baseline_commit
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        let diff_range = format!("{base}..HEAD");
+        if let Some(diff_out) =
+            run_git_capture_bounded(wt_root, &["diff", "--name-only", &diff_range], Duration::from_secs(3))
+                .await
+        {
+            for line in diff_out.lines().take(5000) {
+                let clean = line.trim().trim_matches('"').replace('\\', "/");
+                let clean = clean.trim_start_matches("./");
+                if !is_card_changed_file_excluded(clean) {
+                    found.insert(clean.to_string());
+                }
+            }
+        }
+    }
+    if let Some(status_out) =
+        run_git_capture_bounded(wt_root, &["status", "--porcelain", "-uall"], Duration::from_secs(3))
+            .await
+    {
+        for line in status_out.lines().take(5000) {
+            if line.len() < 4 {
+                continue;
+            }
+            let raw_path = line[3..].trim();
+            let candidate = raw_path
+                .rsplit_once(" -> ")
+                .map(|(_, dst)| dst)
+                .unwrap_or(raw_path)
+                .trim_matches('"')
+                .replace('\\', "/");
+            let clean = candidate.trim_start_matches("./");
+            if !is_card_changed_file_excluded(clean) {
+                found.insert(clean.to_string());
+            }
+        }
+    }
+    found
+}
+
 async fn collect_card_changed_files_async(
     root: PathBuf,
+    card_id: Option<String>,
     created_at: Option<String>,
     baseline_commit: Option<String>,
-) -> (Vec<String>, u32) {
+    agent_worktree_path: Option<PathBuf>,
+) -> CardAttributionResult {
     let threshold: Option<SystemTime> = created_at
         .as_deref()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
@@ -7722,8 +8093,52 @@ async fn collect_card_changed_files_async(
             SystemTime::UNIX_EPOCH + Duration::from_secs(adjusted)
         });
 
+    // 1. Check verified isolated worktree attribution (either `root` itself is a card worktree,
+    //    `AgentRun.worktree_path`, or `<root>/.wpmmcc-dev/worktrees/<card_id>`).
+    let root_wt_ctx = detect_card_worktree_context(&root);
+    let verified_wt_dir: Option<PathBuf> = if let Some((ref wt_cid, _)) = root_wt_ctx
+        && card_id.as_deref().is_none_or(|cid| cid == wt_cid)
+    {
+        Some(root.clone())
+    } else if let Some(ref wt_p) = agent_worktree_path
+        && wt_p.is_dir()
+    {
+        Some(wt_p.clone())
+    } else if let Some(ref cid) = card_id {
+        let cand = root.join(".wpmmcc-dev/worktrees").join(cid);
+        if cand.is_dir() { Some(cand) } else { None }
+    } else {
+        None
+    };
+
+    let attributed_set = if let Some(ref wt_dir) = verified_wt_dir {
+        collect_git_worktree_attributed_files(wt_dir, baseline_commit.as_deref()).await
+    } else {
+        BTreeSet::new()
+    };
+
+    // If `root` itself IS the isolated card worktree, all worktree changes are verified attributed.
+    if verified_wt_dir.as_ref().is_some_and(|w| w == &root) {
+        let attributed_files: Vec<String> = attributed_set
+            .into_iter()
+            .take(CARD_CHANGED_FILES_LIMIT)
+            .collect();
+        return CardAttributionResult {
+            changed_files: attributed_files.clone(),
+            attributed_files,
+            heuristic_mtime_files: Vec::new(),
+            unattributed_dirty_count: 0,
+            unattributed_dirty_files: Vec::new(),
+        };
+    }
+
+    // 2. Main-repo attribution: `mtime`-windowed heuristic goes strictly to `heuristic_mtime_files`
+    //    (NEVER labeled as verified `attributed_files`); older dirty files go to `unattributed_dirty_*`.
+    let mut heuristic_set = BTreeSet::new();
+    let mut unattributed_dirty_files = Vec::new();
+    let mut unattributed_dirty_count = 0u32;
+
     if root.join(".git").exists() {
-        let mut committed_since_baseline = BTreeSet::new();
         if let Some(base) = baseline_commit
             .as_deref()
             .map(str::trim)
@@ -7743,8 +8158,8 @@ async fn collect_card_changed_files_async(
                         .trim_matches('"')
                         .replace('\\', "/");
                     let clean = clean.trim_start_matches("./");
-                    if !is_card_changed_file_excluded(clean) {
-                        committed_since_baseline.insert(clean.to_string());
+                    if !is_card_changed_file_excluded(clean) && !attributed_set.contains(clean) {
+                        heuristic_set.insert(clean.to_string());
                     }
                 }
             }
@@ -7758,12 +8173,14 @@ async fn collect_card_changed_files_async(
         .await
         {
             let root_for_meta = root.clone();
-            let committed_clone = committed_since_baseline.clone();
+            let heuristic_clone = heuristic_set.clone();
+            let attributed_clone = attributed_set.clone();
             let analyzed = tokio::time::timeout(
                 Duration::from_secs(3),
                 tokio::task::spawn_blocking(move || {
-                    let mut found = committed_clone;
-                    let mut unattributed_dirty_count = 0u32;
+                    let mut found_heuristic = heuristic_clone;
+                    let mut unattr_count = 0u32;
+                    let mut unattr_files = BTreeSet::new();
 
                     for line in status_out.lines().take(5000) {
                         if line.len() < 4 {
@@ -7778,10 +8195,10 @@ async fn collect_card_changed_files_async(
                             .trim_matches('"')
                             .replace('\\', "/");
                         let clean = candidate.trim_start_matches("./");
-                        if is_card_changed_file_excluded(clean) {
-                            continue;
-                        }
-                        if found.contains(clean) {
+                        if is_card_changed_file_excluded(clean)
+                            || attributed_clone.contains(clean)
+                            || found_heuristic.contains(clean)
+                        {
                             continue;
                         }
                         let abs_path = root_for_meta.join(clean);
@@ -7792,104 +8209,126 @@ async fn collect_card_changed_files_async(
                                     None => true,
                                 };
                                 if within_card_window {
-                                    found.insert(clean.to_string());
+                                    found_heuristic.insert(clean.to_string());
                                 } else {
-                                    unattributed_dirty_count =
-                                        unattributed_dirty_count.saturating_add(1);
+                                    unattr_count = unattr_count.saturating_add(1);
+                                    if unattr_files.len() < CARD_CHANGED_FILES_LIMIT {
+                                        unattr_files.insert(clean.to_string());
+                                    }
                                 }
                             }
                             Err(_) => {
-                                // Deleted file (no longer on disk) -> attribute as deleted after creation.
+                                // Deleted file (no longer on disk) -> heuristic deleted after creation.
                                 if status_xy.contains('D') {
-                                    found.insert(clean.to_string());
+                                    found_heuristic.insert(clean.to_string());
                                 }
                             }
                         }
                     }
 
-                    let changed: Vec<String> =
-                        found.into_iter().take(CARD_CHANGED_FILES_LIMIT).collect();
-                    (changed, unattributed_dirty_count)
+                    (found_heuristic, unattr_count, unattr_files)
                 }),
             )
             .await;
 
-            return match analyzed {
-                Ok(Ok(res)) => res,
-                _ => (
-                    committed_since_baseline
-                        .into_iter()
-                        .take(CARD_CHANGED_FILES_LIMIT)
-                        .collect(),
-                    0,
-                ),
-            };
+            if let Ok(Ok((h, uc, uf))) = analyzed {
+                heuristic_set = h;
+                unattributed_dirty_count = uc;
+                unattributed_dirty_files = uf.into_iter().collect();
+            }
         }
-    }
+    } else {
+        let walk_res = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || {
+                let mut found = BTreeSet::new();
 
-    let walk_res = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::task::spawn_blocking(move || {
-            let mut found = BTreeSet::new();
-
-            fn walk_modified_files(
-                root: &Path,
-                dir: &Path,
-                threshold: Option<SystemTime>,
-                out: &mut BTreeSet<String>,
-            ) {
-                if out.len() >= CARD_CHANGED_FILES_LIMIT {
-                    return;
-                }
-                let Ok(entries) = fs::read_dir(dir) else {
-                    return;
-                };
-                let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-                paths.sort();
-                for p in paths {
+                fn walk_modified_files(
+                    root: &Path,
+                    dir: &Path,
+                    threshold: Option<SystemTime>,
+                    out: &mut BTreeSet<String>,
+                ) {
                     if out.len() >= CARD_CHANGED_FILES_LIMIT {
-                        break;
+                        return;
                     }
-                    let Ok(meta) = fs::symlink_metadata(&p) else {
-                        continue;
+                    let Ok(entries) = fs::read_dir(dir) else {
+                        return;
                     };
-                    if meta.file_type().is_symlink() {
-                        continue;
-                    }
-                    let Ok(rel) = p.strip_prefix(root) else {
-                        continue;
-                    };
-                    let rel_posix = rel.to_string_lossy().replace('\\', "/");
-                    if is_card_changed_file_excluded(&rel_posix) {
-                        continue;
-                    }
-                    if meta.file_type().is_dir() {
-                        walk_modified_files(root, &p, threshold, out);
-                    } else if meta.file_type().is_file() {
-                        let matches_time = match (threshold, meta.modified().ok()) {
-                            (Some(t), Some(m)) => m >= t,
-                            (None, _) => true,
-                            (Some(_), None) => false,
+                    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                    paths.sort();
+                    for p in paths {
+                        if out.len() >= CARD_CHANGED_FILES_LIMIT {
+                            break;
+                        }
+                        let Ok(meta) = fs::symlink_metadata(&p) else {
+                            continue;
                         };
-                        if matches_time {
-                            out.insert(rel_posix);
+                        if meta.file_type().is_symlink() {
+                            continue;
+                        }
+                        let Ok(rel) = p.strip_prefix(root) else {
+                            continue;
+                        };
+                        let rel_posix = rel.to_string_lossy().replace('\\', "/");
+                        if is_card_changed_file_excluded(&rel_posix) {
+                            continue;
+                        }
+                        if meta.file_type().is_dir() {
+                            walk_modified_files(root, &p, threshold, out);
+                        } else if meta.file_type().is_file() {
+                            let matches_time = match (threshold, meta.modified().ok()) {
+                                (Some(t), Some(m)) => m >= t,
+                                (None, _) => true,
+                                (Some(_), None) => false,
+                            };
+                            if matches_time {
+                                out.insert(rel_posix);
+                            }
                         }
                     }
                 }
+
+                walk_modified_files(&root, &root, threshold, &mut found);
+                found
+            }),
+        )
+        .await;
+
+        if let Ok(Ok(found)) = walk_res {
+            for item in found {
+                if !attributed_set.contains(&item) {
+                    heuristic_set.insert(item);
+                }
             }
+        }
+    }
 
-            walk_modified_files(&root, &root, threshold, &mut found);
-            (
-                found.into_iter().take(CARD_CHANGED_FILES_LIMIT).collect(),
-                0u32,
-            )
-        }),
-    )
-    .await;
+    let attributed_files: Vec<String> = attributed_set
+        .into_iter()
+        .take(CARD_CHANGED_FILES_LIMIT)
+        .collect();
+    let heuristic_mtime_files: Vec<String> = heuristic_set
+        .into_iter()
+        .take(CARD_CHANGED_FILES_LIMIT)
+        .collect();
+    let mut changed_files = Vec::new();
+    let mut seen = BTreeSet::new();
+    for f in attributed_files.iter().chain(heuristic_mtime_files.iter()) {
+        if changed_files.len() >= CARD_CHANGED_FILES_LIMIT {
+            break;
+        }
+        if seen.insert(f.clone()) {
+            changed_files.push(f.clone());
+        }
+    }
 
-    match walk_res {
-        Ok(Ok(res)) => res,
-        _ => (Vec::new(), 0),
+    CardAttributionResult {
+        changed_files,
+        attributed_files,
+        heuristic_mtime_files,
+        unattributed_dirty_count,
+        unattributed_dirty_files,
     }
 }
 
@@ -8229,7 +8668,10 @@ fn is_priority_log_name(rel_name: &str) -> bool {
         .next()
         .unwrap_or(rel_name)
         .to_ascii_lowercase();
-    fname.starts_with("run-") || fname.starts_with("exec-") || fname.starts_with("service-")
+    fname.starts_with("run-")
+        || fname.starts_with("exec-")
+        || fname.starts_with("service-")
+        || fname.starts_with("desktop-shell.log")
 }
 
 /// Read file content safely (bounding huge files to 64 KiB head + 64 KiB tail so we never OOM).
@@ -9699,6 +10141,14 @@ mod tests {
                 apply_now: true,
                 e2ee_key: None,
                 direct_addr: None,
+            },
+            CommandRequest::TemplateUpgradeWithMigrations {
+                template_path: home.join("missing.tplpkg").to_string_lossy().to_string(),
+                accept_conflicts: vec![],
+                accept_new_managed_paths: vec![],
+                accept_delete_paths: vec![],
+                accept_renames: vec![],
+                wizard_answers: BTreeMap::new(),
             },
         ];
 
@@ -14830,6 +15280,9 @@ mod tests {
             baseline_commit: None,
             changed_files: vec![],
             unattributed_dirty_count: 0,
+            attributed_files: vec![],
+            heuristic_mtime_files: vec![],
+            unattributed_dirty_files: vec![],
         };
         sandbox::atomic_write_json(&legacy_card_path, &legacy_card).unwrap();
         let norm_res = bus
@@ -17327,14 +17780,19 @@ mod tests {
         for i in 0..25 {
             fs::write(proj.join(format!("src/extra_{i:02}.py")), "x = 1\n").unwrap();
         }
-        let (capped, unattr) = collect_card_changed_files_async(
+        let attr = collect_card_changed_files_async(
             proj.clone(),
+            Some("TASK-R407".into()),
             card1.created_at.clone(),
             card1.baseline_commit.clone(),
+            None,
         )
         .await;
-        assert_eq!(capped.len(), CARD_CHANGED_FILES_LIMIT);
-        assert_eq!(unattr, 1);
+        assert_eq!(attr.changed_files.len(), CARD_CHANGED_FILES_LIMIT);
+        assert_eq!(attr.unattributed_dirty_count, 1);
+        assert_eq!(attr.unattributed_dirty_files, vec!["preexisting_dirty.txt".to_string()]);
+        assert!(attr.attributed_files.is_empty(), "main-repo mtime matches must NOT be labeled attributed_files");
+        assert_eq!(attr.heuristic_mtime_files.len(), CARD_CHANGED_FILES_LIMIT);
 
         let _ = fs::remove_dir_all(home);
     }
@@ -18876,6 +19334,208 @@ prepare_cmd = "echo \"web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
         assert!(del.ok);
         assert!(bus.index().list_port_leases(&pid).unwrap().is_empty());
         assert!(bus.index().get_environment_instance(&pid).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn m3b_attribution_separates_worktree_from_mtime_heuristic_and_preexisting_dirty() {
+        let home = temp_dir("m3b-attr-wt");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("m3battr")));
+        let proj = home.join("proj");
+
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "M3B Attr".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let project: WpmmccProject =
+            serde_json::from_value(init.data.unwrap()["project"].clone()).unwrap();
+
+        // Seed a git repo with an old pre-existing dirty file in main repo
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&proj)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !git_ok {
+            let _ = fs::remove_dir_all(home);
+            return;
+        }
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.email", "test@wpmmcc.dev"])
+            .current_dir(&proj)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&proj)
+            .status();
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::write(proj.join("src/main.py"), "print('init')\n").unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(&proj)
+            .status();
+        let _ = std::process::Command::new("git")
+            .args(["commit", "-m", "init", "-q"])
+            .current_dir(&proj)
+            .status();
+        fs::write(proj.join("old_dirty.txt"), "preexisting\n").unwrap();
+        {
+            let f = fs::File::options()
+                .write(true)
+                .open(proj.join("old_dirty.txt"))
+                .unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+                .unwrap();
+        }
+
+        // 1. Create a card and its isolated git worktree
+        let up1 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-WT1".into()),
+                    title: "Worktree feature".into(),
+                    column: BoardColumn::Doing,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+            )
+            .await;
+        assert!(up1.ok, "up1={:?}", up1.error);
+
+        let wt_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::WorktreeCreate {
+                    card_id: "TASK-WT1".into(),
+                    branch_name: None,
+                },
+            )
+            .await;
+        assert!(wt_res.ok, "wt_res={:?}", wt_res.error);
+        let wt_path = proj.join(".wpmmcc-dev/worktrees/TASK-WT1");
+        fs::write(wt_path.join("src/wt_feature.py"), "print('wt')\n").unwrap();
+        fs::write(proj.join("src/main_heuristic.py"), "print('main')\n").unwrap();
+
+        // 2. Agent submits from MCP with session -> records AgentRun + separates worktree vs mtime vs dirty
+        let caller_mcp = CallerContext::AgentMcp {
+            session_project_id: Some(project.project_id.clone()),
+            session_id: "claude-99-aabbccdd".into(),
+        };
+        let sub = bus
+            .dispatch(
+                &caller_mcp,
+                Some(&proj),
+                CommandRequest::TestSubmit {
+                    card_id: "TASK-WT1".into(),
+                    summary_plain: "Done in worktree".into(),
+                    checklist: vec![ChecklistItem {
+                        step: 1,
+                        action: "Run".into(),
+                        expected: "OK".into(),
+                        passed: false,
+                    }],
+                    expected_revision: Some(1),
+                },
+            )
+            .await;
+        assert!(sub.ok, "sub={:?}", sub.error);
+        let card: BoardCard = serde_json::from_value(sub.data.unwrap()).unwrap();
+        assert!(
+            card.attributed_files.iter().any(|f| f == "src/wt_feature.py"),
+            "worktree change must be in attributed_files: {:?}",
+            card.attributed_files
+        );
+        assert!(
+            !card.attributed_files.iter().any(|f| f == "src/main_heuristic.py"),
+            "main-repo mtime match must NEVER be in attributed_files: {:?}",
+            card.attributed_files
+        );
+        assert!(
+            card.heuristic_mtime_files
+                .iter()
+                .any(|f| f == "src/main_heuristic.py"),
+            "main-repo mtime match must be in heuristic_mtime_files: {:?}",
+            card.heuristic_mtime_files
+        );
+        assert_eq!(card.unattributed_dirty_count, 1);
+        assert_eq!(card.unattributed_dirty_files, vec!["old_dirty.txt".to_string()]);
+
+        // 3. AgentRunList returns completed AgentRun with strictly L0 non-MCP access
+        let runs_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::AgentRunList {
+                    limit: Some(10),
+                    status: Some(AgentRunStatus::Completed),
+                },
+            )
+            .await;
+        assert!(runs_env.ok, "runs_env={:?}", runs_env.error);
+        let runs: Vec<wpmmcc_protocol::AgentRunRecord> =
+            serde_json::from_value(runs_env.data.unwrap()["runs"].clone()).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].agent_id, "claude");
+        assert_eq!(runs[0].card_id.as_deref(), Some("TASK-WT1"));
+        assert_eq!(runs[0].status, AgentRunStatus::Completed);
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn m3b_diagnostics_export_prioritizes_and_redacts_desktop_shell_log() {
+        let home = temp_dir("m3b-diag-shell-log");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("diaglog"));
+        profile.ensure_dirs().unwrap();
+        fs::write(
+            profile.logs_dir.join("desktop-shell.log"),
+            "[2026-12-01T00:00:00Z] [ERROR] [updater] failed with Bearer super_secret_token_999\n",
+        )
+        .unwrap();
+
+        let bus = CommandBus::new(profile);
+        let out_tar = home.join("diag.tar.gz");
+        let env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::DiagnosticsExport {
+                    output_path: out_tar.to_string_lossy().to_string(),
+                },
+            )
+            .await;
+        assert!(env.ok, "diag failed: {:?}", env.error);
+        let rep: wpmmcc_protocol::DiagnosticBundleReport =
+            serde_json::from_value(env.data.unwrap()).unwrap();
+        assert!(rep.files_included.iter().any(|f| f == "profile-logs.txt"));
+
+        let unpack_dir = home.join("unpack");
+        let _ = wpmmcc_runtime_mgr::import_offline_tar_gz(&out_tar, &unpack_dir, None).unwrap();
+        let profile_logs = fs::read_to_string(unpack_dir.join("profile-logs.txt")).unwrap();
+        assert!(profile_logs.contains("desktop-shell.log"));
+        assert!(!profile_logs.contains("super_secret_token_999"));
+        let manifest_raw = fs::read_to_string(unpack_dir.join("logs-manifest.json")).unwrap();
+        let manifest: DiagnosticsLogsManifest = serde_json::from_str(&manifest_raw).unwrap();
+        assert!(
+            manifest
+                .included
+                .iter()
+                .any(|e| e.file == "desktop-shell.log" && e.priority)
+        );
 
         let _ = fs::remove_dir_all(home);
     }

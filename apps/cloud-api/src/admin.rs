@@ -9,16 +9,17 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use ring::hmac;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    CloudError, CloudState, billing,
+    CloudError, CloudState, auth, billing,
     billing::OrderRecord,
     payment_providers::{self, UpstreamRefundOutcome},
+    storage::sha256_hex,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,8 +127,139 @@ pub struct AuditLogsQuery {
     pub limit: Option<i64>,
 }
 
-/// Validate `X-Admin-Secret` and optional `X-Admin-Totp` (RFC 6238 +/- 1 30s window), returning actor label.
-pub fn verify_admin_auth(state: &CloudState, headers: &HeaderMap) -> Result<String, CloudError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminRole {
+    SuperAdmin,
+    BillingAdmin,
+    TemplateReviewer,
+}
+
+impl AdminRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SuperAdmin => "super_admin",
+            Self::BillingAdmin => "billing_admin",
+            Self::TemplateReviewer => "template_reviewer",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "super_admin" => Some(Self::SuperAdmin),
+            "billing_admin" => Some(Self::BillingAdmin),
+            "template_reviewer" => Some(Self::TemplateReviewer),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthedAdmin {
+    pub admin_id: String,
+    pub actor: String,
+    pub role: AdminRole,
+    pub auth_method: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminAccountItem {
+    pub id: String,
+    pub email: String,
+    pub role: String,
+    pub status: String,
+    pub has_totp: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminLoginReq {
+    pub email: String,
+    pub password: String,
+    #[serde(default)]
+    pub totp_code: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateAdminUserReq {
+    pub email: String,
+    pub password: String,
+    pub role: String,
+    #[serde(default)]
+    pub totp_secret: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateAdminUserStatusReq {
+    pub status: String,
+}
+
+/// Validate either a Bearer `adm_...` admin session (`admin_users` + `admin_sessions`) or the
+/// single-admin bootstrap secret (`X-Admin-Secret` + optional `X-Admin-Totp`).
+///
+/// Security invariant: `admin_actor` is ALWAYS derived server-side (`admin_user.email` for session
+/// tokens or `"bootstrap:root-admin"` for bootstrap secret auth); client-supplied `X-Admin-Actor`
+/// headers are strictly ignored on all paths.
+pub async fn verify_admin_role(
+    state: &CloudState,
+    headers: &HeaderMap,
+    allowed_roles: &[AdminRole],
+) -> Result<AuthedAdmin, CloudError> {
+    if let Some(bearer) = auth::extract_bearer_token(headers)
+        && bearer.starts_with("adm_")
+    {
+        let token_hash = sha256_hex(bearer.as_bytes());
+        let found = if let Some(pg) = &state.pg_store {
+            pg.authenticate_admin_session(&token_hash).await?
+        } else {
+            let now = Utc::now().to_rfc3339();
+            let conn = state.db.conn.lock().expect("db lock");
+            conn.query_row(
+                "SELECT u.id, u.email, u.role, u.status
+                 FROM admin_sessions s
+                 JOIN admin_users u ON u.id = s.admin_user_id
+                 WHERE s.token_hash = ?1 AND s.expires_at > ?2",
+                params![token_hash, now],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        };
+
+        let Some((admin_id, email, role_raw, status)) = found else {
+            return Err(CloudError::Unauthorized(
+                "管理员会话无效或已过期".to_string(),
+            ));
+        };
+        if status != "active" {
+            return Err(CloudError::Unauthorized("管理员账号已被禁用".to_string()));
+        }
+        let role = AdminRole::parse(&role_raw).ok_or_else(|| {
+            CloudError::Unauthorized("管理员角色配置无效".to_string())
+        })?;
+        if !allowed_roles.contains(&role) {
+            return Err(CloudError::Forbidden(format!(
+                "当前管理员角色 `{}` 无权执行此操作",
+                role.as_str()
+            )));
+        }
+        return Ok(AuthedAdmin {
+            admin_id,
+            actor: email,
+            role,
+            auth_method: "session",
+        });
+    }
+
+    // Legacy / bootstrap single-admin path (`X-Admin-Secret` + optional `X-Admin-Totp`).
+    // Grants SuperAdmin and derives `actor = "bootstrap:root-admin"` server-side (ignoring `X-Admin-Actor`).
     let secret = headers
         .get("X-Admin-Secret")
         .and_then(|v| v.to_str().ok())
@@ -157,13 +289,404 @@ pub fn verify_admin_auth(state: &CloudState, headers: &HeaderMap) -> Result<Stri
         }
     }
 
-    let actor = headers
-        .get("X-Admin-Actor")
-        .and_then(|v| v.to_str().ok())
-        .map(crate::templates::decode_header_value)
+    let role = AdminRole::SuperAdmin;
+    if !allowed_roles.contains(&role) {
+        return Err(CloudError::Forbidden(
+            "当前管理员角色无权执行此操作".to_string(),
+        ));
+    }
+
+    Ok(AuthedAdmin {
+        admin_id: "bootstrap".to_string(),
+        actor: "bootstrap:root-admin".to_string(),
+        role,
+        auth_method: "bootstrap_secret",
+    })
+}
+
+pub fn seed_sqlite_bootstrap_admin_from_env(db: &crate::db::CloudDb) -> Result<(), CloudError> {
+    let Ok(raw_email) = std::env::var("WPMMCC_BOOTSTRAP_ADMIN_EMAIL") else {
+        return Ok(());
+    };
+    let Ok(raw_pw) = std::env::var("WPMMCC_BOOTSTRAP_ADMIN_PASSWORD") else {
+        return Ok(());
+    };
+    if raw_email.trim().is_empty() || raw_pw.trim().is_empty() {
+        return Ok(());
+    }
+    let email = auth::normalize_email(&raw_email)?;
+    let pw_hash = auth::hash_password(&raw_pw)?;
+    let admin_id = format!("adm_usr_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now_str = Utc::now().to_rfc3339();
+    let conn = db.conn.lock().expect("db lock");
+    conn.execute(
+        "INSERT INTO admin_users (id, email, password_hash, role, totp_secret, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'super_admin', NULL, 'active', ?4, ?4)
+         ON CONFLICT (email) DO NOTHING",
+        params![admin_id, email, pw_hash, now_str],
+    )?;
+    Ok(())
+}
+
+pub async fn seed_bootstrap_admin_from_env(state: &CloudState) -> Result<(), CloudError> {
+    seed_sqlite_bootstrap_admin_from_env(&state.db)?;
+    let Some(ref pg) = state.pg_store else {
+        return Ok(());
+    };
+    let Ok(raw_email) = std::env::var("WPMMCC_BOOTSTRAP_ADMIN_EMAIL") else {
+        return Ok(());
+    };
+    let Ok(raw_pw) = std::env::var("WPMMCC_BOOTSTRAP_ADMIN_PASSWORD") else {
+        return Ok(());
+    };
+    if raw_email.trim().is_empty() || raw_pw.trim().is_empty() {
+        return Ok(());
+    }
+    let email = auth::normalize_email(&raw_email)?;
+    let pw_hash = auth::hash_password(&raw_pw)?;
+    let admin_id = format!("adm_usr_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now_str = Utc::now().to_rfc3339();
+    pg.seed_bootstrap_admin(&admin_id, &email, &pw_hash, &now_str)
+        .await?;
+    Ok(())
+}
+
+pub async fn admin_login(
+    State(state): State<CloudState>,
+    Json(req): Json<AdminLoginReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let email = auth::normalize_email(&req.email)?;
+    let raw_token = format!("adm_{}", Uuid::new_v4().simple());
+    let token_hash = sha256_hex(raw_token.as_bytes());
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let exp_str = (now + Duration::hours(12)).to_rfc3339();
+
+    let (admin_id, role, stored_hash, totp_secret, status) = if let Some(pg) = &state.pg_store {
+        let Some(row) = pg.get_admin_user_for_login(&email).await? else {
+            return Err(CloudError::Unauthorized("管理员邮箱或密码错误".to_string()));
+        };
+        row
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        conn.query_row(
+            "SELECT id, role, password_hash, totp_secret, status
+             FROM admin_users WHERE email = ?1",
+            params![email],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| CloudError::Unauthorized("管理员邮箱或密码错误".to_string()))?
+    };
+
+    if status != "active" {
+        return Err(CloudError::Unauthorized("管理员账号已被禁用".to_string()));
+    }
+    if !auth::verify_password(&req.password, &stored_hash) {
+        return Err(CloudError::Unauthorized("管理员邮箱或密码错误".to_string()));
+    }
+    if let Some(ref ts) = totp_secret
+        && !ts.trim().is_empty()
+    {
+        let code = req.totp_code.as_deref().map(str::trim).unwrap_or("");
+        let now_unix = now.timestamp().max(0) as u64;
+        if !verify_totp_code(ts, code, now_unix) {
+            return Err(CloudError::Unauthorized(
+                "管理员 TOTP 动态口令无效或已过期".to_string(),
+            ));
+        }
+    }
+
+    if let Some(pg) = &state.pg_store {
+        pg.create_admin_session(&token_hash, &admin_id, &email, &role, &now_str, &exp_str)
+            .await?;
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM admin_sessions WHERE expires_at <= ?1",
+            params![now_str],
+        )?;
+        tx.execute(
+            "INSERT INTO admin_sessions (token_hash, admin_user_id, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![token_hash, admin_id, now_str, exp_str],
+        )?;
+        insert_sqlite_audit_log(
+            &tx,
+            &email,
+            "admin.auth.login",
+            &admin_id,
+            &serde_json::json!({ "role": role }),
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "admin_id": admin_id,
+        "email": email,
+        "role": role,
+        "access_token": raw_token,
+        "expires_at": exp_str
+    })))
+}
+
+pub async fn admin_me(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = verify_admin_role(
+        &state,
+        &headers,
+        &[
+            AdminRole::SuperAdmin,
+            AdminRole::BillingAdmin,
+            AdminRole::TemplateReviewer,
+        ],
+    )
+    .await?;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "admin_id": authed.admin_id,
+        "email": authed.actor,
+        "role": authed.role.as_str(),
+        "auth_method": authed.auth_method
+    })))
+}
+
+pub async fn admin_logout(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = verify_admin_role(
+        &state,
+        &headers,
+        &[
+            AdminRole::SuperAdmin,
+            AdminRole::BillingAdmin,
+            AdminRole::TemplateReviewer,
+        ],
+    )
+    .await?;
+    let Some(bearer) = auth::extract_bearer_token(&headers) else {
+        return Err(CloudError::Unauthorized(
+            "注销管理员会话需要 Bearer Token".to_string(),
+        ));
+    };
+    if !bearer.starts_with("adm_") {
+        return Err(CloudError::Unauthorized(
+            "注销管理员会话需要 adm_ Bearer Token".to_string(),
+        ));
+    }
+    let token_hash = sha256_hex(bearer.as_bytes());
+    if let Some(pg) = &state.pg_store {
+        pg.revoke_admin_session(&token_hash, &authed.actor, &authed.admin_id)
+            .await?;
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM admin_sessions WHERE token_hash = ?1",
+            params![token_hash],
+        )?;
+        insert_sqlite_audit_log(
+            &tx,
+            &authed.actor,
+            "admin.auth.logout",
+            &authed.admin_id,
+            &serde_json::json!({}),
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "logged_out": true
+    })))
+}
+
+pub async fn list_admin_users(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, CloudError> {
+    let _authed = verify_admin_role(&state, &headers, &[AdminRole::SuperAdmin]).await?;
+    let admin_users = if let Some(pg) = &state.pg_store {
+        pg.list_admin_users().await?
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, email, role, status, totp_secret, created_at, updated_at
+             FROM admin_users
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let totp: Option<String> = r.get(4)?;
+            Ok(AdminAccountItem {
+                id: r.get(0)?,
+                email: r.get(1)?,
+                role: r.get(2)?,
+                status: r.get(3)?,
+                has_totp: totp.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                created_at: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "admin_users": admin_users
+    })))
+}
+
+pub async fn create_admin_user(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateAdminUserReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = verify_admin_role(&state, &headers, &[AdminRole::SuperAdmin]).await?;
+    let email = auth::normalize_email(&req.email)?;
+    if req.password.len() < 6 {
+        return Err(CloudError::BadRequest(
+            "管理员密码长度至少需要 6 个字符".to_string(),
+        ));
+    }
+    let role = AdminRole::parse(&req.role).ok_or_else(|| {
+        CloudError::BadRequest(
+            "管理员角色仅支持 super_admin / billing_admin / template_reviewer".to_string(),
+        )
+    })?;
+    let pw_hash = auth::hash_password(&req.password)?;
+    let totp = req
+        .totp_secret
+        .as_deref()
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "root-admin".to_string());
-    Ok(actor)
+        .map(str::to_string);
+    let admin_id = format!("adm_usr_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let now_str = Utc::now().to_rfc3339();
+
+    let item = if let Some(pg) = &state.pg_store {
+        pg.create_admin_user(
+            &admin_id,
+            &email,
+            &pw_hash,
+            role.as_str(),
+            totp.as_deref(),
+            &now_str,
+            &authed.actor,
+        )
+        .await?
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM admin_users WHERE email = ?1",
+                params![email],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if exists {
+            return Err(CloudError::Conflict("该管理员邮箱已存在".to_string()));
+        }
+        tx.execute(
+            "INSERT INTO admin_users (id, email, password_hash, role, totp_secret, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?6)",
+            params![admin_id, email, pw_hash, role.as_str(), totp, now_str],
+        )?;
+        insert_sqlite_audit_log(
+            &tx,
+            &authed.actor,
+            "admin_user.create",
+            &admin_id,
+            &serde_json::json!({ "email": email, "role": role.as_str() }),
+        )?;
+        tx.commit()?;
+        AdminAccountItem {
+            id: admin_id,
+            email,
+            role: role.as_str().to_string(),
+            status: "active".to_string(),
+            has_totp: totp.is_some(),
+            created_at: now_str.clone(),
+            updated_at: now_str,
+        }
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "admin_user": item
+    })))
+}
+
+pub async fn update_admin_user_status(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(target_id): AxumPath<String>,
+    Json(req): Json<UpdateAdminUserStatusReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = verify_admin_role(&state, &headers, &[AdminRole::SuperAdmin]).await?;
+    let target_id = target_id.trim();
+    let new_status = req.status.trim().to_ascii_lowercase();
+    if !matches!(new_status.as_str(), "active" | "disabled") {
+        return Err(CloudError::BadRequest(
+            "管理员状态仅支持 active 或 disabled".to_string(),
+        ));
+    }
+    if target_id == authed.admin_id && new_status == "disabled" {
+        return Err(CloudError::BadRequest(
+            "不能禁用当前登录的管理员账号".to_string(),
+        ));
+    }
+    let now_str = Utc::now().to_rfc3339();
+
+    if let Some(pg) = &state.pg_store {
+        pg.update_admin_user_status(target_id, &new_status, &now_str, &authed.actor)
+            .await?;
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE admin_users SET status = ?2, updated_at = ?3 WHERE id = ?1",
+            params![target_id, new_status, now_str],
+        )?;
+        if changed == 0 {
+            return Err(CloudError::NotFound("管理员账号不存在".to_string()));
+        }
+        if new_status == "disabled" {
+            tx.execute(
+                "DELETE FROM admin_sessions WHERE admin_user_id = ?1",
+                params![target_id],
+            )?;
+        }
+        insert_sqlite_audit_log(
+            &tx,
+            &authed.actor,
+            &format!("admin_user.status.{new_status}"),
+            target_id,
+            &serde_json::json!({ "status": new_status }),
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "admin_id": target_id,
+        "status": new_status
+    })))
 }
 
 /// Compute 6-digit RFC 6238 TOTP (`HMAC-SHA1`, 30-second step).
@@ -380,7 +903,16 @@ pub async fn overview(
     State(state): State<CloudState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, CloudError> {
-    let _actor = verify_admin_auth(&state, &headers)?;
+    let _authed = verify_admin_role(
+        &state,
+        &headers,
+        &[
+            AdminRole::SuperAdmin,
+            AdminRole::BillingAdmin,
+            AdminRole::TemplateReviewer,
+        ],
+    )
+    .await?;
     let ov = compute_overview_data(&state).await?;
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -409,7 +941,12 @@ pub async fn list_templates(
     headers: HeaderMap,
     Query(q): Query<AdminTemplatesQuery>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let _actor = verify_admin_auth(&state, &headers)?;
+    let _authed = verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+    )
+    .await?;
     let filter = q
         .status
         .as_deref()
@@ -491,7 +1028,13 @@ pub async fn review_template(
     AxumPath(tpl_id): AxumPath<String>,
     Json(req): Json<ReviewTemplateReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let actor = verify_admin_auth(&state, &headers)?;
+    let actor = verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+    )
+    .await?
+    .actor;
     let action = req.action.trim().to_ascii_lowercase();
     let reason = req.reason.unwrap_or_default().trim().to_string();
 
@@ -594,7 +1137,13 @@ pub async fn unsuspend_template(
     AxumPath(tpl_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<impl IntoResponse, CloudError> {
-    let actor = verify_admin_auth(&state, &headers)?;
+    let actor = verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+    )
+    .await?
+    .actor;
     let req: UnsuspendTemplateReq = if body.is_empty() {
         UnsuspendTemplateReq::default()
     } else {
@@ -643,7 +1192,12 @@ pub async fn list_users(
     State(state): State<CloudState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, CloudError> {
-    let _actor = verify_admin_auth(&state, &headers)?;
+    let _authed = verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::BillingAdmin],
+    )
+    .await?;
     let users = if let Some(pg) = &state.pg_store {
         pg.admin_list_users().await?
     } else {
@@ -700,7 +1254,9 @@ pub async fn update_user_status(
     AxumPath(user_id): AxumPath<String>,
     Json(req): Json<UpdateUserStatusReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let actor = verify_admin_auth(&state, &headers)?;
+    let actor = verify_admin_role(&state, &headers, &[AdminRole::SuperAdmin])
+        .await?
+        .actor;
     let new_status = req.status.trim().to_ascii_lowercase();
     if !matches!(new_status.as_str(), "active" | "banned") {
         return Err(CloudError::BadRequest(
@@ -745,7 +1301,13 @@ pub async fn grant_membership(
     AxumPath(user_id): AxumPath<String>,
     Json(req): Json<GrantMembershipReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let actor = verify_admin_auth(&state, &headers)?;
+    let actor = verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::BillingAdmin],
+    )
+    .await?
+    .actor;
     if req.days < 1 || req.days > 3650 {
         return Err(CloudError::BadRequest(
             "赠送会员天数须在 1 ~ 3650 天之间".to_string(),
@@ -795,7 +1357,12 @@ pub async fn list_orders(
     State(state): State<CloudState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, CloudError> {
-    let _actor = verify_admin_auth(&state, &headers)?;
+    let _authed = verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::BillingAdmin],
+    )
+    .await?;
     let orders = if let Some(pg) = &state.pg_store {
         pg.admin_list_orders().await?
     } else {
@@ -1278,7 +1845,13 @@ pub async fn refund_order(
     AxumPath(order_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Response, CloudError> {
-    let actor = verify_admin_auth(&state, &headers)?;
+    let actor = verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::BillingAdmin],
+    )
+    .await?
+    .actor;
     let req: AdminRefundReq = if body.is_empty() {
         AdminRefundReq::default()
     } else {
@@ -1660,7 +2233,7 @@ pub async fn list_audit_logs(
     headers: HeaderMap,
     Query(q): Query<AuditLogsQuery>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let _actor = verify_admin_auth(&state, &headers)?;
+    let _authed = verify_admin_role(&state, &headers, &[AdminRole::SuperAdmin]).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
 
     let audit_logs = if let Some(pg) = &state.pg_store {

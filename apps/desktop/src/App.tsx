@@ -51,8 +51,51 @@ function normalizeProjectPath(raw: string): string {
   return /^[A-Za-z]:\//.test(cleaned) ? cleaned.toLowerCase() : cleaned;
 }
 
+export function DiagnosticsExportSummary({
+  report,
+}: {
+  report: DiagnosticBundleReportDto;
+}) {
+  const { t } = useI18n();
+  const hasShellLogs = report.files_included.includes("profile-logs.txt");
+  return (
+    <div
+      data-testid="diag-export-summary"
+      className="space-y-1 rounded-lg border border-emerald-200 bg-white p-2 text-[10px] text-slate-700"
+    >
+      <div className="font-semibold text-emerald-900">{t("diagExportSummaryTitle")}</div>
+      <div className="break-all">
+        <span className="text-slate-500">{t("diagExportArchivePath")}: </span>
+        <code className="font-mono text-slate-800">{report.output_path}</code>
+      </div>
+      <div className="flex flex-wrap gap-x-2 gap-y-0.5">
+        <span>
+          {t("diagExportArchiveSize")}:{" "}
+          <strong className="font-mono">{report.archive_bytes} B</strong>
+        </span>
+        <span>
+          {t("diagExportFilesCount")}:{" "}
+          <strong className="font-mono">{report.files_included.length}</strong>
+        </span>
+        <span>
+          {t("diagExportRedactedCount")}:{" "}
+          <strong className="font-mono">{report.redacted_entries}</strong>
+        </span>
+      </div>
+      <div
+        data-testid="diag-shell-log-badge"
+        className={`inline-block rounded px-1.5 py-0.5 font-medium ${
+          hasShellLogs ? "bg-emerald-50 text-emerald-800" : "bg-slate-100 text-slate-600"
+        }`}
+      >
+        {hasShellLogs ? t("diagExportShellLogIncluded") : t("diagExportShellLogMissing")}
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
-  const { locale, toggleLocale, t } = useI18n();
+  const { toggleLocale, t } = useI18n();
   const [activeView, setActiveView] = useState<ViewId>("charter");
   const [projectDir, setProjectDir] = useState<string>("");
   const [profileInfo, setProfileInfo] = useState<ProfileRuntimeInfo | null>(null);
@@ -64,6 +107,7 @@ export default function App() {
   const [lastBusEvent, setLastBusEvent] = useState<string | null>(null);
   const [ownerError, setOwnerError] = useState<string | null>(null);
   const [diagMessage, setDiagMessage] = useState<string | null>(null);
+  const [diagReport, setDiagReport] = useState<DiagnosticBundleReportDto | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
   const [reindexing, setReindexing] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
@@ -155,7 +199,8 @@ export default function App() {
         },
       });
       if (res.ok) {
-        setDiagMessage(`DeepLink ${payload.email}`);
+        setDiagReport(null);
+        setDiagMessage(t("diagDeeplinkConnected", { email: payload.email }));
         setRefreshToken((n) => n + 1);
         setActiveView("collab");
       }
@@ -190,10 +235,12 @@ export default function App() {
       });
       await loadProjects();
       if (res.ok) {
+        setDiagReport(null);
         const suffix = activeProject ? `: ${activeProject.name}` : "";
         setDiagMessage(`${t("reindexProjectsDone")}${suffix}`);
       } else {
-        setDiagMessage(res.error?.message ?? "Reindex failed");
+        setDiagReport(null);
+        setDiagMessage(res.error?.message ?? t("diagReindexFailed"));
       }
     } finally {
       setReindexing(false);
@@ -226,10 +273,12 @@ export default function App() {
         setDeleteModalOpen(false);
         setPurgeFiles(false);
         await loadProjects();
+        setDiagReport(null);
         setDiagMessage(`${t("deleteProjectDone")}: ${targetName}`);
       } else {
-        const msg = res.error?.message ?? "Delete failed";
+        const msg = res.error?.message ?? t("diagDeleteFailed");
         setDeleteError(msg);
+        setDiagReport(null);
         setDiagMessage(msg);
       }
     } finally {
@@ -248,11 +297,17 @@ export default function App() {
       });
       if (res.ok && res.data) {
         const rep = res.data as DiagnosticBundleReportDto;
+        setDiagReport(rep);
         setDiagMessage(
-          `OK (${rep.files_included.length} files, ${rep.redacted_entries} redacted): ${rep.output_path}`
+          t("diagExportSummaryMsg", {
+            files: rep.files_included.length,
+            redacted: rep.redacted_entries,
+            path: rep.output_path,
+          })
         );
       } else {
-        setDiagMessage(res.error?.message ?? "Export failed");
+        setDiagReport(null);
+        setDiagMessage(res.error?.message ?? t("diagExportFailed"));
       }
     } finally {
       setExportingDiag(false);
@@ -288,7 +343,7 @@ export default function App() {
             className="flex items-center gap-1 rounded-md border border-slate-200 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100"
           >
             <Languages className="h-3 w-3" />
-            {locale === "zh" ? "EN" : "中文"}
+            {t("localeSwitchLabel")}
           </button>
         </div>
 
@@ -353,7 +408,7 @@ export default function App() {
         <div className="mt-3 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
           <div className="flex items-center justify-between font-medium text-slate-700">
             <span className="flex items-center gap-1.5">
-              <Activity className="h-3.5 w-3.5 text-emerald-600" /> Profile
+              <Activity className="h-3.5 w-3.5 text-emerald-600" /> {t("profileBoxLabel")}
             </span>
             <code className="rounded bg-white px-1.5 py-0.5 text-[11px]">
               {profileInfo?.profile_name ?? "..."}
@@ -380,6 +435,7 @@ export default function App() {
               {diagMessage}
             </div>
           )}
+          {diagReport && <DiagnosticsExportSummary report={diagReport} />}
         </div>
       </aside>
 

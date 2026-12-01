@@ -7,7 +7,7 @@ use axum::{
     response::IntoResponse,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use ring::signature::KeyPair;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ use crate::{
         MAX_MEMBERS_PER_SHARED_PROJECT, MAX_RELAY_BPS, MAX_SHARED_PROJECTS_PER_USER,
         count_user_shared_projects, is_user_active_paid_member,
     },
+    storage::sha256_hex,
 };
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +83,55 @@ pub struct SharedProjectMemberItem {
     pub public_key_b64: Option<String>,
     pub workspace_manifest_blake3: Option<String>,
     pub last_seen_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateInvitationReq {
+    pub email_or_id: String,
+    #[serde(default)]
+    pub expires_in_hours: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AcceptInvitationReq {
+    pub invite_token: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TransferOwnershipReq {
+    pub new_owner_user_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SharedProjectInvitationItem {
+    pub invitation_id: String,
+    pub shared_project_id: String,
+    pub project_name: String,
+    pub inviter_user_id: String,
+    pub invitee_user_id: String,
+    pub invitee_email: String,
+    pub status: String,
+    pub expires_at: String,
+    pub created_at: String,
+    pub responded_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatedInvitationResult {
+    pub invitation_id: String,
+    pub shared_project_id: String,
+    pub invitee_user_id: String,
+    pub invitee_email: String,
+    pub status: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcceptInvitationResult {
+    pub invitation_id: String,
+    pub shared_project_id: String,
+    pub member_user_id: String,
+    pub key_epoch: i64,
 }
 
 pub async fn create_shared_project(
@@ -240,6 +290,13 @@ pub async fn add_member(
              VALUES (?1, ?2, 'collaborator', '', '[]', NULL)",
             params![proj_id, target_uid],
         )?;
+        let now_str = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE shared_project_invitations
+             SET status = 'accepted', responded_at = ?3
+             WHERE shared_project_id = ?1 AND invitee_user_id = ?2 AND status = 'pending'",
+            params![proj_id, target_uid, now_str],
+        )?;
         tx.commit()?;
         target_uid
     };
@@ -365,6 +422,628 @@ pub async fn remove_member(
         "ok": true,
         "shared_project_id": proj_id,
         "removed_user_id": target_uid,
+        "key_rotation_required": true,
+        "key_epoch": key_epoch
+    })))
+}
+
+pub async fn create_invitation(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(proj_id): AxumPath<String>,
+    Json(req): Json<CreateInvitationReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+    let target = req.email_or_id.trim();
+    if target.is_empty() {
+        return Err(CloudError::BadRequest("email_or_id 不能为空".to_string()));
+    }
+    let hours = req.expires_in_hours.unwrap_or(72).clamp(1, 720);
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let exp_str = (now + Duration::hours(hours)).to_rfc3339();
+    let inv_id = format!("inv_{}", &Uuid::new_v4().simple().to_string()[..12]);
+    let raw_token = format!("spi_{}", Uuid::new_v4().simple());
+    let token_hash = sha256_hex(raw_token.as_bytes());
+
+    let res = if let Some(pg) = &state.pg_store {
+        pg.create_project_invitation(
+            &authed.user_id,
+            &proj_id,
+            target,
+            &inv_id,
+            &token_hash,
+            &now_str,
+            &exp_str,
+        )
+        .await?
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT owner_user_id FROM shared_projects WHERE id = ?1",
+                params![proj_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(owner_id) = owner else {
+            return Err(CloudError::NotFound("共享项目不存在".to_string()));
+        };
+        if owner_id != authed.user_id {
+            return Err(CloudError::Unauthorized("仅共享项目所有者可发送协作邀请".to_string()));
+        }
+
+        let target_row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT id, email, status FROM users WHERE email = ?1 OR id = ?2",
+                params![target.to_ascii_lowercase(), target],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((target_uid, target_email, target_status)) = target_row else {
+            return Err(CloudError::NotFound("被邀请用户未在官网注册".to_string()));
+        };
+        if target_status != "active" {
+            return Err(CloudError::BadRequest("被邀请用户状态不可用".to_string()));
+        }
+        if target_uid == owner_id {
+            return Err(CloudError::BadRequest("不能邀请项目所有者自己".to_string()));
+        }
+        if !is_user_active_paid_member(&tx, &target_uid)? {
+            return Err(CloudError::ForbiddenQuota(
+                "被邀请成员须为有效付费会员（$15/年）".to_string(),
+            ));
+        }
+
+        let already_member: bool = tx
+            .query_row(
+                "SELECT 1 FROM shared_project_members WHERE shared_project_id = ?1 AND user_id = ?2",
+                params![proj_id, target_uid],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if already_member {
+            return Err(CloudError::Conflict("该用户已经是共享项目成员".to_string()));
+        }
+
+        let cur_members: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM shared_project_members WHERE shared_project_id = ?1",
+            params![proj_id],
+            |r| r.get(0),
+        )?;
+        if cur_members >= MAX_MEMBERS_PER_SHARED_PROJECT {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "每个共享项目最多支持 {MAX_MEMBERS_PER_SHARED_PROJECT} 名成员"
+            )));
+        }
+
+        tx.execute(
+            "UPDATE shared_project_invitations
+             SET status = 'expired'
+             WHERE shared_project_id = ?1 AND status = 'pending' AND expires_at <= ?2",
+            params![proj_id, now_str],
+        )?;
+
+        let dup_pending: bool = tx
+            .query_row(
+                "SELECT 1 FROM shared_project_invitations
+                 WHERE shared_project_id = ?1 AND invitee_user_id = ?2 AND status = 'pending'",
+                params![proj_id, target_uid],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if dup_pending {
+            return Err(CloudError::Conflict("该用户已存在待处理的邀请".to_string()));
+        }
+
+        tx.execute(
+            "INSERT INTO shared_project_invitations
+             (id, shared_project_id, inviter_user_id, invitee_user_id, invitee_email, token_hash, status, expires_at, created_at, responded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, NULL)",
+            params![
+                inv_id,
+                proj_id,
+                authed.user_id,
+                target_uid,
+                target_email,
+                token_hash,
+                exp_str,
+                now_str
+            ],
+        )?;
+        tx.commit()?;
+
+        CreatedInvitationResult {
+            invitation_id: inv_id,
+            shared_project_id: proj_id.clone(),
+            invitee_user_id: target_uid,
+            invitee_email: target_email,
+            status: "pending".to_string(),
+            expires_at: exp_str,
+        }
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "invitation_id": res.invitation_id,
+        "shared_project_id": res.shared_project_id,
+        "invitee_user_id": res.invitee_user_id,
+        "invitee_email": res.invitee_email,
+        "invite_token": raw_token,
+        "status": res.status,
+        "expires_at": res.expires_at
+    })))
+}
+
+pub async fn list_project_invitations(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(proj_id): AxumPath<String>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+    let now_str = Utc::now().to_rfc3339();
+
+    let invitations = if let Some(pg) = &state.pg_store {
+        pg.list_project_invitations(&authed.user_id, &proj_id)
+            .await?
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT owner_user_id FROM shared_projects WHERE id = ?1",
+                params![proj_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(owner_id) = owner else {
+            return Err(CloudError::NotFound("共享项目不存在".to_string()));
+        };
+        if owner_id != authed.user_id {
+            return Err(CloudError::Unauthorized("仅共享项目所有者可查看项目邀请列表".to_string()));
+        }
+
+        tx.execute(
+            "UPDATE shared_project_invitations
+             SET status = 'expired'
+             WHERE shared_project_id = ?1 AND status = 'pending' AND expires_at <= ?2",
+            params![proj_id, now_str],
+        )?;
+
+        let out = {
+            let mut stmt = tx.prepare(
+                "SELECT i.id, i.shared_project_id, sp.name, i.inviter_user_id, i.invitee_user_id,
+                        i.invitee_email, i.status, i.expires_at, i.created_at, i.responded_at
+                 FROM shared_project_invitations i
+                 JOIN shared_projects sp ON sp.id = i.shared_project_id
+                 WHERE i.shared_project_id = ?1
+                 ORDER BY i.created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![proj_id], |r| {
+                Ok(SharedProjectInvitationItem {
+                    invitation_id: r.get(0)?,
+                    shared_project_id: r.get(1)?,
+                    project_name: r.get(2)?,
+                    inviter_user_id: r.get(3)?,
+                    invitee_user_id: r.get(4)?,
+                    invitee_email: r.get(5)?,
+                    status: r.get(6)?,
+                    expires_at: r.get(7)?,
+                    created_at: r.get(8)?,
+                    responded_at: r.get(9)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        out
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "shared_project_id": proj_id,
+        "invitations": invitations
+    })))
+}
+
+pub async fn list_my_invitations(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+    let now_str = Utc::now().to_rfc3339();
+
+    let invitations = if let Some(pg) = &state.pg_store {
+        pg.list_user_invitations(&authed.user_id).await?
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE shared_project_invitations
+             SET status = 'expired'
+             WHERE invitee_user_id = ?1 AND status = 'pending' AND expires_at <= ?2",
+            params![authed.user_id, now_str],
+        )?;
+        let out = {
+            let mut stmt = tx.prepare(
+                "SELECT i.id, i.shared_project_id, sp.name, i.inviter_user_id, i.invitee_user_id,
+                        i.invitee_email, i.status, i.expires_at, i.created_at, i.responded_at
+                 FROM shared_project_invitations i
+                 JOIN shared_projects sp ON sp.id = i.shared_project_id
+                 WHERE i.invitee_user_id = ?1
+                 ORDER BY i.created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![authed.user_id], |r| {
+                Ok(SharedProjectInvitationItem {
+                    invitation_id: r.get(0)?,
+                    shared_project_id: r.get(1)?,
+                    project_name: r.get(2)?,
+                    inviter_user_id: r.get(3)?,
+                    invitee_user_id: r.get(4)?,
+                    invitee_email: r.get(5)?,
+                    status: r.get(6)?,
+                    expires_at: r.get(7)?,
+                    created_at: r.get(8)?,
+                    responded_at: r.get(9)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        out
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "invitations": invitations
+    })))
+}
+
+pub async fn revoke_invitation(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath((proj_id, invitation_id)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+    let inv_id = invitation_id.trim();
+    if inv_id.is_empty() {
+        return Err(CloudError::BadRequest("invitation_id 不能为空".to_string()));
+    }
+    let now_str = Utc::now().to_rfc3339();
+
+    if let Some(pg) = &state.pg_store {
+        pg.revoke_project_invitation(&authed.user_id, &proj_id, inv_id)
+            .await?;
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT owner_user_id FROM shared_projects WHERE id = ?1",
+                params![proj_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(owner_id) = owner else {
+            return Err(CloudError::NotFound("共享项目不存在".to_string()));
+        };
+        if owner_id != authed.user_id {
+            return Err(CloudError::Unauthorized("仅共享项目所有者可撤回邀请".to_string()));
+        }
+
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT status, expires_at FROM shared_project_invitations
+                 WHERE id = ?1 AND shared_project_id = ?2",
+                params![inv_id, proj_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((status, expires_at)) = row else {
+            return Err(CloudError::NotFound("协作邀请不存在".to_string()));
+        };
+        if status == "pending" && expires_at <= now_str {
+            tx.execute(
+                "UPDATE shared_project_invitations SET status = 'expired' WHERE id = ?1",
+                params![inv_id],
+            )?;
+            tx.commit()?;
+            return Err(CloudError::Conflict("该邀请已过期，无法撤回".to_string()));
+        }
+        if status != "pending" {
+            return Err(CloudError::Conflict(format!(
+                "邀请当前状态为 `{status}`，仅待处理邀请可撤回"
+            )));
+        }
+        tx.execute(
+            "UPDATE shared_project_invitations
+             SET status = 'revoked', responded_at = ?2
+             WHERE id = ?1 AND status = 'pending'",
+            params![inv_id, now_str],
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "invitation_id": inv_id,
+        "shared_project_id": proj_id,
+        "status": "revoked"
+    })))
+}
+
+pub async fn accept_invitation(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<AcceptInvitationReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+    let token = req.invite_token.trim();
+    if token.is_empty() {
+        return Err(CloudError::BadRequest("invite_token 不能为空".to_string()));
+    }
+    let token_hash = sha256_hex(token.as_bytes());
+    let now_str = Utc::now().to_rfc3339();
+
+    let accepted = if let Some(pg) = &state.pg_store {
+        pg.accept_project_invitation(&authed.user_id, &token_hash)
+            .await?
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String, String, String)> = tx
+            .query_row(
+                "SELECT id, shared_project_id, invitee_user_id, status, expires_at
+                 FROM shared_project_invitations
+                 WHERE token_hash = ?1",
+                params![token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((inv_id, proj_id, invitee_uid, status, expires_at)) = row else {
+            return Err(CloudError::NotFound("协作邀请令牌无效".to_string()));
+        };
+        if invitee_uid != authed.user_id {
+            return Err(CloudError::Unauthorized("该协作邀请不属于当前登录账号".to_string()));
+        }
+        if status == "accepted" {
+            return Err(CloudError::Conflict("该协作邀请已被接受".to_string()));
+        }
+        if status == "revoked" {
+            return Err(CloudError::Conflict("该协作邀请已被项目所有者撤回".to_string()));
+        }
+        if status == "expired" || expires_at <= now_str {
+            if status == "pending" {
+                tx.execute(
+                    "UPDATE shared_project_invitations SET status = 'expired' WHERE id = ?1",
+                    params![inv_id],
+                )?;
+                tx.commit()?;
+            }
+            return Err(CloudError::BadRequest("协作邀请已过期".to_string()));
+        }
+        if !is_user_active_paid_member(&tx, &authed.user_id)? {
+            return Err(CloudError::ForbiddenQuota(
+                "接受协作邀请须为有效付费会员（$15/年）".to_string(),
+            ));
+        }
+
+        let already_member: bool = tx
+            .query_row(
+                "SELECT 1 FROM shared_project_members WHERE shared_project_id = ?1 AND user_id = ?2",
+                params![proj_id, authed.user_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if already_member {
+            return Err(CloudError::Conflict("您已经是该共享项目成员".to_string()));
+        }
+
+        let cur_members: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM shared_project_members WHERE shared_project_id = ?1",
+            params![proj_id],
+            |r| r.get(0),
+        )?;
+        if cur_members >= MAX_MEMBERS_PER_SHARED_PROJECT {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "每个共享项目最多支持 {MAX_MEMBERS_PER_SHARED_PROJECT} 名成员"
+            )));
+        }
+
+        let member_projects = count_user_shared_projects(&tx, &authed.user_id)?;
+        if member_projects >= MAX_SHARED_PROJECTS_PER_USER {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "已达每个账号最多 {MAX_SHARED_PROJECTS_PER_USER} 个共享项目上限"
+            )));
+        }
+
+        let updated = tx.execute(
+            "UPDATE shared_project_invitations
+             SET status = 'accepted', responded_at = ?2
+             WHERE id = ?1 AND status = 'pending'",
+            params![inv_id, now_str],
+        )?;
+        if updated != 1 {
+            return Err(CloudError::Conflict("协作邀请状态已变更，请刷新重试".to_string()));
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO shared_project_members
+             (shared_project_id, user_id, role, node_id, direct_addrs_json, last_seen_at)
+             VALUES (?1, ?2, 'collaborator', '', '[]', NULL)",
+            params![proj_id, authed.user_id],
+        )?;
+        let key_epoch: i64 = tx.query_row(
+            "SELECT key_epoch FROM shared_projects WHERE id = ?1",
+            params![proj_id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+
+        AcceptInvitationResult {
+            invitation_id: inv_id,
+            shared_project_id: proj_id,
+            member_user_id: authed.user_id,
+            key_epoch,
+        }
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "invitation_id": accepted.invitation_id,
+        "shared_project_id": accepted.shared_project_id,
+        "member_user_id": accepted.member_user_id,
+        "role": "collaborator",
+        "key_epoch": accepted.key_epoch
+    })))
+}
+
+pub async fn leave_shared_project(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(proj_id): AxumPath<String>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+
+    let key_epoch = if let Some(pg) = &state.pg_store {
+        pg.leave_shared_project(&authed.user_id, &proj_id).await?
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT owner_user_id FROM shared_projects WHERE id = ?1",
+                params![proj_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(owner_id) = owner else {
+            return Err(CloudError::NotFound("共享项目不存在".to_string()));
+        };
+        if owner_id == authed.user_id {
+            return Err(CloudError::BadRequest(
+                "项目所有者退出前须先转移所有权".to_string(),
+            ));
+        }
+        let changed = tx.execute(
+            "DELETE FROM shared_project_members
+             WHERE shared_project_id = ?1 AND user_id = ?2 AND role != 'owner'",
+            params![proj_id, authed.user_id],
+        )?;
+        if changed == 0 {
+            return Err(CloudError::Unauthorized("当前账号不属于该共享项目".to_string()));
+        }
+        tx.execute(
+            "UPDATE shared_projects SET key_epoch = key_epoch + 1 WHERE id = ?1",
+            params![proj_id],
+        )?;
+        let new_epoch: i64 = tx.query_row(
+            "SELECT key_epoch FROM shared_projects WHERE id = ?1",
+            params![proj_id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        new_epoch
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "shared_project_id": proj_id,
+        "left_user_id": authed.user_id,
+        "key_rotation_required": true,
+        "key_epoch": key_epoch
+    })))
+}
+
+pub async fn transfer_ownership(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(proj_id): AxumPath<String>,
+    Json(req): Json<TransferOwnershipReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+    let new_owner_uid = req.new_owner_user_id.trim();
+    if new_owner_uid.is_empty() {
+        return Err(CloudError::BadRequest(
+            "new_owner_user_id 不能为空".to_string(),
+        ));
+    }
+
+    let key_epoch = if let Some(pg) = &state.pg_store {
+        pg.transfer_project_ownership(&authed.user_id, &proj_id, new_owner_uid)
+            .await?
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT owner_user_id FROM shared_projects WHERE id = ?1",
+                params![proj_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(owner_id) = owner else {
+            return Err(CloudError::NotFound("共享项目不存在".to_string()));
+        };
+        if owner_id != authed.user_id {
+            return Err(CloudError::Unauthorized("仅共享项目所有者可转移所有权".to_string()));
+        }
+        if new_owner_uid == authed.user_id {
+            return Err(CloudError::BadRequest("不能将所有权转移给自己".to_string()));
+        }
+        let is_active_member: bool = tx
+            .query_row(
+                "SELECT 1
+                 FROM shared_project_members spm
+                 JOIN users u ON u.id = spm.user_id
+                 WHERE spm.shared_project_id = ?1
+                   AND spm.user_id = ?2
+                   AND u.status = 'active'",
+                params![proj_id, new_owner_uid],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !is_active_member {
+            return Err(CloudError::NotFound("目标成员不在该共享项目中".to_string()));
+        }
+        if !is_user_active_paid_member(&tx, new_owner_uid)? {
+            return Err(CloudError::ForbiddenQuota(
+                "新项目所有者须为有效付费会员（$15/年）".to_string(),
+            ));
+        }
+
+        tx.execute(
+            "UPDATE shared_projects SET owner_user_id = ?2, key_epoch = key_epoch + 1 WHERE id = ?1",
+            params![proj_id, new_owner_uid],
+        )?;
+        tx.execute(
+            "UPDATE shared_project_members SET role = 'collaborator'
+             WHERE shared_project_id = ?1 AND user_id = ?2",
+            params![proj_id, owner_id],
+        )?;
+        tx.execute(
+            "UPDATE shared_project_members SET role = 'owner'
+             WHERE shared_project_id = ?1 AND user_id = ?2",
+            params![proj_id, new_owner_uid],
+        )?;
+        let new_epoch: i64 = tx.query_row(
+            "SELECT key_epoch FROM shared_projects WHERE id = ?1",
+            params![proj_id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        new_epoch
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "shared_project_id": proj_id,
+        "previous_owner_user_id": authed.user_id,
+        "new_owner_user_id": new_owner_uid,
         "key_rotation_required": true,
         "key_epoch": key_epoch
     })))

@@ -749,6 +749,9 @@ mod tests {
             baseline_commit: None,
             changed_files: vec![],
             unattributed_dirty_count: 0,
+            attributed_files: vec![],
+            heuristic_mtime_files: vec![],
+            unattributed_dirty_files: vec![],
         };
         atomic_write_json(&proj_dir.join("board/TASK-101.json"), &card).unwrap();
 

@@ -37,6 +37,44 @@ export type AdvisoryWarning = {
 	message: string,
 };
 
+/**  Observed external-agent run / session activity record (`agent_runs`). */
+export type AgentRunRecord = AgentRunRecord_Serialize | AgentRunRecord_Deserialize;
+
+/**  Observed external-agent run / session activity record (`agent_runs`). */
+export type AgentRunRecord_Deserialize = {
+	run_id: string,
+	project_id: string,
+	card_id?: string | null,
+	issue_id?: string | null,
+	agent_id: string,
+	session_id?: string | null,
+	worktree_path?: string | null,
+	status: AgentRunStatus,
+	command_count: number,
+	started_at_ms: number | null,
+	ended_at_ms?: number | null,
+	updated_at_ms: number | null,
+};
+
+/**  Observed external-agent run / session activity record (`agent_runs`). */
+export type AgentRunRecord_Serialize = {
+	run_id: string,
+	project_id: string,
+	card_id: string | null,
+	issue_id: string | null,
+	agent_id: string,
+	session_id: string | null,
+	worktree_path: string | null,
+	status: AgentRunStatus,
+	command_count: number,
+	started_at_ms: number | null,
+	ended_at_ms: number | null,
+	updated_at_ms: number | null,
+};
+
+/**  Lifecycle status of an observed external-agent run (`agent_runs` table). */
+export type AgentRunStatus = "active" | "completed" | "abandoned" | "unknown";
+
 /**  Asset categories editable via `asset.upsert` (never includes `constitution.md` or `.env*`). */
 export type AssetType = "requirement" | "doc" | "knowledge" | "run_manifest";
 
@@ -242,6 +280,13 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	accept_conflicts?: string[],
 	accept_new_managed_paths?: string[],
 	wizard_answers?: { [key in string]: string },
+} } | { command: "template_upgrade_with_migrations"; params: {
+	template_path: string,
+	accept_conflicts?: string[],
+	accept_new_managed_paths?: string[],
+	accept_delete_paths?: string[],
+	accept_renames?: string[],
+	wizard_answers?: { [key in string]: string },
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
 	api_base_url: string,
 	email: string,
@@ -337,6 +382,9 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	agent_id?: string | null,
 } } | { command: "board_release_lease"; params: {
 	card_id: string,
+} } | { command: "agent_run_list"; params: {
+	limit?: number | null,
+	status?: AgentRunStatus | null,
 } };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
@@ -460,6 +508,13 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	accept_conflicts: string[],
 	accept_new_managed_paths: string[],
 	wizard_answers: { [key in string]: string },
+} } | { command: "template_upgrade_with_migrations"; params: {
+	template_path: string,
+	accept_conflicts: string[],
+	accept_new_managed_paths: string[],
+	accept_delete_paths: string[],
+	accept_renames: string[],
+	wizard_answers: { [key in string]: string },
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
 	api_base_url: string,
 	email: string,
@@ -555,6 +610,9 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	agent_id: string | null,
 } } | { command: "board_release_lease"; params: {
 	card_id: string,
+} } | { command: "agent_run_list"; params: {
+	limit: number | null,
+	status: AgentRunStatus | null,
 } };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */

@@ -1,0 +1,92 @@
+groups:
+  - name: wpmmcc_observability_rules
+    rules:
+      - alert: WpmmccCloudApiDown
+        expr: up{job="wpmmcc-cloud-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: cloud-api
+        annotations:
+          summary: "wpmmcc-cloud-api scrape target is down"
+          description: "Prometheus cannot scrape /metrics from wpmmcc-cloud-api (including PostgreSQL health) for over 1m."
+
+      - alert: WpmmccRelayServerDown
+        expr: up{job="wpmmcc-relay-server"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: relay-server
+        annotations:
+          summary: "wpmmcc-relay-server scrape target is down"
+          description: "Prometheus cannot scrape /metrics from wpmmcc-relay-server for over 1m."
+
+      - alert: WpmmccCloudApiHigh5xxRate
+        expr: rate(wpmmcc_cloud_http_requests_5xx_total[5m]) / clamp_min(rate(wpmmcc_cloud_http_requests_total[5m]), 1) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          service: cloud-api
+        annotations:
+          summary: "wpmmcc-cloud-api 5xx error rate exceeds 5%"
+          description: "Over 5% of cloud-api HTTP requests returned 5xx in the past 5m."
+
+      - alert: WpmmccCloudApiRateLimitSpike
+        expr: rate(wpmmcc_cloud_rate_limited_total[5m]) > 1
+        for: 5m
+        labels:
+          severity: warning
+          service: cloud-api
+        annotations:
+          summary: "Elevated HTTP 429 rate-limiting on cloud-api"
+          description: "wpmmcc_cloud_rate_limited_total is exceeding 1 req/s over 5m."
+
+      - alert: WpmmccRelayUsageOutboxBacklog
+        expr: wpmmcc_relay_pending_flush_reports > 50 or wpmmcc_relay_pending_flush_bytes > 104857600
+        for: 10m
+        labels:
+          severity: warning
+          service: relay-server
+        annotations:
+          summary: "Relay usage outbox flush backlog growing"
+          description: "Relay server has pending usage flush reports (>50) or bytes (>100 MiB) not settled to cloud-api for 10m."
+
+      - alert: WpmmccRelayTicketRejectionSpike
+        expr: rate(wpmmcc_relay_ticket_rejections_total[5m]) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          service: relay-server
+        annotations:
+          summary: "Elevated RelayTicket authentication rejections"
+          description: "Check WPMMCC_CLOUD_PUB_B64 rotation alignment and clock skew between cloud-api and relay-server."
+
+      - alert: WpmmccCloudTemplatesPendingReviewBacklog
+        expr: wpmmcc_cloud_templates_count{status="pending_review"} > 20
+        for: 30m
+        labels:
+          severity: warning
+          service: cloud-api
+        annotations:
+          summary: "Quarantined/pending-review templates backlog > 20"
+          description: "More than 20 templates are awaiting moderator review in pending_review."
+
+      - alert: WpmmccCloudEmailOutboxFailures
+        expr: wpmmcc_cloud_email_outbox_count{status="failed"} > 0 or increase(wpmmcc_cloud_email_failed_total[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: cloud-api
+        annotations:
+          summary: "Transactional email outbox permanent failures detected"
+          description: "One or more transactional emails transitioned to permanent failed status."
+
+      - alert: WpmmccCloudWechatCertExpiringSoon
+        expr: wpmmcc_cloud_wechat_platform_certs_expiring_soon > 0
+        for: 1h
+        labels:
+          severity: warning
+          service: cloud-api
+        annotations:
+          summary: "WeChat Pay platform certificate expiring within 7 days"
+          description: "Rotate WeChat Pay platform certificates in WPMMCC_WECHAT_PLATFORM_CERTS_JSON or admin cert endpoint."

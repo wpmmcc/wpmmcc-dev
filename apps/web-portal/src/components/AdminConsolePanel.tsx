@@ -26,18 +26,24 @@ import {
   apiRequest,
   buildAdminHeaders,
   describeAdminRefundOutcome,
+  encodeHeaderValue,
   extractRevenueByCurrency,
   formatBytes,
   formatMoney,
+  normalizeApiBase,
+  normalizeTemplateTags,
   TEMPLATE_CATEGORIES,
   TEMPLATE_PROFILES,
   type AdminAuditLogItem,
   type AdminCredentials,
   type AdminOrderItem,
+  type AdminOrderRefundResp,
   type AdminOverviewData,
   type AdminOverviewResponse,
   type AdminTemplateItem,
+  type AdminUnsuspendTemplateResp,
   type AdminUserItem,
+  type PublishTemplateResp,
   type TemplateReviewAction,
 } from "../api";
 
@@ -50,6 +56,103 @@ interface Props {
 const MAX_PACKAGE_BYTES = 25 * 1024 * 1024;
 
 type AdminTab = "overview" | "templates" | "users" | "orders" | "audit";
+type AdminAuthMode = "bootstrap" | "session";
+type AdminRole = "super_admin" | "billing_admin" | "template_reviewer";
+
+interface AdminMeResponse {
+  ok: boolean;
+  admin_id: string;
+  email: string;
+  role: AdminRole | string;
+  auth_method: "bootstrap" | "session" | string;
+}
+
+interface AdminLoginResponse {
+  ok: boolean;
+  admin_id: string;
+  email: string;
+  role: AdminRole | string;
+  access_token: string;
+  expires_at: number;
+}
+
+interface AdminRoleCapabilities {
+  canOverview: boolean;
+  canTemplates: boolean;
+  canUsersRead: boolean;
+  canUsersGrant: boolean;
+  canUsersBan: boolean;
+  canOrders: boolean;
+  canAuditLogs: boolean;
+}
+
+export function getAdminRoleCapabilities(
+  role: string | null | undefined
+): AdminRoleCapabilities {
+  const normalized = (role || "").trim().toLowerCase();
+  if (normalized === "super_admin") {
+    return {
+      canOverview: true,
+      canTemplates: true,
+      canUsersRead: true,
+      canUsersGrant: true,
+      canUsersBan: true,
+      canOrders: true,
+      canAuditLogs: true,
+    };
+  }
+  if (normalized === "billing_admin") {
+    return {
+      canOverview: true,
+      canTemplates: false,
+      canUsersRead: true,
+      canUsersGrant: true,
+      canUsersBan: false,
+      canOrders: true,
+      canAuditLogs: false,
+    };
+  }
+  if (normalized === "template_reviewer") {
+    return {
+      canOverview: true,
+      canTemplates: true,
+      canUsersRead: false,
+      canUsersGrant: false,
+      canUsersBan: false,
+      canOrders: false,
+      canAuditLogs: false,
+    };
+  }
+  return {
+    canOverview: false,
+    canTemplates: false,
+    canUsersRead: false,
+    canUsersGrant: false,
+    canUsersBan: false,
+    canOrders: false,
+    canAuditLogs: false,
+  };
+}
+
+function isTabPermitted(tab: AdminTab, caps: AdminRoleCapabilities): boolean {
+  switch (tab) {
+    case "overview":
+      return caps.canOverview;
+    case "templates":
+      return caps.canTemplates;
+    case "users":
+      return caps.canUsersRead;
+    case "orders":
+      return caps.canOrders;
+    case "audit":
+      return caps.canAuditLogs;
+  }
+}
+
+function isRbacForbiddenError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /\b403\b|FORBIDDEN|requires role|insufficient role|无权/i.test(msg);
+}
 
 interface ParsedScanReport {
   rawPretty: string;
@@ -133,9 +236,15 @@ export default function AdminConsolePanel({
   onNotify,
   onRefreshTemplates,
 }: Props) {
+  const [authMode, setAuthMode] = useState<AdminAuthMode>("bootstrap");
   const [secret, setSecret] = useState("");
   const [totp, setTotp] = useState("");
-  const [actor, setActor] = useState("ops-admin@wpmmcc.dev");
+  const [adminEmail, setAdminEmail] = useState("");
+  const [adminPassword, setAdminPassword] = useState("");
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [adminActor, setAdminActor] = useState<string | null>(null);
+  const [adminRole, setAdminRole] = useState<string | null>(null);
+  const [rbacError, setRbacError] = useState<string | null>(null);
   const [unlocked, setUnlocked] = useState(false);
   const [activeTab, setActiveTab] = useState<AdminTab>("overview");
   const [busy, setBusy] = useState(false);
@@ -174,17 +283,54 @@ export default function AdminConsolePanel({
   const [orderStatusFilter, setOrderStatusFilter] = useState("all");
   const [auditSearch, setAuditSearch] = useState("");
 
-  const currentCreds: AdminCredentials = { secret, totp, actor };
+  const currentCreds: AdminCredentials = { secret, totp };
+  const caps = getAdminRoleCapabilities(adminRole);
 
-  const adminGet = async <T,>(path: string, creds = currentCreds): Promise<T> => {
-    return apiRequest<T>(apiBase, path, null, { method: "GET" }, buildAdminHeaders(creds));
+  interface ResolvedAuthContext {
+    mode: AdminAuthMode;
+    creds: AdminCredentials;
+    token: string | null;
+  }
+
+  const activeAuthContext = (): ResolvedAuthContext => ({
+    mode: authMode,
+    creds: currentCreds,
+    token: sessionToken,
+  });
+
+  const adminGet = async <T,>(
+    path: string,
+    ctx: ResolvedAuthContext = activeAuthContext()
+  ): Promise<T> => {
+    if (ctx.mode === "session") {
+      if (!ctx.token) {
+        throw new Error("请先使用管理员账号登录获取会话令牌。");
+      }
+      return apiRequest<T>(apiBase, path, ctx.token, { method: "GET" });
+    }
+    return apiRequest<T>(
+      apiBase,
+      path,
+      null,
+      { method: "GET" },
+      buildAdminHeaders(ctx.creds)
+    );
   };
 
   const adminPost = async <T,>(
     path: string,
     payload: unknown,
-    creds = currentCreds
+    ctx: ResolvedAuthContext = activeAuthContext()
   ): Promise<T> => {
+    if (ctx.mode === "session") {
+      if (!ctx.token) {
+        throw new Error("请先使用管理员账号登录获取会话令牌。");
+      }
+      return apiRequest<T>(apiBase, path, ctx.token, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    }
     return apiRequest<T>(
       apiBase,
       path,
@@ -193,66 +339,165 @@ export default function AdminConsolePanel({
         method: "POST",
         body: JSON.stringify(payload),
       },
-      buildAdminHeaders(creds)
+      buildAdminHeaders(ctx.creds)
     );
   };
 
-  const loadAllAdminData = async (creds = currentCreds, silent = false) => {
-    if (!creds.secret.trim()) {
-      onNotify("请输入 X-Admin-Secret 管理员密钥。", "error");
+  const handleRbacActionError = (err: unknown, fallbackMsg: string) => {
+    const msg = err instanceof Error ? err.message : fallbackMsg;
+    if (isRbacForbiddenError(err)) {
+      const rbacMsg = `权限不足 (403 FORBIDDEN)：当前角色 ${adminRole ?? "unknown"} 无权执行该操作（${msg}）。`;
+      setRbacError(rbacMsg);
+      onNotify(rbacMsg, "error");
       return;
     }
+    onNotify(msg, "error");
+  };
+
+  const loadAllAdminData = async (
+    ctxOverride?: ResolvedAuthContext,
+    silent = false
+  ) => {
+    let ctx: ResolvedAuthContext = ctxOverride ?? activeAuthContext();
+    if (ctx.mode === "bootstrap") {
+      if (!ctx.creds.secret.trim()) {
+        onNotify("请输入 X-Admin-Secret 管理员密钥。", "error");
+        return;
+      }
+    } else if (!ctx.token) {
+      if (!adminEmail.trim() || !adminPassword) {
+        onNotify("请输入管理员邮箱与密码。", "error");
+        return;
+      }
+    }
+
     setBusy(true);
+    setRbacError(null);
     try {
+      if (ctx.mode === "session" && !ctx.token) {
+        const loginResp = await apiRequest<AdminLoginResponse>(
+          apiBase,
+          "/v1/admin/auth/login",
+          null,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              email: adminEmail.trim(),
+              password: adminPassword,
+              totp_code: totp.trim() || undefined,
+            }),
+          }
+        );
+        if (!loginResp.access_token) {
+          throw new Error("管理员登录未返回有效 access_token");
+        }
+        setSessionToken(loginResp.access_token);
+        setAdminPassword("");
+        ctx = { ...ctx, token: loginResp.access_token };
+      }
+
+      const meResp = await adminGet<AdminMeResponse>("/v1/admin/auth/me", ctx);
+      const roleCaps = getAdminRoleCapabilities(meResp.role);
+      setAdminActor(meResp.email);
+      setAdminRole(meResp.role);
+
+      if (!roleCaps.canOverview) {
+        throw new Error(`未识别的管理员角色权限：${meResp.role}`);
+      }
+
       const [ovResp, tplResp, usrResp, ordResp, logResp] = await Promise.all([
-        adminGet<AdminOverviewResponse>("/v1/admin/overview", creds),
-        adminGet<{ ok?: boolean; templates?: AdminTemplateItem[] }>(
-          "/v1/admin/templates",
-          creds
-        ),
-        adminGet<{ ok?: boolean; users?: AdminUserItem[] }>(
-          "/v1/admin/users",
-          creds
-        ),
-        adminGet<{ ok?: boolean; orders?: AdminOrderItem[] }>(
-          "/v1/admin/orders",
-          creds
-        ),
-        adminGet<{
-          ok?: boolean;
-          logs?: AdminAuditLogItem[];
-          audit_logs?: AdminAuditLogItem[];
-        }>("/v1/admin/audit-logs", creds),
+        adminGet<AdminOverviewResponse>("/v1/admin/overview", ctx),
+        roleCaps.canTemplates
+          ? adminGet<{ ok?: boolean; templates?: AdminTemplateItem[] }>(
+              "/v1/admin/templates",
+              ctx
+            )
+          : Promise.resolve(null),
+        roleCaps.canUsersRead
+          ? adminGet<{ ok?: boolean; users?: AdminUserItem[] }>(
+              "/v1/admin/users",
+              ctx
+            )
+          : Promise.resolve(null),
+        roleCaps.canOrders
+          ? adminGet<{ ok?: boolean; orders?: AdminOrderItem[] }>(
+              "/v1/admin/orders",
+              ctx
+            )
+          : Promise.resolve(null),
+        roleCaps.canAuditLogs
+          ? adminGet<{
+              ok?: boolean;
+              logs?: AdminAuditLogItem[];
+              audit_logs?: AdminAuditLogItem[];
+            }>("/v1/admin/audit-logs", ctx)
+          : Promise.resolve(null),
       ]);
 
       setOverview(ovResp.overview ?? ovResp.stats ?? ovResp);
-      setTemplates(Array.isArray(tplResp.templates) ? tplResp.templates : []);
-      setUsers(Array.isArray(usrResp.users) ? usrResp.users : []);
-      setOrders(Array.isArray(ordResp.orders) ? ordResp.orders : []);
-      const logsList = logResp.logs ?? logResp.audit_logs ?? [];
+      setTemplates(
+        tplResp && Array.isArray(tplResp.templates) ? tplResp.templates : []
+      );
+      setUsers(usrResp && Array.isArray(usrResp.users) ? usrResp.users : []);
+      setOrders(
+        ordResp && Array.isArray(ordResp.orders) ? ordResp.orders : []
+      );
+      const logsList = logResp ? logResp.logs ?? logResp.audit_logs ?? [] : [];
       setAuditLogs(Array.isArray(logsList) ? logsList : []);
+      if (!isTabPermitted(activeTab, roleCaps)) {
+        setActiveTab("overview");
+      }
       setUnlocked(true);
       if (!silent) {
-        onNotify("管理员后台鉴权通过，已同步全量运营与审计数据。", "success");
+        onNotify(
+          `管理员后台鉴权通过（${meResp.email} · ${meResp.role}），已按 RBAC 权限同步数据。`,
+          "success"
+        );
       }
     } catch (err) {
-      setUnlocked(false);
-      onNotify(err instanceof Error ? err.message : "管理员鉴权失败", "error");
+      if (unlocked && isRbacForbiddenError(err)) {
+        handleRbacActionError(err, "管理员权限不足 (403)");
+      } else {
+        setUnlocked(false);
+        setSessionToken(null);
+        setAdminActor(null);
+        setAdminRole(null);
+        onNotify(err instanceof Error ? err.message : "管理员鉴权失败", "error");
+      }
     } finally {
       setBusy(false);
     }
   };
 
-  const handleLockConsole = () => {
+  const handleLockConsole = async () => {
+    const tokenToRevoke = authMode === "session" ? sessionToken : null;
     setSecret("");
     setTotp("");
+    setAdminPassword("");
+    setSessionToken(null);
+    setAdminActor(null);
+    setAdminRole(null);
+    setRbacError(null);
     setUnlocked(false);
+    setActiveTab("overview");
     setOverview(null);
     setTemplates([]);
     setUsers([]);
     setOrders([]);
     setAuditLogs([]);
-    onNotify("已锁定管理员控制台并清除内存密钥。", "info");
+    if (tokenToRevoke) {
+      try {
+        await apiRequest<{ ok?: boolean }>(
+          apiBase,
+          "/v1/admin/auth/logout",
+          tokenToRevoke,
+          { method: "POST", body: JSON.stringify({}) }
+        );
+      } catch {
+        // Ignore logout network error after clearing client memory.
+      }
+    }
+    onNotify("已锁定管理员控制台并清除内存凭据。", "info");
   };
 
   const handleOfficialFileChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -274,8 +519,19 @@ export default function AdminConsolePanel({
   };
 
   const handleOfficialUpload = async () => {
-    if (!secret.trim()) {
+    if (authMode === "bootstrap" && !secret.trim()) {
       onNotify("请先输入 X-Admin-Secret 管理员密钥。", "error");
+      return;
+    }
+    if (authMode === "session" && !sessionToken) {
+      onNotify("请先通过管理员账号登录会话。", "error");
+      return;
+    }
+    if (!caps.canTemplates) {
+      handleRbacActionError(
+        new Error("403 FORBIDDEN"),
+        "当前角色无权发布官方模板"
+      );
       return;
     }
     if (!officialSlug.trim() || !officialName.trim() || !officialVersion.trim()) {
@@ -288,21 +544,77 @@ export default function AdminConsolePanel({
     }
     setBusyOfficialUpload(true);
     try {
-      const resp = await adminUploadOfficialTemplate(apiBase, currentCreds, {
-        slug: officialSlug.trim(),
-        name: officialName.trim(),
-        profile: officialProfile,
-        version: officialVersion.trim(),
-        description: officialDescription.trim() || undefined,
-        category: officialCategory,
-        tags: officialTags.trim() || undefined,
-        license: officialLicense.trim() || undefined,
-        upstream_url: officialUpstreamUrl.trim() || undefined,
-        data: officialFile,
-      });
+      let resp: PublishTemplateResp;
+      if (authMode === "session" && sessionToken) {
+        const bodyBuffer = await officialFile.arrayBuffer();
+        const headers: Record<string, string> = {
+          "Content-Type": "application/octet-stream",
+          "X-Template-Slug": encodeHeaderValue(officialSlug.trim()),
+          "X-Template-Name": encodeHeaderValue(officialName.trim()),
+          "X-Template-Profile": encodeHeaderValue(officialProfile),
+          "X-Template-Version": encodeHeaderValue(officialVersion.trim()),
+          "X-Template-Description": encodeHeaderValue(
+            officialDescription.trim()
+          ),
+          "X-Template-Category": encodeHeaderValue(officialCategory),
+          Authorization: `Bearer ${sessionToken}`,
+        };
+        const normalizedTags = normalizeTemplateTags(officialTags.trim());
+        if (normalizedTags) {
+          headers["X-Template-Tags"] = encodeHeaderValue(normalizedTags);
+        }
+        if (officialLicense.trim()) {
+          headers["X-Template-License"] = encodeHeaderValue(
+            officialLicense.trim()
+          );
+        }
+        if (officialUpstreamUrl.trim()) {
+          headers["X-Template-Upstream-Url"] = encodeHeaderValue(
+            officialUpstreamUrl.trim()
+          );
+        }
+        const rawResp = await fetch(
+          `${normalizeApiBase(apiBase)}/v1/admin/templates/upload`,
+          {
+            method: "POST",
+            headers,
+            body: bodyBuffer,
+          }
+        );
+        const text = await rawResp.text();
+        let data: Record<string, unknown> = {};
+        if (text) {
+          try {
+            data = JSON.parse(text) as Record<string, unknown>;
+          } catch {
+            throw new Error(`HTTP ${rawResp.status}: ${text.slice(0, 200)}`);
+          }
+        }
+        if (!rawResp.ok || data.ok === false) {
+          const msg =
+            typeof data.error === "string" && data.error.trim()
+              ? data.error
+              : `HTTP ${rawResp.status}`;
+          throw new Error(`${rawResp.status} ${msg}`);
+        }
+        resp = data as unknown as PublishTemplateResp;
+      } else {
+        resp = await adminUploadOfficialTemplate(apiBase, currentCreds, {
+          slug: officialSlug.trim(),
+          name: officialName.trim(),
+          profile: officialProfile,
+          version: officialVersion.trim(),
+          description: officialDescription.trim() || undefined,
+          category: officialCategory,
+          tags: officialTags.trim() || undefined,
+          license: officialLicense.trim() || undefined,
+          upstream_url: officialUpstreamUrl.trim() || undefined,
+          data: officialFile,
+        });
+      }
       setOfficialFile(null);
       setOfficialFileKey((k) => k + 1);
-      await loadAllAdminData(currentCreds, true);
+      await loadAllAdminData(activeAuthContext(), true);
       if (onRefreshTemplates) {
         await onRefreshTemplates();
       }
@@ -313,10 +625,7 @@ export default function AdminConsolePanel({
         "success"
       );
     } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : "发布官方系统模板失败",
-        "error"
-      );
+      handleRbacActionError(err, "发布官方系统模板失败");
     } finally {
       setBusyOfficialUpload(false);
     }
@@ -332,36 +641,43 @@ export default function AdminConsolePanel({
         reason: reviewReason.trim() || undefined,
       });
       setReviewReason("");
-      await loadAllAdminData(currentCreds, true);
+      await loadAllAdminData(activeAuthContext(), true);
       if (onRefreshTemplates) {
         await onRefreshTemplates();
       }
       onNotify(`模板 ${tplId} 已执行审核动作：${action}`, "success");
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "模板审核操作失败", "error");
+      handleRbacActionError(err, "模板审核操作失败");
     }
   };
 
   const handleTemplateUnsuspend = async (tplId: string) => {
     try {
-      await adminUnsuspendTemplate(
-        apiBase,
-        currentCreds,
-        tplId,
-        reviewReason.trim() || adminReason.trim() || undefined
-      );
+      const reason = reviewReason.trim() || adminReason.trim() || undefined;
+      if (authMode === "session") {
+        await adminPost<AdminUnsuspendTemplateResp>(
+          `/v1/admin/templates/${encodeURIComponent(tplId)}/unsuspend`,
+          { reason }
+        );
+      } else {
+        await adminUnsuspendTemplate(apiBase, currentCreds, tplId, reason);
+      }
       setReviewReason("");
-      await loadAllAdminData(currentCreds, true);
+      await loadAllAdminData(activeAuthContext(), true);
       if (onRefreshTemplates) {
         await onRefreshTemplates();
       }
       onNotify(`模板 ${tplId} 已解封恢复（active），模板列表与审计日志已更新。`, "success");
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "模板解封恢复失败", "error");
+      handleRbacActionError(err, "模板解封恢复失败");
     }
   };
 
   const handleUserStatus = async (userId: string, nextStatus: "active" | "banned") => {
+    if (!caps.canUsersBan) {
+      handleRbacActionError(new Error("403 FORBIDDEN"), "仅 super_admin 可封禁/解封用户");
+      return;
+    }
     try {
       await adminPost(`/v1/admin/users/${encodeURIComponent(userId)}/status`, {
         status: nextStatus,
@@ -370,7 +686,7 @@ export default function AdminConsolePanel({
       onNotify(`用户 ${userId} 状态已更新为 ${nextStatus}`, "success");
       await loadAllAdminData();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "更新用户状态失败", "error");
+      handleRbacActionError(err, "更新用户状态失败");
     }
   };
 
@@ -387,29 +703,101 @@ export default function AdminConsolePanel({
       onNotify(`已为用户 ${userId} 补偿 ${days} 天 Pro 会员权益。`, "success");
       await loadAllAdminData();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "补偿会员天数失败", "error");
+      handleRbacActionError(err, "补偿会员天数失败");
     }
   };
 
   const handleOrderRefund = async (orderId: string) => {
+    const reason = adminReason.trim() || "管理员执行原路退款与权益回收";
     try {
-      const resp = await adminRefundOrder(
-        apiBase,
-        currentCreds,
-        orderId,
-        adminReason.trim() || "管理员执行原路退款与权益回收"
-      );
+      let resp: AdminOrderRefundResp;
+      if (authMode === "session" && sessionToken) {
+        const rawResp = await fetch(
+          `${normalizeApiBase(apiBase)}/v1/admin/orders/${encodeURIComponent(
+            orderId.trim()
+          )}/refund`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${sessionToken}`,
+            },
+            body: JSON.stringify({ reason }),
+          }
+        );
+        const text = await rawResp.text();
+        let data: Record<string, unknown> = {};
+        if (text) {
+          try {
+            data = JSON.parse(text) as Record<string, unknown>;
+          } catch {
+            throw new Error(`HTTP ${rawResp.status}: ${text.slice(0, 200)}`);
+          }
+        }
+        const channelStatus =
+          typeof data.refund_channel_status === "string"
+            ? data.refund_channel_status
+            : null;
+        if ((!rawResp.ok || data.ok === false) && channelStatus === "failed") {
+          resp = {
+            ok: false,
+            order_id:
+              typeof data.order_id === "string" ? data.order_id : orderId.trim(),
+            refunded: Boolean(data.refunded),
+            status: typeof data.status === "string" ? data.status : undefined,
+            order_status:
+              typeof data.order_status === "string"
+                ? data.order_status
+                : undefined,
+            refund_request_id:
+              typeof data.refund_request_id === "string"
+                ? data.refund_request_id
+                : null,
+            refund_channel_status: "failed",
+            refund_provider_id:
+              typeof data.refund_provider_id === "string"
+                ? data.refund_provider_id
+                : null,
+            error:
+              typeof data.error === "string"
+                ? data.error
+                : `HTTP ${rawResp.status}`,
+            code: typeof data.code === "string" ? data.code : undefined,
+            http_status: rawResp.status,
+          };
+        } else if (!rawResp.ok || data.ok === false) {
+          const errMsg =
+            typeof data.error === "string" && data.error.trim()
+              ? data.error
+              : `HTTP ${rawResp.status}`;
+          throw new Error(`${rawResp.status} ${errMsg}`);
+        } else {
+          resp = {
+            ...(data as unknown as AdminOrderRefundResp),
+            ok: true,
+            order_id:
+              typeof data.order_id === "string" ? data.order_id : orderId.trim(),
+            http_status: rawResp.status,
+          };
+        }
+      } else {
+        resp = await adminRefundOrder(apiBase, currentCreds, orderId, reason);
+      }
       const notice = describeAdminRefundOutcome(resp);
       try {
-        await loadAllAdminData(currentCreds, true);
+        await loadAllAdminData(activeAuthContext(), true);
       } catch {
         // Preserve the refund outcome notification even if background refresh fails.
       }
       onNotify(notice.message, notice.tone);
     } catch (err) {
+      if (isRbacForbiddenError(err)) {
+        handleRbacActionError(err, "无权执行订单退款");
+        return;
+      }
       const detail = err instanceof Error ? err.message : "订单退款操作失败";
       try {
-        await loadAllAdminData(currentCreds, true);
+        await loadAllAdminData(activeAuthContext(), true);
       } catch {
         // Ignore refresh error when reporting upstream failure.
       }
@@ -496,13 +884,29 @@ export default function AdminConsolePanel({
             </div>
           </div>
           {unlocked && (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {adminActor && (
+                <span
+                  data-testid="admin-identity-badge"
+                  className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-slate-800 px-2.5 py-1 font-mono text-[11px] font-semibold text-slate-100"
+                >
+                  {adminActor}
+                </span>
+              )}
+              {adminRole && (
+                <span
+                  data-testid="admin-role-badge"
+                  className="inline-flex items-center gap-1 rounded-full border border-indigo-400/40 bg-indigo-500/20 px-2.5 py-1 font-mono text-[11px] font-semibold text-indigo-200"
+                >
+                  {adminRole}
+                </span>
+              )}
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
                 <Unlock className="h-3 w-3" /> 已验证解锁
               </span>
               <button
                 type="button"
-                onClick={handleLockConsole}
+                onClick={() => void handleLockConsole()}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-3 py-1.5 text-slate-200 hover:bg-slate-800"
               >
                 <Lock className="h-3.5 w-3.5" /> 锁定后台
@@ -511,84 +915,171 @@ export default function AdminConsolePanel({
           )}
         </div>
 
-        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-4">
-          <div className="relative">
-            <KeyRound className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
+        {/* Auth Mode Switcher (Session Login vs Bootstrap Secret) */}
+        {!unlocked && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              data-testid="admin-auth-mode-bootstrap"
+              onClick={() => setAuthMode("bootstrap")}
+              className={`rounded-lg px-3 py-1 text-[11px] font-semibold transition ${
+                authMode === "bootstrap"
+                  ? "bg-emerald-500 text-slate-950"
+                  : "border border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              Bootstrap 引导密钥（root-admin）
+            </button>
+            <button
+              type="button"
+              data-testid="admin-auth-mode-session"
+              onClick={() => setAuthMode("session")}
+              className={`rounded-lg px-3 py-1 text-[11px] font-semibold transition ${
+                authMode === "session"
+                  ? "bg-emerald-500 text-slate-950"
+                  : "border border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              管理员账号会话登录（RBAC 多角色）
+            </button>
+          </div>
+        )}
+
+        {authMode === "bootstrap" ? (
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+            <div className="relative">
+              <KeyRound className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
+              <input
+                type="password"
+                value={secret}
+                onChange={(e) => setSecret(e.target.value)}
+                placeholder="X-Admin-Secret（必填）"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pl-8 pr-3 font-mono text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+              />
+            </div>
+            <input
+              value={totp}
+              onChange={(e) => setTotp(e.target.value)}
+              placeholder="X-Admin-Totp（可选 6 位 MFA 验证码）"
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void loadAllAdminData()}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
+              {unlocked ? "同步最新后台数据" : "验证并进入管理后台"}
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-4">
+            <input
+              type="email"
+              value={adminEmail}
+              onChange={(e) => setAdminEmail(e.target.value)}
+              placeholder="管理员邮箱 (Admin Email)"
+              disabled={unlocked}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none disabled:opacity-60"
+            />
             <input
               type="password"
-              value={secret}
-              onChange={(e) => setSecret(e.target.value)}
-              placeholder="X-Admin-Secret（必填）"
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pl-8 pr-3 font-mono text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+              value={adminPassword}
+              onChange={(e) => setAdminPassword(e.target.value)}
+              placeholder={unlocked ? "会话已激活 (Bearer adm_...)" : "管理员密码 (Password)"}
+              disabled={unlocked}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none disabled:opacity-60"
             />
+            <input
+              value={totp}
+              onChange={(e) => setTotp(e.target.value)}
+              placeholder="TOTP 验证码（如账号已启用 MFA）"
+              disabled={unlocked}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none disabled:opacity-60"
+            />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void loadAllAdminData()}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
+              {unlocked ? "同步最新后台数据" : "登录并进入管理后台"}
+            </button>
           </div>
-          <input
-            value={totp}
-            onChange={(e) => setTotp(e.target.value)}
-            placeholder="X-Admin-Totp（可选 6 位 MFA 验证码）"
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
-          />
-          <input
-            value={actor}
-            onChange={(e) => setActor(e.target.value)}
-            placeholder="X-Admin-Actor（审计操作人标识）"
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
-          />
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void loadAllAdminData()}
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`} />
-            {unlocked ? "同步最新后台数据" : "验证并进入管理后台"}
-          </button>
-        </div>
+        )}
       </div>
+
+      {rbacError && (
+        <div
+          data-testid="admin-rbac-error"
+          className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-rose-800"
+        >
+          {rbacError}
+        </div>
+      )}
 
       {!unlocked ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-slate-600">
-          请在上方输入管理员密钥 X-Admin-Secret（以及服务端启用的可选 X-Admin-Totp 与审计操作人 X-Admin-Actor）后解锁后台控制台。密钥仅保存在当前内存，绝不写入本地磁盘。
+          {authMode === "bootstrap"
+            ? "请在上方输入管理员密钥 X-Admin-Secret（以及服务端启用的可选 X-Admin-Totp）后解锁后台控制台。操作人身份由服务端通过 /v1/admin/auth/me 派生校验，凭据仅保存在当前内存。"
+            : "请输入管理员账号邮箱与密码（以及可选 TOTP 验证码）登录管理会话（Bearer Token）。操作人身份与 RBAC 角色均由服务端派生，凭据仅保存在当前内存。"}
         </div>
       ) : (
         <>
-          {/* Admin Sub-Navigation */}
+          {/* Admin Sub-Navigation (RBAC Role-Gated) */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3 shadow-sm">
             <div className="flex flex-wrap gap-1.5">
               {(
                 [
-                  { id: "overview", label: "运营总览 KPI", icon: Activity },
+                  { id: "overview" as const, label: "运营总览 KPI", icon: Activity, allowed: caps.canOverview },
                   {
-                    id: "templates",
+                    id: "templates" as const,
                     label: `模板安全审核 (${templates.length})`,
                     icon: ShieldCheck,
+                    allowed: caps.canTemplates,
                   },
-                  { id: "users", label: `用户与会员管理 (${users.length})`, icon: Users },
-                  { id: "orders", label: `订单与退款 (${orders.length})`, icon: CreditCard },
                   {
-                    id: "audit",
+                    id: "users" as const,
+                    label: `用户与会员管理 (${users.length})`,
+                    icon: Users,
+                    allowed: caps.canUsersRead,
+                  },
+                  {
+                    id: "orders" as const,
+                    label: `订单与退款 (${orders.length})`,
+                    icon: CreditCard,
+                    allowed: caps.canOrders,
+                  },
+                  {
+                    id: "audit" as const,
                     label: `审计日志 (${auditLogs.length})`,
                     icon: ClipboardList,
+                    allowed: caps.canAuditLogs,
                   },
-                ] as const
-              ).map((tab) => {
-                const Icon = tab.icon;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setActiveTab(tab.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold transition ${
-                      activeTab === tab.id
-                        ? "bg-slate-900 text-white"
-                        : "text-slate-600 hover:bg-slate-100"
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    {tab.label}
-                  </button>
-                );
-              })}
+                ]
+              )
+                .filter((tab) => tab.allowed)
+                .map((tab) => {
+                  const Icon = tab.icon;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      data-testid={`admin-tab-${tab.id}`}
+                      onClick={() => setActiveTab(tab.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold transition ${
+                        activeTab === tab.id
+                          ? "bg-slate-900 text-white"
+                          : "text-slate-600 hover:bg-slate-100"
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      {tab.label}
+                    </button>
+                  );
+                })}
             </div>
             <div className="flex items-center gap-2">
               <span className="text-[11px] text-slate-500">统一审计原因：</span>
@@ -679,7 +1170,7 @@ export default function AdminConsolePanel({
           )}
 
           {/* 2. Official Template Publishing & Security Review Queue */}
-          {activeTab === "templates" && (
+          {activeTab === "templates" && caps.canTemplates && (
             <div className="space-y-4">
               {/* Official System Template Upload Form */}
               <div className="space-y-3 rounded-2xl border border-sky-200 bg-white p-5 shadow-sm">
@@ -980,7 +1471,7 @@ export default function AdminConsolePanel({
           )}
 
           {/* 3. Users Management */}
-          {activeTab === "users" && (
+          {activeTab === "users" && caps.canUsersRead && (
             <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-slate-900">
@@ -1081,23 +1572,24 @@ export default function AdminConsolePanel({
                               >
                                 赠送天数
                               </button>
-                              {isBanned ? (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleUserStatus(uid, "active")}
-                                  className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100"
-                                >
-                                  解除封禁
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleUserStatus(uid, "banned")}
-                                  className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
-                                >
-                                  封禁账号
-                                </button>
-                              )}
+                              {caps.canUsersBan &&
+                                (isBanned ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleUserStatus(uid, "active")}
+                                    className="rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100"
+                                  >
+                                    解除封禁
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleUserStatus(uid, "banned")}
+                                    className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100"
+                                  >
+                                    封禁账号
+                                  </button>
+                                ))}
                             </div>
                           </td>
                         </tr>
@@ -1110,7 +1602,7 @@ export default function AdminConsolePanel({
           )}
 
           {/* 4. Orders & Atomic Refund */}
-          {activeTab === "orders" && (
+          {activeTab === "orders" && caps.canOrders && (
             <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-slate-900">
@@ -1260,7 +1752,7 @@ export default function AdminConsolePanel({
           )}
 
           {/* 5. Audit Logs Viewer */}
-          {activeTab === "audit" && (
+          {activeTab === "audit" && caps.canAuditLogs && (
             <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-slate-900">

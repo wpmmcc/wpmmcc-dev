@@ -11,12 +11,18 @@ use uuid::Uuid;
 use crate::{
     CloudError,
     admin::{
-        AdminAuditLogItem, AdminOverview, AdminTemplateItem, AdminUserItem,
+        AdminAccountItem, AdminAuditLogItem, AdminOverview, AdminTemplateItem, AdminUserItem,
         BeginRefundAttemptOutcome, MarkRefundPendingOutcome,
     },
-    auth::{AuthedUser, MeQuotaData, SessionInfo},
+    auth::{
+        AuthedUser, EmailOutboxAdminItem, EmailOutboxRecord, EmailOutboxStatusCounts, MeQuotaData,
+        SessionInfo,
+    },
     billing::{OrderRecord, RelayUsageItem, UserRelayBalance, compute_chained_membership_expiry},
-    collab::{PeerEntry, ReservedRelayTicketGrant, SharedProjectMemberItem},
+    collab::{
+        AcceptInvitationResult, CreatedInvitationResult, PeerEntry, ReservedRelayTicketGrant,
+        SharedProjectInvitationItem, SharedProjectMemberItem,
+    },
     db::{
         DEFAULT_RELAY_RESERVATION_BYTES, MAX_ACTIVE_DEVICES_PER_USER,
         MAX_MEMBERS_PER_SHARED_PROJECT, MAX_PUBLISHED_TEMPLATES, MAX_SHARED_PROJECTS_PER_USER,
@@ -46,6 +52,8 @@ pub const PG_MIGRATION_0009: &str =
     include_str!("../migrations/0009_refund_attempt_id.sql");
 pub const PG_MIGRATION_0010: &str =
     include_str!("../migrations/0010_relay_quota_reservations.sql");
+pub const PG_MIGRATION_0011: &str =
+    include_str!("../migrations/0011_stage3_cloud_ops_extensions.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -58,6 +66,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0008", PG_MIGRATION_0008),
     ("0009", PG_MIGRATION_0009),
     ("0010", PG_MIGRATION_0010),
+    ("0011", PG_MIGRATION_0011),
 ];
 
 /// PostgreSQL transactional advisory lock SQL statements (ISS-17 / N-41).
@@ -77,7 +86,11 @@ pub const EXPECTED_TABLES: &[&str] = &[
     "sessions",
     "email_verifications",
     "password_resets",
+    "email_outbox",
     "admin_audit_logs",
+    "admin_users",
+    "admin_sessions",
+    "rate_limit_buckets",
     "memberships",
     "membership_grants",
     "quota_topup_batches",
@@ -92,6 +105,7 @@ pub const EXPECTED_TABLES: &[&str] = &[
     "template_invite_codes",
     "shared_projects",
     "shared_project_members",
+    "shared_project_invitations",
 ];
 
 #[derive(Clone)]
@@ -876,6 +890,20 @@ impl PgMirrorStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| map_pg_err("清理已注销用户重置记录失败", e))?;
+        sqlx::query("DELETE FROM email_outbox WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("清理已注销用户邮件队列失败", e))?;
+        sqlx::query(
+            "UPDATE shared_project_invitations
+             SET status = 'revoked', responded_at = NOW()
+             WHERE (inviter_user_id = $1 OR invitee_user_id = $1) AND status = 'pending'",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("撤销已注销用户待处理协作邀请失败", e))?;
 
         sqlx::query(
             "UPDATE users
@@ -3280,10 +3308,628 @@ impl PgMirrorStore {
         .await
         .map_err(|e| map_pg_err("添加共享项目成员失败", e))?;
 
+        sqlx::query(
+            "UPDATE shared_project_invitations
+             SET status = 'accepted', responded_at = NOW()
+             WHERE shared_project_id = $1 AND invitee_user_id = $2 AND status = 'pending'",
+        )
+        .bind(proj_id)
+        .bind(&target_uid)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("同步更新共享项目待处理邀请状态失败", e))?;
+
         tx.commit()
             .await
             .map_err(|e| map_pg_err("提交添加共享项目成员事务失败", e))?;
         Ok(target_uid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_project_invitation(
+        &self,
+        owner_user_id: &str,
+        proj_id: &str,
+        target: &str,
+        inv_id: &str,
+        token_hash: &str,
+        now_str: &str,
+        exp_str: &str,
+    ) -> Result<CreatedInvitationResult, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let proj_lock_key = format!("project_members:{proj_id}");
+        sqlx::query(PG_LOCK_PROJECT_MEMBERS_SQL)
+            .bind(proj_lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("获取共享项目成员锁失败", e))?;
+
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT owner_user_id FROM shared_projects WHERE id = $1")
+                .bind(proj_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("查询共享项目所有者失败", e))?;
+        let Some(owner_id) = owner else {
+            return Err(CloudError::NotFound("共享项目不存在".to_string()));
+        };
+        if owner_id != owner_user_id {
+            return Err(CloudError::Unauthorized("仅共享项目所有者可发送协作邀请".to_string()));
+        }
+
+        let target_row = sqlx::query(
+            "SELECT id, email, status FROM users WHERE email = $1 OR id = $2",
+        )
+        .bind(target.to_ascii_lowercase())
+        .bind(target)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查找被邀请用户失败", e))?;
+        let Some(tr) = target_row else {
+            return Err(CloudError::NotFound("被邀请用户未在官网注册".to_string()));
+        };
+        let target_uid = tr.try_get::<String, _>(0).map_err(map_row_err)?;
+        let target_email = tr.try_get::<String, _>(1).map_err(map_row_err)?;
+        let target_status = tr.try_get::<String, _>(2).map_err(map_row_err)?;
+
+        if target_status != "active" {
+            return Err(CloudError::BadRequest("被邀请用户状态不可用".to_string()));
+        }
+        if target_uid == owner_id {
+            return Err(CloudError::BadRequest("不能邀请项目所有者自己".to_string()));
+        }
+        if !Self::is_active_paid_member_tx(&mut tx, &target_uid).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "被邀请成员须为有效付费会员（$15/年）".to_string(),
+            ));
+        }
+
+        let already_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM shared_project_members WHERE shared_project_id = $1 AND user_id = $2)",
+        )
+        .bind(proj_id)
+        .bind(&target_uid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("检查成员是否已存在失败", e))?;
+        if already_member {
+            return Err(CloudError::Conflict("该用户已经是共享项目成员".to_string()));
+        }
+
+        let cur_members: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM shared_project_members WHERE shared_project_id = $1",
+        )
+        .bind(proj_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("统计共享项目成员数失败", e))?;
+        if cur_members >= MAX_MEMBERS_PER_SHARED_PROJECT {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "每个共享项目最多支持 {MAX_MEMBERS_PER_SHARED_PROJECT} 名成员"
+            )));
+        }
+
+        sqlx::query(
+            "UPDATE shared_project_invitations
+             SET status = 'expired'
+             WHERE shared_project_id = $1 AND status = 'pending' AND expires_at <= NOW()",
+        )
+        .bind(proj_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("过期历史协作邀请失败", e))?;
+
+        let dup_pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM shared_project_invitations
+                WHERE shared_project_id = $1 AND invitee_user_id = $2 AND status = 'pending'
+             )",
+        )
+        .bind(proj_id)
+        .bind(&target_uid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("检查重复待处理邀请失败", e))?;
+        if dup_pending {
+            return Err(CloudError::Conflict("该用户已存在待处理的邀请".to_string()));
+        }
+
+        sqlx::query(
+            "INSERT INTO shared_project_invitations
+             (id, shared_project_id, inviter_user_id, invitee_user_id, invitee_email, token_hash, status, expires_at, created_at, responded_at)
+             VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7::timestamptz, $8::timestamptz, NULL)",
+        )
+        .bind(inv_id)
+        .bind(proj_id)
+        .bind(owner_user_id)
+        .bind(&target_uid)
+        .bind(&target_email)
+        .bind(token_hash)
+        .bind(exp_str)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入协作邀请记录失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交创建协作邀请事务失败", e))?;
+
+        Ok(CreatedInvitationResult {
+            invitation_id: inv_id.to_string(),
+            shared_project_id: proj_id.to_string(),
+            invitee_user_id: target_uid,
+            invitee_email: target_email,
+            status: "pending".to_string(),
+            expires_at: exp_str.to_string(),
+        })
+    }
+
+    pub async fn list_project_invitations(
+        &self,
+        caller_user_id: &str,
+        proj_id: &str,
+    ) -> Result<Vec<SharedProjectInvitationItem>, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT owner_user_id FROM shared_projects WHERE id = $1")
+                .bind(proj_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("查询共享项目所有者失败", e))?;
+        let Some(owner_id) = owner else {
+            return Err(CloudError::NotFound("共享项目不存在".to_string()));
+        };
+        if owner_id != caller_user_id {
+            return Err(CloudError::Unauthorized("仅共享项目所有者可查看项目邀请列表".to_string()));
+        }
+
+        sqlx::query(
+            "UPDATE shared_project_invitations
+             SET status = 'expired'
+             WHERE shared_project_id = $1 AND status = 'pending' AND expires_at <= NOW()",
+        )
+        .bind(proj_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新过期邀请状态失败", e))?;
+
+        let rows = sqlx::query(
+            "SELECT i.id, i.shared_project_id, sp.name, i.inviter_user_id, i.invitee_user_id,
+                    i.invitee_email, i.status,
+                    to_char(i.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(i.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(i.responded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM shared_project_invitations i
+             JOIN shared_projects sp ON sp.id = i.shared_project_id
+             WHERE i.shared_project_id = $1
+             ORDER BY i.created_at DESC",
+        )
+        .bind(proj_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询项目邀请列表失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交项目邀请列表事务失败", e))?;
+        map_pg_invitation_rows(rows)
+    }
+
+    pub async fn list_user_invitations(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<SharedProjectInvitationItem>, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        sqlx::query(
+            "UPDATE shared_project_invitations
+             SET status = 'expired'
+             WHERE invitee_user_id = $1 AND status = 'pending' AND expires_at <= NOW()",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新用户过期邀请状态失败", e))?;
+
+        let rows = sqlx::query(
+            "SELECT i.id, i.shared_project_id, sp.name, i.inviter_user_id, i.invitee_user_id,
+                    i.invitee_email, i.status,
+                    to_char(i.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(i.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(i.responded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM shared_project_invitations i
+             JOIN shared_projects sp ON sp.id = i.shared_project_id
+             WHERE i.invitee_user_id = $1
+             ORDER BY i.created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询我的协作邀请失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交用户邀请列表事务失败", e))?;
+        map_pg_invitation_rows(rows)
+    }
+
+    pub async fn revoke_project_invitation(
+        &self,
+        owner_user_id: &str,
+        proj_id: &str,
+        inv_id: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let proj_lock_key = format!("project_members:{proj_id}");
+        sqlx::query(PG_LOCK_PROJECT_MEMBERS_SQL)
+            .bind(proj_lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("获取共享项目成员锁失败", e))?;
+
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT owner_user_id FROM shared_projects WHERE id = $1")
+                .bind(proj_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("查询共享项目所有者失败", e))?;
+        let Some(owner_id) = owner else {
+            return Err(CloudError::NotFound("共享项目不存在".to_string()));
+        };
+        if owner_id != owner_user_id {
+            return Err(CloudError::Unauthorized("仅共享项目所有者可撤回邀请".to_string()));
+        }
+
+        let row = sqlx::query(
+            "SELECT status, (expires_at <= NOW())
+             FROM shared_project_invitations
+             WHERE id = $1 AND shared_project_id = $2
+             FOR UPDATE",
+        )
+        .bind(inv_id)
+        .bind(proj_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询协作邀请状态失败", e))?;
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("协作邀请不存在".to_string()));
+        };
+        let status = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let is_expired = r.try_get::<bool, _>(1).map_err(map_row_err)?;
+
+        if status == "pending" && is_expired {
+            sqlx::query("UPDATE shared_project_invitations SET status = 'expired' WHERE id = $1")
+                .bind(inv_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("标记过期邀请失败", e))?;
+            tx.commit()
+                .await
+                .map_err(|e| map_pg_err("提交标记过期邀请事务失败", e))?;
+            return Err(CloudError::Conflict("该邀请已过期，无法撤回".to_string()));
+        }
+        if status != "pending" {
+            return Err(CloudError::Conflict(format!(
+                "邀请当前状态为 `{status}`，仅待处理邀请可撤回"
+            )));
+        }
+
+        sqlx::query(
+            "UPDATE shared_project_invitations
+             SET status = 'revoked', responded_at = NOW()
+             WHERE id = $1 AND status = 'pending'",
+        )
+        .bind(inv_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("撤回协作邀请失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交撤回协作邀请事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn accept_project_invitation(
+        &self,
+        user_id: &str,
+        token_hash: &str,
+    ) -> Result<AcceptInvitationResult, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let row = sqlx::query(
+            "SELECT id, shared_project_id, invitee_user_id, status, (expires_at <= NOW())
+             FROM shared_project_invitations
+             WHERE token_hash = $1
+             FOR UPDATE",
+        )
+        .bind(token_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查找协作邀请令牌失败", e))?;
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("协作邀请令牌无效".to_string()));
+        };
+        let inv_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let proj_id = r.try_get::<String, _>(1).map_err(map_row_err)?;
+        let invitee_uid = r.try_get::<String, _>(2).map_err(map_row_err)?;
+        let status = r.try_get::<String, _>(3).map_err(map_row_err)?;
+        let is_expired = r.try_get::<bool, _>(4).map_err(map_row_err)?;
+
+        if invitee_uid != user_id {
+            return Err(CloudError::Unauthorized("该协作邀请不属于当前登录账号".to_string()));
+        }
+        if status == "accepted" {
+            return Err(CloudError::Conflict("该协作邀请已被接受".to_string()));
+        }
+        if status == "revoked" {
+            return Err(CloudError::Conflict("该协作邀请已被项目所有者撤回".to_string()));
+        }
+        if status == "expired" || is_expired {
+            if status == "pending" {
+                sqlx::query(
+                    "UPDATE shared_project_invitations SET status = 'expired' WHERE id = $1",
+                )
+                .bind(&inv_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("更新过期邀请状态失败", e))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| map_pg_err("提交过期邀请状态事务失败", e))?;
+            }
+            return Err(CloudError::BadRequest("协作邀请已过期".to_string()));
+        }
+
+        // Preserve consistent advisory lock ordering: project_members (1002) -> user_projects (1001).
+        let proj_lock_key = format!("project_members:{proj_id}");
+        sqlx::query(PG_LOCK_PROJECT_MEMBERS_SQL)
+            .bind(proj_lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("获取共享项目成员锁失败", e))?;
+        let user_proj_lock_key = format!("user_projects:{user_id}");
+        sqlx::query(PG_LOCK_USER_PROJECTS_SQL)
+            .bind(user_proj_lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("获取用户项目配额锁失败", e))?;
+
+        if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "接受协作邀请须为有效付费会员（$15/年）".to_string(),
+            ));
+        }
+
+        let already_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM shared_project_members WHERE shared_project_id = $1 AND user_id = $2)",
+        )
+        .bind(&proj_id)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("校验成员资格失败", e))?;
+        if already_member {
+            return Err(CloudError::Conflict("您已经是该共享项目成员".to_string()));
+        }
+
+        let cur_members: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM shared_project_members WHERE shared_project_id = $1",
+        )
+        .bind(&proj_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("统计共享项目成员数失败", e))?;
+        if cur_members >= MAX_MEMBERS_PER_SHARED_PROJECT {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "每个共享项目最多支持 {MAX_MEMBERS_PER_SHARED_PROJECT} 名成员"
+            )));
+        }
+
+        let member_projects: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT shared_project_id)::BIGINT FROM shared_project_members WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("统计用户共享项目数失败", e))?;
+        if member_projects >= MAX_SHARED_PROJECTS_PER_USER {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "已达每个账号最多 {MAX_SHARED_PROJECTS_PER_USER} 个共享项目上限"
+            )));
+        }
+
+        let upd = sqlx::query(
+            "UPDATE shared_project_invitations
+             SET status = 'accepted', responded_at = NOW()
+             WHERE id = $1 AND status = 'pending'",
+        )
+        .bind(&inv_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新协作邀请为已接受失败", e))?;
+        if upd.rows_affected() != 1 {
+            return Err(CloudError::Conflict("协作邀请状态已变更，请刷新重试".to_string()));
+        }
+
+        sqlx::query(
+            "INSERT INTO shared_project_members (shared_project_id, user_id, role, node_id, direct_addrs_json, last_seen_at)
+             VALUES ($1, $2, 'collaborator', '', '[]', NULL)
+             ON CONFLICT (shared_project_id, user_id) DO NOTHING",
+        )
+        .bind(&proj_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("加入共享项目成员失败", e))?;
+
+        let key_epoch: i64 = sqlx::query_scalar(
+            "SELECT key_epoch::BIGINT FROM shared_projects WHERE id = $1",
+        )
+        .bind(&proj_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询共享项目密钥纪元失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交接受协作邀请事务失败", e))?;
+
+        Ok(AcceptInvitationResult {
+            invitation_id: inv_id,
+            shared_project_id: proj_id,
+            member_user_id: user_id.to_string(),
+            key_epoch,
+        })
+    }
+
+    pub async fn leave_shared_project(
+        &self,
+        caller_user_id: &str,
+        proj_id: &str,
+    ) -> Result<i64, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let proj_lock_key = format!("project_members:{proj_id}");
+        sqlx::query(PG_LOCK_PROJECT_MEMBERS_SQL)
+            .bind(proj_lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("获取共享项目成员锁失败", e))?;
+
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT owner_user_id FROM shared_projects WHERE id = $1 FOR UPDATE")
+                .bind(proj_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("查询共享项目所有者失败", e))?;
+        let Some(owner_id) = owner else {
+            return Err(CloudError::NotFound("共享项目不存在".to_string()));
+        };
+        if owner_id == caller_user_id {
+            return Err(CloudError::BadRequest(
+                "项目所有者退出前须先转移所有权".to_string(),
+            ));
+        }
+
+        let res = sqlx::query(
+            "DELETE FROM shared_project_members
+             WHERE shared_project_id = $1 AND user_id = $2 AND role != 'owner'",
+        )
+        .bind(proj_id)
+        .bind(caller_user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("退出共享项目失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::Unauthorized("当前账号不属于该共享项目".to_string()));
+        }
+
+        let new_epoch: i64 = sqlx::query_scalar(
+            "UPDATE shared_projects
+             SET key_epoch = key_epoch + 1
+             WHERE id = $1
+             RETURNING key_epoch::BIGINT",
+        )
+        .bind(proj_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("递增共享项目密钥轮换纪元失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交退出共享项目事务失败", e))?;
+        Ok(new_epoch)
+    }
+
+    pub async fn transfer_project_ownership(
+        &self,
+        caller_user_id: &str,
+        proj_id: &str,
+        new_owner_uid: &str,
+    ) -> Result<i64, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let proj_lock_key = format!("project_members:{proj_id}");
+        sqlx::query(PG_LOCK_PROJECT_MEMBERS_SQL)
+            .bind(proj_lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("获取共享项目成员锁失败", e))?;
+
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT owner_user_id FROM shared_projects WHERE id = $1 FOR UPDATE")
+                .bind(proj_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("查询共享项目所有者失败", e))?;
+        let Some(owner_id) = owner else {
+            return Err(CloudError::NotFound("共享项目不存在".to_string()));
+        };
+        if owner_id != caller_user_id {
+            return Err(CloudError::Unauthorized("仅共享项目所有者可转移所有权".to_string()));
+        }
+        if new_owner_uid == caller_user_id {
+            return Err(CloudError::BadRequest("不能将所有权转移给自己".to_string()));
+        }
+
+        let is_active_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM shared_project_members spm
+                JOIN users u ON u.id = spm.user_id
+                WHERE spm.shared_project_id = $1
+                  AND spm.user_id = $2
+                  AND u.status = 'active'
+            )",
+        )
+        .bind(proj_id)
+        .bind(new_owner_uid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("验证新所有者成员资格失败", e))?;
+        if !is_active_member {
+            return Err(CloudError::NotFound("目标成员不在该共享项目中".to_string()));
+        }
+        if !Self::is_active_paid_member_tx(&mut tx, new_owner_uid).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "新项目所有者须为有效付费会员（$15/年）".to_string(),
+            ));
+        }
+
+        let new_epoch: i64 = sqlx::query_scalar(
+            "UPDATE shared_projects
+             SET owner_user_id = $2, key_epoch = key_epoch + 1
+             WHERE id = $1
+             RETURNING key_epoch::BIGINT",
+        )
+        .bind(proj_id)
+        .bind(new_owner_uid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("转移共享项目所有权失败", e))?;
+
+        sqlx::query(
+            "UPDATE shared_project_members SET role = 'collaborator'
+             WHERE shared_project_id = $1 AND user_id = $2",
+        )
+        .bind(proj_id)
+        .bind(&owner_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新原所有者成员角色失败", e))?;
+
+        sqlx::query(
+            "UPDATE shared_project_members SET role = 'owner'
+             WHERE shared_project_id = $1 AND user_id = $2",
+        )
+        .bind(proj_id)
+        .bind(new_owner_uid)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新新所有者成员角色失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交转移所有权事务失败", e))?;
+        Ok(new_epoch)
     }
 
     pub async fn list_project_members(
@@ -4480,6 +5126,640 @@ impl PgMirrorStore {
         Ok(out)
     }
 
+    pub async fn admin_insert_audit_log(
+        &self,
+        actor: &str,
+        action: &str,
+        target_id: &str,
+        detail: &serde_json::Value,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::insert_audit_log_tx(&mut tx, actor, action, target_id, detail).await?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交管理员审计日志事务失败", e))?;
+        Ok(())
+    }
+
+    // =========================================================================
+    // Multi-Admin RBAC CRUD
+    // =========================================================================
+
+    pub async fn authenticate_admin_session(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(String, String, String, String)>, CloudError> {
+        let row = sqlx::query(
+            "SELECT u.id, u.email, u.role, u.status
+             FROM admin_sessions s
+             JOIN admin_users u ON u.id = s.admin_user_id
+             WHERE s.token_hash = $1 AND s.expires_at > NOW()",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("校验管理员会话失败", e))?;
+        match row {
+            Some(r) => Ok(Some((
+                r.try_get::<String, _>(0).map_err(map_row_err)?,
+                r.try_get::<String, _>(1).map_err(map_row_err)?,
+                r.try_get::<String, _>(2).map_err(map_row_err)?,
+                r.try_get::<String, _>(3).map_err(map_row_err)?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn seed_bootstrap_admin(
+        &self,
+        admin_id: &str,
+        email: &str,
+        pw_hash: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        sqlx::query(
+            "INSERT INTO admin_users (id, email, password_hash, role, totp_secret, status, created_at, updated_at)
+             VALUES ($1, $2, $3, 'super_admin', NULL, 'active', $4::timestamptz, $4::timestamptz)
+             ON CONFLICT (email) DO NOTHING",
+        )
+        .bind(admin_id)
+        .bind(email)
+        .bind(pw_hash)
+        .bind(now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("幂等写入初始超级管理员失败", e))?;
+        Ok(())
+    }
+
+    pub async fn get_admin_user_for_login(
+        &self,
+        email: &str,
+    ) -> Result<Option<(String, String, String, Option<String>, String)>, CloudError> {
+        let row = sqlx::query(
+            "SELECT id, role, password_hash, totp_secret, status
+             FROM admin_users WHERE email = $1",
+        )
+        .bind(email)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询管理员账号失败", e))?;
+        match row {
+            Some(r) => Ok(Some((
+                r.try_get::<String, _>(0).map_err(map_row_err)?,
+                r.try_get::<String, _>(1).map_err(map_row_err)?,
+                r.try_get::<String, _>(2).map_err(map_row_err)?,
+                r.try_get::<Option<String>, _>(3).map_err(map_row_err)?,
+                r.try_get::<String, _>(4).map_err(map_row_err)?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn create_admin_session(
+        &self,
+        token_hash: &str,
+        admin_user_id: &str,
+        email: &str,
+        role: &str,
+        now_str: &str,
+        exp_str: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        sqlx::query("DELETE FROM admin_sessions WHERE expires_at <= NOW()")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("清理过期管理员会话失败", e))?;
+        sqlx::query(
+            "INSERT INTO admin_sessions (token_hash, admin_user_id, created_at, expires_at)
+             VALUES ($1, $2, $3::timestamptz, $4::timestamptz)",
+        )
+        .bind(token_hash)
+        .bind(admin_user_id)
+        .bind(now_str)
+        .bind(exp_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("创建管理员会话失败", e))?;
+        Self::insert_audit_log_tx(
+            &mut tx,
+            email,
+            "admin.auth.login",
+            admin_user_id,
+            &serde_json::json!({ "role": role }),
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交管理员登录事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn revoke_admin_session(
+        &self,
+        token_hash: &str,
+        actor: &str,
+        admin_id: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        sqlx::query("DELETE FROM admin_sessions WHERE token_hash = $1")
+            .bind(token_hash)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("吊销管理员会话失败", e))?;
+        Self::insert_audit_log_tx(
+            &mut tx,
+            actor,
+            "admin.auth.logout",
+            admin_id,
+            &serde_json::json!({}),
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交管理员注销事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn list_admin_users(&self) -> Result<Vec<AdminAccountItem>, CloudError> {
+        let rows = sqlx::query(
+            "SELECT id, email, role, status, totp_secret,
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM admin_users
+             ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询管理员账号列表失败", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let totp = r.try_get::<Option<String>, _>(4).map_err(map_row_err)?;
+            out.push(AdminAccountItem {
+                id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+                email: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                role: r.try_get::<String, _>(2).map_err(map_row_err)?,
+                status: r.try_get::<String, _>(3).map_err(map_row_err)?,
+                has_totp: totp.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                created_at: r.try_get::<String, _>(5).map_err(map_row_err)?,
+                updated_at: r.try_get::<String, _>(6).map_err(map_row_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_admin_user(
+        &self,
+        admin_id: &str,
+        email: &str,
+        pw_hash: &str,
+        role: &str,
+        totp_secret: Option<&str>,
+        now_str: &str,
+        actor: &str,
+    ) -> Result<AdminAccountItem, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_users WHERE email = $1)")
+                .bind(email)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("检查管理员邮箱重复失败", e))?;
+        if exists {
+            return Err(CloudError::Conflict("该管理员邮箱已存在".to_string()));
+        }
+
+        sqlx::query(
+            "INSERT INTO admin_users (id, email, password_hash, role, totp_secret, status, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, 'active', $6::timestamptz, $6::timestamptz)",
+        )
+        .bind(admin_id)
+        .bind(email)
+        .bind(pw_hash)
+        .bind(role)
+        .bind(totp_secret)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_unique_or_internal("创建管理员账号失败", "该管理员邮箱已存在", e))?;
+
+        Self::insert_audit_log_tx(
+            &mut tx,
+            actor,
+            "admin_user.create",
+            admin_id,
+            &serde_json::json!({ "email": email, "role": role }),
+        )
+        .await?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交创建管理员账号事务失败", e))?;
+
+        Ok(AdminAccountItem {
+            id: admin_id.to_string(),
+            email: email.to_string(),
+            role: role.to_string(),
+            status: "active".to_string(),
+            has_totp: totp_secret.is_some(),
+            created_at: now_str.to_string(),
+            updated_at: now_str.to_string(),
+        })
+    }
+
+    pub async fn update_admin_user_status(
+        &self,
+        target_id: &str,
+        new_status: &str,
+        now_str: &str,
+        actor: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let res = sqlx::query(
+            "UPDATE admin_users SET status = $2, updated_at = $3::timestamptz WHERE id = $1",
+        )
+        .bind(target_id)
+        .bind(new_status)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新管理员状态失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::NotFound("管理员账号不存在".to_string()));
+        }
+        if new_status == "disabled" {
+            sqlx::query("DELETE FROM admin_sessions WHERE admin_user_id = $1")
+                .bind(target_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("清理已禁用管理员会话失败", e))?;
+        }
+        Self::insert_audit_log_tx(
+            &mut tx,
+            actor,
+            &format!("admin_user.status.{new_status}"),
+            target_id,
+            &serde_json::json!({ "status": new_status }),
+        )
+        .await?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交管理员状态更新事务失败", e))?;
+        Ok(())
+    }
+
+    // =========================================================================
+    // Shared Rate Limiting
+    // =========================================================================
+
+    pub async fn check_and_record_rate_limit(
+        &self,
+        key: &str,
+        limit_per_min: u32,
+        window_ms: i64,
+    ) -> Result<Result<(), u64>, CloudError> {
+        if limit_per_min == 0 {
+            return Ok(Ok(()));
+        }
+        let mut tx = self.begin_tx().await?;
+        let now_ms: i64 =
+            sqlx::query_scalar("SELECT (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("获取数据库时钟失败", e))?;
+
+        let window_ms = window_ms.max(1000);
+        if now_ms.rem_euclid(64) == 0 {
+            sqlx::query("DELETE FROM rate_limit_buckets WHERE updated_at_ms < $1")
+                .bind(now_ms - 2 * window_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("清理过期限流桶失败", e))?;
+        }
+
+        sqlx::query(
+            "INSERT INTO rate_limit_buckets
+             (bucket_key, window_start_ms, current_count, prev_count, updated_at_ms)
+             VALUES ($1, $2, 0, 0, $2)
+             ON CONFLICT (bucket_key) DO NOTHING",
+        )
+        .bind(key)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("初始化限流桶失败", e))?;
+
+        let row = sqlx::query(
+            "SELECT window_start_ms, current_count, prev_count
+             FROM rate_limit_buckets
+             WHERE bucket_key = $1
+             FOR UPDATE",
+        )
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("锁定限流桶失败", e))?;
+
+        let ws = row.try_get::<i64, _>(0).map_err(map_row_err)?;
+        let c = row.try_get::<i32, _>(1).map_err(map_row_err)? as i64;
+        let p = row.try_get::<i32, _>(2).map_err(map_row_err)? as i64;
+
+        let elapsed = now_ms - ws;
+        let (win_start, cur, prev) = if elapsed >= 2 * window_ms {
+            (now_ms, 0_i64, 0_i64)
+        } else if elapsed >= window_ms {
+            (ws + window_ms, 0_i64, c.max(0))
+        } else {
+            (ws, c.max(0), p.max(0))
+        };
+
+        let elapsed_ms = (now_ms - win_start).clamp(0, window_ms);
+        let prev_weight = (window_ms - elapsed_ms) as f64 / window_ms as f64;
+        let effective = cur + (prev as f64 * prev_weight).floor() as i64;
+
+        if effective >= limit_per_min as i64 {
+            let retry_after =
+                (((win_start + window_ms - now_ms) + 999) / 1000).clamp(1, 60) as u64;
+            tx.commit()
+                .await
+                .map_err(|e| map_pg_err("提交限流拒绝事务失败", e))?;
+            return Ok(Err(retry_after));
+        }
+
+        sqlx::query(
+            "UPDATE rate_limit_buckets
+             SET window_start_ms = $2,
+                 current_count = $3,
+                 prev_count = $4,
+                 updated_at_ms = $5
+             WHERE bucket_key = $1",
+        )
+        .bind(key)
+        .bind(win_start)
+        .bind((cur + 1) as i32)
+        .bind(prev as i32)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("更新限流桶计数失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交限流计数事务失败", e))?;
+        Ok(Ok(()))
+    }
+
+    // =========================================================================
+    // Transactional Email Outbox
+    // =========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_email_outbox(
+        &self,
+        id: &str,
+        idempotency_key: &str,
+        user_id: Option<&str>,
+        to_email: &str,
+        from_email: &str,
+        subject: &str,
+        html_body: &str,
+        category: &str,
+        max_attempts: i32,
+        now_str: &str,
+    ) -> Result<bool, CloudError> {
+        let res = sqlx::query(
+            "INSERT INTO email_outbox
+             (id, idempotency_key, user_id, to_email, from_email, subject, html_body, category,
+              status, attempt_count, max_attempts, next_attempt_at, last_error, provider_message_id, sent_at, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', 0, $9, $10::timestamptz, '', NULL, NULL, $10::timestamptz, $10::timestamptz)
+             ON CONFLICT (idempotency_key) DO NOTHING",
+        )
+        .bind(id)
+        .bind(idempotency_key)
+        .bind(user_id)
+        .bind(to_email)
+        .bind(from_email)
+        .bind(subject)
+        .bind(html_body)
+        .bind(category)
+        .bind(max_attempts)
+        .bind(now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("入队事务邮件失败", e))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_email_outbox_attempt(
+        &self,
+        id: &str,
+        status: &str,
+        attempt_count: i32,
+        next_attempt_at: &str,
+        last_error: &str,
+        provider_message_id: Option<&str>,
+        sent_at: Option<&str>,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        sqlx::query(
+            "UPDATE email_outbox
+             SET status = $2,
+                 attempt_count = $3,
+                 next_attempt_at = $4::timestamptz,
+                 last_error = $5,
+                 provider_message_id = COALESCE($6, provider_message_id),
+                 sent_at = COALESCE($7::timestamptz, sent_at),
+                 updated_at = $8::timestamptz
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(attempt_count)
+        .bind(next_attempt_at)
+        .bind(last_error)
+        .bind(provider_message_id)
+        .bind(sent_at)
+        .bind(now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("更新事务邮件投递结果失败", e))?;
+        Ok(())
+    }
+
+    pub async fn claim_due_email_outbox(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<EmailOutboxRecord>, CloudError> {
+        let rows = sqlx::query(
+            "WITH due AS (
+                 SELECT id
+                 FROM email_outbox
+                 WHERE status = 'pending' AND next_attempt_at <= NOW()
+                 ORDER BY next_attempt_at ASC, created_at ASC
+                 LIMIT $1
+                 FOR UPDATE SKIP LOCKED
+             )
+             UPDATE email_outbox e
+             SET next_attempt_at = NOW() + INTERVAL '60 seconds',
+                 updated_at = NOW()
+             FROM due
+             WHERE e.id = due.id
+             RETURNING e.id, e.idempotency_key, e.user_id, e.to_email, e.from_email,
+                       e.subject, e.html_body, e.category, e.attempt_count, e.max_attempts",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("认领待投递事务邮件失败", e))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(EmailOutboxRecord {
+                id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+                idempotency_key: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                user_id: r.try_get::<Option<String>, _>(2).map_err(map_row_err)?,
+                to_email: r.try_get::<String, _>(3).map_err(map_row_err)?,
+                from_email: r.try_get::<String, _>(4).map_err(map_row_err)?,
+                subject: r.try_get::<String, _>(5).map_err(map_row_err)?,
+                html_body: r.try_get::<String, _>(6).map_err(map_row_err)?,
+                category: r.try_get::<String, _>(7).map_err(map_row_err)?,
+                attempt_count: r.try_get::<i32, _>(8).map_err(map_row_err)?,
+                max_attempts: r.try_get::<i32, _>(9).map_err(map_row_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn email_outbox_status_counts(&self) -> Result<EmailOutboxStatusCounts, CloudError> {
+        let rows = sqlx::query("SELECT status, COUNT(*)::BIGINT FROM email_outbox GROUP BY status")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("统计邮件队列状态失败", e))?;
+        let mut counts = EmailOutboxStatusCounts::default();
+        for r in rows {
+            let st = r.try_get::<String, _>(0).map_err(map_row_err)?;
+            let cnt = r.try_get::<i64, _>(1).map_err(map_row_err)?;
+            match st.as_str() {
+                "pending" => counts.pending = cnt,
+                "sent" => counts.sent = cnt,
+                "failed" => counts.failed = cnt,
+                _ => {}
+            }
+        }
+        Ok(counts)
+    }
+
+    pub async fn admin_list_email_outbox(
+        &self,
+        status_filter: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<EmailOutboxAdminItem>, CloudError> {
+        let rows = if let Some(st) = status_filter {
+            sqlx::query(
+                "SELECT id, idempotency_key, user_id, to_email, from_email, subject, category,
+                        status, attempt_count, max_attempts,
+                        to_char(next_attempt_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                        last_error, provider_message_id,
+                        to_char(sent_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                        to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+                 FROM email_outbox
+                 WHERE status = $1
+                 ORDER BY created_at DESC
+                 LIMIT $2",
+            )
+            .bind(st)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("按状态查询邮件队列失败", e))?
+        } else {
+            sqlx::query(
+                "SELECT id, idempotency_key, user_id, to_email, from_email, subject, category,
+                        status, attempt_count, max_attempts,
+                        to_char(next_attempt_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                        last_error, provider_message_id,
+                        to_char(sent_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                        to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+                 FROM email_outbox
+                 ORDER BY created_at DESC
+                 LIMIT $1",
+            )
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("查询邮件队列失败", e))?
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(EmailOutboxAdminItem {
+                id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+                idempotency_key: r.try_get::<String, _>(1).map_err(map_row_err)?,
+                user_id: r.try_get::<Option<String>, _>(2).map_err(map_row_err)?,
+                to_email: r.try_get::<String, _>(3).map_err(map_row_err)?,
+                from_email: r.try_get::<String, _>(4).map_err(map_row_err)?,
+                subject: r.try_get::<String, _>(5).map_err(map_row_err)?,
+                category: r.try_get::<String, _>(6).map_err(map_row_err)?,
+                status: r.try_get::<String, _>(7).map_err(map_row_err)?,
+                attempt_count: r.try_get::<i32, _>(8).map_err(map_row_err)?,
+                max_attempts: r.try_get::<i32, _>(9).map_err(map_row_err)?,
+                next_attempt_at: r.try_get::<String, _>(10).map_err(map_row_err)?,
+                last_error: r.try_get::<String, _>(11).map_err(map_row_err)?,
+                provider_message_id: r.try_get::<Option<String>, _>(12).map_err(map_row_err)?,
+                sent_at: r.try_get::<Option<String>, _>(13).map_err(map_row_err)?,
+                created_at: r.try_get::<String, _>(14).map_err(map_row_err)?,
+                updated_at: r.try_get::<String, _>(15).map_err(map_row_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    // =========================================================================
+    // Storage Orphan Cleanup Helper
+    // =========================================================================
+
+    pub async fn list_referenced_template_file_paths(
+        &self,
+    ) -> Result<Vec<(String, String, String)>, CloudError> {
+        let mut out = Vec::new();
+        let rows1 = sqlx::query(
+            "SELECT id, latest_version, file_path FROM templates WHERE status != 'deleted'",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询模板引用路径失败", e))?;
+        for r in rows1 {
+            out.push((
+                r.try_get::<String, _>(0).map_err(map_row_err)?,
+                r.try_get::<String, _>(1).map_err(map_row_err)?,
+                r.try_get::<String, _>(2).map_err(map_row_err)?,
+            ));
+        }
+
+        let rows2 = sqlx::query(
+            "SELECT tv.template_id, tv.version, tv.file_path
+             FROM template_versions tv
+             JOIN templates t ON t.id = tv.template_id
+             WHERE t.status != 'deleted'",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询模板版本引用路径失败", e))?;
+        for r in rows2 {
+            out.push((
+                r.try_get::<String, _>(0).map_err(map_row_err)?,
+                r.try_get::<String, _>(1).map_err(map_row_err)?,
+                r.try_get::<String, _>(2).map_err(map_row_err)?,
+            ));
+        }
+        Ok(out)
+    }
+
     async fn insert_audit_log_tx(
         tx: &mut Transaction<'_, Postgres>,
         actor: &str,
@@ -4510,6 +5790,27 @@ impl PgMirrorStore {
             .await
             .map_err(|e| map_pg_err("开启 PostgreSQL 事务失败", e))
     }
+}
+
+fn map_pg_invitation_rows(
+    rows: Vec<sqlx::postgres::PgRow>,
+) -> Result<Vec<SharedProjectInvitationItem>, CloudError> {
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(SharedProjectInvitationItem {
+            invitation_id: r.try_get::<String, _>(0).map_err(map_row_err)?,
+            shared_project_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
+            project_name: r.try_get::<String, _>(2).map_err(map_row_err)?,
+            inviter_user_id: r.try_get::<String, _>(3).map_err(map_row_err)?,
+            invitee_user_id: r.try_get::<String, _>(4).map_err(map_row_err)?,
+            invitee_email: r.try_get::<String, _>(5).map_err(map_row_err)?,
+            status: r.try_get::<String, _>(6).map_err(map_row_err)?,
+            expires_at: r.try_get::<String, _>(7).map_err(map_row_err)?,
+            created_at: r.try_get::<String, _>(8).map_err(map_row_err)?,
+            responded_at: r.try_get::<Option<String>, _>(9).map_err(map_row_err)?,
+        });
+    }
+    Ok(out)
 }
 
 fn map_pg_admin_template_row(
@@ -4598,11 +5899,11 @@ pub fn parse_pg_migration_statements(sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Offline parity validation checking that migrations `0001` through `0010`
+/// Offline parity validation checking that migrations `0001` through `0011`
 /// define all core tables/columns and avoid SQLite-only `PRAGMA` statements.
 pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
     let combined = format!(
-        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}\n{PG_MIGRATION_0007}\n{PG_MIGRATION_0008}\n{PG_MIGRATION_0009}\n{PG_MIGRATION_0010}"
+        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}\n{PG_MIGRATION_0007}\n{PG_MIGRATION_0008}\n{PG_MIGRATION_0009}\n{PG_MIGRATION_0010}\n{PG_MIGRATION_0011}"
     );
     let upper = combined.to_ascii_uppercase();
     if upper.contains("PRAGMA ") {
@@ -4733,6 +6034,22 @@ pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
         }
     }
 
+    for item in [
+        "shared_project_invitations",
+        "token_hash",
+        "admin_users",
+        "admin_sessions",
+        "rate_limit_buckets",
+        "email_outbox",
+        "idempotency_key",
+        "attempt_count",
+        "next_attempt_at",
+    ] {
+        if !PG_MIGRATION_0011.contains(item) {
+            return Err(format!("0011 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
+
     Ok(found)
 }
 
@@ -4761,7 +6078,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 10);
+        assert_eq!(MIGRATIONS.len(), 11);
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

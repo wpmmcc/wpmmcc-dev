@@ -19,12 +19,15 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    CloudError, CloudState, admin, auth,
+    CloudError, CloudState,
+    admin::{self, AdminRole},
+    auth,
     db::{
         MAX_PUBLISHED_TEMPLATES, OFFICIAL_SYSTEM_USER_ID, count_user_published_templates,
         is_user_active_paid_member,
     },
     sign_hmac_b64,
+    storage::normalize_clean_object_key,
     template_scan::{scan_tplpkg_bytes_with_spec, validate_profile_slug},
     verify_hmac_b64,
 };
@@ -354,7 +357,13 @@ pub async fn admin_publish_official_template(
     headers: HeaderMap,
     Json(req): Json<AdminPublishOfficialReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let actor = admin::verify_admin_auth(&state, &headers)?;
+    let actor = admin::verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+    )
+    .await?
+    .actor;
     let _ = req.visibility;
     let pkg_bytes = B64
         .decode(req.tplpkg_b64.as_bytes())
@@ -386,7 +395,13 @@ pub async fn admin_upload_official_template(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, CloudError> {
-    let actor = admin::verify_admin_auth(&state, &headers)?;
+    let actor = admin::verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+    )
+    .await?
+    .actor;
 
     let slug = header_decoded(&headers, "X-Template-Slug")
         .ok_or_else(|| CloudError::BadRequest("缺少 X-Template-Slug 请求头".to_string()))?;
@@ -416,7 +431,13 @@ pub async fn admin_publish_official_version(
     AxumPath(tpl_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<impl IntoResponse, CloudError> {
-    let actor = admin::verify_admin_auth(&state, &headers)?;
+    let actor = admin::verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+    )
+    .await?
+    .actor;
     let (raw_version, raw_changelog, pkg_bytes) =
         extract_version_upload_payload(&headers, &body)?;
     let version = raw_version.trim();
@@ -470,7 +491,7 @@ pub async fn admin_publish_official_version(
     };
 
     if let Err(err) = persist_new_template_version(&state, &rec).await {
-        let _ = fs::remove_file(state.storage_dir.join(&obj_key));
+        let _ = state.object_store.delete_object(&obj_key).await;
         return Err(err);
     }
 
@@ -577,7 +598,7 @@ pub async fn publish_template_version(
     };
 
     if let Err(err) = persist_new_template_version(&state, &rec).await {
-        let _ = fs::remove_file(state.storage_dir.join(&obj_key));
+        let _ = state.object_store.delete_object(&obj_key).await;
         return Err(err);
     }
 
@@ -704,7 +725,7 @@ async fn publish_template_bytes(
     };
 
     if let Err(err) = insert_template_and_version(state, &rec).await {
-        let _ = fs::remove_file(state.storage_dir.join(&obj_key));
+        let _ = state.object_store.delete_object(&obj_key).await;
         return Err(err);
     }
 
@@ -813,7 +834,7 @@ async fn publish_official_template_bytes(
     };
 
     if let Err(err) = insert_template_and_version(state, &rec).await {
-        let _ = fs::remove_file(state.storage_dir.join(&obj_key));
+        let _ = state.object_store.delete_object(&obj_key).await;
         return Err(err);
     }
 
@@ -1539,7 +1560,13 @@ pub async fn admin_suspend_template(
     headers: HeaderMap,
     AxumPath(tpl_id): AxumPath<String>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let actor = admin::verify_admin_auth(&state, &headers)?;
+    let actor = admin::verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+    )
+    .await?
+    .actor;
     if let Some(pg) = &state.pg_store {
         pg.admin_review_template(
             &tpl_id,
@@ -1865,4 +1892,179 @@ fn base64_url_decode(input: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(input.as_bytes())
         .ok()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StorageOrphanCleanupReq {
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub min_age_secs: Option<i64>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+}
+
+impl Default for StorageOrphanCleanupReq {
+    fn default() -> Self {
+        Self {
+            dry_run: true,
+            min_age_secs: None,
+            prefix: None,
+        }
+    }
+}
+
+pub async fn admin_orphan_storage_cleanup(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = admin::verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+    )
+    .await?;
+
+    let req: StorageOrphanCleanupReq = if body.is_empty() {
+        StorageOrphanCleanupReq::default()
+    } else {
+        serde_json::from_slice(&body)?
+    };
+
+    let raw_prefix = req.prefix.as_deref().unwrap_or("templates/");
+    let clean_prefix = normalize_clean_object_key(raw_prefix, None)?;
+    let scoped_prefix = if clean_prefix == "templates" {
+        "templates/".to_string()
+    } else {
+        clean_prefix
+    };
+    if !scoped_prefix.starts_with("templates/") {
+        return Err(CloudError::BadRequest(
+            "存储孤儿对象清理前缀必须严格限制在 templates/ 目录下".to_string(),
+        ));
+    }
+
+    let min_age_secs = req.min_age_secs.unwrap_or(3600).max(0);
+    let now_unix = Utc::now().timestamp();
+
+    let referenced_rows: Vec<(String, String, String)> = if let Some(pg) = &state.pg_store {
+        pg.list_referenced_template_file_paths().await?
+    } else {
+        let conn = state.db.conn.lock().expect("db lock");
+        let mut out = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, latest_version, file_path
+                 FROM templates
+                 WHERE status != 'deleted'",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT tv.template_id, tv.version, tv.file_path
+                 FROM template_versions tv
+                 JOIN templates t ON t.id = tv.template_id
+                 WHERE t.status != 'deleted'",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        out
+    };
+
+    let mut referenced_keys = HashSet::with_capacity(referenced_rows.len());
+    for (tpl_id, version, file_path) in referenced_rows {
+        let key = derive_object_key(&file_path, &tpl_id, &version);
+        referenced_keys.insert(key);
+    }
+
+    let objects = state.object_store.list_objects(&scoped_prefix).await?;
+    let scanned_count = objects.len();
+
+    let mut orphan_keys = Vec::new();
+    for obj in objects {
+        if referenced_keys.contains(&obj.key) {
+            continue;
+        }
+        if min_age_secs > 0 {
+            let Some(mtime) = obj.last_modified_unix else {
+                continue;
+            };
+            if now_unix.saturating_sub(mtime) < min_age_secs {
+                continue;
+            }
+        }
+        orphan_keys.push(obj.key);
+    }
+
+    let mut deleted_keys = Vec::new();
+    if !req.dry_run {
+        for key in &orphan_keys {
+            if state.object_store.delete_object(key).await? {
+                deleted_keys.push(key.clone());
+            }
+        }
+        let detail = serde_json::json!({
+            "prefix": scoped_prefix,
+            "min_age_secs": min_age_secs,
+            "scanned_count": scanned_count,
+            "referenced_count": referenced_keys.len(),
+            "orphan_count": orphan_keys.len(),
+            "deleted_count": deleted_keys.len(),
+            "deleted_keys": deleted_keys
+        });
+        if let Some(pg) = &state.pg_store {
+            pg.admin_insert_audit_log(
+                &authed.actor,
+                "storage.orphan_cleanup",
+                &scoped_prefix,
+                &detail,
+            )
+            .await?;
+        } else {
+            let conn = state.db.conn.lock().expect("db lock");
+            admin::insert_sqlite_audit_log(
+                &conn,
+                &authed.actor,
+                "storage.orphan_cleanup",
+                &scoped_prefix,
+                &detail,
+            )?;
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "dry_run": req.dry_run,
+        "prefix": scoped_prefix,
+        "min_age_secs": min_age_secs,
+        "scanned_count": scanned_count,
+        "referenced_count": referenced_keys.len(),
+        "orphan_keys": orphan_keys,
+        "deleted_count": deleted_keys.len(),
+        "deleted_keys": deleted_keys
+    })))
 }

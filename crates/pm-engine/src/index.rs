@@ -12,9 +12,9 @@ use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use wpmmcc_protocol::{
-    AuditLogEntry, BoardCard, ChangeDeltaCard, CommandError, DecisionCard, ExecutionRecord,
-    IndexedProject, IssueRecord, OperationRecord, OperationState, PortLease, ProjectMode,
-    ProjectProfile, SearchHit, SpecDocument, WpmmccProject,
+    AgentRunRecord, AgentRunStatus, AuditLogEntry, BoardCard, ChangeDeltaCard, CommandError,
+    DecisionCard, ExecutionRecord, IndexedProject, IssueRecord, OperationRecord, OperationState,
+    PortLease, ProjectMode, ProjectProfile, SearchHit, SpecDocument, WpmmccProject,
 };
 
 use crate::PmError;
@@ -1242,6 +1242,202 @@ impl LocalIndex {
         )?;
         Ok(changed)
     }
+
+    /// Record or update an observed external-agent run in `control.sqlite` (`agent_runs`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_agent_run_activity(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        agent_id: &str,
+        card_id: Option<&str>,
+        issue_id: Option<&str>,
+        worktree_path: Option<&str>,
+        now_ms: i64,
+    ) -> Result<AgentRunRecord, PmError> {
+        let mut conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_run_id: Option<String> = if let Some(cid) = card_id {
+            tx.query_row(
+                "SELECT run_id FROM agent_runs
+                 WHERE project_id = ?1 AND session_id = ?2 AND status = 'active'
+                   AND (card_id = ?3 OR card_id IS NULL)
+                 ORDER BY updated_at_ms DESC LIMIT 1",
+                params![project_id, session_id, cid],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            tx.query_row(
+                "SELECT run_id FROM agent_runs
+                 WHERE project_id = ?1 AND session_id = ?2 AND status = 'active'
+                 ORDER BY updated_at_ms DESC LIMIT 1",
+                params![project_id, session_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+
+        let run_id = if let Some(id) = existing_run_id {
+            tx.execute(
+                "UPDATE agent_runs
+                 SET command_count = command_count + 1,
+                     card_id = COALESCE(?2, card_id),
+                     issue_id = COALESCE(?3, issue_id),
+                     worktree_path = COALESCE(?4, worktree_path),
+                     updated_at_ms = ?5
+                 WHERE run_id = ?1",
+                params![id, card_id, issue_id, worktree_path, now_ms],
+            )?;
+            id
+        } else {
+            let new_id = format!("run_{}", uuid::Uuid::new_v4().simple());
+            tx.execute(
+                "INSERT INTO agent_runs (
+                    run_id, project_id, card_id, issue_id, agent_id, session_id,
+                    worktree_path, status, command_count, started_at_ms, ended_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 1, ?8, NULL, ?8)",
+                params![
+                    new_id,
+                    project_id,
+                    card_id,
+                    issue_id,
+                    agent_id,
+                    session_id,
+                    worktree_path,
+                    now_ms
+                ],
+            )?;
+            new_id
+        };
+
+        let record = tx.query_row(
+            "SELECT run_id, project_id, card_id, issue_id, agent_id, session_id,
+                    worktree_path, status, command_count, started_at_ms, ended_at_ms, updated_at_ms
+             FROM agent_runs WHERE run_id = ?1",
+            params![run_id],
+            map_agent_run_row,
+        )?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    /// Transition active `agent_runs` for `(project_id, session_id)` (optionally scoped by card/issue)
+    /// to a terminal status (`Completed`, `Abandoned`, `Unknown`).
+    pub fn complete_agent_runs_for_session(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        card_id: Option<&str>,
+        issue_id: Option<&str>,
+        status: AgentRunStatus,
+        now_ms: i64,
+    ) -> Result<usize, PmError> {
+        let status_s = agent_run_status_str(status);
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let changed = if let Some(cid) = card_id {
+            conn.execute(
+                "UPDATE agent_runs
+                 SET status = ?4, ended_at_ms = COALESCE(ended_at_ms, ?5), updated_at_ms = ?5
+                 WHERE project_id = ?1 AND session_id = ?2 AND status = 'active' AND card_id = ?3",
+                params![project_id, session_id, cid, status_s, now_ms],
+            )?
+        } else if let Some(iid) = issue_id {
+            conn.execute(
+                "UPDATE agent_runs
+                 SET status = ?4, ended_at_ms = COALESCE(ended_at_ms, ?5), updated_at_ms = ?5
+                 WHERE project_id = ?1 AND session_id = ?2 AND status = 'active' AND issue_id = ?3",
+                params![project_id, session_id, iid, status_s, now_ms],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE agent_runs
+                 SET status = ?3, ended_at_ms = COALESCE(ended_at_ms, ?4), updated_at_ms = ?4
+                 WHERE project_id = ?1 AND session_id = ?2 AND status = 'active'",
+                params![project_id, session_id, status_s, now_ms],
+            )?
+        };
+        Ok(changed)
+    }
+
+    /// Reconcile stale active `agent_runs` whose `updated_at_ms < stale_before_ms` to `Unknown`.
+    pub fn reconcile_stale_agent_runs(
+        &self,
+        stale_before_ms: i64,
+        now_ms: i64,
+    ) -> Result<usize, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let changed = conn.execute(
+            "UPDATE agent_runs
+             SET status = 'unknown', ended_at_ms = COALESCE(ended_at_ms, ?2), updated_at_ms = ?2
+             WHERE status = 'active' AND updated_at_ms < ?1",
+            params![stale_before_ms, now_ms],
+        )?;
+        Ok(changed)
+    }
+
+    /// Query observed `agent_runs` ordered by `started_at_ms DESC`.
+    pub fn list_agent_runs(
+        &self,
+        project_id: Option<&str>,
+        status: Option<AgentRunStatus>,
+        limit: u32,
+    ) -> Result<Vec<AgentRunRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let cap = (limit.clamp(1, 200)) as i64;
+        let status_filter = status.map(agent_run_status_str);
+        let mut stmt = conn.prepare(
+            "SELECT run_id, project_id, card_id, issue_id, agent_id, session_id,
+                    worktree_path, status, command_count, started_at_ms, ended_at_ms, updated_at_ms
+             FROM agent_runs
+             WHERE (?1 IS NULL OR project_id = ?1)
+               AND (?2 IS NULL OR status = ?2)
+             ORDER BY started_at_ms DESC, updated_at_ms DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![project_id, status_filter, cap], map_agent_run_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Look up the latest `AgentRunRecord` associated with `(project_id, card_id)` having a worktree path.
+    pub fn find_agent_run_for_card(
+        &self,
+        project_id: &str,
+        card_id: &str,
+    ) -> Result<Option<AgentRunRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let item = conn
+            .query_row(
+                "SELECT run_id, project_id, card_id, issue_id, agent_id, session_id,
+                        worktree_path, status, command_count, started_at_ms, ended_at_ms, updated_at_ms
+                 FROM agent_runs
+                 WHERE project_id = ?1 AND card_id = ?2
+                 ORDER BY updated_at_ms DESC LIMIT 1",
+                params![project_id, card_id],
+                map_agent_run_row,
+            )
+            .optional()?;
+        Ok(item)
+    }
 }
 
 fn configure_pragmas(conn: &Connection) -> Result<(), PmError> {
@@ -1573,6 +1769,35 @@ fn ensure_control_v4_tables(conn: &Connection) -> Result<(), PmError> {
 
         CREATE INDEX IF NOT EXISTS idx_agent_runs_proj
             ON agent_runs (project_id, started_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_agent_runs_session
+            ON agent_runs (project_id, session_id, status);
+        ",
+    )?;
+    Ok(())
+}
+
+fn ensure_agent_runs_schema_idempotent(control_conn: &Connection) -> Result<(), PmError> {
+    control_conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS agent_runs (
+            run_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            card_id TEXT,
+            issue_id TEXT,
+            agent_id TEXT NOT NULL,
+            session_id TEXT,
+            worktree_path TEXT,
+            status TEXT NOT NULL,
+            command_count INTEGER NOT NULL DEFAULT 0,
+            started_at_ms INTEGER NOT NULL,
+            ended_at_ms INTEGER,
+            updated_at_ms INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_agent_runs_proj
+            ON agent_runs (project_id, started_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_agent_runs_session
+            ON agent_runs (project_id, session_id, status);
         ",
     )?;
     Ok(())
@@ -1823,8 +2048,46 @@ fn init_split_schemas(
     configure_pragmas(control_conn)?;
     let index_ver = ensure_index_v3(index_conn)?;
     migrate_control_v4(index_conn, control_conn, index_path, index_ver)?;
+    ensure_agent_runs_schema_idempotent(control_conn)?;
     finalize_index_v4(index_conn)?;
     Ok(())
+}
+
+fn agent_run_status_str(status: AgentRunStatus) -> &'static str {
+    match status {
+        AgentRunStatus::Active => "active",
+        AgentRunStatus::Completed => "completed",
+        AgentRunStatus::Abandoned => "abandoned",
+        AgentRunStatus::Unknown => "unknown",
+    }
+}
+
+fn parse_agent_run_status(raw: &str) -> AgentRunStatus {
+    match raw {
+        "active" => AgentRunStatus::Active,
+        "completed" => AgentRunStatus::Completed,
+        "abandoned" => AgentRunStatus::Abandoned,
+        _ => AgentRunStatus::Unknown,
+    }
+}
+
+fn map_agent_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRunRecord> {
+    let status_raw: String = row.get(7)?;
+    let cmd_count: i64 = row.get(8)?;
+    Ok(AgentRunRecord {
+        run_id: row.get(0)?,
+        project_id: row.get(1)?,
+        card_id: row.get(2)?,
+        issue_id: row.get(3)?,
+        agent_id: row.get(4)?,
+        session_id: row.get(5)?,
+        worktree_path: row.get(6)?,
+        status: parse_agent_run_status(&status_raw),
+        command_count: cmd_count.max(0).min(u32::MAX as i64) as u32,
+        started_at_ms: row.get(9)?,
+        ended_at_ms: row.get(10)?,
+        updated_at_ms: row.get(11)?,
+    })
 }
 
 fn map_operation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRecord> {
@@ -2690,5 +2953,81 @@ mod tests {
         );
         assert_eq!(idx.remove_environment_instance("proj_1_reinit::wt::TASK-1").unwrap(), 1);
         assert_eq!(idx.get_environment_instance_by_root("/tmp/wt/task-1").unwrap(), None);
+    }
+
+    #[test]
+    fn agent_runs_crud_and_stale_reconciliation() {
+        let g = Guard::new("agent-runs");
+        let idx = LocalIndex::open(&g.0.join("index.sqlite")).unwrap();
+
+        let r1 = idx
+            .record_agent_run_activity(
+                "proj_1",
+                "claude-100-aaaa",
+                "claude",
+                Some("TASK-1"),
+                None,
+                Some("/tmp/wt/TASK-1"),
+                10_000,
+            )
+            .unwrap();
+        assert_eq!(r1.status, AgentRunStatus::Active);
+        assert_eq!(r1.command_count, 1);
+
+        // Same session + same card increments command_count
+        let r1_again = idx
+            .record_agent_run_activity(
+                "proj_1",
+                "claude-100-aaaa",
+                "claude",
+                Some("TASK-1"),
+                Some("ISS-1"),
+                None,
+                11_000,
+            )
+            .unwrap();
+        assert_eq!(r1_again.run_id, r1.run_id);
+        assert_eq!(r1_again.command_count, 2);
+        assert_eq!(r1_again.issue_id.as_deref(), Some("ISS-1"));
+        assert_eq!(r1_again.worktree_path.as_deref(), Some("/tmp/wt/TASK-1"));
+
+        // Different concurrent session/card stays distinct
+        let r2 = idx
+            .record_agent_run_activity(
+                "proj_1",
+                "codex-200-bbbb",
+                "codex",
+                Some("TASK-2"),
+                None,
+                None,
+                12_000,
+            )
+            .unwrap();
+        assert_ne!(r2.run_id, r1.run_id);
+
+        // Complete r1
+        let done_cnt = idx
+            .complete_agent_runs_for_session(
+                "proj_1",
+                "claude-100-aaaa",
+                Some("TASK-1"),
+                None,
+                AgentRunStatus::Completed,
+                13_000,
+            )
+            .unwrap();
+        assert_eq!(done_cnt, 1);
+
+        // Reconcile stale active r2 -> Unknown
+        let stale_cnt = idx.reconcile_stale_agent_runs(15_000, 20_000).unwrap();
+        assert_eq!(stale_cnt, 1);
+
+        let all = idx.list_agent_runs(Some("proj_1"), None, 10).unwrap();
+        assert_eq!(all.len(), 2);
+        let unknown_runs = idx
+            .list_agent_runs(Some("proj_1"), Some(AgentRunStatus::Unknown), 10)
+            .unwrap();
+        assert_eq!(unknown_runs.len(), 1);
+        assert_eq!(unknown_runs[0].run_id, r2.run_id);
     }
 }

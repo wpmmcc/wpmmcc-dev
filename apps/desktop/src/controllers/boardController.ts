@@ -1,5 +1,5 @@
 import type { CommandError } from "../bindings";
-import type { MessageKey } from "../i18n";
+import type { MessageKey, TranslateFn } from "../i18n";
 
 export type BoardErrorLike = Partial<Pick<CommandError, "code" | "message" | "hint">> | null | undefined;
 
@@ -31,7 +31,7 @@ export function classifyBoardError(err?: BoardErrorLike): BoardErrorClassificati
 export function formatBoardErrorMessage(
   err: BoardErrorLike,
   fallbackMessage: string,
-  t: (key: MessageKey) => string
+  t: TranslateFn | ((key: MessageKey) => string)
 ): {
   classification: BoardErrorClassification;
   closeCompleteModal: boolean;

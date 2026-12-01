@@ -6,7 +6,7 @@ import type {
   PreviewTelemetryEvent_Serialize,
   RunTargetDef_Serialize,
 } from "../bindings";
-import type { MessageKey } from "../i18n";
+import { interpolate, translate, type MessageKey, type TranslateFn } from "../i18n";
 import type {
   EnvLogsDto,
   EnvServiceHealthDto,
@@ -47,7 +47,7 @@ export interface TestingBridge {
 export interface TestingControllerOptions {
   initialProjectDir?: string;
   initialRefreshToken?: number;
-  t?: (key: MessageKey) => string;
+  t?: TranslateFn | ((key: MessageKey) => string);
 }
 
 export interface TestingState {
@@ -172,12 +172,7 @@ export function generateSecureAlphanumericSecret(length = 24): string {
   return chars.join("");
 }
 
-function defaultTranslator(key: MessageKey): string {
-  if (key === "containerSecretsEmptyErr") {
-    return "请为所有必填密钥填写非空值，或点击「自动生成安全口令并启动」。";
-  }
-  return String(key);
-}
+const defaultTranslator: TranslateFn = (key, vars) => translate("zh", key, vars);
 
 function createEmptySlice(): ProjectTestingSlice {
   return {
@@ -258,7 +253,9 @@ export function createTestingController(
   bridge: TestingBridge,
   options: TestingControllerOptions = {}
 ) {
-  let translator = options.t ?? defaultTranslator;
+  let translator: TranslateFn | ((key: MessageKey) => string) = options.t ?? defaultTranslator;
+  const tr = (key: MessageKey, vars?: Record<string, string | number>): string =>
+    interpolate((translator as TranslateFn)(key, vars), vars);
   let mounted = true;
   let activeProject = options.initialProjectDir ?? "";
   let projectSessionSeq = 0;
@@ -641,18 +638,18 @@ export function createTestingController(
         return;
       }
       if (!res.ok) {
-        const msg = res.error?.message ?? "测试运行失败，请检查项目环境或测试配置。";
-        const hint = res.error?.hint ? `（建议：${res.error.hint}）` : "";
+        const msg = res.error?.message ?? tr("testRunFailDefault");
+        const hint = res.error?.hint ? tr("testRunHintWrap", { hint: res.error.hint }) : "";
         slice.runError = `${msg}${hint}`;
       } else if (res.data) {
         const exec = res.data as RunExecutionDto;
         slice.runResult = exec;
         slice.runError =
           exec.exit_code !== 0
-            ? `测试目标「${exec.target_id}」运行失败（退出码 ${exec.exit_code}），请查看下方输出日志，或直接点击左侧「一键转为 Issue」交给 AI 修复。`
+            ? tr("testTargetExitErr", { id: exec.target_id, code: exec.exit_code })
             : null;
       } else {
-        slice.runError = "测试命令未返回执行结果，请检查项目目录与测试配置。";
+        slice.runError = tr("testNoResultErr");
       }
       publishIfCurrent(targetDir);
     } catch (err) {
@@ -694,18 +691,22 @@ export function createTestingController(
 
     const parts: string[] = [];
     if (problemText) {
-      parts.push(`用户反馈现象：${problemText}`);
+      parts.push(tr("testIssueUserFeedback", { text: problemText }));
     }
     if (slice.runResult) {
       const logExcerpt = [slice.runResult.stderr_excerpt, slice.runResult.stdout_excerpt]
         .filter((s) => Boolean(s && s.trim()))
         .join("\n");
       parts.push(
-        `脚本目标 ${slice.runResult.target_id} 退出码 ${slice.runResult.exit_code}${logExcerpt ? `\n${logExcerpt}` : ""}`
+        tr("testIssueScriptOutput", {
+          id: slice.runResult.target_id,
+          code: slice.runResult.exit_code,
+          logPart: logExcerpt ? `\n${logExcerpt}` : "",
+        })
       );
     }
     if (slice.runError && (!slice.runResult || slice.runResult.exit_code === 0)) {
-      parts.push(`运行报错：${slice.runError}`);
+      parts.push(tr("testIssueRunError", { error: slice.runError }));
     }
     if (currentTelemetry.length > 0) {
       parts.push(
@@ -715,11 +716,10 @@ export function createTestingController(
       );
     }
 
-    const description =
-      parts.join("\n\n") || "用户反馈页面或脚本运行结果不符合预期";
+    const description = parts.join("\n\n") || tr("testIssueDefaultDesc");
     const title = problemText
       ? problemText.slice(0, 80)
-      : `测试运行发现异常 (${slice.activeServiceTab})`;
+      : tr("testIssueDefaultTitle", { tab: slice.activeServiceTab });
 
     const effectiveTargetId = slice.runResult?.target_id ?? (slice.selectedTarget || null);
     const effectiveTargetInputs =
@@ -754,14 +754,18 @@ export function createTestingController(
           slice.issueExpected = "";
           slice.issueReproSteps = "";
         }
-        slice.issueNotice = "已携带脱敏现场日志一键生成 Issue！";
+        slice.issueNotice = tr("testIssueCreatedNotice");
       } else {
-        slice.issueNotice = `生成失败：${res.error?.message ?? "未知错误"}`;
+        slice.issueNotice = tr("testIssueCreateFailedNotice", {
+          message: res.error?.message ?? tr("issuesUnknownError"),
+        });
       }
       publishIfCurrent(targetDir);
     } catch (err) {
       if (mounted && opSeq === slice.issueOpSeq) {
-        slice.issueNotice = `生成失败：${err instanceof Error ? err.message : String(err)}`;
+        slice.issueNotice = tr("testIssueCreateFailedNotice", {
+          message: err instanceof Error ? err.message : String(err),
+        });
         publishIfCurrent(targetDir);
       }
     } finally {
@@ -809,9 +813,13 @@ export function createTestingController(
       }
 
       if (!res.ok) {
-        const errMessage = res.error?.message ?? "未知错误";
+        const errMessage = res.error?.message ?? tr("issuesUnknownError");
         slice.envFeedbackIsError = true;
-        slice.envFeedback = `${serviceId} (${action}) 失败：${errMessage}`;
+        slice.envFeedback = tr("envActionFailed", {
+          serviceId,
+          action,
+          message: errMessage,
+        });
         if (action === "up") {
           const missingKeys = extractMissingComposeSecrets(errMessage);
           if (missingKeys.length > 0) {
@@ -853,11 +861,11 @@ export function createTestingController(
             ? res.data.message
             : serviceId === "all"
               ? action === "up"
-                ? "全部服务启动完成"
+                ? tr("envAllStartDone")
                 : action === "down"
-                  ? "全部服务停止完成"
-                  : `全部服务 ${action} 执行完成`
-              : `${serviceId} ${action} 执行完成`;
+                  ? tr("envAllStopDone")
+                  : tr("envAllActionDone", { action })
+              : tr("envServiceActionDone", { serviceId, action });
         slice.envFeedback = msg;
         if (
           action === "up" &&
@@ -881,7 +889,11 @@ export function createTestingController(
         actionSeq === slice.envActionSeq
       ) {
         slice.envFeedbackIsError = true;
-        slice.envFeedback = `${serviceId} (${action}) 失败：${err instanceof Error ? err.message : String(err)}`;
+        slice.envFeedback = tr("envActionFailed", {
+          serviceId,
+          action,
+          message: err instanceof Error ? err.message : String(err),
+        });
         publishIfCurrent(targetDir);
       }
     } finally {
@@ -944,7 +956,7 @@ export function createTestingController(
         });
         if (!isStillValid()) return;
         if (!res.ok) {
-          slice.secretPanelError = `${key}: ${res.error?.message ?? "写入密钥失败"}`;
+          slice.secretPanelError = `${key}: ${res.error?.message ?? tr("containerSecretsWriteFailed")}`;
           publishIfCurrent(targetDir);
           return;
         }
@@ -1053,7 +1065,7 @@ export function createTestingController(
       if (res.ok && res.data && typeof res.data === "object" && "lines" in res.data) {
         slice.serialLines = (res.data as { lines: string[] }).lines;
       } else {
-        slice.serialErr = res.error?.message ?? "读取串口失败";
+        slice.serialErr = res.error?.message ?? tr("testSerialReadFailed");
       }
       publishIfCurrent(targetDir);
     } catch (err) {
@@ -1109,7 +1121,7 @@ export function createTestingController(
       }
       state = buildSnapshot();
     },
-    setTranslator: (nextT: (key: MessageKey) => string) => {
+    setTranslator: (nextT: TranslateFn | ((key: MessageKey) => string)) => {
       translator = nextT;
     },
     syncProps,

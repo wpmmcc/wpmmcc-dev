@@ -16,9 +16,11 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use chrono::Utc;
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-use crate::{CloudError, CloudState, admin};
+use crate::{CloudError, CloudState, admin, auth, db::CloudDb, pg_store::PgMirrorStore};
 
 pub const DEFAULT_CORS_ORIGINS: &str =
     "http://localhost:5173,http://127.0.0.1:5173,https://wpmmcc.dev,https://admin.wpmmcc.dev";
@@ -135,6 +137,131 @@ impl SlidingWindowRateLimiter {
     }
 }
 
+pub enum RateLimitBackend {
+    Postgres(PgMirrorStore),
+    Sqlite(CloudDb),
+    InMemory(SlidingWindowRateLimiter),
+}
+
+pub struct SharedRateLimiter {
+    limit_per_min: u32,
+    window_ms: i64,
+    backend: RateLimitBackend,
+}
+
+impl SharedRateLimiter {
+    pub fn from_state(state: &CloudState) -> Self {
+        let backend = if let Some(ref pg) = state.pg_store {
+            RateLimitBackend::Postgres(pg.clone())
+        } else {
+            RateLimitBackend::Sqlite(state.db.clone())
+        };
+        Self {
+            limit_per_min: state.rate_limit_per_min,
+            window_ms: 60_000,
+            backend,
+        }
+    }
+
+    pub fn in_memory(limit_per_min: u32) -> Self {
+        Self {
+            limit_per_min,
+            window_ms: 60_000,
+            backend: RateLimitBackend::InMemory(SlidingWindowRateLimiter::new(limit_per_min)),
+        }
+    }
+
+    pub async fn check_and_record(&self, key: &str) -> Result<(), u64> {
+        if self.limit_per_min == 0 {
+            return Ok(());
+        }
+        match &self.backend {
+            RateLimitBackend::InMemory(mem) => mem.check_and_record(key),
+            RateLimitBackend::Sqlite(db) => {
+                self.check_and_record_sqlite(db, key).unwrap_or(Ok(()))
+            }
+            RateLimitBackend::Postgres(pg) => {
+                match pg
+                    .check_and_record_rate_limit(key, self.limit_per_min, self.window_ms)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "rate_limit.postgres_backend_error");
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_and_record_sqlite(
+        &self,
+        db: &CloudDb,
+        key: &str,
+    ) -> Result<Result<(), u64>, CloudError> {
+        let now_ms = Utc::now().timestamp_millis();
+        let window_ms = self.window_ms.max(1000);
+        let mut conn = db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if now_ms.rem_euclid(64) == 0 {
+            tx.execute(
+                "DELETE FROM rate_limit_buckets WHERE updated_at_ms < ?1",
+                params![now_ms - 2 * window_ms],
+            )?;
+        }
+
+        let existing: Option<(i64, i64, i64)> = tx
+            .query_row(
+                "SELECT window_start_ms, current_count, prev_count
+                 FROM rate_limit_buckets
+                 WHERE bucket_key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let (win_start, cur, prev) = match existing {
+            Some((ws, c, p)) => {
+                let elapsed = now_ms - ws;
+                if elapsed >= 2 * window_ms {
+                    (now_ms, 0_i64, 0_i64)
+                } else if elapsed >= window_ms {
+                    (ws + window_ms, 0_i64, c.max(0))
+                } else {
+                    (ws, c.max(0), p.max(0))
+                }
+            }
+            None => (now_ms, 0_i64, 0_i64),
+        };
+
+        let elapsed_ms = (now_ms - win_start).clamp(0, window_ms);
+        let prev_weight = (window_ms - elapsed_ms) as f64 / window_ms as f64;
+        let effective = cur + (prev as f64 * prev_weight).floor() as i64;
+
+        if effective >= self.limit_per_min as i64 {
+            let retry_after = (((win_start + window_ms - now_ms) + 999) / 1000).clamp(1, 60) as u64;
+            tx.commit()?;
+            return Ok(Err(retry_after));
+        }
+
+        tx.execute(
+            "INSERT INTO rate_limit_buckets
+             (bucket_key, window_start_ms, current_count, prev_count, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (bucket_key) DO UPDATE SET
+                 window_start_ms = excluded.window_start_ms,
+                 current_count = excluded.current_count,
+                 prev_count = excluded.prev_count,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![key, win_start, cur + 1, prev, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(Ok(()))
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct CloudMetrics {
     pub http_requests_total: AtomicU64,
@@ -147,6 +274,10 @@ pub struct CloudMetrics {
     pub templates_quarantined_total: AtomicU64,
     pub templates_acquired_total: AtomicU64,
     pub relay_tickets_issued_total: AtomicU64,
+    pub wechat_cert_reloads_total: AtomicU64,
+    pub wechat_cert_unknown_serial_total: AtomicU64,
+    pub email_outbox_sent_total: AtomicU64,
+    pub email_outbox_failed_total: AtomicU64,
 }
 
 impl CloudMetrics {
@@ -182,11 +313,26 @@ impl CloudMetrics {
         self.relay_tickets_issued_total
             .fetch_add(1, Ordering::Relaxed);
     }
+    pub fn inc_wechat_cert_reloads(&self) {
+        self.wechat_cert_reloads_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_wechat_cert_unknown_serial(&self) {
+        self.wechat_cert_unknown_serial_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_email_outbox_sent(&self) {
+        self.email_outbox_sent_total.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_email_outbox_failed(&self) {
+        self.email_outbox_failed_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone)]
 pub struct SecurityMiddlewareState {
-    pub limiter: Arc<SlidingWindowRateLimiter>,
+    pub limiter: Arc<SharedRateLimiter>,
     pub metrics: Arc<CloudMetrics>,
 }
 
@@ -198,6 +344,8 @@ pub async fn rate_limit_middleware(
     let path = req.uri().path();
     let bucket_group = if path.starts_with("/v1/auth/") {
         Some("auth")
+    } else if path == "/v1/admin/auth/login" {
+        Some("admin_auth")
     } else if path.starts_with("/v1/templates/") && path.ends_with("/acquire") {
         Some("acquire")
     } else {
@@ -207,7 +355,7 @@ pub async fn rate_limit_middleware(
     if let Some(group) = bucket_group {
         let client_ip = extract_client_ip(&req);
         let key = format!("{client_ip}:{group}");
-        if let Err(retry_after_secs) = sec.limiter.check_and_record(&key) {
+        if let Err(retry_after_secs) = sec.limiter.check_and_record(&key).await {
             sec.metrics.inc_rate_limited();
             sec.metrics.inc_http_4xx();
             sec.metrics.inc_http_requests();
@@ -274,6 +422,10 @@ pub async fn prometheus_metrics(
 ) -> Result<impl IntoResponse, CloudError> {
     let ov = admin::compute_overview_data(&state).await?;
     let m = &state.metrics;
+    let now_unix = Utc::now().timestamp();
+    let wechat_tel = state.wechat_cert_store.telemetry(now_unix);
+    let min_expiry_secs = wechat_tel.min_expiry_seconds.unwrap_or(-1);
+    let outbox = auth::compute_email_outbox_counts(&state).await?;
 
     let body = format!(
         "# HELP wpmmcc_cloud_http_requests_total Total HTTP requests handled by cloud-api\n\
@@ -306,6 +458,35 @@ wpmmcc_cloud_templates_acquired_total {}\n\
 # HELP wpmmcc_cloud_relay_tickets_issued_total Total Ed25519 RelayTickets issued\n\
 # TYPE wpmmcc_cloud_relay_tickets_issued_total counter\n\
 wpmmcc_cloud_relay_tickets_issued_total {}\n\
+# HELP wpmmcc_cloud_wechat_cert_reloads_total Total WeChat Pay platform certificate store reloads\n\
+# TYPE wpmmcc_cloud_wechat_cert_reloads_total counter\n\
+wpmmcc_cloud_wechat_cert_reloads_total {}\n\
+# HELP wpmmcc_cloud_wechat_cert_unknown_serial_total Total WeChat Pay webhooks rejected due to unknown or expired serial\n\
+# TYPE wpmmcc_cloud_wechat_cert_unknown_serial_total counter\n\
+wpmmcc_cloud_wechat_cert_unknown_serial_total {}\n\
+# HELP wpmmcc_cloud_wechat_platform_certs_active Active WeChat Pay platform certificates\n\
+# TYPE wpmmcc_cloud_wechat_platform_certs_active gauge\n\
+wpmmcc_cloud_wechat_platform_certs_active {}\n\
+# HELP wpmmcc_cloud_wechat_platform_certs_grace WeChat Pay platform certificates in overlap grace window\n\
+# TYPE wpmmcc_cloud_wechat_platform_certs_grace gauge\n\
+wpmmcc_cloud_wechat_platform_certs_grace {}\n\
+# HELP wpmmcc_cloud_wechat_platform_certs_expiring_soon Active/grace WeChat Pay certificates expiring within 7 days\n\
+# TYPE wpmmcc_cloud_wechat_platform_certs_expiring_soon gauge\n\
+wpmmcc_cloud_wechat_platform_certs_expiring_soon {}\n\
+# HELP wpmmcc_cloud_wechat_platform_cert_min_expiry_seconds Minimum seconds until expiry among active/grace WeChat Pay certificates (-1 if unset)\n\
+# TYPE wpmmcc_cloud_wechat_platform_cert_min_expiry_seconds gauge\n\
+wpmmcc_cloud_wechat_platform_cert_min_expiry_seconds {}\n\
+# HELP wpmmcc_cloud_email_outbox_count Transactional email outbox rows by status\n\
+# TYPE wpmmcc_cloud_email_outbox_count gauge\n\
+wpmmcc_cloud_email_outbox_count{{status=\"pending\"}} {}\n\
+wpmmcc_cloud_email_outbox_count{{status=\"sent\"}} {}\n\
+wpmmcc_cloud_email_outbox_count{{status=\"failed\"}} {}\n\
+# HELP wpmmcc_cloud_email_sent_total Total transactional emails delivered from outbox\n\
+# TYPE wpmmcc_cloud_email_sent_total counter\n\
+wpmmcc_cloud_email_sent_total {}\n\
+# HELP wpmmcc_cloud_email_failed_total Total transactional emails permanently failed in outbox\n\
+# TYPE wpmmcc_cloud_email_failed_total counter\n\
+wpmmcc_cloud_email_failed_total {}\n\
 # HELP wpmmcc_cloud_users_total Total registered users\n\
 # TYPE wpmmcc_cloud_users_total gauge\n\
 wpmmcc_cloud_users_total {}\n\
@@ -337,6 +518,17 @@ wpmmcc_cloud_relay_bytes_used_total {}\n",
         m.templates_quarantined_total.load(Ordering::Relaxed),
         m.templates_acquired_total.load(Ordering::Relaxed),
         m.relay_tickets_issued_total.load(Ordering::Relaxed),
+        m.wechat_cert_reloads_total.load(Ordering::Relaxed),
+        m.wechat_cert_unknown_serial_total.load(Ordering::Relaxed),
+        wechat_tel.active_count,
+        wechat_tel.grace_count,
+        wechat_tel.expiring_soon_count,
+        min_expiry_secs,
+        outbox.pending,
+        outbox.sent,
+        outbox.failed,
+        m.email_outbox_sent_total.load(Ordering::Relaxed),
+        m.email_outbox_failed_total.load(Ordering::Relaxed),
         ov.users_total,
         ov.active_paid_memberships,
         ov.templates_active,

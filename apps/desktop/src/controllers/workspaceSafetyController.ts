@@ -3,7 +3,7 @@ import type {
   DynamicCommandResponse_Serialize,
   ProfileRuntimeInfo,
 } from "../bindings";
-import type { MessageKey } from "../i18n";
+import { interpolate, translate, type MessageKey, type TranslateFn } from "../i18n";
 import type {
   CheckpointDto,
   CloudTemplateItemDto,
@@ -61,7 +61,7 @@ export interface WorkspaceSafetyControllerOptions {
   initialProfileInfo?: ProfileRuntimeInfo | null;
   onSelectProjectDir?: (dir: string) => void;
   onProjectsChanged?: () => void;
-  t?: (key: MessageKey) => string;
+  t?: TranslateFn | ((key: MessageKey) => string);
   now?: () => number;
 }
 
@@ -140,22 +140,15 @@ export function buildInitialWizardAnswers(
   return out;
 }
 
-function defaultTranslator(key: MessageKey): string {
-  switch (key) {
-    case "l3QueueConfirmTitle":
-      return "确认签发终端高危操作一次性审批票据";
-    case "l3QueueConfirmDesc":
-      return "终端 CLI 请求执行高危 L3 操作";
-    default:
-      return String(key);
-  }
-}
+const defaultTranslator: TranslateFn = (key, vars) => translate("zh", key, vars);
 
 export function createWorkspaceSafetyController(
   bridge: WorkspaceSafetyBridge,
   options: WorkspaceSafetyControllerOptions = {}
 ) {
-  let translator = options.t ?? defaultTranslator;
+  let translator: TranslateFn | ((key: MessageKey) => string) = options.t ?? defaultTranslator;
+  const tr = (key: MessageKey, vars?: Record<string, string | number>): string =>
+    interpolate((translator as TranslateFn)(key, vars), vars);
   let onSelectProjectDir = options.onSelectProjectDir ?? (() => {});
   let onProjectsChanged = options.onProjectsChanged ?? (() => {});
   const nowFn = options.now ?? (() => Date.now());
@@ -188,9 +181,9 @@ export function createWorkspaceSafetyController(
     projectDir: activeProjectDir,
     officialTpls: [],
     officialDestDir: defaultBaseDir(initialProfile, "official"),
-    officialProjName: "官方模板新建项目",
+    officialProjName: tr("safetyCtrlDefaultOfficialName"),
     checkpoints: [],
-    cpNote: "阶段性安全备份",
+    cpNote: tr("safetyCtrlDefaultCpNote"),
     cpFeedback: null,
     cpLoadError: null,
     envProfile: activeEnvProfile,
@@ -201,13 +194,13 @@ export function createWorkspaceSafetyController(
     secretLoadError: null,
     packOutput: joinOsPath(defaultBaseDir(initialProfile), "my-starter.tplpkg"),
     packId: "my-starter",
-    packName: "我的标准模板",
+    packName: tr("safetyCtrlDefaultPackName"),
     packVersion: "1.0.0",
     packCleanSkeleton: true,
     packExtraManagedPaths: "",
     templateFile: joinOsPath(defaultBaseDir(initialProfile), "my-starter.tplpkg"),
     importDestDir: defaultBaseDir(initialProfile, "from-tpl"),
-    importProjName: "模板新建项目",
+    importProjName: tr("safetyCtrlDefaultImportName"),
     tplPreview: null,
     wizardAnswers: {},
     tplUpgrade: null,
@@ -228,7 +221,7 @@ export function createWorkspaceSafetyController(
     cloudTemplates: [],
     cloudLoading: false,
     cloudDestBase: defaultBaseDir(initialProfile, "cloud"),
-    cloudProjName: "云端模板项目",
+    cloudProjName: tr("safetyCtrlDefaultCloudName"),
     cloudMsg: null,
   };
 
@@ -309,7 +302,7 @@ export function createWorkspaceSafetyController(
       if (cpRes.ok && cpRes.data && typeof cpRes.data === "object" && "checkpoints" in cpRes.data) {
         nextCheckpoints = (cpRes.data as { checkpoints: CheckpointDto[] }).checkpoints;
       } else {
-        nextCpLoadError = cpRes.error?.message ?? "加载快照列表失败";
+        nextCpLoadError = cpRes.error?.message ?? tr("safetyCtrlCpLoadFail");
       }
 
       let nextSecretKeys: SecretKeyStatusDto[] = [];
@@ -317,7 +310,7 @@ export function createWorkspaceSafetyController(
       if (secRes.ok && secRes.data && typeof secRes.data === "object" && "keys" in secRes.data) {
         nextSecretKeys = (secRes.data as { keys: SecretKeyStatusDto[] }).keys;
       } else {
-        nextSecretLoadError = secRes.error?.message ?? "加载密钥列表失败";
+        nextSecretLoadError = secRes.error?.message ?? tr("safetyCtrlSecLoadFail");
       }
 
       updateState({
@@ -357,7 +350,7 @@ export function createWorkspaceSafetyController(
       if (!mounted || seq !== cliL3Seq) return;
       updateState({
         pendingCliL3Error:
-          err instanceof Error ? err.message : "加载终端待审批队列失败",
+          err instanceof Error ? err.message : tr("l3QueueLoadFailed"),
       });
     } finally {
       if (mounted && seq === cliL3Seq) {
@@ -456,8 +449,8 @@ export function createWorkspaceSafetyController(
     const sessSeq = projectSessionSeq;
     updateState({
       pendingL3: {
-        title: `${translator("l3QueueConfirmTitle")} (${req.request_id})`,
-        description: `${translator("l3QueueConfirmDesc")} (${req.command_id})`,
+        title: `${tr("l3QueueConfirmTitle")} (${req.request_id})`,
+        description: `${tr("l3QueueConfirmDesc")} (${req.command_id})`,
         targetSummary: `${req.request_id} · ${req.command_id} · ${scopeLabel}`,
         danger: true,
         targetProjectDir: null,
@@ -483,7 +476,7 @@ export function createWorkspaceSafetyController(
             if (!mounted || sessSeq !== projectSessionSeq) return;
             updateState({
               pendingCliL3Error:
-                err instanceof Error ? err.message : "审批并签发一次性票据失败",
+                err instanceof Error ? err.message : tr("l3QueueApproveFailed"),
             });
             await loadPendingCliL3();
           }
@@ -519,7 +512,7 @@ export function createWorkspaceSafetyController(
     } catch {
       if (!mounted) return;
       updateState({
-        pendingCliL3Error: "写入剪贴板失败，请手动选中上方票据文本复制。",
+        pendingCliL3Error: tr("l3QueueCopyFailed"),
       });
     }
   };
@@ -573,17 +566,16 @@ export function createWorkspaceSafetyController(
       });
       if (!mounted || sessSeq !== projectSessionSeq) return;
       if (res.ok) {
-        updateState({ tplFeedback: `已从官方免费模板创建项目至：${target}` });
+        updateState({ tplFeedback: tr("safetyCtrlOfficialCreated", { target }) });
         onSelectProjectDir(target);
         onProjectsChanged();
       } else if (isNonEmptyDirError(res.error)) {
         updateState({
           pendingL3: {
-            title: "目标目录已有文件，是否先备份再覆盖？",
-            description:
-              "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动保存保护快照再套用官方模板。",
+            title: tr("safetyCtrlOverwriteTitle"),
+            description: tr("safetyCtrlOverwriteOfficialDesc"),
             targetSummary: `${templateId} -> ${target}`,
-            confirmLabel: "确认执行备份并覆盖",
+            confirmLabel: tr("safetyCtrlOverwriteConfirmBtn"),
             danger: true,
             targetProjectDir: null,
             sessionSeq: sessSeq,
@@ -601,28 +593,42 @@ export function createWorkspaceSafetyController(
                 });
                 if (!mounted || sessSeq !== projectSessionSeq) return;
                 if (retry.ok) {
-                  updateState({ tplFeedback: `已自动备份并从官方免费模板覆盖创建项目至：${target}` });
+                  updateState({
+                    tplFeedback: tr("safetyCtrlOfficialOverwriteCreated", { target }),
+                  });
                   onSelectProjectDir(target);
                   onProjectsChanged();
                 } else {
-                  updateState({ tplFeedback: `覆盖创建失败：${retry.error?.message ?? ""}` });
+                  updateState({
+                    tplFeedback: tr("wizardInitOverwriteFailed", {
+                      message: retry.error?.message ?? "",
+                    }),
+                  });
                 }
               } catch (err) {
                 if (!mounted || sessSeq !== projectSessionSeq) return;
                 updateState({
-                  tplFeedback: `覆盖创建失败：${err instanceof Error ? err.message : String(err)}`,
+                  tplFeedback: tr("wizardInitOverwriteFailed", {
+                    message: err instanceof Error ? err.message : String(err),
+                  }),
                 });
               }
             },
           },
         });
       } else {
-        updateState({ tplFeedback: `实例化官方模板失败：${res.error?.message ?? ""}` });
+        updateState({
+          tplFeedback: tr("wizardOfficialFailed", {
+            message: res.error?.message ?? "",
+          }),
+        });
       }
     } catch (err) {
       if (!mounted || sessSeq !== projectSessionSeq) return;
       updateState({
-        tplFeedback: `实例化官方模板失败：${err instanceof Error ? err.message : String(err)}`,
+        tplFeedback: tr("wizardOfficialFailed", {
+          message: err instanceof Error ? err.message : String(err),
+        }),
       });
     }
   };
@@ -634,19 +640,21 @@ export function createWorkspaceSafetyController(
     try {
       const res = await bridge.dispatch(targetDir, {
         command: "vcs_checkpoint_create",
-        params: { note: state.cpNote.trim() || "手动快照" },
+        params: { note: state.cpNote.trim() || tr("safetyCtrlCpManualNote") },
       });
       if (!isCurrentProjectSession(targetDir, sessSeq)) return;
       updateState({
         cpFeedback: res.ok
-          ? "已生成 .tar.zst 时光机快照。"
-          : `快照失败：${res.error?.message ?? ""}`,
+          ? tr("safetyCtrlCpCreated")
+          : tr("safetyCtrlCpCreateFail", { message: res.error?.message ?? "" }),
       });
       await loadSafetyData();
     } catch (err) {
       if (!isCurrentProjectSession(targetDir, sessSeq)) return;
       updateState({
-        cpFeedback: `快照失败：${err instanceof Error ? err.message : String(err)}`,
+        cpFeedback: tr("safetyCtrlCpCreateFail", {
+          message: err instanceof Error ? err.message : String(err),
+        }),
       });
     }
   };
@@ -657,9 +665,8 @@ export function createWorkspaceSafetyController(
     if (!targetDir.trim()) return;
     updateState({
       pendingL3: {
-        title: `确认还原时光机快照 ${checkpointId}`,
-        description:
-          "恢复历史快照会改写当前工作区受控文件；执行前系统将自动为您另存一份当前态保护快照以供反悔。",
+        title: tr("safetyCtrlCpRestoreTitle", { id: checkpointId }),
+        description: tr("safetyCtrlCpRestoreDesc"),
         targetSummary: `${targetDir} <- ${checkpointId}`,
         danger: true,
         targetProjectDir: targetDir,
@@ -675,19 +682,29 @@ export function createWorkspaceSafetyController(
             if (res.ok && res.data && typeof res.data === "object") {
               const rep = res.data as { safety_checkpoint_id: string; restored_files_count: number };
               updateState({
-                cpFeedback: `已恢复 ${checkpointId}（${rep.restored_files_count} 个文件），并自动保留恢复前保护快照 ${rep.safety_checkpoint_id}。`,
+                cpFeedback: tr("safetyCtrlCpRestored", {
+                  id: checkpointId,
+                  count: rep.restored_files_count,
+                  safetyId: rep.safety_checkpoint_id,
+                }),
               });
               await loadSafetyData();
               if (isCurrentProjectSession(targetDir, sessSeq)) {
                 onProjectsChanged();
               }
             } else {
-              updateState({ cpFeedback: `回滚失败：${res.error?.message ?? ""}` });
+              updateState({
+                cpFeedback: tr("safetyCtrlCpRestoreFail", {
+                  message: res.error?.message ?? "",
+                }),
+              });
             }
           } catch (err) {
             if (!isCurrentProjectSession(targetDir, sessSeq)) return;
             updateState({
-              cpFeedback: `回滚失败：${err instanceof Error ? err.message : String(err)}`,
+              cpFeedback: tr("safetyCtrlCpRestoreFail", {
+                message: err instanceof Error ? err.message : String(err),
+              }),
             });
           }
         },
@@ -723,7 +740,7 @@ export function createWorkspaceSafetyController(
       }
       if (res.ok) {
         const nextPatch: Partial<WorkspaceSafetyState> = {
-          secretFeedback: `已将 ${keyUpper} 安全存入本机系统钥匙串/隔离密钥库（项目目录零明文落地）。`,
+          secretFeedback: tr("safetyCtrlSecretSaved", { key: keyUpper }),
         };
         if (secretInputEpoch === capturedInputEpoch) {
           nextPatch.secretValueInput = "";
@@ -731,12 +748,18 @@ export function createWorkspaceSafetyController(
         updateState(nextPatch);
         await loadSafetyData();
       } else {
-        updateState({ secretFeedback: `保存失败：${res.error?.message ?? ""}` });
+        updateState({
+          secretFeedback: tr("safetyCtrlSecretSaveFail", {
+            message: res.error?.message ?? "",
+          }),
+        });
       }
     } catch (err) {
       if (!isSameSecretWriteContext()) return;
       updateState({
-        secretFeedback: `保存失败：${err instanceof Error ? err.message : String(err)}`,
+        secretFeedback: tr("safetyCtrlSecretSaveFail", {
+          message: err instanceof Error ? err.message : String(err),
+        }),
       });
     }
   };
@@ -758,7 +781,7 @@ export function createWorkspaceSafetyController(
           template_id: state.packId.trim(),
           name: state.packName.trim(),
           version: state.packVersion.trim(),
-          description: "由当前项目打包的可升级 .tplpkg 模板",
+          description: tr("safetyCtrlPackDesc"),
           clean_skeleton: state.packCleanSkeleton,
           extra_managed_paths: extraManaged,
         },
@@ -769,15 +792,19 @@ export function createWorkspaceSafetyController(
           templateFile: outPath,
           tplPreview: null,
           wizardAnswers: {},
-          tplFeedback: `已脱敏校验并生成模板包：${outPath}`,
+          tplFeedback: tr("safetyCtrlPackOk", { outPath }),
         });
       } else {
-        updateState({ tplFeedback: `打包拦截：${res.error?.message ?? ""}` });
+        updateState({
+          tplFeedback: tr("safetyCtrlPackFail", { message: res.error?.message ?? "" }),
+        });
       }
     } catch (err) {
       if (!isCurrentProjectSession(targetDir, sessSeq)) return;
       updateState({
-        tplFeedback: `打包拦截：${err instanceof Error ? err.message : String(err)}`,
+        tplFeedback: tr("safetyCtrlPackFail", {
+          message: err instanceof Error ? err.message : String(err),
+        }),
       });
     }
   };
@@ -802,7 +829,7 @@ export function createWorkspaceSafetyController(
         updateState({
           tplPreview: null,
           wizardAnswers: {},
-          tplFeedback: `预检失败：${res.error?.message ?? ""}`,
+          tplFeedback: tr("safetyCtrlPreviewFail", { message: res.error?.message ?? "" }),
         });
       }
     } catch (err) {
@@ -810,7 +837,9 @@ export function createWorkspaceSafetyController(
       updateState({
         tplPreview: null,
         wizardAnswers: {},
-        tplFeedback: `预检失败：${err instanceof Error ? err.message : String(err)}`,
+        tplFeedback: tr("safetyCtrlPreviewFail", {
+          message: err instanceof Error ? err.message : String(err),
+        }),
       });
     }
   };
@@ -838,8 +867,11 @@ export function createWorkspaceSafetyController(
       });
     } catch (err) {
       if (!mounted || sessSeq !== projectSessionSeq) return;
+      const errMsg = err instanceof Error ? err.message : String(err);
       updateState({
-        tplFeedback: `${opts.overwrite ? "覆盖导入失败" : "导入失败"}：${err instanceof Error ? err.message : String(err)}`,
+        tplFeedback: opts.overwrite
+          ? tr("safetyCtrlImportOverwriteFail", { message: errMsg })
+          : tr("safetyCtrlImportFail", { message: errMsg }),
       });
       return;
     }
@@ -847,8 +879,8 @@ export function createWorkspaceSafetyController(
     if (res.ok) {
       updateState({
         tplFeedback: opts.overwrite
-          ? `已自动备份并安全导入项目至：${dest}`
-          : `已通过安全确认并导入项目至：${dest}`,
+          ? tr("safetyCtrlImportOverwriteOk", { dest })
+          : tr("safetyCtrlImportOk", { dest }),
       });
       onSelectProjectDir(dest);
       onProjectsChanged();
@@ -857,11 +889,10 @@ export function createWorkspaceSafetyController(
     if (!opts.allowUnsigned && isUnsignedTemplateError(res.error)) {
       updateState({
         pendingL3: {
-          title: "警告：模板包缺少数字签名，是否继续导入？",
-          description:
-            "该本地 .tplpkg 模板包没有数字签名，无法验证作者身份与内容完整性。请仅在确认文件来源完全可信时继续导入。",
-          targetSummary: `${tplPath} -> ${dest}（未签名模板包）`,
-          confirmLabel: "确认执行并允许未签名导入",
+          title: tr("safetyCtrlUnsignedTitle"),
+          description: tr("safetyCtrlUnsignedDesc"),
+          targetSummary: tr("safetyCtrlUnsignedTarget", { tplPath, dest }),
+          confirmLabel: tr("safetyCtrlUnsignedConfirmBtn"),
           danger: true,
           targetProjectDir: null,
           sessionSeq: sessSeq,
@@ -885,11 +916,10 @@ export function createWorkspaceSafetyController(
     if (!opts.overwrite && isNonEmptyDirError(res.error)) {
       updateState({
         pendingL3: {
-          title: "目标目录已有文件，是否先备份再覆盖？",
-          description:
-            "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再导入该本地模板。",
+          title: tr("safetyCtrlOverwriteTitle"),
+          description: tr("safetyCtrlOverwriteLocalDesc"),
           targetSummary: `${tplPath} -> ${dest}`,
-          confirmLabel: "确认执行备份并覆盖",
+          confirmLabel: tr("safetyCtrlOverwriteConfirmBtn"),
           danger: true,
           targetProjectDir: null,
           sessionSeq: sessSeq,
@@ -910,8 +940,11 @@ export function createWorkspaceSafetyController(
       });
       return;
     }
+    const errMsg = res.error?.message ?? "";
     updateState({
-      tplFeedback: `${opts.overwrite ? "覆盖导入失败" : "导入失败"}：${res.error?.message ?? ""}`,
+      tplFeedback: opts.overwrite
+        ? tr("safetyCtrlImportOverwriteFail", { message: errMsg })
+        : tr("safetyCtrlImportFail", { message: errMsg }),
     });
   };
 
@@ -922,7 +955,7 @@ export function createWorkspaceSafetyController(
     const projName = state.importProjName.trim();
     if (state.tplPreview?.recipe_valid === false) {
       updateState({
-        tplFeedback: "模板环境配置语法校验失败（recipe_valid = false），禁止导入。",
+        tplFeedback: tr("safetyCtrlRecipeInvalid"),
       });
       return;
     }
@@ -931,7 +964,9 @@ export function createWorkspaceSafetyController(
     );
     if (missingRequired.length > 0) {
       updateState({
-        tplFeedback: `请先填写必填模板向导参数：${missingRequired.map((f) => f.title || f.key).join("、")}`,
+        tplFeedback: tr("wizardMissingRequiredParams", {
+          fields: missingRequired.map((f) => f.title || f.key).join(", "),
+        }),
       });
       return;
     }
@@ -939,11 +974,10 @@ export function createWorkspaceSafetyController(
     if (state.tplPreview?.signature_trust_level === "unsigned") {
       updateState({
         pendingL3: {
-          title: "警告：模板包缺少数字签名，是否继续导入？",
-          description:
-            "安全预检显示该 .tplpkg 模板包没有数字签名，无法验证作者身份与文件完整性。请仅在确认文件来源完全可信时继续导入。",
-          targetSummary: `${tplPath} -> ${dest}（未签名模板包）`,
-          confirmLabel: "确认执行并允许未签名导入",
+          title: tr("safetyCtrlUnsignedTitle"),
+          description: tr("safetyCtrlUnsignedDesc"),
+          targetSummary: tr("safetyCtrlUnsignedTarget", { tplPath, dest }),
+          confirmLabel: tr("safetyCtrlUnsignedConfirmBtn"),
           danger: true,
           targetProjectDir: null,
           sessionSeq: sessSeq,
@@ -966,9 +1000,8 @@ export function createWorkspaceSafetyController(
     }
     updateState({
       pendingL3: {
-        title: "确认从 .tplpkg 安全导入新项目",
-        description:
-          "导入前将再次校验归档路径穿越与权限清单，并向目标目录写入项目骨架与受控文件。",
+        title: tr("safetyCtrlImportConfirmTitle"),
+        description: tr("safetyCtrlImportConfirmDesc"),
         targetSummary: `${tplPath} -> ${dest}`,
         targetProjectDir: null,
         sessionSeq: sessSeq,
@@ -999,11 +1032,14 @@ export function createWorkspaceSafetyController(
     updateState({
       pendingL3: {
         title: isFollowUpReview
-          ? "确认应用已审核的模板冲突与新增受控路径"
-          : "确认活体模板平滑升级",
+          ? tr("safetyCtrlUpgradeReviewTitle")
+          : tr("safetyCtrlUpgradeTitle"),
         description: isFollowUpReview
-          ? `本次将按您勾选的 ${acceptConflicts.length} 项冲突覆盖和 ${acceptNewManaged.length} 项新增受控路径重新执行升级，并自动生成保护快照；未勾选项仍保持安全保留。`
-          : "升级将自动生成升级前时光机快照，仅更新模板 managed_paths 骨架文件，严格保留您的业务源码；如遇本地改动冲突或新增受控路径将暂停等待您逐项审核。",
+          ? tr("safetyCtrlUpgradeReviewDesc", {
+              conflicts: acceptConflicts.length,
+              newManaged: acceptNewManaged.length,
+            })
+          : tr("safetyCtrlUpgradeDesc"),
         targetSummary: `${targetDir} <= ${tplPath}`,
         danger: isFollowUpReview,
         targetProjectDir: targetDir,
@@ -1032,17 +1068,21 @@ export function createWorkspaceSafetyController(
                 selectedAcceptConflicts: [],
                 selectedAcceptNewManaged: [],
                 tplFeedback: fullyApplied
-                  ? "平滑升级完成：已更新模板受控骨架并保留全部用户业务代码。"
-                  : "升级暂挂待审核：检测到本地受控文件冲突或新增受控路径，当前项目模板锁仍保留原版本，请在下方勾选确认后继续应用。",
+                  ? tr("safetyCtrlUpgradeFullOk")
+                  : tr("safetyCtrlUpgradePendingOk"),
               });
               await loadSafetyData();
             } else {
-              updateState({ tplFeedback: `升级失败：${res.error?.message ?? ""}` });
+              updateState({
+                tplFeedback: tr("safetyCtrlUpgradeFail", { message: res.error?.message ?? "" }),
+              });
             }
           } catch (err) {
             if (!isCurrentProjectSession(targetDir, sessSeq)) return;
             updateState({
-              tplFeedback: `升级失败：${err instanceof Error ? err.message : String(err)}`,
+              tplFeedback: tr("safetyCtrlUpgradeFail", {
+                message: err instanceof Error ? err.message : String(err),
+              }),
             });
           }
         },
@@ -1072,17 +1112,21 @@ export function createWorkspaceSafetyController(
         const list = (res.data as { templates: CloudTemplateItemDto[] }).templates;
         updateState({
           cloudTemplates: list,
-          cloudMsg: `已拉取云端模板目录（共 ${list.length} 个：公开免费免登录 + 已获授权付费模板）。`,
+          cloudMsg: tr("safetyCtrlCloudListOk", { count: list.length }),
         });
       } else {
         updateState({
-          cloudMsg: `拉取云端模板失败：${res.error?.message ?? "请检查云端 API 地址或网络连接"}`,
+          cloudMsg: tr("wizardCloudLoadFailed", {
+            message: res.error?.message ?? tr("wizardCloudLoadFallbackHint"),
+          }),
         });
       }
     } catch (err) {
       if (!mounted || seq !== cloudLoadSeq) return;
       updateState({
-        cloudMsg: `拉取云端模板失败：${err instanceof Error ? err.message : String(err)}`,
+        cloudMsg: tr("wizardCloudLoadFailed", {
+          message: err instanceof Error ? err.message : String(err),
+        }),
       });
     } finally {
       if (mounted && seq === cloudLoadSeq) {
@@ -1098,8 +1142,8 @@ export function createWorkspaceSafetyController(
     const apiBase = state.cloudApiUrl.trim() || null;
     updateState({
       pendingL3: {
-        title: `从云端模板市场安装「${tpl.name}」`,
-        description: `将通过受签发的 CDN/S3 链接下载 .tplpkg（v${tpl.latest_version}）并在完成路径安全校验后实例化到本地目录。`,
+        title: tr("safetyCtrlCloudMarketTitle", { name: tpl.name }),
+        description: tr("wizardCloudInstallDesc", { version: tpl.latest_version }),
         targetSummary: `${tpl.id} -> ${dest}`,
         targetProjectDir: null,
         sessionSeq: sessSeq,
@@ -1118,17 +1162,16 @@ export function createWorkspaceSafetyController(
             });
             if (!mounted || sessSeq !== projectSessionSeq) return;
             if (res.ok) {
-              updateState({ cloudMsg: `云端模板安装成功：${dest}` });
+              updateState({ cloudMsg: tr("wizardCloudInstalled", { dest }) });
               onSelectProjectDir(dest);
               onProjectsChanged();
             } else if (isNonEmptyDirError(res.error)) {
               updateState({
                 pendingL3: {
-                  title: "目标目录已有文件，是否先备份再覆盖？",
-                  description:
-                    "目标目录已有文件，是否先自动创建安全快照再覆盖？确认后将先自动生成时光机保护快照再安装云端模板。",
+                  title: tr("safetyCtrlOverwriteTitle"),
+                  description: tr("safetyCtrlOverwriteCloudDesc"),
                   targetSummary: `${tpl.id} -> ${dest}`,
-                  confirmLabel: "确认执行备份并覆盖",
+                  confirmLabel: tr("safetyCtrlOverwriteConfirmBtn"),
                   danger: true,
                   targetProjectDir: null,
                   sessionSeq: sessSeq,
@@ -1147,28 +1190,38 @@ export function createWorkspaceSafetyController(
                       });
                       if (!mounted || sessSeq !== projectSessionSeq) return;
                       if (retry.ok) {
-                        updateState({ cloudMsg: `已自动备份并安装云端模板至：${dest}` });
+                        updateState({ cloudMsg: tr("wizardCloudOverwriteInstalled", { dest }) });
                         onSelectProjectDir(dest);
                         onProjectsChanged();
                       } else {
-                        updateState({ cloudMsg: `覆盖安装失败：${retry.error?.message ?? ""}` });
+                        updateState({
+                          cloudMsg: tr("wizardInitOverwriteFailed", {
+                            message: retry.error?.message ?? "",
+                          }),
+                        });
                       }
                     } catch (err) {
                       if (!mounted || sessSeq !== projectSessionSeq) return;
                       updateState({
-                        cloudMsg: `覆盖安装失败：${err instanceof Error ? err.message : String(err)}`,
+                        cloudMsg: tr("wizardInitOverwriteFailed", {
+                          message: err instanceof Error ? err.message : String(err),
+                        }),
                       });
                     }
                   },
                 },
               });
             } else {
-              updateState({ cloudMsg: `安装失败：${res.error?.message ?? ""}` });
+              updateState({
+                cloudMsg: tr("wizardCloudInstallFailed", { message: res.error?.message ?? "" }),
+              });
             }
           } catch (err) {
             if (!mounted || sessSeq !== projectSessionSeq) return;
             updateState({
-              cloudMsg: `安装失败：${err instanceof Error ? err.message : String(err)}`,
+              cloudMsg: tr("wizardCloudInstallFailed", {
+                message: err instanceof Error ? err.message : String(err),
+              }),
             });
           }
         },
@@ -1286,7 +1339,7 @@ export function createWorkspaceSafetyController(
     setCallbacks: (cbs: {
       onSelectProjectDir?: (dir: string) => void;
       onProjectsChanged?: () => void;
-      t?: (key: MessageKey) => string;
+      t?: TranslateFn | ((key: MessageKey) => string);
     }) => {
       if (cbs.onSelectProjectDir) onSelectProjectDir = cbs.onSelectProjectDir;
       if (cbs.onProjectsChanged) onProjectsChanged = cbs.onProjectsChanged;

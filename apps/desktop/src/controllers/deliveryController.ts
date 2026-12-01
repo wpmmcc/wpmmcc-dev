@@ -1,3 +1,5 @@
+import { translate, type Locale } from "../i18n";
+
 export interface ComposeProjectNameInput {
   matchedHistoryComposeProjectName?: string | null;
   preparedComposeProjectName?: string | null;
@@ -19,6 +21,7 @@ export interface OfflineDeployCommandsInput {
   archiveName: string;
   targetDirName: string;
   composeProjectName: string;
+  locale?: Locale;
 }
 
 export interface OfflineDeployCommands {
@@ -32,8 +35,12 @@ export interface OfflineDeployCommands {
 export function buildOfflineDeployCommands(
   input: OfflineDeployCommandsInput
 ): OfflineDeployCommands {
-  const { archiveName, targetDirName, composeProjectName } = input;
+  const { archiveName, targetDirName, composeProjectName, locale = "zh" } = input;
   const projectName = composeProjectName.trim() || "<compose_project_name>";
+  const tr = (
+    key: Parameters<typeof translate>[1],
+    vars?: Record<string, string | number>
+  ) => translate(locale, key, vars);
 
   const standardComposeCmd = [
     `mkdir -p ${targetDirName}`,
@@ -44,32 +51,32 @@ export function buildOfflineDeployCommands(
   ].join("\n");
 
   const onePanelCmd = [
-    `# 1. 在 1Panel「文件」中上传并解压 ${archiveName} 至 /opt/apps/${targetDirName}`,
+    tr("deliveryCmd1Panel1", { archive: archiveName, dir: targetDirName }),
     `cd /opt/apps/${targetDirName}`,
     `sh deploy/init-env.sh`,
-    `# 2. 进入 1Panel「容器 -> 编排 -> 创建编排」，选择路径模式指向:`,
+    tr("deliveryCmd1Panel2"),
     `#    /opt/apps/${targetDirName}/deploy/docker-compose.prod.yml`,
-    `#    并加载同级 .env 后点击确认启动`,
+    tr("deliveryCmd1Panel3"),
   ].join("\n");
 
   const baotaCmd = [
-    `# 1. 在宝塔面板「文件」上传 ${archiveName} 并解压至 /www/wwwroot/${targetDirName}`,
+    tr("deliveryCmdBaota1", { archive: archiveName, dir: targetDirName }),
     `cd /www/wwwroot/${targetDirName}`,
     `sh deploy/init-env.sh`,
-    `# 2. 进入宝塔「Docker -> Compose -> 添加 Compose 项目」`,
-    `#    选择 /www/wwwroot/${targetDirName}/deploy/docker-compose.prod.yml 并启动`,
-    `#    或直接在终端运行:`,
+    tr("deliveryCmdBaota2"),
+    tr("deliveryCmdBaota3", { dir: targetDirName }),
+    tr("deliveryCmdBaota4"),
     `docker compose -p ${projectName} -f deploy/docker-compose.prod.yml --env-file .env up -d --build`,
   ].join("\n");
 
   const coolifyDokployCmd = [
-    `# 1. 先在本机或目标机解压并生成安全随机密钥模板:`,
+    tr("deliveryCmdCoolify1"),
     `tar -xzf ${archiveName} -C ${targetDirName} && cd ${targetDirName}`,
     `sh deploy/init-env.sh`,
-    `# 2. 在 Coolify / Dokploy 新建 Docker Compose 应用:`,
-    `#    - Compose 文件路径填写: deploy/docker-compose.prod.yml`,
-    `#    - 将 .env 中生成的环境变量复制粘贴到面板 Environment Variables`,
-    `#    - 点击 Deploy 启动（全程无需向 wpmmcc-dev 提供任何服务器地址或凭据）`,
+    tr("deliveryCmdCoolify2"),
+    tr("deliveryCmdCoolify3"),
+    tr("deliveryCmdCoolify4"),
+    tr("deliveryCmdCoolify5"),
   ].join("\n");
 
   const rollbackCmd = `docker compose -p ${projectName} -f deploy/docker-compose.prod.yml --env-file .env up -d`;

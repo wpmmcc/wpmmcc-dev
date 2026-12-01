@@ -746,6 +746,42 @@ pub struct BoardCard {
     pub changed_files: Vec<String>,
     #[serde(default)]
     pub unattributed_dirty_count: u32,
+    #[serde(default)]
+    pub attributed_files: Vec<String>,
+    #[serde(default)]
+    pub heuristic_mtime_files: Vec<String>,
+    #[serde(default)]
+    pub unattributed_dirty_files: Vec<String>,
+}
+
+/// Lifecycle status of an observed external-agent run (`agent_runs` table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRunStatus {
+    Active,
+    Completed,
+    Abandoned,
+    Unknown,
+}
+
+/// Observed external-agent run / session activity record (`agent_runs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct AgentRunRecord {
+    pub run_id: String,
+    pub project_id: String,
+    pub card_id: Option<String>,
+    pub issue_id: Option<String>,
+    pub agent_id: String,
+    pub session_id: Option<String>,
+    pub worktree_path: Option<String>,
+    pub status: AgentRunStatus,
+    pub command_count: u32,
+    #[specta(type = f64)]
+    pub started_at_ms: i64,
+    #[specta(type = Option<f64>)]
+    pub ended_at_ms: Option<i64>,
+    #[specta(type = f64)]
+    pub updated_at_ms: i64,
 }
 
 /// Human-in-the-loop clarification or architecture choice option.
@@ -914,6 +950,29 @@ pub struct CheckpointRestoreReport {
     pub restored_files_count: u32,
 }
 
+/// Declarative path rename rule in `template.json` (`migrations.renames[]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateRenameRule {
+    pub from: String,
+    pub to: String,
+}
+
+/// Optional declarative migration rules stored inside `.tplpkg` (`template.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateMigrations {
+    #[serde(default)]
+    pub renames: Vec<TemplateRenameRule>,
+}
+
+/// Pending managed-path rename requiring user opt-in during template upgrade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplatePendingRename {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub local_modified: bool,
+}
+
 /// Metadata stored inside `.tplpkg` (`template.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplateManifest {
@@ -932,10 +991,19 @@ pub struct TemplateManifest {
     pub signer_public_key_b64: Option<String>,
     #[serde(default)]
     pub signature_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrations: Option<TemplateMigrations>,
+}
+
+/// Equality condition controlling whether a wizard field is shown and validated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct WizardVisibleWhen {
+    pub key: String,
+    pub equals: String,
 }
 
 /// Parameter definition extracted from a template's `wizard.schema.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplateWizardField {
     pub key: String,
     pub title: String,
@@ -947,6 +1015,18 @@ pub struct TemplateWizardField {
     pub options: Vec<String>,
     #[serde(default)]
     pub required: bool,
+    #[serde(default)]
+    pub pattern: Option<String>,
+    #[serde(default)]
+    pub min_length: Option<u32>,
+    #[serde(default)]
+    pub max_length: Option<u32>,
+    #[serde(default)]
+    pub minimum: Option<f64>,
+    #[serde(default)]
+    pub maximum: Option<f64>,
+    #[serde(default)]
+    pub visible_when: Option<WizardVisibleWhen>,
 }
 
 /// User-modified managed file conflict preserved during template upgrade.
@@ -958,7 +1038,7 @@ pub struct TemplateConflictItem {
 }
 
 /// Dry-run security and contents inspection of a `.tplpkg` archive.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplatePreviewReport {
     pub manifest: TemplateManifest,
     pub file_count: u32,
@@ -1022,6 +1102,14 @@ pub struct TemplateUpgradeReport {
     pub pending_managed_paths: Vec<String>,
     #[serde(default = "default_true_bool")]
     pub fully_applied: bool,
+    #[serde(default)]
+    pub removed_managed_paths: Vec<String>,
+    #[serde(default)]
+    pub deleted_files: Vec<String>,
+    #[serde(default)]
+    pub pending_renames: Vec<TemplatePendingRename>,
+    #[serde(default)]
+    pub renamed_files: Vec<TemplateRenameRule>,
 }
 
 /// Optional commercial cloud account & relay quota snapshot (`free` stays offline & login-free).
@@ -1102,7 +1190,8 @@ pub struct P2pIdentityInfo {
 pub struct SyncFileEntry {
     pub path: String,
     pub blake3: String,
-    pub bytes: u32,
+    #[specta(type = f64)]
+    pub bytes: u64,
 }
 
 /// Summary of packing an incremental E2EE-ready P2P sync bundle.
@@ -1112,9 +1201,23 @@ pub struct SyncPackReport {
     pub bundle_blake3: String,
     pub files_packed: u32,
     pub deleted_count: u32,
-    pub bundle_bytes: u32,
+    #[specta(type = f64)]
+    pub bundle_bytes: u64,
     pub lf_normalized_files: u32,
     pub ignored_count: u32,
+}
+
+/// Preserved conflict artifact created when local and remote P2P sync state diverged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct SyncConflictCopy {
+    pub path: String,
+    #[serde(default)]
+    pub conflict_copy_path: Option<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub local_blake3: Option<String>,
+    #[serde(default)]
+    pub incoming_blake3: Option<String>,
 }
 
 /// Summary of safely applying an incoming P2P sync bundle after auto shadow backup (L3).
@@ -1124,6 +1227,10 @@ pub struct SyncApplyReport {
     pub applied_files: Vec<String>,
     pub deleted_files: Vec<String>,
     pub skipped_protected_files: Vec<String>,
+    #[serde(default)]
+    pub conflict_files: Vec<String>,
+    #[serde(default)]
+    pub conflict_copies: Vec<SyncConflictCopy>,
 }
 
 /// Single entry inside a read-only dry-run P2P diff preview (`p2p.sync.diff`).
@@ -1132,8 +1239,10 @@ pub struct SyncDiffEntry {
     pub path: String,
     pub action: String,
     pub conflict: bool,
-    pub local_bytes: Option<u32>,
-    pub incoming_bytes: Option<u32>,
+    #[specta(type = Option<f64>)]
+    pub local_bytes: Option<u64>,
+    #[specta(type = Option<f64>)]
+    pub incoming_bytes: Option<u64>,
     pub local_blake3: Option<String>,
     pub incoming_blake3: Option<String>,
 }
@@ -1573,6 +1682,19 @@ pub enum CommandRequest {
         #[serde(default)]
         wizard_answers: BTreeMap<String, String>,
     },
+    TemplateUpgradeWithMigrations {
+        template_path: String,
+        #[serde(default)]
+        accept_conflicts: Vec<String>,
+        #[serde(default)]
+        accept_new_managed_paths: Vec<String>,
+        #[serde(default)]
+        accept_delete_paths: Vec<String>,
+        #[serde(default)]
+        accept_renames: Vec<String>,
+        #[serde(default)]
+        wizard_answers: BTreeMap<String, String>,
+    },
     CloudSessionStatus,
     CloudLogin {
         api_base_url: String,
@@ -1720,6 +1842,12 @@ pub enum CommandRequest {
     BoardReleaseLease {
         card_id: String,
     },
+    AgentRunList {
+        #[serde(default)]
+        limit: Option<u32>,
+        #[serde(default)]
+        status: Option<AgentRunStatus>,
+    },
 }
 
 /// Idempotency classification for runtime operation deduplication (`A-01` / `A-02`).
@@ -1852,6 +1980,7 @@ const DESC_TEMPLATE_PACK: CommandDescriptor = desc("template.pack", PermissionLe
 const DESC_TEMPLATE_PREVIEW: CommandDescriptor = desc("template.preview", PermissionLevel::L0Read, None, "wpmmcc.cmd.template_preview.v2", "wpmmcc.res.template_preview.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_TEMPLATE_IMPORT: CommandDescriptor = desc("template.import", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_import.v2", "wpmmcc.res.template_import.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_TEMPLATE_UPGRADE: CommandDescriptor = desc("template.upgrade", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_upgrade.v2", "wpmmcc.res.template_upgrade.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_TEMPLATE_UPGRADE_WITH_MIGRATIONS: CommandDescriptor = desc("template.upgrade_with_migrations", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_upgrade_with_migrations.v2", "wpmmcc.res.template_upgrade.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_CLOUD_SESSION_STATUS: CommandDescriptor = desc("cloud.session.status", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_session_status.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_CLOUD_LOGIN: CommandDescriptor = desc("cloud.login", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_login.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_CLOUD_LOGOUT: CommandDescriptor = desc("cloud.logout", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_logout.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
@@ -1885,6 +2014,7 @@ const DESC_BOARD_CHECKLIST_TOGGLE: CommandDescriptor = desc("board.checklist.tog
 const DESC_AUDIT_LOG_LIST: CommandDescriptor = desc("audit.log.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.audit_log_list.v2", "wpmmcc.res.audit_log_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_ISSUE_CLAIM: CommandDescriptor = desc("issue.claim", PermissionLevel::L1LocalSoftWrite, Some("manage_issues"), "wpmmcc.cmd.issue_claim.v2", "wpmmcc.res.issue_record.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
 const DESC_BOARD_RELEASE_LEASE: CommandDescriptor = desc("board.release_lease", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.board_release_lease.v2", "wpmmcc.res.board_card.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_AGENT_RUN_LIST: CommandDescriptor = desc("agent.run.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.agent_run_list.v2", "wpmmcc.res.agent_run_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -1931,6 +2061,7 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_TEMPLATE_PREVIEW,
     DESC_TEMPLATE_IMPORT,
     DESC_TEMPLATE_UPGRADE,
+    DESC_TEMPLATE_UPGRADE_WITH_MIGRATIONS,
     DESC_CLOUD_SESSION_STATUS,
     DESC_CLOUD_LOGIN,
     DESC_CLOUD_LOGOUT,
@@ -1964,6 +2095,7 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_AUDIT_LOG_LIST,
     DESC_ISSUE_CLAIM,
     DESC_BOARD_RELEASE_LEASE,
+    DESC_AGENT_RUN_LIST,
 ];
 
 impl CommandRequest {
@@ -2013,6 +2145,7 @@ impl CommandRequest {
             Self::TemplatePreview { .. } => &DESC_TEMPLATE_PREVIEW,
             Self::TemplateImport { .. } => &DESC_TEMPLATE_IMPORT,
             Self::TemplateUpgrade { .. } => &DESC_TEMPLATE_UPGRADE,
+            Self::TemplateUpgradeWithMigrations { .. } => &DESC_TEMPLATE_UPGRADE_WITH_MIGRATIONS,
             Self::CloudSessionStatus => &DESC_CLOUD_SESSION_STATUS,
             Self::CloudLogin { .. } => &DESC_CLOUD_LOGIN,
             Self::CloudLogout => &DESC_CLOUD_LOGOUT,
@@ -2046,6 +2179,7 @@ impl CommandRequest {
             Self::AuditLogList { .. } => &DESC_AUDIT_LOG_LIST,
             Self::IssueClaim { .. } => &DESC_ISSUE_CLAIM,
             Self::BoardReleaseLease { .. } => &DESC_BOARD_RELEASE_LEASE,
+            Self::AgentRunList { .. } => &DESC_AGENT_RUN_LIST,
         }
     }
 
@@ -2084,6 +2218,7 @@ impl CommandRequest {
             | Self::DecisionList
             | Self::WorktreeList
             | Self::AuditLogList { .. }
+            | Self::AgentRunList { .. }
             | Self::DeployHistoryList => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
@@ -2123,6 +2258,7 @@ impl CommandRequest {
             | Self::ProjectDelete { .. }
             | Self::TemplateImport { .. }
             | Self::TemplateUpgrade { .. }
+            | Self::TemplateUpgradeWithMigrations { .. }
             | Self::CloudLogin { .. }
             | Self::CloudLogout
             | Self::CloudTemplateInstall { .. }
@@ -2174,6 +2310,7 @@ impl CommandRequest {
                     | Self::WorktreeList
                     | Self::BoardChecklistToggle { .. }
                     | Self::AuditLogList { .. }
+                    | Self::AgentRunList { .. }
                     | Self::DeployHistoryList
                     | Self::BoardReleaseLease { .. }
             )
@@ -2426,7 +2563,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 76);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 78);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -2582,6 +2719,14 @@ mod tests {
                 accept_new_managed_paths: vec![],
                 wizard_answers: BTreeMap::new(),
             },
+            CommandRequest::TemplateUpgradeWithMigrations {
+                template_path: "p".into(),
+                accept_conflicts: vec![],
+                accept_new_managed_paths: vec![],
+                accept_delete_paths: vec![],
+                accept_renames: vec![],
+                wizard_answers: BTreeMap::new(),
+            },
             CommandRequest::CloudSessionStatus,
             CommandRequest::CloudLogin {
                 api_base_url: "http://127.0.0.1".into(),
@@ -2675,6 +2820,7 @@ mod tests {
             CommandRequest::AuditLogList { limit: None },
             CommandRequest::IssueClaim { issue_id: "i".into(), agent_id: None },
             CommandRequest::BoardReleaseLease { card_id: "c".into() },
+            CommandRequest::AgentRunList { limit: Some(20), status: None },
         ];
 
         assert_eq!(all_requests.len(), ALL_COMMAND_DESCRIPTORS.len());
@@ -2768,5 +2914,64 @@ mod tests {
         let exec_round: ExecutionRecord =
             serde_json::from_str(&serde_json::to_string(&exec).unwrap()).unwrap();
         assert_eq!(exec, exec_round);
+    }
+
+    #[test]
+    fn m3b_protocol_extensions_and_backward_compat() {
+        // u64 sizes > u32::MAX roundtrip cleanly without truncation
+        let big: u64 = (u32::MAX as u64) + 123_456_789;
+        let file_entry = SyncFileEntry {
+            path: "assets/model.bin".into(),
+            blake3: "deadbeef".into(),
+            bytes: big,
+        };
+        let round_entry: SyncFileEntry =
+            serde_json::from_str(&serde_json::to_string(&file_entry).unwrap()).unwrap();
+        assert_eq!(round_entry.bytes, big);
+
+        // Legacy BoardCard JSON without attribution fields deserializes cleanly
+        let legacy_card_json = r#"{
+            "card_id":"TASK-1",
+            "title":"Demo",
+            "column":"doing",
+            "note":null,
+            "updated_by":"agent",
+            "updated_at":"2026-12-01T00:00:00Z",
+            "checklist":[],
+            "changed_files":["src/a.rs"],
+            "unattributed_dirty_count":2
+        }"#;
+        let card: BoardCard = serde_json::from_str(legacy_card_json).unwrap();
+        assert_eq!(card.changed_files, vec!["src/a.rs"]);
+        assert_eq!(card.unattributed_dirty_count, 2);
+        assert!(card.attributed_files.is_empty());
+        assert!(card.heuristic_mtime_files.is_empty());
+        assert!(card.unattributed_dirty_files.is_empty());
+
+        // AgentRunList is L0 and non-MCP; TemplateUpgradeWithMigrations is L3 and non-MCP
+        let run_list = CommandRequest::AgentRunList {
+            limit: Some(10),
+            status: Some(AgentRunStatus::Active),
+        };
+        assert_eq!(run_list.permission_level(), PermissionLevel::L0Read);
+        assert!(!run_list.is_mcp_exposed());
+
+        let upg_mig = CommandRequest::TemplateUpgradeWithMigrations {
+            template_path: "t.tplpkg".into(),
+            accept_conflicts: vec![],
+            accept_new_managed_paths: vec![],
+            accept_delete_paths: vec!["deploy/old.yml".into()],
+            accept_renames: vec!["deploy/a.yml->deploy/b.yml".into()],
+            wizard_answers: BTreeMap::new(),
+        };
+        assert_eq!(upg_mig.permission_level(), PermissionLevel::L3HumanOnly);
+        assert!(!upg_mig.is_mcp_exposed());
+
+        // Strictly 10 MCP tools remain
+        let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter_map(|d| d.mcp_tool_name)
+            .collect();
+        assert_eq!(mcp_tools.len(), 10);
     }
 }

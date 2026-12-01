@@ -1,6 +1,8 @@
 //! Thin Tauri 2 adapter delegating runtime execution, preview proxies, L3 tickets,
 //! and typed events to the single per-profile runtime execution owner (`OwnerClient`).
 
+pub mod shell_log;
+
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -15,6 +17,8 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use shell_log::DesktopShellLogger;
 use specta_typescript::{Number, Typescript, Unknown};
 use tauri::{Emitter, Manager, RunEvent};
 use tauri_plugin_dialog::DialogExt;
@@ -28,11 +32,11 @@ use wpmmcc_core_bus::{
 };
 use wpmmcc_pm_engine::watcher::{EchoSuppressor, ProjectWatcher};
 use wpmmcc_protocol::{
-    AdvisoryWarning, BusEvent, CommandDescriptorDto, CommandEnvelope, CommandError, CommandRequest,
-    CommandSurface, ErrorCode, EventsPollResponse, ExecutionRecord, HardwareReport,
-    IdempotencyMode, OperationRecord, OperationState, PreviewProxyInfo,
-    PreviewTelemetryEvent, ProfileRuntimeInfo, ProtocolHandshake, ResponseMeta, RunTargetDef,
-    WpmmccProject,
+    AdvisoryWarning, AgentRunRecord, AgentRunStatus, BusEvent, CommandDescriptorDto,
+    CommandEnvelope, CommandError, CommandRequest, CommandSurface, ErrorCode, EventsPollResponse,
+    ExecutionRecord, HardwareReport, IdempotencyMode, OperationRecord, OperationState,
+    PreviewProxyInfo, PreviewTelemetryEvent, ProfileRuntimeInfo, ProtocolHandshake, ResponseMeta,
+    RunTargetDef, WpmmccProject,
 };
 
 fn generate_ui_secret() -> String {
@@ -342,6 +346,7 @@ fn resolve_project_id_for_operations(project_dir: Option<&str>) -> Option<String
 pub struct AppState {
     pub owner: OwnerManager,
     pub profile_info: ProfileRuntimeInfo,
+    pub shell_logger: DesktopShellLogger,
     pub echo_suppressor: EchoSuppressor,
     pub watcher: StdMutex<Option<ProjectWatcher>>,
     pub event_pump_task: StdMutex<Option<tauri::async_runtime::JoinHandle<()>>>,
@@ -497,6 +502,7 @@ async fn run_hardware_doctor_inner(owner: &OwnerManager) -> HardwareDoctorRespon
 async fn dispatch_command_inner(
     owner: &OwnerManager,
     echo_suppressor: Option<&EchoSuppressor>,
+    shell_logger: Option<&DesktopShellLogger>,
     project_dir: Option<String>,
     request: CommandRequest,
 ) -> DynamicCommandResponse {
@@ -509,8 +515,30 @@ async fn dispatch_command_inner(
     }
     let command_id = request.command_id().to_string();
     let raw = match owner.dispatch_human_ui(path_opt.as_deref(), request).await {
-        Ok(env) => env,
-        Err(err) => CommandEnvelope::failure(command_id, None, err, ResponseMeta::default()),
+        Ok(env) => {
+            if !env.ok
+                && let Some(ref err) = env.error
+                && matches!(err.code, ErrorCode::OwnerUnavailable | ErrorCode::InternalError)
+                && let Some(logger) = shell_logger
+            {
+                logger.log_line(
+                    "ERROR",
+                    "ipc",
+                    &format!("command `{command_id}` failed [{:?}]: {}", err.code, err.message),
+                );
+            }
+            env
+        }
+        Err(err) => {
+            if let Some(logger) = shell_logger {
+                logger.log_line(
+                    "ERROR",
+                    "ipc",
+                    &format!("dispatch `{command_id}` IPC error [{:?}]: {}", err.code, err.message),
+                );
+            }
+            CommandEnvelope::failure(command_id, None, err, ResponseMeta::default())
+        }
     };
     DynamicCommandResponse {
         protocol_version: raw.protocol_version,
@@ -619,6 +647,7 @@ async fn dispatch_command(
     Ok(dispatch_command_inner(
         &state.owner,
         Some(&state.echo_suppressor),
+        Some(&state.shell_logger),
         project_dir,
         request,
     )
@@ -913,7 +942,12 @@ async fn watch_project(
             *guard = Some(w);
             Ok(true)
         }
-        Err(_) => {
+        Err(err) => {
+            state.shell_logger.log_line(
+                "WARN",
+                "fs-watcher",
+                &format!("watch_project failed for `{project_dir}`: {err}"),
+            );
             *guard = None;
             Ok(false)
         }
@@ -1079,6 +1113,8 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         .typ::<CommandDescriptorDto>()
         .typ::<CommandSurface>()
         .typ::<IdempotencyMode>()
+        .typ::<AgentRunRecord>()
+        .typ::<AgentRunStatus>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
                 |_| specta_typescript::define("unknown").into(),
@@ -1123,6 +1159,8 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         .typ::<CommandDescriptorDto>()
         .typ::<CommandSurface>()
         .typ::<IdempotencyMode>()
+        .typ::<AgentRunRecord>()
+        .typ::<AgentRunStatus>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
                 |_| specta_typescript::define("unknown").into(),
@@ -1146,98 +1184,186 @@ fn is_loopback_updater_url(url: &tauri::Url) -> bool {
     )
 }
 
+const DUMMY_SEQUENTIAL_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHdwbW1jYy1kZXYgdXBkYXRlciBwdWJsaWMga2V5ClJXUUFBUUlEQkFVR0J3QUJBZ01FQlFZSENBa0tDd3dORGc4UUVSSVRGQlVXRnhnWkdoc2NIUjRm";
+
+/// Pure-Rust validation of a Minisign updater public key string, failing closed on empty,
+/// malformed, sequential-byte dummy, or uniform-byte placeholder keys.
+pub fn validate_minisign_updater_pubkey(pubkey_b64: &str) -> Result<(), String> {
+    let trimmed = pubkey_b64.trim();
+    if trimmed.is_empty() {
+        return Err("更新签名公钥为空".to_string());
+    }
+    if trimmed == DUMMY_SEQUENTIAL_UPDATER_PUBKEY {
+        return Err("检测到禁止使用的占位测试公钥".to_string());
+    }
+    let decoded_outer = B64
+        .decode(trimmed.as_bytes())
+        .map_err(|e| format!("更新公钥 Base64 解码失败: {e}"))?;
+    let outer_text = std::str::from_utf8(&decoded_outer)
+        .map_err(|_| "更新公钥外层文本非有效 UTF-8".to_string())?;
+    let mut lines = outer_text.lines();
+    let comment_line = lines.next().unwrap_or("").trim();
+    if !comment_line.starts_with("untrusted comment:") {
+        return Err("更新公钥缺少 Minisign 'untrusted comment:' 头".to_string());
+    }
+    let key_line = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "更新公钥缺少第二行密钥体".to_string())?;
+    let raw_key = B64
+        .decode(key_line.as_bytes())
+        .map_err(|e| format!("更新公钥密钥体 Base64 解码失败: {e}"))?;
+    if raw_key.len() != 42 || (!raw_key.starts_with(b"Ed") && !raw_key.starts_with(b"ED")) {
+        return Err("更新公钥必须为 42 字节 Minisign Ed25519 公钥".to_string());
+    }
+    let key_id = &raw_key[2..10];
+    let pk = &raw_key[10..42];
+    let seq_id: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let seq_pk: Vec<u8> = (0u8..32).collect();
+    if pk == seq_pk.as_slice() || key_id == seq_id {
+        return Err("检测到顺序字节占位测试公钥，已拒绝".to_string());
+    }
+    if pk.iter().all(|&b| b == pk[0]) {
+        return Err("检测到全等弱字节无效公钥，已拒绝".to_string());
+    }
+    Ok(())
+}
+
+fn build_desktop_updater_with_overrides<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    custom_endpoint: Option<String>,
+    custom_pubkey: Option<String>,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    let config_pubkey = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let effective_pubkey = custom_pubkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&config_pubkey)
+        .to_string();
+
+    validate_minisign_updater_pubkey(&effective_pubkey).map_err(|reason| {
+        format!("桌面端自动更新器未配置有效签名公钥（已按 fail-closed 拦截）：{reason}")
+    })?;
+
+    let mut builder = app.updater_builder().pubkey(effective_pubkey);
+    if let Some(ref endpoint_raw) = custom_endpoint {
+        let parsed_url = endpoint_raw
+            .parse::<tauri::Url>()
+            .map_err(|err| format!("自定义更新源 URL 无效（{endpoint_raw}）：{err}"))?;
+        if is_loopback_updater_url(&parsed_url) {
+            builder = builder.no_proxy();
+        }
+        builder = builder
+            .endpoints(vec![parsed_url])
+            .map_err(|err| format!("自定义更新源配置被拒绝（{endpoint_raw}）：{err}"))?;
+    }
+
+    builder
+        .build()
+        .map_err(|err| format!("桌面端自动更新器初始化失败：{err}"))
+}
+
 fn build_desktop_updater(app: &tauri::AppHandle) -> Result<tauri_plugin_updater::Updater, String> {
-    let custom_endpoint = read_nonempty_env("WPMMCC_UPDATER_ENDPOINT");
-    let custom_pubkey = read_nonempty_env("WPMMCC_UPDATER_PUBKEY");
-
-    let updater_res = if custom_endpoint.is_some() || custom_pubkey.is_some() {
-        let mut builder = app.updater_builder();
-        if let Some(ref endpoint_raw) = custom_endpoint {
-            let parsed_url = endpoint_raw
-                .parse::<tauri::Url>()
-                .map_err(|err| format!("自定义更新源 URL 无效（{endpoint_raw}）：{err}"))?;
-            if is_loopback_updater_url(&parsed_url) {
-                builder = builder.no_proxy();
-            }
-            builder = builder
-                .endpoints(vec![parsed_url])
-                .map_err(|err| format!("自定义更新源配置被拒绝（{endpoint_raw}）：{err}"))?;
-        }
-        if let Some(pubkey) = custom_pubkey {
-            builder = builder.pubkey(pubkey);
-        }
-        builder.build()
-    } else {
-        app.updater()
-    };
-
-    updater_res.map_err(|err| format!("桌面端自动更新器未启用或签名公钥配置缺失：{err}"))
+    build_desktop_updater_with_overrides(
+        app,
+        read_nonempty_env("WPMMCC_UPDATER_ENDPOINT"),
+        read_nonempty_env("WPMMCC_UPDATER_PUBKEY"),
+    )
 }
 
 #[tauri::command]
 #[specta::specta]
-async fn check_desktop_update(app: tauri::AppHandle) -> UpdateCheckDto {
+async fn check_desktop_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<UpdateCheckDto, String> {
     let current_version = app.package_info().version.to_string();
     let updater = match build_desktop_updater(&app) {
         Ok(u) => u,
         Err(detail) => {
-            return UpdateCheckDto {
+            state.shell_logger.log_line("WARN", "updater", &detail);
+            return Ok(UpdateCheckDto {
                 current_version,
                 update_available: false,
                 latest_version: None,
                 endpoint_configured: false,
                 detail,
-            };
+            });
         }
     };
 
-    match tokio::time::timeout(std::time::Duration::from_secs(4), updater.check()).await {
-        Ok(Ok(Some(update))) => UpdateCheckDto {
-            current_version,
-            update_available: true,
-            latest_version: Some(update.version.clone()),
-            endpoint_configured: true,
-            detail: format!("发现可用更新 v{}（通过 Minisign 签名通道）。", update.version),
+    Ok(
+        match tokio::time::timeout(std::time::Duration::from_secs(4), updater.check()).await {
+            Ok(Ok(Some(update))) => UpdateCheckDto {
+                current_version,
+                update_available: true,
+                latest_version: Some(update.version.clone()),
+                endpoint_configured: true,
+                detail: format!("发现可用更新 v{}（通过 Minisign 签名通道）。", update.version),
+            },
+            Ok(Ok(None)) => UpdateCheckDto {
+                current_version,
+                update_available: false,
+                latest_version: None,
+                endpoint_configured: true,
+                detail: "当前已是最新版本。".to_string(),
+            },
+            Ok(Err(err)) => {
+                let detail = format!("离线或更新源暂不可达，已安全保留当前版本：{err}");
+                state.shell_logger.log_line("ERROR", "updater", &detail);
+                UpdateCheckDto {
+                    current_version,
+                    update_available: false,
+                    latest_version: None,
+                    endpoint_configured: true,
+                    detail,
+                }
+            }
+            Err(_) => {
+                let detail = "更新检查超时（4s），已安全保留当前版本。".to_string();
+                state.shell_logger.log_line("WARN", "updater", &detail);
+                UpdateCheckDto {
+                    current_version,
+                    update_available: false,
+                    latest_version: None,
+                    endpoint_configured: true,
+                    detail,
+                }
+            }
         },
-        Ok(Ok(None)) => UpdateCheckDto {
-            current_version,
-            update_available: false,
-            latest_version: None,
-            endpoint_configured: true,
-            detail: "当前已是最新版本。".to_string(),
-        },
-        Ok(Err(err)) => UpdateCheckDto {
-            current_version,
-            update_available: false,
-            latest_version: None,
-            endpoint_configured: true,
-            detail: format!("离线或更新源暂不可达，已安全保留当前版本：{err}"),
-        },
-        Err(_) => UpdateCheckDto {
-            current_version,
-            update_available: false,
-            latest_version: None,
-            endpoint_configured: true,
-            detail: "更新检查超时（4s），已安全保留当前版本。".to_string(),
-        },
-    }
+    )
 }
 
 #[tauri::command]
 #[specta::specta]
-async fn install_desktop_update(app: tauri::AppHandle) -> UpdateInstallDto {
+async fn install_desktop_update(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<UpdateInstallDto, String> {
     let updater = match build_desktop_updater(&app) {
         Ok(u) => u,
         Err(detail) => {
-            return UpdateInstallDto {
+            state.shell_logger.log_line("ERROR", "updater", &detail);
+            return Ok(UpdateInstallDto {
                 installed: false,
                 version: None,
                 detail,
-            };
+            });
         }
     };
 
-    match updater.check().await {
+    Ok(match updater.check().await {
         Ok(Some(update)) => {
             let version = update.version.clone();
             match update.download_and_install(|_chunk, _total| {}, || {}).await {
@@ -1248,11 +1374,15 @@ async fn install_desktop_update(app: tauri::AppHandle) -> UpdateInstallDto {
                         "已通过 Minisign 验签并安装 v{version}，重启应用后生效。"
                     ),
                 },
-                Err(err) => UpdateInstallDto {
-                    installed: false,
-                    version: Some(version),
-                    detail: format!("更新下载、签名验证或安装失败，已安全保留当前版本：{err}"),
-                },
+                Err(err) => {
+                    let detail = format!("更新下载、签名验证或安装失败，已安全保留当前版本：{err}");
+                    state.shell_logger.log_line("ERROR", "updater", &detail);
+                    UpdateInstallDto {
+                        installed: false,
+                        version: Some(version),
+                        detail,
+                    }
+                }
             }
         }
         Ok(None) => UpdateInstallDto {
@@ -1260,12 +1390,16 @@ async fn install_desktop_update(app: tauri::AppHandle) -> UpdateInstallDto {
             version: None,
             detail: "当前已是最新版本，无需下载安装更新。".to_string(),
         },
-        Err(err) => UpdateInstallDto {
-            installed: false,
-            version: None,
-            detail: format!("更新检查失败（网络或签名源不可用），已安全保留当前版本：{err}"),
-        },
-    }
+        Err(err) => {
+            let detail = format!("更新检查失败（网络或签名源不可用），已安全保留当前版本：{err}");
+            state.shell_logger.log_line("ERROR", "updater", &detail);
+            UpdateInstallDto {
+                installed: false,
+                version: None,
+                detail,
+            }
+        }
+    })
 }
 
 /// Export TypeScript IPC client & types into `apps/desktop/src/bindings.ts`.
@@ -1310,6 +1444,7 @@ async fn forward_bus_events<F>(
 struct UiBridgeState {
     owner: OwnerManager,
     profile_info: ProfileRuntimeInfo,
+    shell_logger: DesktopShellLogger,
     daemon_addr: Option<String>,
     session_token: String,
     dist_dir: Option<PathBuf>,
@@ -1654,7 +1789,16 @@ async fn ui_bridge_dispatch(
     State(state): State<Arc<UiBridgeState>>,
     Json(body): Json<UiDispatchBody>,
 ) -> Json<DynamicCommandResponse> {
-    Json(dispatch_command_inner(&state.owner, None, body.project_dir, body.request).await)
+    Json(
+        dispatch_command_inner(
+            &state.owner,
+            None,
+            Some(&state.shell_logger),
+            body.project_dir,
+            body.request,
+        )
+        .await,
+    )
 }
 
 async fn ui_bridge_run_targets(
@@ -1960,15 +2104,26 @@ async fn ui_bridge_shutdown_signal() {
 /// Headless loopback HTTP UI bridge mode (`--ui-bridge 127.0.0.1:<port>`).
 /// Serves built desktop UI assets with an injected session token and exposes
 /// authenticated loopback IPC endpoints backed by the real `CommandBus` & daemon.
-fn stage_bundled_binaries_with_diagnostics(profile_cfg: &ProfileConfig) -> Option<String> {
+fn stage_bundled_binaries_with_diagnostics(
+    profile_cfg: &ProfileConfig,
+    shell_logger: Option<&DesktopShellLogger>,
+) -> Option<String> {
     match profile_cfg.stage_bundled_binaries() {
         Ok(_) => None,
         Err(err) => {
+            let msg = err.to_string();
             eprintln!(
-                "警告：sidecar 二进制落位失败 ({}): {err}",
+                "警告：sidecar 二进制落位失败 ({}): {msg}",
                 profile_cfg.bin_dir.display()
             );
-            Some(err.to_string())
+            if let Some(logger) = shell_logger {
+                logger.log_line(
+                    "WARN",
+                    "staging",
+                    &format!("sidecar staging failed ({}): {msg}", profile_cfg.bin_dir.display()),
+                );
+            }
+            Some(msg)
         }
     }
 }
@@ -1984,7 +2139,9 @@ pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
 
     let profile_cfg = ProfileConfig::resolve(profile);
     let _ = profile_cfg.ensure_dirs();
-    let _ = stage_bundled_binaries_with_diagnostics(&profile_cfg);
+    let shell_logger = DesktopShellLogger::new(profile_cfg.logs_dir.clone());
+    shell_logger.install_panic_hook();
+    let _ = stage_bundled_binaries_with_diagnostics(&profile_cfg, Some(&shell_logger));
     let profile_info = profile_cfg.to_runtime_info();
     let ui_secret = generate_ui_secret();
     let owner = OwnerManager::new(profile_cfg, ui_secret);
@@ -1993,6 +2150,7 @@ pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
         .enable_all()
         .build()
     else {
+        shell_logger.log_line("ERROR", "ui-bridge", "failed to initialize Tokio runtime");
         eprintln!("错误：无法初始化 Tokio 异步运行时");
         return 1;
     };
@@ -2001,10 +2159,12 @@ pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
         let client = match owner.connect_initial().await {
             Ok(c) => c,
             Err(err) => {
-                eprintln!(
-                    "错误：连接或启动 runtime owner 失败 [{:?}]：{}",
+                let msg = format!(
+                    "连接或启动 runtime owner 失败 [{:?}]：{}",
                     err.code, err.message
                 );
+                shell_logger.log_line("ERROR", "ui-bridge", &msg);
+                eprintln!("错误：{msg}");
                 return 1;
             }
         };
@@ -2017,6 +2177,7 @@ pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
         let state = Arc::new(UiBridgeState {
             owner: owner.clone(),
             profile_info: profile_info.clone(),
+            shell_logger: shell_logger.clone(),
             daemon_addr: daemon_addr.clone(),
             session_token,
             dist_dir,
@@ -2026,7 +2187,9 @@ pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
         let listener = match TcpListener::bind(trimmed_addr).await {
             Ok(l) => l,
             Err(err) => {
-                eprintln!("错误：无法监听回环地址 `{trimmed_addr}`：{err}");
+                let msg = format!("无法监听回环地址 `{trimmed_addr}`：{err}");
+                shell_logger.log_line("ERROR", "ui-bridge", &msg);
+                eprintln!("错误：{msg}");
                 owner.shutdown_if_spawned_and_idle().await;
                 return 1;
             }
@@ -2068,7 +2231,9 @@ pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
 pub fn run_smoke_test(profile: Option<&str>) -> i32 {
     let profile_cfg = ProfileConfig::resolve(profile);
     let _ = profile_cfg.ensure_dirs();
-    let staging_error = stage_bundled_binaries_with_diagnostics(&profile_cfg);
+    let shell_logger = DesktopShellLogger::new(profile_cfg.logs_dir.clone());
+    shell_logger.install_panic_hook();
+    let staging_error = stage_bundled_binaries_with_diagnostics(&profile_cfg, Some(&shell_logger));
     let ui_secret = generate_ui_secret();
     let owner = OwnerManager::new(profile_cfg.clone(), ui_secret);
 
@@ -2881,16 +3046,20 @@ pub fn run(profile: Option<&str>) {
 pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
     let profile_cfg = ProfileConfig::resolve(profile);
     let _ = profile_cfg.ensure_dirs();
-    let staging_error = stage_bundled_binaries_with_diagnostics(&profile_cfg);
+    let shell_logger = DesktopShellLogger::new(profile_cfg.logs_dir.clone());
+    shell_logger.install_panic_hook();
+    let staging_error = stage_bundled_binaries_with_diagnostics(&profile_cfg, Some(&shell_logger));
     let profile_info = profile_cfg.to_runtime_info();
     let ui_secret = generate_ui_secret();
     let owner = OwnerManager::new(profile_cfg, ui_secret);
 
     if let Err(err) = tauri::async_runtime::block_on(owner.connect_initial()) {
-        eprintln!(
-            "错误：Desktop 无法连接或启动 runtime owner [{:?}]：{}",
+        let msg = format!(
+            "Desktop 无法连接或启动 runtime owner [{:?}]：{}",
             err.code, err.message
         );
+        shell_logger.log_line("ERROR", "startup", &msg);
+        eprintln!("错误：{msg}");
     }
 
     #[cfg(not(any(test, debug_assertions, feature = "ui-e2e")))]
@@ -2952,6 +3121,7 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
         .manage(AppState {
             owner,
             profile_info,
+            shell_logger,
             echo_suppressor: EchoSuppressor::new(),
             watcher: StdMutex::new(None),
             event_pump_task: StdMutex::new(None),
@@ -3134,15 +3304,28 @@ mod tests {
     }
 
     #[test]
-    fn updater_config_contains_valid_minisign_pubkey_and_endpoint() {
+    fn updater_config_has_https_endpoint_and_no_dummy_test_pubkey() {
         let cfg_raw = include_str!("../tauri.conf.json");
         let cfg: serde_json::Value = serde_json::from_str(cfg_raw).unwrap();
-        let pubkey = cfg["plugins"]["updater"]["pubkey"].as_str().unwrap();
-        assert!(!pubkey.is_empty());
+        let pubkey = cfg["plugins"]["updater"]["pubkey"].as_str().unwrap().trim();
+        assert_ne!(
+            pubkey, DUMMY_SEQUENTIAL_UPDATER_PUBKEY,
+            "tauri.conf.json must NEVER contain the dummy sequential test key"
+        );
+        if !pubkey.is_empty() {
+            validate_minisign_updater_pubkey(pubkey)
+                .expect("non-empty pubkey in tauri.conf.json must be valid non-dummy Minisign key");
+        }
         let endpoints = cfg["plugins"]["updater"]["endpoints"].as_array().unwrap();
         assert!(!endpoints.is_empty());
         assert!(endpoints[0].as_str().unwrap().starts_with("https://"));
         assert_eq!(cfg["bundle"]["createUpdaterArtifacts"], true);
+
+        let rel_raw = include_str!("../tauri.release.conf.json");
+        assert!(
+            !rel_raw.contains(DUMMY_SEQUENTIAL_UPDATER_PUBKEY),
+            "tauri.release.conf.json must NEVER contain dummy pubkey"
+        );
     }
 
     #[test]
@@ -3295,6 +3478,7 @@ mod tests {
         let state = Arc::new(UiBridgeState {
             owner: owner.clone(),
             profile_info: profile_info.clone(),
+            shell_logger: DesktopShellLogger::new(profile_cfg.logs_dir.clone()),
             daemon_addr: Some(daemon_addr.clone()),
             session_token: token.clone(),
             dist_dir: Some(tmp_dist.clone()),
@@ -3513,6 +3697,7 @@ mod tests {
         let state = Arc::new(UiBridgeState {
             owner: owner.clone(),
             profile_info,
+            shell_logger: DesktopShellLogger::new(profile_cfg.logs_dir.clone()),
             daemon_addr: Some(owner_handle.info().listen_addr.clone()),
             session_token: token.clone(),
             dist_dir: None,
@@ -4087,19 +4272,233 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
 
         let ok_cfg = ProfileConfig::resolve_with_home(&base.join("home-ok"), Some("m05ok"));
-        assert!(stage_bundled_binaries_with_diagnostics(&ok_cfg).is_none());
+        assert!(stage_bundled_binaries_with_diagnostics(&ok_cfg, None).is_none());
 
         let bad_cfg = ProfileConfig::resolve_with_home(&base.join("home-bad"), Some("m05bad"));
         std::fs::create_dir_all(&bad_cfg.data_dir).unwrap();
         // Block bin_dir creation with a regular file
         std::fs::write(&bad_cfg.bin_dir, b"not-a-directory").unwrap();
-        let diag = stage_bundled_binaries_with_diagnostics(&bad_cfg)
+        let shell_logger = DesktopShellLogger::new(bad_cfg.logs_dir.clone());
+        let diag = stage_bundled_binaries_with_diagnostics(&bad_cfg, Some(&shell_logger))
             .expect("blocked bin_dir must return diagnostic error");
         assert!(
             diag.contains("create_bin_dir") && diag.contains(&bad_cfg.bin_dir.to_string_lossy().to_string()),
             "diag={diag}"
         );
+        let shell_log_text = std::fs::read_to_string(shell_logger.active_log_path()).unwrap();
+        assert!(shell_log_text.contains("[staging]"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shell_logger_rotates_three_files_and_redacts_secrets() {
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-shell-log-{}",
+            Uuid::new_v4().simple()
+        ));
+        let logger = DesktopShellLogger::with_limits(base.clone(), 1024, 3);
+        for i in 0..40 {
+            logger.log_line(
+                "ERROR",
+                "ipc",
+                &format!(
+                    "entry-{i:02} failed with Authorization: Bearer secret_tok_{i} and sk-live-abcdef0123456789abcdef payload padding 0123456789abcdef0123456789"
+                ),
+            );
+        }
+
+        let f0 = base.join("desktop-shell.log");
+        let f1 = base.join("desktop-shell.log.1");
+        let f2 = base.join("desktop-shell.log.2");
+        let f3 = base.join("desktop-shell.log.3");
+        assert!(f0.is_file());
+        assert!(f1.is_file());
+        assert!(f2.is_file());
+        assert!(!f3.exists(), "max_files=3 must never create .3");
+
+        for p in [&f0, &f1, &f2] {
+            let txt = std::fs::read_to_string(p).unwrap();
+            assert!(!txt.contains("secret_tok_"), "secret leaked in {p:?}: {txt}");
+            assert!(!txt.contains("sk-live-abcdef"), "API key leaked in {p:?}: {txt}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn updater_loopback_minisign_verifies_valid_and_rejects_tampered_wrong_key_and_dummy_keys() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        fn format_ephemeral_minisign_pubkey(kp: &Ed25519KeyPair, key_id: [u8; 8]) -> String {
+            let mut raw = Vec::with_capacity(42);
+            raw.extend_from_slice(b"Ed");
+            raw.extend_from_slice(&key_id);
+            raw.extend_from_slice(kp.public_key().as_ref());
+            let inner = format!("untrusted comment: ephemeral test key\n{}\n", B64.encode(&raw));
+            B64.encode(inner.as_bytes())
+        }
+
+        fn sign_ephemeral_minisign(
+            kp: &Ed25519KeyPair,
+            key_id: [u8; 8],
+            artifact: &[u8],
+            version: &str,
+        ) -> String {
+            let sig_data = kp.sign(artifact);
+            let mut raw_sig = Vec::with_capacity(74);
+            raw_sig.extend_from_slice(b"Ed");
+            raw_sig.extend_from_slice(&key_id);
+            raw_sig.extend_from_slice(sig_data.as_ref());
+
+            let trusted_comment = format!("timestamp:1700000000\tfile:app.tar.gz\tversion:{version}");
+            let mut global_msg = Vec::with_capacity(64 + trusted_comment.len());
+            global_msg.extend_from_slice(sig_data.as_ref());
+            global_msg.extend_from_slice(trusted_comment.as_bytes());
+            let sig_global = kp.sign(&global_msg);
+
+            let sig_text = format!(
+                "untrusted comment: ephemeral sig\n{}\ntrusted comment: {trusted_comment}\n{}\n",
+                B64.encode(&raw_sig),
+                B64.encode(sig_global.as_ref())
+            );
+            B64.encode(sig_text.as_bytes())
+        }
+
+        let rng = SystemRandom::new();
+        let pkcs8_a = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp_a = Ed25519KeyPair::from_pkcs8(pkcs8_a.as_ref()).unwrap();
+        let key_id_a: [u8; 8] = [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x17, 0x28];
+        let pub_a = format_ephemeral_minisign_pubkey(&kp_a, key_id_a);
+
+        let pkcs8_b = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp_b = Ed25519KeyPair::from_pkcs8(pkcs8_b.as_ref()).unwrap();
+        let key_id_b: [u8; 8] = [0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22];
+        let pub_b = format_ephemeral_minisign_pubkey(&kp_b, key_id_b);
+
+        let valid_artifact = b"wpmmcc-valid-release-tarball-payload-v9.9.9".to_vec();
+        let tampered_artifact = b"wpmmcc-TAMPERED-release-tarball-payload-v9".to_vec();
+        let sig_a = sign_ephemeral_minisign(&kp_a, key_id_a, &valid_artifact, "9.9.9");
+
+        let tamper_flag = Arc::new(AtomicBool::new(false));
+        let tamper_for_srv = tamper_flag.clone();
+        let valid_for_srv = valid_artifact.clone();
+        let tampered_for_srv = tampered_artifact.clone();
+        let sig_for_srv = sig_a.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let dl_url = format!("{base_url}/app.tar.gz");
+
+        let router = Router::new()
+            .route(
+                "/update.json",
+                get(move || {
+                    let dl_url = dl_url.clone();
+                    let sig_for_srv = sig_for_srv.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "version": "9.9.9",
+                            "notes": "Ephemeral Minisign loopback test",
+                            "pub_date": "2026-12-01T00:00:00Z",
+                            "url": dl_url,
+                            "signature": sig_for_srv
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/app.tar.gz",
+                get(move || {
+                    let tamper = tamper_for_srv.load(Ordering::SeqCst);
+                    let bytes = if tamper {
+                        tampered_for_srv.clone()
+                    } else {
+                        valid_for_srv.clone()
+                    };
+                    async move { bytes }
+                }),
+            );
+
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut ctx = tauri::test::mock_context(tauri::test::noop_assets());
+        ctx.config_mut().plugins.0.insert(
+            "updater".to_string(),
+            serde_json::json!({
+                "pubkey": "",
+                "endpoints": ["https://releases.wpmmcc.dev/desktop/latest.json"]
+            }),
+        );
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(ctx)
+            .expect("mock tauri app");
+        let endpoint = format!("{base_url}/update.json");
+
+        // 1. Dummy sequential key and empty key MUST fail closed before making any HTTP call
+        assert!(
+            build_desktop_updater_with_overrides(
+                app.handle(),
+                Some(endpoint.clone()),
+                Some(DUMMY_SEQUENTIAL_UPDATER_PUBKEY.to_string()),
+            )
+            .is_err()
+        );
+        assert!(
+            build_desktop_updater_with_overrides(
+                app.handle(),
+                Some(endpoint.clone()),
+                Some(String::new()),
+            )
+            .is_err()
+        );
+
+        // 2. Valid key A + valid artifact passes Minisign verification and returns exact bytes
+        let updater_ok = build_desktop_updater_with_overrides(
+            app.handle(),
+            Some(endpoint.clone()),
+            Some(pub_a.clone()),
+        )
+        .unwrap();
+        let update_ok = updater_ok.check().await.unwrap().expect("update available");
+        assert_eq!(update_ok.version, "9.9.9");
+        let downloaded = update_ok.download(|_, _| {}, || {}).await.unwrap();
+        assert_eq!(downloaded, valid_artifact);
+
+        // 3. Tampered artifact bytes MUST fail Minisign signature verification
+        tamper_flag.store(true, Ordering::SeqCst);
+        let updater_tamper = build_desktop_updater_with_overrides(
+            app.handle(),
+            Some(endpoint.clone()),
+            Some(pub_a),
+        )
+        .unwrap();
+        let update_tamper = updater_tamper.check().await.unwrap().expect("update available");
+        assert!(
+            update_tamper.download(|_, _| {}, || {}).await.is_err(),
+            "tampered artifact must be rejected by Minisign verification"
+        );
+
+        // 4. Wrong key B MUST fail Minisign signature verification
+        tamper_flag.store(false, Ordering::SeqCst);
+        let updater_wrong = build_desktop_updater_with_overrides(
+            app.handle(),
+            Some(endpoint),
+            Some(pub_b),
+        )
+        .unwrap();
+        let update_wrong = updater_wrong.check().await.unwrap().expect("update available");
+        assert!(
+            update_wrong.download(|_, _| {}, || {}).await.is_err(),
+            "wrong public key must be rejected by Minisign verification"
+        );
+
+        srv_task.abort();
     }
 }

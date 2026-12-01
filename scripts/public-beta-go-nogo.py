@@ -15,12 +15,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib.util
 import json
 import os
 import pathlib
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 sys.dont_write_bytecode = True
@@ -73,7 +75,40 @@ def _load_license_module(scripts_dir: pathlib.Path) -> Any:
     return module
 
 
-def check_gate_01_packaging_deeplinks(root: pathlib.Path) -> GateResult:
+DUMMY_SEQUENTIAL_UPDATER_PUBKEY = (
+    "dW50cnVzdGVkIGNvbW1lbnQ6IHdwbW1jYy1kZXYgdXBkYXRlciBwdWJsaWMga2V5"
+    "ClJXUUFBUUlEQkFVR0J3QUJBZ01FQlFZSENBa0tDd3dORGc4UUVSSVRGQlVXRnhnWkdoc2NIUjRm"
+)
+
+
+def _validate_minisign_pubkey_str(pubkey: str) -> tuple[bool, str]:
+    trimmed = pubkey.strip()
+    if not trimmed:
+        return True, "empty (awaiting CI TAURI_UPDATER_PUBKEY injection)"
+    if trimmed == DUMMY_SEQUENTIAL_UPDATER_PUBKEY:
+        return False, "forbidden dummy sequential test pubkey detected"
+    try:
+        outer = base64.b64decode(trimmed, validate=True).decode("utf-8")
+        lines = [ln.strip() for ln in outer.splitlines() if ln.strip()]
+        if len(lines) < 2 or not lines[0].startswith("untrusted comment:"):
+            return False, "missing Minisign untrusted comment header"
+        raw_key = base64.b64decode(lines[1], validate=True)
+        if len(raw_key) != 42 or raw_key[:2] not in (b"Ed", b"ED"):
+            return False, "invalid 42-byte Minisign Ed25519 key payload"
+        key_id = raw_key[2:10]
+        pk = raw_key[10:42]
+        if pk == bytes(range(32)) or key_id == bytes(range(8)):
+            return False, "dummy sequential bytes detected in Minisign pubkey"
+        if len(set(pk)) <= 1:
+            return False, "uniform/all-zero Minisign pubkey rejected"
+        return True, "valid non-dummy Minisign pubkey"
+    except Exception as exc:
+        return False, f"malformed Minisign pubkey: {exc}"
+
+
+def check_gate_01_packaging_deeplinks(
+    root: pathlib.Path, *, release_strict: bool = False
+) -> GateResult:
     checks: list[CheckItem] = []
     tauri_dir = root / "apps" / "desktop" / "src-tauri"
 
@@ -82,14 +117,23 @@ def check_gate_01_packaging_deeplinks(root: pathlib.Path) -> GateResult:
         conf = json.loads(_read_text(conf_path))
         updater = conf.get("plugins", {}).get("updater", {})
         endpoints = updater.get("endpoints", [])
+        pubkey = str(updater.get("pubkey") or "").strip()
         csp = conf.get("app", {}).get("security", {}).get("csp", "")
+        pubkey_ok, pubkey_detail = _validate_minisign_pubkey_str(pubkey)
+        if release_strict and not pubkey:
+            env_pub = os.environ.get("WPMMCC_RELEASE_PUBKEY", "").strip()
+            if env_pub:
+                pubkey_ok, pubkey_detail = _validate_minisign_pubkey_str(env_pub)
+            else:
+                pubkey_ok = False
+                pubkey_detail = "empty pubkey rejected under --release-strict"
         checks.append(
             CheckItem(
-                "tauri.conf.json updater artifacts & endpoints",
+                "tauri.conf.json updater artifacts, endpoints & non-dummy pubkey",
                 bool(conf.get("bundle", {}).get("createUpdaterArtifacts"))
-                and bool(updater.get("pubkey"))
+                and pubkey_ok
                 and any("https://releases.wpmmcc.dev/" in ep for ep in endpoints),
-                f"endpoints={endpoints}",
+                f"endpoints={endpoints}, pubkey_status={pubkey_detail}",
             )
         )
         checks.append(
@@ -104,7 +148,8 @@ def check_gate_01_packaging_deeplinks(root: pathlib.Path) -> GateResult:
 
     rel_conf_path = tauri_dir / "tauri.release.conf.json"
     if rel_conf_path.is_file():
-        rel_conf = json.loads(_read_text(rel_conf_path))
+        rel_txt = _read_text(rel_conf_path)
+        rel_conf = json.loads(rel_txt)
         ext_bins = set(rel_conf.get("bundle", {}).get("externalBin", []))
         has_bins = {"binaries/wpmmcc-dev", "binaries/wpmmcc-dev-mcp"}.issubset(ext_bins)
         has_hooks = (
@@ -112,11 +157,14 @@ def check_gate_01_packaging_deeplinks(root: pathlib.Path) -> GateResult:
             and rel_conf.get("bundle", {}).get("windows", {}).get("nsis", {}).get("installerHooks")
             == "windows/hooks.nsh"
         )
+        rel_pub = str(rel_conf.get("plugins", {}).get("updater", {}).get("pubkey") or "").strip()
+        rel_pub_ok, _ = _validate_minisign_pubkey_str(rel_pub)
+        no_dummy = DUMMY_SEQUENTIAL_UPDATER_PUBKEY not in rel_txt and rel_pub_ok
         checks.append(
             CheckItem(
-                "tauri.release.conf.json sidecars & OS hooks",
-                has_bins and has_hooks,
-                f"externalBin={sorted(ext_bins)}",
+                "tauri.release.conf.json sidecars, OS hooks & zero dummy keys",
+                has_bins and has_hooks and no_dummy,
+                f"externalBin={sorted(ext_bins)}, clean_signing={no_dummy}",
             )
         )
     else:
@@ -188,11 +236,25 @@ def check_gate_01_packaging_deeplinks(root: pathlib.Path) -> GateResult:
             "aarch64-unknown-linux-gnu",
         ]
         missing = [t for t in expected_targets if t not in wf_text]
+        tag_step_m = re.search(
+            r"Build & Publish Tauri 2 Desktop Release Bundle \(tag push\).*?(?=\n\s*-\s*name:|\Z)",
+            wf_text,
+            re.S,
+        )
+        tag_step_body = tag_step_m.group(0) if tag_step_m else ""
+        has_fail_closed_guard = (
+            "Enforce fail-closed release signing keys on tag builds" in wf_text
+            and "TAURI_SIGNING_PRIVATE_KEY" in wf_text
+            and "TAURI_UPDATER_PUBKEY" in wf_text
+            and "createUpdaterArtifacts" not in tag_step_body
+        )
         checks.append(
             CheckItem(
-                "6-platform release CI workflow",
-                not missing,
-                "all 6 targets present" if not missing else f"missing={missing}",
+                "6-platform release CI workflow & fail-closed tag signing",
+                not missing and has_fail_closed_guard,
+                "all 6 targets present + fail-closed tag signing enforced"
+                if (not missing and has_fail_closed_guard)
+                else f"missing={missing}, fail_closed_tag_signing={has_fail_closed_guard}",
             )
         )
     else:
@@ -741,6 +803,23 @@ def check_gate_04_postgres_s3_and_dr(root: pathlib.Path) -> GateResult:
     else:
         checks.append(CheckItem("deploy/docker-compose.prod.yml exists", False, f"Missing {compose_path}"))
 
+    runbook_path = root / "docs" / "ops-dr-runbook.md"
+    if runbook_path.is_file():
+        rb_txt = _read_text(runbook_path)
+        rb_ok = all(
+            tok in rb_txt
+            for tok in ("RPO", "RTO", "backup-postgres.sh", "restore-drill.sh", "alerts.yml")
+        )
+        checks.append(
+            CheckItem(
+                "docs/ops-dr-runbook.md documents RPO/RTO, backup/restore drills & alerts",
+                rb_ok,
+                "docs/ops-dr-runbook.md verified" if rb_ok else "missing required DR sections",
+            )
+        )
+    else:
+        checks.append(CheckItem("docs/ops-dr-runbook.md exists", False, f"Missing {runbook_path}"))
+
     return _make_gate(
         4,
         "cloud_postgres_s3_and_dr",
@@ -898,12 +977,14 @@ def check_gate_06_relay_and_observability(root: pathlib.Path) -> GateResult:
             and "cloud-api:8787" in prom_txt
             and "relay-server:8788" in prom_txt
             and "/metrics" in prom_txt
+            and "rule_files" in prom_txt
+            and "alerts.yml" in prom_txt
         )
         checks.append(
             CheckItem(
-                "deploy/prometheus.yml 15s scrape targets",
+                "deploy/prometheus.yml 15s scrape targets & alerts.yml rule_files",
                 prom_ok,
-                "cloud-api:8787 + relay-server:8788 /metrics",
+                "cloud-api:8787 + relay-server:8788 /metrics + rule_files: [alerts.yml]",
             )
         )
     else:
@@ -919,6 +1000,72 @@ def check_gate_06_relay_and_observability(root: pathlib.Path) -> GateResult:
             f"cloud_api_metrics={cloud_metrics}, relay_server_metrics={relay_metrics}",
         )
     )
+
+    alerts_path = root / "deploy" / "alerts.yml"
+    compose_path = root / "deploy" / "docker-compose.prod.yml"
+    compose_mounts_alerts = (
+        compose_path.is_file()
+        and "./alerts.yml:/etc/prometheus/alerts.yml" in _read_text(compose_path)
+    )
+    if alerts_path.is_file():
+        alerts_txt = _read_text(alerts_path)
+        required_alerts = (
+            "WpmmccCloudApiDown",
+            "WpmmccRelayServerDown",
+            "WpmmccCloudApiHigh5xxRate",
+            "WpmmccRelayUsageOutboxBacklog",
+        )
+        missing_alerts = [a for a in required_alerts if f"alert: {a}" not in alerts_txt]
+        has_structure = (
+            "groups:" in alerts_txt
+            and "rules:" in alerts_txt
+            and "expr:" in alerts_txt
+            and "labels:" in alerts_txt
+        )
+        emitted_metrics = set(re.findall(r"\b(wpmmcc_(?:cloud|relay)_[a-z0-9_]+)\b", cloud_combined + "\n" + relay_combined))
+        expr_lines = "\n".join(re.findall(r"^\s*expr:\s*(.+)$", alerts_txt, re.M))
+        referenced_metrics = sorted(
+            set(re.findall(r"\b(wpmmcc_(?:cloud|relay)_[a-z0-9_]+)\b", expr_lines))
+        )
+        unknown_metrics = [m for m in referenced_metrics if m not in emitted_metrics]
+
+        promtool_detail = "promtool_not_installed"
+        promtool_ok = True
+        promtool_bin = shutil.which("promtool")
+        if promtool_bin:
+            proc = subprocess.run(
+                [promtool_bin, "check", "rules", str(alerts_path)],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            promtool_ok = proc.returncode == 0
+            promtool_detail = "promtool=PASS" if promtool_ok else f"promtool=FAIL({proc.stderr.strip()})"
+
+        alerts_ok = (
+            has_structure
+            and not missing_alerts
+            and not unknown_metrics
+            and compose_mounts_alerts
+            and promtool_ok
+        )
+        checks.append(
+            CheckItem(
+                "deploy/alerts.yml Prometheus rule syntax, compose mount & /metrics parity",
+                alerts_ok,
+                (
+                    f"referenced_metrics={len(referenced_metrics)}, unknown_metrics={unknown_metrics}, "
+                    f"compose_mounted={compose_mounts_alerts}, {promtool_detail}"
+                )
+                if alerts_ok
+                else (
+                    f"structure={has_structure}, missing_alerts={missing_alerts}, "
+                    f"unknown_metrics={unknown_metrics}, compose_mounted={compose_mounts_alerts}, {promtool_detail}"
+                ),
+            )
+        )
+    else:
+        checks.append(CheckItem("deploy/alerts.yml exists", False, f"Missing {alerts_path}"))
 
     return _make_gate(
         6,
@@ -1237,10 +1384,10 @@ def check_gate_10_diagnostics_and_deploy_hygiene(root: pathlib.Path) -> GateResu
     )
 
 
-def run_all_gates(root: pathlib.Path) -> list[GateResult]:
+def run_all_gates(root: pathlib.Path, *, release_strict: bool = False) -> list[GateResult]:
     lic_mod = _load_license_module(root / "scripts")
     return [
-        check_gate_01_packaging_deeplinks(root),
+        check_gate_01_packaging_deeplinks(root, release_strict=release_strict),
         check_gate_02_free_tier_desktop_ux(root),
         check_gate_03_mcp_zero_l3_firewall(root),
         check_gate_04_postgres_s3_and_dr(root),
@@ -1303,6 +1450,16 @@ DYNAMIC_LOCAL_SUITES: tuple[tuple[str, str], ...] = (
 )
 
 PRODUCTION_RELEASE_BLOCKERS: tuple[dict[str, str], ...] = (
+    {
+        "id": "prod_gate_updater_signing_keys",
+        "title": "production Minisign updater keypair & CI tag-release signing secrets",
+        "status": "REQUIRED_BEFORE_PUBLIC_BETA",
+        "target_maturity": "生产实测已验证",
+        "detail": (
+            "Provision offline/CI TAURI_SIGNING_PRIVATE_KEY and matching non-dummy TAURI_UPDATER_PUBKEY "
+            "before cutting any v* release tag (test keys are strictly excluded from tauri.conf.json)."
+        ),
+    },
     {
         "id": "prod_gate_6os_signed_installers",
         "title": "6-OS clean-machine signed installer install/upgrade/uninstall",
@@ -1565,10 +1722,15 @@ def main() -> int:
         default=None,
         help="Write the formatted report (JSON if --json is set, otherwise text) to PATH.",
     )
+    parser.add_argument(
+        "--release-strict",
+        action="store_true",
+        help="Fail Gate 1 if tauri.conf.json / WPMMCC_RELEASE_PUBKEY lacks a non-empty production Minisign pubkey.",
+    )
     args = parser.parse_args()
 
     root = args.repo_root.resolve()
-    results = run_all_gates(root)
+    results = run_all_gates(root, release_strict=args.release_strict)
     payload = build_audit_payload(root, results, args.evidence)
 
     if args.json:

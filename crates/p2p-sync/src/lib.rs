@@ -1049,4 +1049,213 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn sync_conflict_preserves_local_diverged_file_and_writes_conflict_copy() {
+        let g = TempGuard::new("conflict-preserve");
+        let peer_a = g.0.join("peer_a");
+        let peer_b = g.0.join("peer_b");
+        for dir in [&peer_a, &peer_b] {
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("wpmmcc.json"), "{\"project_id\":\"p1\"}\n").unwrap();
+            fs::write(dir.join("src/a.txt"), "base-a\n").unwrap();
+            fs::write(dir.join("src/b.txt"), "base-b\n").unwrap();
+            fs::write(dir.join("src/del_dirty.txt"), "base-del-dirty\n").unwrap();
+            fs::write(dir.join("src/del_clean.txt"), "base-del-clean\n").unwrap();
+        }
+
+        // Base v1 manifest shared by both peers
+        let bundle_v1 = g.0.join("v1.tar.zst");
+        let (_rep_v1, base_manifest) =
+            sync_bundle::pack_incremental_sync_bundle_with_manifest(&peer_a, &bundle_v1, None)
+                .unwrap();
+
+        // Peer B locally diverges on a.txt and del_dirty.txt (leaves b.txt and del_clean.txt untouched)
+        fs::write(peer_b.join("src/a.txt"), "peer-b-local-edit\n").unwrap();
+        fs::write(peer_b.join("src/del_dirty.txt"), "peer-b-modified-keep-me\n").unwrap();
+
+        // Peer A edits a.txt & b.txt, and deletes del_dirty.txt & del_clean.txt
+        fs::write(peer_a.join("src/a.txt"), "peer-a-remote-edit\n").unwrap();
+        fs::write(peer_a.join("src/b.txt"), "peer-a-fast-forward-b\n").unwrap();
+        fs::remove_file(peer_a.join("src/del_dirty.txt")).unwrap();
+        fs::remove_file(peer_a.join("src/del_clean.txt")).unwrap();
+
+        let bundle_v2 = g.0.join("v2.tar.zst");
+        let (_rep_v2, _) = sync_bundle::pack_incremental_sync_bundle_with_manifest(
+            &peer_a,
+            &bundle_v2,
+            Some(&base_manifest),
+        )
+        .unwrap();
+
+        let opts = sync_bundle::SyncApplyOptions {
+            local_base_manifest: Some(base_manifest.clone()),
+            conflict_node_id: Some("nd_peerA".to_string()),
+            preserve_unbased_conflicts: true,
+            bounds: sync_bundle::SyncBoundsConfig::default(),
+        };
+
+        // Dry-run diff marks a.txt & del_dirty.txt as conflict=true, b.txt & del_clean.txt as conflict=false
+        let diff = chunked::diff_sync_bundle_against_workspace_with_options(&peer_b, &bundle_v2, &opts)
+            .unwrap();
+        assert_eq!(diff.conflict_count, 2, "diff={diff:?}");
+        let b_entry = diff.entries.iter().find(|e| e.path == "src/b.txt").unwrap();
+        assert!(!b_entry.conflict);
+
+        let report =
+            sync_bundle::apply_sync_bundle_with_options(&peer_b, &bundle_v2, &opts).unwrap();
+        // Peer B's local a.txt preserved; incoming written to .sync-conflict-nd_peerA
+        assert_eq!(
+            fs::read_to_string(peer_b.join("src/a.txt")).unwrap(),
+            "peer-b-local-edit\n"
+        );
+        assert_eq!(
+            fs::read_to_string(peer_b.join("src/a.txt.sync-conflict-nd_peerA")).unwrap(),
+            "peer-a-remote-edit\n"
+        );
+        // Clean fast-forward applied
+        assert_eq!(
+            fs::read_to_string(peer_b.join("src/b.txt")).unwrap(),
+            "peer-a-fast-forward-b\n"
+        );
+        // Clean delete applied, dirty delete preserved
+        assert!(!peer_b.join("src/del_clean.txt").exists());
+        assert_eq!(
+            fs::read_to_string(peer_b.join("src/del_dirty.txt")).unwrap(),
+            "peer-b-modified-keep-me\n"
+        );
+        assert!(report.conflict_files.contains(&"src/a.txt".to_string()));
+        assert!(report.conflict_files.contains(&"src/del_dirty.txt".to_string()));
+        assert!(
+            report
+                .conflict_copies
+                .iter()
+                .any(|c| c.path == "src/a.txt"
+                    && c.conflict_copy_path.as_deref() == Some("src/a.txt.sync-conflict-nd_peerA"))
+        );
+        assert!(
+            report
+                .conflict_copies
+                .iter()
+                .any(|c| c.path == "src/del_dirty.txt"
+                    && c.conflict_copy_path.is_none()
+                    && c.reason == "local_modified_vs_remote_delete")
+        );
+    }
+
+    #[test]
+    fn sync_bounds_reject_oversized_file_and_bundle_early_and_stream_crlf_across_chunks() {
+        let g = TempGuard::new("bounds-stream");
+        let src = g.0.join("src_ws");
+        let dst = g.0.join("dst_ws");
+        fs::create_dir_all(src.join("data")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("wpmmcc.json"), "{\"project_id\":\"p1\"}\n").unwrap();
+        fs::write(dst.join("wpmmcc.json"), "{\"project_id\":\"p1\"}\n").unwrap();
+
+        // Construct a file > 64 KiB with CRLF split across chunk boundaries and multi-byte UTF-8
+        let mut big_crlf = String::new();
+        for idx in 0..4000 {
+            big_crlf.push_str(&format!("行{idx:04}: 中文UTF8边界测试-payload-1234567890\r\n"));
+        }
+        fs::write(src.join("data/big.txt"), big_crlf.as_bytes()).unwrap();
+
+        // Tight max_file_bytes rejects before reading full file
+        let too_small_file = sync_bundle::SyncBoundsConfig {
+            max_file_bytes: 1024,
+            ..sync_bundle::SyncBoundsConfig::default()
+        };
+        let err_pack = sync_bundle::pack_incremental_sync_bundle_with_options(
+            &src,
+            &g.0.join("fail.tar.zst"),
+            None,
+            too_small_file,
+        )
+        .unwrap_err();
+        assert!(
+            err_pack.to_string().contains("SYNC_FILE_TOO_LARGE"),
+            "err={err_pack}"
+        );
+
+        // Stream pack with small stream_chunk_bytes (4096) to force multi-chunk UTF-8 + CRLF boundary normalization
+        let stream_bounds = sync_bundle::SyncBoundsConfig {
+            max_file_bytes: 2 * 1024 * 1024,
+            max_bundle_bytes: 2 * 1024 * 1024,
+            max_uncompressed_total_bytes: 4 * 1024 * 1024,
+            max_metadata_json_bytes: 1024 * 1024,
+            stream_chunk_bytes: 4096,
+        };
+        let bundle = g.0.join("ok.tar.zst");
+        let (pack_rep, _) = sync_bundle::pack_incremental_sync_bundle_with_options(
+            &src,
+            &bundle,
+            None,
+            stream_bounds,
+        )
+        .unwrap();
+        assert_eq!(pack_rep.lf_normalized_files, 1);
+
+        // Tight max_bundle_bytes rejects on apply BEFORE opening archive
+        let tiny_bundle_opts = sync_bundle::SyncApplyOptions {
+            bounds: sync_bundle::SyncBoundsConfig {
+                max_bundle_bytes: 32,
+                ..stream_bounds
+            },
+            ..sync_bundle::SyncApplyOptions::default()
+        };
+        let err_apply =
+            sync_bundle::apply_sync_bundle_with_options(&dst, &bundle, &tiny_bundle_opts)
+                .unwrap_err();
+        assert!(
+            err_apply.to_string().contains("SYNC_BUNDLE_TOO_LARGE"),
+            "err={err_apply}"
+        );
+        assert!(!dst.join("data/big.txt").exists());
+
+        // Apply with streaming bounds succeeds and writes LF-normalized UTF-8 content
+        let ok_opts = sync_bundle::SyncApplyOptions {
+            bounds: stream_bounds,
+            ..sync_bundle::SyncApplyOptions::default()
+        };
+        let apply_rep = sync_bundle::apply_sync_bundle_with_options(&dst, &bundle, &ok_opts).unwrap();
+        assert!(apply_rep.applied_files.contains(&"data/big.txt".to_string()));
+        let applied_text = fs::read_to_string(dst.join("data/big.txt")).unwrap();
+        assert_eq!(applied_text, big_crlf.replace("\r\n", "\n"));
+    }
+
+    #[tokio::test]
+    async fn transport_rejects_oversized_push_and_pull_early_with_bundle_too_large() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener =
+            transport::DirectSyncListener::bind_with_limits("127.0.0.1:0", None, None, 1024)
+                .await
+                .unwrap();
+
+        // Client claiming 10 GiB PUSH without allocating on server must get ERR BUNDLE_TOO_LARGE immediately
+        let stream = tokio::net::TcpStream::connect(&listener.addr).await.unwrap();
+        let mut reader = BufReader::new(stream);
+        reader
+            .get_mut()
+            .write_all(b"PUSH shr_big xfer_big 1 10737418240\n")
+            .await
+            .unwrap();
+        reader.get_mut().flush().await.unwrap();
+        let mut reply = String::new();
+        reader.read_line(&mut reply).await.unwrap();
+        assert_eq!(reply.trim(), "ERR BUNDLE_TOO_LARGE");
+
+        // Client helper enforces max_bundle_bytes before connecting
+        let err = transport::direct_push_bundle_with_limit(
+            &listener.addr,
+            "shr_big",
+            "xfer_big",
+            1,
+            &vec![1u8; 2048],
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("SYNC_BUNDLE_TOO_LARGE"));
+    }
 }

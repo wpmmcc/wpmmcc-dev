@@ -74,7 +74,7 @@ function fileBasename(rawPath: string): string {
 }
 
 export default function DeliveryTab({ projectDir, refreshToken }: Props) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const activeProjectRef = useRef(projectDir);
   const historySeqRef = useRef(0);
 
@@ -183,7 +183,9 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
     setBundleOutput(
       res.ok
         ? JSON.stringify(res.data, null, 2)
-        : `打包被门禁拦截：${res.error?.message ?? "未知错误"}`
+        : t("deliveryPrepareBlocked", {
+            message: res.error?.message ?? t("issuesUnknownError"),
+          })
     );
     if (res.ok) {
       await loadDeployHistory(targetDir, false);
@@ -223,7 +225,7 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
           null;
         const headerLines: string[] = [];
         if (archivePath) {
-          headerLines.push(`归档路径: ${archivePath}`);
+          headerLines.push(`${t("deliveryExportArchivePrefix")} ${archivePath}`);
         }
         if (sha256) {
           headerLines.push(`SHA256: ${sha256}`);
@@ -239,7 +241,11 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
         setLastExportedVersion(targetVer.replace(/^v/, ""));
         await loadDeployHistory(targetDir, true);
       } else {
-        setBundleOutput(`导出 .tar.gz 失败：${res.error?.message ?? "未知错误"}`);
+        setBundleOutput(
+          t("deliveryExportFailed", {
+            message: res.error?.message ?? t("issuesUnknownError"),
+          })
+        );
       }
     } finally {
       setExportBusy(false);
@@ -262,7 +268,7 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
     const publicKeyB64 = registryPubkey.trim();
     if (!url || !publicKeyB64) {
       setRegistryResult(null);
-      setRegistryError("URL / local path and Ed25519 public key (Base64) are required.");
+      setRegistryError(t("registryRefreshMissingParams"));
       return;
     }
     setRegistryBusy(true);
@@ -279,7 +285,7 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
         setRegistryResult(res.data as RegistryRefreshReportDto);
       } else {
         setRegistryResult(null);
-        setRegistryError(res.error?.message ?? "签名清单热更新失败");
+        setRegistryError(res.error?.message ?? t("registryRefreshFailed"));
       }
     } finally {
       setRegistryBusy(false);
@@ -335,6 +341,7 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
     archiveName,
     targetDirName,
     composeProjectName,
+    locale,
   });
 
   const guideTabs: Array<{
@@ -345,41 +352,41 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
   }> = [
     {
       id: "docker_compose",
-      label: "标准 Linux Docker Compose",
+      label: t("deliveryGuideTabCompose"),
       steps: [
-        `1. 使用您自己的 scp / SFTP / 跳板机工具将 ${archiveName} 上传至目标 Linux 服务器（建议先校验 SHA256）。`,
-        `2. 解压归档并运行 sh deploy/init-env.sh 自动生成安全随机数据库/会话口令并写入 .env（如有外部第三方 API Key 按提示补齐）。`,
-        "3. 执行下方 docker compose 命令以后台模式构建并启动容器编排。",
+        t("deliveryGuideComposeStep1", { archive: archiveName }),
+        t("deliveryGuideComposeStep2"),
+        t("deliveryGuideComposeStep3"),
       ],
       command: standardComposeCmd,
     },
     {
       id: "1panel",
-      label: "1Panel 面板",
+      label: t("deliveryGuideTab1Panel"),
       steps: [
-        `1. 登录您自己的 1Panel 面板，在「文件」中上传 ${archiveName} 并解压。`,
-        "2. 在面板终端进入解压目录执行 sh deploy/init-env.sh 初始化 .env 并检查外部密钥。",
-        "3. 进入「容器 -> 编排 -> 创建编排」，以路径模式指向 deploy/docker-compose.prod.yml 并加载同级 .env 后启动。",
+        t("deliveryGuide1PanelStep1", { archive: archiveName }),
+        t("deliveryGuide1PanelStep2"),
+        t("deliveryGuide1PanelStep3"),
       ],
       command: onePanelCmd,
     },
     {
       id: "baota",
-      label: "宝塔面板",
+      label: t("deliveryGuideTabBaota"),
       steps: [
-        `1. 在宝塔面板「文件」中上传 ${archiveName} 并解压至站点/应用目录。`,
-        "2. 打开宝塔终端执行 sh deploy/init-env.sh 生成 .env 生产环境变量。",
-        "3. 进入「Docker -> Compose -> 添加 Compose 项目」，指向 deploy/docker-compose.prod.yml 启动服务。",
+        t("deliveryGuideBaotaStep1", { archive: archiveName }),
+        t("deliveryGuideBaotaStep2"),
+        t("deliveryGuideBaotaStep3"),
       ],
       command: baotaCmd,
     },
     {
       id: "coolify_dokploy",
-      label: "Coolify & Dokploy",
+      label: t("deliveryGuideTabCoolify"),
       steps: [
-        "1. 在 Coolify 或 Dokploy 面板中新建 Docker Compose 类型应用，上传或同步本交付目录。",
-        "2. 指定 Compose 编排文件路径为 deploy/docker-compose.prod.yml。",
-        "3. 将 .env.prod.example 或 sh deploy/init-env.sh 生成的变量填入面板 Environment Variables 后点击部署。",
+        t("deliveryGuideCoolifyStep1"),
+        t("deliveryGuideCoolifyStep2"),
+        t("deliveryGuideCoolifyStep3"),
       ],
       command: coolifyDokployCmd,
     },
@@ -394,61 +401,52 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
         <div>
           <div className="flex items-center gap-2">
             <PackageCheck className="h-5 w-5 text-emerald-600" />
-            <h2 className="text-base font-semibold">标准交付打包与 5 项安全门禁</h2>
+            <h2 className="text-base font-semibold">{t("deliveryTitle")}</h2>
           </div>
-          <p className="mt-0.5 text-xs text-slate-500">
-            发版前自动检查密钥泄露、敏感文件与未修问题，通过后即可生成并导出标准离线部署归档与文档。
-          </p>
+          <p className="mt-0.5 text-xs text-slate-500">{t("deliverySubtitle")}</p>
         </div>
 
         <div className="flex flex-wrap gap-2 text-xs">
           <input
             value={version}
             onChange={(e) => setVersion(e.target.value)}
-            placeholder="版本号如 1.0.0"
+            placeholder={t("deliveryVersionPlaceholder")}
             className="w-32 rounded-lg border border-slate-200 px-3 py-1.5 font-mono"
           />
           <button
             onClick={() => void handlePreflight()}
             className="rounded-lg border border-slate-200 px-3 py-1.5 font-medium hover:bg-slate-50"
           >
-            运行发版体检
+            {t("deliveryPreflightBtn")}
           </button>
           <button
             onClick={() => void handlePrepareBundle()}
             className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
           >
-            生成标准交付包
+            {t("deliveryPrepareBtn")}
           </button>
           <button
             onClick={() => setConfirmExportOpen(true)}
             disabled={exportBusy}
             className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
-            导出交付包 .tar.gz（需人工确认）
+            {t("deliveryExportBtn")}
           </button>
         </div>
 
         {(isExistingVersion || isSameAsLastExported) && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900">
             <span>
-              {isExistingVersion ? (
-                <>
-                  提示：版本 <code>v{normalizedTypedVersion}</code> 已存在历史交付包，重新打包会自动把旧包备份至{" "}
-                  <code>.wpmmcc-dev/artifacts/release-backups/</code>。建议递增为新版本号。
-                </>
-              ) : (
-                <>
-                  提示：当前版本 <code>v{normalizedTypedVersion}</code> 刚已导出，如需再次发布建议递增版本号以免覆盖历史包。
-                </>
-              )}
+              {isExistingVersion
+                ? t("deliveryExistingVerHint", { ver: normalizedTypedVersion })
+                : t("deliverySameVerHint", { ver: normalizedTypedVersion })}
             </span>
             <button
               type="button"
               onClick={() => setVersion(nextVersionTarget)}
               className="rounded border border-amber-300 bg-white px-2 py-0.5 font-mono text-[11px] font-medium text-amber-900 hover:bg-amber-100"
             >
-              使用建议版本 ({nextVersionTarget})
+              {t("deliveryUseSuggestedVer", { ver: nextVersionTarget })}
             </button>
           </div>
         )}
@@ -474,8 +472,10 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
                       : "text-emerald-600"
                 }`}
               />
-              {preflight.passed ? "安全门禁通过" : `拦截：${preflight.error_count} 个高危项`}
-              （告警 {preflight.warning_count}）
+              {preflight.passed
+                ? t("deliveryGatePassed")
+                : t("deliveryGateBlocked", { count: preflight.error_count })}
+              {t("deliveryGateWarnings", { count: preflight.warning_count })}
             </div>
             {preflight.findings.map((f, idx) => {
               const isErr = f.severity.toLowerCase() === "error";
@@ -518,23 +518,23 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
           <div>
             <div className="flex items-center gap-2">
               <Wifi className="h-5 w-5 text-slate-800" />
-              <h2 className="text-base font-semibold">2 秒并发镜像测速</h2>
+              <h2 className="text-base font-semibold">{t("deliveryMirrorTitle")}</h2>
             </div>
-            <p className="mt-0.5 text-xs text-slate-500">
-              安装工具或依赖较慢时，一键测试国内外软件源延迟，自动择优加速下载。
-            </p>
+            <p className="mt-0.5 text-xs text-slate-500">{t("deliveryMirrorSubtitle")}</p>
           </div>
           <button
             onClick={() => void handleRaceMirrors()}
             className="shrink-0 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
           >
-            立即测速择优
+            {t("deliveryMirrorRaceBtn")}
           </button>
         </div>
         {mirrorResult ? (
           <div className="space-y-2 text-xs">
             <div className="rounded-lg bg-emerald-50 p-2.5 text-emerald-900">
-              最优源：<code>{mirrorResult.winner_url ?? "无可用候选"}</code> ({mirrorResult.latency_ms} ms)
+              {t("deliveryMirrorWinner")}{" "}
+              <code>{mirrorResult.winner_url ?? t("deliveryMirrorNoCandidate")}</code> (
+              {mirrorResult.latency_ms} ms)
             </div>
             {mirrorResult.tested.map((m) => (
               <div
@@ -543,15 +543,13 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
               >
                 <span className="font-medium">{m.name}</span>
                 <span className={m.ok ? "text-emerald-700" : "text-rose-600"}>
-                  {m.ok ? `${m.latency_ms} ms` : m.error ?? "失败"}
+                  {m.ok ? `${m.latency_ms} ms` : m.error ?? t("deliveryMirrorFailed")}
                 </span>
               </div>
             ))}
           </div>
         ) : (
-          <p className="text-xs text-slate-500">
-            点击「立即测速择优」并发测试国内外候选源，2 秒内选出最快下载镜像。
-          </p>
+          <p className="text-xs text-slate-500">{t("deliveryMirrorIdleHint")}</p>
         )}
       </section>
 
@@ -623,7 +621,7 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
               )}
             </div>
           ) : (
-            <span>尚未执行热更新；填写官方签名清单地址与公钥后点击右上角按钮即可验证更新。</span>
+            <span>{t("registryRefreshIdleHint")}</span>
           )}
         </div>
       </section>
@@ -636,14 +634,17 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
         <div>
           <div className="flex items-center gap-2">
             <BookOpen className="h-5 w-5 text-emerald-600" />
-            <h2 className="text-base font-semibold">本地已导出交付包记录 &amp; 离线部署文档速查</h2>
+            <h2 className="text-base font-semibold">{t("deliveryGuidesTitle")}</h2>
           </div>
           <div className="mt-2 flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-950">
             <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
             <span>
-              <strong>安全边界说明：</strong>wpmmcc-dev 专注本地开发、测试与生成离线可直接部署的标准交付包（含{" "}
-              <code>deploy/docker-compose.prod.yml</code>、<code>deploy/init-env.sh</code> 与{" "}
-              <code>DEPLOY.md</code>），<strong>永不连接您的生产服务器，也绝不收集或存储任何服务器地址、SSH 密钥、密码或运维面板 Token。</strong>
+              <strong>{t("deliveryBoundaryTitle")}</strong>
+              {t("deliveryBoundaryBodyPrefix")}
+              <code>deploy/docker-compose.prod.yml</code>, <code>deploy/init-env.sh</code>,{" "}
+              <code>DEPLOY.md</code>
+              {t("deliveryBoundaryBodyMid")}
+              <strong>{t("deliveryBoundaryBodyStrong")}</strong>
             </span>
           </div>
         </div>
@@ -666,18 +667,18 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-semibold text-slate-700">
               <History className="h-3.5 w-3.5 text-slate-500" />
-              <span>本地已导出交付包历史记录 ({deployHistory.length})</span>
+              <span>{t("deliveryHistoryTitle", { count: deployHistory.length })}</span>
             </div>
             {existingVersions.length > 0 && (
               <span className="font-mono text-[11px] text-slate-500">
-                已有版本：{existingVersions.map((v) => `v${v}`).join(", ")}
+                {t("deliveryExistingVersionsPrefix", {
+                  versions: existingVersions.map((v) => `v${v}`).join(", "),
+                })}
               </span>
             )}
           </div>
           {deployHistory.length === 0 ? (
-            <p className="text-[11px] text-slate-500">
-              尚未导出本地交付归档；点击上方「导出交付包 .tar.gz（需人工确认）」后，导出的路径、项目名与 SHA256 校验值将持久化记录在此。
-            </p>
+            <p className="text-[11px] text-slate-500">{t("deliveryHistoryEmpty")}</p>
           ) : (
             <div className="max-h-56 space-y-1.5 overflow-auto">
               {[...deployHistory].reverse().map((item, idx) => (
@@ -702,22 +703,22 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
                       onClick={() => setVersion(item.version.replace(/^v/, ""))}
                       className="rounded border border-slate-200 px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50"
                     >
-                      以此版本预览部署命令
+                      {t("deliveryPreviewVersionBtn")}
                     </button>
                   </div>
                   {item.archive_path && (
                     <div className="break-all font-mono text-[10px] text-slate-700">
-                      归档路径：{item.archive_path}
+                      {t("deliveryHistoryArchiveLabel", { path: item.archive_path })}
                     </div>
                   )}
                   {item.bundle_dir && (
                     <div className="break-all font-mono text-[10px] text-slate-500">
-                      交付目录：{item.bundle_dir}
+                      {t("deliveryHistoryBundleLabel", { path: item.bundle_dir })}
                     </div>
                   )}
                   {item.sha256 && (
                     <div className="break-all font-mono text-[10px] text-slate-500">
-                      SHA256：{item.sha256}
+                      SHA256: {item.sha256}
                     </div>
                   )}
                 </div>
@@ -746,7 +747,7 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
               ))}
             </div>
             <span className="font-mono text-[11px] text-slate-500">
-              当前命令版本：v{guideVersion}
+              {t("deliveryGuideCurrentVer", { ver: guideVersion })}
             </span>
           </div>
 
@@ -759,7 +760,9 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-medium text-slate-600">
-                离线部署参考命令（完整细节亦已自动写入交付包内 <code>DEPLOY.md</code>）
+                {t("deliveryGuideCmdCaptionPrefix")}
+                <code>DEPLOY.md</code>
+                {t("deliveryGuideCmdCaptionSuffix")}
               </span>
               <button
                 type="button"
@@ -768,11 +771,11 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
               >
                 {copiedGuideKey === activeGuide.id ? (
                   <>
-                    <Check className="h-3 w-3 text-emerald-600" /> 已复制命令
+                    <Check className="h-3 w-3 text-emerald-600" /> {t("deliveryCopiedCmdBtn")}
                   </>
                 ) : (
                   <>
-                    <Copy className="h-3 w-3" /> 复制部署命令
+                    <Copy className="h-3 w-3" /> {t("deliveryCopyCmdBtn")}
                   </>
                 )}
               </button>
@@ -783,19 +786,19 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
           </div>
 
           <div className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-[11px] text-slate-600">
-            <span className="font-semibold text-slate-700">发版回滚指引：</span>
-            若上线后发现异常，可直接使用上一个稳定版本的交付目录执行{" "}
-            <code>{rollbackCmd}</code>{" "}
-            快速回滚，并可在本机「安全与模板」页还原发版前的影子时光机快照。
+            <span className="font-semibold text-slate-700">{t("deliveryRollbackTitle")}</span>
+            {t("deliveryRollbackPrefix")}
+            <code>{rollbackCmd}</code>
+            {t("deliveryRollbackSuffix")}
           </div>
         </div>
       </section>
 
       <ConfirmL3Modal
         open={confirmExportOpen}
-        title="确认导出交付包 .tar.gz"
-        description="本次操作需人工确认，将打包当前版本交付包为 .tar.gz 归档并输出归档路径与 SHA256 校验值。"
-        targetSummary={`release_export · v${version} (${projectDir.trim() || "当前项目目录"})`}
+        title={t("deliveryExportModalTitle")}
+        description={t("deliveryExportModalDesc")}
+        targetSummary={`release_export · v${version} (${projectDir.trim() || t("deliveryCurrentDirFallback")})`}
         busy={exportBusy}
         onCancel={() => setConfirmExportOpen(false)}
         onConfirm={() => void executeExportBundle()}

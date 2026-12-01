@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   Check,
   CheckCircle2,
@@ -16,8 +17,11 @@ import type { RunTargetDef_Serialize } from "../bindings";
 import { useI18n } from "../i18n";
 import {
   dispatch,
+  listAgentRuns,
   listRunTargets,
   type AgentAdapterDto,
+  type AgentRunRecordDto,
+  type AgentRunStatus,
   type IssueRecordDto,
   type RunExecutionDto,
 } from "../services/bridge";
@@ -25,6 +29,9 @@ import {
 interface Props {
   projectDir: string;
   refreshToken?: number;
+  initialIssues?: IssueRecordDto[];
+  initialAdapters?: AgentAdapterDto[];
+  initialAgentRuns?: AgentRunRecordDto[];
 }
 
 interface InlineRetestResult {
@@ -55,18 +62,39 @@ function adapterSortRank(adp: AgentAdapterDto): number {
   return 3;
 }
 
-export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
-  const { t, lang } = useI18n();
+function formatEpochMs(ms: number | null | undefined): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) {
+    return "-";
+  }
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? String(ms) : d.toLocaleString();
+}
+
+export default function IssuesAgentsTab({
+  projectDir,
+  refreshToken,
+  initialIssues,
+  initialAdapters,
+  initialAgentRuns,
+}: Props) {
+  const { t } = useI18n();
   const reqSeqRef = useRef(0);
+  const runsSeqRef = useRef(0);
   const activeProjectRef = useRef(projectDir);
 
-  const [issues, setIssues] = useState<IssueRecordDto[]>([]);
+  const [issues, setIssues] = useState<IssueRecordDto[]>(initialIssues ?? []);
   const [runTargets, setRunTargets] = useState<RunTargetDef_Serialize[]>([]);
-  const [adapters, setAdapters] = useState<AgentAdapterDto[]>([]);
+  const [adapters, setAdapters] = useState<AgentAdapterDto[]>(initialAdapters ?? []);
   const [scanningAdapters, setScanningAdapters] = useState(false);
   const [showMoreAdapters, setShowMoreAdapters] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // External-Agent Run Observability (`agent_runs`, read-only L0)
+  const [agentRuns, setAgentRuns] = useState<AgentRunRecordDto[]>(initialAgentRuns ?? []);
+  const [agentRunsLoading, setAgentRunsLoading] = useState(false);
+  const [agentRunsError, setAgentRunsError] = useState<string | null>(null);
+  const [runStatusFilter, setRunStatusFilter] = useState<AgentRunStatus | "all">("all");
 
   // Direct Issue creation form (F4)
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -124,18 +152,86 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
     }
   };
 
+  const formatAgentRunStatus = (
+    status: AgentRunStatus
+  ): { label: string; className: string } => {
+    switch (status) {
+      case "active":
+        return {
+          label: t("agentRunsStatusActive"),
+          className: "border-emerald-200 bg-emerald-100 text-emerald-800",
+        };
+      case "completed":
+        return {
+          label: t("agentRunsStatusCompleted"),
+          className: "border-sky-200 bg-sky-100 text-sky-800",
+        };
+      case "abandoned":
+        return {
+          label: t("agentRunsStatusAbandoned"),
+          className: "border-amber-200 bg-amber-100 text-amber-900",
+        };
+      default:
+        return {
+          label: t("agentRunsStatusUnknown"),
+          className: "border-slate-300 bg-slate-200 text-slate-800",
+        };
+    }
+  };
+
+  const loadAgentRuns = async (
+    explicitDir?: string,
+    statusOverride?: AgentRunStatus | "all"
+  ) => {
+    const targetDir = explicitDir ?? activeProjectRef.current;
+    const dirOrNull = targetDir.trim() || null;
+    const statusFilter = statusOverride ?? runStatusFilter;
+    const seq = ++runsSeqRef.current;
+    setAgentRunsLoading(true);
+    setAgentRunsError(null);
+    try {
+      const res = await listAgentRuns(dirOrNull, {
+        status: statusFilter === "all" ? null : statusFilter,
+        limit: 50,
+      });
+      if (seq !== runsSeqRef.current || activeProjectRef.current !== targetDir) {
+        return;
+      }
+      if (res.ok) {
+        setAgentRuns(res.runs);
+      } else {
+        setAgentRunsError(
+          t("agentRunsLoadFailed", {
+            message: res.errorMessage ?? t("issuesUnknownError"),
+          })
+        );
+      }
+    } finally {
+      if (seq === runsSeqRef.current && activeProjectRef.current === targetDir) {
+        setAgentRunsLoading(false);
+      }
+    }
+  };
+
   const loadData = async (explicitDir?: string) => {
     const targetDir = explicitDir ?? activeProjectRef.current;
     const dirOrNull = targetDir.trim() || null;
     const seq = ++reqSeqRef.current;
+    const runsSeq = ++runsSeqRef.current;
     setScanningAdapters(true);
+    setAgentRunsLoading(true);
+    setAgentRunsError(null);
     try {
-      const [issRes, adpRes, targetsList] = await Promise.all([
+      const [issRes, adpRes, targetsList, runsRes] = await Promise.all([
         dirOrNull
           ? dispatch(dirOrNull, { command: "issue_list", params: { status: null } })
           : Promise.resolve(null),
         dispatch(dirOrNull, { command: "agent_scan" }),
         dirOrNull ? listRunTargets(dirOrNull) : Promise.resolve([]),
+        listAgentRuns(dirOrNull, {
+          status: runStatusFilter === "all" ? null : runStatusFilter,
+          limit: 50,
+        }),
       ]);
       if (seq !== reqSeqRef.current || activeProjectRef.current !== targetDir) {
         return;
@@ -150,9 +246,23 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
         setAdapters(adpRes.data as AgentAdapterDto[]);
       }
       setRunTargets(targetsList);
+      if (runsSeq === runsSeqRef.current) {
+        if (runsRes.ok) {
+          setAgentRuns(runsRes.runs);
+        } else {
+          setAgentRunsError(
+            t("agentRunsLoadFailed", {
+              message: runsRes.errorMessage ?? t("issuesUnknownError"),
+            })
+          );
+        }
+      }
     } finally {
       if (seq === reqSeqRef.current && activeProjectRef.current === targetDir) {
         setScanningAdapters(false);
+        if (runsSeq === runsSeqRef.current) {
+          setAgentRunsLoading(false);
+        }
       }
     }
   };
@@ -160,8 +270,11 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
   useEffect(() => {
     activeProjectRef.current = projectDir;
     reqSeqRef.current += 1;
+    runsSeqRef.current += 1;
     setIssues([]);
     setRunTargets([]);
+    setAgentRuns([]);
+    setAgentRunsError(null);
     setRetestResults({});
     setSelectedRetestTargets({});
     setIssueActionMsg(null);
@@ -197,19 +310,13 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
   const handleCreateDirectIssue = async () => {
     if (!hasProjectDir) {
       setIssueActionIsError(true);
-      setIssueActionMsg(
-        lang === "en"
-          ? "Please select or create a project directory above before reporting an issue."
-          : "请先在顶部选择或创建一个项目目录，再提交问题反馈。"
-      );
+      setIssueActionMsg(t("issuesNeedProjectDir"));
       return;
     }
     const title = newIssueTitle.trim();
     if (!title) {
       setIssueActionIsError(true);
-      setIssueActionMsg(
-        lang === "en" ? "Please enter a brief issue title." : "请先填写简短的问题标题。"
-      );
+      setIssueActionMsg(t("issuesNeedTitle"));
       return;
     }
     setCreatingIssue(true);
@@ -237,18 +344,14 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
         setNewIssueTargetId("");
         setShowCreateForm(false);
         setIssueActionIsError(false);
-        setIssueActionMsg(
-          lang === "en"
-            ? "Issue created! Connected AI coding tools can claim and fix it."
-            : "已新建问题反馈，AI 编程工具可自动认领并修复。"
-        );
+        setIssueActionMsg(t("issuesCreateSuccess"));
         await loadData(targetDir);
       } else {
         setIssueActionIsError(true);
         setIssueActionMsg(
-          lang === "en"
-            ? `Failed to create issue: ${res.error?.message ?? "Unknown error"}`
-            : `新建问题失败：${res.error?.message ?? "未知错误"}`
+          t("issuesCreateFailed", {
+            message: res.error?.message ?? t("issuesUnknownError"),
+          })
         );
       }
     } finally {
@@ -292,8 +395,7 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
             issueStatus: iss.status,
             replayedInputs,
             ok: false,
-            error:
-              res.error?.message ?? (lang === "en" ? "Retest execution failed" : "重跑验证失败"),
+            error: res.error?.message ?? t("issueRetestExecutionFailed"),
           },
         }));
       } else if (res.data) {
@@ -336,20 +438,14 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
     if (res.ok) {
       setIssueActionIsError(false);
       setIssueActionMsg(
-        approved
-          ? lang === "en"
-            ? `Verified ${id} as fixed and closed.`
-            : `已确认 ${id} 修复通过并关闭问题。`
-          : lang === "en"
-            ? `Reopened ${id} for AI rework.`
-            : `已将 ${id} 打回重修，AI 工具将重新处理。`
+        approved ? t("issuesVerifyApproved", { id }) : t("issuesVerifyRejected", { id })
       );
     } else {
       setIssueActionIsError(true);
       setIssueActionMsg(
-        lang === "en"
-          ? `Verification failed: ${res.error?.message ?? "Unknown error"}`
-          : `验收操作失败：${res.error?.message ?? "未知错误"}`
+        t("issuesVerifyFailed", {
+          message: res.error?.message ?? t("issuesUnknownError"),
+        })
       );
     }
     await loadData(targetDir);
@@ -361,11 +457,7 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
   ) => {
     const dirOrNull = projectDir.trim() || null;
     if (scope === "project" && !dirOrNull) {
-      setFeedbackMsg(
-        lang === "en"
-          ? "Please select a project directory above before running project-scoped setup."
-          : "请先选择或填写当前项目目录，再执行项目插件接入。"
-      );
+      setFeedbackMsg(t("agentsNeedProjectForScope"));
       return;
     }
     const res = await dispatch(dirOrNull, {
@@ -382,23 +474,25 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
           .filter((v): v is string => typeof v === "string" && v.length > 0)
           .join(" / ");
         setFeedbackMsg(
-          lang === "en"
-            ? `Configured project-scoped plugin for ${agentId}${writtenTarget ? ` (${writtenTarget})` : ""} without touching global user config.`
-            : `已完成 ${agentId} 项目插件接入：仅写入当前项目 .agents/plugins/wpmmcc-dev/ 或项目 MCP 配置${writtenTarget ? `（${writtenTarget}）` : ""}，未触碰任何全局用户配置。`
+          t("agentsInstalledProjectMsg", {
+            id: agentId,
+            target: writtenTarget ? ` (${writtenTarget})` : "",
+          })
         );
       } else {
         setFeedbackMsg(
-          lang === "en"
-            ? `Updated ${agentId} MCP config and synced SKILL.md${dirOrNull ? " + project rule bridge" : ""} (original config backed up safely).`
-            : `已安全更新 ${agentId} MCP 配置并同步 SKILL.md${dirOrNull ? "及项目规则桥接文件" : ""}（保留全部原配置并已备份）。`
+          t("agentsInstalledGlobalMsg", {
+            id: agentId,
+            bridge: dirOrNull ? t("agentsInstalledGlobalBridge") : "",
+          })
         );
       }
       await loadData(projectDir);
     } else {
       setFeedbackMsg(
-        lang === "en"
-          ? `Configuration failed: ${res.error?.message ?? "Unknown error"}`
-          : `配置失败：${res.error?.message ?? "未知错误"}`
+        t("agentsInstallFailedMsg", {
+          message: res.error?.message ?? t("issuesUnknownError"),
+        })
       );
     }
   };
@@ -415,19 +509,15 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
     if (res.ok) {
       setFeedbackMsg(
         scope === "project"
-          ? lang === "en"
-            ? `Removed project-scoped ${agentId} plugin & MCP entry (global config untouched).`
-            : `已干净移除当前项目中 ${agentId} 的项目插件与 MCP 配置（未触碰全局用户配置）。`
-          : lang === "en"
-            ? `Removed wpmmcc-dev MCP entry and workflow skill from ${agentId}.`
-            : `已干净移除 ${agentId} 中的 wpmmcc-dev MCP 与工作流技能节点。`
+          ? t("agentsUninstalledProjectMsg", { id: agentId })
+          : t("agentsUninstalledGlobalMsg", { id: agentId })
       );
       await loadData(projectDir);
     } else {
       setFeedbackMsg(
-        lang === "en"
-          ? `Uninstall failed: ${res.error?.message ?? "Unknown error"}`
-          : `卸载失败：${res.error?.message ?? "未知错误"}`
+        t("agentsUninstallFailedMsg", {
+          message: res.error?.message ?? t("issuesUnknownError"),
+        })
       );
     }
   };
@@ -438,11 +528,7 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
       setCopiedId(agentId);
       setTimeout(() => setCopiedId((prev) => (prev === agentId ? null : prev)), 2000);
     } catch {
-      setFeedbackMsg(
-        lang === "en"
-          ? "Copy failed; please select and copy the JSON snippet below manually."
-          : "复制失败，请手动选中下方 JSON 片段复制。"
-      );
+      setFeedbackMsg(t("agentsCopySnippetFailed"));
     }
   };
 
@@ -461,23 +547,13 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
       adp.mcp_binary_exists === true && adp.mcp_handshake_ok === false;
     const projectBtnDisabled = !hasProjectDir || isGlobalOnly;
     const projectBtnTooltip = isGlobalOnly
-      ? lang === "en"
-        ? "This tool only supports global configuration; use 1-Click Setup on the right."
-        : "该工具仅支持全局配置，请使用右侧一键配置"
+      ? t("agentsTooltipGlobalOnly")
       : hasProjectDir
-        ? lang === "en"
-          ? "Writes only to this project's .agents/plugins/wpmmcc-dev/ or project MCP config; never touches global user config."
-          : "仅写入当前项目 .agents/plugins/wpmmcc-dev/ 或项目 MCP 配置，不触碰全局用户配置"
-        : lang === "en"
-          ? "Select or enter a project directory above first"
-          : "请先在顶部选择或填写当前项目目录";
+        ? t("agentsTooltipProjectScoped")
+        : t("agentsTooltipNeedProject");
     const projectOnlyPrimaryTooltip = hasProjectDir
-      ? lang === "en"
-        ? "This tool supports project-scoped config only and writes inside the active project."
-        : "该工具仅支持项目级配置，将写入当前项目工作区配置目录"
-      : lang === "en"
-        ? "Select a project directory above before connecting this tool"
-        : "请先在顶部选择或填写当前项目目录后再接入该工具";
+      ? t("agentsTooltipProjectOnlyPrimary")
+      : t("agentsTooltipProjectOnlyNeedDir");
 
     return (
       <div
@@ -624,7 +700,7 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
               <span>
                 {t("agentsSnippetLabelPrefix")}
                 {adp.config_path ?? t("agentsSnippetDefaultTarget")}
-                {lang === "en" ? "):" : "）："}
+                {t("agentsSnippetLabelSuffix")}
               </span>
               <button
                 onClick={() => void handleCopySnippet(adp.id, adp.guided_snippet!)}
@@ -1006,7 +1082,7 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
         )}
       </section>
 
-      {/* External Agent Scanner & Surgical MCP Config */}
+      {/* External Agent Scanner & Surgical MCP Config (Static Installation Detection) */}
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -1061,6 +1137,155 @@ export default function IssuesAgentsTab({ projectDir, refreshToken }: Props) {
             </div>
           )}
         </div>
+      </section>
+
+      {/* External-Agent Run Observability Panel (Separate from static adapter installation cards) */}
+      <section
+        data-testid="agent-runs-section"
+        className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Activity className="h-5 w-5 text-indigo-600" />
+              <h2 className="text-base font-semibold">{t("agentRunsSectionTitle")}</h2>
+              <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-800">
+                {t("agentRunsReadOnlyBadge")}
+              </span>
+              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-mono text-slate-600">
+                {agentRuns.length}
+              </span>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">{t("agentRunsSectionSubtitle")}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <select
+              data-testid="agent-runs-status-filter"
+              value={runStatusFilter}
+              onChange={(e) => {
+                const next = e.target.value as AgentRunStatus | "all";
+                setRunStatusFilter(next);
+                void loadAgentRuns(projectDir, next);
+              }}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs"
+            >
+              <option value="all">{t("agentRunsFilterAll")}</option>
+              <option value="active">{t("agentRunsStatusActive")}</option>
+              <option value="completed">{t("agentRunsStatusCompleted")}</option>
+              <option value="abandoned">{t("agentRunsStatusAbandoned")}</option>
+              <option value="unknown">{t("agentRunsStatusUnknown")}</option>
+            </select>
+            <button
+              type="button"
+              data-testid="agent-runs-refresh-btn"
+              disabled={agentRunsLoading}
+              onClick={() => void loadAgentRuns(projectDir, runStatusFilter)}
+              className="flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${agentRunsLoading ? "animate-spin" : ""}`} />
+              {t("agentRunsRefreshBtn")}
+            </button>
+          </div>
+        </div>
+
+        {agentRunsError && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+            {agentRunsError}
+          </div>
+        )}
+
+        {agentRuns.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-3.5 py-3 text-xs text-slate-500">
+            {agentRunsLoading ? t("agentRunsLoading") : t("agentRunsEmpty")}
+          </p>
+        ) : (
+          <div
+            data-testid="agent-runs-list"
+            className="max-h-80 overflow-auto rounded-xl border border-slate-100"
+          >
+            <table className="w-full border-collapse text-left text-[11px]">
+              <thead className="sticky top-0 bg-slate-50 text-[10px] text-slate-500">
+                <tr className="border-b border-slate-200">
+                  <th className="px-2.5 py-1.5 font-medium">{t("agentRunsColRunId")}</th>
+                  <th className="px-2.5 py-1.5 font-medium">{t("agentRunsColAgent")}</th>
+                  <th className="px-2.5 py-1.5 font-medium">{t("agentRunsColStatus")}</th>
+                  <th className="px-2.5 py-1.5 font-medium">{t("agentRunsColLinks")}</th>
+                  <th className="px-2.5 py-1.5 font-medium">{t("agentRunsColCommands")}</th>
+                  <th className="px-2.5 py-1.5 font-medium">{t("agentRunsColWorktree")}</th>
+                  <th className="px-2.5 py-1.5 font-medium">{t("agentRunsColTime")}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {agentRuns.map((run) => {
+                  const statusMeta = formatAgentRunStatus(run.status);
+                  return (
+                    <tr
+                      key={run.run_id}
+                      data-testid={`agent-run-row-${run.run_id}`}
+                      className="align-top hover:bg-slate-50/70"
+                    >
+                      <td className="px-2.5 py-2 font-mono text-[10px]">
+                        <div className="font-semibold text-slate-800">{run.run_id}</div>
+                        {run.session_id && (
+                          <div className="text-slate-500">
+                            {t("agentRunsSessionPrefix")}
+                            {run.session_id}
+                          </div>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap px-2.5 py-2 font-medium text-slate-800">
+                        {run.agent_id}
+                      </td>
+                      <td className="whitespace-nowrap px-2.5 py-2">
+                        <span
+                          className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-semibold ${statusMeta.className}`}
+                        >
+                          {statusMeta.label}
+                        </span>
+                      </td>
+                      <td className="px-2.5 py-2 font-mono text-[10px] text-slate-700">
+                        {run.card_id && (
+                          <div>
+                            {t("agentRunsCardPrefix")}
+                            {run.card_id}
+                          </div>
+                        )}
+                        {run.issue_id && (
+                          <div>
+                            {t("agentRunsIssuePrefix")}
+                            {run.issue_id}
+                          </div>
+                        )}
+                        {!run.card_id && !run.issue_id && <span className="text-slate-400">-</span>}
+                      </td>
+                      <td className="whitespace-nowrap px-2.5 py-2 font-mono text-[11px] font-semibold text-slate-800">
+                        {run.command_count}
+                      </td>
+                      <td className="max-w-xs break-all px-2.5 py-2 font-mono text-[10px] text-slate-600">
+                        {run.worktree_path || "-"}
+                      </td>
+                      <td
+                        className="whitespace-nowrap px-2.5 py-2 font-mono text-[10px] text-slate-500"
+                        title={`${t("agentRunsUpdatedLabel")}${formatEpochMs(run.updated_at_ms)}`}
+                      >
+                        <div>
+                          {t("agentRunsStartedLabel")}
+                          {formatEpochMs(run.started_at_ms)}
+                        </div>
+                        {run.ended_at_ms !== null && run.ended_at_ms !== undefined && (
+                          <div>
+                            {t("agentRunsEndedLabel")}
+                            {formatEpochMs(run.ended_at_ms)}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
     </div>
   );
