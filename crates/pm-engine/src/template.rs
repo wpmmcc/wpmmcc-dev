@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -35,6 +35,53 @@ use crate::{
 const TEMPLATE_LOCK_FILE: &str = ".template-lock.json";
 const TPLPKG_SIG_VERIFY_FAILED_WARNING: &str =
     "模板包 Ed25519 签名或内容 BLAKE3 摘要校验失败（疑似供应链篡改）";
+const SUPPORTED_WIZARD_FIELD_TYPES: &[&str] =
+    &["string", "integer", "number", "boolean", "select"];
+
+pub const DEFAULT_MAX_TPLPKG_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB compressed `.tplpkg`
+pub const DEFAULT_MAX_TPLPKG_ENTRY_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB single uncompressed entry
+pub const DEFAULT_MAX_TPLPKG_TOTAL_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB total uncompressed
+pub const DEFAULT_MAX_TPLPKG_ENTRIES: usize = 10_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TemplateArchiveBounds {
+    max_archive_bytes: u64,
+    max_entry_bytes: u64,
+    max_total_uncompressed_bytes: u64,
+    max_entries: usize,
+}
+
+impl Default for TemplateArchiveBounds {
+    fn default() -> Self {
+        Self {
+            max_archive_bytes: DEFAULT_MAX_TPLPKG_ARCHIVE_BYTES,
+            max_entry_bytes: DEFAULT_MAX_TPLPKG_ENTRY_BYTES,
+            max_total_uncompressed_bytes: DEFAULT_MAX_TPLPKG_TOTAL_UNCOMPRESSED_BYTES,
+            max_entries: DEFAULT_MAX_TPLPKG_ENTRIES,
+        }
+    }
+}
+
+struct BoundedRead<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+    err_msg: String,
+}
+
+impl<R: Read> Read for BoundedRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                self.err_msg.clone(),
+            ));
+        }
+        Ok(n)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TemplateLock {
@@ -475,8 +522,7 @@ pub fn preview_template(tplpkg_path: &Path) -> Result<TemplatePreviewReport, PmE
             tplpkg_path.display()
         )));
     }
-    let bytes = fs::read(tplpkg_path)?;
-    let parsed = inspect_archive_bytes(&bytes)?;
+    let parsed = inspect_archive_file(tplpkg_path)?;
     Ok(parsed.report)
 }
 
@@ -550,8 +596,7 @@ pub fn import_template_with_wizard(
     if clean_name.is_empty() {
         return Err(PmError::InvalidParam("导入项目名称不能为空".to_string()));
     }
-    let bytes = fs::read(tplpkg_path)?;
-    let parsed = inspect_archive_bytes(&bytes)?;
+    let parsed = inspect_archive_file(tplpkg_path)?;
     if !parsed.report.safe_to_import {
         return Err(PmError::SecurityBlocked(format!(
             "模板安全预检未通过: {}",
@@ -615,8 +660,10 @@ pub fn import_template_with_wizard(
             raw_content,
             clean_name,
             &slug,
+            &parsed.report.wizard_fields,
             &effective_answers,
-        );
+        )?;
+        validate_rendered_structured_file(rel_posix, &rendered)?;
         rendered_scaffold.push((rel_posix.clone(), rendered));
     }
 
@@ -860,8 +907,7 @@ pub fn upgrade_template_with_options(
     let proj_raw = fs::read_to_string(canonical_root.join("wpmmcc.json"))?;
     let project: WpmmccProject = serde_json::from_str(&proj_raw)?;
 
-    let bytes = fs::read(tplpkg_path)?;
-    let parsed = inspect_archive_bytes(&bytes)?;
+    let parsed = inspect_archive_file(tplpkg_path)?;
     if !parsed.report.safe_to_import {
         return Err(PmError::SecurityBlocked(format!(
             "新模板包安全预检未通过: {}",
@@ -984,13 +1030,14 @@ pub fn upgrade_template_with_options(
     }
 
     // Pre-validate every effective managed path (and potential `.template-new` sibling), render
-    // in memory, and run post-render recipe validation BEFORE creating checkpoints or writing files.
+    // in memory, and run post-render structured & recipe validation BEFORE creating checkpoints or writing files.
     struct PreparedUpgradeEntry {
         rel_posix: String,
         rendered: Vec<u8>,
         user_modified_bytes: Option<Vec<u8>>,
     }
     let mut prepared_entries: Vec<PreparedUpgradeEntry> = Vec::new();
+    let mut validated_structured_paths: BTreeSet<String> = BTreeSet::new();
     for (rel_posix, raw_content) in &parsed.scaffold_files {
         if !effective_managed.contains(rel_posix) || is_workspace_excluded(rel_posix) {
             continue;
@@ -1002,8 +1049,11 @@ pub fn upgrade_template_with_options(
             raw_content,
             &project.name,
             &project.slug,
+            &parsed.report.wizard_fields,
             &effective_answers,
-        );
+        )?;
+        validate_rendered_structured_file(rel_posix, &rendered)?;
+        validated_structured_paths.insert(rel_posix.clone());
         let user_modified_bytes: Option<Vec<u8>> = if target.is_file()
             && let Some(prev_hash) = lock.managed_files.get(rel_posix)
         {
@@ -1040,8 +1090,11 @@ pub fn upgrade_template_with_options(
             raw_to,
             &project.name,
             &project.slug,
+            &parsed.report.wizard_fields,
             &effective_answers,
-        );
+        )?;
+        validate_rendered_structured_file(&r.to, &rendered_to)?;
+        validated_structured_paths.insert(r.to.clone());
         let from_abs = resolve_sandbox_path_no_symlink(&canonical_root, &r.from)?;
         let old_user_modified_bytes = if from_abs.is_file()
             && let Some(prev_hash) = lock.managed_files.get(&r.from)
@@ -1065,6 +1118,27 @@ pub fn upgrade_template_with_options(
             old_user_modified_bytes,
             accepted,
         });
+    }
+
+    // R-07: Parse-validate ALL remaining rendered `.json` / `.toml` files across the template in memory
+    // BEFORE creating any checkpoint or writing any file to disk.
+    for (rel_posix, raw_content) in &parsed.scaffold_files {
+        if is_workspace_excluded(rel_posix) || validated_structured_paths.contains(rel_posix) {
+            continue;
+        }
+        let lower = rel_posix.to_ascii_lowercase();
+        if !lower.ends_with(".json") && !lower.ends_with(".toml") {
+            continue;
+        }
+        let rendered = render_template_file_bytes(
+            rel_posix,
+            raw_content,
+            &project.name,
+            &project.slug,
+            &parsed.report.wizard_fields,
+            &effective_answers,
+        )?;
+        validate_rendered_structured_file(rel_posix, &rendered)?;
     }
 
     let mut post_warnings = Vec::new();
@@ -1351,6 +1425,89 @@ fn json_scalar_to_string(val: &serde_json::Value) -> Option<String> {
     }
 }
 
+fn parse_wizard_field_type(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    prefer_field_type_key: bool,
+) -> Result<String, String> {
+    let val = if prefer_field_type_key {
+        obj.get("field_type").or_else(|| obj.get("type"))
+    } else {
+        obj.get("type").or_else(|| obj.get("field_type"))
+    };
+    let Some(v) = val else {
+        return Ok("string".to_string());
+    };
+    if v.is_null() {
+        return Ok("string".to_string());
+    }
+    let Some(raw) = v.as_str() else {
+        return Err(format!(
+            "wizard.schema.json 字段 `{key}` 的 `type` 必须为受支持的类型字符串（仅支持: {}）",
+            SUPPORTED_WIZARD_FIELD_TYPES.join(", ")
+        ));
+    };
+    let trimmed = raw.trim();
+    if !SUPPORTED_WIZARD_FIELD_TYPES.contains(&trimmed) {
+        return Err(format!(
+            "wizard.schema.json 字段 `{key}` 的 `type` `{trimmed}` 不受支持（仅支持: {}）",
+            SUPPORTED_WIZARD_FIELD_TYPES.join(", ")
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_wizard_default_value(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    prefer_default_value_key: bool,
+) -> Result<Option<String>, String> {
+    let val = if prefer_default_value_key {
+        obj.get("default_value").or_else(|| obj.get("default"))
+    } else {
+        obj.get("default").or_else(|| obj.get("default_value"))
+    };
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => json_scalar_to_string(v).map(Some).ok_or_else(|| {
+            format!("wizard.schema.json 字段 `{key}` 的 `default` 必须为标量值（不支持数组或对象）")
+        }),
+    }
+}
+
+fn parse_wizard_options(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    prefer_options_key: bool,
+) -> Result<Vec<String>, String> {
+    let val = if prefer_options_key {
+        obj.get("options").or_else(|| obj.get("enum"))
+    } else {
+        obj.get("enum").or_else(|| obj.get("options"))
+    };
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = v.as_array() else {
+        return Err(format!(
+            "wizard.schema.json 字段 `{key}` 的 `options`/`enum` 必须为数组"
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = json_scalar_to_string(item) else {
+            return Err(format!(
+                "wizard.schema.json 字段 `{key}` 的 `options`/`enum` 仅允许标量元素"
+            ));
+        };
+        out.push(s);
+    }
+    Ok(out)
+}
+
 fn parse_u32_constraint(
     obj: &serde_json::Map<String, serde_json::Value>,
     snake: &str,
@@ -1401,7 +1558,11 @@ fn parse_visible_when(
     obj: &serde_json::Map<String, serde_json::Value>,
     key: &str,
 ) -> Result<Option<WizardVisibleWhen>, String> {
-    let Some(val) = obj.get("visible_when").or_else(|| obj.get("x-visible-if")) else {
+    let Some(val) = obj
+        .get("visible_when")
+        .or_else(|| obj.get("x-visible-if"))
+        .or_else(|| obj.get("show_if"))
+    else {
         return Ok(None);
     };
     if val.is_null() {
@@ -1414,6 +1575,7 @@ fn parse_visible_when(
     };
     let cond_key = cobj
         .get("key")
+        .or_else(|| cobj.get("field"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1440,6 +1602,35 @@ fn build_and_validate_wizard_field(
     options: Vec<String>,
     required: bool,
 ) -> Result<TemplateWizardField, String> {
+    if !SUPPORTED_WIZARD_FIELD_TYPES.contains(&field_type.as_str()) {
+        return Err(format!(
+            "wizard.schema.json 字段 `{key}` 的 `type` `{field_type}` 不受支持（仅支持: {}）",
+            SUPPORTED_WIZARD_FIELD_TYPES.join(", ")
+        ));
+    }
+    if let Some(ref d) = default_value {
+        match field_type.as_str() {
+            "integer"
+                if d.trim().parse::<i64>().is_err()
+                    || !d.trim().parse::<f64>().is_ok_and(f64::is_finite) =>
+            {
+                return Err(format!(
+                    "wizard.schema.json 字段 `{key}` (integer) 的默认值 `{d}` 不是有效整数"
+                ));
+            }
+            "number" if !d.trim().parse::<f64>().is_ok_and(f64::is_finite) => {
+                return Err(format!(
+                    "wizard.schema.json 字段 `{key}` (number) 的默认值 `{d}` 不是有效有限数字"
+                ));
+            }
+            "boolean" if !matches!(d.as_str(), "true" | "false") => {
+                return Err(format!(
+                    "wizard.schema.json 字段 `{key}` (boolean) 的默认值 `{d}` 必须为 true 或 false"
+                ));
+            }
+            _ => {}
+        }
+    }
     let pattern = match obj.get("pattern") {
         None | Some(serde_json::Value::Null) => None,
         Some(v) => {
@@ -1493,7 +1684,7 @@ fn parse_wizard_field_array(arr: &[serde_json::Value]) -> Result<Vec<TemplateWiz
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(fobj) = item.as_object() else {
-            continue;
+            return Err("wizard.schema.json `fields` 数组元素必须为对象".to_string());
         };
         let key = fobj
             .get("key")
@@ -1512,24 +1703,9 @@ fn parse_wizard_field_array(arr: &[serde_json::Value]) -> Result<Vec<TemplateWiz
             .filter(|s| !s.is_empty())
             .unwrap_or(&key)
             .to_string();
-        let field_type = fobj
-            .get("field_type")
-            .or_else(|| fobj.get("type"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("string")
-            .to_string();
-        let default_value = fobj
-            .get("default_value")
-            .or_else(|| fobj.get("default"))
-            .and_then(json_scalar_to_string);
-        let options = fobj
-            .get("options")
-            .or_else(|| fobj.get("enum"))
-            .and_then(|v| v.as_array())
-            .map(|opts| opts.iter().filter_map(json_scalar_to_string).collect())
-            .unwrap_or_default();
+        let field_type = parse_wizard_field_type(fobj, &key, true)?;
+        let default_value = parse_wizard_default_value(fobj, &key, true)?;
+        let options = parse_wizard_options(fobj, &key, true)?;
         let required = fobj
             .get("required")
             .and_then(|v| v.as_bool())
@@ -1569,7 +1745,16 @@ fn parse_wizard_schema(bytes: &[u8]) -> Result<Vec<TemplateWizardField>, String>
         };
         let mut out = Vec::new();
         for step in steps_arr {
-            if let Some(fields_arr) = step.get("fields").and_then(|v| v.as_array()) {
+            let Some(step_obj) = step.as_object() else {
+                return Err("wizard.schema.json `steps` 元素必须为对象".to_string());
+            };
+            if let Some(fv) = step_obj.get("fields") {
+                if fv.is_null() {
+                    continue;
+                }
+                let Some(fields_arr) = fv.as_array() else {
+                    return Err("wizard.schema.json `steps[].fields` 必须为数组".to_string());
+                };
                 out.extend(parse_wizard_field_array(fields_arr)?);
             }
         }
@@ -1588,12 +1773,19 @@ fn parse_wizard_schema(bytes: &[u8]) -> Result<Vec<TemplateWizardField>, String>
         .unwrap_or_default();
 
     let mut out = Vec::new();
-    if let Some(props) = obj.get("properties").and_then(|v| v.as_object()) {
+    if let Some(props_val) = obj.get("properties")
+        && !props_val.is_null()
+    {
+        let Some(props) = props_val.as_object() else {
+            return Err("wizard.schema.json `properties` 必须为对象".to_string());
+        };
         let mut keys: Vec<&String> = props.keys().collect();
         keys.sort();
         for key in keys {
             let Some(pobj) = props.get(key).and_then(|v| v.as_object()) else {
-                continue;
+                return Err(format!(
+                    "wizard.schema.json `properties.{key}` 必须为字段定义对象"
+                ));
             };
             let title = pobj
                 .get("title")
@@ -1603,20 +1795,9 @@ fn parse_wizard_schema(bytes: &[u8]) -> Result<Vec<TemplateWizardField>, String>
                 .filter(|s| !s.is_empty())
                 .unwrap_or(key.as_str())
                 .to_string();
-            let field_type = pobj
-                .get("type")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("string")
-                .to_string();
-            let default_value = pobj.get("default").and_then(json_scalar_to_string);
-            let options = pobj
-                .get("enum")
-                .or_else(|| pobj.get("options"))
-                .and_then(|v| v.as_array())
-                .map(|opts| opts.iter().filter_map(json_scalar_to_string).collect())
-                .unwrap_or_default();
+            let field_type = parse_wizard_field_type(pobj, key, false)?;
+            let default_value = parse_wizard_default_value(pobj, key, false)?;
+            let options = parse_wizard_options(pobj, key, false)?;
             let required = required_set.contains(key);
             out.push(build_and_validate_wizard_field(
                 pobj,
@@ -1718,6 +1899,11 @@ fn resolve_and_validate_wizard_answers(
             project_slug,
             &mut visiting,
         ) {
+            // R-08: Ignore & strip answers for currently hidden conditional fields so stale/invalid
+            // hidden values neither bypass validation nor pollute rendered files or `.template-lock.json`.
+            if !matches!(field.key.as_str(), "project_name" | "project_slug") {
+                resolved.remove(&field.key);
+            }
             continue;
         }
 
@@ -1741,87 +1927,98 @@ fn resolve_and_validate_wizard_answers(
             )));
         }
 
-        if let Some(val) = candidate {
-            if !field.options.is_empty() && !field.options.iter().any(|opt| opt == &val) {
-                return Err(PmError::InvalidParam(format!(
-                    "模板向导参数 `{}` ({}) 的值 `{val}` 不在允许选项中: {}",
-                    field.title,
-                    field.key,
-                    field.options.join(", ")
-                )));
+        let Some(val) = candidate else {
+            if matches!(field.field_type.as_str(), "integer" | "number" | "boolean") {
+                resolved.remove(&field.key);
             }
-            let char_len = val.chars().count();
-            if let Some(min_l) = field.min_length
-                && char_len < min_l as usize
-            {
-                return Err(PmError::InvalidParam(format!(
-                    "模板向导参数 `{}` ({}) 长度 {char_len} 小于最小长度 {min_l}",
-                    field.title, field.key
-                )));
-            }
-            if let Some(max_l) = field.max_length
-                && char_len > max_l as usize
-            {
-                return Err(PmError::InvalidParam(format!(
-                    "模板向导参数 `{}` ({}) 长度 {char_len} 超过最大长度 {max_l}",
-                    field.title, field.key
-                )));
-            }
-            if let Some(ref pat) = field.pattern {
-                let re = regex::Regex::new(pat).map_err(|e| {
-                    PmError::InvalidParam(format!(
-                        "模板向导参数 `{}` ({}) 正则 `{pat}` 无效: {e}",
-                        field.title, field.key
-                    ))
-                })?;
-                if !re.is_match(&val) {
-                    return Err(PmError::InvalidParam(format!(
-                        "模板向导参数 `{}` ({}) 的值 `{val}` 不符合校验规则 `{pat}`",
-                        field.title, field.key
-                    )));
-                }
-            }
-            if field.minimum.is_some()
-                || field.maximum.is_some()
-                || field.field_type == "integer"
-            {
-                let num = val.trim().parse::<f64>().map_err(|_| {
-                    PmError::InvalidParam(format!(
-                        "模板向导参数 `{}` ({}) 的值 `{val}` 不是有效数字",
-                        field.title, field.key
-                    ))
-                })?;
-                if !num.is_finite() {
-                    return Err(PmError::InvalidParam(format!(
-                        "模板向导参数 `{}` ({}) 必须为有限数字",
-                        field.title, field.key
-                    )));
-                }
-                if field.field_type == "integer" && val.trim().parse::<i64>().is_err() {
-                    return Err(PmError::InvalidParam(format!(
-                        "模板向导参数 `{}` ({}) 必须为整数",
-                        field.title, field.key
-                    )));
-                }
-                if let Some(min_v) = field.minimum
-                    && num < min_v
-                {
-                    return Err(PmError::InvalidParam(format!(
-                        "模板向导参数 `{}` ({}) 的值 {num} 小于最小值 {min_v}",
-                        field.title, field.key
-                    )));
-                }
-                if let Some(max_v) = field.maximum
-                    && num > max_v
-                {
-                    return Err(PmError::InvalidParam(format!(
-                        "模板向导参数 `{}` ({}) 的值 {num} 超过最大值 {max_v}",
-                        field.title, field.key
-                    )));
-                }
-            }
-            resolved.insert(field.key.clone(), val);
+            continue;
+        };
+
+        if !field.options.is_empty() && !field.options.iter().any(|opt| opt == &val) {
+            return Err(PmError::InvalidParam(format!(
+                "模板向导参数 `{}` ({}) 的值 `{val}` 不在允许选项中: {}",
+                field.title,
+                field.key,
+                field.options.join(", ")
+            )));
         }
+        let char_len = val.chars().count();
+        if let Some(min_l) = field.min_length
+            && char_len < min_l as usize
+        {
+            return Err(PmError::InvalidParam(format!(
+                "模板向导参数 `{}` ({}) 长度 {char_len} 小于最小长度 {min_l}",
+                field.title, field.key
+            )));
+        }
+        if let Some(max_l) = field.max_length
+            && char_len > max_l as usize
+        {
+            return Err(PmError::InvalidParam(format!(
+                "模板向导参数 `{}` ({}) 长度 {char_len} 超过最大长度 {max_l}",
+                field.title, field.key
+            )));
+        }
+        if let Some(ref pat) = field.pattern {
+            let re = regex::Regex::new(pat).map_err(|e| {
+                PmError::InvalidParam(format!(
+                    "模板向导参数 `{}` ({}) 正则 `{pat}` 无效: {e}",
+                    field.title, field.key
+                ))
+            })?;
+            if !re.is_match(&val) {
+                return Err(PmError::InvalidParam(format!(
+                    "模板向导参数 `{}` ({}) 的值 `{val}` 不符合校验规则 `{pat}`",
+                    field.title, field.key
+                )));
+            }
+        }
+        if field.field_type == "boolean" && !matches!(val.as_str(), "true" | "false") {
+            return Err(PmError::InvalidParam(format!(
+                "模板向导参数 `{}` ({}) 的值 `{val}` 不是有效布尔值（仅允许 true 或 false）",
+                field.title, field.key
+            )));
+        }
+        if field.minimum.is_some()
+            || field.maximum.is_some()
+            || matches!(field.field_type.as_str(), "integer" | "number")
+        {
+            let num = val.trim().parse::<f64>().map_err(|_| {
+                PmError::InvalidParam(format!(
+                    "模板向导参数 `{}` ({}) 的值 `{val}` 不是有效数字",
+                    field.title, field.key
+                ))
+            })?;
+            if !num.is_finite() {
+                return Err(PmError::InvalidParam(format!(
+                    "模板向导参数 `{}` ({}) 必须为有限数字",
+                    field.title, field.key
+                )));
+            }
+            if field.field_type == "integer" && val.trim().parse::<i64>().is_err() {
+                return Err(PmError::InvalidParam(format!(
+                    "模板向导参数 `{}` ({}) 必须为整数",
+                    field.title, field.key
+                )));
+            }
+            if let Some(min_v) = field.minimum
+                && num < min_v
+            {
+                return Err(PmError::InvalidParam(format!(
+                    "模板向导参数 `{}` ({}) 的值 {num} 小于最小值 {min_v}",
+                    field.title, field.key
+                )));
+            }
+            if let Some(max_v) = field.maximum
+                && num > max_v
+            {
+                return Err(PmError::InvalidParam(format!(
+                    "模板向导参数 `{}` ({}) 的值 {num} 超过最大值 {max_v}",
+                    field.title, field.key
+                )));
+            }
+        }
+        resolved.insert(field.key.clone(), val);
     }
 
     Ok(resolved)
@@ -1987,16 +2184,78 @@ struct ParsedTemplateArchive {
     scaffold_files: Vec<(String, Vec<u8>)>,
 }
 
-fn inspect_archive_bytes(bytes: &[u8]) -> Result<ParsedTemplateArchive, PmError> {
-    let decoder = zstd::stream::Decoder::new(bytes)
+fn inspect_archive_file(tplpkg_path: &Path) -> Result<ParsedTemplateArchive, PmError> {
+    inspect_archive_file_with_bounds(tplpkg_path, TemplateArchiveBounds::default())
+}
+
+fn inspect_archive_file_with_bounds(
+    tplpkg_path: &Path,
+    bounds: TemplateArchiveBounds,
+) -> Result<ParsedTemplateArchive, PmError> {
+    let meta = fs::metadata(tplpkg_path)?;
+    if meta.len() > bounds.max_archive_bytes {
+        return Err(PmError::ArchiveError(format!(
+            "TEMPLATE_ARCHIVE_TOO_LARGE: 模板包压缩体积 {} bytes 超出上限 {} bytes",
+            meta.len(),
+            bounds.max_archive_bytes
+        )));
+    }
+    let file = File::open(tplpkg_path)?;
+    let bounded = BoundedRead {
+        inner: BufReader::new(file),
+        read: 0,
+        limit: bounds.max_archive_bytes,
+        err_msg: format!(
+            "TEMPLATE_ARCHIVE_TOO_LARGE: 模板包压缩体积超出上限 {} bytes",
+            bounds.max_archive_bytes
+        ),
+    };
+    inspect_archive_reader_with_bounds(bounded, bounds)
+}
+
+#[cfg(test)]
+fn inspect_archive_bytes_with_bounds(
+    bytes: &[u8],
+    bounds: TemplateArchiveBounds,
+) -> Result<ParsedTemplateArchive, PmError> {
+    if (bytes.len() as u64) > bounds.max_archive_bytes {
+        return Err(PmError::ArchiveError(format!(
+            "TEMPLATE_ARCHIVE_TOO_LARGE: 模板包压缩体积 {} bytes 超出上限 {} bytes",
+            bytes.len(),
+            bounds.max_archive_bytes
+        )));
+    }
+    inspect_archive_reader_with_bounds(bytes, bounds)
+}
+
+fn inspect_archive_reader_with_bounds<R: Read>(
+    reader: R,
+    bounds: TemplateArchiveBounds,
+) -> Result<ParsedTemplateArchive, PmError> {
+    let decoder = zstd::stream::Decoder::new(reader)
         .map_err(|e| PmError::ArchiveError(format!("解压模板 .tplpkg 失败: {e}")))?;
-    let mut archive = tar::Archive::new(decoder);
+    let max_tar_stream_bytes = bounds
+        .max_total_uncompressed_bytes
+        .saturating_add((bounds.max_entries as u64).saturating_mul(2048))
+        .saturating_add(1024 * 1024);
+    let bounded_decoder = BoundedRead {
+        inner: decoder,
+        read: 0,
+        limit: max_tar_stream_bytes,
+        err_msg: format!(
+            "TEMPLATE_UNCOMPRESSED_TOO_LARGE: 模板解压流总体积超出安全上限 {} bytes",
+            bounds.max_total_uncompressed_bytes
+        ),
+    };
+    let mut archive = tar::Archive::new(bounded_decoder);
 
     let mut manifest_opt: Option<TemplateManifest> = None;
     let mut wizard_schema_bytes: Option<Vec<u8>> = None;
     let mut scaffold_files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut safety_warnings: Vec<String> = Vec::new();
     let mut security_fatal = false;
+    let mut entry_count = 0usize;
+    let mut total_uncompressed_bytes = 0u64;
 
     for entry_res in archive
         .entries()
@@ -2004,6 +2263,13 @@ fn inspect_archive_bytes(bytes: &[u8]) -> Result<ParsedTemplateArchive, PmError>
     {
         let mut entry =
             entry_res.map_err(|e| PmError::ArchiveError(format!("读取模板成员失败: {e}")))?;
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > bounds.max_entries {
+            return Err(PmError::ArchiveError(format!(
+                "TEMPLATE_ARCHIVE_TOO_MANY_ENTRIES: 模板归档成员数超出上限 ({})",
+                bounds.max_entries
+            )));
+        }
         let kind = entry.header().entry_type();
         if kind.is_symlink() || kind.is_hard_link() || (!kind.is_file() && !kind.is_dir()) {
             security_fatal = true;
@@ -2027,8 +2293,45 @@ fn inspect_archive_bytes(bytes: &[u8]) -> Result<ParsedTemplateArchive, PmError>
             continue;
         }
 
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
+        let declared_size = entry.header().size().unwrap_or(0);
+        if declared_size > bounds.max_entry_bytes {
+            return Err(PmError::ArchiveError(format!(
+                "TEMPLATE_ENTRY_TOO_LARGE: 模板成员 `{norm}` 解压体积 {declared_size} bytes 超出单文件上限 {} bytes",
+                bounds.max_entry_bytes
+            )));
+        }
+        if total_uncompressed_bytes.saturating_add(declared_size)
+            > bounds.max_total_uncompressed_bytes
+        {
+            return Err(PmError::ArchiveError(format!(
+                "TEMPLATE_UNCOMPRESSED_TOO_LARGE: 模板解压总体积超出上限 {} bytes（触发成员 `{norm}`）",
+                bounds.max_total_uncompressed_bytes
+            )));
+        }
+
+        let remaining_total = bounds
+            .max_total_uncompressed_bytes
+            .saturating_sub(total_uncompressed_bytes);
+        let read_cap = bounds.max_entry_bytes.min(remaining_total);
+        let mut buf = Vec::with_capacity(declared_size.min(64 * 1024) as usize);
+        (&mut entry)
+            .take(read_cap.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| PmError::ArchiveError(format!("读取模板成员 `{norm}` 失败: {e}")))?;
+
+        if (buf.len() as u64) > bounds.max_entry_bytes {
+            return Err(PmError::ArchiveError(format!(
+                "TEMPLATE_ENTRY_TOO_LARGE: 模板成员 `{norm}` 解压体积超出单文件上限 {} bytes",
+                bounds.max_entry_bytes
+            )));
+        }
+        total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(buf.len() as u64);
+        if total_uncompressed_bytes > bounds.max_total_uncompressed_bytes {
+            return Err(PmError::ArchiveError(format!(
+                "TEMPLATE_UNCOMPRESSED_TOO_LARGE: 模板解压总体积超出上限 {} bytes（触发成员 `{norm}`）",
+                bounds.max_total_uncompressed_bytes
+            )));
+        }
 
         if norm == "template.json" {
             manifest_opt = Some(serde_json::from_slice(&buf)?);
@@ -2310,16 +2613,58 @@ fn collect_template_source_files(canonical_root: &Path) -> Result<Vec<(String, P
     Ok(files)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaceholderKind {
+    String,
+    Integer,
+    Number,
+    Boolean,
+    Untyped,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlaceholderEntry<'a> {
+    key: &'a str,
+    value: &'a str,
+    kind: PlaceholderKind,
+}
+
 fn build_placeholder_map<'a>(
     project_name: &'a str,
     project_slug: &'a str,
+    wizard_fields: &'a [TemplateWizardField],
     answers: &'a BTreeMap<String, String>,
-) -> BTreeMap<&'a str, &'a str> {
+) -> BTreeMap<&'a str, PlaceholderEntry<'a>> {
+    let field_types: BTreeMap<&str, PlaceholderKind> = wizard_fields
+        .iter()
+        .map(|f| {
+            let kind = match f.field_type.as_str() {
+                "integer" => PlaceholderKind::Integer,
+                "number" => PlaceholderKind::Number,
+                "boolean" => PlaceholderKind::Boolean,
+                "string" | "select" => PlaceholderKind::String,
+                _ => PlaceholderKind::Untyped,
+            };
+            (f.key.as_str(), kind)
+        })
+        .collect();
+
     let mut repls = BTreeMap::new();
-    repls.insert("project_name", project_name);
-    repls.insert("PROJECT_NAME", project_name);
-    repls.insert("project_slug", project_slug);
-    repls.insert("PROJECT_SLUG", project_slug);
+    for (k, v) in [
+        ("project_name", project_name),
+        ("PROJECT_NAME", project_name),
+        ("project_slug", project_slug),
+        ("PROJECT_SLUG", project_slug),
+    ] {
+        repls.insert(
+            k,
+            PlaceholderEntry {
+                key: k,
+                value: v,
+                kind: PlaceholderKind::String,
+            },
+        );
+    }
     for (k, v) in answers {
         if matches!(
             k.as_str(),
@@ -2327,22 +2672,121 @@ fn build_placeholder_map<'a>(
         ) {
             continue;
         }
-        repls.insert(k.as_str(), v.as_str());
+        let kind = field_types
+            .get(k.as_str())
+            .copied()
+            .unwrap_or(PlaceholderKind::Untyped);
+        repls.insert(
+            k.as_str(),
+            PlaceholderEntry {
+                key: k.as_str(),
+                value: v.as_str(),
+                kind,
+            },
+        );
     }
     repls
 }
 
 fn match_placeholder<'a>(
     rest: &'a str,
-    repls: &BTreeMap<&str, &'a str>,
-) -> Option<(usize, &'a str)> {
+    repls: &BTreeMap<&str, PlaceholderEntry<'a>>,
+) -> Option<(usize, PlaceholderEntry<'a>)> {
     let after_open = rest.strip_prefix("{{")?;
     let end = after_open.find("}}")?;
     let key = &after_open[..end];
     if key.contains('\n') || key.contains('\r') || key.contains('"') || key.contains('{') {
         return None;
     }
-    repls.get(key).map(|val| (2 + end + 2, *val))
+    repls.get(key).map(|entry| (2 + end + 2, *entry))
+}
+
+fn format_bare_integer_literal(val: &str, key: &str) -> Result<String, PmError> {
+    val.trim()
+        .parse::<i64>()
+        .map(|n| n.to_string())
+        .map_err(|_| {
+            PmError::InvalidParam(format!(
+                "模板裸占位符 `{{{{{key}}}}}` 的值 `{val}` 不是有效整数"
+            ))
+        })
+}
+
+fn format_bare_number_literal(val: &str, key: &str) -> Result<String, PmError> {
+    let trimmed = val.trim();
+    if let Ok(i) = trimmed.parse::<i64>() {
+        return Ok(i.to_string());
+    }
+    let f = trimmed.parse::<f64>().map_err(|_| {
+        PmError::InvalidParam(format!(
+            "模板裸占位符 `{{{{{key}}}}}` 的值 `{val}` 不是有效数字"
+        ))
+    })?;
+    if !f.is_finite() {
+        return Err(PmError::InvalidParam(format!(
+            "模板裸占位符 `{{{{{key}}}}}` 的值 `{val}` 必须为有限数字"
+        )));
+    }
+    serde_json::Number::from_f64(f)
+        .map(|n| n.to_string())
+        .ok_or_else(|| {
+            PmError::InvalidParam(format!(
+                "模板裸占位符 `{{{{{key}}}}}` 的值 `{val}` 无法序列化为合法数字字面量"
+            ))
+        })
+}
+
+fn format_bare_boolean_literal(val: &str, key: &str) -> Result<String, PmError> {
+    match val {
+        "true" | "false" => Ok(val.to_string()),
+        _ => Err(PmError::InvalidParam(format!(
+            "模板裸占位符 `{{{{{key}}}}}` 的值 `{val}` 不是有效布尔值（仅允许 true 或 false）"
+        ))),
+    }
+}
+
+fn format_bare_json_placeholder(entry: PlaceholderEntry<'_>) -> Result<String, PmError> {
+    match entry.kind {
+        PlaceholderKind::Integer => format_bare_integer_literal(entry.value, entry.key),
+        PlaceholderKind::Number => format_bare_number_literal(entry.value, entry.key),
+        PlaceholderKind::Boolean => format_bare_boolean_literal(entry.value, entry.key),
+        PlaceholderKind::String => serde_json::to_string(entry.value).map_err(PmError::Json),
+        PlaceholderKind::Untyped => {
+            if matches!(entry.value, "true" | "false") {
+                Ok(entry.value.to_string())
+            } else if let Ok(n) = format_bare_number_literal(entry.value, entry.key) {
+                Ok(n)
+            } else {
+                Err(PmError::InvalidParam(format!(
+                    "模板 JSON 裸占位符 `{{{{{}}}}}` 未声明类型且值 `{}` 不是合法标量字面量",
+                    entry.key, entry.value
+                )))
+            }
+        }
+    }
+}
+
+fn format_bare_toml_placeholder(entry: PlaceholderEntry<'_>) -> Result<String, PmError> {
+    match entry.kind {
+        PlaceholderKind::Integer => format_bare_integer_literal(entry.value, entry.key),
+        PlaceholderKind::Number => format_bare_number_literal(entry.value, entry.key),
+        PlaceholderKind::Boolean => format_bare_boolean_literal(entry.value, entry.key),
+        PlaceholderKind::String => {
+            Ok(format!("\"{}\"", escape_toml_basic_inner(entry.value, false)))
+        }
+        PlaceholderKind::Untyped => {
+            if matches!(entry.value, "true" | "false") {
+                Ok(entry.value.to_string())
+            } else if let Ok(n) = format_bare_number_literal(entry.value, entry.key) {
+                Ok(n)
+            } else {
+                Err(PmError::InvalidParam(format!(
+                    "模板 TOML 裸占位符 `{{{{{}}}}}` 未声明类型且值 `{}` 不是合法标量字面量",
+                    entry.key, entry.value
+                )))
+            }
+        }
+    }
 }
 
 fn escape_json_inner(val: &str) -> String {
@@ -2371,7 +2815,10 @@ fn escape_toml_basic_inner(val: &str, preserve_newlines: bool) -> String {
     out
 }
 
-fn render_json_with_placeholders(text: &str, repls: &BTreeMap<&str, &str>) -> String {
+fn render_json_with_placeholders(
+    text: &str,
+    repls: &BTreeMap<&str, PlaceholderEntry<'_>>,
+) -> Result<String, PmError> {
     let mut out = String::with_capacity(text.len());
     let mut in_string = false;
     let mut escaped = false;
@@ -2398,8 +2845,8 @@ fn render_json_with_placeholders(text: &str, repls: &BTreeMap<&str, &str>) -> St
                 i += 1;
                 continue;
             }
-            if let Some((consumed, val)) = match_placeholder(rest, repls) {
-                out.push_str(&escape_json_inner(val));
+            if let Some((consumed, entry)) = match_placeholder(rest, repls) {
+                out.push_str(&escape_json_inner(entry.value));
                 i += consumed;
                 continue;
             }
@@ -2412,8 +2859,9 @@ fn render_json_with_placeholders(text: &str, repls: &BTreeMap<&str, &str>) -> St
                 i += 1;
                 continue;
             }
-            if let Some((consumed, val)) = match_placeholder(rest, repls) {
-                out.push_str(val);
+            if let Some((consumed, entry)) = match_placeholder(rest, repls) {
+                let bare = format_bare_json_placeholder(entry)?;
+                out.push_str(&bare);
                 i += consumed;
                 continue;
             }
@@ -2421,10 +2869,14 @@ fn render_json_with_placeholders(text: &str, repls: &BTreeMap<&str, &str>) -> St
             i += ch.len_utf8();
         }
     }
-    out
+    Ok(out)
 }
 
-fn render_toml_literal_body(body: &str, multiline: bool, repls: &BTreeMap<&str, &str>) -> String {
+fn render_toml_literal_body(
+    body: &str,
+    multiline: bool,
+    repls: &BTreeMap<&str, PlaceholderEntry<'_>>,
+) -> String {
     enum Seg<'a> {
         Lit(&'a str),
         Repl(&'a str),
@@ -2435,7 +2887,8 @@ fn render_toml_literal_body(body: &str, multiline: bool, repls: &BTreeMap<&str, 
     let mut lit_start = 0usize;
     while i < body.len() {
         let rest = &body[i..];
-        if let Some((consumed, val)) = match_placeholder(rest, repls) {
+        if let Some((consumed, entry)) = match_placeholder(rest, repls) {
+            let val = entry.value;
             if lit_start < i {
                 segs.push(Seg::Lit(&body[lit_start..i]));
             }
@@ -2490,7 +2943,10 @@ fn render_toml_literal_body(body: &str, multiline: bool, repls: &BTreeMap<&str, 
     out
 }
 
-fn render_toml_with_placeholders(text: &str, repls: &BTreeMap<&str, &str>) -> String {
+fn render_toml_with_placeholders(
+    text: &str,
+    repls: &BTreeMap<&str, PlaceholderEntry<'_>>,
+) -> Result<String, PmError> {
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     let mut in_comment = false;
@@ -2541,8 +2997,8 @@ fn render_toml_with_placeholders(text: &str, repls: &BTreeMap<&str, &str>) -> St
                 i += 1;
                 continue;
             }
-            if let Some((consumed, val)) = match_placeholder(rest, repls) {
-                out.push_str(&escape_toml_basic_inner(val, false));
+            if let Some((consumed, entry)) = match_placeholder(rest, repls) {
+                out.push_str(&escape_toml_basic_inner(entry.value, false));
                 i += consumed;
                 continue;
             }
@@ -2601,15 +3057,46 @@ fn render_toml_with_placeholders(text: &str, repls: &BTreeMap<&str, &str>) -> St
             }
             continue;
         }
-        if let Some((consumed, val)) = match_placeholder(rest, repls) {
-            out.push_str(val);
+        if let Some((consumed, entry)) = match_placeholder(rest, repls) {
+            let bare = format_bare_toml_placeholder(entry)?;
+            out.push_str(&bare);
             i += consumed;
             continue;
         }
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Ok(out)
+}
+
+fn validate_rendered_structured_file(rel_posix: &str, bytes: &[u8]) -> Result<(), PmError> {
+    let lower = rel_posix.to_ascii_lowercase();
+    if lower.ends_with(".json") {
+        let text = std::str::from_utf8(bytes).map_err(|_| {
+            PmError::InvalidParam(format!(
+                "模板渲染后 JSON 文件 `{rel_posix}` 不是合法 UTF-8 文本"
+            ))
+        })?;
+        serde_json::from_str::<serde_json::Value>(text).map_err(|e| {
+            PmError::InvalidParam(format!(
+                "模板渲染后 JSON 文件 `{rel_posix}` 语法校验失败: {e}"
+            ))
+        })?;
+    } else if lower.ends_with(".toml") {
+        let text = std::str::from_utf8(bytes).map_err(|_| {
+            PmError::InvalidParam(format!(
+                "模板渲染后 TOML 文件 `{rel_posix}` 不是合法 UTF-8 文本"
+            ))
+        })?;
+        wpmmcc_env_providers::toml::from_str::<wpmmcc_env_providers::toml::Value>(text).map_err(
+            |e| {
+                PmError::InvalidParam(format!(
+                    "模板渲染后 TOML 文件 `{rel_posix}` 语法校验失败: {e}"
+                ))
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn render_template_file_bytes(
@@ -2617,21 +3104,27 @@ fn render_template_file_bytes(
     raw: &[u8],
     project_name: &str,
     project_slug: &str,
+    wizard_fields: &[TemplateWizardField],
     answers: &BTreeMap<String, String>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, PmError> {
     let Ok(text) = std::str::from_utf8(raw) else {
-        return raw.to_vec();
+        return Ok(raw.to_vec());
     };
     let lower = rel_posix.to_ascii_lowercase();
     if lower.ends_with(".json") {
-        let repls = build_placeholder_map(project_name, project_slug, answers);
-        return render_json_with_placeholders(text, &repls).into_bytes();
+        let repls = build_placeholder_map(project_name, project_slug, wizard_fields, answers);
+        return render_json_with_placeholders(text, &repls).map(String::into_bytes);
     }
     if lower.ends_with(".toml") {
-        let repls = build_placeholder_map(project_name, project_slug, answers);
-        return render_toml_with_placeholders(text, &repls).into_bytes();
+        let repls = build_placeholder_map(project_name, project_slug, wizard_fields, answers);
+        return render_toml_with_placeholders(text, &repls).map(String::into_bytes);
     }
-    render_placeholders_with_answers(raw, project_name, project_slug, answers)
+    Ok(render_placeholders_with_answers(
+        raw,
+        project_name,
+        project_slug,
+        answers,
+    ))
 }
 
 fn render_placeholders_with_answers(
@@ -4332,5 +4825,917 @@ mod tests {
         assert_eq!(lock_final.template_version, "2.0.0");
         assert!(lock_final.removed_managed_paths.is_empty());
         assert!(lock_final.pending_renames.is_empty());
+    }
+
+    #[test]
+    fn r08_strict_number_boolean_validation_and_hidden_conditional_fields_stripped_on_import_and_upgrade()
+    {
+        let g = Guard::new("r08-num-bool-hidden");
+        let author = g.0.join("author");
+        fs::create_dir_all(author.join("deploy")).unwrap();
+        atomic_write_bytes(
+            &author.join("workspace.toml"),
+            b"schema_version = \"1.0\"\nprofile = \"web\"\n[[services]]\nid = \"web\"\nlabel = \"Web\"\nprovider = \"mise\"\nworkdir = \".\"\n",
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author.join("AGENTS.md"),
+            b"# App {{project_name}}\nmode={{deploy_mode}}\nregion={{cloud_region}}\nreplicas={{cloud_replicas}}\n",
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author.join("deploy/settings.json"),
+            b"{\"ratio\": {{ratio}}, \"enabled\": {{enabled}}, \"mode\": {{deploy_mode}}}\n",
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author.join("wizard.schema.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "type": "object",
+                "required": ["ratio", "enabled", "cloud_region"],
+                "properties": {
+                    "ratio": { "type": "number", "title": "Ratio" },
+                    "enabled": { "type": "boolean", "title": "Enabled" },
+                    "deploy_mode": {
+                        "type": "select",
+                        "title": "Deploy Mode",
+                        "enum": ["local", "cloud"],
+                        "default": "local"
+                    },
+                    "cloud_region": {
+                        "type": "string",
+                        "title": "Cloud Region",
+                        "pattern": "^[a-z]{2}-[a-z]+-[0-9]+$",
+                        "show_if": { "key": "deploy_mode", "equals": "cloud" }
+                    },
+                    "cloud_replicas": {
+                        "type": "integer",
+                        "title": "Cloud Replicas",
+                        "minimum": 1,
+                        "visible_when": { "key": "deploy_mode", "equals": "cloud" }
+                    },
+                    "cloud_tier": {
+                        "type": "string",
+                        "title": "Cloud Tier",
+                        "show_if": { "key": "cloud_region", "equals": "us-east-1" }
+                    }
+                }
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let pkg_v1 = g.0.join("r08-v1.tplpkg");
+        let pack_opts = TemplatePackOptions {
+            clean_skeleton: true,
+            extra_managed_paths: vec![],
+            include_deploy_managed: true,
+            migrations: None,
+        };
+        pack_template_with_options(
+            &author,
+            &pkg_v1,
+            "r08-tpl",
+            "R08",
+            "1.0.0",
+            "v1",
+            None,
+            &pack_opts,
+        )
+        .unwrap();
+        let prev = preview_template(&pkg_v1).unwrap();
+        assert!(prev.safe_to_import && prev.recipe_valid);
+
+        // 1. `number` without bounds rejects non-numeric and non-finite inputs before any disk write
+        for bad_num in ["not-a-number", "NaN", "inf", "-inf", "Infinity"] {
+            let dest = g.0.join(format!("dest-bad-num-{bad_num}"));
+            let mut ans = BTreeMap::new();
+            ans.insert("ratio".into(), bad_num.into());
+            ans.insert("enabled".into(), "true".into());
+            let err = import_template_with_wizard(
+                &pkg_v1,
+                &dest,
+                "BadNum",
+                &[],
+                &TemplateImportOptions {
+                    overwrite: false,
+                    require_signature: false,
+                    wizard_answers: ans,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, PmError::InvalidParam(_)),
+                "bad_num={bad_num}, err={err:?}"
+            );
+            assert!(!dest.exists(), "bad_num={bad_num} must not write disk");
+        }
+
+        // 2. `boolean` strictly accepts only `"true"` / `"false"`
+        for bad_bool in ["not-a-boolean", "TRUE", "True", "1", "0", "yes", " true "] {
+            let dest = g.0.join(format!("dest-bad-bool-{}", bad_bool.trim()));
+            let mut ans = BTreeMap::new();
+            ans.insert("ratio".into(), "0.5".into());
+            ans.insert("enabled".into(), bad_bool.into());
+            let err = import_template_with_wizard(
+                &pkg_v1,
+                &dest,
+                "BadBool",
+                &[],
+                &TemplateImportOptions {
+                    overwrite: false,
+                    require_signature: false,
+                    wizard_answers: ans,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, PmError::InvalidParam(_)),
+                "bad_bool={bad_bool}, err={err:?}"
+            );
+            assert!(!dest.exists(), "bad_bool={bad_bool} must not write disk");
+        }
+
+        // 3. Hidden `show_if` / `visible_when` fields: stale/invalid values are ignored AND stripped
+        // from rendered files and `.template-lock.json`
+        let dest_local = g.0.join("dest-local-hidden");
+        let mut ans_local_stale = BTreeMap::new();
+        ans_local_stale.insert("ratio".into(), "3.14".into());
+        ans_local_stale.insert("enabled".into(), "false".into());
+        ans_local_stale.insert("deploy_mode".into(), "local".into());
+        ans_local_stale.insert("cloud_region".into(), "INVALID_HIDDEN_REGION!!!".into());
+        ans_local_stale.insert("cloud_replicas".into(), "not-an-integer".into());
+        ans_local_stale.insert("cloud_tier".into(), "stale-chained".into());
+        import_template_with_wizard(
+            &pkg_v1,
+            &dest_local,
+            "Local Hidden",
+            &[],
+            &TemplateImportOptions {
+                overwrite: false,
+                require_signature: false,
+                wizard_answers: ans_local_stale,
+            },
+        )
+        .unwrap();
+        let agents_local = fs::read_to_string(dest_local.join("AGENTS.md")).unwrap();
+        assert!(
+            !agents_local.contains("INVALID_HIDDEN_REGION"),
+            "hidden invalid value polluted AGENTS.md: {agents_local}"
+        );
+        assert!(
+            !agents_local.contains("not-an-integer"),
+            "hidden invalid integer polluted AGENTS.md: {agents_local}"
+        );
+        let lock_local: TemplateLock = serde_json::from_str(
+            &fs::read_to_string(dest_local.join(TEMPLATE_LOCK_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert!(!lock_local.wizard_answers.contains_key("cloud_region"));
+        assert!(!lock_local.wizard_answers.contains_key("cloud_replicas"));
+        assert!(!lock_local.wizard_answers.contains_key("cloud_tier"));
+        assert_eq!(
+            lock_local.wizard_answers.get("ratio").map(String::as_str),
+            Some("3.14")
+        );
+        assert_eq!(
+            lock_local.wizard_answers.get("enabled").map(String::as_str),
+            Some("false")
+        );
+
+        // 4. Visible conditional fields enforce validation on import, and switching back to hidden
+        // on upgrade strips previously saved answers from lockfile and rendered output
+        let dest_cloud = g.0.join("dest-cloud");
+        let mut ans_cloud = BTreeMap::new();
+        ans_cloud.insert("ratio".into(), "-0.25".into());
+        ans_cloud.insert("enabled".into(), "true".into());
+        ans_cloud.insert("deploy_mode".into(), "cloud".into());
+        ans_cloud.insert("cloud_region".into(), "us-east-1".into());
+        ans_cloud.insert("cloud_replicas".into(), "4".into());
+        ans_cloud.insert("cloud_tier".into(), "pro".into());
+        import_template_with_wizard(
+            &pkg_v1,
+            &dest_cloud,
+            "Cloud App",
+            &[],
+            &TemplateImportOptions {
+                overwrite: false,
+                require_signature: false,
+                wizard_answers: ans_cloud,
+            },
+        )
+        .unwrap();
+        let lock_cloud: TemplateLock = serde_json::from_str(
+            &fs::read_to_string(dest_cloud.join(TEMPLATE_LOCK_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            lock_cloud
+                .wizard_answers
+                .get("cloud_region")
+                .map(String::as_str),
+            Some("us-east-1")
+        );
+        assert_eq!(
+            lock_cloud
+                .wizard_answers
+                .get("cloud_replicas")
+                .map(String::as_str),
+            Some("4")
+        );
+
+        let pkg_v2 = g.0.join("r08-v2.tplpkg");
+        pack_template_with_options(
+            &author,
+            &pkg_v2,
+            "r08-tpl",
+            "R08",
+            "2.0.0",
+            "v2",
+            None,
+            &pack_opts,
+        )
+        .unwrap();
+        let mut upg_to_local = BTreeMap::new();
+        upg_to_local.insert("deploy_mode".into(), "local".into());
+        upgrade_template_with_options(
+            &dest_cloud,
+            &pkg_v2,
+            &TemplateUpgradeOptions {
+                wizard_answers: upg_to_local,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lock_after_upg: TemplateLock = serde_json::from_str(
+            &fs::read_to_string(dest_cloud.join(TEMPLATE_LOCK_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert!(!lock_after_upg.wizard_answers.contains_key("cloud_region"));
+        assert!(!lock_after_upg.wizard_answers.contains_key("cloud_replicas"));
+        assert!(!lock_after_upg.wizard_answers.contains_key("cloud_tier"));
+        let agents_after_upg = fs::read_to_string(dest_cloud.join("AGENTS.md")).unwrap();
+        assert!(
+            !agents_after_upg.contains("us-east-1"),
+            "stale hidden cloud_region leaked into upgraded AGENTS.md: {agents_after_upg}"
+        );
+    }
+
+    #[test]
+    fn r09_unsupported_wizard_schema_field_types_and_non_scalar_defaults_fail_closed() {
+        let g = Guard::new("r09-unsupported-types");
+        let cases: Vec<(&str, serde_json::Value)> = vec![
+            (
+                "props-array",
+                serde_json::json!({
+                    "type": "object",
+                    "required": ["tags"],
+                    "properties": {
+                        "tags": { "type": "array", "default": ["a", "b"] }
+                    }
+                }),
+            ),
+            (
+                "props-object",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "meta": { "type": "object", "default": { "k": "v" } }
+                    }
+                }),
+            ),
+            (
+                "props-unknown-type",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "when": { "type": "date" }
+                    }
+                }),
+            ),
+            (
+                "props-union-type",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "opt": { "type": ["string", "null"] }
+                    }
+                }),
+            ),
+            (
+                "fields-array",
+                serde_json::json!({
+                    "fields": [
+                        { "key": "items", "type": "array", "default": ["x"] }
+                    ]
+                }),
+            ),
+            (
+                "steps-object",
+                serde_json::json!({
+                    "steps": [
+                        { "id": "s1", "fields": [{ "key": "cfg", "field_type": "object" }] }
+                    ]
+                }),
+            ),
+            (
+                "non-scalar-default-on-string",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "label": { "type": "string", "default": ["a", "b"] }
+                    }
+                }),
+            ),
+            (
+                "invalid-boolean-default",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "flag": { "type": "boolean", "default": "yes" }
+                    }
+                }),
+            ),
+            (
+                "invalid-integer-default",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "count": { "type": "integer", "default": 1.5 }
+                    }
+                }),
+            ),
+        ];
+
+        for (label, schema) in cases {
+            let author = g.0.join(format!("author-{label}"));
+            fs::create_dir_all(&author).unwrap();
+            atomic_write_bytes(
+                &author.join("workspace.toml"),
+                b"schema_version = \"1.0\"\nprofile = \"web\"\n[[services]]\nid = \"web\"\nlabel = \"Web\"\nprovider = \"mise\"\nworkdir = \".\"\n",
+            )
+            .unwrap();
+            atomic_write_bytes(
+                &author.join("wizard.schema.json"),
+                serde_json::to_string_pretty(&schema).unwrap().as_bytes(),
+            )
+            .unwrap();
+
+            let pkg = g.0.join(format!("{label}.tplpkg"));
+            pack_template_with_options(
+                &author,
+                &pkg,
+                &format!("r09-{label}"),
+                "R09",
+                "1.0.0",
+                "v1",
+                None,
+                &TemplatePackOptions::default(),
+            )
+            .unwrap();
+
+            let prev = preview_template(&pkg).unwrap();
+            assert!(
+                !prev.recipe_valid && !prev.safe_to_import,
+                "case={label} must report recipe_valid=false, safe_to_import=false, got: {prev:?}"
+            );
+            assert!(
+                !prev.safety_warnings.is_empty(),
+                "case={label} must include explanatory safety warning"
+            );
+
+            let dest = g.0.join(format!("dest-{label}"));
+            let err = import_template(&pkg, &dest, "Fail App").unwrap_err();
+            assert!(
+                matches!(err, PmError::SecurityBlocked(_)),
+                "case={label} must fail closed with SecurityBlocked, got: {err:?}"
+            );
+            assert!(
+                !dest.exists(),
+                "case={label} must not create destination directory"
+            );
+        }
+    }
+
+    #[test]
+    fn r07_bare_typed_placeholders_and_all_json_toml_pre_write_validation_on_import_and_upgrade() {
+        let g = Guard::new("r07-typed-bare-and-prewrite");
+
+        // 1. Typed bare placeholders render valid JSON & TOML scalars + safe quoted strings
+        let author_ok = g.0.join("author-ok");
+        fs::create_dir_all(author_ok.join("deploy")).unwrap();
+        atomic_write_bytes(
+            &author_ok.join("workspace.toml"),
+            b"schema_version = \"1.0\"\nprofile = \"web\"\n[[services]]\nid = \"web\"\nlabel = \"Web\"\nprovider = \"mise\"\nworkdir = \".\"\n",
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author_ok.join("deploy/settings.toml"),
+            concat!(
+                "replicas = {{replicas}}\n",
+                "ratio = {{ratio}}\n",
+                "enabled = {{enabled}}\n",
+                "title = {{title}}\n",
+                "env = {{env}}\n",
+                "quoted_num = \"{{replicas}}\"\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author_ok.join("deploy/settings.json"),
+            concat!(
+                "{\n",
+                "  \"replicas\": {{replicas}},\n",
+                "  \"ratio\": {{ratio}},\n",
+                "  \"enabled\": {{enabled}},\n",
+                "  \"title\": {{title}},\n",
+                "  \"env\": {{env}},\n",
+                "  \"quoted_num\": \"{{replicas}}\"\n",
+                "}\n",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author_ok.join("wizard.schema.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "type": "object",
+                "required": ["replicas", "ratio", "enabled", "title", "env"],
+                "properties": {
+                    "replicas": { "type": "integer", "default": 2 },
+                    "ratio": { "type": "number", "default": 0.5 },
+                    "enabled": { "type": "boolean", "default": true },
+                    "title": { "type": "string", "default": "Demo" },
+                    "env": { "type": "select", "enum": ["dev", "prod"], "default": "dev" }
+                }
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let pack_opts = TemplatePackOptions {
+            clean_skeleton: true,
+            extra_managed_paths: vec![],
+            include_deploy_managed: true,
+            migrations: None,
+        };
+        let pkg_ok_v1 = g.0.join("ok-v1.tplpkg");
+        pack_template_with_options(
+            &author_ok,
+            &pkg_ok_v1,
+            "r07-typed",
+            "R07 Typed",
+            "1.0.0",
+            "v1",
+            None,
+            &pack_opts,
+        )
+        .unwrap();
+
+        let dest_ok = g.0.join("dest-ok");
+        let mut ans_ok = BTreeMap::new();
+        ans_ok.insert("replicas".into(), "4".into());
+        ans_ok.insert("ratio".into(), ".75".into());
+        ans_ok.insert("enabled".into(), "false".into());
+        ans_ok.insert(
+            "title".into(),
+            "Inject \"quote\"\n[evil]\nadmin = true".into(),
+        );
+        ans_ok.insert("env".into(), "prod".into());
+
+        import_template_with_wizard(
+            &pkg_ok_v1,
+            &dest_ok,
+            "Typed App",
+            &[],
+            &TemplateImportOptions {
+                overwrite: false,
+                require_signature: false,
+                wizard_answers: ans_ok,
+            },
+        )
+        .unwrap();
+
+        let parsed_toml: wpmmcc_env_providers::toml::Value = wpmmcc_env_providers::toml::from_str(
+            &fs::read_to_string(dest_ok.join("deploy/settings.toml")).unwrap(),
+        )
+        .expect("rendered deploy/settings.toml must parse as valid TOML");
+        assert_eq!(parsed_toml["replicas"].as_integer(), Some(4));
+        assert_eq!(parsed_toml["ratio"].as_float(), Some(0.75));
+        assert_eq!(parsed_toml["enabled"].as_bool(), Some(false));
+        assert_eq!(
+            parsed_toml["title"].as_str(),
+            Some("Inject \"quote\"\n[evil]\nadmin = true")
+        );
+        assert!(
+            parsed_toml.get("evil").is_none(),
+            "TOML injection must not create [evil] table"
+        );
+        assert_eq!(parsed_toml["env"].as_str(), Some("prod"));
+        assert_eq!(parsed_toml["quoted_num"].as_str(), Some("4"));
+
+        let parsed_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dest_ok.join("deploy/settings.json")).unwrap(),
+        )
+        .expect("rendered deploy/settings.json must parse as valid JSON");
+        assert_eq!(parsed_json["replicas"].as_i64(), Some(4));
+        assert_eq!(parsed_json["ratio"].as_f64(), Some(0.75));
+        assert_eq!(parsed_json["enabled"].as_bool(), Some(false));
+        assert_eq!(
+            parsed_json["title"].as_str(),
+            Some("Inject \"quote\"\n[evil]\nadmin = true")
+        );
+        assert_eq!(parsed_json["env"].as_str(), Some("prod"));
+        assert_eq!(parsed_json["quoted_num"].as_str(), Some("4"));
+
+        // 2. Non-recipe invalid TOML & JSON fail closed BEFORE any disk write on import
+        let author_untyped = g.0.join("author-untyped");
+        fs::create_dir_all(author_untyped.join("deploy")).unwrap();
+        atomic_write_bytes(
+            &author_untyped.join("workspace.toml"),
+            b"schema_version = \"1.0\"\nprofile = \"web\"\n[[services]]\nid = \"web\"\nlabel = \"Web\"\nprovider = \"mise\"\nworkdir = \".\"\n",
+        )
+        .unwrap();
+        atomic_write_bytes(&author_untyped.join("AGENTS.md"), b"# AGENTS\n").unwrap();
+        atomic_write_bytes(&author_untyped.join("deploy/settings.toml"), b"n = {{n}}\n").unwrap();
+        atomic_write_bytes(&author_untyped.join("deploy/settings.json"), b"{\"n\": {{n}}}\n")
+            .unwrap();
+        let pkg_untyped = g.0.join("untyped.tplpkg");
+        pack_template_with_options(
+            &author_untyped,
+            &pkg_untyped,
+            "r07-untyped",
+            "R07 Untyped",
+            "1.0.0",
+            "v1",
+            None,
+            &pack_opts,
+        )
+        .unwrap();
+
+        for bad_val in ["not-a-number", "1, \"evil\": true"] {
+            let dest_fail = g.0.join(format!("dest-fail-{}", Uuid::new_v4().simple()));
+            let mut bad_ans = BTreeMap::new();
+            bad_ans.insert("n".into(), bad_val.into());
+            let err = import_template_with_wizard(
+                &pkg_untyped,
+                &dest_fail,
+                "Bad Import",
+                &[],
+                &TemplateImportOptions {
+                    overwrite: false,
+                    require_signature: false,
+                    wizard_answers: bad_ans,
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, PmError::InvalidParam(_)), "err={err:?}");
+            assert!(
+                !dest_fail.exists(),
+                "invalid non-recipe JSON/TOML must produce zero disk writes on import"
+            );
+        }
+
+        // Unresolved bare placeholder on import also fails with zero disk writes
+        let dest_unresolved = g.0.join("dest-unresolved");
+        let err_unres = import_template(&pkg_untyped, &dest_unresolved, "Unresolved").unwrap_err();
+        assert!(matches!(err_unres, PmError::InvalidParam(_)));
+        assert!(!dest_unresolved.exists());
+
+        // Overwrite import failure leaves existing directory untouched and creates NO checkpoint
+        let dest_overwrite = g.0.join("dest-overwrite-existing");
+        fs::create_dir_all(&dest_overwrite).unwrap();
+        atomic_write_bytes(&dest_overwrite.join("keep.txt"), b"keep-original\n").unwrap();
+        let err_ov = import_template_with_wizard(
+            &pkg_untyped,
+            &dest_overwrite,
+            "Bad Overwrite",
+            &[],
+            &TemplateImportOptions {
+                overwrite: true,
+                require_signature: false,
+                wizard_answers: BTreeMap::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_ov, PmError::InvalidParam(_)));
+        assert_eq!(
+            fs::read_to_string(dest_overwrite.join("keep.txt")).unwrap(),
+            "keep-original\n"
+        );
+        assert!(!dest_overwrite.join("AGENTS.md").exists());
+        assert!(checkpoint::list_checkpoints(&dest_overwrite).is_empty());
+
+        // 3. Upgrade with invalid rendered non-recipe TOML/JSON fails BEFORE creating checkpoint or writing ANY file
+        let author_bad_v2 = g.0.join("author-bad-v2");
+        fs::create_dir_all(author_bad_v2.join("deploy")).unwrap();
+        atomic_write_bytes(
+            &author_bad_v2.join("workspace.toml"),
+            b"schema_version = \"1.0\"\nprofile = \"web\"\n[[services]]\nid = \"web\"\nlabel = \"Web\"\nprovider = \"mise\"\nworkdir = \".\"\n",
+        )
+        .unwrap();
+        atomic_write_bytes(&author_bad_v2.join("AGENTS.md"), b"# V2 SHOULD NOT WRITE\n").unwrap();
+        atomic_write_bytes(
+            &author_bad_v2.join("deploy/settings.toml"),
+            b"replicas = {{missing_key}}\n",
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author_bad_v2.join("deploy/settings.json"),
+            b"{\"replicas\": {{replicas}}}\n",
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &author_bad_v2.join("wizard.schema.json"),
+            fs::read(author_ok.join("wizard.schema.json")).unwrap().as_slice(),
+        )
+        .unwrap();
+        let pkg_bad_v2 = g.0.join("bad-v2.tplpkg");
+        pack_template_with_options(
+            &author_bad_v2,
+            &pkg_bad_v2,
+            "r07-typed",
+            "R07 Typed",
+            "2.0.0",
+            "v2-broken-toml",
+            None,
+            &pack_opts,
+        )
+        .unwrap();
+
+        let cp_before = checkpoint::list_checkpoints(&dest_ok).len();
+        let toml_before = fs::read_to_string(dest_ok.join("deploy/settings.toml")).unwrap();
+        let lock_before = fs::read_to_string(dest_ok.join(TEMPLATE_LOCK_FILE)).unwrap();
+
+        let upg_err = upgrade_template(&dest_ok, &pkg_bad_v2).unwrap_err();
+        assert!(matches!(upg_err, PmError::InvalidParam(_)), "upg_err={upg_err:?}");
+        assert_eq!(
+            checkpoint::list_checkpoints(&dest_ok).len(),
+            cp_before,
+            "failed upgrade must not create a checkpoint"
+        );
+        assert_eq!(
+            fs::read_to_string(dest_ok.join("deploy/settings.toml")).unwrap(),
+            toml_before
+        );
+        assert_eq!(
+            fs::read_to_string(dest_ok.join(TEMPLATE_LOCK_FILE)).unwrap(),
+            lock_before
+        );
+        assert!(!dest_ok.join("AGENTS.md.template-new").exists());
+
+        // Broken non-managed JSON file in v2 archive ALSO fails upgrade before checkpoint/writes
+        atomic_write_bytes(
+            &author_bad_v2.join("deploy/settings.toml"),
+            b"replicas = {{replicas}}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(author_bad_v2.join("config")).unwrap();
+        atomic_write_bytes(
+            &author_bad_v2.join("config/broken.json"),
+            b"{\"broken\": [1, 2}\n",
+        )
+        .unwrap();
+        let pkg_bad_json_v2 = g.0.join("bad-json-v2.tplpkg");
+        pack_template_with_options(
+            &author_bad_v2,
+            &pkg_bad_json_v2,
+            "r07-typed",
+            "R07 Typed",
+            "2.0.1",
+            "v2-broken-json",
+            None,
+            &pack_opts,
+        )
+        .unwrap();
+        let upg_json_err = upgrade_template(&dest_ok, &pkg_bad_json_v2).unwrap_err();
+        assert!(
+            matches!(upg_json_err, PmError::InvalidParam(_)),
+            "upg_json_err={upg_json_err:?}"
+        );
+        assert_eq!(checkpoint::list_checkpoints(&dest_ok).len(), cp_before);
+        assert_eq!(
+            fs::read_to_string(dest_ok.join(TEMPLATE_LOCK_FILE)).unwrap(),
+            lock_before
+        );
+    }
+
+    #[test]
+    fn section6_template_archive_single_entry_and_total_uncompressed_bounds_fail_closed_before_disk_writes()
+    {
+        let g = Guard::new("sec6-bounds");
+
+        // Prepare a valid imported project first so we can also test `upgrade_template` zero-write fail-closed
+        let valid_src = g.0.join("valid-src");
+        fs::create_dir_all(&valid_src).unwrap();
+        seed_minimal_workspace(&valid_src);
+        let valid_pkg = g.0.join("valid-v1.tplpkg");
+        pack_template(&valid_src, &valid_pkg, "bounds-tpl", "Bounds", "1.0.0", "v1").unwrap();
+        let live_proj = g.0.join("live-proj");
+        import_template(&valid_pkg, &live_proj, "Bounds App").unwrap();
+        let cp_before = checkpoint::list_checkpoints(&live_proj).len();
+        let agents_before = fs::read_to_string(live_proj.join("AGENTS.md")).unwrap();
+
+        let make_manifest_bytes = |ver: &str| {
+            let m = TemplateManifest {
+                schema_version: "1.0".into(),
+                template_id: "bounds-tpl".into(),
+                name: "Bounds".into(),
+                version: ver.into(),
+                profile: ProjectProfile::Web,
+                description: "bounds test".into(),
+                author: "tester".into(),
+                managed_paths: default_managed_paths(),
+                created_at: Utc::now().to_rfc3339(),
+                content_blake3: None,
+                signer_public_key_b64: None,
+                signature_b64: None,
+                migrations: None,
+            };
+            serde_json::to_vec_pretty(&m).unwrap()
+        };
+
+        let write_repeat_entry = |builder: &mut tar::Builder<zstd::stream::Encoder<'_, File>>,
+                                  path: &str,
+                                  byte: u8,
+                                  len: u64| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(len);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, std::io::repeat(byte).take(len))
+                .unwrap();
+        };
+
+        // 1. Single-entry uncompressed bound: 16 MiB + 1 byte fails closed with zero disk writes
+        let single_oversize_pkg = g.0.join("single-oversize.tplpkg");
+        {
+            let f = File::create(&single_oversize_pkg).unwrap();
+            let enc = zstd::stream::Encoder::new(f, 1).unwrap();
+            let mut builder = tar::Builder::new(enc);
+            append_in_memory_file(&mut builder, "template.json", &make_manifest_bytes("2.0.0"))
+                .unwrap();
+            append_in_memory_file(
+                &mut builder,
+                "scaffold/AGENTS.md",
+                b"# SHOULD NEVER BE WRITTEN\n",
+            )
+            .unwrap();
+            write_repeat_entry(
+                &mut builder,
+                "scaffold/huge.bin",
+                b'A',
+                DEFAULT_MAX_TPLPKG_ENTRY_BYTES + 1,
+            );
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let err_prev_single = preview_template(&single_oversize_pkg).unwrap_err();
+        assert!(
+            matches!(&err_prev_single, PmError::ArchiveError(msg) if msg.contains("TEMPLATE_ENTRY_TOO_LARGE")),
+            "expected TEMPLATE_ENTRY_TOO_LARGE, got: {err_prev_single:?}"
+        );
+        let dest_single = g.0.join("dest-single-oversize");
+        let err_imp_single = import_template(&single_oversize_pkg, &dest_single, "Fail").unwrap_err();
+        assert!(
+            matches!(&err_imp_single, PmError::ArchiveError(msg) if msg.contains("TEMPLATE_ENTRY_TOO_LARGE")),
+            "err_imp_single={err_imp_single:?}"
+        );
+        assert!(
+            !dest_single.exists(),
+            "single-entry oversize archive MUST fail before creating destination directory"
+        );
+        let err_upg_single = upgrade_template(&live_proj, &single_oversize_pkg).unwrap_err();
+        assert!(
+            matches!(&err_upg_single, PmError::ArchiveError(msg) if msg.contains("TEMPLATE_ENTRY_TOO_LARGE")),
+            "err_upg_single={err_upg_single:?}"
+        );
+        assert_eq!(checkpoint::list_checkpoints(&live_proj).len(), cp_before);
+        assert_eq!(
+            fs::read_to_string(live_proj.join("AGENTS.md")).unwrap(),
+            agents_before
+        );
+
+        // 2. Total uncompressed bound: 9 x 15 MiB (= 135 MiB > 128 MiB, each entry <= 16 MiB)
+        // fails closed with zero disk writes on preview, import, and upgrade
+        let total_oversize_pkg = g.0.join("total-oversize.tplpkg");
+        {
+            let f = File::create(&total_oversize_pkg).unwrap();
+            let enc = zstd::stream::Encoder::new(f, 1).unwrap();
+            let mut builder = tar::Builder::new(enc);
+            append_in_memory_file(&mut builder, "template.json", &make_manifest_bytes("2.0.0"))
+                .unwrap();
+            append_in_memory_file(
+                &mut builder,
+                "scaffold/AGENTS.md",
+                b"# SHOULD NEVER BE WRITTEN\n",
+            )
+            .unwrap();
+            let chunk_size: u64 = 15 * 1024 * 1024;
+            assert!(chunk_size <= DEFAULT_MAX_TPLPKG_ENTRY_BYTES);
+            for idx in 0..9 {
+                write_repeat_entry(
+                    &mut builder,
+                    &format!("scaffold/part-{idx}.bin"),
+                    b'B',
+                    chunk_size,
+                );
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let err_prev_total = preview_template(&total_oversize_pkg).unwrap_err();
+        assert!(
+            matches!(&err_prev_total, PmError::ArchiveError(msg) if msg.contains("TEMPLATE_UNCOMPRESSED_TOO_LARGE")),
+            "expected TEMPLATE_UNCOMPRESSED_TOO_LARGE, got: {err_prev_total:?}"
+        );
+        let dest_total = g.0.join("dest-total-oversize");
+        let err_imp_total = import_template(&total_oversize_pkg, &dest_total, "Fail").unwrap_err();
+        assert!(
+            matches!(&err_imp_total, PmError::ArchiveError(msg) if msg.contains("TEMPLATE_UNCOMPRESSED_TOO_LARGE")),
+            "err_imp_total={err_imp_total:?}"
+        );
+        assert!(
+            !dest_total.exists(),
+            "total-uncompressed oversize archive MUST fail before creating destination directory"
+        );
+        let err_upg_total = upgrade_template(&live_proj, &total_oversize_pkg).unwrap_err();
+        assert!(
+            matches!(&err_upg_total, PmError::ArchiveError(msg) if msg.contains("TEMPLATE_UNCOMPRESSED_TOO_LARGE")),
+            "err_upg_total={err_upg_total:?}"
+        );
+        assert_eq!(checkpoint::list_checkpoints(&live_proj).len(), cp_before);
+        assert_eq!(
+            fs::read_to_string(live_proj.join("AGENTS.md")).unwrap(),
+            agents_before
+        );
+
+        // 3. Exact off-by-one boundary checks with custom `TemplateArchiveBounds`
+        let manifest_bytes = make_manifest_bytes("1.0.0");
+        let payload_a = vec![b'x'; 2048];
+        let payload_b = vec![b'y'; 2048];
+        let exact_total = (manifest_bytes.len() + payload_a.len() + payload_b.len()) as u64;
+
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            append_in_memory_file(&mut builder, "template.json", &manifest_bytes).unwrap();
+            append_in_memory_file(&mut builder, "scaffold/a.txt", &payload_a).unwrap();
+            append_in_memory_file(&mut builder, "scaffold/b.txt", &payload_b).unwrap();
+            builder.finish().unwrap();
+        }
+        let zst_bytes = zstd::stream::encode_all(std::io::Cursor::new(&tar_buf), 3).unwrap();
+
+        let exact_bounds = TemplateArchiveBounds {
+            max_archive_bytes: zst_bytes.len() as u64,
+            max_entry_bytes: 2048.max(manifest_bytes.len() as u64),
+            max_total_uncompressed_bytes: exact_total,
+            max_entries: 3,
+        };
+        assert!(inspect_archive_bytes_with_bounds(&zst_bytes, exact_bounds).is_ok());
+
+        // Single-entry limit - 1 fails closed
+        let tight_entry = TemplateArchiveBounds {
+            max_entry_bytes: exact_bounds.max_entry_bytes - 1,
+            ..exact_bounds
+        };
+        assert!(matches!(
+            inspect_archive_bytes_with_bounds(&zst_bytes, tight_entry),
+            Err(PmError::ArchiveError(msg)) if msg.contains("TEMPLATE_ENTRY_TOO_LARGE")
+        ));
+
+        // Total uncompressed limit - 1 fails closed
+        let tight_total = TemplateArchiveBounds {
+            max_total_uncompressed_bytes: exact_total - 1,
+            ..exact_bounds
+        };
+        assert!(matches!(
+            inspect_archive_bytes_with_bounds(&zst_bytes, tight_total),
+            Err(PmError::ArchiveError(msg)) if msg.contains("TEMPLATE_UNCOMPRESSED_TOO_LARGE")
+        ));
+
+        // Compressed archive limit - 1 fails closed
+        let tight_compressed = TemplateArchiveBounds {
+            max_archive_bytes: (zst_bytes.len() as u64) - 1,
+            ..exact_bounds
+        };
+        assert!(matches!(
+            inspect_archive_bytes_with_bounds(&zst_bytes, tight_compressed),
+            Err(PmError::ArchiveError(msg)) if msg.contains("TEMPLATE_ARCHIVE_TOO_LARGE")
+        ));
+
+        // Entry count limit - 1 fails closed
+        let tight_entries = TemplateArchiveBounds {
+            max_entries: 2,
+            ..exact_bounds
+        };
+        assert!(matches!(
+            inspect_archive_bytes_with_bounds(&zst_bytes, tight_entries),
+            Err(PmError::ArchiveError(msg)) if msg.contains("TEMPLATE_ARCHIVE_TOO_MANY_ENTRIES")
+        ));
     }
 }

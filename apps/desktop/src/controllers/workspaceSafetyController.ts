@@ -86,6 +86,7 @@ export interface WorkspaceSafetyState {
   packVersion: string;
   packCleanSkeleton: boolean;
   packExtraManagedPaths: string;
+  packMigrationsJson: string;
   templateFile: string;
   importDestDir: string;
   importProjName: string;
@@ -198,6 +199,7 @@ export function createWorkspaceSafetyController(
     packVersion: "1.0.0",
     packCleanSkeleton: true,
     packExtraManagedPaths: "",
+    packMigrationsJson: "",
     templateFile: joinOsPath(defaultBaseDir(initialProfile), "my-starter.tplpkg"),
     importDestDir: defaultBaseDir(initialProfile, "from-tpl"),
     importProjName: tr("safetyCtrlDefaultImportName"),
@@ -772,6 +774,47 @@ export function createWorkspaceSafetyController(
       .split(/[,\n]/)
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
+    let parsedMigrations: { renames: Array<{ from: string; to: string }> } | null = null;
+    const rawMigrations = state.packMigrationsJson.trim();
+    if (rawMigrations.length > 0) {
+      try {
+        const obj = JSON.parse(rawMigrations) as unknown;
+        if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+          throw new Error("expected JSON object with renames array");
+        }
+        const renamesRaw = (obj as { renames?: unknown }).renames;
+        if (renamesRaw !== undefined) {
+          if (!Array.isArray(renamesRaw)) {
+            throw new Error("renames must be an array");
+          }
+          const renames: Array<{ from: string; to: string }> = [];
+          for (const item of renamesRaw) {
+            if (
+              !item ||
+              typeof item !== "object" ||
+              typeof (item as { from?: unknown }).from !== "string" ||
+              typeof (item as { to?: unknown }).to !== "string"
+            ) {
+              throw new Error("each rename rule must have string from and to fields");
+            }
+            renames.push({
+              from: (item as { from: string }).from,
+              to: (item as { to: string }).to,
+            });
+          }
+          parsedMigrations = { renames };
+        } else {
+          parsedMigrations = { renames: [] };
+        }
+      } catch (err) {
+        updateState({
+          tplFeedback: tr("safetyCtrlPackMigrationsInvalid", {
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        });
+        return;
+      }
+    }
     const outPath = state.packOutput.trim();
     try {
       const res = await bridge.dispatch(targetDir, {
@@ -784,6 +827,7 @@ export function createWorkspaceSafetyController(
           description: tr("safetyCtrlPackDesc"),
           clean_skeleton: state.packCleanSkeleton,
           extra_managed_paths: extraManaged,
+          migrations: parsedMigrations,
         },
       });
       if (!isCurrentProjectSession(targetDir, sessSeq)) return;
@@ -1229,6 +1273,61 @@ export function createWorkspaceSafetyController(
     });
   };
 
+  const handleResetTemplateTrust = () => {
+    const sessSeq = projectSessionSeq;
+    const targetUrl = state.cloudApiUrl.trim() || null;
+    updateState({
+      pendingL3: {
+        title: tr("safetyCloudResetTrustTitle"),
+        description: tr("safetyCloudResetTrustDesc"),
+        targetSummary: targetUrl ?? tr("safetyCloudResetTrustAllTarget"),
+        danger: true,
+        targetProjectDir: null,
+        sessionSeq: sessSeq,
+        onConfirm: async () => {
+          if (!mounted || sessSeq !== projectSessionSeq) return;
+          try {
+            const res = await bridge.dispatch(null, {
+              command: "template_trust_reset",
+              params: {
+                registry_url: targetUrl,
+              },
+            });
+            if (!mounted || sessSeq !== projectSessionSeq) return;
+            if (res.ok && res.data && typeof res.data === "object") {
+              const rep = res.data as {
+                reset?: boolean;
+                backup_path?: string | null;
+                cleared_entries?: number;
+              };
+              updateState({
+                cloudMsg: rep.reset
+                  ? tr("safetyCloudResetTrustOk", {
+                      count: rep.cleared_entries ?? 0,
+                      backup: rep.backup_path ?? "-",
+                    })
+                  : tr("safetyCloudResetTrustNoop"),
+              });
+            } else {
+              updateState({
+                cloudMsg: tr("safetyCloudResetTrustFail", {
+                  message: res.error?.message ?? "",
+                }),
+              });
+            }
+          } catch (err) {
+            if (!mounted || sessSeq !== projectSessionSeq) return;
+            updateState({
+              cloudMsg: tr("safetyCloudResetTrustFail", {
+                message: err instanceof Error ? err.message : String(err),
+              }),
+            });
+          }
+        },
+      },
+    });
+  };
+
   const handleCheckUpdate = async () => {
     const seq = ++updateCheckSeq;
     updateState({ updateInstall: null });
@@ -1370,6 +1469,7 @@ export function createWorkspaceSafetyController(
     setPackName: (v: string) => updateState({ packName: v }),
     setPackCleanSkeleton: (v: boolean) => updateState({ packCleanSkeleton: v }),
     setPackExtraManagedPaths: (v: string) => updateState({ packExtraManagedPaths: v }),
+    setPackMigrationsJson: (v: string) => updateState({ packMigrationsJson: v }),
     setPackOutput: (v: string) => updateState({ packOutput: v }),
     setTemplateFile: (v: string) =>
       updateState({ templateFile: v, tplPreview: null, wizardAnswers: {} }),
@@ -1414,6 +1514,7 @@ export function createWorkspaceSafetyController(
     handleUpgradeTemplate,
     handleLoadCloudTemplates,
     handleInstallCloudTemplate,
+    handleResetTemplateTrust,
     handleCheckUpdate,
     handleInstallUpdate,
     handlePickOfficialDestDir,

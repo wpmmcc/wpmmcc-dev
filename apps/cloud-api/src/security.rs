@@ -48,6 +48,14 @@ pub fn default_rate_limit_from_env() -> u32 {
         .unwrap_or(DEFAULT_RATE_LIMIT_PER_MIN)
 }
 
+/// Only trust proxy-forwarded client IP headers (`CF-Connecting-IP`, `X-Forwarded-For`,
+/// `X-Real-IP`) when `WPMMCC_TRUST_PROXY_HEADERS=1` or `true` is explicitly configured.
+pub fn default_trust_proxy_headers_from_env() -> bool {
+    std::env::var("WPMMCC_TRUST_PROXY_HEADERS")
+        .ok()
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
 pub fn build_cors_layer(origins: &[String]) -> CorsLayer {
     let parsed_origins: Vec<HeaderValue> = origins
         .iter()
@@ -137,6 +145,14 @@ impl SlidingWindowRateLimiter {
     }
 }
 
+#[derive(Debug)]
+pub enum RateLimitCheckError {
+    /// Rate limit exceeded; retry after `u64` seconds (HTTP 429).
+    Limited(u64),
+    /// Backing DB error while checking/updating rate-limit state (HTTP 503 on fail-closed routes).
+    BackendError(String),
+}
+
 pub enum RateLimitBackend {
     Postgres(PgMirrorStore),
     Sqlite(CloudDb),
@@ -171,24 +187,32 @@ impl SharedRateLimiter {
         }
     }
 
-    pub async fn check_and_record(&self, key: &str) -> Result<(), u64> {
+    pub async fn check_and_record(&self, key: &str) -> Result<(), RateLimitCheckError> {
         if self.limit_per_min == 0 {
             return Ok(());
         }
         match &self.backend {
-            RateLimitBackend::InMemory(mem) => mem.check_and_record(key),
-            RateLimitBackend::Sqlite(db) => {
-                self.check_and_record_sqlite(db, key).unwrap_or(Ok(()))
+            RateLimitBackend::InMemory(mem) => {
+                mem.check_and_record(key).map_err(RateLimitCheckError::Limited)
             }
+            RateLimitBackend::Sqlite(db) => match self.check_and_record_sqlite(db, key) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(retry)) => Err(RateLimitCheckError::Limited(retry)),
+                Err(err) => {
+                    tracing::error!(error = %err, "rate_limit.sqlite_backend_error");
+                    Err(RateLimitCheckError::BackendError(err.to_string()))
+                }
+            },
             RateLimitBackend::Postgres(pg) => {
                 match pg
                     .check_and_record_rate_limit(key, self.limit_per_min, self.window_ms)
                     .await
                 {
-                    Ok(res) => res,
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(retry)) => Err(RateLimitCheckError::Limited(retry)),
                     Err(err) => {
-                        tracing::warn!(error = %err, "rate_limit.postgres_backend_error");
-                        Ok(())
+                        tracing::error!(error = %err, "rate_limit.postgres_backend_error");
+                        Err(RateLimitCheckError::BackendError(err.to_string()))
                     }
                 }
             }
@@ -334,6 +358,7 @@ impl CloudMetrics {
 pub struct SecurityMiddlewareState {
     pub limiter: Arc<SharedRateLimiter>,
     pub metrics: Arc<CloudMetrics>,
+    pub trust_proxy_headers: bool,
 }
 
 pub async fn rate_limit_middleware(
@@ -341,35 +366,72 @@ pub async fn rate_limit_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let method = req.method().clone();
+    let is_mutation = matches!(
+        method,
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    );
     let path = req.uri().path();
-    let bucket_group = if path.starts_with("/v1/auth/") {
-        Some("auth")
+    let (bucket_group, fail_closed_on_db_err) = if path.starts_with("/v1/auth/") {
+        (Some("auth"), is_mutation)
     } else if path == "/v1/admin/auth/login" {
-        Some("admin_auth")
+        (Some("admin_auth"), true)
+    } else if path.starts_with("/v1/admin/") && is_mutation {
+        (Some("admin_mutation"), true)
     } else if path.starts_with("/v1/templates/") && path.ends_with("/acquire") {
-        Some("acquire")
+        (Some("acquire"), false)
     } else {
-        None
+        (None, false)
     };
 
     if let Some(group) = bucket_group {
-        let client_ip = extract_client_ip(&req);
+        let client_ip = extract_client_ip(&req, sec.trust_proxy_headers);
         let key = format!("{client_ip}:{group}");
-        if let Err(retry_after_secs) = sec.limiter.check_and_record(&key).await {
-            sec.metrics.inc_rate_limited();
-            sec.metrics.inc_http_4xx();
-            sec.metrics.inc_http_requests();
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                [("Retry-After", retry_after_secs.to_string())],
-                Json(serde_json::json!({
-                    "ok": false,
-                    "code": "RATE_LIMITED",
-                    "error": "请求过于频繁，请稍后重试",
-                    "retry_after_secs": retry_after_secs
-                })),
-            )
-                .into_response();
+        match sec.limiter.check_and_record(&key).await {
+            Ok(()) => {}
+            Err(RateLimitCheckError::Limited(retry_after_secs)) => {
+                sec.metrics.inc_rate_limited();
+                sec.metrics.inc_http_4xx();
+                sec.metrics.inc_http_requests();
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("Retry-After", retry_after_secs.to_string())],
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "code": "RATE_LIMITED",
+                        "error": "请求过于频繁，请稍后重试",
+                        "retry_after_secs": retry_after_secs
+                    })),
+                )
+                    .into_response();
+            }
+            Err(RateLimitCheckError::BackendError(err)) => {
+                if fail_closed_on_db_err {
+                    tracing::error!(
+                        path = %path,
+                        group = %group,
+                        error = %err,
+                        "rate_limit.fail_closed_503"
+                    );
+                    sec.metrics.inc_http_5xx();
+                    sec.metrics.inc_http_requests();
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "code": "SERVICE_UNAVAILABLE",
+                            "error": "限流存储暂不可用，请稍后重试"
+                        })),
+                    )
+                        .into_response();
+                }
+                tracing::warn!(
+                    path = %path,
+                    group = %group,
+                    error = %err,
+                    "rate_limit.backend_error_fail_open"
+                );
+            }
         }
     }
 
@@ -384,32 +446,34 @@ pub async fn rate_limit_middleware(
     resp
 }
 
-fn extract_client_ip(req: &Request) -> String {
-    let headers = req.headers();
-    if let Some(v) = headers
-        .get("cf-connecting-ip")
-        .and_then(|h| h.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return v.to_string();
-    }
-    if let Some(v) = headers
-        .get("x-forwarded-for")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return v.to_string();
-    }
-    if let Some(v) = headers
-        .get("x-real-ip")
-        .and_then(|h| h.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return v.to_string();
+fn extract_client_ip(req: &Request, trust_proxy_headers: bool) -> String {
+    if trust_proxy_headers {
+        let headers = req.headers();
+        if let Some(v) = headers
+            .get("cf-connecting-ip")
+            .and_then(|h| h.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return v.to_string();
+        }
+        if let Some(v) = headers
+            .get("x-forwarded-for")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return v.to_string();
+        }
+        if let Some(v) = headers
+            .get("x-real-ip")
+            .and_then(|h| h.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return v.to_string();
+        }
     }
     if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
         return addr.ip().to_string();

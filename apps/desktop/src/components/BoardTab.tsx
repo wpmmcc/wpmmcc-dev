@@ -78,6 +78,7 @@ const AUDIT_COMMAND_LABEL_KEYS: Record<string, MessageKey> = {
   "template.preview": "boardAuditCmdTemplatePreview",
   "template.import": "boardAuditCmdTemplateImport",
   "template.upgrade": "boardAuditCmdTemplateUpgrade",
+  "template.trust.reset": "boardAuditCmdTemplateTrustReset",
   "template.instantiate.official": "boardAuditCmdTemplateInstantiateOfficial",
   "cloud.template.install": "boardAuditCmdCloudTemplateInstall",
   "adapter.install": "boardAuditCmdAdapterInstall",

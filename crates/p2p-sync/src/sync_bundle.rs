@@ -83,7 +83,7 @@ impl Default for SyncApplyOptions {
         Self {
             local_base_manifest: None,
             conflict_node_id: None,
-            preserve_unbased_conflicts: false,
+            preserve_unbased_conflicts: true,
             bounds: SyncBoundsConfig::from_env(),
         }
     }
@@ -97,11 +97,16 @@ pub struct SyncManifest {
     pub base_manifest_blake3: Option<String>,
 }
 
-/// Compute a deterministic BLAKE3 hex digest over sorted `(rel, entry.blake3, entry.bytes)` entries.
+/// Compute a deterministic BLAKE3 hex digest over sorted non-protected `(rel, entry.blake3, entry.bytes)` entries.
+/// Protected local-only targets (`wpmmcc.json`, `standards/constitution.md`, `.env*`, `.wpmmcc-dev/`)
+/// are never synced across peers and are excluded so synchronized peers converge to identical baseline hashes.
 pub fn compute_manifest_blake3(manifest: &SyncManifest) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"wpmmcc-sync-manifest-v1\n");
     for (rel, entry) in &manifest.files {
+        if is_protected_sync_target(rel) {
+            continue;
+        }
         hasher.update(&(rel.len() as u32).to_be_bytes());
         hasher.update(rel.as_bytes());
         hasher.update(b":");
@@ -167,6 +172,110 @@ pub fn extract_sync_manifest_from_bytes(bundle_bytes: &[u8]) -> Result<SyncManif
     Err(P2pError::SyncBundle(
         "同步包缺少 sync-manifest.json".to_string(),
     ))
+}
+
+/// Stream-extract `sync-manifest.json` from a `.tar.zst` sync bundle file on disk without reading the full bundle into RAM.
+pub fn extract_sync_manifest_from_path(bundle_path: &Path) -> Result<SyncManifest, P2pError> {
+    let bounds = SyncBoundsConfig::from_env();
+    if !bundle_path.is_file() {
+        return Err(P2pError::SyncBundle(format!(
+            "同步包不存在: {}",
+            bundle_path.display()
+        )));
+    }
+    let bundle_len = fs::metadata(bundle_path)?.len();
+    if bundle_len > bounds.max_bundle_bytes {
+        return Err(P2pError::SyncBundle(format!(
+            "SYNC_BUNDLE_TOO_LARGE: 同步包体积 {bundle_len} bytes 超出上限 {} bytes",
+            bounds.max_bundle_bytes
+        )));
+    }
+    let chunk_size = bounds.stream_chunk_bytes.max(4096);
+    let file = BufReader::with_capacity(chunk_size, File::open(bundle_path)?);
+    let decoder = zstd::stream::Decoder::new(file)
+        .map_err(|e| P2pError::SyncBundle(format!("解压 zstd 同步包失败: {e}")))?;
+    let mut archive = tar::Archive::new(decoder);
+    for entry_res in archive
+        .entries()
+        .map_err(|e| P2pError::SyncBundle(format!("读取同步归档条目失败: {e}")))?
+    {
+        let entry = entry_res
+            .map_err(|e| P2pError::SyncBundle(format!("读取同步归档成员失败: {e}")))?;
+        let kind = entry.header().entry_type();
+        if kind.is_symlink() || kind.is_hard_link() || (!kind.is_file() && !kind.is_dir()) {
+            return Err(P2pError::Security(
+                "同步包包含禁止的符号链接、硬链接或特殊文件类型".to_string(),
+            ));
+        }
+        let raw_path = entry
+            .path()
+            .map_err(|e| P2pError::SyncBundle(format!("读取归档路径失败: {e}")))?;
+        let norm = normalize_safe_rel_path(&raw_path)?;
+        if kind.is_file() && norm == "sync-manifest.json" {
+            let buf = read_bounded_json_entry(entry, bounds.max_metadata_json_bytes, &norm)?;
+            let manifest: SyncManifest = serde_json::from_slice(&buf)?;
+            return Ok(manifest);
+        }
+    }
+    Err(P2pError::SyncBundle(
+        "同步包缺少 sync-manifest.json".to_string(),
+    ))
+}
+
+/// Advance `previous_base` selectively ONLY for files cleanly accepted or deleted in `report` (`R-14`).
+/// Unresolved conflict files and skipped protected files NEVER advance their baseline entry, ensuring
+/// consecutive sync rounds detect and preserve unresolved conflicts consistently.
+pub fn advance_sync_baseline_selective(
+    previous_base: Option<&SyncManifest>,
+    incoming_manifest: &SyncManifest,
+    report: &SyncApplyReport,
+) -> SyncManifest {
+    let conflict_set: BTreeSet<&str> = report.conflict_files.iter().map(String::as_str).collect();
+    let skipped_set: BTreeSet<&str> = report
+        .skipped_protected_files
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let mut next = previous_base.cloned().unwrap_or_else(|| SyncManifest {
+        schema_version: if incoming_manifest.schema_version.is_empty() {
+            "1.0".to_string()
+        } else {
+            incoming_manifest.schema_version.clone()
+        },
+        files: BTreeMap::new(),
+        base_manifest_blake3: None,
+    });
+    if next.schema_version.is_empty() {
+        next.schema_version = "1.0".to_string();
+    }
+
+    for rel in &report.applied_files {
+        if conflict_set.contains(rel.as_str()) || skipped_set.contains(rel.as_str()) {
+            continue;
+        }
+        if let Some(entry) = incoming_manifest.files.get(rel) {
+            next.files.insert(rel.clone(), entry.clone());
+        }
+    }
+
+    // Record omitted-and-verified-identical baseline files from incremental bundles without
+    // advancing any conflicted or protected path.
+    for (rel, entry) in &incoming_manifest.files {
+        if conflict_set.contains(rel.as_str()) || skipped_set.contains(rel.as_str()) {
+            continue;
+        }
+        next.files.entry(rel.clone()).or_insert_with(|| entry.clone());
+    }
+
+    for rel in &report.deleted_files {
+        if !conflict_set.contains(rel.as_str()) && !skipped_set.contains(rel.as_str()) {
+            next.files.remove(rel);
+        }
+    }
+
+    next.base_manifest_blake3 = previous_base.map(compute_manifest_blake3);
+    next
 }
 
 #[derive(Debug, Clone)]
@@ -962,15 +1071,28 @@ pub fn apply_sync_bundle_with_options(
             .map_err(|e| P2pError::Security(e.to_string()))?;
         if let Ok(meta) = fs::symlink_metadata(&local_path)
             && meta.is_file()
-            && let Some(base) = &opts.local_base_manifest
         {
-            let local_stats = stream_hash_workspace_file(&local_path, chunk_size)?;
-            let local_hash = local_stats.effective_blake3().to_string();
-            let unchanged_vs_base = base
-                .files
-                .get(&safe_rel)
-                .is_some_and(|e| e.blake3.eq_ignore_ascii_case(&local_hash));
-            if !unchanged_vs_base {
+            let delete_conflict_hash = match &opts.local_base_manifest {
+                Some(base) => {
+                    let local_stats = stream_hash_workspace_file(&local_path, chunk_size)?;
+                    let local_hash = local_stats.effective_blake3().to_string();
+                    let unchanged_vs_base = base
+                        .files
+                        .get(&safe_rel)
+                        .is_some_and(|e| e.blake3.eq_ignore_ascii_case(&local_hash));
+                    if unchanged_vs_base {
+                        None
+                    } else {
+                        Some(local_hash)
+                    }
+                }
+                None if opts.preserve_unbased_conflicts => {
+                    let local_stats = stream_hash_workspace_file(&local_path, chunk_size)?;
+                    Some(local_stats.effective_blake3().to_string())
+                }
+                None => None,
+            };
+            if let Some(local_hash) = delete_conflict_hash {
                 conflict_files.push(safe_rel.clone());
                 conflict_copies.push(SyncConflictCopy {
                     path: safe_rel,

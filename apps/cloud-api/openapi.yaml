@@ -632,6 +632,39 @@ paths:
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
+  /v1/internal/relay/reservations/claim:
+    post:
+      tags: [Billing]
+      summary: Atomically claim exclusive ownership of an active relay quota reservation for a single relay instance
+      operationId: claimRelayReservation
+      security:
+        - RelaySignatureAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RelayReservationClaimReq"
+      responses:
+        "200":
+          description: Reservation claimed (or already owned by the same relay instance)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RelayReservationClaimResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "402":
+          $ref: "#/components/responses/ErrorPaymentRequired"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
   /v1/templates:
     get:
       tags: [Templates]
@@ -3212,6 +3245,48 @@ components:
           type: object
           additionalProperties:
             $ref: "#/components/schemas/UserRelayBalance"
+
+    RelayReservationClaimReq:
+      type: object
+      required: [reservation_id, relay_id, instance_id]
+      properties:
+        reservation_id:
+          type: string
+        relay_id:
+          type: string
+        instance_id:
+          type: string
+        user_id:
+          type: string
+          nullable: true
+
+    RelayReservationClaimResp:
+      type: object
+      required:
+        - ok
+        - reservation_id
+        - relay_id
+        - claimed_instance_id
+        - reserved_bytes
+        - consumed_bytes
+        - already_claimed_by_self
+      properties:
+        ok:
+          type: boolean
+        reservation_id:
+          type: string
+        relay_id:
+          type: string
+        claimed_instance_id:
+          type: string
+        reserved_bytes:
+          type: integer
+          format: int64
+        consumed_bytes:
+          type: integer
+          format: int64
+        already_claimed_by_self:
+          type: boolean
 
     TemplateCatalogItem:
       type: object

@@ -85,53 +85,28 @@ jobs:
         run: |
           cargo build --release --target ${{ matrix.target }} -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-desktop -p wpmmcc-cloud-api
 
+      - name: Verify release desktop binary strips debug/UI-E2E IPC hooks
+        run: python scripts/verify-release-strip.py --bin-dir target/${{ matrix.target }}/release
+
       - name: Stage CLI & MCP sidecar binaries for Tauri bundle
         run: python scripts/stage-sidecars.py --target ${{ matrix.target }}
 
       - name: Run full 6-platform cross-OS verification runner (PLAT-01..PLAT-07) on ALL 6 native runners
         run: python scripts/verify-6platform-runner.py --bin-dir target/${{ matrix.target }}/release
 
+      - name: Self-test release signing keypair verifier on ALL 6 OS runners
+        run: python scripts/verify-release-signing.py --self-test
+
       - name: Enforce fail-closed release signing keys on tag builds
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
-        run: |
-          python3 - <<'PY'
-          import base64, json, os, pathlib, sys
-          priv = os.environ.get("TAURI_SIGNING_PRIVATE_KEY", "").strip()
-          pub = os.environ.get("TAURI_UPDATER_PUBKEY", "").strip()
-          if not priv:
-              print("ERROR: TAURI_SIGNING_PRIVATE_KEY secret is required on tag builds (fail-closed).", file=sys.stderr)
-              sys.exit(1)
-          if not pub:
-              conf = json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
-              pub = str(conf.get("plugins", {}).get("updater", {}).get("pubkey", "")).strip()
-          dummy_pub = "dW50cnVzdGVkIGNvbW1lbnQ6IHdwbW1jYy1kZXYgdXBkYXRlciBwdWJsaWMga2V5ClJXUUFBUUlEQkFVR0J3QUJBZ01FQlFZSENBa0tDd3dORGc4UUVSSVRGQlVXRnhnWkdoc2NIUjRm"
-          if not pub or pub == dummy_pub:
-              print("ERROR: Valid non-dummy TAURI_UPDATER_PUBKEY is required on tag builds (fail-closed).", file=sys.stderr)
-              sys.exit(1)
-          raw_lines = base64.b64decode(pub).decode("utf-8").splitlines()
-          if len(raw_lines) < 2 or not raw_lines[0].startswith("untrusted comment:"):
-              print("ERROR: Invalid Minisign TAURI_UPDATER_PUBKEY format.", file=sys.stderr)
-              sys.exit(1)
-          key_bytes = base64.b64decode(raw_lines[1])
-          if len(key_bytes) != 42 or key_bytes[:2] not in (b"Ed", b"ED"):
-              print("ERROR: Invalid Minisign Ed25519 key payload.", file=sys.stderr)
-              sys.exit(1)
-          pk = key_bytes[10:42]
-          if pk == bytes(range(32)) or len(set(pk)) <= 1:
-              print("ERROR: Dummy/sequential/uniform TAURI_UPDATER_PUBKEY rejected.", file=sys.stderr)
-              sys.exit(1)
-          override = {"plugins": {"updater": {"pubkey": pub}}}
-          pathlib.Path("apps/desktop/src-tauri/tauri.updater.release.json").write_text(
-              json.dumps(override) + "\n", encoding="utf-8"
-          )
-          print("Release signing key validation passed.")
-          PY
+        run: python scripts/verify-release-signing.py --enforce-env --write-updater-config apps/desktop/src-tauri/tauri.updater.release.json
 
       - name: Build & Publish Tauri 2 Desktop Release Bundle (tag push)
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -152,7 +127,7 @@ jobs:
           args: ${{ matrix.tauri_args }} --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.updater.release.json
 
       - name: Build Tauri 2 Desktop Verification Bundle (workflow_dispatch, no draft release)
-        if: "!startsWith(github.ref, 'refs/tags/')"
+        if: "!startsWith(github.ref, 'refs/tags/v')"
         run: |
           python -c "import json, pathlib; pathlib.Path('apps/desktop/src-tauri/tauri.verify.conf.json').write_text(json.dumps(dict(bundle=dict(createUpdaterArtifacts=False))) + chr(10), encoding='utf-8')"
           pnpm --dir apps/desktop tauri build ${{ matrix.tauri_args }} --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.verify.conf.json

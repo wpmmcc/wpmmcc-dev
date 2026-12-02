@@ -5,10 +5,12 @@ pub mod metering;
 pub mod store;
 pub mod ticket;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
@@ -21,17 +23,19 @@ use axum::{
 use chrono::Utc;
 use serde::Deserialize;
 use thiserror::Error;
+use uuid::Uuid;
 use wpmmcc_p2p_sync::{e2ee::SealedEnvelope, transport::RelayTicket};
 
 use crate::{
     limiter::TokenBucketRegistry,
-    metering::UsageMeter,
+    metering::{UsageMeter, claim_reservation_on_cloud},
     store::RelayStore,
     ticket::verify_relay_ticket,
 };
 
 const DEFAULT_MAILBOX_LEASE_MS: i64 = 30_000;
 pub const DEFAULT_RELAY_ID: &str = "relay-default";
+pub const RELAY_INSTANCE_ID_FILE: &str = "relay-instance-id";
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -77,10 +81,14 @@ pub struct RelayMetrics {
 }
 
 type PollLockMap = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+type ClaimLockMap = HashMap<String, Arc<tokio::sync::Mutex<()>>>;
 
 #[derive(Clone)]
 pub struct RelayState {
     pub relay_id: String,
+    /// Per-boot unique instance identifier used for atomic reservation claiming on `cloud-api`.
+    pub instance_id: String,
+    allow_legacy_default_ticket_audience: bool,
     pub cloud_pub_b64: String,
     pub cloud_api_url: Option<String>,
     pub internal_hmac_secret: String,
@@ -90,6 +98,63 @@ pub struct RelayState {
     pub metrics: Arc<RelayMetrics>,
     pub lease_duration_ms: i64,
     pub poll_locks: Arc<StdMutex<PollLockMap>>,
+    claimed_reservations: Arc<StdMutex<HashSet<String>>>,
+    claim_locks: Arc<StdMutex<ClaimLockMap>>,
+    http_client: reqwest::Client,
+}
+
+fn is_valid_relay_id_format(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('|')
+        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Resolve a non-default stable `relay_id` for this Relay instance.
+///
+/// - When `explicit_relay_id` is provided (CLI `--relay-id` or `WPMMCC_RELAY_ID`), returns it with
+///   `auto_generated = false`.
+/// - Otherwise (non-prod with `WPMMCC_RELAY_ID` unset):
+///   - If `data_dir` is provided, loads or generates and persists a unique `relay-<uuid>` in
+///     `<data_dir>/relay-instance-id` so independent instances with distinct data dirs never
+///     share `"relay-default"`.
+///   - If `data_dir` is `None` (in-memory tests), generates a unique `relay-<uuid>`.
+pub fn resolve_relay_id_with_data_dir(
+    explicit_relay_id: Option<&str>,
+    data_dir: Option<&Path>,
+) -> Result<(String, bool), RelayError> {
+    if let Some(raw) = explicit_relay_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !is_valid_relay_id_format(raw) {
+            return Err(RelayError::BadRequest(format!(
+                "WPMMCC_RELAY_ID 格式无效: `{raw}`"
+            )));
+        }
+        return Ok((raw.to_string(), false));
+    }
+
+    if let Some(dir) = data_dir {
+        fs::create_dir_all(dir).map_err(|e| RelayError::Internal(e.to_string()))?;
+        let id_path = dir.join(RELAY_INSTANCE_ID_FILE);
+        if id_path.is_file()
+            && let Ok(existing) = fs::read_to_string(&id_path)
+        {
+            let trimmed = existing.trim();
+            if is_valid_relay_id_format(trimmed)
+                && !trimmed.eq_ignore_ascii_case(DEFAULT_RELAY_ID)
+            {
+                return Ok((trimmed.to_string(), true));
+            }
+        }
+        let generated = format!("relay-{}", Uuid::new_v4().simple());
+        fs::write(&id_path, format!("{generated}\n"))
+            .map_err(|e| RelayError::Internal(format!("持久化 relay-instance-id 失败: {e}")))?;
+        return Ok((generated, true));
+    }
+
+    Ok((format!("relay-{}", Uuid::new_v4().simple()), true))
 }
 
 impl RelayState {
@@ -108,18 +173,48 @@ impl RelayState {
         internal_hmac_secret: String,
         data_dir: Option<&Path>,
     ) -> Result<Self, RelayError> {
+        let env_relay_id = std::env::var("WPMMCC_RELAY_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self::new_with_config(
+            cloud_pub_b64,
+            cloud_api_url,
+            internal_hmac_secret,
+            data_dir,
+            env_relay_id.as_deref(),
+        )
+    }
+
+    pub fn new_with_config(
+        cloud_pub_b64: String,
+        cloud_api_url: Option<String>,
+        internal_hmac_secret: String,
+        data_dir: Option<&Path>,
+        explicit_relay_id: Option<&str>,
+    ) -> Result<Self, RelayError> {
         let store = Arc::new(match data_dir {
             Some(dir) => RelayStore::open(&dir.join("relay.sqlite"))?,
             None => RelayStore::open_in_memory()?,
         });
         let meter = Arc::new(UsageMeter::with_store(store.clone()));
-        let relay_id = std::env::var("WPMMCC_RELAY_ID")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_RELAY_ID.to_string());
+        let (relay_id, auto_generated) =
+            resolve_relay_id_with_data_dir(explicit_relay_id, data_dir)?;
+        let is_prod_env = std::env::var("WPMMCC_ENV").ok().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "prod" | "production"
+            )
+        });
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .no_proxy()
+            .build()
+            .map_err(|e| RelayError::Internal(format!("构建中转 HTTP 客户端失败: {e}")))?;
         Ok(Self {
             relay_id,
+            instance_id: format!("rinst_{}", Uuid::new_v4().simple()),
+            allow_legacy_default_ticket_audience: !is_prod_env && auto_generated,
             cloud_pub_b64,
             cloud_api_url,
             internal_hmac_secret,
@@ -129,6 +224,9 @@ impl RelayState {
             metrics: Arc::new(RelayMetrics::default()),
             lease_duration_ms: DEFAULT_MAILBOX_LEASE_MS,
             poll_locks: Arc::new(StdMutex::new(HashMap::new())),
+            claimed_reservations: Arc::new(StdMutex::new(HashSet::new())),
+            claim_locks: Arc::new(StdMutex::new(HashMap::new())),
+            http_client,
         })
     }
 
@@ -136,6 +234,7 @@ impl RelayState {
         let trimmed = relay_id.into().trim().to_string();
         if !trimmed.is_empty() {
             self.relay_id = trimmed;
+            self.allow_legacy_default_ticket_audience = false;
         }
         self
     }
@@ -144,6 +243,14 @@ impl RelayState {
         let mut guard = self.poll_locks.lock().expect("poll_locks mutex");
         guard
             .entry((shared_project_id.to_string(), node_id.to_string()))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn claim_lock_for(&self, reservation_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.claim_locks.lock().expect("claim_locks mutex");
+        guard
+            .entry(reservation_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -159,6 +266,7 @@ pub fn is_loopback_listen_addr(listen_addr: &str) -> bool {
 pub fn validate_relay_production_readiness_with_flags(
     listen_addr: &str,
     internal_hmac_secret: &str,
+    relay_id: Option<&str>,
     env_mode: Option<&str>,
     allow_dev_defaults: bool,
 ) -> Result<(), String> {
@@ -185,12 +293,25 @@ pub fn validate_relay_production_readiness_with_flags(
                 .to_string(),
         );
     }
+
+    let trimmed_rid = relay_id.map(str::trim).unwrap_or("");
+    if trimmed_rid.is_empty()
+        || trimmed_rid.eq_ignore_ascii_case(DEFAULT_RELAY_ID)
+        || trimmed_rid.starts_with("REPLACE_WITH_")
+        || !is_valid_relay_id_format(trimmed_rid)
+    {
+        return Err(
+            "生产模式拒绝启动: 必须配置非空且非 `relay-default` / 非占位的唯一 WPMMCC_RELAY_ID"
+                .to_string(),
+        );
+    }
     Ok(())
 }
 
 pub fn validate_relay_production_readiness(
     listen_addr: &str,
     internal_hmac_secret: &str,
+    relay_id: Option<&str>,
 ) -> Result<(), String> {
     let env_mode = std::env::var("WPMMCC_ENV").ok();
     let allow_dev_defaults = std::env::var("WPMMCC_ALLOW_DEV_DEFAULTS")
@@ -199,6 +320,7 @@ pub fn validate_relay_production_readiness(
     validate_relay_production_readiness_with_flags(
         listen_addr,
         internal_hmac_secret,
+        relay_id,
         env_mode.as_deref(),
         allow_dev_defaults,
     )
@@ -232,6 +354,7 @@ async fn health(State(state): State<RelayState>) -> impl IntoResponse {
         "ok": true,
         "service": "wpmmcc-relay-server",
         "relay_id": state.relay_id,
+        "instance_id": state.instance_id,
         "max_bps": 10_000_000u64
     }))
 }
@@ -286,6 +409,7 @@ async fn relay_stats(State(state): State<RelayState>) -> Result<impl IntoRespons
         "ok": true,
         "service": "wpmmcc-relay-server",
         "relay_id": state.relay_id,
+        "instance_id": state.instance_id,
         "max_bps": 10_000_000u64,
         "envelopes_relayed_total": s.envelopes_relayed_total,
         "envelopes_polled_total": s.envelopes_polled_total,
@@ -382,6 +506,8 @@ async fn relay_send(
     }
 
     let payload_bytes = body.len() as u64;
+    check_metered_usage_precheck(&state, &ticket, payload_bytes)?;
+    ensure_reservation_claimed(&state, &ticket).await?;
     state
         .limiter
         .consume(&ticket.user_id, ticket.max_bps, payload_bytes)
@@ -470,7 +596,9 @@ async fn relay_poll_inner(state: RelayState, ticket: RelayTicket) -> Result<Resp
     .map_err(|e| RelayError::Internal(e.to_string()))?;
     let resp_len = raw_bytes.len() as u64;
 
-    // 2. Check & reserve quota BEFORE acquiring leases or touching rows so 402 NEVER loses messages.
+    // 2. Check local quota & atomically claim reservation on cloud-api BEFORE acquiring leases or touching rows so 402/409 NEVER loses messages.
+    check_metered_usage_precheck(&state, &ticket, resp_len)?;
+    ensure_reservation_claimed(&state, &ticket).await?;
     state
         .limiter
         .consume(&ticket.user_id, ticket.max_bps, resp_len)
@@ -601,6 +729,8 @@ async fn chunk_upload(
     )?;
 
     let wire_bytes = body.len() as u64;
+    check_metered_usage_precheck(&state, &ticket, wire_bytes)?;
+    ensure_reservation_claimed(&state, &ticket).await?;
     state
         .limiter
         .consume(&ticket.user_id, ticket.max_bps, wire_bytes)
@@ -647,6 +777,8 @@ async fn chunk_download(
     };
 
     let wire_bytes = data.len() as u64;
+    check_metered_usage_precheck(&state, &ticket, wire_bytes)?;
+    ensure_reservation_claimed(&state, &ticket).await?;
     state
         .limiter
         .consume(&ticket.user_id, ticket.max_bps, wire_bytes)
@@ -693,13 +825,105 @@ async fn relay_release_reservation(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, RelayError> {
     let ticket = extract_and_verify_ticket(&state, &headers)?;
+    ensure_reservation_claimed(&state, &ticket).await?;
     state.meter.release_reservation(&ticket)?;
+    state
+        .claimed_reservations
+        .lock()
+        .expect("claimed_reservations lock")
+        .remove(&ticket.reservation_id);
     Ok(Json(serde_json::json!({
         "ok": true,
         "reservation_id": ticket.reservation_id,
         "relay_id": state.relay_id,
         "finalized": true
     })))
+}
+
+fn check_metered_usage_precheck(
+    state: &RelayState,
+    ticket: &RelayTicket,
+    bytes: u64,
+) -> Result<(), RelayError> {
+    let res = state.meter.check_ticket_usage_allowed(ticket, bytes);
+    if matches!(res, Err(RelayError::QuotaExhausted(_))) {
+        state
+            .metrics
+            .quota_rejections_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    res
+}
+
+async fn ensure_reservation_claimed(
+    state: &RelayState,
+    ticket: &RelayTicket,
+) -> Result<(), RelayError> {
+    let Some(ref cloud_url) = state.cloud_api_url else {
+        return Ok(());
+    };
+    let rsv_id = ticket.reservation_id.trim();
+    if rsv_id.is_empty() {
+        return Ok(());
+    }
+    if state
+        .claimed_reservations
+        .lock()
+        .expect("claimed_reservations lock")
+        .contains(rsv_id)
+    {
+        return Ok(());
+    }
+
+    let lock = state.claim_lock_for(rsv_id);
+    let _guard = lock.lock().await;
+    if state
+        .claimed_reservations
+        .lock()
+        .expect("claimed_reservations lock")
+        .contains(rsv_id)
+    {
+        return Ok(());
+    }
+
+    match claim_reservation_on_cloud(
+        &state.http_client,
+        cloud_url,
+        &state.internal_hmac_secret,
+        rsv_id,
+        &ticket.relay_id,
+        &state.instance_id,
+        &ticket.user_id,
+    )
+    .await
+    {
+        Ok(()) => {
+            state
+                .claimed_reservations
+                .lock()
+                .expect("claimed_reservations lock")
+                .insert(rsv_id.to_string());
+            Ok(())
+        }
+        Err(err) => {
+            match &err {
+                RelayError::QuotaExhausted(_) | RelayError::Conflict(_) => {
+                    state
+                        .metrics
+                        .quota_rejections_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                RelayError::Unauthorized(_) => {
+                    state
+                        .metrics
+                        .ticket_rejections_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            Err(err)
+        }
+    }
 }
 
 fn record_metered_usage(
@@ -743,9 +967,16 @@ fn extract_and_verify_ticket(
             return Err(RelayError::Unauthorized(e.to_string()));
         }
     };
+    let expected_audience = if state.allow_legacy_default_ticket_audience
+        && ticket.relay_id == DEFAULT_RELAY_ID
+    {
+        DEFAULT_RELAY_ID
+    } else {
+        state.relay_id.as_str()
+    };
     if let Err(err) = verify_relay_ticket(
         &state.cloud_pub_b64,
-        &state.relay_id,
+        expected_audience,
         &ticket,
         Utc::now().timestamp(),
     ) {
@@ -1184,22 +1415,27 @@ mod tests {
         let cloud_remaining = Arc::new(AtomicU64::new(1000));
         let cloud_rem_srv = cloud_remaining.clone();
 
-        // Mock cloud-api that deducts reported bytes and returns 200 OK
-        let cloud_router = Router::new().route(
-            "/v1/internal/relay/usage",
-            post(move |Json(body): Json<serde_json::Value>| {
-                let rem = cloud_rem_srv.clone();
-                async move {
-                    if let Some(arr) = body["reports"].as_array() {
-                        for r in arr {
-                            let b = r["bytes"].as_u64().unwrap_or(0);
-                            rem.fetch_sub(b.min(rem.load(Ordering::SeqCst)), Ordering::SeqCst);
+        // Mock cloud-api that deducts reported bytes and accepts reservation claims
+        let cloud_router = Router::new()
+            .route(
+                "/v1/internal/relay/reservations/claim",
+                post(|| async { Json(serde_json::json!({ "ok": true })) }),
+            )
+            .route(
+                "/v1/internal/relay/usage",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let rem = cloud_rem_srv.clone();
+                    async move {
+                        if let Some(arr) = body["reports"].as_array() {
+                            for r in arr {
+                                let b = r["bytes"].as_u64().unwrap_or(0);
+                                rem.fetch_sub(b.min(rem.load(Ordering::SeqCst)), Ordering::SeqCst);
+                            }
                         }
+                        Json(serde_json::json!({ "ok": true }))
                     }
-                    Json(serde_json::json!({ "ok": true }))
-                }
-            }),
-        );
+                }),
+            );
         let cloud_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cloud_url = format!("http://{}", cloud_listener.local_addr().unwrap());
         let cloud_task = tokio::spawn(async move {
@@ -1649,27 +1885,32 @@ mod tests {
         let cloud_used = Arc::new(AtomicU64::new(0));
         let cloud_used_srv = cloud_used.clone();
 
-        let cloud_router = Router::new().route(
-            "/v1/internal/relay/usage",
-            post(move |Json(body): Json<serde_json::Value>| {
-                let used = cloud_used_srv.clone();
-                async move {
-                    if let Some(arr) = body["reports"].as_array() {
-                        for r in arr {
-                            let b = r["bytes"].as_u64().unwrap_or(0);
-                            used.fetch_add(b, Ordering::SeqCst);
+        let cloud_router = Router::new()
+            .route(
+                "/v1/internal/relay/reservations/claim",
+                post(|| async { Json(serde_json::json!({ "ok": true })) }),
+            )
+            .route(
+                "/v1/internal/relay/usage",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let used = cloud_used_srv.clone();
+                    async move {
+                        if let Some(arr) = body["reports"].as_array() {
+                            for r in arr {
+                                let b = r["bytes"].as_u64().unwrap_or(0);
+                                used.fetch_add(b, Ordering::SeqCst);
+                            }
                         }
+                        let total = used.load(Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "user_balances": {
+                                "usr_r04": { "total_used_bytes": total }
+                            }
+                        }))
                     }
-                    let total = used.load(Ordering::SeqCst);
-                    Json(serde_json::json!({
-                        "ok": true,
-                        "user_balances": {
-                            "usr_r04": { "total_used_bytes": total }
-                        }
-                    }))
-                }
-            }),
-        );
+                }),
+            );
         let cloud_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cloud_url = format!("http://{}", cloud_listener.local_addr().unwrap());
         let cloud_task = tokio::spawn(async move {
@@ -1805,15 +2046,20 @@ mod tests {
     #[tokio::test]
     async fn iss06_fresh_ticket_c_with_issued_used_80_rem_20_accepted_after_ticket_a_flushed() {
         let (kp, pub_b64) = test_signing_key();
-        let cloud_router = Router::new().route(
-            "/v1/internal/relay/usage",
-            post(|| async {
-                Json(serde_json::json!({
-                    "ok": true,
-                    "user_balances": { "usr_c": { "total_used_bytes": 80 } }
-                }))
-            }),
-        );
+        let cloud_router = Router::new()
+            .route(
+                "/v1/internal/relay/reservations/claim",
+                post(|| async { Json(serde_json::json!({ "ok": true })) }),
+            )
+            .route(
+                "/v1/internal/relay/usage",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "user_balances": { "usr_c": { "total_used_bytes": 80 } }
+                    }))
+                }),
+            );
         let cloud_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cloud_url = format!("http://{}", cloud_listener.local_addr().unwrap());
         let cloud_task = tokio::spawn(async move {
@@ -1967,12 +2213,59 @@ mod tests {
 
     #[test]
     fn p0_2_relay_production_readiness_rejects_empty_short_or_dev_secret() {
-        assert!(validate_relay_production_readiness_with_flags("127.0.0.1:8788", "dev-internal-hmac-secret", None, false).is_ok());
-        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "dev-internal-hmac-secret", None, true).is_ok());
-        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "dev-internal-hmac-secret", None, false).is_err());
-        assert!(validate_relay_production_readiness_with_flags("127.0.0.1:8788", "dev-internal-hmac-secret", Some("production"), false).is_err());
-        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "", Some("prod"), false).is_err());
-        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "short_15_chars!", Some("prod"), false).is_err());
-        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "a_strong_32byte_relay_hmac_secret!", Some("production"), false).is_ok());
+        assert!(validate_relay_production_readiness_with_flags("127.0.0.1:8788", "dev-internal-hmac-secret", None, None, false).is_ok());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "dev-internal-hmac-secret", None, None, true).is_ok());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "dev-internal-hmac-secret", Some("relay-edge-1"), None, false).is_err());
+        assert!(validate_relay_production_readiness_with_flags("127.0.0.1:8788", "dev-internal-hmac-secret", Some("relay-edge-1"), Some("production"), false).is_err());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "", Some("relay-edge-1"), Some("prod"), false).is_err());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "short_15_chars!", Some("relay-edge-1"), Some("prod"), false).is_err());
+        // R-11: Production MUST refuse startup when WPMMCC_RELAY_ID is unset, empty, placeholder, or `relay-default`
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "a_strong_32byte_relay_hmac_secret!", None, Some("production"), false).is_err());
+        assert!(validate_relay_production_readiness_with_flags("127.0.0.1:8788", "a_strong_32byte_relay_hmac_secret!", None, Some("production"), false).is_err());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "a_strong_32byte_relay_hmac_secret!", Some(""), Some("production"), false).is_err());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "a_strong_32byte_relay_hmac_secret!", Some("relay-default"), Some("production"), false).is_err());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "a_strong_32byte_relay_hmac_secret!", Some("RELAY-DEFAULT"), Some("prod"), false).is_err());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "a_strong_32byte_relay_hmac_secret!", Some("REPLACE_WITH_UNIQUE_RELAY_ID"), Some("production"), false).is_err());
+        assert!(validate_relay_production_readiness_with_flags("0.0.0.0:8788", "a_strong_32byte_relay_hmac_secret!", Some("relay-ap-east-1"), Some("production"), false).is_ok());
+    }
+
+    #[test]
+    fn r11_non_prod_auto_generates_and_persists_unique_relay_id_per_data_dir() {
+        let dir_a = std::env::temp_dir().join(format!(
+            "wpmmcc-relay-r11-id-a-{}",
+            Uuid::new_v4().simple()
+        ));
+        let dir_b = std::env::temp_dir().join(format!(
+            "wpmmcc-relay-r11-id-b-{}",
+            Uuid::new_v4().simple()
+        ));
+
+        let (id_a1, auto_a1) = resolve_relay_id_with_data_dir(None, Some(&dir_a)).unwrap();
+        let (id_a2, auto_a2) = resolve_relay_id_with_data_dir(None, Some(&dir_a)).unwrap();
+        let (id_b1, auto_b1) = resolve_relay_id_with_data_dir(None, Some(&dir_b)).unwrap();
+
+        assert!(auto_a1 && auto_a2 && auto_b1);
+        assert!(id_a1.starts_with("relay-"), "expected relay-<uuid>, got {id_a1}");
+        assert!(id_b1.starts_with("relay-"), "expected relay-<uuid>, got {id_b1}");
+        assert_ne!(id_a1, DEFAULT_RELAY_ID);
+        assert_ne!(id_b1, DEFAULT_RELAY_ID);
+        assert_eq!(
+            id_a1, id_a2,
+            "restarting with same data_dir must reload persisted relay-instance-id"
+        );
+        assert_ne!(
+            id_a1, id_b1,
+            "independent instances with distinct data dirs must never share relay_id"
+        );
+        let persisted = fs::read_to_string(dir_a.join(RELAY_INSTANCE_ID_FILE)).unwrap();
+        assert_eq!(persisted.trim(), id_a1);
+
+        let (explicit, is_auto) =
+            resolve_relay_id_with_data_dir(Some("relay-explicit-1"), Some(&dir_a)).unwrap();
+        assert_eq!(explicit, "relay-explicit-1");
+        assert!(!is_auto);
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

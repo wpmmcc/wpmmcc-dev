@@ -1024,3 +1024,61 @@ test("M-13 bridge rejection hardening: rejected bridge promises never throw unha
   await ctrl.handlePickOfficialDestDir();
   await ctrl.handlePickCloudDestBase();
 });
+
+test("R-10 & M-04: template pack parses optional migrations JSON and trust-reset requires L3 confirmation", async () => {
+  const bridge = createFakeBridge();
+  const ctrl = createWorkspaceSafetyController(bridge, { initialProjectDir: "/proj/a" });
+  ctrl.mount();
+  ctrl.syncProps("/proj/a", 0);
+  await flushMicrotasks();
+
+  // 1. Invalid migrations JSON blocks pack locally without dispatching
+  bridge.calls.length = 0;
+  ctrl.setPackMigrationsJson("{broken json");
+  await ctrl.handlePackTemplate();
+  assert.equal(bridge.calls.filter((c) => c.method === "dispatch").length, 0);
+  assert.ok((ctrl.getSnapshot().tplFeedback ?? "").length > 0);
+
+  // 2. Valid migrations JSON passes structured migrations in template_pack payload
+  ctrl.setPackMigrationsJson('{"renames":[{"from":"deploy/old.yml","to":"deploy/new.yml"}]}');
+  await ctrl.handlePackTemplate();
+  const packCalls = bridge.calls.filter((c) => c.method === "dispatch");
+  assert.equal(packCalls.length, 1);
+  assert.equal(packCalls[0].request.command, "template_pack");
+  assert.deepStrictEqual(packCalls[0].request.params.migrations, {
+    renames: [{ from: "deploy/old.yml", to: "deploy/new.yml" }],
+  });
+
+  // 3. M-04 trust-reset opens L3 confirmation modal and dispatches template_trust_reset on confirm
+  bridge.calls.length = 0;
+  bridge.handlers.dispatch = async (_dir, req) => {
+    if (req.command === "template_trust_reset") {
+      return okResponse("template.trust.reset", {
+        reset: true,
+        registry_url: req.params.registry_url,
+        backup_path: "/tmp/trusted-template-registries.json.bak",
+        cleared_entries: 1,
+      });
+    }
+    return okResponse(req.command, {});
+  };
+  ctrl.setCloudApiUrl("https://cloud.example.com");
+  ctrl.handleResetTemplateTrust();
+  assert.ok(ctrl.getSnapshot().pendingL3 !== null, "trust reset must require L3 confirmation");
+  assert.equal(ctrl.getSnapshot().pendingL3.danger, true);
+  assert.equal(
+    bridge.calls.filter((c) => c.method === "dispatch").length,
+    0,
+    "must not dispatch before L3 confirmation"
+  );
+
+  await ctrl.runL3Confirmed();
+  const resetCalls = bridge.calls.filter((c) => c.method === "dispatch");
+  assert.equal(resetCalls.length, 1);
+  assert.equal(resetCalls[0].request.command, "template_trust_reset");
+  assert.equal(
+    resetCalls[0].request.params.registry_url,
+    "https://cloud.example.com"
+  );
+  assert.match(ctrl.getSnapshot().cloudMsg ?? "", /trusted-template-registries\.json\.bak/);
+});

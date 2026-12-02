@@ -412,14 +412,109 @@ fn validate_run_json(bytes: &[u8], errors: &mut Vec<String>) {
     }
 }
 
-fn validate_wizard_schema_json(bytes: &[u8], errors: &mut Vec<String>) {
-    match serde_json::from_slice::<serde_json::Value>(bytes) {
-        Ok(val) => {
-            if !val.is_object() {
-                errors.push("wizard.schema.json 必须为 JSON 对象".to_string());
-            }
+const ALLOWED_WIZARD_FIELD_TYPES: &[&str] = &["string", "integer", "number", "boolean", "select"];
+
+fn validate_wizard_field_object(
+    label: &str,
+    fobj: &serde_json::Map<String, serde_json::Value>,
+    errors: &mut Vec<String>,
+) {
+    if let Some(type_val) = fobj.get("field_type").or_else(|| fobj.get("type")) {
+        match type_val.as_str().map(str::trim) {
+            Some(ty) if ALLOWED_WIZARD_FIELD_TYPES.contains(&ty) => {}
+            Some(unsupported) => errors.push(format!(
+                "wizard.schema.json 字段 `{label}` 的类型 `{unsupported}` 不受支持（仅支持 string / integer / number / boolean / select）"
+            )),
+            None => errors.push(format!(
+                "wizard.schema.json 字段 `{label}` 的 type 必须为受支持的字符串类型（string / integer / number / boolean / select）"
+            )),
         }
-        Err(e) => errors.push(format!("wizard.schema.json 不是合法的 JSON: {e}")),
+    }
+    if let Some(def_val) = fobj.get("default_value").or_else(|| fobj.get("default"))
+        && !def_val.is_null()
+        && !(def_val.is_string() || def_val.is_number() || def_val.is_boolean())
+    {
+        errors.push(format!(
+            "wizard.schema.json 字段 `{label}` 的 default 必须为标量值（string / number / boolean），不支持数组或对象"
+        ));
+    }
+}
+
+fn validate_wizard_field_array(arr: &[serde_json::Value], errors: &mut Vec<String>) {
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(fobj) = item.as_object() else {
+            errors.push(format!("wizard.schema.json fields[{idx}] 必须为 JSON 对象"));
+            continue;
+        };
+        let label = fobj
+            .get("key")
+            .or_else(|| fobj.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("fields[{idx}]"));
+        validate_wizard_field_object(&label, fobj, errors);
+    }
+}
+
+fn validate_wizard_schema_json(bytes: &[u8], errors: &mut Vec<String>) {
+    let val = match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            errors.push(format!("wizard.schema.json 不是合法的 JSON: {e}"));
+            return;
+        }
+    };
+    let Some(obj) = val.as_object() else {
+        errors.push("wizard.schema.json 必须为 JSON 对象".to_string());
+        return;
+    };
+
+    if let Some(fields_val) = obj.get("fields") {
+        if let Some(arr) = fields_val.as_array() {
+            validate_wizard_field_array(arr, errors);
+        } else {
+            errors.push("wizard.schema.json 的 `fields` 必须为数组".to_string());
+        }
+    }
+
+    if let Some(steps_val) = obj.get("steps") {
+        if let Some(steps_arr) = steps_val.as_array() {
+            for (s_idx, step) in steps_arr.iter().enumerate() {
+                let Some(sobj) = step.as_object() else {
+                    errors.push(format!("wizard.schema.json steps[{s_idx}] 必须为 JSON 对象"));
+                    continue;
+                };
+                if let Some(s_fields) = sobj.get("fields") {
+                    if let Some(arr) = s_fields.as_array() {
+                        validate_wizard_field_array(arr, errors);
+                    } else {
+                        errors.push(format!(
+                            "wizard.schema.json steps[{s_idx}].fields 必须为数组"
+                        ));
+                    }
+                }
+            }
+        } else {
+            errors.push("wizard.schema.json 的 `steps` 必须为数组".to_string());
+        }
+    }
+
+    if let Some(props_val) = obj.get("properties") {
+        if let Some(props) = props_val.as_object() {
+            for (key, prop) in props {
+                let Some(pobj) = prop.as_object() else {
+                    errors.push(format!(
+                        "wizard.schema.json properties.{key} 必须为 JSON 对象"
+                    ));
+                    continue;
+                };
+                validate_wizard_field_object(key, pobj, errors);
+            }
+        } else {
+            errors.push("wizard.schema.json 的 `properties` 必须为 JSON 对象".to_string());
+        }
     }
 }
 
@@ -861,5 +956,51 @@ mod tests {
         assert!(scan_tplpkg_bytes_with_spec(&bad_wiz_json, Some("web"), true).is_err());
         let bad_wiz_array = make_pkg(b"{}", b"schema_version = \"1.0\"\n", None, Some(b"[]"));
         assert!(scan_tplpkg_bytes_with_spec(&bad_wiz_array, Some("web"), true).is_err());
+
+        // R-09 Cloud Parity: Accept supported scalar/select field types across Format A/B/C
+        let ok_wiz_props = make_pkg(
+            b"{}",
+            b"schema_version = \"1.0\"\n",
+            None,
+            Some(
+                br#"{
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "default": "demo" },
+                        "port": { "type": "integer", "default": 8080 },
+                        "ratio": { "type": "number", "default": 0.5 },
+                        "enabled": { "type": "boolean", "default": true },
+                        "env": { "type": "select", "enum": ["dev", "prod"], "default": "dev" }
+                    }
+                }"#,
+            ),
+        );
+        let ok_rep = scan_tplpkg_bytes_with_spec(&ok_wiz_props, Some("web"), true).unwrap();
+        assert!(ok_rep.spec_compliant);
+
+        // R-09 Cloud Parity: Reject unsupported field types (`array`, `object`, unknown, empty, non-string)
+        for bad_wiz in [
+            br#"{"type":"object","properties":{"tags":{"type":"array","default":["a","b"]}}}"#.as_slice(),
+            br#"{"type":"object","properties":{"nested":{"type":"object"}}}"#.as_slice(),
+            br#"{"type":"object","properties":{"weird":{"type":"datetime"}}}"#.as_slice(),
+            br#"{"type":"object","properties":{"multi":{"type":["string","null"]}}}"#.as_slice(),
+            br#"{"fields":[{"key":"tags","type":"array"}]}"#.as_slice(),
+            br#"{"fields":[{"key":"cfg","field_type":"object"}]}"#.as_slice(),
+            br#"{"steps":[{"title":"S1","fields":[{"key":"x","type":"unknown"}]}]}"#.as_slice(),
+            br#"{"properties":{"arr_def":{"type":"string","default":["a"]}}}"#.as_slice(),
+        ] {
+            let pkg = make_pkg(b"{}", b"schema_version = \"1.0\"\n", None, Some(bad_wiz));
+            assert!(
+                scan_tplpkg_bytes_with_spec(&pkg, Some("web"), true).is_err(),
+                "unsupported wizard schema must be rejected in strict mode: {}",
+                String::from_utf8_lossy(bad_wiz)
+            );
+            let non_strict = scan_tplpkg_bytes(&pkg).unwrap();
+            assert!(
+                !non_strict.spec_compliant,
+                "unsupported wizard schema must set spec_compliant=false: {}",
+                String::from_utf8_lossy(bad_wiz)
+            );
+        }
     }
 }

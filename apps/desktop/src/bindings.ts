@@ -266,6 +266,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	description: string,
 	clean_skeleton?: boolean,
 	extra_managed_paths?: string[],
+	migrations?: TemplateMigrations_Deserialize | null,
 } } | { command: "template_preview"; params: {
 	template_path: string,
 } } | { command: "template_import"; params: {
@@ -287,6 +288,8 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	accept_delete_paths?: string[],
 	accept_renames?: string[],
 	wizard_answers?: { [key in string]: string },
+} } | { command: "template_trust_reset"; params: {
+	registry_url?: string | null,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
 	api_base_url: string,
 	email: string,
@@ -494,6 +497,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	description: string,
 	clean_skeleton: boolean,
 	extra_managed_paths: string[],
+	migrations: TemplateMigrations_Serialize | null,
 } } | { command: "template_preview"; params: {
 	template_path: string,
 } } | { command: "template_import"; params: {
@@ -515,6 +519,8 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	accept_delete_paths: string[],
 	accept_renames: string[],
 	wizard_answers: { [key in string]: string },
+} } | { command: "template_trust_reset"; params: {
+	registry_url: string | null,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
 	api_base_url: string,
 	email: string,
@@ -1085,6 +1091,25 @@ export type RunTargetInputDef_Serialize = {
 	required: boolean,
 	default: string | null,
 	options: string[],
+};
+
+/**  Optional declarative migration rules stored inside `.tplpkg` (`template.json`). */
+export type TemplateMigrations = TemplateMigrations_Serialize | TemplateMigrations_Deserialize;
+
+/**  Optional declarative migration rules stored inside `.tplpkg` (`template.json`). */
+export type TemplateMigrations_Deserialize = {
+	renames?: TemplateRenameRule[],
+};
+
+/**  Optional declarative migration rules stored inside `.tplpkg` (`template.json`). */
+export type TemplateMigrations_Serialize = {
+	renames: TemplateRenameRule[],
+};
+
+/**  Declarative path rename rule in `template.json` (`migrations.renames[]`). */
+export type TemplateRenameRule = {
+	from: string,
+	to: string,
 };
 
 /**  Presence probe result for a host tool or container runtime. */

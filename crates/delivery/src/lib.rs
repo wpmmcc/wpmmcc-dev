@@ -458,6 +458,21 @@ pub fn run_release_preflight(project_root: &Path) -> ReleasePreflightReport {
         }
     }
 
+    if let Some((compose_rel, compose_path)) = find_source_compose_file(project_root)
+        && let Ok(raw) = fs::read_to_string(&compose_path)
+        && let Ok(doc) = parse_compose_yaml(&raw)
+    {
+        for ext in collect_external_shared_resources(&doc) {
+            findings.push(PreflightFinding {
+                severity: "warning".to_string(),
+                rule: "COMPOSE_EXTERNAL_SHARED_RESOURCE".to_string(),
+                file: compose_rel.to_string(),
+                line: None,
+                message: format_external_shared_resource_warning(&ext),
+            });
+        }
+    }
+
     let error_count = findings.iter().filter(|f| f.severity == "error").count() as u32;
     let warning_count = findings.iter().filter(|f| f.severity == "warning").count() as u32;
 
@@ -523,12 +538,16 @@ pub fn prepare_release_bundle(
 
     let deploy_dir = release_dir.join("deploy");
     let app_dir = release_dir.join("app");
+    let secrets_dir = release_dir.join("secrets");
     // Only recreate managed paths so extra user-placed files in `releases/v<ver>/` survive!
     if app_dir.exists() {
         fs::remove_dir_all(&app_dir).map_err(|e| e.to_string())?;
     }
     if deploy_dir.exists() {
         fs::remove_dir_all(&deploy_dir).map_err(|e| e.to_string())?;
+    }
+    if secrets_dir.exists() {
+        fs::remove_dir_all(&secrets_dir).map_err(|e| e.to_string())?;
     }
     for managed in [".env.prod.example", "release-manifest.json"] {
         let p = release_dir.join(managed);
@@ -539,8 +558,18 @@ pub fn prepare_release_bundle(
     fs::create_dir_all(&deploy_dir).map_err(|e| e.to_string())?;
     fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
 
-    copy_clean_app_tree(project_root, project_root, &app_dir)?;
+    copy_clean_app_tree(
+        project_root,
+        project_root,
+        &app_dir,
+        &plan.excluded_secret_files,
+    )?;
     for rel_posix in &plan.explicit_assets {
+        if plan.excluded_secret_files.contains(rel_posix) {
+            return Err(format!(
+                "文件 `{rel_posix}` 已被声明为 Compose secret，禁止同时作为普通资产复制进交付产物 app/"
+            ));
+        }
         ensure_no_symlink_components_and_contained(project_root, rel_posix, true)?;
         let src = project_root.join(rel_posix);
         let meta = fs::symlink_metadata(&src)
@@ -574,7 +603,21 @@ pub fn prepare_release_bundle(
             validate_deliverable_dist_tree(project_root, &dist_src)?;
             let dist_dst = app_dir.join("dist");
             fs::create_dir_all(&dist_dst).map_err(|e| e.to_string())?;
-            copy_clean_app_tree(project_root, &dist_src, &app_dir)?;
+            copy_clean_app_tree(
+                project_root,
+                &dist_src,
+                &app_dir,
+                &plan.excluded_secret_files,
+            )?;
+        }
+    }
+
+    if !plan.secret_files.is_empty() {
+        fs::create_dir_all(&secrets_dir).map_err(|e| e.to_string())?;
+        for sec in &plan.secret_files {
+            let example_path = secrets_dir.join(format!("{}.example", sec.safe_name));
+            fs::write(&example_path, render_secret_example_placeholder(sec))
+                .map_err(|e| e.to_string())?;
         }
     }
 
@@ -599,9 +642,10 @@ pub fn prepare_release_bundle(
     fs::write(deploy_dir.join("docker-compose.prod.yml"), &plan.compose_prod)
         .map_err(|e| e.to_string())?;
 
-    // N-07: Generate executable offline secret bootstrap script `deploy/init-env.sh` (`0o755`).
+    // N-07 / R-06: Generate executable offline secret bootstrap script `deploy/init-env.sh` (`0o755`).
     let init_env_path = deploy_dir.join("init-env.sh");
-    fs::write(&init_env_path, render_init_env_sh(&deploy_slug)).map_err(|e| e.to_string())?;
+    fs::write(&init_env_path, render_init_env_sh(&deploy_slug, &plan.secret_files))
+        .map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -615,7 +659,12 @@ pub fn prepare_release_bundle(
         fs::copy(&caddy_src, deploy_dir.join("Caddyfile")).map_err(|e| e.to_string())?;
     }
 
-    let guide_ctx = collect_deploy_guide_context(project_root, plan.runtime_kind, &env_vars);
+    let mut guide_ctx = collect_deploy_guide_context(project_root, plan.runtime_kind, &env_vars);
+    if let Some(svc) = extract_primary_compose_service(&plan.compose_prod) {
+        guide_ctx.primary_compose_service = Some(svc);
+    }
+    guide_ctx.external_shared_resources = plan.external_shared_resources.clone();
+    guide_ctx.secret_files = plan.secret_files.clone();
     let deploy_md =
         render_deploy_md_with_context(project, clean_ver, plan.health_check_path, &guide_ctx);
     fs::write(release_dir.join("DEPLOY.md"), deploy_md).map_err(|e| e.to_string())?;
@@ -629,6 +678,35 @@ pub fn prepare_release_bundle(
             })
         })
         .collect();
+    let required_secrets_json: Vec<serde_json::Value> = plan
+        .secret_files
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "key": s.key,
+                "compose_file_path": format!("../secrets/{}", s.safe_name),
+                "target_path": format!("secrets/{}", s.safe_name),
+                "example_path": format!("secrets/{}.example", s.safe_name),
+                "source_ref": s.source_rel
+            })
+        })
+        .collect();
+    let external_resources_json: Vec<serde_json::Value> = plan
+        .external_shared_resources
+        .iter()
+        .map(|ext| {
+            serde_json::json!({
+                "kind": ext.kind,
+                "key": ext.key,
+                "external_name": ext.external_name
+            })
+        })
+        .collect();
+    let advisory_warnings: Vec<String> = plan
+        .external_shared_resources
+        .iter()
+        .map(format_external_shared_resource_warning)
+        .collect();
 
     let manifest = serde_json::json!({
         "schema_version": "1.0",
@@ -641,6 +719,9 @@ pub fn prepare_release_bundle(
         "runtime_kind": plan.runtime_kind,
         "created_at": Utc::now().to_rfc3339(),
         "required_env_keys": required_env_json,
+        "required_secret_files": required_secrets_json,
+        "external_shared_resources": external_resources_json,
+        "advisory_warnings": advisory_warnings,
         "deploy_entry": {
             "compose_file": "deploy/docker-compose.prod.yml",
             "init_env_script": "deploy/init-env.sh",
@@ -664,6 +745,7 @@ pub fn prepare_release_bundle(
         "manifest_sha256": manifest_sha,
         "runtime_kind": plan.runtime_kind,
         "backup_dir": backup_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+        "advisory_warnings": advisory_warnings,
         "preflight": preflight
     }))
 }
@@ -712,6 +794,9 @@ pub fn export_release_archive(
                 .strip_prefix(&release_dir)
                 .map_err(|e| e.to_string())?;
             let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            if rel_posix.starts_with("secrets/") && !rel_posix.ends_with(".example") {
+                continue;
+            }
             if rel_posix == "deploy/init-env.sh" {
                 let data = fs::read(entry.path())
                     .map_err(|e| format!("读取交付脚本 `{rel_posix}` 失败: {e}"))?;
@@ -763,6 +848,7 @@ pub fn export_release_archive(
         "archive_bytes": archive_bytes,
         "sha256": sha256,
         "backup_dir": bundle["backup_dir"],
+        "advisory_warnings": bundle["advisory_warnings"],
         "preflight": bundle["preflight"],
         "history_warning": history_warning,
         "note": "L3 人类授权导出已通过"
@@ -1164,7 +1250,12 @@ fn backup_prior_release_bundle(
     Ok(backup_dir)
 }
 
-fn copy_clean_app_tree(root: &Path, dir: &Path, out_app: &Path) -> Result<(), String> {
+fn copy_clean_app_tree(
+    root: &Path,
+    dir: &Path,
+    out_app: &Path,
+    excluded_rel_files: &BTreeSet<String>,
+) -> Result<(), String> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(());
     };
@@ -1183,7 +1274,7 @@ fn copy_clean_app_tree(root: &Path, dir: &Path, out_app: &Path) -> Result<(), St
             }
             let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
             fs::create_dir_all(out_app.join(rel)).map_err(|e| e.to_string())?;
-            copy_clean_app_tree(root, &path, out_app)?;
+            copy_clean_app_tree(root, &path, out_app, excluded_rel_files)?;
         } else if ft.is_file() {
             if SKIP_APP_FILES.contains(&name.as_str())
                 || name == ".env"
@@ -1192,10 +1283,30 @@ fn copy_clean_app_tree(root: &Path, dir: &Path, out_app: &Path) -> Result<(), St
                 continue;
             }
             let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            if excluded_rel_files.contains(&rel_posix) {
+                continue;
+            }
             fs::copy(&path, out_app.join(rel)).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
+}
+
+/// Advisory note describing an `external: true` Compose volume or network preserved untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeExternalResourceNote {
+    pub kind: String,
+    pub key: String,
+    pub external_name: String,
+}
+
+/// Offline supply-closure record for a Compose `secrets.<key>.file` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeSecretFileEntry {
+    pub key: String,
+    pub safe_name: String,
+    pub source_rel: String,
 }
 
 struct DeploymentPlan {
@@ -1206,6 +1317,9 @@ struct DeploymentPlan {
     health_check_path: &'static str,
     include_dist_dir: bool,
     explicit_assets: Vec<String>,
+    excluded_secret_files: BTreeSet<String>,
+    secret_files: Vec<ComposeSecretFileEntry>,
+    external_shared_resources: Vec<ComposeExternalResourceNote>,
 }
 
 #[derive(Debug, Clone)]
@@ -1489,6 +1603,9 @@ fn build_monorepo_fullstack_plan(
         health_check_path: "/health",
         include_dist_dir: false,
         explicit_assets: Vec::new(),
+        excluded_secret_files: BTreeSet::new(),
+        secret_files: Vec::new(),
+        external_shared_resources: Vec::new(),
     })
 }
 
@@ -1530,17 +1647,20 @@ fn detect_deployment_plan(
             );
         }
 
-        let (adapted, explicit_assets) =
+        let adapted =
             adapt_deploy_compose_for_prod(&compose_raw, project_root, &compose_ns, clean_ver)?;
         let existing_df = read_existing_dockerfile(project_root)?;
         return Ok(DeploymentPlan {
             runtime_kind: "existing-compose",
             dockerfile: existing_df,
             extra_deploy_files: Vec::new(),
-            compose_prod: adapted,
+            compose_prod: adapted.compose_prod,
             health_check_path: "/",
             include_dist_dir: false,
-            explicit_assets,
+            explicit_assets: adapted.explicit_assets,
+            excluded_secret_files: adapted.excluded_secret_files,
+            secret_files: adapted.secret_files,
+            external_shared_resources: adapted.external_shared_resources,
         });
     }
 
@@ -1550,17 +1670,20 @@ fn detect_deployment_plan(
         let path = project_root.join(candidate);
         if path.is_file() {
             let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let (adapted, explicit_assets) =
+            let adapted =
                 adapt_root_compose_for_prod(&raw, project_root, &compose_ns, clean_ver)?;
             let existing_df = read_existing_dockerfile(project_root)?;
             return Ok(DeploymentPlan {
                 runtime_kind: "root-compose",
                 dockerfile: existing_df,
                 extra_deploy_files: Vec::new(),
-                compose_prod: adapted,
+                compose_prod: adapted.compose_prod,
                 health_check_path: "/",
                 include_dist_dir: false,
-                explicit_assets,
+                explicit_assets: adapted.explicit_assets,
+                excluded_secret_files: adapted.excluded_secret_files,
+                secret_files: adapted.secret_files,
+                external_shared_resources: adapted.external_shared_resources,
             });
         }
     }
@@ -1583,6 +1706,9 @@ fn detect_deployment_plan(
             health_check_path: "/health",
             include_dist_dir: false,
             explicit_assets: Vec::new(),
+            excluded_secret_files: BTreeSet::new(),
+            secret_files: Vec::new(),
+            external_shared_resources: Vec::new(),
         });
     }
 
@@ -1715,6 +1841,7 @@ enum YamlQuote {
     Plain,
     Single,
     Double,
+    Block,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2117,21 +2244,60 @@ fn parse_flow_key(s: &str) -> Result<(String, &str), String> {
     }
 }
 
-struct YamlLine {
+struct RawYamlLine {
+    raw: String,
+    line_no: usize,
+}
+
+struct ParsedYamlLine {
     indent: usize,
     content: String,
     line_no: usize,
 }
 
-fn preprocess_yaml_lines(raw: &str) -> Result<Vec<YamlLine>, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockScalarStyle {
+    Literal,
+    Folded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockChomping {
+    Clip,
+    Strip,
+    Keep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlockScalarHeader {
+    style: BlockScalarStyle,
+    chomping: BlockChomping,
+    explicit_indent: Option<usize>,
+}
+
+fn raw_yaml_lines(raw: &str) -> Vec<RawYamlLine> {
     let clean_raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut out = Vec::new();
-    for (idx, line) in clean_raw.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    clean_raw
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| RawYamlLine {
+            raw: line.strip_suffix('\r').unwrap_or(line).to_string(),
+            line_no: idx + 1,
+        })
+        .collect()
+}
+
+fn peek_yaml_line(
+    raw_lines: &[RawYamlLine],
+    idx: &mut usize,
+) -> Result<Option<ParsedYamlLine>, String> {
+    while *idx < raw_lines.len() {
+        let line_no = raw_lines[*idx].line_no;
+        let line = raw_lines[*idx].raw.as_str();
         let stripped = strip_yaml_comment(line);
         let trimmed = stripped.trim();
         if trimmed.is_empty() {
+            *idx += 1;
             continue;
         }
         let leading_ws = stripped.len() - stripped.trim_start().len();
@@ -2141,30 +2307,246 @@ fn preprocess_yaml_lines(raw: &str) -> Result<Vec<YamlLine>, String> {
             ));
         }
         if leading_ws == 0 && (trimmed == "---" || trimmed == "...") {
+            *idx += 1;
             continue;
         }
-        out.push(YamlLine {
+        return Ok(Some(ParsedYamlLine {
             indent: leading_ws,
             content: trimmed.to_string(),
             line_no,
+        }));
+    }
+    Ok(None)
+}
+
+fn parse_block_scalar_header(rhs: &str) -> Result<Option<BlockScalarHeader>, String> {
+    let trimmed = rhs.trim();
+    let (style, rest) = if let Some(r) = trimmed.strip_prefix('|') {
+        (BlockScalarStyle::Literal, r)
+    } else if let Some(r) = trimmed.strip_prefix('>') {
+        (BlockScalarStyle::Folded, r)
+    } else {
+        return Ok(None);
+    };
+
+    let mut chomping: Option<BlockChomping> = None;
+    let mut explicit_indent: Option<usize> = None;
+    for ch in rest.chars() {
+        match ch {
+            '-' if chomping.is_none() => chomping = Some(BlockChomping::Strip),
+            '+' if chomping.is_none() => chomping = Some(BlockChomping::Keep),
+            '1'..='9' if explicit_indent.is_none() => {
+                explicit_indent = Some((ch as u8 - b'0') as usize);
+            }
+            _ => {
+                return Err(format!("Compose YAML 块标量头格式非法: `{trimmed}`"));
+            }
+        }
+    }
+
+    Ok(Some(BlockScalarHeader {
+        style,
+        chomping: chomping.unwrap_or(BlockChomping::Clip),
+        explicit_indent,
+    }))
+}
+
+fn count_leading_spaces(s: &str) -> usize {
+    s.bytes().take_while(|&b| b == b' ').count()
+}
+
+fn is_all_spaces(s: &str) -> bool {
+    s.bytes().all(|b| b == b' ')
+}
+
+fn parse_block_scalar(
+    raw_lines: &[RawYamlLine],
+    idx: &mut usize,
+    header: BlockScalarHeader,
+    parent_indent: usize,
+) -> Result<YamlScalar, String> {
+    enum BlockLine<'a> {
+        Empty,
+        Content(&'a str),
+    }
+
+    let block_indent: Option<usize> = if let Some(m) = header.explicit_indent {
+        Some(parent_indent + m)
+    } else {
+        let mut scan = *idx;
+        let mut max_blank_spaces = 0usize;
+        let mut detected = None;
+        while scan < raw_lines.len() {
+            let line = raw_lines[scan].raw.as_str();
+            let spaces = count_leading_spaces(line);
+            if is_all_spaces(line) {
+                if spaces > max_blank_spaces {
+                    max_blank_spaces = spaces;
+                }
+                scan += 1;
+                continue;
+            }
+            if spaces > parent_indent {
+                if max_blank_spaces > spaces {
+                    return Err(format!(
+                        "Compose YAML 第 {} 行块标量前导空行缩进（{}）超过内容缩进（{}）",
+                        raw_lines[scan].line_no, max_blank_spaces, spaces
+                    ));
+                }
+                detected = Some(spaces);
+            }
+            break;
+        }
+        detected
+    };
+
+    let Some(bi) = block_indent else {
+        let mut empty_count = 0usize;
+        while *idx < raw_lines.len() && is_all_spaces(&raw_lines[*idx].raw) {
+            empty_count += 1;
+            *idx += 1;
+        }
+        let value = match header.chomping {
+            BlockChomping::Keep => "\n".repeat(empty_count),
+            BlockChomping::Clip | BlockChomping::Strip => String::new(),
+        };
+        return Ok(YamlScalar {
+            value,
+            quote: YamlQuote::Block,
+        });
+    };
+
+    let mut collected: Vec<BlockLine<'_>> = Vec::new();
+    while *idx < raw_lines.len() {
+        let raw = raw_lines[*idx].raw.as_str();
+        let spaces = count_leading_spaces(raw);
+        if is_all_spaces(raw) {
+            if spaces > bi {
+                collected.push(BlockLine::Content(&raw[bi..]));
+            } else {
+                collected.push(BlockLine::Empty);
+            }
+            *idx += 1;
+            continue;
+        }
+        if spaces <= parent_indent {
+            break;
+        }
+        if spaces < bi {
+            return Err(format!(
+                "Compose YAML 第 {} 行块标量缩进不足（期望至少 {} 空格，实际 {} 空格）",
+                raw_lines[*idx].line_no, bi, spaces
+            ));
+        }
+        collected.push(BlockLine::Content(&raw[bi..]));
+        *idx += 1;
+    }
+
+    let trailing_empty = collected
+        .iter()
+        .rev()
+        .take_while(|l| matches!(l, BlockLine::Empty))
+        .count();
+    let body = &collected[..collected.len() - trailing_empty];
+
+    if body.is_empty() {
+        let value = match header.chomping {
+            BlockChomping::Keep => "\n".repeat(trailing_empty),
+            BlockChomping::Clip | BlockChomping::Strip => String::new(),
+        };
+        return Ok(YamlScalar {
+            value,
+            quote: YamlQuote::Block,
         });
     }
-    Ok(out)
+
+    let mut out = String::new();
+    match header.style {
+        BlockScalarStyle::Literal => {
+            for (i, line) in body.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                if let BlockLine::Content(s) = line {
+                    out.push_str(s);
+                }
+            }
+        }
+        BlockScalarStyle::Folded => {
+            let mut prev_more_indented: Option<bool> = None;
+            let mut pending_empty = 0usize;
+            for line in body {
+                match line {
+                    BlockLine::Empty => {
+                        pending_empty += 1;
+                    }
+                    BlockLine::Content(s) => {
+                        let cur_more = s.starts_with(' ') || s.starts_with('\t');
+                        match prev_more_indented {
+                            None => {
+                                for _ in 0..pending_empty {
+                                    out.push('\n');
+                                }
+                            }
+                            Some(prev_more) => {
+                                if !prev_more && !cur_more {
+                                    if pending_empty == 0 {
+                                        out.push(' ');
+                                    } else {
+                                        for _ in 0..pending_empty {
+                                            out.push('\n');
+                                        }
+                                    }
+                                } else {
+                                    for _ in 0..(pending_empty + 1) {
+                                        out.push('\n');
+                                    }
+                                }
+                            }
+                        }
+                        out.push_str(s);
+                        prev_more_indented = Some(cur_more);
+                        pending_empty = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    match header.chomping {
+        BlockChomping::Strip => {}
+        BlockChomping::Clip => out.push('\n'),
+        BlockChomping::Keep => {
+            out.push('\n');
+            for _ in 0..trailing_empty {
+                out.push('\n');
+            }
+        }
+    }
+
+    Ok(YamlScalar {
+        value: out,
+        quote: YamlQuote::Block,
+    })
 }
 
 fn is_yaml_seq_dash(content: &str) -> bool {
     content == "-" || content.starts_with("- ")
 }
 
-fn collect_flow_text(lines: &[YamlLine], idx: &mut usize, initial: &str) -> Result<String, String> {
+fn collect_flow_text(
+    raw_lines: &[RawYamlLine],
+    idx: &mut usize,
+    initial: &str,
+) -> Result<String, String> {
     let mut buf = initial.to_string();
     let mut depth = flow_balance_delta(&buf);
     while depth > 0 {
-        if *idx >= lines.len() {
+        let Some(next) = peek_yaml_line(raw_lines, idx)? else {
             return Err(format!("Compose YAML flow 结构未闭合: `{buf}`"));
-        }
+        };
         buf.push(' ');
-        buf.push_str(&lines[*idx].content);
+        buf.push_str(&next.content);
         depth = flow_balance_delta(&buf);
         *idx += 1;
     }
@@ -2172,59 +2554,49 @@ fn collect_flow_text(lines: &[YamlLine], idx: &mut usize, initial: &str) -> Resu
 }
 
 fn parse_inline_yaml_value(
-    lines: &[YamlLine],
+    raw_lines: &[RawYamlLine],
     idx: &mut usize,
     rhs: &str,
     parent_indent: usize,
 ) -> Result<YamlValue, String> {
     let trimmed = rhs.trim();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        let full = collect_flow_text(lines, idx, trimmed)?;
+        let full = collect_flow_text(raw_lines, idx, trimmed)?;
         let (val, rest) = parse_yaml_flow(&full)?;
         if !rest.trim().is_empty() {
             return Err(format!("Compose YAML flow 值后存在多余内容: `{rest}`"));
         }
         return Ok(val);
     }
-    if trimmed == "|" || trimmed == "|-" || trimmed == "|+" || trimmed == ">" || trimmed == ">-" || trimmed == ">+" {
-        let folded = trimmed.starts_with('>');
-        let mut parts = Vec::new();
-        while *idx < lines.len() && lines[*idx].indent > parent_indent {
-            parts.push(lines[*idx].content.clone());
-            *idx += 1;
-        }
-        let joined = if folded {
-            parts.join(" ")
-        } else {
-            parts.join("\n")
-        };
-        return Ok(YamlValue::Scalar(YamlScalar {
-            value: joined,
-            quote: YamlQuote::Double,
-        }));
+    if let Some(header) = parse_block_scalar_header(trimmed)? {
+        return Ok(YamlValue::Scalar(parse_block_scalar(
+            raw_lines,
+            idx,
+            header,
+            parent_indent,
+        )?));
     }
     Ok(YamlValue::Scalar(parse_yaml_quoted_scalar(trimmed)?))
 }
 
-fn parse_yaml_block(lines: &[YamlLine], idx: &mut usize) -> Result<YamlValue, String> {
-    if *idx >= lines.len() {
+fn parse_yaml_block(raw_lines: &[RawYamlLine], idx: &mut usize) -> Result<YamlValue, String> {
+    let Some(first) = peek_yaml_line(raw_lines, idx)? else {
         return Ok(YamlValue::Mapping(Vec::new()));
+    };
+    let base_indent = first.indent;
+    if is_yaml_seq_dash(&first.content) {
+        return parse_yaml_sequence(raw_lines, idx, base_indent);
     }
-    let base_indent = lines[*idx].indent;
-    if is_yaml_seq_dash(&lines[*idx].content) {
-        return parse_yaml_sequence(lines, idx, base_indent);
-    }
-    parse_yaml_mapping(lines, idx, base_indent)
+    parse_yaml_mapping(raw_lines, idx, base_indent)
 }
 
 fn parse_yaml_sequence(
-    lines: &[YamlLine],
+    raw_lines: &[RawYamlLine],
     idx: &mut usize,
     base_indent: usize,
 ) -> Result<YamlValue, String> {
     let mut items = Vec::new();
-    while *idx < lines.len() {
-        let line = &lines[*idx];
+    while let Some(line) = peek_yaml_line(raw_lines, idx)? {
         if line.indent < base_indent || !is_yaml_seq_dash(&line.content) {
             break;
         }
@@ -2235,18 +2607,21 @@ fn parse_yaml_sequence(
             ));
         }
         let after_dash = line.content.strip_prefix('-').unwrap_or("").trim_start();
+        let first_key_indent = line.indent + (line.content.len() - after_dash.len());
         *idx += 1;
 
         if after_dash.is_empty() {
-            if *idx < lines.len() && lines[*idx].indent > base_indent {
-                items.push(parse_yaml_block(lines, idx)?);
+            if let Some(next) = peek_yaml_line(raw_lines, idx)?
+                && next.indent > base_indent
+            {
+                items.push(parse_yaml_block(raw_lines, idx)?);
             } else {
                 items.push(YamlValue::plain(""));
             }
             continue;
         }
         if after_dash.starts_with('{') || after_dash.starts_with('[') {
-            let full = collect_flow_text(lines, idx, after_dash)?;
+            let full = collect_flow_text(raw_lines, idx, after_dash)?;
             let (val, rest) = parse_yaml_flow(&full)?;
             if !rest.trim().is_empty() {
                 return Err(format!("Compose YAML flow 序列项后存在多余内容: `{rest}`"));
@@ -2261,21 +2636,22 @@ fn parse_yaml_sequence(
                         .to_string(),
                 );
             }
-            let item_indent = base_indent + 2;
             let mut entries = Vec::new();
             let first_val = if first_rhs.is_empty() {
-                if *idx < lines.len() && lines[*idx].indent > item_indent {
-                    parse_yaml_block(lines, idx)?
+                if let Some(next) = peek_yaml_line(raw_lines, idx)?
+                    && (next.indent > first_key_indent
+                        || (next.indent == first_key_indent && is_yaml_seq_dash(&next.content)))
+                {
+                    parse_yaml_block(raw_lines, idx)?
                 } else {
                     YamlValue::plain("")
                 }
             } else {
-                parse_inline_yaml_value(lines, idx, first_rhs, item_indent)?
+                parse_inline_yaml_value(raw_lines, idx, first_rhs, first_key_indent)?
             };
             entries.push((first_key, first_val));
 
-            while *idx < lines.len() {
-                let next = &lines[*idx];
+            while let Some(next) = peek_yaml_line(raw_lines, idx)? {
                 if next.indent <= base_indent || is_yaml_seq_dash(&next.content) {
                     break;
                 }
@@ -2294,17 +2670,16 @@ fn parse_yaml_sequence(
                 }
                 *idx += 1;
                 let v = if rhs.is_empty() {
-                    if *idx < lines.len()
-                        && (lines[*idx].indent > entry_indent
-                            || (lines[*idx].indent == entry_indent
-                                && is_yaml_seq_dash(&lines[*idx].content)))
+                    if let Some(after) = peek_yaml_line(raw_lines, idx)?
+                        && (after.indent > entry_indent
+                            || (after.indent == entry_indent && is_yaml_seq_dash(&after.content)))
                     {
-                        parse_yaml_block(lines, idx)?
+                        parse_yaml_block(raw_lines, idx)?
                     } else {
                         YamlValue::plain("")
                     }
                 } else {
-                    parse_inline_yaml_value(lines, idx, rhs, entry_indent)?
+                    parse_inline_yaml_value(raw_lines, idx, rhs, entry_indent)?
                 };
                 entries.push((k, v));
             }
@@ -2312,19 +2687,18 @@ fn parse_yaml_sequence(
             continue;
         }
 
-        items.push(parse_inline_yaml_value(lines, idx, after_dash, base_indent)?);
+        items.push(parse_inline_yaml_value(raw_lines, idx, after_dash, base_indent)?);
     }
     Ok(YamlValue::Sequence(items))
 }
 
 fn parse_yaml_mapping(
-    lines: &[YamlLine],
+    raw_lines: &[RawYamlLine],
     idx: &mut usize,
     base_indent: usize,
 ) -> Result<YamlValue, String> {
     let mut entries = Vec::new();
-    while *idx < lines.len() {
-        let line = &lines[*idx];
+    while let Some(line) = peek_yaml_line(raw_lines, idx)? {
         if line.indent < base_indent {
             break;
         }
@@ -2351,16 +2725,16 @@ fn parse_yaml_mapping(
         }
         *idx += 1;
         let val = if rhs.is_empty() {
-            if *idx < lines.len()
-                && (lines[*idx].indent > base_indent
-                    || (lines[*idx].indent == base_indent && is_yaml_seq_dash(&lines[*idx].content)))
+            if let Some(next) = peek_yaml_line(raw_lines, idx)?
+                && (next.indent > base_indent
+                    || (next.indent == base_indent && is_yaml_seq_dash(&next.content)))
             {
-                parse_yaml_block(lines, idx)?
+                parse_yaml_block(raw_lines, idx)?
             } else {
                 YamlValue::plain("")
             }
         } else {
-            parse_inline_yaml_value(lines, idx, rhs, base_indent)?
+            parse_inline_yaml_value(raw_lines, idx, rhs, base_indent)?
         };
         entries.push((key, val));
     }
@@ -2368,13 +2742,13 @@ fn parse_yaml_mapping(
 }
 
 fn parse_compose_yaml(raw: &str) -> Result<YamlValue, String> {
-    let lines = preprocess_yaml_lines(raw)?;
+    let raw_lines = raw_yaml_lines(raw);
     let mut idx = 0usize;
-    let doc = parse_yaml_block(&lines, &mut idx)?;
-    if idx < lines.len() {
+    let doc = parse_yaml_block(&raw_lines, &mut idx)?;
+    if let Some(rem) = peek_yaml_line(&raw_lines, &mut idx)? {
         return Err(format!(
             "Compose YAML 第 {} 行存在未解析内容: `{}`",
-            lines[idx].line_no, lines[idx].content
+            rem.line_no, rem.content
         ));
     }
     Ok(doc)
@@ -2397,7 +2771,7 @@ fn format_yaml_key(key: &str) -> String {
 }
 
 fn format_yaml_scalar(s: &YamlScalar) -> String {
-    let needs_double = s.quote == YamlQuote::Double
+    let needs_double = matches!(s.quote, YamlQuote::Double | YamlQuote::Block)
         || s.value.contains('\n')
         || s.value.contains('\r')
         || s.value.contains('\t');
@@ -2422,6 +2796,75 @@ fn format_yaml_scalar(s: &YamlScalar) -> String {
     }
 }
 
+fn can_emit_as_literal_block(value: &str) -> bool {
+    if value.is_empty() || value.bytes().all(|b| b == b'\n') {
+        return false;
+    }
+    !value.chars().any(|c| {
+        c == '\r' || ((c as u32) < 0x20 && c != '\n' && c != '\t') || c == '\u{007f}'
+    })
+}
+
+fn emit_block_scalar_with_prefix(
+    out: &mut String,
+    prefix: &str,
+    sc: &YamlScalar,
+    parent_indent: usize,
+    content_indent: usize,
+) {
+    if !can_emit_as_literal_block(&sc.value) {
+        let quoted = serde_json::to_string(&sc.value).unwrap_or_else(|_| format!("{:?}", sc.value));
+        if prefix.trim().is_empty() {
+            out.push_str(&format!("{prefix}{quoted}\n"));
+        } else {
+            out.push_str(&format!("{prefix} {quoted}\n"));
+        }
+        return;
+    }
+
+    let trailing_newlines = sc.value.bytes().rev().take_while(|&b| b == b'\n').count();
+    let body = &sc.value[..sc.value.len() - trailing_newlines];
+    let chomp = match trailing_newlines {
+        0 => "-",
+        1 => "",
+        _ => "+",
+    };
+    let content_lines: Vec<&str> = body.split('\n').collect();
+    let first_non_empty = content_lines
+        .iter()
+        .find(|l| !l.is_empty())
+        .copied()
+        .unwrap_or("");
+    let rel_indent = content_indent.saturating_sub(parent_indent).clamp(1, 9);
+    let indent_ind = if first_non_empty.starts_with(' ') || first_non_empty.starts_with('\t') {
+        rel_indent.to_string()
+    } else {
+        String::new()
+    };
+
+    if prefix.trim().is_empty() {
+        out.push_str(&format!("{prefix}|{indent_ind}{chomp}\n"));
+    } else {
+        out.push_str(&format!("{prefix} |{indent_ind}{chomp}\n"));
+    }
+
+    let content_pad = " ".repeat(content_indent);
+    for line in content_lines {
+        if line.is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str(&content_pad);
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if trailing_newlines > 1 {
+        for _ in 0..(trailing_newlines - 1) {
+            out.push('\n');
+        }
+    }
+}
+
 fn emit_yaml_value(val: &YamlValue, indent: usize, out: &mut String) {
     let pad = " ".repeat(indent);
     match val {
@@ -2434,7 +2877,15 @@ fn emit_yaml_value(val: &YamlValue, indent: usize, out: &mut String) {
                 let fk = format_yaml_key(k);
                 match v {
                     YamlValue::Scalar(sc) => {
-                        if sc.value.is_empty() && sc.quote == YamlQuote::Plain {
+                        if sc.quote == YamlQuote::Block {
+                            emit_block_scalar_with_prefix(
+                                out,
+                                &format!("{pad}{fk}:"),
+                                sc,
+                                indent,
+                                indent + 2,
+                            );
+                        } else if sc.value.is_empty() && sc.quote == YamlQuote::Plain {
                             out.push_str(&format!("{pad}{fk}:\n"));
                         } else {
                             out.push_str(&format!("{pad}{fk}: {}\n", format_yaml_scalar(sc)));
@@ -2461,14 +2912,32 @@ fn emit_yaml_value(val: &YamlValue, indent: usize, out: &mut String) {
             for item in items {
                 match item {
                     YamlValue::Scalar(sc) => {
-                        out.push_str(&format!("{pad}- {}\n", format_yaml_scalar(sc)));
+                        if sc.quote == YamlQuote::Block {
+                            emit_block_scalar_with_prefix(
+                                out,
+                                &format!("{pad}-"),
+                                sc,
+                                indent,
+                                indent + 2,
+                            );
+                        } else {
+                            out.push_str(&format!("{pad}- {}\n", format_yaml_scalar(sc)));
+                        }
                     }
                     YamlValue::Mapping(entries) if !entries.is_empty() => {
                         let (first_k, first_v) = &entries[0];
                         let fk = format_yaml_key(first_k);
                         match first_v {
                             YamlValue::Scalar(sc) => {
-                                if sc.value.is_empty() && sc.quote == YamlQuote::Plain {
+                                if sc.quote == YamlQuote::Block {
+                                    emit_block_scalar_with_prefix(
+                                        out,
+                                        &format!("{pad}- {fk}:"),
+                                        sc,
+                                        indent + 2,
+                                        indent + 4,
+                                    );
+                                } else if sc.value.is_empty() && sc.quote == YamlQuote::Plain {
                                     out.push_str(&format!("{pad}- {fk}:\n"));
                                 } else {
                                     out.push_str(&format!(
@@ -2501,7 +2970,11 @@ fn emit_yaml_value(val: &YamlValue, indent: usize, out: &mut String) {
             }
         }
         YamlValue::Scalar(sc) => {
-            out.push_str(&format!("{pad}{}\n", format_yaml_scalar(sc)));
+            if sc.quote == YamlQuote::Block {
+                emit_block_scalar_with_prefix(out, &pad, sc, indent, indent + 2);
+            } else {
+                out.push_str(&format!("{pad}{}\n", format_yaml_scalar(sc)));
+            }
         }
     }
 }
@@ -2942,13 +3415,369 @@ fn rewrite_volumes_value(
     Ok(())
 }
 
+struct AdaptedComposeOutput {
+    compose_prod: String,
+    explicit_assets: Vec<String>,
+    excluded_secret_files: BTreeSet<String>,
+    secret_files: Vec<ComposeSecretFileEntry>,
+    external_shared_resources: Vec<ComposeExternalResourceNote>,
+}
+
+fn set_rewritten_scalar(sc: &mut YamlScalar, new_val: String) {
+    sc.value = new_val;
+    if sc.quote == YamlQuote::Block {
+        sc.quote = YamlQuote::Plain;
+    }
+}
+
+fn inspect_compose_resource_external(entries: &[(String, YamlValue)], key: &str) -> (bool, String) {
+    let explicit_name = entries.iter().find_map(|(k, v)| {
+        if k == "name"
+            && let YamlValue::Scalar(sc) = v
+        {
+            let trimmed = sc.value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    });
+
+    for (k, v) in entries {
+        if k != "external" {
+            continue;
+        }
+        match v {
+            YamlValue::Scalar(sc) => {
+                let low = sc.value.trim().to_ascii_lowercase();
+                if matches!(low.as_str(), "true" | "yes" | "on") {
+                    return (true, explicit_name.unwrap_or_else(|| key.to_string()));
+                }
+                return (false, explicit_name.unwrap_or_else(|| key.to_string()));
+            }
+            YamlValue::Mapping(ext_entries) => {
+                let legacy_name = ext_entries.iter().find_map(|(ek, ev)| {
+                    if ek == "name"
+                        && let YamlValue::Scalar(sc) = ev
+                    {
+                        let trimmed = sc.value.trim();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed.to_string());
+                        }
+                    }
+                    None
+                });
+                return (
+                    true,
+                    legacy_name
+                        .or(explicit_name)
+                        .unwrap_or_else(|| key.to_string()),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    (false, explicit_name.unwrap_or_else(|| key.to_string()))
+}
+
+fn collect_external_shared_resources(doc: &YamlValue) -> Vec<ComposeExternalResourceNote> {
+    let mut notes = Vec::new();
+    let YamlValue::Mapping(top_entries) = doc else {
+        return notes;
+    };
+    for (top_key, top_val) in top_entries {
+        let kind = match top_key.as_str() {
+            "volumes" => "volume",
+            "networks" => "network",
+            _ => continue,
+        };
+        let YamlValue::Mapping(resources) = top_val else {
+            continue;
+        };
+        for (res_key, res_val) in resources {
+            if let YamlValue::Mapping(entries) = res_val {
+                let (is_ext, ext_name) = inspect_compose_resource_external(entries, res_key);
+                if is_ext {
+                    notes.push(ComposeExternalResourceNote {
+                        kind: kind.to_string(),
+                        key: res_key.clone(),
+                        external_name: ext_name,
+                    });
+                }
+            }
+        }
+    }
+    notes
+}
+
+fn format_external_shared_resource_warning(ext: &ComposeExternalResourceNote) -> String {
+    let kind_zh = if ext.kind == "volume" { "数据卷" } else { "网络" };
+    format!(
+        "Compose 声明了外部共享{kind_zh} `{}`（外部名称 `{}`，external: true）；交付包将原样保留其名称且不会添加项目命名空间，请确认目标主机已预先创建且有意跨项目共享。",
+        ext.key, ext.external_name
+    )
+}
+
+fn allocate_unique_secret_filename(raw_key: &str, seen: &mut BTreeSet<String>) -> String {
+    let unquoted = raw_key.trim().trim_matches('"').trim_matches('\'');
+    let mut cleaned = String::new();
+    for ch in unquoted.chars() {
+        let low = ch.to_ascii_lowercase();
+        if low.is_ascii_lowercase() || low.is_ascii_digit() || matches!(low, '-' | '_' | '.') {
+            cleaned.push(low);
+        } else {
+            cleaned.push('_');
+        }
+    }
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+    let mut norm = cleaned
+        .trim_matches(|c| matches!(c, '.' | '-' | '_'))
+        .to_string();
+    if norm.is_empty() {
+        norm = "secret".to_string();
+    }
+    if norm.ends_with(".example") || norm.ends_with(".sample") {
+        norm.push_str("_secret");
+    }
+    if norm.len() > 64 {
+        norm.truncate(64);
+        norm = norm
+            .trim_matches(|c| matches!(c, '.' | '-' | '_'))
+            .to_string();
+        if norm.is_empty() {
+            norm = "secret".to_string();
+        }
+    }
+    if seen.insert(norm.clone()) {
+        return norm;
+    }
+    let base_hash = short_hash_u16(raw_key);
+    let mut candidate = format!("{norm}-{base_hash:04x}");
+    let mut attempt = 1u16;
+    while !seen.insert(candidate.clone()) {
+        let rehash = short_hash_u16(&format!("{raw_key}#{attempt}"));
+        candidate = format!("{norm}-{rehash:04x}");
+        attempt = attempt.wrapping_add(1);
+    }
+    candidate
+}
+
+fn validate_and_resolve_compose_secret_file(
+    project_root: &Path,
+    base_segs: &[String],
+    raw_path: &str,
+    secret_key: &str,
+) -> Result<String, String> {
+    let trimmed = raw_path.trim();
+    let label = format!("secrets.{secret_key}.file");
+    if trimmed.is_empty() {
+        return Err(format!("Compose `{label}` 不能为空"));
+    }
+    if trimmed.contains("://") || trimmed.starts_with("git@") || trimmed.contains('$') {
+        return Err(format!(
+            "Compose `{label}` 路径 `{trimmed}` 不可静态解析，仅允许项目内相对普通文件路径"
+        ));
+    }
+    if is_absolute_host_path(trimmed) {
+        return Err(format!("Compose `{label}` 禁止使用绝对路径 `{trimmed}`"));
+    }
+
+    // Walk raw components from the Compose file directory before lexical normalization so
+    // intermediate symlink directories or nonexistent directories preceding `..` cannot bypass checks.
+    let mut walk_cur = project_root.to_path_buf();
+    for bseg in base_segs {
+        walk_cur.push(bseg);
+        if is_symlink_path(&walk_cur) {
+            return Err(format!(
+                "Compose `{label}` 基础目录包含符号链接 `{}`",
+                walk_cur.display()
+            ));
+        }
+    }
+    let mut depth = base_segs.len();
+    let mut entered_child = false;
+    for seg in trimmed.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if entered_child || depth == 0 {
+                    return Err(format!(
+                        "Compose `{label}` 路径 `{trimmed}` 包含非法 `..` 路径遍历"
+                    ));
+                }
+                let meta = fs::symlink_metadata(&walk_cur).map_err(|e| {
+                    format!(
+                        "Compose `{label}` 路径 `{trimmed}` 中间目录 `{}` 不可访问: {e}",
+                        walk_cur.display()
+                    )
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "Compose `{label}` 路径 `{trimmed}` 中间组件 `{}` 非有效目录",
+                        walk_cur.display()
+                    ));
+                }
+                depth -= 1;
+                walk_cur.pop();
+            }
+            other => {
+                entered_child = true;
+                walk_cur.push(other);
+                depth += 1;
+                if let Ok(meta) = fs::symlink_metadata(&walk_cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(format!(
+                        "Compose `{label}` 路径 `{trimmed}` 包含符号链接组件 `{}`，已拒绝打包",
+                        walk_cur.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    let segs = resolve_rel_segments(base_segs, trimmed, &label)?;
+    if segs.is_empty() {
+        return Err(format!(
+            "Compose `{label}` 路径 `{trimmed}` 必须指向具体普通文件而非项目根目录"
+        ));
+    }
+    let rel_posix = segs.join("/");
+    ensure_no_symlink_components_and_contained(project_root, &rel_posix, true)?;
+    Ok(rel_posix)
+}
+
+fn render_secret_example_placeholder(entry: &ComposeSecretFileEntry) -> String {
+    format!(
+        "# Placeholder template for Docker Compose secret `{key}` (source reference: `{src}`).\n\
+         # NEVER commit or bundle real secret values. On the target host, create `secrets/{name}`\n\
+         # with the real secret contents and run `chmod 600 secrets/{name}` before `docker compose up`.\n\
+         REPLACE_WITH_REAL_SECRET_VALUE\n",
+        key = entry.key,
+        src = entry.source_rel,
+        name = entry.safe_name,
+    )
+}
+
+fn find_source_compose_file(project_root: &Path) -> Option<(&'static str, PathBuf)> {
+    if ensure_no_symlink_components_and_contained(project_root, "deploy/docker-compose.yml", false)
+        .is_ok()
+    {
+        let deploy_compose = project_root.join("deploy/docker-compose.yml");
+        if deploy_compose.is_file() {
+            let is_monorepo_upgrade = fs::read_to_string(&deploy_compose)
+                .ok()
+                .is_some_and(|raw| {
+                    let has_web = ensure_no_symlink_components_and_contained(
+                        project_root,
+                        "apps/web",
+                        false,
+                    )
+                    .is_ok()
+                        && project_root.join("apps/web").is_dir();
+                    let has_portal = ensure_no_symlink_components_and_contained(
+                        project_root,
+                        "apps/portal",
+                        false,
+                    )
+                    .is_ok()
+                        && project_root.join("apps/portal").is_dir();
+                    let has_api = ensure_no_symlink_components_and_contained(
+                        project_root,
+                        "services/api",
+                        false,
+                    )
+                    .is_ok()
+                        && project_root.join("services/api").is_dir();
+                    (has_web || has_portal)
+                        && has_api
+                        && !compose_defines_service(&raw, "web")
+                        && !compose_defines_service(&raw, "api")
+                });
+            if !is_monorepo_upgrade {
+                return Some(("deploy/docker-compose.yml", deploy_compose));
+            }
+        }
+    }
+    for candidate in ["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"] {
+        if ensure_no_symlink_components_and_contained(project_root, candidate, false).is_ok() {
+            let p = project_root.join(candidate);
+            if p.is_file() {
+                return Some((candidate, p));
+            }
+        }
+    }
+    None
+}
+
+fn is_infra_compose_service_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "postgres"
+            | "postgresql"
+            | "pg"
+            | "mysql"
+            | "mariadb"
+            | "redis"
+            | "memcached"
+            | "mongo"
+            | "mongodb"
+            | "rabbitmq"
+            | "kafka"
+            | "minio"
+            | "caddy"
+            | "nginx"
+            | "traefik"
+            | "ollama"
+            | "db"
+            | "database"
+            | "cache"
+    )
+}
+
+fn extract_primary_compose_service(compose_yaml: &str) -> Option<String> {
+    let doc = parse_compose_yaml(compose_yaml).ok()?;
+    let YamlValue::Mapping(top_entries) = doc else {
+        return None;
+    };
+    let services = top_entries.iter().find_map(|(k, v)| {
+        if k == "services"
+            && let YamlValue::Mapping(svcs) = v
+        {
+            Some(svcs)
+        } else {
+            None
+        }
+    })?;
+    if services.is_empty() {
+        return None;
+    }
+    if let Some((name, _)) = services.iter().find(|(name, val)| {
+        !is_infra_compose_service_name(name)
+            && matches!(val, YamlValue::Mapping(m) if m.iter().any(|(k, _)| k == "build"))
+    }) {
+        return Some(name.clone());
+    }
+    if let Some((name, _)) = services
+        .iter()
+        .find(|(name, _)| !is_infra_compose_service_name(name))
+    {
+        return Some(name.clone());
+    }
+    services.first().map(|(name, _)| name.clone())
+}
+
 fn adapt_compose_for_prod(
     raw: &str,
     project_root: &Path,
     compose_ns: &str,
     clean_ver: &str,
     compose_rel_dir: &str,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<AdaptedComposeOutput, String> {
     let mut doc = parse_compose_yaml(raw)?;
     let YamlValue::Mapping(ref mut top_entries) = doc else {
         return Err("Compose 文件根节点必须为 YAML 映射对象".to_string());
@@ -2956,6 +3785,10 @@ fn adapt_compose_for_prod(
 
     let base_segs = compose_rel_dir_segments(compose_rel_dir);
     let mut explicit_assets: Vec<String> = Vec::new();
+    let mut excluded_secret_files: BTreeSet<String> = BTreeSet::new();
+    let mut secret_files: Vec<ComposeSecretFileEntry> = Vec::new();
+    let mut seen_secret_names: BTreeSet<String> = BTreeSet::new();
+    let mut external_shared_resources: Vec<ComposeExternalResourceNote> = Vec::new();
     let mut seen_image_services: BTreeSet<String> = BTreeSet::new();
 
     // M-10: Unconditionally override any pre-existing top-level `name:` with `compose_ns`.
@@ -2980,7 +3813,42 @@ fn adapt_compose_for_prod(
                                 &rel_posix,
                                 &mut explicit_assets,
                             )?;
-                            sc.value = format_app_rel_from_segments(&segs);
+                            set_rewritten_scalar(sc, format_app_rel_from_segments(&segs));
+                        }
+                    }
+                }
+            }
+        } else if (top_key == "volumes" || top_key == "networks")
+            && let YamlValue::Mapping(resources) = top_val
+        {
+            // R-04: Namespace non-external explicit top-level `volumes.<k>.name` and
+            // `networks.<k>.name` with `<deploy_slug>-`; preserve `external: true` untouched
+            // and record explicit advisory notes.
+            let kind = if top_key == "volumes" { "volume" } else { "network" };
+            let prefix = format!("{compose_ns}-");
+            for (res_key, res_val) in resources.iter_mut() {
+                let YamlValue::Mapping(res_entries) = res_val else {
+                    continue;
+                };
+                let (is_ext, ext_name) = inspect_compose_resource_external(res_entries, res_key);
+                if is_ext {
+                    external_shared_resources.push(ComposeExternalResourceNote {
+                        kind: kind.to_string(),
+                        key: res_key.clone(),
+                        external_name: ext_name,
+                    });
+                    continue;
+                }
+                for (rk, rv) in res_entries.iter_mut() {
+                    if rk == "name"
+                        && let YamlValue::Scalar(sc) = rv
+                    {
+                        let trimmed = sc.value.trim();
+                        if !trimmed.is_empty()
+                            && !trimmed.starts_with('$')
+                            && !trimmed.starts_with(&prefix)
+                        {
+                            set_rewritten_scalar(sc, format!("{compose_ns}-{trimmed}"));
                         }
                     }
                 }
@@ -2988,21 +3856,42 @@ fn adapt_compose_for_prod(
         } else if top_key == "secrets"
             && let YamlValue::Mapping(secs) = top_val
         {
-            for (_, sec_val) in secs.iter() {
-                if let YamlValue::Mapping(sec_entries) = sec_val {
-                    for (sk, sv) in sec_entries {
-                        if sk == "file"
-                            && let YamlValue::Scalar(sc) = sv
-                            && !is_external_or_var_compose_ref(&sc.value)
-                        {
-                            // Validate no `..` escape or symlink traversal outside project_root; never copy secrets into app/
-                            let segs = resolve_rel_segments(&base_segs, &sc.value, "secrets.file")?;
-                            ensure_no_symlink_components_and_contained(
-                                project_root,
-                                &segs.join("/"),
-                                false,
-                            )?;
-                        }
+            // R-06: Validate `secrets.<k>.file` strictly (fail closed on traversal/absolute/
+            // symlink/missing/unresolvable), exclude source files from `app/`, and rewrite to
+            // `../secrets/<safe_name>` backed by `secrets/<safe_name>.example` + init instructions.
+            for (sec_key, sec_val) in secs.iter_mut() {
+                let YamlValue::Mapping(sec_entries) = sec_val else {
+                    continue;
+                };
+                let (is_ext, _) = inspect_compose_resource_external(sec_entries, sec_key);
+                let has_file = sec_entries.iter().any(|(k, _)| k == "file");
+                if is_ext && has_file {
+                    return Err(format!(
+                        "Compose `secrets.{sec_key}` 同时声明了 `external` 与 `file`，请保留其一后再导出"
+                    ));
+                }
+                for (sk, sv) in sec_entries.iter_mut() {
+                    if sk == "file" {
+                        let YamlValue::Scalar(sc) = sv else {
+                            return Err(format!(
+                                "Compose `secrets.{sec_key}.file` 必须为字符串文件路径"
+                            ));
+                        };
+                        let rel_posix = validate_and_resolve_compose_secret_file(
+                            project_root,
+                            &base_segs,
+                            &sc.value,
+                            sec_key,
+                        )?;
+                        let safe_name =
+                            allocate_unique_secret_filename(sec_key, &mut seen_secret_names);
+                        set_rewritten_scalar(sc, format!("../secrets/{safe_name}"));
+                        excluded_secret_files.insert(rel_posix.clone());
+                        secret_files.push(ComposeSecretFileEntry {
+                            key: sec_key.clone(),
+                            safe_name,
+                            source_rel: rel_posix,
+                        });
                     }
                 }
             }
@@ -3042,7 +3931,7 @@ fn adapt_compose_for_prod(
                                     && !trimmed.starts_with('$')
                                     && !trimmed.starts_with(&prefix)
                                 {
-                                    sc.value = format!("{compose_ns}-{trimmed}");
+                                    set_rewritten_scalar(sc, format!("{compose_ns}-{trimmed}"));
                                 }
                             }
                         }
@@ -3057,7 +3946,7 @@ fn adapt_compose_for_prod(
                                         &rel,
                                         &mut explicit_assets,
                                     )?;
-                                    sc.value = format_app_rel_from_segments(&segs);
+                                    set_rewritten_scalar(sc, format_app_rel_from_segments(&segs));
                                 }
                             }
                             YamlValue::Mapping(ext_entries) => {
@@ -3077,7 +3966,10 @@ fn adapt_compose_for_prod(
                                             &rel,
                                             &mut explicit_assets,
                                         )?;
-                                        sc.value = format_app_rel_from_segments(&segs);
+                                        set_rewritten_scalar(
+                                            sc,
+                                            format_app_rel_from_segments(&segs),
+                                        );
                                     }
                                 }
                             }
@@ -3102,9 +3994,23 @@ fn adapt_compose_for_prod(
         }
     }
 
+    for asset in &explicit_assets {
+        if excluded_secret_files.contains(asset) {
+            return Err(format!(
+                "文件 `{asset}` 已被声明为 Compose secret，禁止同时作为普通资产复制进交付产物 app/"
+            ));
+        }
+    }
+
     let mut out = String::with_capacity(raw.len() + 192);
     emit_yaml_value(&doc, 0, &mut out);
-    Ok((out, explicit_assets))
+    Ok(AdaptedComposeOutput {
+        compose_prod: out,
+        explicit_assets,
+        excluded_secret_files,
+        secret_files,
+        external_shared_resources,
+    })
 }
 
 fn adapt_deploy_compose_for_prod(
@@ -3112,7 +4018,7 @@ fn adapt_deploy_compose_for_prod(
     project_root: &Path,
     compose_ns: &str,
     clean_ver: &str,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<AdaptedComposeOutput, String> {
     adapt_compose_for_prod(raw, project_root, compose_ns, clean_ver, "deploy")
 }
 
@@ -3121,7 +4027,7 @@ fn adapt_root_compose_for_prod(
     project_root: &Path,
     compose_ns: &str,
     clean_ver: &str,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<AdaptedComposeOutput, String> {
     adapt_compose_for_prod(raw, project_root, compose_ns, clean_ver, "")
 }
 
@@ -3305,6 +4211,9 @@ fn build_node_plan(
         health_check_path: "/",
         include_dist_dir: false,
         explicit_assets: Vec::new(),
+        excluded_secret_files: BTreeSet::new(),
+        secret_files: Vec::new(),
+        external_shared_resources: Vec::new(),
     }
 }
 
@@ -3503,6 +4412,9 @@ fn detect_python_plan(
             health_check_path: "/health",
             include_dist_dir: false,
             explicit_assets: Vec::new(),
+            excluded_secret_files: BTreeSet::new(),
+            secret_files: Vec::new(),
+            external_shared_resources: Vec::new(),
         }));
     }
 
@@ -3523,6 +4435,9 @@ fn detect_python_plan(
         health_check_path: health_path,
         include_dist_dir: false,
         explicit_assets: Vec::new(),
+        excluded_secret_files: BTreeSet::new(),
+        secret_files: Vec::new(),
+        external_shared_resources: Vec::new(),
     }))
 }
 
@@ -3557,6 +4472,9 @@ fn build_rust_plan(
         health_check_path: "/health",
         include_dist_dir: false,
         explicit_assets: Vec::new(),
+        excluded_secret_files: BTreeSet::new(),
+        secret_files: Vec::new(),
+        external_shared_resources: Vec::new(),
     }
 }
 
@@ -3600,6 +4518,9 @@ fn build_static_nginx_plan(
         health_check_path: "/",
         include_dist_dir: static_sub == "dist",
         explicit_assets: Vec::new(),
+        excluded_secret_files: BTreeSet::new(),
+        secret_files: Vec::new(),
+        external_shared_resources: Vec::new(),
     }
 }
 
@@ -3842,7 +4763,40 @@ fn render_env_prod_example(vars: &[RequiredEnvVar]) -> String {
     out
 }
 
-fn render_init_env_sh(compose_ns: &str) -> String {
+fn render_init_env_sh(compose_ns: &str, secret_files: &[ComposeSecretFileEntry]) -> String {
+    let secret_check_block = if secret_files.is_empty() {
+        String::new()
+    } else {
+        let names = secret_files
+            .iter()
+            .map(|s| s.safe_name.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            r#"
+mkdir -p secrets
+chmod 700 secrets
+for sec_name in {names}; do
+  sec_path="secrets/$sec_name"
+  sec_example="secrets/$sec_name.example"
+  if [ ! -f "$sec_path" ] || [ ! -s "$sec_path" ] || grep -Fq "REPLACE_WITH_REAL_SECRET_VALUE" "$sec_path"; then
+    if [ -z "$PENDING_SECRETS" ]; then
+      PENDING_SECRETS="$sec_path"
+    else
+      PENDING_SECRETS="$PENDING_SECRETS, $sec_path"
+    fi
+    echo "[action] 缺少或尚未替换 Compose 密钥文件: ${{sec_path}}（占位模板: ${{sec_example}}）"
+    echo "  请执行: cp ${{sec_example}} ${{sec_path}} && chmod 600 ${{sec_path}}"
+    echo "  然后编辑 ${{sec_path}} 写入真实密钥内容后再启动容器"
+  else
+    chmod 600 "$sec_path"
+    echo "[ok] Compose 密钥文件已就绪并收紧权限为 600: ${{sec_path}}"
+  fi
+done
+"#
+        )
+    };
+
     format!(
         r#"#!/bin/sh
 set -eu
@@ -3890,6 +4844,7 @@ TMP_ENV=".env.init.tmp.$$"
 chmod 600 "$TMP_ENV"
 
 PENDING_KEYS=""
+PENDING_SECRETS=""
 AUTO_FILLED=0
 
 while IFS= read -r line || [ -n "$line" ]; do
@@ -3929,10 +4884,16 @@ done < .env
 mv "$TMP_ENV" .env
 chmod 600 .env
 
-echo "[ok] .env 权限已收紧为 600（自动生成内部密钥 ${{AUTO_FILLED}} 项）"
-if [ -n "$PENDING_KEYS" ]; then
-  echo "[action] 以下外部密钥仍为空，请先编辑 .env 填写后再启动容器："
-  echo "  $PENDING_KEYS"
+echo "[ok] .env 权限已收紧为 600（自动生成内部密钥 ${{AUTO_FILLED}} 项）"{secret_check_block}
+if [ -n "$PENDING_KEYS" ] || [ -n "$PENDING_SECRETS" ]; then
+  if [ -n "$PENDING_KEYS" ]; then
+    echo "[action] 以下外部密钥仍为空，请先编辑 .env 填写后再启动容器："
+    echo "  $PENDING_KEYS"
+  fi
+  if [ -n "$PENDING_SECRETS" ]; then
+    echo "[action] 以下 Compose 密钥文件尚未提供真实内容，请先按占位模板准备并执行 chmod 600："
+    echo "  $PENDING_SECRETS"
+  fi
   echo "填写完成后执行："
   echo "  docker compose -p {compose_ns} -f deploy/docker-compose.prod.yml --env-file .env up -d --build"
 else
@@ -3956,6 +4917,9 @@ pub struct DeployGuideContext {
     pub has_pubspec: bool,
     pub has_tauri_conf: bool,
     pub env_keys: Vec<String>,
+    pub primary_compose_service: Option<String>,
+    pub external_shared_resources: Vec<ComposeExternalResourceNote>,
+    pub secret_files: Vec<ComposeSecretFileEntry>,
 }
 
 fn safe_rel_exists(project_root: &Path, rel: &str, expect_dir: bool) -> bool {
@@ -3976,6 +4940,16 @@ fn collect_deploy_guide_context(
     } else {
         None
     };
+    let source_compose_doc = find_source_compose_file(project_root)
+        .and_then(|(_, path)| fs::read_to_string(path).ok())
+        .and_then(|raw| parse_compose_yaml(&raw).ok().map(|doc| (raw, doc)));
+    let primary_compose_service = source_compose_doc
+        .as_ref()
+        .and_then(|(raw, _)| extract_primary_compose_service(raw));
+    let external_shared_resources = source_compose_doc
+        .as_ref()
+        .map(|(_, doc)| collect_external_shared_resources(doc))
+        .unwrap_or_default();
     DeployGuideContext {
         recipe,
         runtime_kind: runtime_kind.to_string(),
@@ -3990,6 +4964,9 @@ fn collect_deploy_guide_context(
         has_tauri_conf: safe_rel_exists(project_root, "src-tauri/tauri.conf.json", false)
             || safe_rel_exists(project_root, "apps/desktop/src-tauri/tauri.conf.json", false),
         env_keys: env_vars.iter().map(|v| v.key.clone()).collect(),
+        primary_compose_service,
+        external_shared_resources,
+        secret_files: Vec::new(),
     }
 }
 
@@ -4151,6 +5128,21 @@ pub fn render_deploy_md_with_context(
         None => String::new(),
     };
 
+    let primary_compose_service = ctx
+        .primary_compose_service
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ns);
+    let safe_cron_service = if primary_compose_service
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        primary_compose_service.to_string()
+    } else {
+        format!("'{}'", primary_compose_service.replace('\'', "'\\''"))
+    };
+
     let (sec1_extra, sec2_extra, sec3_extra, sec4_extra, sec5_extra, sec6_extra) = match effective_profile {
         ProjectProfile::Web => (
             format!(
@@ -4206,7 +5198,7 @@ pub fn render_deploy_md_with_context(
                 "### 3.5 离线调度示例（cron / systemd timer）\n\
                  若目标环境不使用常驻容器，也可在激活隔离虚拟环境后挂载定时任务：\n\
                  ```cron\n\
-                 {cron_expr} cd /srv/{ns}/releases/v{version} && docker compose -p {ns} --env-file .env -f deploy/docker-compose.prod.yml run --rm app --self-check >> /var/log/{ns}.log 2>&1\n\
+                 {cron_expr} cd /srv/{ns}/releases/v{version} && docker compose -p {ns} --env-file .env -f deploy/docker-compose.prod.yml run --rm {safe_cron_service} --self-check >> /var/log/{ns}.log 2>&1\n\
                  ```",
                 cron_expr = schedule_hint.as_deref().unwrap_or("0 * * * *")
             ),
@@ -4385,6 +5377,63 @@ pub fn render_deploy_md_with_context(
     } else {
         format!("\n### 已声明服务清单（来自 `workspace.toml`）\n{services_block}\n")
     };
+    let secret_files_section = if ctx.secret_files.is_empty() {
+        String::new()
+    } else {
+        let mut lines = vec![
+            String::new(),
+            "### 离线 Compose 密钥文件供给清单（`secrets/*.example` -> `secrets/*`）".to_string(),
+            "- 为确保真实密钥绝不进入 `app/` 或离线压缩包，编排文件 `deploy/docker-compose.prod.yml` 已将 `secrets.<key>.file` 统一改写为 `../secrets/<safe_name>`，并仅随包提供占位模板 `secrets/<safe_name>.example`。".to_string(),
+            "- 请在目标主机创建真实密钥文件并收紧权限为 `600`（可运行 `sh deploy/init-env.sh` 核对缺口）：".to_string(),
+        ];
+        let mut cp_cmds = Vec::new();
+        for sec in &ctx.secret_files {
+            lines.push(format!(
+                "  - Secret `{key}`：供给路径 `secrets/{name}`（占位模板 `secrets/{name}.example`，源声明 `{src}`）",
+                key = sec.key,
+                name = sec.safe_name,
+                src = sec.source_rel
+            ));
+            cp_cmds.push(format!(
+                "cp secrets/{name}.example secrets/{name} && chmod 600 secrets/{name}",
+                name = sec.safe_name
+            ));
+        }
+        lines.push("```bash".to_string());
+        lines.push("chmod 700 secrets".to_string());
+        lines.extend(cp_cmds);
+        lines.push("```".to_string());
+        lines.join("\n")
+    };
+    let external_resources_section = if ctx.external_shared_resources.is_empty() {
+        String::new()
+    } else {
+        let mut lines = vec![
+            String::new(),
+            "### 外部共享卷/网络提示（`external: true`）".to_string(),
+            format!(
+                "- 本编排包含显式标记为 `external: true` 的外部资源；交付包已原样保留其宿主机名称（未添加 `{ns}-` 项目命名空间），请确认目标主机已预先创建且有意跨项目共享："
+            ),
+        ];
+        for ext in &ctx.external_shared_resources {
+            let (kind_zh, create_cmd) = if ext.kind == "volume" {
+                ("数据卷", format!("docker volume create {}", ext.external_name))
+            } else {
+                ("网络", format!("docker network create {}", ext.external_name))
+            };
+            lines.push(format!(
+                "  - 外部{kind_zh} `{key}` -> 宿主机名称 `{ext_name}`（若尚未存在可先执行 `{create_cmd}`）",
+                key = ext.key,
+                ext_name = ext.external_name
+            ));
+        }
+        lines.join("\n")
+    };
+    let secret_backup_note = if ctx.secret_files.is_empty() {
+        String::new()
+    } else {
+        "\n- 请同步离线备份目标主机上的 `secrets/` 真实密钥文件（权限保持 `600`），勿将其重新打入源码或交付归档。".to_string()
+    };
     let extra_start_block = if sec3_extra.is_empty() {
         String::new()
     } else {
@@ -4407,7 +5456,7 @@ sh deploy/init-env.sh\n\
 cp .env.prod.example .env && chmod 600 .env\n\
 ```\n\
 - 若 `init-env.sh` 提示仍有未填写的外部第三方 API Key，请编辑 `.env` 补齐后再启动。\n\
-{sec2_extra}\n\n\
+{sec2_extra}{secret_files_section}{external_resources_section}\n\n\
 ## 3. 快速启动命令（标准 Linux Docker Compose / 1Panel / 宝塔面板 / Coolify / Dokploy）\n\
 ### 3.1 标准 Linux Docker Compose\n\
 1. 上传并解压离线交付包 `{ns}-v{version}-delivery.tar.gz` 至服务器目录（例如 `/srv/{ns}/releases/v{version}`）；\n\
@@ -4432,7 +5481,7 @@ docker compose -p {ns} --env-file .env -f deploy/docker-compose.prod.yml up -d -
 ## 4. 首次运行验证方法\n\
 {sec4_extra}\n\n\
 ## 5. 数据备份与版本回滚\n\
-{sec5_extra}\n\
+{sec5_extra}{secret_backup_note}\n\
 - 本次发布镜像已按统一部署标识 `{ns}` 与版本号打标（`{ns}:{version}` 或 `{ns}-<service>:{version}`），如需回滚至上一版本 `<prev>`，切换回上一版编排文件重新拉起即可：\n\
 ```bash\n\
 docker compose -p {ns} --env-file .env -f releases/v<prev>/deploy/docker-compose.prod.yml up -d\n\
@@ -6060,5 +7109,600 @@ health_url = "http://127.0.0.1:11434/api/tags"
         let _ = fs::remove_dir_all(ai_dir);
         let _ = fs::remove_dir_all(script_dir);
         let _ = fs::remove_dir_all(hw_dir);
+    }
+
+    fn yaml_map_lookup<'a>(val: &'a YamlValue, path: &[&str]) -> Option<&'a YamlValue> {
+        let mut cur = val;
+        for key in path {
+            let YamlValue::Mapping(entries) = cur else {
+                return None;
+            };
+            cur = entries.iter().find_map(|(k, v)| (k == key).then_some(v))?;
+        }
+        Some(cur)
+    }
+
+    fn yaml_scalar_str<'a>(val: &'a YamlValue, path: &[&str]) -> Option<&'a str> {
+        match yaml_map_lookup(val, path)? {
+            YamlValue::Scalar(sc) => Some(sc.value.as_str()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn r03_preserves_yaml_block_scalars_indentation_blank_lines_and_chomping_across_rewrite() {
+        let dir = temp_dir("r03-block-scalars");
+        let source_compose = concat!(
+            "services:\n",
+            "  app:\n",
+            "    image: alpine:3.20\n",
+            "    environment:\n",
+            "      CONFIG: |-\n",
+            "        server:\n",
+            "          port: 8080\n",
+            "          # nested comment must survive\n",
+            "          tls:\n",
+            "            enabled: true\n",
+            "\n",
+            "        client:\n",
+            "          timeout: 5s\n",
+            "      SCRIPT: |\n",
+            "        #!/bin/sh\n",
+            "        # keep shell comment\n",
+            "        if true; then\n",
+            "          echo \"ok\"\n",
+            "        fi\n",
+            "\n",
+            "        echo \"done\"\n",
+            "      KEEP_BLOCK: |+\n",
+            "        alpha\n",
+            "          beta\n",
+            "\n",
+            "      FOLDED_CLIP: >\n",
+            "        first line\n",
+            "        second line\n",
+            "\n",
+            "        third paragraph\n",
+            "          indented:\n",
+            "            nested: 1\n",
+            "\n",
+            "        final line\n",
+            "      FOLDED_STRIP: >-\n",
+            "        hello\n",
+            "        world\n",
+            "      FOLDED_KEEP: >+\n",
+            "        keep\n",
+            "        folded\n",
+            "\n",
+            "      LEADING_INDENT: |2-\n",
+            "          two-leading-spaces\n",
+            "        zero-leading-spaces\n",
+            "      LEADING_BLANK: |-\n",
+            "\n",
+            "        after-blank\n",
+            "          deeper\n",
+            "    entrypoint:\n",
+            "      - sh\n",
+            "      - -c\n",
+            "      - |-\n",
+            "        set -eu\n",
+            "        if [ -n \"$CONFIG\" ]; then\n",
+            "          echo ok\n",
+            "        fi\n",
+            "configs:\n",
+            "  inline_cfg:\n",
+            "    content: |-\n",
+            "      root:\n",
+            "        child: 1\n",
+        );
+        fs::write(dir.join("docker-compose.yml"), source_compose).unwrap();
+
+        let src_doc = parse_compose_yaml(source_compose).expect("source compose must parse");
+        prepare_release_bundle(&dir, &sample_project(), "1.0.0").unwrap();
+        let prod_raw =
+            fs::read_to_string(dir.join("releases/v1.0.0/deploy/docker-compose.prod.yml")).unwrap();
+        let dst_doc = parse_compose_yaml(&prod_raw).expect("rewritten compose must parse");
+
+        // Exact semantic verification for every block scalar style & chomping indicator
+        let expected_env: &[(&str, &str)] = &[
+            (
+                "CONFIG",
+                "server:\n  port: 8080\n  # nested comment must survive\n  tls:\n    enabled: true\n\nclient:\n  timeout: 5s",
+            ),
+            (
+                "SCRIPT",
+                "#!/bin/sh\n# keep shell comment\nif true; then\n  echo \"ok\"\nfi\n\necho \"done\"\n",
+            ),
+            ("KEEP_BLOCK", "alpha\n  beta\n\n"),
+            (
+                "FOLDED_CLIP",
+                "first line second line\nthird paragraph\n  indented:\n    nested: 1\n\nfinal line\n",
+            ),
+            ("FOLDED_STRIP", "hello world"),
+            ("FOLDED_KEEP", "keep folded\n\n"),
+            ("LEADING_INDENT", "  two-leading-spaces\nzero-leading-spaces"),
+            ("LEADING_BLANK", "\nafter-blank\n  deeper"),
+        ];
+
+        for (key, expected) in expected_env {
+            let src_val = yaml_scalar_str(&src_doc, &["services", "app", "environment", key])
+                .unwrap_or_else(|| panic!("missing source env {key}"));
+            let dst_val = yaml_scalar_str(&dst_doc, &["services", "app", "environment", key])
+                .unwrap_or_else(|| panic!("missing rewritten env {key} in:\n{prod_raw}"));
+            assert_eq!(src_val, *expected, "source parsed value mismatch for {key}");
+            assert_eq!(
+                dst_val, src_val,
+                "rewritten parsed value diverged from source for {key}:\n{prod_raw}"
+            );
+        }
+
+        // Verify sequence block scalar (`entrypoint[2]`) preserved before vs after rewrite
+        let YamlValue::Sequence(src_ep) =
+            yaml_map_lookup(&src_doc, &["services", "app", "entrypoint"]).unwrap()
+        else {
+            panic!("expected entrypoint sequence");
+        };
+        let YamlValue::Sequence(dst_ep) =
+            yaml_map_lookup(&dst_doc, &["services", "app", "entrypoint"]).unwrap()
+        else {
+            panic!("expected rewritten entrypoint sequence");
+        };
+        assert_eq!(src_ep.len(), 3);
+        assert_eq!(dst_ep, src_ep, "entrypoint block scalar diverged:\n{prod_raw}");
+
+        // Verify top-level configs inline content block scalar preserved before vs after rewrite
+        let src_cfg = yaml_scalar_str(&src_doc, &["configs", "inline_cfg", "content"]).unwrap();
+        let dst_cfg = yaml_scalar_str(&dst_doc, &["configs", "inline_cfg", "content"]).unwrap();
+        assert_eq!(src_cfg, "root:\n  child: 1");
+        assert_eq!(dst_cfg, src_cfg);
+
+        // Verify emitted YAML keeps literal block formatting with nested indentation intact
+        assert!(
+            prod_raw.contains("      CONFIG: |-\n        server:\n          port: 8080\n"),
+            "emitted compose must keep block scalar indentation:\n{prod_raw}"
+        );
+        assert!(
+            prod_raw.contains("      LEADING_INDENT: |2-\n          two-leading-spaces\n        zero-leading-spaces\n"),
+            "emitted compose must emit explicit indent indicator when first line has leading spaces:\n{prod_raw}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn r04_namespaces_non_external_volumes_and_networks_while_preserving_external_with_advisories() {
+        let dir1 = temp_dir("r04-p1");
+        let dir2 = temp_dir("r04-p2");
+        let compose_src = concat!(
+            "name: shared-probe\n",
+            "services:\n",
+            "  app:\n",
+            "    image: alpine:3.20\n",
+            "    volumes:\n",
+            "      - data:/data\n",
+            "      - corp_shared:/shared\n",
+            "    networks:\n",
+            "      - backend\n",
+            "      - edge\n",
+            "volumes:\n",
+            "  data:\n",
+            "    name: shared-data\n",
+            "  local_explicit_false:\n",
+            "    external: false\n",
+            "    name: local-data\n",
+            "  auto_named:\n",
+            "  corp_shared:\n",
+            "    external: true\n",
+            "    name: corp-shared-vol\n",
+            "  legacy_ext_vol:\n",
+            "    external:\n",
+            "      name: corp-legacy-vol\n",
+            "networks:\n",
+            "  backend:\n",
+            "    name: shared-network\n",
+            "  local_net:\n",
+            "    external: false\n",
+            "    name: local-net\n",
+            "  edge:\n",
+            "    external: true\n",
+            "    name: edge-proxy\n",
+            "  implicit_ext_net:\n",
+            "    external: true\n",
+        );
+        fs::write(dir1.join("docker-compose.yml"), compose_src).unwrap();
+        fs::write(dir2.join("docker-compose.yml"), compose_src).unwrap();
+
+        let mut p1 = sample_project();
+        p1.project_id = "proj_0192abcd1111".into();
+        p1.slug = "probe".into();
+        let mut p2 = sample_project();
+        p2.project_id = "proj_0192abcd2222".into();
+        p2.slug = "probe".into();
+
+        // Preflight passes (advisory warnings only, non-blocking) and flags external shared resources
+        let pf1 = run_release_preflight(&dir1);
+        assert!(pf1.passed, "external resource advisories must not block preflight: {:?}", pf1.findings);
+        let ext_findings: Vec<&PreflightFinding> = pf1
+            .findings
+            .iter()
+            .filter(|f| f.rule == "COMPOSE_EXTERNAL_SHARED_RESOURCE")
+            .collect();
+        assert_eq!(ext_findings.len(), 4, "expected 4 external resource warnings: {ext_findings:?}");
+
+        let exp1 = export_release_archive(&dir1, &p1, "1.0.0").unwrap();
+        let exp2 = export_release_archive(&dir2, &p2, "1.0.0").unwrap();
+
+        let prod1_raw =
+            fs::read_to_string(dir1.join("releases/v1.0.0/deploy/docker-compose.prod.yml")).unwrap();
+        let prod2_raw =
+            fs::read_to_string(dir2.join("releases/v1.0.0/deploy/docker-compose.prod.yml")).unwrap();
+        let doc1 = parse_compose_yaml(&prod1_raw).unwrap();
+        let doc2 = parse_compose_yaml(&prod2_raw).unwrap();
+
+        // Non-external explicit names are isolated per project
+        assert_eq!(
+            yaml_scalar_str(&doc1, &["volumes", "data", "name"]),
+            Some("probe-abcd1111-shared-data")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc2, &["volumes", "data", "name"]),
+            Some("probe-abcd2222-shared-data")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc1, &["volumes", "local_explicit_false", "name"]),
+            Some("probe-abcd1111-local-data")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc2, &["volumes", "local_explicit_false", "name"]),
+            Some("probe-abcd2222-local-data")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc1, &["networks", "backend", "name"]),
+            Some("probe-abcd1111-shared-network")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc2, &["networks", "backend", "name"]),
+            Some("probe-abcd2222-shared-network")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc1, &["networks", "local_net", "name"]),
+            Some("probe-abcd1111-local-net")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc2, &["networks", "local_net", "name"]),
+            Some("probe-abcd2222-local-net")
+        );
+
+        // External explicit names are preserved untouched
+        assert_eq!(
+            yaml_scalar_str(&doc1, &["volumes", "corp_shared", "name"]),
+            Some("corp-shared-vol")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc2, &["volumes", "corp_shared", "name"]),
+            Some("corp-shared-vol")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc1, &["volumes", "legacy_ext_vol", "external", "name"]),
+            Some("corp-legacy-vol")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc1, &["networks", "edge", "name"]),
+            Some("edge-proxy")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc2, &["networks", "edge", "name"]),
+            Some("edge-proxy")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc1, &["networks", "implicit_ext_net", "external"]),
+            Some("true")
+        );
+        assert!(
+            yaml_scalar_str(&doc1, &["networks", "implicit_ext_net", "name"]).is_none(),
+            "implicit external network must not gain an injected name"
+        );
+
+        // Advisory warnings surfaced in return payload, manifest, and DEPLOY.md
+        let adv1 = exp1["advisory_warnings"].as_array().unwrap();
+        assert_eq!(adv1.len(), 4, "adv1={adv1:?}");
+        assert!(exp2["advisory_warnings"].as_array().unwrap().len() == 4);
+        let deploy_md1 = fs::read_to_string(dir1.join("releases/v1.0.0/DEPLOY.md")).unwrap();
+        assert!(deploy_md1.contains("external: true"), "deploy_md1={deploy_md1}");
+        assert!(deploy_md1.contains("corp-shared-vol"), "deploy_md1={deploy_md1}");
+        assert!(deploy_md1.contains("corp-legacy-vol"), "deploy_md1={deploy_md1}");
+        assert!(deploy_md1.contains("edge-proxy"), "deploy_md1={deploy_md1}");
+        assert!(deploy_md1.contains("implicit_ext_net"), "deploy_md1={deploy_md1}");
+
+        let _ = fs::remove_dir_all(dir1);
+        let _ = fs::remove_dir_all(dir2);
+    }
+
+    #[test]
+    fn r06_compose_secrets_file_forms_offline_supply_closure_without_bundling_real_secrets() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        // 1. Positive offline supply closure (root compose + multiple secrets + external/env secrets)
+        let dir = temp_dir("r06-secrets-ok");
+        fs::create_dir_all(dir.join("creds")).unwrap();
+        fs::write(dir.join("sample.txt"), "SENSITIVE_SAMPLE_PAYLOAD_DO_NOT_BUNDLE\n").unwrap();
+        fs::write(dir.join("creds/db.txt"), "SENSITIVE_DB_PAYLOAD_DO_NOT_BUNDLE\n").unwrap();
+        fs::write(dir.join("index.html"), "<h1>App</h1>").unwrap();
+        fs::write(
+            dir.join("docker-compose.yml"),
+            concat!(
+                "services:\n",
+                "  web:\n",
+                "    image: nginx:1.27-alpine\n",
+                "    secrets:\n",
+                "      - sample\n",
+                "      - db_password\n",
+                "secrets:\n",
+                "  sample:\n",
+                "    file: ./sample.txt\n",
+                "  db_password:\n",
+                "    file: ./creds/db.txt\n",
+                "  ext_secret:\n",
+                "    external: true\n",
+                "  env_secret:\n",
+                "    environment: RUNTIME_ENV_SECRET\n",
+            ),
+        )
+        .unwrap();
+
+        let exp = export_release_archive(&dir, &sample_project(), "1.0.0").unwrap();
+        assert_eq!(exp["exported"], true);
+
+        let rel = dir.join("releases/v1.0.0");
+        // Real secret source files MUST NOT be copied into app/
+        assert!(!rel.join("app/sample.txt").exists(), "sample.txt leaked into app/");
+        assert!(!rel.join("app/creds/db.txt").exists(), "creds/db.txt leaked into app/");
+        assert!(rel.join("app/index.html").is_file(), "regular app files must remain");
+
+        // Rewritten compose points to ../secrets/<safe_name>
+        let prod_raw = fs::read_to_string(rel.join("deploy/docker-compose.prod.yml")).unwrap();
+        let prod_doc = parse_compose_yaml(&prod_raw).unwrap();
+        assert_eq!(
+            yaml_scalar_str(&prod_doc, &["secrets", "sample", "file"]),
+            Some("../secrets/sample")
+        );
+        assert_eq!(
+            yaml_scalar_str(&prod_doc, &["secrets", "db_password", "file"]),
+            Some("../secrets/db_password")
+        );
+        assert_eq!(
+            yaml_scalar_str(&prod_doc, &["secrets", "ext_secret", "external"]),
+            Some("true")
+        );
+        assert_eq!(
+            yaml_scalar_str(&prod_doc, &["secrets", "env_secret", "environment"]),
+            Some("RUNTIME_ENV_SECRET")
+        );
+
+        // Placeholders generated in secrets/<safe_name>.example; real secrets/<safe_name> NOT created
+        assert!(rel.join("secrets/sample.example").is_file());
+        assert!(rel.join("secrets/db_password.example").is_file());
+        assert!(!rel.join("secrets/sample").exists());
+        assert!(!rel.join("secrets/db_password").exists());
+        let sample_example = fs::read_to_string(rel.join("secrets/sample.example")).unwrap();
+        assert!(sample_example.contains("REPLACE_WITH_REAL_SECRET_VALUE"));
+        assert!(!sample_example.contains("SENSITIVE_SAMPLE_PAYLOAD_DO_NOT_BUNDLE"));
+
+        // Verify tar.gz archive contains placeholders and NEVER contains real secret payloads
+        let archive_path = PathBuf::from(exp["archive_path"].as_str().unwrap());
+        let mut archive = tar::Archive::new(GzDecoder::new(File::open(&archive_path).unwrap()));
+        let mut tar_entries = BTreeMap::new();
+        for entry in archive.entries().unwrap() {
+            let mut e = entry.unwrap();
+            let path = e.path().unwrap().to_string_lossy().to_string();
+            let mut body = String::new();
+            let _ = e.read_to_string(&mut body);
+            assert!(
+                !body.contains("SENSITIVE_SAMPLE_PAYLOAD_DO_NOT_BUNDLE")
+                    && !body.contains("SENSITIVE_DB_PAYLOAD_DO_NOT_BUNDLE"),
+                "real secret payload leaked into tar entry `{path}`!"
+            );
+            tar_entries.insert(path, body);
+        }
+        assert!(tar_entries.contains_key("secrets/sample.example"));
+        assert!(tar_entries.contains_key("secrets/db_password.example"));
+        assert!(!tar_entries.contains_key("secrets/sample"));
+        assert!(!tar_entries.contains_key("app/sample.txt"));
+        assert!(!tar_entries.contains_key("app/creds/db.txt"));
+
+        // Verify DEPLOY.md & init-env.sh include bootstrap instructions
+        let deploy_md = fs::read_to_string(rel.join("DEPLOY.md")).unwrap();
+        assert!(deploy_md.contains("secrets/sample.example"), "deploy_md={deploy_md}");
+        assert!(deploy_md.contains("secrets/sample"), "deploy_md={deploy_md}");
+        assert!(deploy_md.contains("secrets/db_password.example"), "deploy_md={deploy_md}");
+        assert!(deploy_md.contains("chmod 600"), "deploy_md={deploy_md}");
+
+        let init_sh = fs::read_to_string(rel.join("deploy/init-env.sh")).unwrap();
+        assert!(init_sh.contains("sample db_password"), "init_sh={init_sh}");
+
+        // Execute init-env.sh on Unix to verify pending -> placeholder-rejected -> populated ready lifecycle
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let out1 = std::process::Command::new("sh")
+                .arg(rel.join("deploy/init-env.sh"))
+                .current_dir(&rel)
+                .output()
+                .unwrap();
+            assert!(out1.status.success(), "stderr={}", String::from_utf8_lossy(&out1.stderr));
+            let stdout1 = String::from_utf8_lossy(&out1.stdout);
+            assert!(stdout1.contains("secrets/sample"), "stdout1={stdout1}");
+            assert!(stdout1.contains("secrets/db_password"), "stdout1={stdout1}");
+            assert!(stdout1.contains("[action]"), "stdout1={stdout1}");
+
+            // Populating with placeholder text still flags pending
+            fs::copy(rel.join("secrets/sample.example"), rel.join("secrets/sample")).unwrap();
+            fs::write(rel.join("secrets/db_password"), "prod-db-secret-value\n").unwrap();
+            let out2 = std::process::Command::new("sh")
+                .arg(rel.join("deploy/init-env.sh"))
+                .current_dir(&rel)
+                .output()
+                .unwrap();
+            assert!(out2.status.success());
+            let stdout2 = String::from_utf8_lossy(&out2.stdout);
+            assert!(stdout2.contains("secrets/sample"), "placeholder should stay pending: {stdout2}");
+            assert!(stdout2.contains("[ok] Compose 密钥文件已就绪并收紧权限为 600: secrets/db_password"), "stdout2={stdout2}");
+
+            // Replacing placeholder with real value makes init-env.sh report ready & chmod 600
+            fs::write(rel.join("secrets/sample"), "real-sample-secret\n").unwrap();
+            let out3 = std::process::Command::new("sh")
+                .arg(rel.join("deploy/init-env.sh"))
+                .current_dir(&rel)
+                .output()
+                .unwrap();
+            assert!(out3.status.success());
+            let stdout3 = String::from_utf8_lossy(&out3.stdout);
+            assert!(stdout3.contains("[ready]"), "stdout3={stdout3}");
+            assert_eq!(
+                fs::metadata(rel.join("secrets/sample")).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(rel.join("secrets/db_password")).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+
+        // 2. Deploy-dir compose referencing ../creds/api.secret inside project root
+        let dep_dir = temp_dir("r06-deploy-compose");
+        fs::create_dir_all(dep_dir.join("deploy")).unwrap();
+        fs::create_dir_all(dep_dir.join("creds")).unwrap();
+        fs::write(dep_dir.join("creds/api.secret"), "DEPLOY_DIR_SECRET_DATA\n").unwrap();
+        fs::write(
+            dep_dir.join("deploy/docker-compose.yml"),
+            "services:\n  api:\n    image: alpine:3.20\n    secrets:\n      - api_secret\nsecrets:\n  api_secret:\n    file: ../creds/api.secret\n",
+        )
+        .unwrap();
+        prepare_release_bundle(&dep_dir, &sample_project(), "1.0.0").unwrap();
+        assert!(!dep_dir.join("releases/v1.0.0/app/creds/api.secret").exists());
+        assert!(dep_dir.join("releases/v1.0.0/secrets/api_secret.example").is_file());
+        let dep_prod =
+            fs::read_to_string(dep_dir.join("releases/v1.0.0/deploy/docker-compose.prod.yml"))
+                .unwrap();
+        let dep_doc = parse_compose_yaml(&dep_prod).unwrap();
+        assert_eq!(
+            yaml_scalar_str(&dep_doc, &["secrets", "api_secret", "file"]),
+            Some("../secrets/api_secret")
+        );
+        let _ = fs::remove_dir_all(dep_dir);
+
+        // 3. Negative fail-closed checks: traversal, absolute path, missing file, unresolvable var, symlinks
+        let bad_cases: &[(&str, &str)] = &[
+            ("traversal", "services:\n  a:\n    image: alpine:3.20\nsecrets:\n  s:\n    file: ../outside.txt\n"),
+            ("mid-traversal", "services:\n  a:\n    image: alpine:3.20\nsecrets:\n  s:\n    file: ./sub/../sample.txt\n"),
+            ("absolute", "services:\n  a:\n    image: alpine:3.20\nsecrets:\n  s:\n    file: /etc/passwd\n"),
+            ("missing", "services:\n  a:\n    image: alpine:3.20\nsecrets:\n  s:\n    file: ./missing.txt\n"),
+            ("env-var", "services:\n  a:\n    image: alpine:3.20\nsecrets:\n  s:\n    file: ${SECRET_PATH}\n"),
+            ("empty", "services:\n  a:\n    image: alpine:3.20\nsecrets:\n  s:\n    file: \"\"\n"),
+            ("ext-and-file", "services:\n  a:\n    image: alpine:3.20\nsecrets:\n  s:\n    external: true\n    file: ./sample.txt\n"),
+        ];
+        for (label, compose_yaml) in bad_cases {
+            let bdir = temp_dir(&format!("r06-bad-{label}"));
+            fs::create_dir_all(bdir.join("sub")).unwrap();
+            fs::write(bdir.join("sample.txt"), "placeholder").unwrap();
+            fs::write(bdir.join("docker-compose.yml"), compose_yaml).unwrap();
+            assert!(
+                prepare_release_bundle(&bdir, &sample_project(), "1.0.0").is_err(),
+                "expected fail-closed rejection for secrets.file case `{label}`"
+            );
+            assert!(
+                !bdir.join("releases/v1.0.0").exists(),
+                "failed secrets.file case `{label}` must leave no partial release dir"
+            );
+            let _ = fs::remove_dir_all(bdir);
+        }
+
+        // 4. Reject symlinked secret file and symlinked intermediate dir
+        #[cfg(unix)]
+        {
+            let outside = temp_dir("r06-sym-outside");
+            fs::write(outside.join("secret.txt"), "outside-secret").unwrap();
+
+            let sdir1 = temp_dir("r06-sym-file");
+            std::os::unix::fs::symlink(outside.join("secret.txt"), sdir1.join("linked.txt"))
+                .unwrap();
+            fs::write(
+                sdir1.join("docker-compose.yml"),
+                "services:\n  a:\n    image: alpine:3.20\nsecrets:\n  s:\n    file: ./linked.txt\n",
+            )
+            .unwrap();
+            assert!(
+                prepare_release_bundle(&sdir1, &sample_project(), "1.0.0").is_err(),
+                "symlink secret file must be rejected"
+            );
+            let _ = fs::remove_dir_all(sdir1);
+
+            let sdir2 = temp_dir("r06-sym-dir");
+            std::os::unix::fs::symlink(&outside, sdir2.join("symdir")).unwrap();
+            fs::write(
+                sdir2.join("docker-compose.yml"),
+                "services:\n  a:\n    image: alpine:3.20\nsecrets:\n  s:\n    file: ./symdir/secret.txt\n",
+            )
+            .unwrap();
+            assert!(
+                prepare_release_bundle(&sdir2, &sample_project(), "1.0.0").is_err(),
+                "symlink intermediate dir in secrets.file must be rejected"
+            );
+            let _ = fs::remove_dir_all(sdir2);
+            let _ = fs::remove_dir_all(outside);
+        }
+    }
+
+    #[test]
+    fn script_profile_deploy_md_cron_uses_detected_primary_compose_service_name() {
+        // 1. Custom Compose with custom primary service name (`nightly-etl`)
+        let custom_dir = temp_dir("script-cron-custom");
+        fs::write(custom_dir.join("schedule.example"), "30 3 * * *\n").unwrap();
+        fs::write(
+            custom_dir.join("docker-compose.yml"),
+            concat!(
+                "services:\n",
+                "  redis:\n",
+                "    image: redis:7-alpine\n",
+                "  nightly-etl:\n",
+                "    build: .\n",
+            ),
+        )
+        .unwrap();
+        let mut proj = sample_project();
+        proj.profile = ProjectProfile::Script;
+        proj.slug = "etl-suite".into();
+        proj.project_id = "proj_0192cron1234".into();
+
+        prepare_release_bundle(&custom_dir, &proj, "1.0.0").unwrap();
+        let deploy_md =
+            fs::read_to_string(custom_dir.join("releases/v1.0.0/DEPLOY.md")).unwrap();
+        assert!(
+            deploy_md.contains("run --rm nightly-etl --self-check"),
+            "DEPLOY.md cron must use custom primary Compose service name:\n{deploy_md}"
+        );
+        assert!(
+            !deploy_md.contains("run --rm app --self-check"),
+            "DEPLOY.md cron must not hardcode `app`:\n{deploy_md}"
+        );
+        let _ = fs::remove_dir_all(custom_dir);
+
+        // 2. Default generated Python script bundle (no custom Compose) -> uses generated `{deploy_slug}` service
+        let py_dir = temp_dir("script-cron-default");
+        fs::write(py_dir.join("main.py"), "print('ok')\n").unwrap();
+        prepare_release_bundle(&py_dir, &proj, "1.0.0").unwrap();
+        let py_md = fs::read_to_string(py_dir.join("releases/v1.0.0/DEPLOY.md")).unwrap();
+        let expected_ns = effective_deploy_slug(&proj);
+        assert!(
+            py_md.contains(&format!("run --rm {expected_ns} --self-check")),
+            "DEPLOY.md cron must match generated compose service `{expected_ns}`:\n{py_md}"
+        );
+        assert!(
+            !py_md.contains("run --rm app --self-check"),
+            "DEPLOY.md cron must not hardcode `app`:\n{py_md}"
+        );
+        let _ = fs::remove_dir_all(py_dir);
     }
 }

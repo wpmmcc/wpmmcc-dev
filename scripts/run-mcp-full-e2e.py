@@ -49,7 +49,27 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parent.parent
-PROFILE_NAME = "mcp-full-e2e"
+DEFAULT_PROFILE_PREFIX = "mcp-full-e2e"
+
+
+def build_isolated_env(isolated_home: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    home_str = str(isolated_home)
+    env["HOME"] = home_str
+    env["USERPROFILE"] = home_str
+    env["XDG_CONFIG_HOME"] = str(isolated_home / ".config")
+    env["XDG_DATA_HOME"] = str(isolated_home / ".local" / "share")
+    env["XDG_CACHE_HOME"] = str(isolated_home / ".cache")
+    env["WPMMCC_SECRET_BACKEND"] = "file"
+    existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
+    no_proxy_parts = [p.strip() for p in existing_no_proxy.split(",") if p.strip()]
+    for host in ("127.0.0.1", "localhost"):
+        if host not in no_proxy_parts:
+            no_proxy_parts.append(host)
+    no_proxy_val = ",".join(no_proxy_parts)
+    env["NO_PROXY"] = no_proxy_val
+    env["no_proxy"] = no_proxy_val
+    return env
 
 EXPECTED_MCP_TOOLS = {
     "get_project_brief",
@@ -110,21 +130,27 @@ def http_request(
 
 
 class OwnerCliDaemon:
-    """Spawns `wpmmcc-dev __owner --profile mcp-full-e2e` when `wpmmcc-desktop` is absent."""
+    """Spawns `wpmmcc-dev __owner --profile <ephemeral>` when `wpmmcc-desktop` is absent."""
 
-    def __init__(self, cli_bin: Path, profile_dir: Path) -> None:
+    def __init__(
+        self,
+        cli_bin: Path,
+        profile_dir: Path,
+        profile_name: str,
+        isolated_home: Path,
+    ) -> None:
         self.cli_bin = cli_bin
         self.profile_dir = profile_dir
+        self.profile_name = profile_name
+        self.isolated_home = isolated_home
         self.proc: subprocess.Popen[bytes] | None = None
         self.listen_addr = ""
         self.token = ""
 
     def start(self) -> None:
-        env = os.environ.copy()
-        env["HOME"] = str(self.profile_dir.parent)
-        env["WPMMCC_SECRET_BACKEND"] = "file"
+        env = build_isolated_env(self.isolated_home)
         self.proc = subprocess.Popen(
-            [str(self.cli_bin), "__owner", "--profile", PROFILE_NAME],
+            [str(self.cli_bin), "__owner", "--profile", self.profile_name],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -191,25 +217,32 @@ class OwnerCliDaemon:
 
 
 class DesktopUiBridgeDaemon:
-    """Drives real `wpmmcc-desktop --profile mcp-full-e2e --ui-bridge 127.0.0.1:0`."""
+    """Drives real `wpmmcc-desktop --profile <ephemeral> --ui-bridge 127.0.0.1:0`."""
 
-    def __init__(self, desktop_bin: Path, profile_dir: Path) -> None:
+    def __init__(
+        self,
+        desktop_bin: Path,
+        profile_dir: Path,
+        profile_name: str,
+        isolated_home: Path,
+    ) -> None:
         self.desktop_bin = desktop_bin
         self.profile_dir = profile_dir
+        self.profile_name = profile_name
+        self.isolated_home = isolated_home
         self.proc: subprocess.Popen[bytes] | None = None
         self.base_url = ""
         self.ui_token = secrets.token_hex(24)
 
     def start(self) -> None:
-        env = os.environ.copy()
-        env["WPMMCC_SECRET_BACKEND"] = "file"
+        env = build_isolated_env(self.isolated_home)
         env["WPMMCC_UI_BRIDGE_TOKEN"] = self.ui_token
 
         self.proc = subprocess.Popen(
             [
                 str(self.desktop_bin),
                 "--profile",
-                PROFILE_NAME,
+                self.profile_name,
                 "--ui-bridge",
                 "127.0.0.1:0",
             ],
@@ -308,18 +341,25 @@ class DesktopUiBridgeDaemon:
 class McpStdioClient:
     """Newline-delimited JSON-RPC 2.0 MCP client over stdio for `wpmmcc-dev-mcp`."""
 
-    def __init__(self, mcp_bin: Path, project_dir: Path) -> None:
+    def __init__(
+        self,
+        mcp_bin: Path,
+        project_dir: Path,
+        profile_name: str,
+        isolated_home: Path,
+    ) -> None:
         self.mcp_bin = mcp_bin
         self.project_dir = project_dir
+        self.profile_name = profile_name
+        self.isolated_home = isolated_home
         self.proc: subprocess.Popen[bytes] | None = None
         self._next_id = 1
         self._rx_buf = bytearray()
 
     def start(self) -> None:
-        env = os.environ.copy()
-        env["WPMMCC_SECRET_BACKEND"] = "file"
+        env = build_isolated_env(self.isolated_home)
         self.proc = subprocess.Popen(
-            [str(self.mcp_bin), "--profile", PROFILE_NAME],
+            [str(self.mcp_bin), "--profile", self.profile_name],
             cwd=str(self.project_dir),
             env=env,
             stdin=subprocess.PIPE,
@@ -438,15 +478,33 @@ class McpStdioClient:
 
 
 class McpFullE2eRunner:
-    def __init__(self, target_dir: Path, keep_temp: bool = False) -> None:
+    def __init__(
+        self,
+        target_dir: Path,
+        keep_temp: bool = False,
+        profile_name: str | None = None,
+        home_dir: Path | None = None,
+    ) -> None:
         target_dir = target_dir.resolve()
         self.target_dir = target_dir
         self.keep_temp = keep_temp
         self.cli_bin = target_dir / "wpmmcc-dev"
         self.mcp_bin = target_dir / "wpmmcc-dev-mcp"
         self.desktop_bin = target_dir / "wpmmcc-desktop"
-        self.profile_dir = Path.home() / f".wpmmcc-dev-{PROFILE_NAME}"
-        self.tmp_root = Path(tempfile.mkdtemp(prefix="wpmmcc-mcp-full-e2e-"))
+        self.tmp_root = Path(tempfile.mkdtemp(prefix="wpmmcc-mcp-full-e2e-")).resolve()
+        self.profile_name = (
+            profile_name.strip()
+            if profile_name and profile_name.strip()
+            else f"{DEFAULT_PROFILE_PREFIX}-{os.getpid()}-{secrets.token_hex(4)}"
+        )
+        if home_dir is not None:
+            self.isolated_home = home_dir.expanduser().resolve()
+            self._owns_home = False
+        else:
+            self.isolated_home = (self.tmp_root / "home").resolve()
+            self._owns_home = True
+        self.isolated_home.mkdir(parents=True, exist_ok=True)
+        self.profile_dir = self.isolated_home / f".wpmmcc-dev-{self.profile_name}"
         self.project_dir = self.tmp_root / "workspace-demo"
         self.desktop_daemon: DesktopUiBridgeDaemon | None = None
         self.owner_daemon: OwnerCliDaemon | None = None
@@ -468,11 +526,10 @@ class McpFullE2eRunner:
         use_pty: bool = False,
         allow_raw_error: bool = False,
     ) -> tuple[int, dict[str, Any] | None, str]:
-        env = os.environ.copy()
-        env["WPMMCC_SECRET_BACKEND"] = "file"
+        env = build_isolated_env(self.isolated_home)
 
         def _invoke(ui_ticket: str | None = None) -> tuple[int, dict[str, Any] | None, str]:
-            cmd = [str(self.cli_bin), "--json", "--profile", PROFILE_NAME]
+            cmd = [str(self.cli_bin), "--json", "--profile", self.profile_name]
             if project_dir is not None:
                 cmd.extend(["--project-dir", str(project_dir)])
             if ui_ticket:
@@ -570,21 +627,34 @@ class McpFullE2eRunner:
         for required_bin in (self.cli_bin, self.mcp_bin):
             self.assert_true(required_bin.is_file(), f"Required binary missing: {required_bin}")
 
-        # Start from a clean profile directory so daemon.json and SQLite index have zero residue.
-        if self.profile_dir.exists():
-            shutil.rmtree(self.profile_dir, ignore_errors=True)
+        log(
+            f"[INFO] Isolated E2E HOME={self.isolated_home} profile={self.profile_name} "
+            "(user HOME and fixed profiles are never deleted)"
+        )
 
         # 1. Start live daemon notifier listener
         if self.desktop_bin.is_file():
             log(f"[INFO] Starting live desktop daemon UI bridge: {self.desktop_bin}")
-            self.desktop_daemon = DesktopUiBridgeDaemon(self.desktop_bin, self.profile_dir)
+            self.desktop_daemon = DesktopUiBridgeDaemon(
+                self.desktop_bin,
+                self.profile_dir,
+                self.profile_name,
+                self.isolated_home,
+            )
             self.desktop_daemon.start()
             self.pass_check("Live desktop daemon notifier started (`wpmmcc-desktop --ui-bridge`)")
         else:
-            log("[INFO] wpmmcc-desktop binary not found; starting `wpmmcc-dev __owner --profile mcp-full-e2e`")
-            self.owner_daemon = OwnerCliDaemon(self.cli_bin, self.profile_dir)
+            log(
+                f"[INFO] wpmmcc-desktop binary not found; starting `wpmmcc-dev __owner --profile {self.profile_name}`"
+            )
+            self.owner_daemon = OwnerCliDaemon(
+                self.cli_bin,
+                self.profile_dir,
+                self.profile_name,
+                self.isolated_home,
+            )
             self.owner_daemon.start()
-            self.pass_check("Single runtime owner started (`wpmmcc-dev __owner --profile mcp-full-e2e`)")
+            self.pass_check(f"Single runtime owner started (`wpmmcc-dev __owner --profile {self.profile_name}`)")
 
         # 2. Initialize project from official-web-vite-api (L3 PTY CLI)
         rc, env, _ = self.run_cli(
@@ -607,7 +677,12 @@ class McpFullE2eRunner:
         self.pass_check(f"Initialized official-web-vite-api project `{project_id}` (web port {web_port})")
 
         # 3. Spawn real wpmmcc-dev-mcp over stdio locked to project_dir
-        self.mcp = McpStdioClient(self.mcp_bin, self.project_dir)
+        self.mcp = McpStdioClient(
+            self.mcp_bin,
+            self.project_dir,
+            self.profile_name,
+            self.isolated_home,
+        )
         self.mcp.start()
         init_res = self.mcp.initialize()
         self.assert_true("capabilities" in init_res, f"MCP initialize response invalid: {init_res}")
@@ -804,6 +879,7 @@ class McpFullE2eRunner:
         )
 
         # Initialize git repo for worktree lifecycle
+        git_env = build_isolated_env(self.isolated_home)
         for git_cmd in (
             ["git", "init"],
             ["git", "config", "user.email", "e2e@wpmmcc.local"],
@@ -811,7 +887,7 @@ class McpFullE2eRunner:
             ["git", "add", "-A"],
             ["git", "commit", "-m", "Initial E2E commit"],
         ):
-            subprocess.run(git_cmd, cwd=str(self.project_dir), check=True, capture_output=True)
+            subprocess.run(git_cmd, cwd=str(self.project_dir), env=git_env, check=True, capture_output=True)
 
         rc, wt_create_env, _ = self.run_cli(
             ["worktree", "create", "--card-id", "TASK-1"],
@@ -1088,7 +1164,12 @@ class McpFullE2eRunner:
         )
 
         # Spawn a second independent MCP session to verify true cross-session claim lock (N-01)
-        mcp_beta = McpStdioClient(self.mcp_bin, self.project_dir)
+        mcp_beta = McpStdioClient(
+            self.mcp_bin,
+            self.project_dir,
+            self.profile_name,
+            self.isolated_home,
+        )
         mcp_beta.start()
         try:
             mcp_beta.initialize()
@@ -1431,12 +1512,27 @@ class McpFullE2eRunner:
         if self.owner_daemon is not None:
             self.owner_daemon.stop()
             self.owner_daemon = None
-        if self.profile_dir.exists():
-            shutil.rmtree(self.profile_dir, ignore_errors=True)
+        # Gracefully stop any owner process left inside our isolated profile before cleanup.
+        daemon_file = self.profile_dir / "daemon.json"
+        if daemon_file.is_file():
+            try:
+                info = json.loads(daemon_file.read_text(encoding="utf-8"))
+                addr = str(info.get("listen_addr", "")).strip()
+                tok = str(info.get("token", "")).strip()
+                if addr and tok:
+                    http_request(
+                        f"http://{addr}/v1/owner/shutdown",
+                        method="POST",
+                        headers={"Authorization": f"Bearer {tok}"},
+                        timeout=2.0,
+                    )
+            except Exception:
+                pass
+        # Never delete any user profile directory outside this run's ephemeral tmp_root.
         if not self.keep_temp and self.tmp_root.exists():
             shutil.rmtree(self.tmp_root, ignore_errors=True)
         elif self.keep_temp:
-            log(f"[INFO] Preserved temp workspace: {self.tmp_root}")
+            log(f"[INFO] Preserved temp workspace: {self.tmp_root} (HOME={self.isolated_home})")
 
 
 def main() -> int:
@@ -1450,13 +1546,30 @@ def main() -> int:
         help="Directory containing compiled wpmmcc-dev, wpmmcc-dev-mcp, and wpmmcc-desktop binaries.",
     )
     parser.add_argument(
+        "--profile",
+        type=str,
+        default=None,
+        help="Optional explicit profile name (defaults to a unique ephemeral profile per run).",
+    )
+    parser.add_argument(
+        "--home-dir",
+        type=Path,
+        default=None,
+        help="Optional explicit isolated HOME directory (defaults to a fresh temp directory).",
+    )
+    parser.add_argument(
         "--keep-temp",
         action="store_true",
         help="Preserve temporary workspace directory after run for debugging.",
     )
     args = parser.parse_args()
 
-    runner = McpFullE2eRunner(target_dir=args.target_dir, keep_temp=args.keep_temp)
+    runner = McpFullE2eRunner(
+        target_dir=args.target_dir,
+        keep_temp=args.keep_temp,
+        profile_name=args.profile,
+        home_dir=args.home_dir,
+    )
     try:
         runner.run()
         log(f"\n[OK] MCP Full E2E passed all {runner.checks} checks cleanly!")

@@ -35,8 +35,8 @@ use wpmmcc_protocol::{
     AdvisoryWarning, AgentRunRecord, AgentRunStatus, BusEvent, CommandDescriptorDto,
     CommandEnvelope, CommandError, CommandRequest, CommandSurface, ErrorCode, EventsPollResponse,
     ExecutionRecord, HardwareReport, IdempotencyMode, OperationRecord, OperationState,
-    PreviewProxyInfo, PreviewTelemetryEvent, ProfileRuntimeInfo, ProtocolHandshake, ResponseMeta,
-    RunTargetDef, WpmmccProject,
+    PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent, ProfileRuntimeInfo,
+    ProtocolHandshake, ResponseMeta, RunTargetDef, WpmmccProject,
 };
 
 fn generate_ui_secret() -> String {
@@ -52,7 +52,16 @@ fn owner_unavailable_err(msg: &str) -> CommandError {
     }
 }
 
-/// Shared connection & lifecycle manager for the per-profile `OwnerServer` (`A-01`).
+fn is_owner_unavailable_or_transport_err(err: &CommandError) -> bool {
+    err.code == ErrorCode::OwnerUnavailable
+}
+
+fn is_l0_pure_read_request(request: &CommandRequest) -> bool {
+    request.permission_level() == PermissionLevel::L0Read
+        && request.descriptor().idempotency_mode == IdempotencyMode::PureRead
+}
+
+/// Shared connection & lifecycle manager for the per-profile `OwnerServer` (`A-01` / `R-12`).
 #[derive(Clone)]
 pub struct OwnerManager {
     pub profile_cfg: ProfileConfig,
@@ -60,17 +69,22 @@ pub struct OwnerManager {
     pub client: Arc<tokio::sync::RwLock<Option<OwnerClient>>>,
     pub startup_error: Arc<StdMutex<Option<CommandError>>>,
     pub current_epoch: Arc<StdMutex<Option<String>>>,
+    pub current_instance_id: Arc<StdMutex<Option<String>>>,
+    pub resync_events: tokio::sync::broadcast::Sender<BusEvent>,
     pub cli_bin_override: Option<PathBuf>,
 }
 
 impl OwnerManager {
     pub fn new(profile_cfg: ProfileConfig, ui_secret: String) -> Self {
+        let (resync_events, _) = tokio::sync::broadcast::channel(64);
         Self {
             profile_cfg,
             ui_secret,
             client: Arc::new(tokio::sync::RwLock::new(None)),
             startup_error: Arc::new(StdMutex::new(None)),
             current_epoch: Arc::new(StdMutex::new(None)),
+            current_instance_id: Arc::new(StdMutex::new(None)),
+            resync_events,
             cli_bin_override: None,
         }
     }
@@ -82,20 +96,73 @@ impl OwnerManager {
         client: OwnerClient,
     ) -> Self {
         let epoch = client.daemon_info().epoch.clone();
+        let instance_id = client.daemon_info().instance_id.clone();
+        let (resync_events, _) = tokio::sync::broadcast::channel(64);
         Self {
             profile_cfg,
             ui_secret,
             client: Arc::new(tokio::sync::RwLock::new(Some(client))),
             startup_error: Arc::new(StdMutex::new(None)),
             current_epoch: Arc::new(StdMutex::new(Some(epoch))),
+            current_instance_id: Arc::new(StdMutex::new(Some(instance_id))),
+            resync_events,
             cli_bin_override: None,
         }
     }
 
-    fn set_epoch(&self, epoch: &str) {
-        if let Ok(mut guard) = self.current_epoch.lock() {
-            *guard = Some(epoch.to_string());
+    pub fn subscribe_resync_events(&self) -> tokio::sync::broadcast::Receiver<BusEvent> {
+        self.resync_events.subscribe()
+    }
+
+    fn record_owner_identity(&self, instance_id: Option<&str>, epoch: &str) -> bool {
+        let prev_epoch = self
+            .current_epoch
+            .lock()
+            .ok()
+            .and_then(|mut g| g.replace(epoch.to_string()));
+        let prev_instance = if let Some(inst) = instance_id {
+            self.current_instance_id
+                .lock()
+                .ok()
+                .and_then(|mut g| g.replace(inst.to_string()))
+        } else {
+            self.current_instance_id
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+        };
+
+        let epoch_changed = prev_epoch.as_deref().is_some_and(|p| p != epoch);
+        let instance_changed = match (prev_instance.as_deref(), instance_id) {
+            (Some(prev), Some(curr)) => prev != curr,
+            _ => false,
+        };
+        let changed = epoch_changed || instance_changed;
+        if changed {
+            let evt = BusEvent {
+                event_id: format!("ev_{}", Uuid::new_v4().simple()),
+                epoch: epoch.to_string(),
+                seq: 0,
+                event: "bus.resync_required".to_string(),
+                project_id: None,
+                env_id: None,
+                execution_id: None,
+                detail: serde_json::json!({
+                    "reason": "owner_instance_or_epoch_changed",
+                    "previous_instance_id": prev_instance,
+                    "instance_id": instance_id,
+                    "previous_epoch": prev_epoch,
+                    "epoch": epoch,
+                }),
+                resync_required: true,
+            };
+            let _ = self.resync_events.send(evt);
         }
+        changed
+    }
+
+    fn set_epoch(&self, epoch: &str) {
+        let _ = self.record_owner_identity(None, epoch);
     }
 
     pub fn current_epoch(&self) -> String {
@@ -104,6 +171,25 @@ impl OwnerManager {
             .ok()
             .and_then(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    pub fn current_instance_id(&self) -> String {
+        self.current_instance_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Invalidate the cached `OwnerClient` if it still matches `stale` (CAS-safe against concurrent reconnects).
+    pub async fn invalidate_cached_client(&self, stale: &OwnerClient) {
+        let mut guard = self.client.write().await;
+        if guard.as_ref().is_some_and(|c| {
+            c.daemon_info().instance_id == stale.daemon_info().instance_id
+                && c.daemon_info().listen_addr == stale.daemon_info().listen_addr
+        }) {
+            *guard = None;
+        }
     }
 
     pub async fn connect_initial(&self) -> Result<OwnerClient, CommandError> {
@@ -115,7 +201,8 @@ impl OwnerManager {
         .await
         {
             Ok(c) => {
-                self.set_epoch(&c.daemon_info().epoch);
+                let info = c.daemon_info().clone();
+                let _ = self.record_owner_identity(Some(&info.instance_id), &info.epoch);
                 if let Ok(mut err_guard) = self.startup_error.lock() {
                     *err_guard = None;
                 }
@@ -140,6 +227,12 @@ impl OwnerManager {
             }
         }
         self.connect_initial().await
+    }
+
+    /// Invalidate `stale` and reconnect via `OwnerClient::connect_or_spawn` (`R-12`).
+    async fn reconnect_after_failure(&self, stale: &OwnerClient) -> Result<OwnerClient, CommandError> {
+        self.invalidate_cached_client(stale).await;
+        self.get_client().await
     }
 
     async fn try_idle_handoff_if_unauthorized(&self, prev: &OwnerClient) -> Option<OwnerClient> {
@@ -178,7 +271,8 @@ impl OwnerManager {
         .await
         {
             Ok(fresh) => {
-                self.set_epoch(&fresh.daemon_info().epoch);
+                let info = fresh.daemon_info().clone();
+                let _ = self.record_owner_identity(Some(&info.instance_id), &info.epoch);
                 let mut guard = self.client.write().await;
                 *guard = Some(fresh.clone());
                 Some(fresh)
@@ -189,9 +283,40 @@ impl OwnerManager {
 
     pub async fn handshake(&self) -> Result<ProtocolHandshake, CommandError> {
         let client = self.get_client().await?;
-        let hs = client.handshake().await?;
-        self.set_epoch(&hs.epoch);
-        Ok(hs)
+        match client.handshake().await {
+            Ok(hs) => {
+                let _ = self.record_owner_identity(Some(&hs.owner_instance_id), &hs.epoch);
+                Ok(hs)
+            }
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                let hs = fresh.handshake().await?;
+                let _ = self.record_owner_identity(Some(&hs.owner_instance_id), &hs.epoch);
+                Ok(hs)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn poll_events(
+        &self,
+        since_seq: Option<u64>,
+        epoch: Option<&str>,
+    ) -> Result<EventsPollResponse, CommandError> {
+        let client = self.get_client().await?;
+        match client.poll_events(since_seq, epoch).await {
+            Ok(poll) => {
+                self.set_epoch(&poll.epoch);
+                Ok(poll)
+            }
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                let poll = fresh.poll_events(since_seq, epoch).await?;
+                self.set_epoch(&poll.epoch);
+                Ok(poll)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn dispatch_human_ui(
@@ -199,27 +324,141 @@ impl OwnerManager {
         project_dir: Option<&Path>,
         request: CommandRequest,
     ) -> Result<CommandEnvelope<serde_json::Value>, CommandError> {
+        self.dispatch_human_ui_with_idempotency(project_dir, request, None)
+            .await
+    }
+
+    /// Dispatch a HumanUi command with `R-12` owner crash/replacement recovery:
+    /// - On `OwnerUnavailable` / transport error: invalidate cached `OwnerClient` and reconnect.
+    /// - `L0Read` + `PureRead` commands automatically retry ONCE on the freshly reconnected owner.
+    /// - Mutating `L1`/`L2`/`L3` commands NEVER blindly replay: if `idempotency_key` is supplied
+    ///   and already persisted as `Succeeded` in `control.sqlite`, reconciles safely via the
+    ///   deduplicated record; otherwise returns a structured `OwnerUnavailable` error after
+    ///   reconnecting so the UI can resync and let the user decide.
+    pub async fn dispatch_human_ui_with_idempotency(
+        &self,
+        project_dir: Option<&Path>,
+        request: CommandRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<CommandEnvelope<serde_json::Value>, CommandError> {
+        let clean_idem = idempotency_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let client = self.get_client().await?;
-        let env = client
-            .dispatch(&CallerContext::HumanUi, project_dir, request.clone())
-            .await?;
-        if !env.ok
-            && env
-                .error
-                .as_ref()
-                .is_some_and(|e| e.code == ErrorCode::AuthHumanApprovalRequired)
-            && let Some(fresh) = self.try_idle_handoff_if_unauthorized(&client).await
-        {
-            return fresh
-                .dispatch(&CallerContext::HumanUi, project_dir, request)
-                .await;
+        let first_attempt = client
+            .dispatch_with_idempotency(&CallerContext::HumanUi, project_dir, request.clone(), clean_idem)
+            .await;
+
+        let transport_err: Option<CommandError> = match first_attempt {
+            Ok(resp) => {
+                if !resp.envelope.ok
+                    && resp
+                        .envelope
+                        .error
+                        .as_ref()
+                        .is_some_and(is_owner_unavailable_or_transport_err)
+                {
+                    resp.envelope.error
+                } else {
+                    if !resp.envelope.ok
+                        && resp
+                            .envelope
+                            .error
+                            .as_ref()
+                            .is_some_and(|e| e.code == ErrorCode::AuthHumanApprovalRequired)
+                        && let Some(fresh) = self.try_idle_handoff_if_unauthorized(&client).await
+                    {
+                        let handoff_resp = fresh
+                            .dispatch_with_idempotency(
+                                &CallerContext::HumanUi,
+                                project_dir,
+                                request,
+                                clean_idem,
+                            )
+                            .await?;
+                        return Ok(handoff_resp.envelope);
+                    }
+                    return Ok(resp.envelope);
+                }
+            }
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => Some(err),
+            Err(err) => return Err(err),
+        };
+
+        let orig_err = transport_err.unwrap_or_else(|| owner_unavailable_err("runtime owner 不可用"));
+        let fresh = self.reconnect_after_failure(&client).await?;
+
+        if is_l0_pure_read_request(&request) {
+            let retry_resp = fresh
+                .dispatch_with_idempotency(
+                    &CallerContext::HumanUi,
+                    project_dir,
+                    request.clone(),
+                    clean_idem,
+                )
+                .await?;
+            if !retry_resp.envelope.ok
+                && retry_resp
+                    .envelope
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.code == ErrorCode::AuthHumanApprovalRequired)
+                && let Some(handed_off) = self.try_idle_handoff_if_unauthorized(&fresh).await
+            {
+                let h_resp = handed_off
+                    .dispatch_with_idempotency(
+                        &CallerContext::HumanUi,
+                        project_dir,
+                        request,
+                        clean_idem,
+                    )
+                    .await?;
+                return Ok(h_resp.envelope);
+            }
+            return Ok(retry_resp.envelope);
         }
-        Ok(env)
+
+        // Mutating L1/L2/L3 command: NEVER blindly replay!
+        // Reconcile ONLY if caller provided an explicit idempotency_key whose persisted operation
+        // already reached a terminal Succeeded state in `control.sqlite`.
+        if let Some(key) = clean_idem
+            && request.descriptor().idempotency_mode == IdempotencyMode::IdempotentWithKey
+            && let Ok(ops) = fresh.list_operations(None, false).await
+            && let Some(existing) = ops
+                .into_iter()
+                .find(|op| op.idempotency_key.as_deref() == Some(key) && op.command_id == request.command_id())
+            && existing.state == OperationState::Succeeded
+        {
+            let reconciled = fresh
+                .dispatch_with_idempotency(&CallerContext::HumanUi, project_dir, request, Some(key))
+                .await?;
+            return Ok(reconciled.envelope);
+        }
+
+        Err(CommandError {
+            code: ErrorCode::OwnerUnavailable,
+            message: format!(
+                "runtime owner 连接中断并已重新连接到新实例 ({})；为避免重复副作用，写操作 `{}` 未自动重放（原错误：{}）",
+                fresh.daemon_info().instance_id,
+                request.command_id(),
+                orig_err.message
+            ),
+            hint: "桌面端已自动完成重连并触发状态重同步，请确认当前项目状态后再决定是否重新发起该写操作。"
+                .to_string(),
+            retryable: true,
+        })
     }
 
     pub async fn l3_pending(&self) -> Result<Vec<L3PendingRequest>, CommandError> {
         let client = self.get_client().await?;
-        client.l3_pending().await
+        match client.l3_pending().await {
+            Ok(v) => Ok(v),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                fresh.l3_pending().await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn l3_approve(&self, request_id: &str, ttl_secs: u64) -> Result<String, CommandError> {
@@ -232,6 +471,10 @@ impl OwnerManager {
                 } else {
                     Err(err)
                 }
+            }
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let _ = self.reconnect_after_failure(&client).await;
+                Err(err)
             }
             Err(err) => Err(err),
         }
@@ -253,6 +496,10 @@ impl OwnerManager {
                     Err(err)
                 }
             }
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let _ = self.reconnect_after_failure(&client).await;
+                Err(err)
+            }
             Err(err) => Err(err),
         }
     }
@@ -264,12 +511,102 @@ impl OwnerManager {
     ) -> Result<Vec<OperationRecord>, CommandError> {
         let client = self.get_client().await?;
         let pid = resolve_project_id_for_operations(project_dir);
-        client.list_operations(pid.as_deref(), active_only).await
+        match client.list_operations(pid.as_deref(), active_only).await {
+            Ok(ops) => Ok(ops),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                fresh.list_operations(pid.as_deref(), active_only).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn cancel_operation(&self, operation_id: &str) -> Result<OperationRecord, CommandError> {
         let client = self.get_client().await?;
-        client.cancel_operation(operation_id).await
+        match client.cancel_operation(operation_id).await {
+            Ok(op) => Ok(op),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let _ = self.reconnect_after_failure(&client).await;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn list_run_targets(&self, project_dir: &str) -> Result<Vec<RunTargetDef>, CommandError> {
+        let client = self.get_client().await?;
+        match client.list_run_targets(project_dir).await {
+            Ok(v) => Ok(v),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                fresh.list_run_targets(project_dir).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn list_workspace_services(
+        &self,
+        project_dir: &str,
+    ) -> Result<Vec<WorkspaceServiceSummary>, CommandError> {
+        let client = self.get_client().await?;
+        match client.list_workspace_services(project_dir).await {
+            Ok(v) => Ok(v),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                fresh.list_workspace_services(project_dir).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn preview_start(
+        &self,
+        service_id: &str,
+        upstream_url: &str,
+        project_dir: Option<&str>,
+    ) -> Result<PreviewProxyInfo, CommandError> {
+        let client = self.get_client().await?;
+        match client.preview_start(service_id, upstream_url, project_dir).await {
+            Ok(v) => Ok(v),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let _ = self.reconnect_after_failure(&client).await;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn preview_stop(
+        &self,
+        service_id: &str,
+        project_dir: Option<&str>,
+    ) -> Result<PreviewProxyInfo, CommandError> {
+        let client = self.get_client().await?;
+        match client.preview_stop(service_id, project_dir).await {
+            Ok(v) => Ok(v),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let _ = self.reconnect_after_failure(&client).await;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn preview_telemetry(
+        &self,
+        service_id: &str,
+        project_dir: Option<&str>,
+    ) -> Result<Vec<PreviewTelemetryEvent>, CommandError> {
+        let client = self.get_client().await?;
+        match client.preview_telemetry(service_id, project_dir).await {
+            Ok(v) => Ok(v),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                fresh.preview_telemetry(service_id, project_dir).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn shutdown_if_spawned_and_idle(&self) {
@@ -585,10 +922,7 @@ async fn list_run_targets_inner(owner: &OwnerManager, project_dir: &str) -> Vec<
     if project_dir.trim().is_empty() {
         return vec![];
     }
-    let Ok(client) = owner.get_client().await else {
-        return vec![];
-    };
-    client.list_run_targets(project_dir).await.unwrap_or_default()
+    owner.list_run_targets(project_dir).await.unwrap_or_default()
 }
 
 async fn list_workspace_services_inner(
@@ -598,10 +932,7 @@ async fn list_workspace_services_inner(
     if project_dir.trim().is_empty() {
         return vec![];
     }
-    let Ok(client) = owner.get_client().await else {
-        return vec![];
-    };
-    client
+    owner
         .list_workspace_services(project_dir)
         .await
         .unwrap_or_default()
@@ -807,10 +1138,7 @@ async fn start_service_preview_proxy_inner(
         upstream_url: None,
         telemetry_count: 0,
     };
-    let Ok(client) = owner.get_client().await else {
-        return empty;
-    };
-    client
+    owner
         .preview_start(service_id, &upstream_url, project_dir)
         .await
         .unwrap_or(empty)
@@ -827,10 +1155,7 @@ async fn stop_service_preview_proxy_inner(
         upstream_url: None,
         telemetry_count: 0,
     };
-    let Ok(client) = owner.get_client().await else {
-        return empty;
-    };
-    client
+    owner
         .preview_stop(service_id, project_dir)
         .await
         .unwrap_or(empty)
@@ -841,10 +1166,7 @@ async fn get_service_preview_telemetry_inner(
     service_id: &str,
     project_dir: Option<&str>,
 ) -> Vec<PreviewTelemetryEvent> {
-    let Ok(client) = owner.get_client().await else {
-        return vec![];
-    };
-    client
+    owner
         .preview_telemetry(service_id, project_dir)
         .await
         .unwrap_or_default()
@@ -1889,17 +2211,8 @@ async fn ui_bridge_events(
     State(state): State<Arc<UiBridgeState>>,
     Query(query): Query<UiEventsQuery>,
 ) -> Response {
-    let Ok(client) = state.owner.get_client().await else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": owner_unavailable_err("runtime owner 不可用，无法拉取事件流")
-            })),
-        )
-            .into_response();
-    };
-    match client
+    match state
+        .owner
         .poll_events(query.since_seq, query.epoch.as_deref())
         .await
     {
@@ -3011,12 +3324,16 @@ fn capture_native_window_meta(window: &tauri::WebviewWindow) -> serde_json::Valu
 async fn poll_owner_events_loop(owner: OwnerManager, app_handle: tauri::AppHandle) {
     let mut last_seq: Option<u64> = None;
     let mut last_epoch: Option<String> = None;
+    let mut resync_rx = owner.subscribe_resync_events();
 
     loop {
-        if let Ok(client) = owner.get_client().await
-            && let Ok(poll) = client.poll_events(last_seq, last_epoch.as_deref()).await
-        {
-            owner.set_epoch(&poll.epoch);
+        while let Ok(resync_evt) = resync_rx.try_recv() {
+            last_epoch = Some(resync_evt.epoch.clone());
+            last_seq = Some(resync_evt.seq);
+            let _ = app_handle.emit("wpmmcc://bus-event", resync_evt);
+        }
+
+        if let Ok(poll) = owner.poll_events(last_seq, last_epoch.as_deref()).await {
             if last_seq.is_none() {
                 last_epoch = Some(poll.epoch);
                 last_seq = Some(poll.current_seq);
@@ -4518,5 +4835,174 @@ mod tests {
         );
 
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn r12_owner_manager_invalidates_reconnects_retries_l0_only_reconciles_idem_and_emits_resync() {
+        use wpmmcc_core_bus::owner::OwnerServer;
+
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-desktop-r12-recovery-{}",
+            Uuid::new_v4().simple()
+        ));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let profile_cfg = ProfileConfig::resolve_with_home(&base, Some("desktop-r12"));
+        profile_cfg.ensure_dirs().unwrap();
+
+        let ui_secret = generate_ui_secret();
+
+        // 1. Start Owner #1 and attach OwnerManager
+        let mut owner1 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+        let inst1 = owner1.info().instance_id.clone();
+        let epoch1 = owner1.info().epoch.clone();
+        let manager = OwnerManager::new(profile_cfg.clone(), ui_secret.clone());
+        let mut resync_rx = manager.subscribe_resync_events();
+        let c1 = manager.connect_initial().await.unwrap();
+        assert_eq!(c1.daemon_info().instance_id, inst1);
+
+        let init = manager
+            .dispatch_human_ui(
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "R12 Demo".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(init.ok, "init failed: {:?}", init.error);
+
+        // 2. Owner #1 crashes / shuts down and replacement Owner #2 starts with new instance_id + epoch
+        owner1.shutdown().await;
+        let mut owner2 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+        let inst2 = owner2.info().instance_id.clone();
+        let epoch2 = owner2.info().epoch.clone();
+        assert_ne!(inst1, inst2);
+        assert_ne!(epoch1, epoch2);
+
+        // L0 PureRead (`BoardList`) on stale cached Owner #1 MUST invalidate, reconnect to Owner #2,
+        // automatically retry ONCE, succeed, and emit `bus.resync_required`!
+        let read_recovered = manager
+            .dispatch_human_ui(Some(&proj), CommandRequest::BoardList)
+            .await
+            .expect("L0 PureRead must automatically recover and succeed on Owner #2");
+        assert!(read_recovered.ok, "err={:?}", read_recovered.error);
+        assert_eq!(manager.current_instance_id(), inst2);
+        assert_eq!(manager.current_epoch(), epoch2);
+
+        let resync1 = resync_rx
+            .try_recv()
+            .expect("must emit bus.resync_required on Owner #1 -> #2 transition");
+        assert_eq!(resync1.event, "bus.resync_required");
+        assert!(resync1.resync_required);
+        assert_eq!(resync1.epoch, epoch2);
+
+        // 3. Owner #2 crashes and Owner #3 starts -> mutating L1 `BoardUpsert` (no idempotency key)
+        // MUST invalidate & reconnect to Owner #3, emit resync, and MUST NOT blindly replay!
+        owner2.shutdown().await;
+        let mut owner3 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+        let inst3 = owner3.info().instance_id.clone();
+        let epoch3 = owner3.info().epoch.clone();
+
+        let write_err = manager
+            .dispatch_human_ui(
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-NO-REPLAY".into()),
+                    title: "Must Not Auto-Replay".into(),
+                    column: wpmmcc_protocol::BoardColumn::Doing,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+            )
+            .await
+            .expect_err("mutating command MUST NOT be blindly replayed after owner crash");
+        assert_eq!(write_err.code, ErrorCode::OwnerUnavailable);
+        assert!(write_err.retryable);
+        assert_eq!(manager.current_instance_id(), inst3);
+
+        let resync2 = resync_rx
+            .try_recv()
+            .expect("must emit bus.resync_required on Owner #2 -> #3 transition");
+        assert_eq!(resync2.event, "bus.resync_required");
+        assert_eq!(resync2.epoch, epoch3);
+
+        // Verify TASK-NO-REPLAY was NOT created on Owner #3!
+        let board_after = manager
+            .dispatch_human_ui(Some(&proj), CommandRequest::BoardList)
+            .await
+            .unwrap();
+        assert!(board_after.ok);
+        let cards = board_after.data.unwrap()["cards"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !cards
+                .iter()
+                .any(|c| c["card_id"].as_str() == Some("TASK-NO-REPLAY")),
+            "mutating BoardUpsert must not have been blindly replayed: {cards:?}"
+        );
+
+        // 4. Reconcile mutating command via explicit `idempotency_key` across Owner #3 -> #4 replacement!
+        let idem_req = CommandRequest::BoardUpsert {
+            card_id: Some("TASK-IDEM-OK".into()),
+            title: "Reconciled Card".into(),
+            column: wpmmcc_protocol::BoardColumn::Doing,
+            note: None,
+            expected_revision: None,
+            claimed_by: None,
+        };
+        let committed = manager
+            .dispatch_human_ui_with_idempotency(
+                Some(&proj),
+                idem_req.clone(),
+                Some("r12-idem-1"),
+            )
+            .await
+            .unwrap();
+        assert!(committed.ok, "err={:?}", committed.error);
+
+        owner3.shutdown().await;
+        let mut owner4 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+        let inst4 = owner4.info().instance_id.clone();
+        let epoch4 = owner4.info().epoch.clone();
+
+        // Dispatch with same idempotency_key against stale Owner #3 -> reconnects to Owner #4 and
+        // safely reconciles against the persisted Succeeded operation in control.sqlite!
+        let reconciled = manager
+            .dispatch_human_ui_with_idempotency(Some(&proj), idem_req, Some("r12-idem-1"))
+            .await
+            .expect("persisted Succeeded idempotency_key should reconcile cleanly on Owner #4");
+        assert!(reconciled.ok, "err={:?}", reconciled.error);
+        assert_eq!(manager.current_instance_id(), inst4);
+        let resync3 = resync_rx
+            .try_recv()
+            .expect("must emit bus.resync_required on Owner #3 -> #4 transition");
+        assert_eq!(resync3.epoch, epoch4);
+
+        // 5. `poll_events` and `handshake` also recover seamlessly from Owner #4 -> #5!
+        owner4.shutdown().await;
+        let mut owner5 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+        let inst5 = owner5.info().instance_id.clone();
+        let epoch5 = owner5.info().epoch.clone();
+
+        let poll = manager
+            .poll_events(Some(0), Some(&epoch4))
+            .await
+            .expect("poll_events must invalidate stale client and reconnect to Owner #5");
+        assert_eq!(poll.epoch, epoch5);
+        assert!(poll.resync_required, "stale epoch4 on Owner #5 must set resync_required=true");
+        assert_eq!(manager.current_instance_id(), inst5);
+
+        let hs = manager.handshake().await.unwrap();
+        assert_eq!(hs.owner_instance_id, inst5);
+
+        owner5.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -190,6 +190,15 @@ export default function WorkspaceSafetyTab({
               <RefreshCw className={`h-3.5 w-3.5 ${state.cloudLoading ? "animate-spin" : ""}`} />
               {t("safetyCloudFetchBtn")}
             </button>
+            <button
+              type="button"
+              data-testid="template-trust-reset-btn"
+              onClick={() => controller.handleResetTemplateTrust()}
+              className="flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 font-medium text-amber-900 hover:bg-amber-100"
+            >
+              <ShieldAlert className="h-3.5 w-3.5" />
+              {t("safetyCloudResetTrustBtn")}
+            </button>
           </div>
         </div>
 
@@ -593,6 +602,14 @@ export default function WorkspaceSafetyTab({
               value={state.packExtraManagedPaths}
               onChange={(e) => controller.setPackExtraManagedPaths(e.target.value)}
               placeholder={t("safetyTplExtraManagedPlaceholder")}
+              className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-[11px]"
+            />
+            <textarea
+              data-testid="template-pack-migrations-json"
+              rows={2}
+              value={state.packMigrationsJson}
+              onChange={(e) => controller.setPackMigrationsJson(e.target.value)}
+              placeholder={t("safetyTplMigrationsPlaceholder")}
               className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-[11px]"
             />
             <div className="flex gap-2">

@@ -65,6 +65,24 @@ impl UsageMeter {
         }
     }
 
+    /// Read-only pre-check against local SQLite reservation/ticket/user quota bounds.
+    pub fn check_ticket_usage_allowed(
+        &self,
+        ticket: &RelayTicket,
+        bytes: u64,
+    ) -> Result<(), RelayError> {
+        let _guard = self.quota_lock.lock().expect("quota lock");
+        self.store.check_ticket_usage_allowed(
+            &ticket.ticket_id,
+            &ticket.reservation_id,
+            &ticket.user_id,
+            bytes,
+            ticket.reserved_bytes,
+            ticket.remaining_bytes,
+            ticket.issued_used_bytes,
+        )
+    }
+
     /// Charge `bytes` against a verified `RelayTicket` atomically using its `reservation_id`,
     /// `reserved_bytes`, signed `issued_used_bytes`, and `remaining_bytes` ceiling.
     pub fn record_ticket_usage(&self, ticket: &RelayTicket, bytes: u64) -> Result<(), RelayError> {
@@ -274,6 +292,59 @@ pub fn sign_hmac_b64(secret: &str, body: &[u8]) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     let tag = hmac::sign(&key, body);
     B64.encode(tag.as_ref())
+}
+
+/// R-11: Atomically claim exclusive ownership of `reservation_id` for this per-boot Relay
+/// `instance_id` on `cloud-api` (`/v1/internal/relay/reservations/claim`) before relaying bytes.
+pub async fn claim_reservation_on_cloud(
+    client: &reqwest::Client,
+    cloud_api_url: &str,
+    internal_hmac_secret: &str,
+    reservation_id: &str,
+    relay_id: &str,
+    instance_id: &str,
+    user_id: &str,
+) -> Result<(), RelayError> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "reservation_id": reservation_id,
+        "relay_id": relay_id,
+        "instance_id": instance_id,
+        "user_id": user_id
+    }))
+    .map_err(|e| RelayError::Internal(e.to_string()))?;
+    let sig = sign_hmac_b64(internal_hmac_secret, &body);
+    let url = format!(
+        "{}/v1/internal/relay/reservations/claim",
+        cloud_api_url.trim_end_matches('/')
+    );
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("X-Relay-Signature", sig)
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| RelayError::Internal(format!("向云端认领中转预留失败: {e}")))?;
+
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let txt = resp.text().await.unwrap_or_default();
+    let msg = serde_json::from_str::<serde_json::Value>(&txt)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(ToString::to_string))
+        .unwrap_or_else(|| format!("云端拒绝中转预留认领 ({status}): {txt}"));
+
+    match status {
+        reqwest::StatusCode::CONFLICT => Err(RelayError::Conflict(msg)),
+        reqwest::StatusCode::PAYMENT_REQUIRED => Err(RelayError::QuotaExhausted(msg)),
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::NOT_FOUND => {
+            Err(RelayError::Unauthorized(msg))
+        }
+        reqwest::StatusCode::BAD_REQUEST => Err(RelayError::BadRequest(msg)),
+        _ => Err(RelayError::Internal(msg)),
+    }
 }
 
 /// Flush pending usage events to `cloud-api` `/v1/internal/relay/usage`.

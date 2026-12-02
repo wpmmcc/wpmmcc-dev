@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 sys.dont_write_bytecode = True
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -35,6 +36,12 @@ class CheckItem:
     name: str
     passed: bool
     detail: str
+    status: str = ""
+    promtool_verified: bool | None = None
+
+    def __post_init__(self) -> None:
+        if not self.status:
+            self.status = "PASS" if self.passed else "FAIL"
 
 
 @dataclass
@@ -113,6 +120,7 @@ def check_gate_01_packaging_deeplinks(
     tauri_dir = root / "apps" / "desktop" / "src-tauri"
 
     conf_path = tauri_dir / "tauri.conf.json"
+    sign_script = root / "scripts" / "verify-release-signing.py"
     if conf_path.is_file():
         conf = json.loads(_read_text(conf_path))
         updater = conf.get("plugins", {}).get("updater", {})
@@ -120,13 +128,42 @@ def check_gate_01_packaging_deeplinks(
         pubkey = str(updater.get("pubkey") or "").strip()
         csp = conf.get("app", {}).get("security", {}).get("csp", "")
         pubkey_ok, pubkey_detail = _validate_minisign_pubkey_str(pubkey)
-        if release_strict and not pubkey:
-            env_pub = os.environ.get("WPMMCC_RELEASE_PUBKEY", "").strip()
-            if env_pub:
-                pubkey_ok, pubkey_detail = _validate_minisign_pubkey_str(env_pub)
+        effective_pub = pubkey
+        if release_strict:
+            if not effective_pub:
+                effective_pub = (
+                    os.environ.get("TAURI_UPDATER_PUBKEY", "").strip()
+                    or os.environ.get("WPMMCC_RELEASE_PUBKEY", "").strip()
+                )
+            if effective_pub:
+                pubkey_ok, pubkey_detail = _validate_minisign_pubkey_str(effective_pub)
             else:
                 pubkey_ok = False
                 pubkey_detail = "empty pubkey rejected under --release-strict"
+            priv_env = os.environ.get("TAURI_SIGNING_PRIVATE_KEY", "").strip()
+            if pubkey_ok and priv_env:
+                if not sign_script.is_file():
+                    pubkey_ok = False
+                    pubkey_detail = f"missing {sign_script} for --release-strict keypair pairing"
+                else:
+                    pair_env = os.environ.copy()
+                    pair_env["TAURI_UPDATER_PUBKEY"] = effective_pub
+                    pair_proc = subprocess.run(
+                        [sys.executable, str(sign_script), "--enforce-env"],
+                        cwd=root,
+                        env=pair_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if pair_proc.returncode == 0:
+                        pubkey_detail = f"{pubkey_detail}; pairing={pair_proc.stdout.strip() or 'VERIFIED'}"
+                    else:
+                        pubkey_ok = False
+                        err_msg = (pair_proc.stderr or pair_proc.stdout).strip()
+                        pubkey_detail = f"keypair pairing FAILED under --release-strict: {err_msg}"
+            elif pubkey_ok and not priv_env:
+                pubkey_detail = f"{pubkey_detail}; keypair_pairing=SKIPPED_NO_PRIVATE_KEY_IN_ENV"
         checks.append(
             CheckItem(
                 "tauri.conf.json updater artifacts, endpoints & non-dummy pubkey",
@@ -145,6 +182,38 @@ def check_gate_01_packaging_deeplinks(
         )
     else:
         checks.append(CheckItem("tauri.conf.json exists", False, f"Missing {conf_path}"))
+
+    if sign_script.is_file():
+        sign_proc = subprocess.run(
+            [sys.executable, str(sign_script), "--self-test"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        first_line = (sign_proc.stdout.strip().splitlines() or [""])[0]
+        checks.append(
+            CheckItem(
+                "scripts/verify-release-signing.py --self-test (Ed25519 + Minisign keypair pairing)",
+                sign_proc.returncode == 0 and "VERIFY_RELEASE_SIGNING_SELF_TEST_OK" in sign_proc.stdout,
+                first_line if sign_proc.returncode == 0 else (sign_proc.stderr.strip() or sign_proc.stdout.strip()),
+            )
+        )
+    else:
+        checks.append(
+            CheckItem("scripts/verify-release-signing.py exists", False, f"Missing {sign_script}")
+        )
+
+    strip_script = root / "scripts" / "verify-release-strip.py"
+    checks.append(
+        CheckItem(
+            "scripts/verify-release-strip.py executable release IPC strip verifier exists",
+            strip_script.is_file() and os.access(strip_script, os.X_OK),
+            str(strip_script.relative_to(root))
+            if strip_script.is_file()
+            else f"Missing {strip_script}",
+        )
+    )
 
     rel_conf_path = tauri_dir / "tauri.release.conf.json"
     if rel_conf_path.is_file():
@@ -242,17 +311,28 @@ def check_gate_01_packaging_deeplinks(
             re.S,
         )
         tag_step_body = tag_step_m.group(0) if tag_step_m else ""
+        enforce_step_m = re.search(
+            r"Enforce fail-closed release signing keys on tag builds.*?(?=\n\s*-\s*name:|\Z)",
+            wf_text,
+            re.S,
+        )
+        enforce_step_body = enforce_step_m.group(0) if enforce_step_m else ""
         has_fail_closed_guard = (
             "Enforce fail-closed release signing keys on tag builds" in wf_text
-            and "TAURI_SIGNING_PRIVATE_KEY" in wf_text
-            and "TAURI_UPDATER_PUBKEY" in wf_text
+            and "scripts/verify-release-signing.py --self-test" in wf_text
+            and "scripts/verify-release-signing.py --enforce-env" in enforce_step_body
+            and "TAURI_SIGNING_PRIVATE_KEY" in enforce_step_body
+            and "TAURI_SIGNING_PRIVATE_KEY_PASSWORD" in enforce_step_body
+            and "TAURI_UPDATER_PUBKEY" in enforce_step_body
+            and "<<" not in enforce_step_body
+            and "scripts/verify-release-strip.py" in wf_text
             and "createUpdaterArtifacts" not in tag_step_body
         )
         checks.append(
             CheckItem(
-                "6-platform release CI workflow & fail-closed tag signing",
+                "6-platform release CI workflow, cross-OS signing pairing & strip gate",
                 not missing and has_fail_closed_guard,
-                "all 6 targets present + fail-closed tag signing enforced"
+                "all 6 targets + cross-OS signing self-test/enforce-env (no Bash heredoc on Windows) + strip gate"
                 if (not missing and has_fail_closed_guard)
                 else f"missing={missing}, fail_closed_tag_signing={has_fail_closed_guard}",
             )
@@ -737,6 +817,33 @@ def check_gate_04_postgres_s3_and_dr(root: pathlib.Path) -> GateResult:
             )
         )
 
+    mig_12 = root / "apps" / "cloud-api" / "migrations" / "0012_relay_reservation_instance_claim.sql"
+    if mig_12.is_file():
+        sql12 = _read_text(mig_12)
+        has_12 = (
+            "claimed_instance_id" in sql12
+            and "PRAGMA " not in sql12.upper()
+            and "0012_relay_reservation_instance_claim.sql" in pg_txt
+            and "PG_MIGRATION_0012" in pg_txt
+        )
+        checks.append(
+            CheckItem(
+                "0012_relay_reservation_instance_claim.sql exists & referenced in pg_store.rs",
+                has_12,
+                str(mig_12.relative_to(root)) + " (referenced in apps/cloud-api/src/pg_store.rs)"
+                if has_12
+                else f"sql_ok={'claimed_instance_id' in sql12 and 'PRAGMA ' not in sql12.upper()}, pg_store_ref={'0012_relay_reservation_instance_claim.sql' in pg_txt and 'PG_MIGRATION_0012' in pg_txt}",
+            )
+        )
+    else:
+        checks.append(
+            CheckItem(
+                "0012_relay_reservation_instance_claim.sql exists",
+                False,
+                f"Missing {mig_12}",
+            )
+        )
+
     checks.append(
         CheckItem(
             "PostgreSQL sqlx store (pg_advisory_xact_lock) & S3/R2 SigV4 object store",
@@ -906,7 +1013,564 @@ def check_gate_05_billing_and_refunds(root: pathlib.Path) -> GateResult:
     )
 
 
-def check_gate_06_relay_and_observability(root: pathlib.Path) -> GateResult:
+_PROM_DURATION_RE = re.compile(r"^(?:\d+(?:ms|y|w|d|h|m|s))+$")
+_PROM_LABEL_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_PROM_ALERT_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PROM_RANGE_FUNCS = frozenset(
+    {
+        "rate",
+        "irate",
+        "increase",
+        "delta",
+        "idelta",
+        "changes",
+        "resets",
+        "deriv",
+        "predict_linear",
+        "avg_over_time",
+        "min_over_time",
+        "max_over_time",
+        "sum_over_time",
+        "count_over_time",
+        "quantile_over_time",
+        "stddev_over_time",
+        "stdvar_over_time",
+        "last_over_time",
+        "present_over_time",
+    }
+)
+_PROM_ZERO_ARG_FUNCS = frozenset({"time", "pi"})
+_PROM_BINOP_KEYWORDS = frozenset({"and", "or", "unless", "atan2"})
+_PROM_MODIFIER_KEYWORDS = frozenset(
+    {"by", "without", "on", "ignoring", "group_left", "group_right", "bool", "offset"}
+)
+_PROM_COMP_OPS = frozenset({"==", "!=", "<=", ">=", "<", ">"})
+_PROM_BIN_OPS = frozenset({"+", "-", "*", "/", "%", "^", "==", "!=", "<=", ">=", "<", ">"})
+_PROM_MATCH_OPS = frozenset({"=", "!=", "=~", "!~"})
+
+
+def _unquote_yaml_scalar(raw: str) -> tuple[bool, str]:
+    s = raw.strip()
+    if not s:
+        return True, ""
+    if s.startswith('"'):
+        if len(s) < 2 or not s.endswith('"'):
+            return False, "unterminated double-quoted YAML scalar"
+        try:
+            val = json.loads(s)
+        except Exception as exc:
+            return False, f"invalid double-quoted YAML scalar: {exc}"
+        if not isinstance(val, str):
+            return False, "expected string scalar"
+        return True, val
+    if s.startswith("'"):
+        if len(s) < 2 or not s.endswith("'"):
+            return False, "unterminated single-quoted YAML scalar"
+        return True, s[1:-1].replace("''", "'")
+    # Strip trailing unquoted YAML comment (whitespace + #)
+    in_dq = False
+    in_sq = False
+    for idx, ch in enumerate(s):
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == "#" and not in_dq and not in_sq and idx > 0 and s[idx - 1].isspace():
+            s = s[:idx].rstrip()
+            break
+    return True, s
+
+
+def _tokenize_promql(expr: str) -> tuple[bool, list[tuple[str, str]] | str]:
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "#":
+            while i < n and expr[i] != "\n":
+                i += 1
+            continue
+        if ch in ('"', "'", "`"):
+            quote = ch
+            j = i + 1
+            escaped = False
+            closed = False
+            while j < n:
+                c = expr[j]
+                if quote != "`" and escaped:
+                    escaped = False
+                    j += 1
+                    continue
+                if quote != "`" and c == "\\":
+                    escaped = True
+                    j += 1
+                    continue
+                if c == quote:
+                    closed = True
+                    j += 1
+                    break
+                j += 1
+            if not closed:
+                return False, f"unterminated string literal starting at col {i + 1}"
+            tokens.append(("STRING", expr[i:j]))
+            i = j
+            continue
+        if expr[i : i + 2] in ("==", "!=", "<=", ">=", "=~", "!~"):
+            tokens.append(("OP", expr[i : i + 2]))
+            i += 2
+            continue
+        if ch in "()[]{}":
+            tokens.append((ch, ch))
+            i += 1
+            continue
+        if ch in "+-*/%^<>=,:@":
+            tokens.append(("OP", ch))
+            i += 1
+            continue
+        if ch.isdigit() or (ch == "." and i + 1 < n and expr[i + 1].isdigit()):
+            m = re.match(
+                r"(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)(?:ms|[ywdhms])*",
+                expr[i:],
+            )
+            if not m:
+                return False, f"malformed numeric/duration literal at col {i + 1}"
+            lit = m.group(0)
+            tok_kind = "DURATION" if _PROM_DURATION_RE.match(lit) else "NUMBER"
+            tokens.append((tok_kind, lit))
+            i += len(lit)
+            continue
+        if ch.isalpha() or ch in "_:":
+            m = re.match(r"[A-Za-z_:][A-Za-z0-9_:]*", expr[i:])
+            assert m is not None
+            word = m.group(0)
+            lower = word.lower()
+            if lower in _PROM_BINOP_KEYWORDS:
+                tokens.append(("BINOP_KW", lower))
+            elif lower in _PROM_MODIFIER_KEYWORDS:
+                tokens.append(("MOD_KW", lower))
+            else:
+                tokens.append(("IDENT", word))
+            i += len(word)
+            continue
+        return False, f"unexpected character {ch!r} at col {i + 1}"
+    return True, tokens
+
+
+def _validate_promql_tokens(tokens: list[tuple[str, str]], *, allow_empty: bool = False) -> tuple[bool, str]:
+    if not tokens:
+        return (True, "ok") if allow_empty else (False, "empty PromQL expression")
+
+    # 1. Balanced delimiters stack check
+    pairs = {")": "(", "]": "[", "}": "{"}
+    stack: list[str] = []
+    for kind, val in tokens:
+        if kind in ("(", "[", "{"):
+            stack.append(kind)
+        elif kind in pairs:
+            if not stack or stack[-1] != pairs[kind]:
+                return False, f"unmatched closing '{val}'"
+            stack.pop()
+    if stack:
+        return False, f"unclosed delimiter '{stack[-1]}'"
+
+    # Reject bare string literal expression
+    if len(tokens) == 1 and tokens[0][0] == "STRING":
+        return False, "bare string literal is not a valid PromQL alert expression"
+
+    # 2. Validate token flow and nested constructs recursively
+    expect_operand = True
+    i = 0
+    n = len(tokens)
+    while i < n:
+        kind, val = tokens[i]
+
+        if expect_operand:
+            if kind == "OP" and val in ("+", "-"):
+                i += 1
+                continue
+            if kind == "IDENT":
+                # Check function call or metric selector
+                if i + 1 < n and tokens[i + 1][0] == "(":
+                    # Find matching ')'
+                    depth = 0
+                    j = i + 1
+                    while j < n:
+                        if tokens[j][0] == "(":
+                            depth += 1
+                        elif tokens[j][0] == ")":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                        j += 1
+                    inner = tokens[i + 2 : j]
+                    if not inner:
+                        if val.lower() not in _PROM_ZERO_ARG_FUNCS:
+                            return False, f"empty argument list for function '{val}()'"
+                    else:
+                        # Split top-level comma args
+                        args_toks: list[list[tuple[str, str]]] = []
+                        cur: list[tuple[str, str]] = []
+                        d = 0
+                        for tk in inner:
+                            if tk[0] in ("(", "[", "{"):
+                                d += 1
+                                cur.append(tk)
+                            elif tk[0] in (")", "]", "}"):
+                                d -= 1
+                                cur.append(tk)
+                            elif d == 0 and tk == ("OP", ","):
+                                args_toks.append(cur)
+                                cur = []
+                            else:
+                                cur.append(tk)
+                        args_toks.append(cur)
+                        for arg_idx, arg_list in enumerate(args_toks):
+                            if not arg_list:
+                                return False, f"empty argument #{arg_idx + 1} in '{val}(...)'"
+                            ok_a, err_a = _validate_promql_tokens(arg_list)
+                            if not ok_a:
+                                return False, f"in '{val}(...)' arg #{arg_idx + 1}: {err_a}"
+                        if val.lower() in _PROM_RANGE_FUNCS and not any(t[0] == "[" for t in inner):
+                            return False, f"range function '{val}(...)' requires a range selector '[duration]'"
+                    i = j + 1
+                    expect_operand = False
+                    continue
+                i += 1
+                expect_operand = False
+                continue
+            if kind == "NUMBER":
+                i += 1
+                expect_operand = False
+                continue
+            if kind == "{":
+                # Label-only instant vector selector `{job="foo"}`
+                j = i + 1
+                while j < n and tokens[j][0] != "}":
+                    j += 1
+                ok_m, err_m = _validate_label_matchers(tokens[i + 1 : j], allow_empty=False)
+                if not ok_m:
+                    return False, err_m
+                i = j + 1
+                expect_operand = False
+                continue
+            if kind == "(":
+                depth = 0
+                j = i
+                while j < n:
+                    if tokens[j][0] == "(":
+                        depth += 1
+                    elif tokens[j][0] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                inner = tokens[i + 1 : j]
+                if not inner:
+                    return False, "empty parentheses '()'"
+                ok_sub, err_sub = _validate_promql_tokens(inner)
+                if not ok_sub:
+                    return False, err_sub
+                i = j + 1
+                expect_operand = False
+                continue
+            if kind == "MOD_KW" and val in ("by", "without"):
+                # Prefix aggregation modifier: `sum by (job) (...)` handled after IDENT, invalid standalone
+                return False, f"unexpected modifier '{val}' where operand expected"
+            return False, f"expected PromQL operand, found '{val}'"
+
+        else:
+            # Post-operand: label selector `{...}`, range `[...]`, modifiers, or binary operator
+            if kind == "{":
+                j = i + 1
+                while j < n and tokens[j][0] != "}":
+                    j += 1
+                ok_m, err_m = _validate_label_matchers(tokens[i + 1 : j], allow_empty=True)
+                if not ok_m:
+                    return False, err_m
+                i = j + 1
+                continue
+            if kind == "[":
+                j = i + 1
+                while j < n and tokens[j][0] != "]":
+                    j += 1
+                ok_r, err_r = _validate_range_selector(tokens[i + 1 : j])
+                if not ok_r:
+                    return False, err_r
+                i = j + 1
+                continue
+            if kind == "MOD_KW" and val == "offset":
+                if i + 1 < n and tokens[i + 1] == ("OP", "-"):
+                    i += 1
+                if i + 1 >= n or tokens[i + 1][0] != "DURATION":
+                    return False, "'offset' must be followed by a valid duration"
+                i += 2
+                continue
+            if kind == "MOD_KW" and val in ("by", "without"):
+                if i + 1 >= n or tokens[i + 1][0] != "(":
+                    return False, f"'{val}' must be followed by '(label, ...)'"
+                j = i + 2
+                while j < n and tokens[j][0] != ")":
+                    j += 1
+                i = j + 1
+                # Optional following aggregation call `sum by (x) (expr)`
+                if i < n and tokens[i][0] == "(":
+                    depth = 0
+                    k = i
+                    while k < n:
+                        if tokens[k][0] == "(":
+                            depth += 1
+                        elif tokens[k][0] == ")":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                        k += 1
+                    ok_sub, err_sub = _validate_promql_tokens(tokens[i + 1 : k])
+                    if not ok_sub:
+                        return False, err_sub
+                    i = k + 1
+                continue
+            if kind == "OP" and val == "@":
+                if i + 1 >= n or tokens[i + 1][0] not in ("NUMBER", "IDENT"):
+                    return False, "'@' modifier requires timestamp or start()/end()"
+                i += 2
+                if i + 1 < n and tokens[i][0] == "(" and tokens[i + 1][0] == ")":
+                    i += 2
+                continue
+            if (kind == "OP" and val in _PROM_BIN_OPS) or kind == "BINOP_KW":
+                is_comp = kind == "OP" and val in _PROM_COMP_OPS
+                i += 1
+                # Optional `bool` modifier after comparison op
+                if is_comp and i < n and tokens[i] == ("MOD_KW", "bool"):
+                    i += 1
+                # Optional vector matching modifiers: on/ignoring/group_left/group_right
+                while i < n and tokens[i][0] == "MOD_KW" and tokens[i][1] in (
+                    "on",
+                    "ignoring",
+                    "group_left",
+                    "group_right",
+                ):
+                    i += 1
+                    if i < n and tokens[i][0] == "(":
+                        j = i + 1
+                        while j < n and tokens[j][0] != ")":
+                            j += 1
+                        i = j + 1
+                expect_operand = True
+                continue
+            return False, f"unexpected token '{val}' after operand"
+
+    if expect_operand:
+        return False, f"dangling trailing operator '{tokens[-1][1]}'"
+    return True, "ok"
+
+
+def _validate_label_matchers(inner: list[tuple[str, str]], *, allow_empty: bool) -> tuple[bool, str]:
+    if not inner:
+        return (True, "ok") if allow_empty else (False, "empty label selector '{}'")
+    items: list[list[tuple[str, str]]] = []
+    cur: list[tuple[str, str]] = []
+    for tk in inner:
+        if tk == ("OP", ","):
+            items.append(cur)
+            cur = []
+        else:
+            cur.append(tk)
+    if cur:
+        items.append(cur)
+    if not items:
+        return False, "empty label matcher list"
+    for idx, item in enumerate(items):
+        if len(item) != 3:
+            return False, f"malformed label matcher #{idx + 1} inside '{{...}}'"
+        (k0, v0), (k1, v1), (k2, _v2) = item
+        if k0 != "IDENT" or not _PROM_LABEL_NAME_RE.match(v0):
+            return False, f"invalid label name '{v0}' in matcher"
+        if k1 != "OP" or v1 not in _PROM_MATCH_OPS:
+            return False, f"invalid label matcher operator '{v1}'"
+        if k2 != "STRING":
+            return False, f"label matcher value for '{v0}' must be a quoted string"
+    return True, "ok"
+
+
+def _validate_range_selector(inner: list[tuple[str, str]]) -> tuple[bool, str]:
+    if not inner:
+        return False, "empty range selector '[]'"
+    if len(inner) == 1 and inner[0][0] == "DURATION":
+        return True, "ok"
+    # Subquery syntax: [5m:1m] or [5m:]
+    if len(inner) == 2 and inner[0][0] == "DURATION" and inner[1] == ("OP", ":"):
+        return True, "ok"
+    if (
+        len(inner) == 3
+        and inner[0][0] == "DURATION"
+        and inner[1] == ("OP", ":")
+        and inner[2][0] == "DURATION"
+    ):
+        return True, "ok"
+    return False, f"invalid range/subquery selector '[{''.join(v for _, v in inner)}]'"
+
+
+def _validate_promql_expr(expr: str) -> tuple[bool, str]:
+    ok_tok, tok_res = _tokenize_promql(expr)
+    if not ok_tok:
+        return False, str(tok_res)
+    assert isinstance(tok_res, list)
+    return _validate_promql_tokens(tok_res)
+
+
+def _validate_prometheus_alerts_file(alerts_txt: str) -> tuple[bool, list[dict[str, Any]], list[str]]:
+    """Structurally parse & validate Prometheus YAML alert rules and PromQL expressions."""
+    errors: list[str] = []
+    rules: list[dict[str, Any]] = []
+    lines = alerts_txt.splitlines()
+
+    for line_no, raw_line in enumerate(lines, start=1):
+        if raw_line.startswith("\t") or re.match(r"^ +\t", raw_line):
+            errors.append(f"line {line_no}: tab character in YAML indentation")
+
+    has_groups = any(re.match(r"^groups:\s*(#.*)?$", ln) for ln in lines)
+    has_rules_key = any(re.match(r"^\s+rules:\s*(#.*)?$", ln) for ln in lines)
+    if not has_groups or not has_rules_key:
+        errors.append("missing top-level 'groups:' or group 'rules:' section")
+        return False, rules, errors
+
+    cur_rule: dict[str, Any] | None = None
+    cur_section: str | None = None  # "labels" | "annotations"
+    cur_section_indent = -1
+    i = 0
+    while i < len(lines):
+        raw_line = lines[i]
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        m_alert = re.match(r"^(\s*)-\s+alert:\s*(.*)$", raw_line)
+        if m_alert:
+            if cur_rule is not None:
+                rules.append(cur_rule)
+            ok_u, val_u = _unquote_yaml_scalar(m_alert.group(2))
+            if not ok_u:
+                errors.append(f"line {i + 1}: invalid alert name scalar ({val_u})")
+                val_u = ""
+            cur_rule = {
+                "line": i + 1,
+                "indent": len(m_alert.group(1)),
+                "alert": val_u,
+                "expr": None,
+                "for": None,
+                "labels": {},
+                "annotations": {},
+            }
+            cur_section = None
+            cur_section_indent = -1
+            i += 1
+            continue
+
+        if cur_rule is not None:
+            if cur_section in ("labels", "annotations") and indent > cur_section_indent:
+                kv = re.match(r"^\s*([A-Za-z0-9_-]+)\s*:\s*(.*)$", raw_line)
+                if kv:
+                    k_name = kv.group(1)
+                    ok_v, v_str = _unquote_yaml_scalar(kv.group(2))
+                    if not ok_v:
+                        errors.append(f"line {i + 1}: invalid {cur_section}.{k_name} scalar ({v_str})")
+                    cur_rule[cur_section][k_name] = v_str
+                else:
+                    errors.append(f"line {i + 1}: malformed {cur_section} mapping entry")
+                i += 1
+                continue
+            else:
+                cur_section = None
+                cur_section_indent = -1
+
+            m_field = re.match(r"^\s*(expr|for|labels|annotations)\s*:\s*(.*)$", raw_line)
+            if m_field:
+                fname = m_field.group(1)
+                frest = m_field.group(2).strip()
+                if fname in ("labels", "annotations"):
+                    cur_section = fname
+                    cur_section_indent = indent
+                    if frest and not frest.startswith("#"):
+                        errors.append(f"line {i + 1}: expected block mapping under '{fname}:'")
+                    i += 1
+                    continue
+                if fname == "expr" and frest in ("|", "|-", "|+", ">", ">-", ">+"):
+                    block_lines: list[str] = []
+                    j = i + 1
+                    block_indent: int | None = None
+                    while j < len(lines):
+                        bl = lines[j]
+                        if not bl.strip():
+                            block_lines.append("")
+                            j += 1
+                            continue
+                        bl_indent = len(bl) - len(bl.lstrip(" "))
+                        if bl_indent <= indent:
+                            break
+                        if block_indent is None:
+                            block_indent = bl_indent
+                        block_lines.append(bl[block_indent:] if len(bl) >= block_indent else bl.lstrip())
+                        j += 1
+                    joiner = "\n" if frest.startswith("|") else " "
+                    cur_rule["expr"] = joiner.join(block_lines).strip()
+                    i = j
+                    continue
+                ok_v, v_str = _unquote_yaml_scalar(frest)
+                if not ok_v:
+                    errors.append(f"line {i + 1}: invalid '{fname}' scalar ({v_str})")
+                    cur_rule[fname] = ""
+                else:
+                    cur_rule[fname] = v_str
+                i += 1
+                continue
+
+        i += 1
+
+    if cur_rule is not None:
+        rules.append(cur_rule)
+
+    if not rules:
+        errors.append("no alert rules found in alerts.yml")
+        return False, rules, errors
+
+    for rule in rules:
+        rname = str(rule.get("alert") or "").strip()
+        rline = rule["line"]
+        if not rname or not _PROM_ALERT_NAME_RE.match(rname):
+            errors.append(f"line {rline}: invalid or empty alert name {rname!r}")
+        expr_val = rule.get("expr")
+        if expr_val is None or not str(expr_val).strip():
+            errors.append(f"alert '{rname or f'line {rline}'}': missing or empty expr")
+        else:
+            ok_expr, err_expr = _validate_promql_expr(str(expr_val))
+            if not ok_expr:
+                errors.append(f"alert '{rname or f'line {rline}'}': invalid PromQL expr ({err_expr})")
+        for_val = rule.get("for")
+        if for_val is not None:
+            if not str(for_val).strip() or not _PROM_DURATION_RE.match(str(for_val).strip()):
+                errors.append(f"alert '{rname}': invalid duration for={for_val!r}")
+        labels_map = rule.get("labels") or {}
+        if not labels_map:
+            errors.append(f"alert '{rname}': missing required labels mapping")
+        else:
+            for lk, lv in labels_map.items():
+                if not _PROM_LABEL_NAME_RE.match(lk):
+                    errors.append(f"alert '{rname}': invalid label name {lk!r}")
+                if not str(lv).strip():
+                    errors.append(f"alert '{rname}': empty label value for {lk!r}")
+
+    return len(errors) == 0, rules, errors
+
+
+def check_gate_06_relay_and_observability(
+    root: pathlib.Path, *, release_strict: bool = False
+) -> GateResult:
     checks: list[CheckItem] = []
 
     relay_dir = root / "apps" / "relay-server" / "src"
@@ -1015,22 +1679,25 @@ def check_gate_06_relay_and_observability(root: pathlib.Path) -> GateResult:
             "WpmmccCloudApiHigh5xxRate",
             "WpmmccRelayUsageOutboxBacklog",
         )
-        missing_alerts = [a for a in required_alerts if f"alert: {a}" not in alerts_txt]
-        has_structure = (
-            "groups:" in alerts_txt
-            and "rules:" in alerts_txt
-            and "expr:" in alerts_txt
-            and "labels:" in alerts_txt
+        structural_ok, parsed_rules, structural_errors = _validate_prometheus_alerts_file(alerts_txt)
+        parsed_alert_names = {str(r.get("alert") or "") for r in parsed_rules}
+        missing_alerts = [a for a in required_alerts if a not in parsed_alert_names]
+        emitted_metrics = set(
+            re.findall(r"\b(wpmmcc_(?:cloud|relay)_[a-z0-9_]+)\b", cloud_combined + "\n" + relay_combined)
         )
-        emitted_metrics = set(re.findall(r"\b(wpmmcc_(?:cloud|relay)_[a-z0-9_]+)\b", cloud_combined + "\n" + relay_combined))
-        expr_lines = "\n".join(re.findall(r"^\s*expr:\s*(.+)$", alerts_txt, re.M))
+        expr_combined = "\n".join(str(r.get("expr") or "") for r in parsed_rules)
         referenced_metrics = sorted(
-            set(re.findall(r"\b(wpmmcc_(?:cloud|relay)_[a-z0-9_]+)\b", expr_lines))
+            set(re.findall(r"\b(wpmmcc_(?:cloud|relay)_[a-z0-9_]+)\b", expr_combined))
         )
         unknown_metrics = [m for m in referenced_metrics if m not in emitted_metrics]
 
-        promtool_detail = "promtool_not_installed"
-        promtool_ok = True
+        base_ok = (
+            structural_ok
+            and not missing_alerts
+            and not unknown_metrics
+            and compose_mounts_alerts
+        )
+
         promtool_bin = shutil.which("promtool")
         if promtool_bin:
             proc = subprocess.run(
@@ -1039,33 +1706,60 @@ def check_gate_06_relay_and_observability(root: pathlib.Path) -> GateResult:
                 capture_output=True,
                 text=True,
             )
-            promtool_ok = proc.returncode == 0
-            promtool_detail = "promtool=PASS" if promtool_ok else f"promtool=FAIL({proc.stderr.strip()})"
+            promtool_verified = proc.returncode == 0
+            promtool_detail = (
+                "promtool_verified=True, promtool=PASS"
+                if promtool_verified
+                else f"promtool_verified=False, promtool=FAIL({(proc.stderr or proc.stdout).strip()})"
+            )
+            alerts_ok = base_ok and promtool_verified
+            check_status = "PASS" if alerts_ok else "FAIL"
+        else:
+            promtool_verified = False
+            if not base_ok:
+                alerts_ok = False
+                check_status = "FAIL"
+                promtool_detail = "promtool_verified=False, status=UNVERIFIED_WITHOUT_PROMTOOL"
+            elif release_strict:
+                alerts_ok = False
+                check_status = "FAIL"
+                promtool_detail = (
+                    "promtool_verified=False, status=UNVERIFIED_WITHOUT_PROMTOOL "
+                    "(hard FAIL under --release-strict: install promtool)"
+                )
+            else:
+                alerts_ok = True
+                check_status = "UNVERIFIED_WITHOUT_PROMTOOL"
+                promtool_detail = "promtool_verified=False, status=UNVERIFIED_WITHOUT_PROMTOOL"
 
-        alerts_ok = (
-            has_structure
-            and not missing_alerts
-            and not unknown_metrics
-            and compose_mounts_alerts
-            and promtool_ok
-        )
         checks.append(
             CheckItem(
                 "deploy/alerts.yml Prometheus rule syntax, compose mount & /metrics parity",
                 alerts_ok,
                 (
+                    f"rules={len(parsed_rules)}, structural_promql=PASS, "
                     f"referenced_metrics={len(referenced_metrics)}, unknown_metrics={unknown_metrics}, "
                     f"compose_mounted={compose_mounts_alerts}, {promtool_detail}"
                 )
-                if alerts_ok
+                if base_ok and alerts_ok
                 else (
-                    f"structure={has_structure}, missing_alerts={missing_alerts}, "
+                    f"structural_promql={'PASS' if structural_ok else 'FAIL'}, "
+                    f"structural_errors={structural_errors}, missing_alerts={missing_alerts}, "
                     f"unknown_metrics={unknown_metrics}, compose_mounted={compose_mounts_alerts}, {promtool_detail}"
                 ),
+                status=check_status,
+                promtool_verified=promtool_verified,
             )
         )
     else:
-        checks.append(CheckItem("deploy/alerts.yml exists", False, f"Missing {alerts_path}"))
+        checks.append(
+            CheckItem(
+                "deploy/alerts.yml exists",
+                False,
+                f"Missing {alerts_path}",
+                promtool_verified=False,
+            )
+        )
 
     return _make_gate(
         6,
@@ -1124,11 +1818,12 @@ def check_gate_07_template_security_and_cdn(root: pathlib.Path) -> GateResult:
         missing_hdrs = [h for h in sec_headers if h not in caddy_txt]
         has_cors_sha = "Access-Control-Allow-Origin" in caddy_txt and "Sha256" in caddy_txt
         blocks_metrics = "@metrics" in caddy_txt and "403" in caddy_txt
+        strips_cf_ip = "header_up -CF-Connecting-IP" in caddy_txt
         checks.append(
             CheckItem(
-                "deploy/Caddyfile.prod domains, security headers, CORS & /metrics guard",
-                not missing_hosts and not missing_hdrs and has_cors_sha and blocks_metrics,
-                f"missing_hosts={missing_hosts}, missing_headers={missing_hdrs}, cors_sha={has_cors_sha}, metrics_guard={blocks_metrics}",
+                "deploy/Caddyfile.prod domains, security headers, CORS, /metrics & CF-Connecting-IP strip guard",
+                not missing_hosts and not missing_hdrs and has_cors_sha and blocks_metrics and strips_cf_ip,
+                f"missing_hosts={missing_hosts}, missing_headers={missing_hdrs}, cors_sha={has_cors_sha}, metrics_guard={blocks_metrics}, strip_cf_ip={strips_cf_ip}",
             )
         )
     else:
@@ -1288,6 +1983,112 @@ def check_gate_09_docs_and_licenses(root: pathlib.Path, lic_mod: Any) -> GateRes
                 sym_detail = "12 numbered docs, bidirectional symmetry verified"
     checks.append(CheckItem("Docs exact 12-doc bidirectional symmetry", sym_ok, sym_detail))
 
+    doc05_path = docs_dir / "05-unified-control-plane-cli-mcp-protocol.md"
+    if doc05_path.is_file():
+        doc05_txt = _read_text(doc05_path)
+        doc05_errors: list[str] = []
+        blocks = re.findall(r"```(json|toml)\s*\n(.*?)```", doc05_txt, re.S | re.I)
+        if not blocks:
+            doc05_errors.append("no JSON/TOML code blocks found in DOC-05")
+        run_manifest_blocks = 0
+        envelope_v2_found = False
+        allowed_run_top = {"schema_version", "targets", "extensions"}
+        allowed_run_target = {
+            "id",
+            "label",
+            "description",
+            "command",
+            "inputs",
+            "smoke_command",
+            "service_id",
+            "workdir",
+            "cwd",
+            "extensions",
+        }
+        allowed_run_input = {
+            "name",
+            "label",
+            "type",
+            "input_type",
+            "required",
+            "default",
+            "options",
+            "extensions",
+        }
+        for idx, (lang, body) in enumerate(blocks, start=1):
+            lang_l = lang.lower()
+            try:
+                parsed_obj = json.loads(body) if lang_l == "json" else tomllib.loads(body)
+            except Exception as exc:
+                doc05_errors.append(f"block #{idx} ({lang_l}) parse failed: {exc}")
+                continue
+            if not isinstance(parsed_obj, dict):
+                continue
+            # Check run.json manifest blocks strictly against crates/protocol rules
+            if "targets" in parsed_obj and isinstance(parsed_obj.get("targets"), list):
+                run_manifest_blocks += 1
+                if parsed_obj.get("schema_version") not in (None, "1.0"):
+                    doc05_errors.append(f"block #{idx}: unsupported run.json schema_version={parsed_obj.get('schema_version')!r}")
+                bad_top = sorted(k for k in parsed_obj if k not in allowed_run_top)
+                if bad_top:
+                    doc05_errors.append(f"block #{idx}: banned/unknown run.json top-level fields={bad_top}")
+                for t_idx, target in enumerate(parsed_obj["targets"]):
+                    if not isinstance(target, dict):
+                        doc05_errors.append(f"block #{idx}: target[{t_idx}] must be object")
+                        continue
+                    if "kind" in target:
+                        doc05_errors.append(f"block #{idx}: target[{t_idx}] contains banned field 'kind'")
+                    bad_t = sorted(k for k in target if k not in allowed_run_target)
+                    if bad_t:
+                        doc05_errors.append(f"block #{idx}: target[{t_idx}] unknown fields={bad_t}")
+                    for req_k in ("id", "label", "command"):
+                        if not isinstance(target.get(req_k), str) or not target[req_k].strip():
+                            doc05_errors.append(f"block #{idx}: target[{t_idx}] missing required '{req_k}'")
+                    wd = target.get("workdir") or target.get("cwd")
+                    if isinstance(wd, str) and (wd.startswith("/") or wd.startswith("\\") or ".." in wd.replace("\\", "/").split("/")):
+                        doc05_errors.append(f"block #{idx}: target[{t_idx}] unsafe workdir={wd!r}")
+                    for i_idx, inp in enumerate(target.get("inputs") or []):
+                        if not isinstance(inp, dict):
+                            doc05_errors.append(f"block #{idx}: target[{t_idx}].inputs[{i_idx}] must be object")
+                            continue
+                        if "kind" in inp:
+                            doc05_errors.append(f"block #{idx}: target[{t_idx}].inputs[{i_idx}] contains banned field 'kind'")
+                        bad_i = sorted(k for k in inp if k not in allowed_run_input)
+                        if bad_i:
+                            doc05_errors.append(f"block #{idx}: target[{t_idx}].inputs[{i_idx}] unknown fields={bad_i}")
+                        if inp.get("default") is not None and not isinstance(inp["default"], str):
+                            doc05_errors.append(
+                                f"block #{idx}: target[{t_idx}].inputs[{i_idx}].default must be string (got {type(inp['default']).__name__})"
+                            )
+            # Check CommandEnvelope / ProtocolHandshake blocks for protocol_version 2.0
+            if "protocol_version" in parsed_obj:
+                if parsed_obj["protocol_version"] == "2.0":
+                    envelope_v2_found = True
+                else:
+                    doc05_errors.append(
+                        f"block #{idx}: stale protocol_version={parsed_obj['protocol_version']!r} (expected '2.0')"
+                    )
+        if run_manifest_blocks == 0:
+            doc05_errors.append("DOC-05 missing run.json example block")
+        if not envelope_v2_found:
+            doc05_errors.append("DOC-05 missing protocol_version='2.0' JSON example")
+        for req_tok in ("OwnerUnavailable", "epoch", "instance_id", "seq", "bus.resync_required"):
+            if req_tok not in doc05_txt:
+                doc05_errors.append(f"DOC-05 missing required v2.0/owner term '{req_tok}'")
+        if "自动降级为带" in doc05_txt or "降级为带 `fs2` 跨进程文件锁直连内核" in doc05_txt:
+            doc05_errors.append("DOC-05 still contains stale direct file-lock fallback claim")
+        checks.append(
+            CheckItem(
+                "DOC-05 JSON/TOML code blocks strictly parsed, zero banned 'kind' & v2.0 no-fallback contract",
+                len(doc05_errors) == 0,
+                f"parsed_blocks={len(blocks)}, run_manifest_blocks={run_manifest_blocks}, protocol_v2=True, no_fallback=True"
+                if not doc05_errors
+                else "; ".join(doc05_errors),
+            )
+        )
+    else:
+        checks.append(CheckItem("DOC-05 exists", False, f"Missing {doc05_path}"))
+
     return _make_gate(
         9,
         "legal_docs_and_license_compliance",
@@ -1348,6 +2149,8 @@ def check_gate_10_diagnostics_and_deploy_hygiene(root: pathlib.Path) -> GateResu
         "WPMMCC_ADMIN_SECRET",
         "WPMMCC_ADMIN_TOTP_SECRET",
         "WPMMCC_CORS_ORIGINS",
+        "WPMMCC_TRUST_PROXY_HEADERS",
+        "WPMMCC_RELAY_ID",
         "STRIPE_SECRET_KEY",
         "CLOUD_S3_ENDPOINT",
         "CLOUD_S3_BUCKET",
@@ -1392,7 +2195,7 @@ def run_all_gates(root: pathlib.Path, *, release_strict: bool = False) -> list[G
         check_gate_03_mcp_zero_l3_firewall(root),
         check_gate_04_postgres_s3_and_dr(root),
         check_gate_05_billing_and_refunds(root),
-        check_gate_06_relay_and_observability(root),
+        check_gate_06_relay_and_observability(root, release_strict=release_strict),
         check_gate_07_template_security_and_cdn(root),
         check_gate_08_admin_rbac_cors_ratelimit(root),
         check_gate_09_docs_and_licenses(root, lic_mod),
@@ -1610,13 +2413,22 @@ def build_audit_payload(
         "PENDING_DYNAMIC_AND_PROD_GATES" if eng_verdict == "PASS" else "NO_GO"
     )
     dynamic_suites = build_dynamic_suites_report(root, evidence_path)
+    promtool_flags = [
+        c.promtool_verified
+        for g in results
+        for c in g.checks
+        if c.promtool_verified is not None
+    ]
+    promtool_verified = bool(promtool_flags) and all(promtool_flags)
     return {
         "report_title": REPORT_TITLE,
         "engineering_assets_verdict": eng_verdict,
         "public_beta_verdict": public_beta_verdict,
+        "promtool_verified": promtool_verified,
         "evidence_file": str(evidence_path.resolve()) if evidence_path is not None else None,
         "static_engineering_assets": {
             "status": eng_verdict,
+            "promtool_verified": promtool_verified,
             "passed_gates": passed_count,
             "failed_gates": failed_count,
             "total_gates": len(results),
@@ -1638,6 +2450,7 @@ def format_text_report(payload: dict[str, Any]) -> str:
         "=" * 84,
         f"Engineering Assets Static Verdict : {eng_verdict} ({static_sec['passed_gates']}/{static_sec['total_gates']} static gates passed)",
         f"Public Beta Launch Verdict        : {beta_verdict} (static checks NEVER emit Public Beta GO)",
+        f"Promtool Alerts Verification      : {'VERIFIED' if payload.get('promtool_verified') else 'UNVERIFIED_WITHOUT_PROMTOOL'}",
     ]
     if payload.get("evidence_file"):
         lines.append(f"Dynamic Evidence File             : {payload['evidence_file']}")
@@ -1652,7 +2465,7 @@ def format_text_report(payload: dict[str, Any]) -> str:
     for g in static_sec["gates"]:
         lines.append(f"[{g['status']}] Gate {g['gate_id']:02d}: {g['title']}")
         for c in g["checks"]:
-            mark = "PASS" if c["passed"] else "FAIL"
+            mark = c.get("status") or ("PASS" if c["passed"] else "FAIL")
             lines.append(f"    - [{mark}] {c['name']}: {c['detail']}")
 
     lines.extend(
@@ -1725,7 +2538,11 @@ def main() -> int:
     parser.add_argument(
         "--release-strict",
         action="store_true",
-        help="Fail Gate 1 if tauri.conf.json / WPMMCC_RELEASE_PUBKEY lacks a non-empty production Minisign pubkey.",
+        help=(
+            "Enforce strict release checks: non-empty production Minisign pubkey "
+            "(+ real Ed25519 keypair pairing if TAURI_SIGNING_PRIVATE_KEY is supplied) "
+            "and hard-fail Gate 6 if promtool is unavailable."
+        ),
     )
     args = parser.parse_args()
 

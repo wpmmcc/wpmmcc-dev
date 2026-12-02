@@ -2,6 +2,7 @@
 
 use axum::{
     Json,
+    body::Bytes,
     extract::{Path as AxumPath, State},
     http::HeaderMap,
     response::IntoResponse,
@@ -22,6 +23,7 @@ use crate::{
         count_user_shared_projects, is_user_active_paid_member,
     },
     storage::sha256_hex,
+    verify_hmac_b64,
 };
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +63,25 @@ pub struct ReservedRelayTicketGrant {
     pub remaining_bytes: u64,
     pub issued_used_bytes: u64,
     pub expires_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RelayReservationClaimReq {
+    pub reservation_id: String,
+    pub relay_id: String,
+    pub instance_id: String,
+    #[serde(default)]
+    pub user_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelayReservationClaimResult {
+    pub reservation_id: String,
+    pub relay_id: String,
+    pub claimed_instance_id: String,
+    pub reserved_bytes: u64,
+    pub consumed_bytes: u64,
+    pub already_claimed_by_self: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1346,6 +1367,171 @@ pub async fn issue_relay_ticket(
         "ok": true,
         "ticket": ticket,
         "relay_pub_b64": B64.encode(state.relay_signing_key.public_key().as_ref())
+    })))
+}
+
+/// R-11: Atomically bind an active `relay_quota_reservations` row to a single per-boot Relay
+/// `instance_id` before the Relay is allowed to meter or forward bytes. Any second Relay instance
+/// (even misconfigured with the same `WPMMCC_RELAY_ID`) is rejected with `409 Conflict`.
+pub async fn claim_relay_reservation(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, CloudError> {
+    let sig = headers
+        .get("X-Relay-Signature")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| CloudError::Unauthorized("缺少 X-Relay-Signature 签名".to_string()))?;
+    if !verify_hmac_b64(&state.internal_hmac_secret, &body, sig) {
+        return Err(CloudError::Unauthorized(
+            "中转预留认领请求 HMAC 验签失败".to_string(),
+        ));
+    }
+
+    let req: RelayReservationClaimReq = serde_json::from_slice(&body)?;
+    let rsv_id = req.reservation_id.trim();
+    let relay_id = req.relay_id.trim();
+    let instance_id = req.instance_id.trim();
+    let expected_user_id = req
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if rsv_id.is_empty() || relay_id.is_empty() || instance_id.is_empty() {
+        return Err(CloudError::BadRequest(
+            "reservation_id、relay_id 和 instance_id 均不能为空".to_string(),
+        ));
+    }
+    if instance_id
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(CloudError::BadRequest("instance_id 格式无效".to_string()));
+    }
+
+    let claimed = if let Some(pg) = &state.pg_store {
+        pg.claim_relay_reservation(rsv_id, relay_id, instance_id, expected_user_id)
+            .await?
+    } else {
+        struct ReservationClaimRow {
+            user_id: String,
+            relay_id: String,
+            reserved_bytes: i64,
+            consumed_bytes: i64,
+            status: String,
+            expires_at: i64,
+            claimed_instance_id: Option<String>,
+        }
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<ReservationClaimRow> = tx
+            .query_row(
+                "SELECT user_id, relay_id, reserved_bytes, consumed_bytes, status, expires_at, claimed_instance_id
+                 FROM relay_quota_reservations
+                 WHERE reservation_id = ?1",
+                params![rsv_id],
+                |r| {
+                    Ok(ReservationClaimRow {
+                        user_id: r.get(0)?,
+                        relay_id: r.get(1)?,
+                        reserved_bytes: r.get(2)?,
+                        consumed_bytes: r.get(3)?,
+                        status: r.get(4)?,
+                        expires_at: r.get(5)?,
+                        claimed_instance_id: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(ReservationClaimRow {
+            user_id: row_user_id,
+            relay_id: row_relay_id,
+            reserved_bytes,
+            consumed_bytes,
+            status,
+            expires_at,
+            claimed_instance_id,
+        }) = row
+        else {
+            return Err(CloudError::NotFound("中转流量预留不存在".to_string()));
+        };
+
+        if let Some(uid) = expected_user_id
+            && uid != row_user_id
+        {
+            return Err(CloudError::Unauthorized(
+                "中转流量预留与票据用户不匹配".to_string(),
+            ));
+        }
+        if row_relay_id != relay_id {
+            return Err(CloudError::Conflict(format!(
+                "中转流量预留 `{rsv_id}` 目标节点 `{row_relay_id}` 与请求 `{relay_id}` 不匹配"
+            )));
+        }
+
+        let now = Utc::now();
+        let now_unix = now.timestamp();
+        let now_str = now.to_rfc3339();
+        if status != "active" || now_unix > expires_at {
+            return Err(CloudError::PaymentRequired(
+                "中转流量预留已结算、释放或过期，请重新向云端申请票据".to_string(),
+            ));
+        }
+        if consumed_bytes >= reserved_bytes {
+            return Err(CloudError::PaymentRequired(
+                "中转流量预留配额已耗尽，请重新向云端申请票据".to_string(),
+            ));
+        }
+
+        let existing_claim = claimed_instance_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let already_claimed_by_self = match existing_claim {
+            Some(owner) if owner == instance_id => true,
+            Some(_) => {
+                return Err(CloudError::Conflict(format!(
+                    "中转流量预留 `{rsv_id}` 已被其他中转实例认领，禁止跨实例重复消费"
+                )));
+            }
+            None => {
+                let changed = tx.execute(
+                    "UPDATE relay_quota_reservations
+                     SET claimed_instance_id = ?2, claimed_at = ?3, updated_at = ?3
+                     WHERE reservation_id = ?1
+                       AND status = 'active'
+                       AND (claimed_instance_id IS NULL OR claimed_instance_id = '')",
+                    params![rsv_id, instance_id, now_str],
+                )?;
+                if changed != 1 {
+                    return Err(CloudError::Conflict(format!(
+                        "中转流量预留 `{rsv_id}` 认领竞争失败，已被其他中转实例认领"
+                    )));
+                }
+                false
+            }
+        };
+
+        tx.commit()?;
+        RelayReservationClaimResult {
+            reservation_id: rsv_id.to_string(),
+            relay_id: row_relay_id,
+            claimed_instance_id: instance_id.to_string(),
+            reserved_bytes: reserved_bytes.max(0) as u64,
+            consumed_bytes: consumed_bytes.max(0) as u64,
+            already_claimed_by_self,
+        }
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "reservation_id": claimed.reservation_id,
+        "relay_id": claimed.relay_id,
+        "claimed_instance_id": claimed.claimed_instance_id,
+        "reserved_bytes": claimed.reserved_bytes,
+        "consumed_bytes": claimed.consumed_bytes,
+        "already_claimed_by_self": claimed.already_claimed_by_self
     })))
 }
 

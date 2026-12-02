@@ -37,8 +37,8 @@ use crate::payment_providers::{WechatCertStatus, WechatCertStore, WechatPlatform
 use crate::pg_store::PgMirrorStore;
 use crate::security::{
     CloudMetrics, SecurityMiddlewareState, SharedRateLimiter, build_cors_layer,
-    default_cors_origins_from_env, default_rate_limit_from_env, prometheus_metrics,
-    rate_limit_middleware,
+    default_cors_origins_from_env, default_rate_limit_from_env,
+    default_trust_proxy_headers_from_env, prometheus_metrics, rate_limit_middleware,
 };
 use crate::storage::TemplateObjectStore;
 
@@ -113,6 +113,7 @@ pub struct CloudState {
     pub admin_totp_secret: Option<String>,
     pub cors_origins: Vec<String>,
     pub rate_limit_per_min: u32,
+    pub trust_proxy_headers: bool,
     pub stripe_secret_key: Option<String>,
     pub stripe_api_base: String,
     pub stripe_webhook_secret: Option<String>,
@@ -290,6 +291,7 @@ impl CloudState {
             admin_totp_secret,
             cors_origins: default_cors_origins_from_env(),
             rate_limit_per_min: default_rate_limit_from_env(),
+            trust_proxy_headers: default_trust_proxy_headers_from_env(),
             stripe_secret_key,
             stripe_api_base,
             stripe_webhook_secret,
@@ -345,6 +347,11 @@ impl CloudState {
 
     pub fn with_rate_limit_per_min(mut self, limit_per_min: u32) -> Self {
         self.rate_limit_per_min = limit_per_min;
+        self
+    }
+
+    pub fn with_trust_proxy_headers(mut self, trust: bool) -> Self {
+        self.trust_proxy_headers = trust;
         self
     }
 
@@ -673,6 +680,7 @@ pub fn build_router(state: CloudState) -> Router {
     let sec_state = SecurityMiddlewareState {
         limiter: Arc::new(SharedRateLimiter::from_state(&state)),
         metrics: state.metrics.clone(),
+        trust_proxy_headers: state.trust_proxy_headers,
     };
     let cors_layer = build_cors_layer(&state.cors_origins);
     let large_upload_limit = DefaultBodyLimit::max(36 * 1024 * 1024);
@@ -720,6 +728,10 @@ pub fn build_router(state: CloudState) -> Router {
             post(payment_providers::provider_webhook),
         )
         .route("/v1/internal/relay/usage", post(billing::ingest_relay_usage))
+        .route(
+            "/v1/internal/relay/reservations/claim",
+            post(collab::claim_relay_reservation),
+        )
         // Template Marketplace, Security Scan, Binary Upload & 10,000+ ACL
         .route(
             "/v1/templates",
@@ -995,7 +1007,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let s_clone = state.clone();
         let h = tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(s_clone)).await;
+            let _ = axum::serve(
+                listener,
+                build_router(s_clone).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
         });
         (dir, state, format!("http://{addr}"), h)
     }
@@ -1780,7 +1796,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let h = tokio::spawn(async move {
-            let _ = axum::serve(listener, build_router(state)).await;
+            let _ = axum::serve(
+                listener,
+                build_router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
         });
         (format!("http://{addr}"), h)
     }
@@ -11939,11 +11959,44 @@ mod tests {
         let usage_posts = Arc::new(AtomicUsize::new(0));
 
         let proxy_cloud = cloud_url.clone();
+        let proxy_cloud_claim = cloud_url.clone();
         let proxy_in_flight = in_flight_notify.clone();
         let proxy_proceed = proceed_notify.clone();
         let proxy_posts = usage_posts.clone();
-        let proxy_router = axum::Router::new().route(
-            "/v1/internal/relay/usage",
+        let proxy_router = axum::Router::new()
+            .route(
+                "/v1/internal/relay/reservations/claim",
+                axum::routing::post(
+                    move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                        let target = format!("{proxy_cloud_claim}/v1/internal/relay/reservations/claim");
+                        async move {
+                            let sig = headers
+                                .get("X-Relay-Signature")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let c = reqwest::Client::builder().no_proxy().build().unwrap();
+                            let resp = c
+                                .post(&target)
+                                .header("X-Relay-Signature", sig)
+                                .header("Content-Type", "application/json")
+                                .body(body.to_vec())
+                                .send()
+                                .await
+                                .unwrap();
+                            let status = resp.status();
+                            let bytes = resp.bytes().await.unwrap();
+                            (
+                                status,
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                bytes,
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/v1/internal/relay/usage",
             axum::routing::post(
                 move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
                     let target = format!("{proxy_cloud}/v1/internal/relay/usage");
@@ -12629,7 +12682,8 @@ mod tests {
             "admin_sec".into(),
         )
         .unwrap()
-        .with_rate_limit_per_min(4);
+        .with_rate_limit_per_min(4)
+        .with_trust_proxy_headers(true);
         let (base_a, handle_a) = spawn_cloud_with_state(state_a).await;
 
         let db_b = CloudDb::open(&db_path).unwrap();
@@ -12642,7 +12696,8 @@ mod tests {
             "admin_sec".into(),
         )
         .unwrap()
-        .with_rate_limit_per_min(4);
+        .with_rate_limit_per_min(4)
+        .with_trust_proxy_headers(true);
         let (base_b, handle_b) = spawn_cloud_with_state(state_b).await;
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -14096,8 +14151,9 @@ mod tests {
         }
 
         let rate_mw = extract_rust_fn_body(sec_src, "pub async fn rate_limit_middleware(");
-        if let Some(code_idx) = rate_mw.find("\"code\"") {
-            let after_key = &rate_mw[code_idx + "\"code\"".len()..];
+        let mut mw_pos = 0usize;
+        while let Some(code_idx) = rate_mw[mw_pos..].find("\"code\"") {
+            let after_key = &rate_mw[mw_pos + code_idx + "\"code\"".len()..];
             if let Some(q1) = after_key.find('"') {
                 let tail = &after_key[q1 + 1..];
                 if let Some(q2) = tail.find('"') {
@@ -14107,6 +14163,7 @@ mod tests {
                     }
                 }
             }
+            mw_pos += code_idx + "\"code\"".len();
         }
 
         codes
@@ -14178,8 +14235,8 @@ mod tests {
         let router_ops = extract_axum_router_operations(lib_src);
         let router_paths: std::collections::BTreeSet<String> =
             router_ops.iter().map(|(_, p)| p.clone()).collect();
-        assert_eq!(router_paths.len(), 65, "expected 65 Axum route paths");
-        assert_eq!(router_ops.len(), 71, "expected 71 Axum HTTP operations");
+        assert_eq!(router_paths.len(), 66, "expected 66 Axum route paths");
+        assert_eq!(router_ops.len(), 72, "expected 72 Axum HTTP operations");
 
         let paths_map = doc
             .get("paths")
@@ -14406,5 +14463,656 @@ mod tests {
                 "dangling OpenAPI $ref `{r}`"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn r11_two_live_relays_with_same_relay_id_cannot_double_spend_2048b_reservation() {
+        use tokio::sync::Barrier;
+
+        let (_dir, _state, cloud_url, cloud_handle) = spawn_cloud("r11-same-id").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let meta_pub: serde_json::Value = client
+            .get(format!("{cloud_url}/v1/meta/relay-public-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let relay_pub = meta_pub["public_key_b64"].as_str().unwrap().to_string();
+
+        // Spin up TWO live axum Relay servers intentionally misconfigured with the EXACT SAME relay_id!
+        let dir_r1 = TempDir::new("r11-dup-1");
+        let dir_r2 = TempDir::new("r11-dup-2");
+        let r1_state = RelayState::new_with_data_dir(
+            relay_pub.clone(),
+            Some(cloud_url.clone()),
+            "internal_sec".into(),
+            Some(&dir_r1.0),
+        )
+        .unwrap()
+        .with_relay_id("relay-shared-dup");
+        let r2_state = RelayState::new_with_data_dir(
+            relay_pub.clone(),
+            Some(cloud_url.clone()),
+            "internal_sec".into(),
+            Some(&dir_r2.0),
+        )
+        .unwrap()
+        .with_relay_id("relay-shared-dup");
+        assert_eq!(r1_state.relay_id, "relay-shared-dup");
+        assert_eq!(r2_state.relay_id, "relay-shared-dup");
+        assert_ne!(
+            r1_state.instance_id, r2_state.instance_id,
+            "each live Relay must have a unique per-boot instance_id"
+        );
+        let r1_ref = r1_state.clone();
+        let r2_ref = r2_state.clone();
+
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_r1 = format!("http://{}", l1.local_addr().unwrap());
+        let h1 = tokio::spawn(async move {
+            let _ = axum::serve(l1, build_relay_router(r1_state)).await;
+        });
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_r2 = format!("http://{}", l2.local_addr().unwrap());
+        let h2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, build_relay_router(r2_state)).await;
+        });
+
+        // 1. Sequential double-spend attempt on a 2048B reservation (1500B on Relay 1, then 1500B on Relay 2)
+        let (uid, tok) = register_and_pay(&client, &cloud_url, "r11-seq@p2p.test", true).await;
+        let sp: serde_json::Value = client
+            .post(format!("{cloud_url}/v1/shared-projects"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "name": "R11 Same Relay ID Seq" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
+
+        let burn = serde_json::to_vec(&serde_json::json!({
+            "reports": [{
+                "event_id": "ev_r11_burn_seq",
+                "user_id": uid,
+                "shared_project_id": sp_id,
+                "bytes": db::ONE_TB_BYTES - 2048
+            }]
+        }))
+        .unwrap();
+        assert!(
+            client
+                .post(format!("{cloud_url}/v1/internal/relay/usage"))
+                .header("X-Relay-Signature", sign_hmac_b64("internal_sec", &burn))
+                .header("Content-Type", "application/json")
+                .body(burn)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+
+        let tkt_1: RelayTicket = serde_json::from_value(
+            client
+                .post(format!("{cloud_url}/v1/shared-projects/{sp_id}/relay-ticket"))
+                .bearer_auth(&tok)
+                .json(&serde_json::json!({
+                    "node_id": "nd_r11_1",
+                    "relay_id": "relay-shared-dup"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["ticket"]
+                .clone(),
+        )
+        .unwrap();
+        let tkt_2: RelayTicket = serde_json::from_value(
+            client
+                .post(format!("{cloud_url}/v1/shared-projects/{sp_id}/relay-ticket"))
+                .bearer_auth(&tok)
+                .json(&serde_json::json!({
+                    "node_id": "nd_r11_2",
+                    "relay_id": "relay-shared-dup"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["ticket"]
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(tkt_1.reserved_bytes, 2048);
+        assert_eq!(tkt_1.reservation_id, tkt_2.reservation_id);
+
+        // Relay 1 claims reservation and relays 1500B -> 200 OK
+        let up_r1 = client
+            .put(format!("{url_r1}/v1/relay/chunks/r11_seq_1/0"))
+            .header("X-Relay-Ticket", tkt_1.to_header_b64().unwrap())
+            .body(vec![0x11u8; 1500])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up_r1.status(), StatusCode::OK);
+
+        // Relay 2 (same relay_id!) attempts 1500B on same reservation via tkt_1 AND tkt_2 -> REJECTED 409 BEFORE relaying!
+        for (idx, tkt) in [&tkt_1, &tkt_2].into_iter().enumerate() {
+            let up_r2 = client
+                .put(format!("{url_r2}/v1/relay/chunks/r11_seq_dup_{idx}/0"))
+                .header("X-Relay-Ticket", tkt.to_header_b64().unwrap())
+                .body(vec![0x22u8; 1500])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                up_r2.status(),
+                StatusCode::CONFLICT,
+                "second Relay with same relay_id must be rejected with 409 Conflict before relaying bytes"
+            );
+        }
+        assert_eq!(r2_ref.meter.total_for_user(&uid), 0);
+        assert_eq!(r2_ref.meter.pending_bytes(), 0);
+        assert_eq!(r2_ref.store.stats_counts().unwrap().1, 0);
+
+        // Relay 1 can still consume its remaining 548B (1500 + 548 = 2048B), and +1B fails with 402!
+        let up_r1_rem = client
+            .put(format!("{url_r1}/v1/relay/chunks/r11_seq_rem/0"))
+            .header("X-Relay-Ticket", tkt_1.to_header_b64().unwrap())
+            .body(vec![0x33u8; 548])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up_r1_rem.status(), StatusCode::OK);
+        let up_r1_over = client
+            .put(format!("{url_r1}/v1/relay/chunks/r11_seq_over/0"))
+            .header("X-Relay-Ticket", tkt_1.to_header_b64().unwrap())
+            .body(vec![0x44u8; 1])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up_r1_over.status(), StatusCode::PAYMENT_REQUIRED);
+
+        assert!(
+            client
+                .post(format!("{url_r1}/v1/relay/flush"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(
+            client
+                .post(format!("{url_r2}/v1/relay/flush"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let me_seq: serde_json::Value = client
+            .get(format!("{cloud_url}/v1/me"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_seq["relay_total_used_bytes"], db::ONE_TB_BYTES);
+        assert_eq!(me_seq["relay_remaining_bytes"], 0);
+        assert_eq!(r1_ref.meter.total_for_user(&uid), 2048);
+
+        // 2. Concurrent Barrier race across Relay 1 & Relay 2 with the exact same 2048B reservation!
+        let (uid_race, tok_race) =
+            register_and_pay(&client, &cloud_url, "r11-race@p2p.test", true).await;
+        let sp_race: serde_json::Value = client
+            .post(format!("{cloud_url}/v1/shared-projects"))
+            .bearer_auth(&tok_race)
+            .json(&serde_json::json!({ "name": "R11 Concurrent Race" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sp_race_id = sp_race["shared_project_id"].as_str().unwrap().to_string();
+        let burn_race = serde_json::to_vec(&serde_json::json!({
+            "reports": [{
+                "event_id": "ev_r11_burn_race",
+                "user_id": uid_race,
+                "shared_project_id": sp_race_id,
+                "bytes": db::ONE_TB_BYTES - 2048
+            }]
+        }))
+        .unwrap();
+        assert!(
+            client
+                .post(format!("{cloud_url}/v1/internal/relay/usage"))
+                .header("X-Relay-Signature", sign_hmac_b64("internal_sec", &burn_race))
+                .header("Content-Type", "application/json")
+                .body(burn_race)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+
+        let tkt_race: RelayTicket = serde_json::from_value(
+            client
+                .post(format!(
+                    "{cloud_url}/v1/shared-projects/{sp_race_id}/relay-ticket"
+                ))
+                .bearer_auth(&tok_race)
+                .json(&serde_json::json!({
+                    "node_id": "nd_r11_race",
+                    "relay_id": "relay-shared-dup",
+                    "requested_bytes": 2048
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["ticket"]
+                .clone(),
+        )
+        .unwrap();
+        let hdr_race = tkt_race.to_header_b64().unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut race_handles = Vec::new();
+        for (idx, relay_url) in [url_r1.clone(), url_r2.clone()].into_iter().enumerate() {
+            let b = barrier.clone();
+            let c = client.clone();
+            let h = hdr_race.clone();
+            race_handles.push(tokio::spawn(async move {
+                b.wait().await;
+                c.put(format!("{relay_url}/v1/relay/chunks/r11_race_{idx}/0"))
+                    .header("X-Relay-Ticket", h)
+                    .body(vec![0x55u8; 1500])
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            }));
+        }
+        let s1 = race_handles.remove(0).await.unwrap();
+        let s2 = race_handles.remove(0).await.unwrap();
+        assert!(
+            (s1 == StatusCode::OK && s2 == StatusCode::CONFLICT)
+                || (s1 == StatusCode::CONFLICT && s2 == StatusCode::OK),
+            "exactly one Relay must claim reservation (200) and the other must be rejected (409), got ({s1}, {s2})"
+        );
+
+        assert!(
+            client
+                .post(format!("{url_r1}/v1/relay/flush"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        assert!(
+            client
+                .post(format!("{url_r2}/v1/relay/flush"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let me_race: serde_json::Value = client
+            .get(format!("{cloud_url}/v1/me"))
+            .bearer_auth(&tok_race)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            me_race["relay_total_used_bytes"],
+            (db::ONE_TB_BYTES - 2048) + 1500
+        );
+        assert_eq!(me_race["relay_remaining_bytes"], 548);
+
+        // 3. Non-prod Relays without explicit WPMMCC_RELAY_ID get distinct persisted relay-<uuid> IDs
+        //    and cannot double-spend a default reservation either.
+        let dir_auto_a = TempDir::new("r11-auto-a");
+        let dir_auto_b = TempDir::new("r11-auto-b");
+        let auto_a = RelayState::new_with_config(
+            relay_pub.clone(),
+            Some(cloud_url.clone()),
+            "internal_sec".into(),
+            Some(&dir_auto_a.0),
+            None,
+        )
+        .unwrap();
+        let auto_b = RelayState::new_with_config(
+            relay_pub,
+            Some(cloud_url.clone()),
+            "internal_sec".into(),
+            Some(&dir_auto_b.0),
+            None,
+        )
+        .unwrap();
+        assert_ne!(auto_a.relay_id, "relay-default");
+        assert_ne!(auto_b.relay_id, "relay-default");
+        assert_ne!(auto_a.relay_id, auto_b.relay_id);
+
+        h1.abort();
+        h2.abort();
+        cloud_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn r13_untrusted_cf_connecting_ip_cannot_bypass_rate_limit_and_db_failure_fails_closed_503()
+    {
+        // Part A: Default `trust_proxy_headers = false` ignores spoofed CF-Connecting-IP / X-Forwarded-For / X-Real-IP
+        let dir_a = TempDir::new("r13-untrusted");
+        let db_a = CloudDb::open(&dir_a.0.join("cloud.sqlite")).unwrap();
+        let state_a = CloudState::new(
+            db_a,
+            dir_a.0.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_rate_limit_per_min(3)
+        .with_trust_proxy_headers(false);
+        let state_a_ref = state_a.clone();
+        let (base_a, handle_a) = spawn_cloud_with_state(state_a).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for i in 1..=3 {
+            let r = client
+                .post(format!("{base_a}/v1/auth/login"))
+                .header("CF-Connecting-IP", format!("198.51.100.{i}"))
+                .header("X-Forwarded-For", format!("203.0.113.{i}"))
+                .header("X-Real-IP", format!("192.0.2.{i}"))
+                .json(&serde_json::json!({
+                    "email": "spoof@r13.test",
+                    "password": "wrongpassword"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+        // 4th attempt with yet another spoofed CF-Connecting-IP MUST hit 429 based on peer socket IP!
+        let spoof_blocked = client
+            .post(format!("{base_a}/v1/auth/login"))
+            .header("CF-Connecting-IP", "198.51.100.99")
+            .header("X-Forwarded-For", "203.0.113.99")
+            .header("X-Real-IP", "192.0.2.99")
+            .json(&serde_json::json!({
+                "email": "spoof@r13.test",
+                "password": "wrongpassword"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spoof_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Same check on /v1/admin/auth/login: rotating spoofed CF-Connecting-IP CANNOT bypass limit!
+        for i in 1..=3 {
+            let r = client
+                .post(format!("{base_a}/v1/admin/auth/login"))
+                .header("CF-Connecting-IP", format!("198.51.100.{}", 10 + i))
+                .json(&serde_json::json!({
+                    "email": "admin-spoof@r13.test",
+                    "password": "wrongpassword"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+        let admin_spoof_blocked = client
+            .post(format!("{base_a}/v1/admin/auth/login"))
+            .header("CF-Connecting-IP", "198.51.100.250")
+            .json(&serde_json::json!({
+                "email": "admin-spoof@r13.test",
+                "password": "wrongpassword"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin_spoof_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Part B: Rate-limit DB failure fails CLOSED (503) on auth/admin mutation routes!
+        {
+            let conn = state_a_ref.db.conn.lock().expect("db lock");
+            conn.execute("DROP TABLE rate_limit_buckets", []).unwrap();
+        }
+        let auth_503 = client
+            .post(format!("{base_a}/v1/auth/login"))
+            .json(&serde_json::json!({
+                "email": "failclosed@r13.test",
+                "password": "wrongpassword"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auth_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let auth_503_body: serde_json::Value = auth_503.json().await.unwrap();
+        assert_eq!(auth_503_body["code"], "SERVICE_UNAVAILABLE");
+
+        let admin_login_503 = client
+            .post(format!("{base_a}/v1/admin/auth/login"))
+            .json(&serde_json::json!({
+                "email": "failclosed-admin@r13.test",
+                "password": "wrongpassword"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin_login_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let admin_mut_503 = client
+            .post(format!("{base_a}/v1/admin/users/usr_missing/status"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({ "status": "banned" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin_mut_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Non-auth/non-admin routes remain resilient (health=200, template acquire=404 not 503).
+        assert_eq!(
+            client
+                .get(format!("{base_a}/health"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base_a}/v1/templates/tpl_missing/acquire"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        handle_a.abort();
+
+        // Part C: Router served WITHOUT ConnectInfo extension safely falls back to `"direct"`
+        // without panicking and still ignores spoofed CF-Connecting-IP when untrusted.
+        let dir_no_ci = TempDir::new("r13-no-connectinfo");
+        let db_no_ci = CloudDb::open(&dir_no_ci.0.join("cloud.sqlite")).unwrap();
+        let state_no_ci = CloudState::new(
+            db_no_ci,
+            dir_no_ci.0.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_rate_limit_per_min(2)
+        .with_trust_proxy_headers(false);
+        let l_no_ci = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_no_ci = format!("http://{}", l_no_ci.local_addr().unwrap());
+        let h_no_ci = tokio::spawn(async move {
+            let _ = axum::serve(l_no_ci, build_router(state_no_ci)).await;
+        });
+        for i in 1..=2 {
+            let r = client
+                .post(format!("{base_no_ci}/v1/auth/login"))
+                .header("CF-Connecting-IP", format!("198.51.100.{i}"))
+                .json(&serde_json::json!({
+                    "email": "noci@r13.test",
+                    "password": "wrongpassword"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+        let no_ci_429 = client
+            .post(format!("{base_no_ci}/v1/auth/login"))
+            .header("CF-Connecting-IP", "198.51.100.77")
+            .json(&serde_json::json!({
+                "email": "noci@r13.test",
+                "password": "wrongpassword"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_ci_429.status(), StatusCode::TOO_MANY_REQUESTS);
+        h_no_ci.abort();
+
+        // Part D: Explicit `trust_proxy_headers = true` honors forwarded IP headers behind trusted proxy.
+        let dir_trust = TempDir::new("r13-trusted");
+        let db_trust = CloudDb::open(&dir_trust.0.join("cloud.sqlite")).unwrap();
+        let state_trust = CloudState::new(
+            db_trust,
+            dir_trust.0.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_rate_limit_per_min(2)
+        .with_trust_proxy_headers(true);
+        let (base_trust, handle_trust) = spawn_cloud_with_state(state_trust).await;
+        for _ in 0..2 {
+            let r = client
+                .post(format!("{base_trust}/v1/auth/login"))
+                .header("X-Forwarded-For", "198.51.100.50")
+                .json(&serde_json::json!({
+                    "email": "trusted@r13.test",
+                    "password": "wrongpassword"
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+        let trusted_429 = client
+            .post(format!("{base_trust}/v1/auth/login"))
+            .header("X-Forwarded-For", "198.51.100.50")
+            .json(&serde_json::json!({
+                "email": "trusted@r13.test",
+                "password": "wrongpassword"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(trusted_429.status(), StatusCode::TOO_MANY_REQUESTS);
+        let distinct_ip_ok = client
+            .post(format!("{base_trust}/v1/auth/login"))
+            .header("X-Forwarded-For", "198.51.100.51")
+            .json(&serde_json::json!({
+                "email": "trusted@r13.test",
+                "password": "wrongpassword"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(distinct_ip_ok.status(), StatusCode::UNAUTHORIZED);
+        handle_trust.abort();
+    }
+
+    #[tokio::test]
+    async fn r09_cloud_publish_rejects_unsupported_wizard_schema_field_types() {
+        let (_dir, _state, base, handle) = spawn_cloud("r09-wiz").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, tok) = register_and_pay(&client, &base, "r09-author@tpl.test", true).await;
+
+        for (slug, wiz_json) in [
+            (
+                "bad-wiz-array",
+                br#"{"type":"object","properties":{"items":{"type":"array","default":["a","b"]}}}"#.as_slice(),
+            ),
+            (
+                "bad-wiz-object",
+                br#"{"fields":[{"key":"nested","type":"object"}]}"#.as_slice(),
+            ),
+            (
+                "bad-wiz-unknown",
+                br#"{"fields":[{"key":"custom","type":"binary"}]}"#.as_slice(),
+            ),
+        ] {
+            let pkg = make_test_tar_zst(vec![
+                (
+                    "template.json",
+                    tar::EntryType::Regular,
+                    br#"{"schema_version":"1.0","template_id":"t-r09","profile":"web"}"#,
+                ),
+                ("wizard.schema.json", tar::EntryType::Regular, wiz_json),
+                (
+                    "scaffold/wpmmcc.json",
+                    tar::EntryType::Regular,
+                    br#"{"schema_version":"1.0"}"#,
+                ),
+                (
+                    "scaffold/workspace.toml",
+                    tar::EntryType::Regular,
+                    b"schema_version = \"1.0\"\n",
+                ),
+                ("scaffold/AGENTS.md", tar::EntryType::Regular, b"# AGENTS"),
+                (
+                    "scaffold/standards/constitution.md",
+                    tar::EntryType::Regular,
+                    b"# Constitution",
+                ),
+            ]);
+            let resp = client
+                .post(format!("{base}/v1/templates/upload"))
+                .bearer_auth(&tok)
+                .header("X-Template-Slug", slug)
+                .header("X-Template-Name", "Bad Wizard")
+                .header("X-Template-Profile", "web")
+                .body(pkg)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "cloud publish must reject unsupported wizard field type for {slug}"
+            );
+        }
+
+        handle.abort();
     }
 }

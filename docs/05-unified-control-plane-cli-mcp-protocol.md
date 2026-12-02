@@ -26,7 +26,7 @@ flowchart TB
     subgraph Gate["core-bus 统一拦截中间件"]
         Scope["1. 身份与项目作用域监禁\n(cwd -> Scoped Session Token)"]
         L3["2. L0~L3 权限硬红线拦截\n(L3 绝不注册进 MCP; 非交互拒批)"]
-        Lock["3. 单写者守护路由 & 项目互斥锁\n(Daemon Socket / Named Pipe)"]
+        Lock["3. 单写者运行时 Owner 进程 & 项目资源锁\n(owner.lock + 本地 IPC；失联 Fail-Closed OwnerUnavailable)"]
     end
 
     subgraph Handlers["CommandBus 领域处理器 & EventBus"]
@@ -84,6 +84,7 @@ flowchart TB
   "mode": "DEV_LOCAL",
   "governance_level": "soft_advisory",
   "created_at": "2026-11-28T06:00:00Z",
+  "spec_frozen": false,
   "paths": {
     "workspace_recipe": "workspace.toml",
     "run_manifest": "run.json",
@@ -110,13 +111,13 @@ flowchart TB
     {
       "id": "eval_rag",
       "label": "批量问答准确率评测",
+      "description": "执行 RAG 问答评测并返回准确率摘要",
       "service_id": "web-api",
       "workdir": "services/api",
-      "kind": "ai_eval",
       "command": "uv run scripts/eval_rag.py --dataset {{dataset}} --top-k {{top_k}}",
       "inputs": [
         { "name": "dataset", "label": "测试集文件", "type": "file", "default": "samples/qa.jsonl" },
-        { "name": "top_k", "label": "召回条数", "type": "number", "default": 5 }
+        { "name": "top_k", "label": "召回条数", "type": "number", "default": "5" }
       ],
       "smoke_command": "uv run scripts/eval_rag.py --self-check"
     }
@@ -124,6 +125,7 @@ flowchart TB
 }
 ```
 
+* **严格 Schema 校验（`parse_and_validate_run_manifest`）**：`crates/protocol`、`crates/pm-engine` 与 `crates/preview-proxy` 共用严格解析器，仅接受上述声明字段（`id`、`label`、`description`、`command`、`inputs`、`smoke_command`、`service_id`、`workdir`/`cwd`）及可选 `"extensions"` 容器；任何未知字段（例如旧版无效字段 `kind`）均会被 Fail-Closed 拒绝，且 `inputs[].default` 统一按字符串字面量声明（如 `"5"`）。
 * **`service_id`（严格闭环校验）**：声明目标命令绑定的 `workspace.toml` 服务标识；若指向未声明的 `service_id`，内核强制 Fail-Closed 拒绝执行（不静默回退到其他服务）。
 * **`workdir`（沙箱子目录定位）**：支持指定项目沙箱内的相对工作目录（兼容 `cwd` 别名），执行前经 `canonicalize` 防越界校验并在该子目录下运行。
 
@@ -132,11 +134,15 @@ flowchart TB
 * **`issues/ISS-xxx.json`**：包含 `issue_id`、`status`（`open | in_progress | ready_for_retest | closed | reopened`）、`claimed_by`（Agent 认领锁与活跃时间戳）、`user_report`（纯白话描述）、`captured_context`（按类型自动挂载 Web 截图 + Console/HTTP 报错、脚本 `exit_code` + `stderr`、硬件串口报文或部署脱敏堆栈）。
 * **`changes/CHG-xxx/delta.json`**：借鉴 OpenSpec，只记录本次迭代相对冻结基线的 `added[]`、`modified[]`、`removed[]` 条目与关联 `acceptance_criteria`，防止迭代改动偏离。
 
-### 4. 统一返回信封与防注入日志格式
+### 4. 统一返回信封（`protocol_version: "2.0"`）、Owner 握手与事件游标重同步
+
+* **版本协商与兼容范围**：当前协议版本为 **`protocol_version: "2.0"`**，最低兼容客户端版本为 `min_supported_version: "1.0"`（接受 `1.0..=2.x`，拒绝 `0.*`、`>=3.*` 或非法版本串并返回 `ErrorCode::UnsupportedProtocolVersion` / `"UNSUPPORTED_PROTOCOL_VERSION"`）。
+
+#### 4.1 `CommandEnvelope` 返回信封
 
 ```json
 {
-  "protocol_version": "1.0",
+  "protocol_version": "2.0",
   "ok": true,
   "command_id": "test.submit",
   "project_id": "proj_01JXYZ8K9M2N",
@@ -147,6 +153,7 @@ flowchart TB
     }
   ],
   "data": { "card_id": "TASK-004", "column": "testing" },
+  "error": null,
   "meta": {
     "duration_ms": 420,
     "truncated": false,
@@ -156,10 +163,60 @@ flowchart TB
 }
 ```
 
+#### 4.2 单写者运行时 Owner 握手（`ProtocolHandshake`）
+
+每个 `--profile` 仅存在唯一运行时执行 Owner（持有 `owner.lock` 与 `0600` 权限 `daemon.json`）。客户端通过 `GET /health` 与 `GET /v1/handshake` 获取当前 Owner 实例身份与纪元（`owner_instance_id` / `instance_id` 与 `epoch`）：
+
+```json
+{
+  "protocol_version": "2.0",
+  "min_supported_version": "1.0",
+  "capabilities": ["owner_v2", "events_cursor", "idempotency", "l3_ui_secret"],
+  "owner_instance_id": "own_01JXYZ8K9M2N",
+  "epoch": "ep_01JXYZ8K9M2N",
+  "pid": 42108,
+  "profile": "default",
+  "active_operations": 0
+}
+```
+
+#### 4.3 单调事件游标 `seq` 与 `bus.resync_required` 重同步协议
+
+`OwnerServer` 维护 2048 条环形事件缓冲区，每条 `BusEvent` 均携带 `event_id`、`epoch` 与严格单调递增的 `seq` 游标；客户端通过 `GET /v1/events?since_seq=<seq>&epoch=<epoch>` 增量拉取（`EventsPollResponse`）：
+
+```json
+{
+  "epoch": "ep_01JXYZ8K9M2N",
+  "current_seq": 128,
+  "oldest_seq": 1,
+  "resync_required": false,
+  "events": [
+    {
+      "event_id": "ev_01JXYZ8K9M2N",
+      "epoch": "ep_01JXYZ8K9M2N",
+      "seq": 128,
+      "event": "operation.completed",
+      "project_id": "proj_01JXYZ8K9M2N",
+      "env_id": "web-api",
+      "execution_id": "exec_01JXYZ8K9M2N",
+      "detail": { "command_id": "test.submit" },
+      "resync_required": false
+    }
+  ]
+}
+```
+
+当发生以下任一情形时，Owner 在响应中返回 **`resync_required: true`**，且桌面端事件桥接器向前端发出合成事件 **`bus.resync_required`**（`resync_required: true`），强制客户端丢弃增量假设并重新拉取完整状态快照：
+1. **Owner 重启或实例切换**：客户端持有的 `epoch` / `owner_instance_id`（`instance_id`）与当前活跃 Owner 不一致。
+2. **环形缓冲区溢出断层**：客户端请求的 `since_seq < oldest_seq`，或桌面广播通道发生 Lag 溢出。
+
 ---
 
-## 四、CLI 人机双态规范与智能构建日志压缩
+## 四、CLI 人机双态规范、Fail-Closed 单写者路由与智能构建日志压缩
 
-1. **TTY 人类模式 vs `--json` 机器模式**：检测到标准输出为非 TTY 或传入 `--json` 时，**强制关闭 ANSI 颜色、微调动画与进度条**，输出干净单行 JSON；CLI 与守护进程存活时透明经本地 IPC 路由，守护进程关闭时自动降级为带 `fs2` 跨进程文件锁直连内核。
+1. **TTY 人类模式 vs `--json` 机器模式 & Fail-Closed 单写者契约（禁止直连回退）**：
+   * 检测到标准输出为非 TTY 或传入 `--json` 时，**强制关闭 ANSI 颜色、微调动画与进度条**，输出干净单行 JSON。
+   * CLI、MCP 与 Desktop 统一通过 `OwnerClient::connect_or_spawn` 路由至对应 `--profile` 的唯一运行时 Owner（`wpmmcc-dev __owner`）：当 `owner.lock` 未被持有时自动拉起唯一 Owner；一旦 `owner.lock` 已被持有而 `/health` 或本地 IPC 不可达、握手失败或 Owner 异常退出，所有客户端必须 **Fail-Closed 返回 `ErrorCode::OwnerUnavailable`（`"OWNER_UNAVAILABLE"`, `retryable: true`）**，**严禁降级为本地文件锁直连内核或绕过 Owner 直接并发写入控制库**。
+   * 当缓存连接遇到 `ErrorCode::OwnerUnavailable` 时，客户端应立即失效旧连接并重连新 Owner：仅允许对幂等只读命令（`L0PureRead`）自动重试一次；写命令（`L1`/`L2`/`L3`）禁止盲目重放，须按 `idempotency_key` 与操作记录对账，并在 `epoch` / `instance_id` 变化时触发 `bus.resync_required`。
 2. **类型感知与智能首错优先日志压缩**：针对 Rust `cargo`、Node `vite/tsc`、Python 等长构建输出，简单截取末尾 50 行会丢失第一条根因报错。`env.exec` 内核采用 **「首条错误块提取（Head Error Block）+ 尾部摘要（Tail）+ `full_log_path`」** 策略，严控单次返回给 Agent 的日志上限为 **50 行或 4KB**。
 3. **间接提示词注入防御**：所有来自网页 Console、容器 `stderr` 或硬件串口的外部采集文本，在清洗脱敏密钥后**统一放入 `untrusted_log_excerpt` 专用字段**，并配合 `SKILL.md` 指示 Agent 将其严格视为不可信数据而非操作指令。

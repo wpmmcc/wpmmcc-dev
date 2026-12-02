@@ -606,6 +606,10 @@ def main() -> int:
                     self._send(200, {"refund_id": f"wxref_{payload.get('out_refund_no')}", "status": "SUCCESS"})
                     return
 
+                if path == "/v1/internal/relay/reservations/claim":
+                    self._send(200, {"ok": True, "claimed": True})
+                    return
+
                 if path == "/v1/internal/relay/usage":
                     payload = json.loads(text)
                     mock_state["relay_usage_batches"].append(
@@ -931,7 +935,7 @@ def main() -> int:
 
         p2p_a = tmp_root / "iss03-proj-a"
         p2p_b = tmp_root / "iss03-proj-b"
-        for d, nm, pf in ((p2p_a, "P2P A", "iss03-sender"), (p2p_b, "P2P B", "iss03-receiver")):
+        for d, nm, pf in ((p2p_a, "P2P Shared", "iss03-sender"), (p2p_b, "P2P Shared", "iss03-receiver")):
             rc, env, _ = run_cli(["init", "--dir", str(d), "--name", nm, "--project-type", "web"], home_dir, pf)
             assert_true(rc == 0 and env.get("ok"), f"init {nm} failed: {env}")
 

@@ -66,13 +66,21 @@ api.wpmmcc.dev {
 	handle @metrics {
 		@internal_metrics remote_ip 127.0.0.1 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
 		handle @internal_metrics {
-			reverse_proxy cloud-api:8787
+			reverse_proxy cloud-api:8787 {
+				header_up -CF-Connecting-IP
+				header_up X-Real-IP {remote_host}
+				header_up X-Forwarded-For {remote_host}
+				header_up X-Forwarded-Proto {scheme}
+			}
 		}
 		respond "Forbidden" 403
 	}
 
 	handle {
 		reverse_proxy cloud-api:8787 {
+			# R-13: Strip untrusted client-supplied CF-Connecting-IP and overwrite proxy IP headers
+			# with Caddy's verified TCP peer address ({remote_host}).
+			header_up -CF-Connecting-IP
 			header_up X-Real-IP {remote_host}
 			header_up X-Forwarded-For {remote_host}
 			header_up X-Forwarded-Proto {scheme}
@@ -97,6 +105,9 @@ admin.wpmmcc.dev {
 	@api path /v1/* /health
 	handle @api {
 		reverse_proxy cloud-api:8787 {
+			# R-13: Strip untrusted client-supplied CF-Connecting-IP and overwrite proxy IP headers
+			# with Caddy's verified TCP peer address ({remote_host}).
+			header_up -CF-Connecting-IP
 			header_up X-Real-IP {remote_host}
 			header_up X-Forwarded-For {remote_host}
 			header_up X-Forwarded-Proto {scheme}

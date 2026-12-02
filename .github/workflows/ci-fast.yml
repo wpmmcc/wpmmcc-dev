@@ -35,10 +35,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Linux Tauri, keyring, psql & zstd deps
+      - name: Install Linux Tauri, keyring, psql, zstd & promtool deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd postgresql-client
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd postgresql-client prometheus
+          sudo systemctl stop prometheus || true
+          promtool --version
 
       - name: Install cargo-deny & verify commercial license & advisory firewall
         uses: taiki-e/install-action@cargo-deny
@@ -93,6 +95,12 @@ jobs:
 
       - name: Verify THIRD_PARTY_LICENSES.md parity & zero-OpenSSL/GPL compliance
         run: python3 scripts/generate-third-party-licenses.py --check
+
+      - name: Self-test release signing verifier
+        run: python3 scripts/verify-release-signing.py --self-test
+
+      - name: Validate Prometheus alert rules with promtool
+        run: promtool check rules deploy/alerts.yml
 
       - name: Run Public Beta Go/No-Go gate checks
         run: python3 scripts/public-beta-go-nogo.py

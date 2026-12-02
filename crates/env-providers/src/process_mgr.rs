@@ -85,6 +85,9 @@ impl ProcessManager {
         }
         let port_envs = service_port_env_vars(ctx, spec, allocated_port);
         for (k, v) in port_envs {
+            if ctx.explicit_env_keys.contains(&k) && effective_env.contains_key(&k) {
+                continue;
+            }
             effective_env.insert(k, v);
         }
 
@@ -1649,6 +1652,7 @@ mod tests {
             project_root: dir.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let spec = ServiceSpec {
             id: "svc".into(),
@@ -1744,6 +1748,7 @@ mod tests {
             project_root: dir.clone(),
             scoped_env: scoped_env.clone(),
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let spec = ServiceSpec {
             id: "api".into(),

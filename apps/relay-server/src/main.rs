@@ -12,8 +12,8 @@ use wpmmcc_relay_server::{RelayState, build_router, validate_relay_production_re
 struct RelayCli {
     #[arg(long, env = "WPMMCC_RELAY_LISTEN", default_value = "127.0.0.1:8788")]
     listen: String,
-    #[arg(long, env = "WPMMCC_RELAY_ID", default_value = "relay-default")]
-    relay_id: String,
+    #[arg(long, env = "WPMMCC_RELAY_ID")]
+    relay_id: Option<String>,
     #[arg(long, env = "WPMMCC_RELAY_DATA_DIR")]
     data_dir: Option<PathBuf>,
     #[arg(long, env = "WPMMCC_CLOUD_PUB_B64")]
@@ -56,16 +56,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_env_filter("info").init();
     let cli = RelayCli::parse();
 
-    validate_relay_production_readiness(&cli.listen, &cli.internal_hmac_secret)
-        .map_err(|e| format!("relay production readiness check failed: {e}"))?;
+    validate_relay_production_readiness(
+        &cli.listen,
+        &cli.internal_hmac_secret,
+        cli.relay_id.as_deref(),
+    )
+    .map_err(|e| format!("relay production readiness check failed: {e}"))?;
 
-    let state = RelayState::new_with_data_dir(
+    let state = RelayState::new_with_config(
         cli.cloud_pub_b64,
         cli.cloud_api_url.clone(),
         cli.internal_hmac_secret.clone(),
         cli.data_dir.as_deref(),
-    )?
-    .with_relay_id(cli.relay_id);
+        cli.relay_id.as_deref(),
+    )?;
 
     let flush_task = if let Some(cloud_url) = cli.cloud_api_url.clone() {
         let meter = state.meter.clone();
@@ -130,8 +134,16 @@ mod tests {
             "dGVzdC1wdWJrZXk=",
         ])
         .expect("RelayCli should parse --relay-id cleanly");
-        assert_eq!(cli.relay_id, "relay-edge-2");
+        assert_eq!(cli.relay_id.as_deref(), Some("relay-edge-2"));
         assert_eq!(cli.cloud_pub_b64, "dGVzdC1wdWJrZXk=");
         assert_eq!(cli.listen, "127.0.0.1:8788");
+
+        let cli_unset = RelayCli::try_parse_from([
+            "wpmmcc-relay-server",
+            "--cloud-pub-b64",
+            "dGVzdC1wdWJrZXk=",
+        ])
+        .expect("RelayCli should allow omitting --relay-id in non-prod");
+        assert_eq!(cli_unset.relay_id, None);
     }
 }

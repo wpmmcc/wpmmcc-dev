@@ -1,7 +1,7 @@
 //! Single Runtime Execution Owner (`A-01`), exclusive advisory lock (`owner.lock`),
 //! operation/execution tracking, cancellation, startup crash reconciliation, and `OwnerClient`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -38,7 +38,8 @@ use crate::daemon::{
 };
 use crate::{
     CallerContext, CommandBus, L3PendingRequest, ProfileConfig, WorkspaceServiceSummary,
-    caller_audit_identity,
+    caller_audit_identity, canonical_project_scope, canonical_request_sha256,
+    requires_l3_human_approval, write_secret_file_0600,
 };
 
 /// Exclusive advisory file lock guard held by the active profile runtime owner (`owner.lock`).
@@ -201,6 +202,48 @@ struct PreviewTelemetryQuery {
     project_dir: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct IdempotencyBinding {
+    caller_kind: String,
+    caller_id: String,
+    command_id: String,
+    project_scope: String,
+    request_fingerprint: String,
+}
+
+const MAX_PERSISTED_IDEMPOTENCY_BINDINGS: usize = 4096;
+
+fn load_idempotency_bindings(path: &Path) -> HashMap<String, IdempotencyBinding> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn persist_idempotency_bindings(path: &Path, map: &HashMap<String, IdempotencyBinding>) {
+    if let Ok(bytes) = serde_json::to_vec(map) {
+        let _ = write_secret_file_0600(path, &bytes);
+    }
+}
+
+fn compute_idempotency_project_scope(
+    request: &CommandRequest,
+    project_dir: Option<&Path>,
+    project_id: Option<&str>,
+) -> String {
+    if let CommandRequest::ProjectInit { dir, .. } = request {
+        let trimmed = dir.trim();
+        let p = Path::new(trimmed);
+        return fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_string();
+    }
+    project_id
+        .map(ToString::to_string)
+        .unwrap_or_else(|| canonical_project_scope(project_dir))
+}
+
 #[derive(Clone)]
 struct OwnerState {
     bus: CommandBus,
@@ -210,6 +253,8 @@ struct OwnerState {
     shutdown_tx: watch::Sender<bool>,
     shutting_down: Arc<AtomicBool>,
     cancelled_emitted: Arc<Mutex<HashSet<String>>>,
+    idempotency_bindings: Arc<Mutex<HashMap<String, IdempotencyBinding>>>,
+    idempotency_bindings_path: PathBuf,
 }
 
 /// Active single-runtime-owner server handle. Holds `owner.lock` until shutdown or drop.
@@ -331,6 +376,9 @@ impl OwnerServer {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let idempotency_bindings_path = profile.data_dir.join("owner-idempotency-bindings.json");
+        let loaded_bindings = load_idempotency_bindings(&idempotency_bindings_path);
+
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let state = OwnerState {
             bus: bus.clone(),
@@ -340,6 +388,8 @@ impl OwnerServer {
             shutdown_tx: shutdown_tx.clone(),
             shutting_down: Arc::new(AtomicBool::new(false)),
             cancelled_emitted: Arc::new(Mutex::new(HashSet::new())),
+            idempotency_bindings: Arc::new(Mutex::new(loaded_bindings)),
+            idempotency_bindings_path,
         };
 
         let app = build_owner_router(state);
@@ -663,6 +713,36 @@ async fn handle_dispatch(
             .into_response();
     }
 
+    let project_path = payload
+        .project_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    // A-01: Enforce caller authorization & MCP project scope jail BEFORE any idempotency lookup
+    // so unauthorized / cross-project / revoked callers NEVER receive cached responses.
+    if let Err(err) = state
+        .bus
+        .precheck_caller_scope_for_owner(&payload.caller, project_path.as_deref(), &payload.request)
+    {
+        let env = CommandEnvelope::<serde_json::Value>::failure(
+            command_id,
+            None,
+            err,
+            ResponseMeta::default(),
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(OwnerDispatchResponse {
+                operation_id: String::new(),
+                state: OperationState::Failed,
+                envelope: env,
+            }),
+        )
+            .into_response();
+    }
+
     let clean_idem_key = payload
         .idempotency_key
         .as_deref()
@@ -670,24 +750,86 @@ async fn handle_dispatch(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let project_path = payload
-        .project_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
     let (project_id, env_project_id, resource_scope) = state
         .bus
         .resolve_operation_scope(project_path.as_deref(), &payload.request);
 
     let operation_id = format!("op_{}", Uuid::new_v4().simple());
     let (caller_kind, caller_id) = caller_audit_identity(&payload.caller);
+    let idem_binding = if clean_idem_key.is_some() {
+        let request_fingerprint = match canonical_request_sha256(&payload.request) {
+            Ok(fp) => fp,
+            Err(err) => {
+                let env = CommandEnvelope::<serde_json::Value>::failure(
+                    command_id,
+                    project_id,
+                    err,
+                    ResponseMeta::default(),
+                );
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(OwnerDispatchResponse {
+                        operation_id: String::new(),
+                        state: OperationState::Failed,
+                        envelope: env,
+                    }),
+                )
+                    .into_response();
+            }
+        };
+        let project_scope = compute_idempotency_project_scope(
+            &payload.request,
+            project_path.as_deref(),
+            project_id.as_deref(),
+        );
+        Some(IdempotencyBinding {
+            caller_kind: caller_kind.to_string(),
+            caller_id: caller_id.clone(),
+            command_id: command_id.to_string(),
+            project_scope,
+            request_fingerprint,
+        })
+    } else {
+        None
+    };
 
-    if let Some(ref key) = clean_idem_key
+    if let (Some(key), Some(binding)) = (clean_idem_key.as_ref(), idem_binding.as_ref())
         && !state.bus.has_storage_init_error()
         && let Ok(Some(existing)) = state.bus.index().get_operation_by_idempotency_key(key)
     {
-        return idempotency_lookup_response(&existing, caller_kind, command_id, &project_id);
+        if requires_l3_human_approval(&payload.request)
+            && matches!(
+                payload.caller,
+                CallerContext::LocalCli {
+                    ref ui_nonce,
+                    ..
+                } if ui_nonce.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+            )
+        {
+            let env = CommandEnvelope::<serde_json::Value>::failure(
+                command_id,
+                project_id,
+                CommandError {
+                    code: ErrorCode::AuthHumanApprovalRequired,
+                    message: format!(
+                        "L3 高危指令 `{command_id}` 未携带有效人类审批票据，禁止通过 idempotency_key 重放缓存结果"
+                    ),
+                    hint: "请经桌面端人类审批并携带 --ui-ticket 执行。".to_string(),
+                    retryable: false,
+                },
+                ResponseMeta::default(),
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(OwnerDispatchResponse {
+                    operation_id: String::new(),
+                    state: OperationState::Failed,
+                    envelope: env,
+                }),
+            )
+                .into_response();
+        }
+        return idempotency_lookup_response(&state, &existing, binding, &project_id);
     }
 
     let now_ms = Utc::now().timestamp_millis();
@@ -709,11 +851,24 @@ async fn handle_dispatch(
         updated_at_ms: now_ms,
     };
 
+    if persist_op
+        && let Some(ref binding) = idem_binding
+        && let Ok(mut map) = state.idempotency_bindings.lock()
+    {
+        if map.len() >= MAX_PERSISTED_IDEMPOTENCY_BINDINGS {
+            map.clear();
+        }
+        map.insert(operation_id.clone(), binding.clone());
+    }
+
     if persist_op && let Err(err) = state.bus.index().insert_operation(&op_rec) {
-        if let Some(ref key) = clean_idem_key
+        if let Ok(mut map) = state.idempotency_bindings.lock() {
+            map.remove(&operation_id);
+        }
+        if let (Some(key), Some(binding)) = (clean_idem_key.as_ref(), idem_binding.as_ref())
             && let Ok(Some(existing)) = state.bus.index().get_operation_by_idempotency_key(key)
         {
-            return idempotency_lookup_response(&existing, caller_kind, command_id, &project_id);
+            return idempotency_lookup_response(&state, &existing, binding, &project_id);
         }
         let env = CommandEnvelope::<serde_json::Value>::failure(
             command_id,
@@ -735,6 +890,13 @@ async fn handle_dispatch(
             }),
         )
             .into_response();
+    }
+
+    if persist_op
+        && idem_binding.is_some()
+        && let Ok(map) = state.idempotency_bindings.lock()
+    {
+        persist_idempotency_bindings(&state.idempotency_bindings_path, &map);
     }
 
     let mut cancel_rx = state.bus.register_cancellation(&operation_id);
@@ -1009,31 +1171,39 @@ async fn handle_dispatch(
 }
 
 fn idempotency_lookup_response(
+    state: &OwnerState,
     existing: &OperationRecord,
-    caller_kind: &str,
-    command_id: &str,
+    expected: &IdempotencyBinding,
     project_id: &Option<String>,
 ) -> Response {
-    let scope_matches = existing.caller_kind == caller_kind
-        && existing.command_id == command_id
-        && (command_id == "project.init" || existing.project_id == *project_id);
+    let stored_binding = state
+        .idempotency_bindings
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&existing.operation_id).cloned());
+    let scope_matches = existing.caller_kind == expected.caller_kind
+        && existing.caller_id == expected.caller_id
+        && existing.command_id == expected.command_id
+        && stored_binding.as_ref() == Some(expected);
     if !scope_matches {
         let env = CommandEnvelope::<serde_json::Value>::failure(
-            command_id,
+            &expected.command_id,
             project_id.clone(),
             CommandError {
                 code: ErrorCode::ValidationFailed,
                 message: format!(
-                    "idempotency_key `{}` 已被其他调用方/命令/项目作用域使用 (existing: caller={}, command={}, project={:?}; current: caller={}, command={}, project={:?})",
+                    "idempotency_key `{}` 已被其他调用方/会话/命令/项目作用域或不同请求参数使用 (existing: caller={}:{}, command={}, project={:?}; current: caller={}:{}, command={}, project={:?})",
                     existing.idempotency_key.as_deref().unwrap_or(""),
                     existing.caller_kind,
+                    existing.caller_id,
                     existing.command_id,
                     existing.project_id,
-                    caller_kind,
-                    command_id,
+                    expected.caller_kind,
+                    expected.caller_id,
+                    expected.command_id,
                     project_id,
                 ),
-                hint: "请为不同的 caller_kind、command_id 或 project_id 生成新的 idempotency_key。"
+                hint: "请为不同的 caller_kind、caller_id、command_id、project_scope 或请求参数生成新的 idempotency_key。"
                     .to_string(),
                 retryable: false,
             },
@@ -2919,6 +3089,170 @@ mod tests {
         );
 
         owner.shutdown().await;
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn a01_idempotency_binding_rejects_cross_session_altered_params_and_unauthorized_replay_across_restart() {
+        let home = temp_home("idem-bind-a01");
+        let proj_a = home.join("proj-a");
+        let proj_b = home.join("proj-b");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+
+        let profile = ProfileConfig::resolve_with_home(&home, Some("idembind"));
+        let mut owner = OwnerServer::start(profile.clone(), Some("ui-sec".into())).unwrap();
+        let ui_client = OwnerClient::connect_existing(&profile, Some("ui-sec"))
+            .await
+            .unwrap();
+        let mcp_client = OwnerClient::connect_existing(&profile, None).await.unwrap();
+
+        let init_a = ui_client
+            .dispatch_with_idempotency(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj_a.to_string_lossy().to_string(),
+                    name: "Proj A".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+                Some("idem-init-a"),
+            )
+            .await
+            .unwrap();
+        assert!(init_a.envelope.ok);
+        let pid_a = init_a.envelope.project_id.clone().unwrap();
+
+        // Reusing ProjectInit idempotency key for a DIFFERENT directory MUST fail with ValidationFailed!
+        let init_wrong_dir = ui_client
+            .dispatch_with_idempotency(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj_b.to_string_lossy().to_string(),
+                    name: "Proj A".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+                Some("idem-init-a"),
+            )
+            .await
+            .unwrap();
+        assert!(!init_wrong_dir.envelope.ok);
+        assert_eq!(
+            init_wrong_dir.envelope.error.as_ref().unwrap().code,
+            ErrorCode::ValidationFailed
+        );
+
+        // MCP Session 1 creates a board card with idempotency_key
+        let mcp_s1 = CallerContext::AgentMcp {
+            session_project_id: Some(pid_a.clone()),
+            session_id: "sess-1".into(),
+        };
+        let req_orig = CommandRequest::BoardUpsert {
+            card_id: Some("TASK-BIND-1".into()),
+            title: "Original Title".into(),
+            column: wpmmcc_protocol::BoardColumn::Doing,
+            note: None,
+            expected_revision: None,
+            claimed_by: Some("sess-1".into()),
+        };
+        let op1 = mcp_client
+            .dispatch_with_idempotency(&mcp_s1, Some(&proj_a), req_orig.clone(), Some("idem-mcp-1"))
+            .await
+            .unwrap();
+        assert!(op1.envelope.ok, "err={:?}", op1.envelope.error);
+
+        // 1. Cross-session replay (different MCP session_id) MUST be rejected with ValidationFailed!
+        let mcp_s2 = CallerContext::AgentMcp {
+            session_project_id: Some(pid_a.clone()),
+            session_id: "sess-2".into(),
+        };
+        let cross_sess = mcp_client
+            .dispatch_with_idempotency(&mcp_s2, Some(&proj_a), req_orig.clone(), Some("idem-mcp-1"))
+            .await
+            .unwrap();
+        assert!(!cross_sess.envelope.ok);
+        assert_eq!(
+            cross_sess.envelope.error.as_ref().unwrap().code,
+            ErrorCode::ValidationFailed
+        );
+
+        // 2. Altered params (same session, same command, same project, different title) MUST be rejected!
+        let req_altered = CommandRequest::BoardUpsert {
+            card_id: Some("TASK-BIND-1".into()),
+            title: "Tampered Title".into(),
+            column: wpmmcc_protocol::BoardColumn::Doing,
+            note: None,
+            expected_revision: None,
+            claimed_by: Some("sess-1".into()),
+        };
+        let altered = mcp_client
+            .dispatch_with_idempotency(&mcp_s1, Some(&proj_a), req_altered, Some("idem-mcp-1"))
+            .await
+            .unwrap();
+        assert!(!altered.envelope.ok);
+        assert_eq!(
+            altered.envelope.error.as_ref().unwrap().code,
+            ErrorCode::ValidationFailed
+        );
+
+        // 3. Unauthorized MCP session (unbound session_project_id: None) attempting replay MUST fail with AuthScopeViolation BEFORE cache lookup!
+        let mcp_unbound = CallerContext::AgentMcp {
+            session_project_id: None,
+            session_id: "sess-1".into(),
+        };
+        let unauth = mcp_client
+            .dispatch_with_idempotency(
+                &mcp_unbound,
+                Some(&proj_a),
+                req_orig.clone(),
+                Some("idem-mcp-1"),
+            )
+            .await
+            .unwrap();
+        assert!(!unauth.envelope.ok);
+        assert_eq!(
+            unauth.envelope.error.as_ref().unwrap().code,
+            ErrorCode::AuthScopeViolation
+        );
+
+        // 4. Restart owner -> persisted idempotency bindings MUST still allow exact replay and reject altered params!
+        owner.shutdown().await;
+        let mut owner2 = OwnerServer::start(profile.clone(), Some("ui-sec".into())).unwrap();
+        let mcp_client2 = OwnerClient::connect_existing(&profile, None).await.unwrap();
+
+        let exact_replay = mcp_client2
+            .dispatch_with_idempotency(&mcp_s1, Some(&proj_a), req_orig.clone(), Some("idem-mcp-1"))
+            .await
+            .unwrap();
+        assert!(exact_replay.envelope.ok);
+        assert_eq!(exact_replay.operation_id, op1.operation_id);
+
+        let altered_after_restart = mcp_client2
+            .dispatch_with_idempotency(
+                &mcp_s1,
+                Some(&proj_a),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-BIND-1".into()),
+                    title: "Altered After Restart".into(),
+                    column: wpmmcc_protocol::BoardColumn::Doing,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: Some("sess-1".into()),
+                },
+                Some("idem-mcp-1"),
+            )
+            .await
+            .unwrap();
+        assert!(!altered_after_restart.envelope.ok);
+        assert_eq!(
+            altered_after_restart.envelope.error.as_ref().unwrap().code,
+            ErrorCode::ValidationFailed
+        );
+
+        owner2.shutdown().await;
         let _ = fs::remove_dir_all(home);
     }
 }

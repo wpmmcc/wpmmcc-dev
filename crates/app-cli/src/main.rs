@@ -13,7 +13,7 @@ use wpmmcc_core_bus::{
 use wpmmcc_protocol::{
     AssetType, AssistPermissionTier, BoardColumn, ChecklistItem, CommandEnvelope, CommandError,
     CommandRequest, DecisionOption, EnvAction, ErrorCode, IssueStatus, ProjectProfile,
-    ResponseMeta,
+    ResponseMeta, TemplateMigrationManifest,
 };
 
 #[derive(Parser)]
@@ -598,6 +598,9 @@ enum TemplateSub {
         clean_skeleton: bool,
         #[arg(long = "managed-path")]
         managed_paths: Vec<String>,
+        /// Optional JSON file declaring template migration rules (`{"renames":[{"from":"...","to":"..."}]}`).
+        #[arg(long = "migrations-file")]
+        migrations_file: Option<String>,
     },
     Preview {
         #[arg(long)]
@@ -624,8 +627,17 @@ enum TemplateSub {
         accept_conflicts: Vec<String>,
         #[arg(long = "accept-new-path")]
         accept_new_paths: Vec<String>,
+        #[arg(long = "accept-delete")]
+        accept_delete_paths: Vec<String>,
+        #[arg(long = "accept-rename")]
+        accept_renames: Vec<String>,
         #[arg(long = "answer")]
         answers: Vec<String>,
+    },
+    /// Reset a corrupted or rotated TOFU template registry public-key pin store with backup (L3).
+    TrustReset {
+        #[arg(long = "registry-url")]
+        registry_url: Option<String>,
     },
     OfficialList,
     OfficialUse {
@@ -865,7 +877,77 @@ async fn main() {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let project_dir = cli.project_dir.as_deref().unwrap_or(&cwd);
 
-    let req = match cli.command {
+    let req = match build_command_request(cli.command) {
+        Ok(req) => req,
+        Err((cmd_id, err)) => {
+            let env = CommandEnvelope::<serde_json::Value>::failure(
+                cmd_id,
+                None,
+                err,
+                ResponseMeta::default(),
+            );
+            print_envelope(&env, emit_json);
+            process::exit(1);
+        }
+    };
+
+    let command_id = req.command_id().to_string();
+    let client = match OwnerClient::connect_or_spawn(&profile_cfg, None, None).await {
+        Ok(c) => c,
+        Err(err) => {
+            let env = CommandEnvelope::<serde_json::Value>::failure(
+                command_id,
+                None,
+                err,
+                ResponseMeta::default(),
+            );
+            print_envelope(&env, emit_json);
+            process::exit(1);
+        }
+    };
+
+    let envelope = match client.dispatch(&caller, Some(project_dir), req).await {
+        Ok(env) => env,
+        Err(err) => CommandEnvelope::<serde_json::Value>::failure(
+            command_id,
+            None,
+            err,
+            ResponseMeta::default(),
+        ),
+    };
+    let exit_code = i32::from(!envelope.ok);
+    print_envelope(&envelope, emit_json);
+    process::exit(exit_code);
+}
+
+fn load_migrations_file(path: &str) -> Result<TemplateMigrationManifest, CommandError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError {
+            code: ErrorCode::InvalidParams,
+            message: "--migrations-file 路径不能为空".to_string(),
+            hint: "请提供包含 {\"renames\":[{\"from\":\"...\",\"to\":\"...\"}]} 的 JSON 文件路径。"
+                .to_string(),
+            retryable: false,
+        });
+    }
+    let raw = std::fs::read_to_string(trimmed).map_err(|e| CommandError {
+        code: ErrorCode::InvalidParams,
+        message: format!("读取模板迁移规则文件 `{trimmed}` 失败: {e}"),
+        hint: "请确认 --migrations-file 指向可读的 JSON 文件。".to_string(),
+        retryable: false,
+    })?;
+    serde_json::from_str::<TemplateMigrationManifest>(&raw).map_err(|e| CommandError {
+        code: ErrorCode::InvalidParams,
+        message: format!("解析模板迁移规则 JSON `{trimmed}` 失败: {e}"),
+        hint: "期望 JSON 格式为 {\"renames\":[{\"from\":\"deploy/old.yml\",\"to\":\"deploy/new.yml\"}]}。"
+            .to_string(),
+        retryable: false,
+    })
+}
+
+fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static str, CommandError)> {
+    let req = match command {
         Commands::Owner { .. } => unreachable!(),
         Commands::Doctor => CommandRequest::HwDoctor,
         Commands::MirrorTest { preset } => CommandRequest::MirrorRace { preset },
@@ -1154,15 +1236,23 @@ async fn main() {
                 description,
                 clean_skeleton,
                 managed_paths,
-            } => CommandRequest::TemplatePack {
-                output_path: output,
-                template_id: id,
-                name,
-                version,
-                description,
-                clean_skeleton,
-                extra_managed_paths: managed_paths,
-            },
+                migrations_file,
+            } => {
+                let migrations = match migrations_file.as_deref() {
+                    Some(path) => Some(load_migrations_file(path).map_err(|e| ("template.pack", e))?),
+                    None => None,
+                };
+                CommandRequest::TemplatePack {
+                    output_path: output,
+                    template_id: id,
+                    name,
+                    version,
+                    description,
+                    clean_skeleton,
+                    extra_managed_paths: managed_paths,
+                    migrations,
+                }
+            }
             TemplateSub::Preview { file } => CommandRequest::TemplatePreview { template_path: file },
             TemplateSub::Import {
                 file,
@@ -1183,13 +1273,31 @@ async fn main() {
                 file,
                 accept_conflicts,
                 accept_new_paths,
+                accept_delete_paths,
+                accept_renames,
                 answers,
-            } => CommandRequest::TemplateUpgrade {
-                template_path: file,
-                accept_conflicts,
-                accept_new_managed_paths: accept_new_paths,
-                wizard_answers: parse_kv_params(&answers),
-            },
+            } => {
+                if accept_delete_paths.is_empty() && accept_renames.is_empty() {
+                    CommandRequest::TemplateUpgrade {
+                        template_path: file,
+                        accept_conflicts,
+                        accept_new_managed_paths: accept_new_paths,
+                        wizard_answers: parse_kv_params(&answers),
+                    }
+                } else {
+                    CommandRequest::TemplateUpgradeWithMigrations {
+                        template_path: file,
+                        accept_conflicts,
+                        accept_new_managed_paths: accept_new_paths,
+                        accept_delete_paths,
+                        accept_renames,
+                        wizard_answers: parse_kv_params(&answers),
+                    }
+                }
+            }
+            TemplateSub::TrustReset { registry_url } => {
+                CommandRequest::TemplateTrustReset { registry_url }
+            }
             TemplateSub::OfficialList => CommandRequest::TemplateCatalogOfficial,
             TemplateSub::OfficialUse {
                 id,
@@ -1361,34 +1469,7 @@ async fn main() {
             AuditSub::List { limit } => CommandRequest::AuditLogList { limit },
         },
     };
-
-    let command_id = req.command_id().to_string();
-    let client = match OwnerClient::connect_or_spawn(&profile_cfg, None, None).await {
-        Ok(c) => c,
-        Err(err) => {
-            let env = CommandEnvelope::<serde_json::Value>::failure(
-                command_id,
-                None,
-                err,
-                ResponseMeta::default(),
-            );
-            print_envelope(&env, emit_json);
-            process::exit(1);
-        }
-    };
-
-    let envelope = match client.dispatch(&caller, Some(project_dir), req).await {
-        Ok(env) => env,
-        Err(err) => CommandEnvelope::<serde_json::Value>::failure(
-            command_id,
-            None,
-            err,
-            ResponseMeta::default(),
-        ),
-    };
-    let exit_code = i32::from(!envelope.ok);
-    print_envelope(&envelope, emit_json);
-    process::exit(exit_code);
+    Ok(req)
 }
 
 async fn run_owner_server(profile_cfg: ProfileConfig, ui_secret_stdin: bool, emit_json: bool) -> i32 {
@@ -2066,5 +2147,306 @@ mod tests {
                 ui_secret_stdin: true
             }
         ));
+    }
+
+    #[test]
+    fn r10_m04_cli_parses_migrations_file_accept_rename_and_trust_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-cli-r10-m04-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mig_file = dir.join("migrations.json");
+        std::fs::write(
+            &mig_file,
+            r#"{"renames":[{"from":"deploy/old-name.yml","to":"deploy/new-name.yml"}]}"#,
+        )
+        .unwrap();
+
+        let pack_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "pack",
+            "--output",
+            "/tmp/out.tplpkg",
+            "--id",
+            "demo-tpl",
+            "--name",
+            "Demo",
+            "--version",
+            "2.0.0",
+            "--managed-path",
+            "deploy/new-name.yml",
+            "--migrations-file",
+            mig_file.to_str().unwrap(),
+        ])
+        .unwrap();
+        let pack_req = build_command_request(pack_cli.command).unwrap();
+        match pack_req {
+            CommandRequest::TemplatePack {
+                migrations: Some(m),
+                ..
+            } => {
+                assert_eq!(m.renames.len(), 1);
+                assert_eq!(m.renames[0].from, "deploy/old-name.yml");
+                assert_eq!(m.renames[0].to, "deploy/new-name.yml");
+            }
+            other => panic!("expected TemplatePack with migrations, got {other:?}"),
+        }
+
+        // Invalid JSON in --migrations-file MUST fail cleanly with InvalidParams
+        let bad_mig = dir.join("bad.json");
+        std::fs::write(&bad_mig, "{not json").unwrap();
+        let bad_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "pack",
+            "--output",
+            "/tmp/out.tplpkg",
+            "--id",
+            "demo-tpl",
+            "--name",
+            "Demo",
+            "--migrations-file",
+            bad_mig.to_str().unwrap(),
+        ])
+        .unwrap();
+        let (cmd_id, err) = build_command_request(bad_cli.command).unwrap_err();
+        assert_eq!(cmd_id, "template.pack");
+        assert_eq!(err.code, ErrorCode::InvalidParams);
+
+        // Upgrade with --accept-rename routes to TemplateUpgradeWithMigrations
+        let upg_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "upgrade",
+            "--file",
+            "/tmp/v2.tplpkg",
+            "--accept-rename",
+            "deploy/old-name.yml->deploy/new-name.yml",
+            "--accept-delete",
+            "deploy/obsolete.yml",
+        ])
+        .unwrap();
+        let upg_req = build_command_request(upg_cli.command).unwrap();
+        match upg_req {
+            CommandRequest::TemplateUpgradeWithMigrations {
+                accept_renames,
+                accept_delete_paths,
+                ..
+            } => {
+                assert_eq!(
+                    accept_renames,
+                    vec!["deploy/old-name.yml->deploy/new-name.yml".to_string()]
+                );
+                assert_eq!(accept_delete_paths, vec!["deploy/obsolete.yml".to_string()]);
+            }
+            other => panic!("expected TemplateUpgradeWithMigrations, got {other:?}"),
+        }
+
+        // M-04: template trust-reset parses with optional --registry-url
+        let reset_all = Cli::try_parse_from(["wpmmcc-dev", "template", "trust-reset"]).unwrap();
+        assert!(matches!(
+            build_command_request(reset_all.command).unwrap(),
+            CommandRequest::TemplateTrustReset { registry_url: None }
+        ));
+        let reset_one = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "trust-reset",
+            "--registry-url",
+            "https://cloud.example.com",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(reset_one.command).unwrap(),
+            CommandRequest::TemplateTrustReset {
+                registry_url: Some(ref u)
+            } if u == "https://cloud.example.com"
+        ));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn r10_end_to_end_cli_template_pack_migrations_to_upgrade_rename() {
+        let home = std::env::temp_dir().join(format!(
+            "wpmmcc-cli-r10-e2e-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src_proj = home.join("author-src");
+        let consumer_dir = home.join("consumer");
+        let pkg_v1 = home.join("app-v1.tplpkg");
+        let pkg_v2 = home.join("app-v2.tplpkg");
+        let mig_file = home.join("migrations-v2.json");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let profile = ProfileConfig::resolve_with_home(&home, Some("clir10e2e"));
+        let bus = wpmmcc_core_bus::CommandBus::new(profile);
+
+        // 1. Initialize author source project with deploy/old-config.yml
+        let init_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: src_proj.to_string_lossy().to_string(),
+                    name: "AuthorSrc".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init_env.ok, "init failed: {:?}", init_env.error);
+        std::fs::create_dir_all(src_proj.join("deploy")).unwrap();
+        std::fs::write(src_proj.join("deploy/old-config.yml"), "mode: v1\n").unwrap();
+
+        // 2. Pack v1 via real CLI parser -> build_command_request -> CommandBus
+        let pack_v1_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "pack",
+            "--output",
+            pkg_v1.to_str().unwrap(),
+            "--id",
+            "cli-mig-tpl",
+            "--name",
+            "CLI Mig Template",
+            "--version",
+            "1.0.0",
+            "--managed-path",
+            "deploy/old-config.yml",
+        ])
+        .unwrap();
+        let pack_v1_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&src_proj),
+                build_command_request(pack_v1_cli.command).unwrap(),
+            )
+            .await;
+        assert!(pack_v1_env.ok, "pack v1 failed: {:?}", pack_v1_env.error);
+
+        // 3. Import v1 into consumer project via CLI parser -> CommandBus
+        let import_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "import",
+            "--file",
+            pkg_v1.to_str().unwrap(),
+            "--dir",
+            consumer_dir.to_str().unwrap(),
+            "--name",
+            "ConsumerApp",
+        ])
+        .unwrap();
+        let import_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                build_command_request(import_cli.command).unwrap(),
+            )
+            .await;
+        assert!(import_env.ok, "import v1 failed: {:?}", import_env.error);
+        assert!(consumer_dir.join("deploy/old-config.yml").is_file());
+
+        // 4. Author renames deploy/old-config.yml -> deploy/new-config.yml and packs v2 with --migrations-file
+        std::fs::remove_file(src_proj.join("deploy/old-config.yml")).unwrap();
+        std::fs::write(src_proj.join("deploy/new-config.yml"), "mode: v2\n").unwrap();
+        std::fs::write(
+            &mig_file,
+            r#"{"renames":[{"from":"deploy/old-config.yml","to":"deploy/new-config.yml"}]}"#,
+        )
+        .unwrap();
+
+        let pack_v2_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "pack",
+            "--output",
+            pkg_v2.to_str().unwrap(),
+            "--id",
+            "cli-mig-tpl",
+            "--name",
+            "CLI Mig Template",
+            "--version",
+            "2.0.0",
+            "--managed-path",
+            "deploy/new-config.yml",
+            "--migrations-file",
+            mig_file.to_str().unwrap(),
+        ])
+        .unwrap();
+        let pack_v2_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&src_proj),
+                build_command_request(pack_v2_cli.command).unwrap(),
+            )
+            .await;
+        assert!(pack_v2_env.ok, "pack v2 failed: {:?}", pack_v2_env.error);
+
+        // 5. First upgrade without --accept-rename surfaces pending_renames without auto-renaming
+        let upg_dry_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "upgrade",
+            "--file",
+            pkg_v2.to_str().unwrap(),
+        ])
+        .unwrap();
+        let upg_dry_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&consumer_dir),
+                build_command_request(upg_dry_cli.command).unwrap(),
+            )
+            .await;
+        assert!(upg_dry_env.ok, "upgrade step 1 failed: {:?}", upg_dry_env.error);
+        let rep1: wpmmcc_protocol::TemplateUpgradeReport =
+            serde_json::from_value(upg_dry_env.data.unwrap()).unwrap();
+        assert!(!rep1.fully_applied);
+        assert_eq!(rep1.pending_renames.len(), 1);
+        assert_eq!(rep1.pending_renames[0].from, "deploy/old-config.yml");
+        assert_eq!(rep1.pending_renames[0].to, "deploy/new-config.yml");
+        assert!(consumer_dir.join("deploy/old-config.yml").is_file());
+
+        // 6. Second upgrade with --accept-rename executes the rename migration cleanly!
+        let upg_apply_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "upgrade",
+            "--file",
+            pkg_v2.to_str().unwrap(),
+            "--accept-rename",
+            "deploy/old-config.yml->deploy/new-config.yml",
+        ])
+        .unwrap();
+        let upg_apply_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&consumer_dir),
+                build_command_request(upg_apply_cli.command).unwrap(),
+            )
+            .await;
+        assert!(
+            upg_apply_env.ok,
+            "upgrade step 2 failed: {:?}",
+            upg_apply_env.error
+        );
+        let rep2: wpmmcc_protocol::TemplateUpgradeReport =
+            serde_json::from_value(upg_apply_env.data.unwrap()).unwrap();
+        assert!(rep2.fully_applied, "rep2={rep2:?}");
+        assert_eq!(rep2.renamed_files.len(), 1);
+        assert!(!consumer_dir.join("deploy/old-config.yml").exists());
+        assert_eq!(
+            std::fs::read_to_string(consumer_dir.join("deploy/new-config.yml")).unwrap(),
+            "mode: v2\n"
+        );
+
+        let _ = std::fs::remove_dir_all(home);
     }
 }

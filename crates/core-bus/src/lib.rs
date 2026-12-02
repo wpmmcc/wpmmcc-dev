@@ -34,9 +34,8 @@ use wpmmcc_p2p_sync::{
     P2pError,
     assist::{propose_assist, resolve_assist},
     chunked::{
-        DEFAULT_CHUNK_BYTES, diff_sync_bundle_against_workspace,
-        diff_sync_bundle_against_workspace_with_options, download_chunked_via_relay,
-        send_chunked_via_relay,
+        DEFAULT_CHUNK_BYTES, diff_sync_bundle_against_workspace_with_options,
+        download_chunked_via_relay, send_chunked_via_relay,
     },
     e2ee::{
         e2ee_key_fingerprint, encode_e2ee_key_b64, generate_project_e2ee_key, open_e2ee_bundle,
@@ -44,9 +43,10 @@ use wpmmcc_p2p_sync::{
     },
     identity::{DeviceIdentity, derive_node_id},
     sync_bundle::{
-        SyncApplyOptions, SyncBoundsConfig, SyncManifest, apply_sync_bundle_safe,
+        SyncApplyOptions, SyncBoundsConfig, SyncManifest, advance_sync_baseline_selective,
         apply_sync_bundle_with_options, compute_manifest_blake3, extract_sync_manifest_from_bytes,
-        pack_incremental_sync_bundle, pack_incremental_sync_bundle_with_manifest,
+        extract_sync_manifest_from_path, pack_incremental_sync_bundle,
+        pack_incremental_sync_bundle_with_manifest,
     },
     transport::{
         DirectPullMemberVerifier, DirectPullVerifyError, DirectSyncListener, ProjectKeyResolver,
@@ -77,7 +77,8 @@ use wpmmcc_protocol::{
     DiagnosticBundleReport, EnvAction, ErrorCode, EventsPollResponse, ExecutionRecord, IssueRecord,
     IssueStatus, OperationState, P2pInboxItem, PermissionLevel, PreviewProxyInfo,
     PreviewTelemetryEvent, ProjectBriefData, ProjectMode, ProjectProfile, ResponseMeta,
-    RunTargetDef, SpecDocument, TemplateImportReport, WpmmccProject,
+    RunTargetDef, SpecDocument, TemplateImportReport, TemplateMigrationManifest,
+    TemplateTrustResetReport, WpmmccProject,
 };
 
 pub use profile::{ProfileConfig, StagingError, StagingFailure, StagingOutcome};
@@ -253,6 +254,11 @@ impl CommandBus {
                     }
                 }
             }
+        }
+        if let Some(err_msg) = self.last_staging_error() {
+            report.recommendations.push(format!(
+                "内置 sidecar 二进制落位失败（请检查 bin 目录权限与占用后重启）：{err_msg}"
+            ));
         }
         if let Ok(mut guard) = self.hw_cache.lock() {
             *guard = Some((Instant::now(), report.clone()));
@@ -550,6 +556,110 @@ impl CommandBus {
             Ok(true) => Ok(()),
             _ => Err(deny()),
         }
+    }
+
+    pub(crate) fn precheck_caller_scope_for_owner(
+        &self,
+        caller: &CallerContext,
+        project_dir: Option<&Path>,
+        req: &CommandRequest,
+    ) -> Result<(), CommandError> {
+        if matches!(caller, CallerContext::AgentMcp { .. })
+            && (!req.is_mcp_exposed() || requires_l3_human_approval(req))
+        {
+            if matches!(
+                req,
+                CommandRequest::BoardUpsert {
+                    column: BoardColumn::Done,
+                    ..
+                }
+            ) {
+                return Err(CommandError {
+                    code: ErrorCode::AuthHumanApprovalRequired,
+                    message: "只有人类验收确认后才能将任务卡片标记为已完成 (done)".to_string(),
+                    hint: "请调用 submit_for_testing 提交白话验收步骤清单，将卡片移入待测试列等待人类确认。"
+                        .to_string(),
+                    retryable: false,
+                });
+            }
+            return Err(CommandError {
+                code: ErrorCode::AuthHumanApprovalRequired,
+                message: format!("指令 `{}` 禁止通过 MCP 协议暴露或调用", req.command_id()),
+                hint: "L3 高危操作与系统初始化受安全防火墙保护，仅限人类在桌面端或交互终端确认执行。"
+                    .to_string(),
+                retryable: false,
+            });
+        }
+
+        if let CallerContext::AgentMcp {
+            session_project_id, ..
+        } = caller
+        {
+            let is_global = matches!(
+                req,
+                CommandRequest::HwDoctor
+                    | CommandRequest::MirrorRace { .. }
+                    | CommandRequest::AgentScan
+                    | CommandRequest::AgentInstall { .. }
+                    | CommandRequest::AgentUninstall { .. }
+                    | CommandRequest::ProjectInit { .. }
+                    | CommandRequest::ProjectList
+                    | CommandRequest::ProjectDelete { .. }
+                    | CommandRequest::ProjectSearch { .. }
+                    | CommandRequest::TemplatePreview { .. }
+                    | CommandRequest::TemplateTrustReset { .. }
+                    | CommandRequest::TemplateImport { .. }
+                    | CommandRequest::CloudSessionStatus
+                    | CommandRequest::CloudLogin { .. }
+                    | CommandRequest::CloudLogout
+                    | CommandRequest::CloudTemplatesList { .. }
+                    | CommandRequest::CloudTemplateInstall { .. }
+                    | CommandRequest::CloudSharedProjectsList
+                    | CommandRequest::P2pIdentity
+                    | CommandRequest::P2pSyncInbox { .. }
+                    | CommandRequest::HwMigrateStorage { .. }
+                    | CommandRequest::HwWslAssist { .. }
+                    | CommandRequest::RuntimeCatalogList
+                    | CommandRequest::RuntimeInstall { .. }
+                    | CommandRequest::TemplateCatalogOfficial
+                    | CommandRequest::TemplateInstantiateOfficial { .. }
+                    | CommandRequest::DiagnosticsExport { .. }
+                    | CommandRequest::RegistryRefresh { .. }
+                    | CommandRequest::HardwareSerialList
+                    | CommandRequest::HardwareSerialRead { .. }
+                    | CommandRequest::AuditLogList { .. }
+                    | CommandRequest::AgentRunList { .. }
+            );
+            if !is_global
+                && let Some(project_root) = project_dir.and_then(sandbox::find_project_root)
+                && let Ok(project) = load_project(&project_root)
+            {
+                match session_project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    None => {
+                        return Err(CommandError {
+                            code: ErrorCode::AuthScopeViolation,
+                            message: "MCP 会话未绑定有效项目 (session_project_id=None)，已拒绝项目级操作".to_string(),
+                            hint: "请在包含有效 wpmmcc.json 的项目目录中启动 wpmmcc-dev-mcp。".to_string(),
+                            retryable: false,
+                        });
+                    }
+                    Some(bound_id) if bound_id != project.project_id => {
+                        return Err(CommandError {
+                            code: ErrorCode::AuthScopeViolation,
+                            message: "跨项目越权访问被拦截：会话绑定项目与目标目录不一致".to_string(),
+                            hint: "请在对应项目的终端窗口中操作，禁止跨项目调用。".to_string(),
+                            retryable: false,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     fn authorize_caller(
@@ -1221,7 +1331,14 @@ impl CommandBus {
         match &req {
             CommandRequest::HwDoctor => {
                 let report = self.collect_hardware_report_fresh();
-                return ok_json(command_id, None, &report, vec![], started);
+                let mut warnings = Vec::new();
+                if let Some(err_msg) = self.last_staging_error() {
+                    warnings.push(AdvisoryWarning {
+                        code: "SIDECAR_STAGING_FAILED".to_string(),
+                        message: format!("内置 sidecar 二进制落位失败：{err_msg}"),
+                    });
+                }
+                return ok_json(command_id, None, &report, warnings, started);
             }
             CommandRequest::MirrorRace { preset } => {
                 let mirrors_override = self.profile.data_dir.join("registry/mirrors.json");
@@ -1319,6 +1436,24 @@ impl CommandBus {
                         command_id,
                         None,
                         pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::TemplateTrustReset { registry_url } => {
+                return match self.handle_template_trust_reset(registry_url.as_deref()) {
+                    Ok(rep) => {
+                        self.emit(
+                            "template.trust.reset",
+                            None,
+                            rep.registry_url.as_deref().unwrap_or("all"),
+                        );
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
+                    Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        err,
                         meta_elapsed(started),
                     ),
                 };
@@ -2152,33 +2287,39 @@ impl CommandBus {
                 description,
                 clean_skeleton,
                 extra_managed_paths,
-            } => {
-                let pkcs8 = load_or_create_template_author_keypair(&self.profile.data_dir);
-                match pkcs8 {
-                    Err(e) => Err(e),
-                    Ok(key_bytes) => {
-                        let pack_opts = TemplatePackOptions {
-                            clean_skeleton,
-                            extra_managed_paths,
-                            include_deploy_managed: true,
-                            migrations: None,
-                        };
-                        match pack_template_with_options(
-                            &project_root,
-                            Path::new(&output_path),
-                            &template_id,
-                            &name,
-                            &version,
-                            &description,
-                            Some(&key_bytes),
-                            &pack_opts,
-                        ) {
-                            Ok(manifest) => Ok((serde_json::to_value(manifest).unwrap(), vec![])),
-                            Err(e) => Err(pm_err_to_cmd_err(e)),
+                migrations,
+            } => match validate_template_migrations(migrations) {
+                Err(e) => Err(e),
+                Ok(validated_migrations) => {
+                    let pkcs8 = load_or_create_template_author_keypair(&self.profile.data_dir);
+                    match pkcs8 {
+                        Err(e) => Err(e),
+                        Ok(key_bytes) => {
+                            let pack_opts = TemplatePackOptions {
+                                clean_skeleton,
+                                extra_managed_paths,
+                                include_deploy_managed: true,
+                                migrations: validated_migrations,
+                            };
+                            match pack_template_with_options(
+                                &project_root,
+                                Path::new(&output_path),
+                                &template_id,
+                                &name,
+                                &version,
+                                &description,
+                                Some(&key_bytes),
+                                &pack_opts,
+                            ) {
+                                Ok(manifest) => {
+                                    Ok((serde_json::to_value(manifest).unwrap(), vec![]))
+                                }
+                                Err(e) => Err(pm_err_to_cmd_err(e)),
+                            }
                         }
                     }
                 }
-            }
+            },
             CommandRequest::TemplateUpgrade {
                 template_path,
                 accept_conflicts,
@@ -2337,22 +2478,70 @@ impl CommandBus {
             CommandRequest::P2pSyncApply { bundle_path } => {
                 match ProjectWriteLock::acquire(&project_root) {
                     Err(e) => Err(pm_err_to_cmd_err(e)),
-                    Ok(_lock) => match apply_sync_bundle_safe(&project_root, Path::new(&bundle_path)) {
-                        Ok(rep) => {
-                            self.record_project_write(
-                                &project_root,
-                                &project.project_id,
-                                "p2p.sync.applied",
-                                &rep.safety_checkpoint_id,
-                            );
-                            Ok((serde_json::to_value(rep).unwrap(), vec![]))
+                    Ok(_lock) => {
+                        let baseline_path = local_sync_baseline_path(&project_root);
+                        let local_base_manifest =
+                            read_json_optional::<SyncManifest>(&baseline_path);
+                        let sync_opts = SyncApplyOptions {
+                            local_base_manifest,
+                            conflict_node_id: Some("peer".to_string()),
+                            preserve_unbased_conflicts: true,
+                            bounds: SyncBoundsConfig::from_env(),
+                        };
+                        let bundle_p = Path::new(&bundle_path);
+                        match apply_sync_bundle_with_options(&project_root, bundle_p, &sync_opts) {
+                            Ok(rep) => {
+                                let mut warnings = Vec::new();
+                                if !rep.conflict_copies.is_empty() {
+                                    warnings.push(AdvisoryWarning {
+                                        code: "P2P_SYNC_CONFLICTS_PRESERVED".to_string(),
+                                        message: format!(
+                                            "检测到 {} 个同步分歧文件，已保留本地版本并生成冲突副本：{}",
+                                            rep.conflict_copies.len(),
+                                            rep.conflict_files.join(", ")
+                                        ),
+                                    });
+                                }
+                                if let Ok(incoming_manifest) =
+                                    extract_sync_manifest_from_path(bundle_p)
+                                {
+                                    let next_baseline = advance_sync_baseline_selective(
+                                        sync_opts.local_base_manifest.as_ref(),
+                                        &incoming_manifest,
+                                        &rep,
+                                    );
+                                    let _ = sandbox::atomic_write_json(
+                                        &baseline_path,
+                                        &next_baseline,
+                                    );
+                                }
+                                self.record_project_write(
+                                    &project_root,
+                                    &project.project_id,
+                                    "p2p.sync.applied",
+                                    &rep.safety_checkpoint_id,
+                                );
+                                Ok((serde_json::to_value(rep).unwrap(), warnings))
+                            }
+                            Err(e) => Err(p2p_err_to_cmd_err(e)),
                         }
-                        Err(e) => Err(p2p_err_to_cmd_err(e)),
-                    },
+                    }
                 }
             }
             CommandRequest::P2pSyncDiff { bundle_path } => {
-                match diff_sync_bundle_against_workspace(&project_root, Path::new(&bundle_path)) {
+                let baseline_path = local_sync_baseline_path(&project_root);
+                let local_base_manifest = read_json_optional::<SyncManifest>(&baseline_path);
+                let sync_opts = SyncApplyOptions {
+                    local_base_manifest,
+                    conflict_node_id: Some("peer".to_string()),
+                    preserve_unbased_conflicts: true,
+                    bounds: SyncBoundsConfig::from_env(),
+                };
+                match diff_sync_bundle_against_workspace_with_options(
+                    &project_root,
+                    Path::new(&bundle_path),
+                    &sync_opts,
+                ) {
                     Ok(rep) => Ok((serde_json::to_value(rep).unwrap(), vec![])),
                     Err(e) => Err(p2p_err_to_cmd_err(e)),
                 }
@@ -2436,6 +2625,7 @@ impl CommandBus {
             | CommandRequest::ProjectDelete { .. }
             | CommandRequest::ProjectSearch { .. }
             | CommandRequest::TemplatePreview { .. }
+            | CommandRequest::TemplateTrustReset { .. }
             | CommandRequest::TemplateImport { .. }
             | CommandRequest::CloudSessionStatus
             | CommandRequest::CloudLogin { .. }
@@ -2725,6 +2915,7 @@ impl CommandBus {
                 project_root: root.clone(),
                 scoped_env: BTreeMap::new(),
                 allocated_ports: BTreeMap::new(),
+                explicit_env_keys: BTreeSet::new(),
             };
             for svc in &recipe.services {
                 if root
@@ -3157,12 +3348,14 @@ impl CommandBus {
             "auto",
         );
 
-        // Inject resolved dev secrets into child env strictly in memory (never logged/serialized).
+        // Inject resolved dev secrets into child env strictly in memory (never logged/serialized),
+        // tracking every explicitly user-supplied key so `service_scoped_context` preserves it
+        // identically across both `all` (`service_id: None`) and targeted service calls (`R-05`).
+        let mut explicit_env_keys = BTreeSet::new();
         let runtime_secrets =
             resolve_runtime_secrets(&self.secrets, root, &project.project_id, "dev");
-        let secret_has_port = runtime_secrets.contains_key("PORT");
-        let secret_has_wpmmcc_port = runtime_secrets.contains_key("WPMMCC_PORT");
         for (k, v) in runtime_secrets {
+            explicit_env_keys.insert(k.clone());
             scoped_env.insert(k, v);
         }
 
@@ -3221,10 +3414,13 @@ impl CommandBus {
                 }
             }
 
-            // Inject allocated per-service ports into scoped_env (`WPMMCC_PORT_<SVC>` + primary `WPMMCC_PORT`/`PORT`).
+            // Inject allocated per-service ports into scoped_env (`WPMMCC_PORT_<SVC>` + primary `WPMMCC_PORT`/`PORT`),
+            // never clobbering explicitly user-supplied keys (`R-05`).
             for (svc_id, port) in &allocated_ports {
                 let env_key = format!("WPMMCC_PORT_{}", sanitize_port_env_suffix(svc_id));
-                scoped_env.insert(env_key, port.to_string());
+                if !explicit_env_keys.contains(&env_key) {
+                    scoped_env.insert(env_key, port.to_string());
+                }
             }
             let primary_port = match target_service {
                 Some(id) => {
@@ -3237,10 +3433,10 @@ impl CommandBus {
                     .find_map(|s| allocated_ports.get(&s.id).copied()),
             };
             if let Some(p) = primary_port {
-                if !secret_has_wpmmcc_port {
+                if !explicit_env_keys.contains("WPMMCC_PORT") {
                     scoped_env.insert("WPMMCC_PORT".to_string(), p.to_string());
                 }
-                if !secret_has_port {
+                if !explicit_env_keys.contains("PORT") {
                     scoped_env.insert("PORT".to_string(), p.to_string());
                 }
             }
@@ -3251,6 +3447,7 @@ impl CommandBus {
             project_root: root.to_path_buf(),
             scoped_env,
             allocated_ports,
+            explicit_env_keys,
         }
     }
 
@@ -4058,9 +4255,28 @@ impl CommandBus {
                 message: "当前项目规格书尚未冻结，建议尽早请用户在桌面端确认基线（软提示，不阻塞开发）。".to_string(),
             });
         }
+        if attribution.truncated {
+            warnings.push(AdvisoryWarning {
+                code: "GIT_ATTRIBUTION_TRUNCATED".to_string(),
+                message: attribution.incomplete_reason.clone().unwrap_or_else(|| {
+                    format!(
+                        "仓库变更条目超出扫描上限 ({GIT_ATTRIBUTION_SCAN_LIMIT})，卡片变更文件归属已截断"
+                    )
+                }),
+            });
+        }
 
         self.record_project_write(root, &project.project_id, "board.updated", &cid);
-        Ok((serde_json::to_value(&card).unwrap(), warnings))
+        let mut val = serde_json::to_value(&card).unwrap();
+        if attribution.truncated
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert(
+                "attribution_truncated".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
+        Ok((val, warnings))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4440,9 +4656,28 @@ impl CommandBus {
                 message: "建议附带 3~5 条白话验收步骤方便非技术用户逐条点击验证。".to_string(),
             });
         }
+        if attribution.truncated {
+            warnings.push(AdvisoryWarning {
+                code: "GIT_ATTRIBUTION_TRUNCATED".to_string(),
+                message: attribution.incomplete_reason.clone().unwrap_or_else(|| {
+                    format!(
+                        "仓库变更条目超出扫描上限 ({GIT_ATTRIBUTION_SCAN_LIMIT})，卡片变更文件归属已截断"
+                    )
+                }),
+            });
+        }
 
         self.record_project_write(root, &project.project_id, "test.submitted", card_id);
-        Ok((serde_json::to_value(&card).unwrap(), warnings))
+        let mut val = serde_json::to_value(&card).unwrap();
+        if attribution.truncated
+            && let Some(obj) = val.as_object_mut()
+        {
+            obj.insert(
+                "attribution_truncated".to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
+        Ok((val, warnings))
     }
 
     async fn handle_test_run_with_cancel(
@@ -5474,7 +5709,7 @@ impl CommandBus {
         let path = self.trusted_template_registries_path();
         let path_disp = path.display();
         let hint = format!(
-            "请核验或修复 `{path_disp}`（JSON 对象 `{{\"<api_base>\": \"<pubkey_b64>\"}}`），或显式备份后重置（例如 `mv \"{path_disp}\" \"{path_disp}.bak\"`），或通过环境变量 WPMMCC_TEMPLATE_REGISTRY_PUBKEY 固定公钥。"
+            "请核验或修复 `{path_disp}`（JSON 对象 `{{\"<api_base>\": \"<pubkey_b64>\"}}`），或运行人工确认命令 `wpmmcc-dev template trust-reset` 备份并重置信任缓存，或通过环境变量 WPMMCC_TEMPLATE_REGISTRY_PUBKEY 固定公钥。"
         );
 
         let meta = match fs::symlink_metadata(&path) {
@@ -5549,7 +5784,6 @@ impl CommandBus {
         Ok(pins)
     }
 
-    #[allow(dead_code)]
     fn reset_trusted_template_registry_pins_with_backup(
         &self,
     ) -> Result<Option<PathBuf>, CommandError> {
@@ -5582,6 +5816,88 @@ impl CommandBus {
                 Ok(Some(backup))
             }
         }
+    }
+
+    fn handle_template_trust_reset(
+        &self,
+        registry_url: Option<&str>,
+    ) -> Result<TemplateTrustResetReport, CommandError> {
+        let normalized_url = registry_url
+            .map(str::trim)
+            .map(|s| s.trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let path = self.trusted_template_registries_path();
+        if let Some(ref target_url) = normalized_url {
+            match self.load_trusted_template_registries() {
+                Ok(mut pins) => {
+                    if pins.remove(target_url).is_none() {
+                        return Ok(TemplateTrustResetReport {
+                            reset: false,
+                            registry_url: Some(target_url.clone()),
+                            backup_path: None,
+                            cleared_entries: 0,
+                        });
+                    }
+                    let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
+                    let backup = self.profile.data_dir.join(format!(
+                        "trusted-template-registries.json.reset.{ts}.{}.bak",
+                        &Uuid::new_v4().simple().to_string()[..8]
+                    ));
+                    if path.is_file() {
+                        fs::copy(&path, &backup).map_err(|e| {
+                            internal_err(&format!(
+                                "备份模板注册表 TOFU 公钥缓存 `{}` -> `{}` 失败: {e}",
+                                path.display(),
+                                backup.display()
+                            ))
+                        })?;
+                    }
+                    if pins.is_empty() {
+                        let _ = fs::remove_file(&path);
+                    } else {
+                        sandbox::atomic_write_json(&path, &pins).map_err(|e| {
+                            internal_err(&format!("更新模板注册表 TOFU 公钥缓存失败: {e}"))
+                        })?;
+                    }
+                    return Ok(TemplateTrustResetReport {
+                        reset: true,
+                        registry_url: Some(target_url.clone()),
+                        backup_path: Some(backup.to_string_lossy().to_string()),
+                        cleared_entries: 1,
+                    });
+                }
+                Err(err) if err.code == ErrorCode::CorruptTrustStore => {
+                    let backup = self.reset_trusted_template_registry_pins_with_backup()?;
+                    let did_reset = backup.is_some();
+                    return Ok(TemplateTrustResetReport {
+                        reset: did_reset,
+                        registry_url: Some(target_url.clone()),
+                        backup_path: backup.map(|p| p.to_string_lossy().to_string()),
+                        cleared_entries: u32::from(did_reset),
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let prev_count = self
+            .load_trusted_template_registries()
+            .map(|pins| pins.len().min(u32::MAX as usize) as u32)
+            .unwrap_or(0);
+        let backup = self.reset_trusted_template_registry_pins_with_backup()?;
+        let cleared_entries = if backup.is_some() {
+            prev_count.max(1)
+        } else {
+            0
+        };
+        Ok(TemplateTrustResetReport {
+            reset: backup.is_some(),
+            registry_url: None,
+            backup_path: backup.map(|p| p.to_string_lossy().to_string()),
+            cleared_entries,
+        })
     }
 
     fn resolve_trusted_template_registry_pubkey(
@@ -5624,7 +5940,7 @@ impl CommandBus {
                     message: format!(
                         "模板注册表 `{api_base}` 的 Ed25519 公钥发生未授权变更（TOFU 校验失败），已阻断安装"
                     ),
-                    hint: "如确认官网轮换了签名公钥，请手动核验后更新 trusted-template-registries.json 或设置 WPMMCC_TEMPLATE_REGISTRY_PUBKEY。"
+                    hint: "如确认官网轮换了签名公钥，请人工核验后执行 `wpmmcc-dev template trust-reset`（或在桌面端重置信任钉扎）或设置 WPMMCC_TEMPLATE_REGISTRY_PUBKEY。"
                         .to_string(),
                     retryable: false,
                 });
@@ -6606,9 +6922,12 @@ impl CommandBus {
         let opened = open_e2ee_bundle(&wire_bytes, &project_key, &clean_proj_id)
             .map_err(p2p_err_to_cmd_err)?;
 
-        // R-09: Verify sender Ed25519 public key against active cloud shared project members whitelist.
+        // R-09 + R-14: Verify sender Ed25519 public key against active cloud shared project members whitelist,
+        // loading per-project or local `.wpmmcc-dev/sync-baseline.json` as 3-way base manifest.
         let baseline_path = sync_baseline_path(project_root, &clean_proj_id);
-        let local_base_manifest = read_json_optional::<SyncManifest>(&baseline_path);
+        let local_baseline_path = local_sync_baseline_path(project_root);
+        let local_base_manifest = read_json_optional::<SyncManifest>(&baseline_path)
+            .or_else(|| read_json_optional::<SyncManifest>(&local_baseline_path));
         let current_baseline_b3 = local_base_manifest
             .as_ref()
             .map(compute_manifest_blake3);
@@ -6631,7 +6950,7 @@ impl CommandBus {
         let sync_opts = SyncApplyOptions {
             local_base_manifest,
             conflict_node_id: Some(opened.sender_node_id.clone()),
-            preserve_unbased_conflicts: false,
+            preserve_unbased_conflicts: true,
             bounds: SyncBoundsConfig::from_env(),
         };
 
@@ -6681,11 +7000,18 @@ impl CommandBus {
             });
         }
 
-        // R-02: Persist exact applied sync-manifest.json from the bundle as our new baseline
-        // and best-effort publish workspace_manifest_blake3 to cloud rendezvous.
-        if let Ok(applied_manifest) = extract_sync_manifest_from_bytes(&opened.plaintext) {
-            let _ = sandbox::atomic_write_json(&baseline_path, &applied_manifest);
-            let applied_b3 = compute_manifest_blake3(&applied_manifest);
+        // R-02 + R-14: Advance baseline ONLY for accepted/non-conflicted files so unresolved
+        // conflicts remain detected across consecutive sync rounds, and publish the accepted
+        // baseline digest to cloud rendezvous.
+        if let Ok(incoming_manifest) = extract_sync_manifest_from_bytes(&opened.plaintext) {
+            let next_baseline = advance_sync_baseline_selective(
+                sync_opts.local_base_manifest.as_ref(),
+                &incoming_manifest,
+                &apply_report,
+            );
+            let _ = sandbox::atomic_write_json(&baseline_path, &next_baseline);
+            let _ = sandbox::atomic_write_json(&local_baseline_path, &next_baseline);
+            let applied_b3 = compute_manifest_blake3(&next_baseline);
             if let Ok((api_base, token)) = self.require_cloud_session() {
                 let my_addrs = self.active_direct_addrs_if_bound().await;
                 self.best_effort_report_rendezvous(
@@ -7273,13 +7599,17 @@ struct RelaySyncNotification {
     created_at: String,
 }
 
+fn local_sync_baseline_path(project_root: &Path) -> PathBuf {
+    project_root.join(".wpmmcc-dev/sync-baseline.json")
+}
+
 fn sync_baseline_path(project_root: &Path, shared_project_id: &str) -> PathBuf {
     project_root
         .join(".wpmmcc-dev/sync-baselines")
         .join(format!("{shared_project_id}.json"))
 }
 
-fn write_secret_file_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_secret_file_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
     if let Some(parent) = path.parent() {
@@ -7340,7 +7670,7 @@ fn load_or_create_template_author_keypair(data_dir: &Path) -> Result<Vec<u8>, Co
     Ok(bytes)
 }
 
-fn requires_l3_human_approval(req: &CommandRequest) -> bool {
+pub(crate) fn requires_l3_human_approval(req: &CommandRequest) -> bool {
     req.permission_level() == PermissionLevel::L3HumanOnly
         || matches!(
             req,
@@ -7351,7 +7681,7 @@ fn requires_l3_human_approval(req: &CommandRequest) -> bool {
         )
 }
 
-fn canonical_project_scope(project_dir: Option<&Path>) -> String {
+pub(crate) fn canonical_project_scope(project_dir: Option<&Path>) -> String {
     let Some(dir) = project_dir else {
         return "<global>".to_string();
     };
@@ -7382,7 +7712,7 @@ fn canonicalize_json_value(val: serde_json::Value) -> serde_json::Value {
     }
 }
 
-fn canonical_request_sha256(request: &CommandRequest) -> Result<String, CommandError> {
+pub(crate) fn canonical_request_sha256(request: &CommandRequest) -> Result<String, CommandError> {
     let val = serde_json::to_value(request)
         .map_err(|e| internal_err(&format!("序列化命令请求失败: {e}")))?;
     let canon = canonicalize_json_value(val);
@@ -7405,6 +7735,55 @@ fn l3_ticket_signing_payload(
     expires_at_ms: i64,
 ) -> String {
     format!("{ticket_id}|{command_id}|{project_scope}|{params_sha256}|{expires_at_ms}")
+}
+
+fn validate_template_migrations(
+    migrations: Option<TemplateMigrationManifest>,
+) -> Result<Option<TemplateMigrationManifest>, CommandError> {
+    let Some(mig) = migrations else {
+        return Ok(None);
+    };
+    if mig.renames.is_empty() {
+        return Ok(None);
+    }
+    let mut seen_from = BTreeSet::new();
+    let mut seen_to = BTreeSet::new();
+    let mut clean_renames = Vec::with_capacity(mig.renames.len());
+    for rule in mig.renames {
+        let from_raw = rule.from.trim();
+        let to_raw = rule.to.trim();
+        if from_raw.is_empty() || to_raw.is_empty() {
+            return Err(invalid_params(
+                "migrations.renames 中的 from/to 路径不能为空",
+            ));
+        }
+        let from_norm = wpmmcc_pm_engine::normalize_safe_rel_path(Path::new(from_raw))
+            .map_err(pm_err_to_cmd_err)?;
+        let to_norm = wpmmcc_pm_engine::normalize_safe_rel_path(Path::new(to_raw))
+            .map_err(pm_err_to_cmd_err)?;
+        if from_norm == to_norm {
+            return Err(invalid_params(&format!(
+                "模板迁移重命名规则无效 (`from` == `to`: `{from_norm}`)"
+            )));
+        }
+        if !seen_from.insert(from_norm.clone()) {
+            return Err(invalid_params(&format!(
+                "migrations.renames 存在重复的源路径 `from`: `{from_norm}`"
+            )));
+        }
+        if !seen_to.insert(to_norm.clone()) {
+            return Err(invalid_params(&format!(
+                "migrations.renames 存在重复的目标路径 `to`: `{to_norm}`"
+            )));
+        }
+        clean_renames.push(wpmmcc_protocol::TemplateRenameRule {
+            from: from_norm,
+            to: to_norm,
+        });
+    }
+    Ok(Some(TemplateMigrationManifest {
+        renames: clean_renames,
+    }))
 }
 
 fn sanitize_port_env_suffix(service_id: &str) -> String {
@@ -7992,14 +8371,16 @@ async fn get_git_head_short_async(root: PathBuf) -> Option<String> {
     }
 }
 
-async fn run_git_capture_bounded(
+const GIT_ATTRIBUTION_SCAN_LIMIT: usize = 5000;
+
+async fn run_git_capture_bounded_bytes(
     root: &Path,
     args: &[&str],
     timeout_dur: Duration,
-) -> Option<String> {
+) -> Option<Vec<u8>> {
     let child = tokio::process::Command::new("git")
         .arg("-c")
-        .arg("core.quotepath=false")
+        .arg("core.quotePath=false")
         .args(args)
         .current_dir(root)
         .stdin(std::process::Stdio::null())
@@ -8015,7 +8396,64 @@ async fn run_git_capture_bounded(
     if !out.status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(out.stdout)
+}
+
+/// Parse NUL-delimited `git -c core.quotePath=false diff --name-only -z` output (`R-17`).
+/// Returns `(paths, truncated)` where `truncated == true` if more than `limit` paths exist.
+fn parse_git_diff_name_only_z(bytes: &[u8], limit: usize) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    for seg in bytes.split(|&b| b == 0) {
+        if seg.is_empty() {
+            continue;
+        }
+        if out.len() >= limit {
+            return (out, true);
+        }
+        let raw = String::from_utf8_lossy(seg).replace('\\', "/");
+        let clean = raw.strip_prefix("./").unwrap_or(&raw).to_string();
+        if !clean.is_empty() {
+            out.push(clean);
+        }
+    }
+    (out, false)
+}
+
+type GitStatusEntry = ([u8; 2], String, Option<String>);
+
+/// Parse NUL-delimited `git -c core.quotePath=false status --porcelain=v1 -z` output (`R-17`).
+/// Properly consumes BOTH NUL-terminated paths (`dest\0orig\0`) on `R` (rename) / `C` (copy) entries,
+/// and returns `(entries, truncated)` where `truncated == true` if more than `limit` entries exist.
+fn parse_git_status_porcelain_v1_z(bytes: &[u8], limit: usize) -> (Vec<GitStatusEntry>, bool) {
+    let mut out = Vec::new();
+    let mut parts = bytes.split(|&b| b == 0);
+    while let Some(rec) = parts.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        let xy = [rec[0], rec[1]];
+        let is_rename_or_copy = matches!(xy[0], b'R' | b'C') || matches!(xy[1], b'R' | b'C');
+        let orig_path = if is_rename_or_copy {
+            parts.next().map(|orig| {
+                let raw = String::from_utf8_lossy(orig).replace('\\', "/");
+                raw.strip_prefix("./").unwrap_or(&raw).to_string()
+            })
+        } else {
+            None
+        };
+        if out.len() >= limit {
+            return (out, true);
+        }
+        let raw = String::from_utf8_lossy(&rec[3..]).replace('\\', "/");
+        let clean = raw.strip_prefix("./").unwrap_or(&raw).to_string();
+        if !clean.is_empty() {
+            out.push((xy, clean, orig_path));
+        }
+    }
+    (out, false)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -8025,56 +8463,68 @@ struct CardAttributionResult {
     heuristic_mtime_files: Vec<String>,
     unattributed_dirty_count: u32,
     unattributed_dirty_files: Vec<String>,
+    truncated: bool,
+    incomplete_reason: Option<String>,
 }
 
 async fn collect_git_worktree_attributed_files(
     wt_root: &Path,
     baseline_commit: Option<&str>,
-) -> BTreeSet<String> {
+) -> (BTreeSet<String>, bool, Option<String>) {
     let mut found = BTreeSet::new();
+    let mut truncated = false;
+    let mut incomplete_reason: Option<String> = None;
     if !wt_root.join(".git").exists() {
-        return found;
+        return (found, false, None);
     }
     if let Some(base) = baseline_commit
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit()))
     {
         let diff_range = format!("{base}..HEAD");
-        if let Some(diff_out) =
-            run_git_capture_bounded(wt_root, &["diff", "--name-only", &diff_range], Duration::from_secs(3))
-                .await
+        if let Some(diff_bytes) = run_git_capture_bounded_bytes(
+            wt_root,
+            &["diff", "--name-only", "-z", &diff_range],
+            Duration::from_secs(3),
+        )
+        .await
         {
-            for line in diff_out.lines().take(5000) {
-                let clean = line.trim().trim_matches('"').replace('\\', "/");
-                let clean = clean.trim_start_matches("./");
-                if !is_card_changed_file_excluded(clean) {
-                    found.insert(clean.to_string());
+            let (paths, was_trunc) =
+                parse_git_diff_name_only_z(&diff_bytes, GIT_ATTRIBUTION_SCAN_LIMIT);
+            if was_trunc {
+                truncated = true;
+            }
+            for clean in paths {
+                if !is_card_changed_file_excluded(&clean) {
+                    found.insert(clean);
                 }
             }
         }
     }
-    if let Some(status_out) =
-        run_git_capture_bounded(wt_root, &["status", "--porcelain", "-uall"], Duration::from_secs(3))
-            .await
+    if let Some(status_bytes) = run_git_capture_bounded_bytes(
+        wt_root,
+        &["status", "--porcelain=v1", "-z", "-uall"],
+        Duration::from_secs(3),
+    )
+    .await
     {
-        for line in status_out.lines().take(5000) {
-            if line.len() < 4 {
-                continue;
-            }
-            let raw_path = line[3..].trim();
-            let candidate = raw_path
-                .rsplit_once(" -> ")
-                .map(|(_, dst)| dst)
-                .unwrap_or(raw_path)
-                .trim_matches('"')
-                .replace('\\', "/");
-            let clean = candidate.trim_start_matches("./");
-            if !is_card_changed_file_excluded(clean) {
-                found.insert(clean.to_string());
+        let (entries, was_trunc) =
+            parse_git_status_porcelain_v1_z(&status_bytes, GIT_ATTRIBUTION_SCAN_LIMIT);
+        if was_trunc {
+            truncated = true;
+        }
+        for (_xy, clean, _orig) in entries {
+            if !is_card_changed_file_excluded(&clean) {
+                found.insert(clean);
             }
         }
+    } else {
+        truncated = true;
+        incomplete_reason = Some(
+            "读取工作树 Git 状态超时或失败，卡片文件归属可能不完整".to_string(),
+        );
     }
-    found
+    (found, truncated, incomplete_reason)
 }
 
 async fn collect_card_changed_files_async(
@@ -8111,14 +8561,18 @@ async fn collect_card_changed_files_async(
         None
     };
 
-    let attributed_set = if let Some(ref wt_dir) = verified_wt_dir {
-        collect_git_worktree_attributed_files(wt_dir, baseline_commit.as_deref()).await
-    } else {
-        BTreeSet::new()
-    };
+    let (attributed_set, mut truncated, mut incomplete_reason) =
+        if let Some(ref wt_dir) = verified_wt_dir {
+            collect_git_worktree_attributed_files(wt_dir, baseline_commit.as_deref()).await
+        } else {
+            (BTreeSet::new(), false, None)
+        };
 
     // If `root` itself IS the isolated card worktree, all worktree changes are verified attributed.
     if verified_wt_dir.as_ref().is_some_and(|w| w == &root) {
+        if attributed_set.len() > CARD_CHANGED_FILES_LIMIT {
+            truncated = true;
+        }
         let attributed_files: Vec<String> = attributed_set
             .into_iter()
             .take(CARD_CHANGED_FILES_LIMIT)
@@ -8129,6 +8583,8 @@ async fn collect_card_changed_files_async(
             heuristic_mtime_files: Vec::new(),
             unattributed_dirty_count: 0,
             unattributed_dirty_files: Vec::new(),
+            truncated,
+            incomplete_reason,
         };
     }
 
@@ -8145,29 +8601,29 @@ async fn collect_card_changed_files_async(
             .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit()))
         {
             let diff_range = format!("{base}..HEAD");
-            if let Some(diff_out) = run_git_capture_bounded(
+            if let Some(diff_bytes) = run_git_capture_bounded_bytes(
                 &root,
-                &["diff", "--name-only", &diff_range],
+                &["diff", "--name-only", "-z", &diff_range],
                 Duration::from_secs(3),
             )
             .await
             {
-                for line in diff_out.lines().take(5000) {
-                    let clean = line
-                        .trim()
-                        .trim_matches('"')
-                        .replace('\\', "/");
-                    let clean = clean.trim_start_matches("./");
-                    if !is_card_changed_file_excluded(clean) && !attributed_set.contains(clean) {
-                        heuristic_set.insert(clean.to_string());
+                let (paths, was_trunc) =
+                    parse_git_diff_name_only_z(&diff_bytes, GIT_ATTRIBUTION_SCAN_LIMIT);
+                if was_trunc {
+                    truncated = true;
+                }
+                for clean in paths {
+                    if !is_card_changed_file_excluded(&clean) && !attributed_set.contains(&clean) {
+                        heuristic_set.insert(clean);
                     }
                 }
             }
         }
 
-        if let Some(status_out) = run_git_capture_bounded(
+        if let Some(status_bytes) = run_git_capture_bounded_bytes(
             &root,
-            &["status", "--porcelain", "-uall"],
+            &["status", "--porcelain=v1", "-z", "-uall"],
             Duration::from_secs(3),
         )
         .await
@@ -8181,27 +8637,19 @@ async fn collect_card_changed_files_async(
                     let mut found_heuristic = heuristic_clone;
                     let mut unattr_count = 0u32;
                     let mut unattr_files = BTreeSet::new();
+                    let (entries, was_trunc) = parse_git_status_porcelain_v1_z(
+                        &status_bytes,
+                        GIT_ATTRIBUTION_SCAN_LIMIT,
+                    );
 
-                    for line in status_out.lines().take(5000) {
-                        if line.len() < 4 {
-                            continue;
-                        }
-                        let status_xy = &line[..2];
-                        let raw_path = line[3..].trim();
-                        let candidate = raw_path
-                            .rsplit_once(" -> ")
-                            .map(|(_, dst)| dst)
-                            .unwrap_or(raw_path)
-                            .trim_matches('"')
-                            .replace('\\', "/");
-                        let clean = candidate.trim_start_matches("./");
-                        if is_card_changed_file_excluded(clean)
-                            || attributed_clone.contains(clean)
-                            || found_heuristic.contains(clean)
+                    for (xy, clean, _orig) in entries {
+                        if is_card_changed_file_excluded(&clean)
+                            || attributed_clone.contains(&clean)
+                            || found_heuristic.contains(&clean)
                         {
                             continue;
                         }
-                        let abs_path = root_for_meta.join(clean);
+                        let abs_path = root_for_meta.join(&clean);
                         match fs::metadata(&abs_path).and_then(|m| m.modified()) {
                             Ok(mtime) => {
                                 let within_card_window = match threshold {
@@ -8209,32 +8657,52 @@ async fn collect_card_changed_files_async(
                                     None => true,
                                 };
                                 if within_card_window {
-                                    found_heuristic.insert(clean.to_string());
+                                    found_heuristic.insert(clean);
                                 } else {
                                     unattr_count = unattr_count.saturating_add(1);
                                     if unattr_files.len() < CARD_CHANGED_FILES_LIMIT {
-                                        unattr_files.insert(clean.to_string());
+                                        unattr_files.insert(clean);
                                     }
                                 }
                             }
                             Err(_) => {
                                 // Deleted file (no longer on disk) -> heuristic deleted after creation.
-                                if status_xy.contains('D') {
-                                    found_heuristic.insert(clean.to_string());
+                                if xy[0] == b'D' || xy[1] == b'D' {
+                                    found_heuristic.insert(clean);
                                 }
                             }
                         }
                     }
 
-                    (found_heuristic, unattr_count, unattr_files)
+                    (found_heuristic, unattr_count, unattr_files, was_trunc)
                 }),
             )
             .await;
 
-            if let Ok(Ok((h, uc, uf))) = analyzed {
-                heuristic_set = h;
-                unattributed_dirty_count = uc;
-                unattributed_dirty_files = uf.into_iter().collect();
+            match analyzed {
+                Ok(Ok((h, uc, uf, was_trunc))) => {
+                    heuristic_set = h;
+                    unattributed_dirty_count = uc;
+                    unattributed_dirty_files = uf.into_iter().collect();
+                    if was_trunc {
+                        truncated = true;
+                    }
+                }
+                _ => {
+                    truncated = true;
+                    if incomplete_reason.is_none() {
+                        incomplete_reason = Some(
+                            "分析 Git 变更文件元数据超时，卡片文件归属可能不完整".to_string(),
+                        );
+                    }
+                }
+            }
+        } else {
+            truncated = true;
+            if incomplete_reason.is_none() {
+                incomplete_reason = Some(
+                    "读取 Git 状态超时或失败，卡片文件归属可能不完整".to_string(),
+                );
             }
         }
     } else {
@@ -8304,6 +8772,11 @@ async fn collect_card_changed_files_async(
         }
     }
 
+    if attributed_set.len() > CARD_CHANGED_FILES_LIMIT
+        || heuristic_set.len() > CARD_CHANGED_FILES_LIMIT
+    {
+        truncated = true;
+    }
     let attributed_files: Vec<String> = attributed_set
         .into_iter()
         .take(CARD_CHANGED_FILES_LIMIT)
@@ -8316,6 +8789,7 @@ async fn collect_card_changed_files_async(
     let mut seen = BTreeSet::new();
     for f in attributed_files.iter().chain(heuristic_mtime_files.iter()) {
         if changed_files.len() >= CARD_CHANGED_FILES_LIMIT {
+            truncated = true;
             break;
         }
         if seen.insert(f.clone()) {
@@ -8329,6 +8803,8 @@ async fn collect_card_changed_files_async(
         heuristic_mtime_files,
         unattributed_dirty_count,
         unattributed_dirty_files,
+        truncated,
+        incomplete_reason,
     }
 }
 
@@ -10150,6 +10626,7 @@ mod tests {
                 accept_renames: vec![],
                 wizard_answers: BTreeMap::new(),
             },
+            CommandRequest::TemplateTrustReset { registry_url: None },
         ];
 
         let l3_count = ALL_COMMAND_DESCRIPTORS
@@ -10544,6 +11021,7 @@ mod tests {
                     description: "Demo starter".into(),
                     clean_skeleton: true,
                     extra_managed_paths: vec![],
+                    migrations: None,
                 },
             )
             .await;
@@ -12614,8 +13092,8 @@ mod tests {
         let proj_a = home.join("proj-a");
         let proj_b = home.join("proj-b");
         for (bus, dir, name) in [
-            (&bus_a, &proj_a, "Peer A App"),
-            (&bus_b, &proj_b, "Peer B App"),
+            (&bus_a, &proj_a, "Shared Direct App"),
+            (&bus_b, &proj_b, "Shared Direct App"),
         ] {
             assert!(
                 bus.dispatch(
@@ -13303,7 +13781,10 @@ mod tests {
         let bus_b = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("r02-b")));
         let proj_a = home.join("proj-a");
         let proj_b = home.join("proj-b");
-        for (bus, dir, name) in [(&bus_a, &proj_a, "A"), (&bus_b, &proj_b, "B")] {
+        for (bus, dir, name) in [
+            (&bus_a, &proj_a, "Shared R02 App"),
+            (&bus_b, &proj_b, "Shared R02 App"),
+        ] {
             assert!(
                 bus.dispatch(
                     &CallerContext::HumanUi,
@@ -17044,13 +17525,16 @@ mod tests {
         assert!(!bad_agy.mcp_handshake_ok);
 
         // 2. Replace with healthy --self-check binary (different mtime) -> cache invalidates & reports connected_healthy!
-        tokio::time::sleep(Duration::from_millis(1100)).await;
         fs::write(
             &mcp_bin,
             "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":10,\"l3_exposed\":false}'\n",
         )
         .unwrap();
         fs::set_permissions(&mcp_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(&mcp_bin)
+            .and_then(|f| f.set_modified(SystemTime::now() + Duration::from_secs(2)));
 
         let ok_scan = bus
             .dispatch(
@@ -18122,6 +18606,7 @@ mod tests {
                     description: "v1".into(),
                     clean_skeleton: true,
                     extra_managed_paths: vec!["deploy/Caddyfile".into()],
+                    migrations: None,
                 },
             )
             .await;
@@ -18160,6 +18645,7 @@ mod tests {
                     description: "v2".into(),
                     clean_skeleton: true,
                     extra_managed_paths: vec!["deploy/Caddyfile".into()],
+                    migrations: None,
                 },
             )
             .await;
@@ -19535,6 +20021,749 @@ prepare_cmd = "echo \"web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                 .included
                 .iter()
                 .any(|e| e.file == "desktop-shell.log" && e.priority)
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn r05_bus_explicit_port_secret_preserved_across_all_and_targeted_env_ops() {
+        let home = temp_dir("r05-bus-port");
+        let proj = home.join("proj");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("r05bus"));
+        let bus = CommandBus::new(profile);
+
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "R05 Demo".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok, "init failed: {:?}", init.error);
+
+        let up_log = proj.join("up-capture.log");
+        fs::write(
+            proj.join("workspace.toml"),
+            format!(
+                r#"schema_version = "1.0"
+profile = "monorepo"
+
+[[services]]
+id = "web"
+label = "Web"
+provider = "mise"
+workdir = "."
+port = 43101
+prepare_cmd = "echo \"web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
+start_cmd = "echo \"up-web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\" >> \"{}\""
+
+[[services]]
+id = "api"
+label = "API"
+provider = "mise"
+workdir = "."
+port = 43102
+prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
+"#,
+                up_log.display()
+            ),
+        )
+        .unwrap();
+
+        // 1. Without explicit PORT secret, prepare all MUST isolate web vs api ports.
+        let prep_def = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    action: EnvAction::Prepare,
+                    target_service: Some("all".into()),
+                    command: None,
+                },
+            )
+            .await;
+        assert!(prep_def.ok, "prep_def failed: {:?}", prep_def.error);
+        let def_results = prep_def.data.unwrap();
+        let def_web = def_results["results"][0]["stdout"]["excerpt"].as_str().unwrap_or("");
+        let def_api = def_results["results"][1]["stdout"]["excerpt"].as_str().unwrap_or("");
+        assert_ne!(
+            def_web.split(':').nth(1),
+            def_api.split(':').nth(1),
+            "default allocated ports must stay isolated per service: web={def_web}, api={def_api}"
+        );
+
+        // 2. User sets explicit PORT=9099 and WPMMCC_PORT=9199 -> MUST be preserved identically across ALL & targeted prepare/exec/up!
+        for (k, v) in [("PORT", "9099"), ("WPMMCC_PORT", "9199")] {
+            let s = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    Some(&proj),
+                    CommandRequest::SecretSet {
+                        key: k.into(),
+                        value: v.into(),
+                        env_profile: "dev".into(),
+                    },
+                )
+                .await;
+            assert!(s.ok, "secret_set {k} failed: {:?}", s.error);
+        }
+
+        let prep_all = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    action: EnvAction::Prepare,
+                    target_service: Some("all".into()),
+                    command: None,
+                },
+            )
+            .await;
+        assert!(prep_all.ok, "prep_all failed: {:?}", prep_all.error);
+        let all_data = prep_all.data.unwrap();
+        assert!(
+            all_data["results"][0]["stdout"]["excerpt"]
+                .as_str()
+                .unwrap_or("")
+                .contains("web:9099:9199:web"),
+            "all web: {all_data}"
+        );
+        assert!(
+            all_data["results"][1]["stdout"]["excerpt"]
+                .as_str()
+                .unwrap_or("")
+                .contains("api:9099:9199:api"),
+            "all api: {all_data}"
+        );
+
+        let prep_targeted = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    action: EnvAction::Prepare,
+                    target_service: Some("api".into()),
+                    command: None,
+                },
+            )
+            .await;
+        assert!(prep_targeted.ok, "prep_targeted failed: {:?}", prep_targeted.error);
+        assert!(
+            prep_targeted.data.unwrap()["results"][0]["stdout"]["excerpt"]
+                .as_str()
+                .unwrap_or("")
+                .contains("api:9099:9199:api")
+        );
+
+        let exec_none = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    action: EnvAction::Exec,
+                    target_service: None,
+                    command: Some("echo \"$PORT:$WPMMCC_PORT\"".into()),
+                },
+            )
+            .await;
+        let exec_api = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    action: EnvAction::Exec,
+                    target_service: Some("api".into()),
+                    command: Some("echo \"$PORT:$WPMMCC_PORT\"".into()),
+                },
+            )
+            .await;
+        assert!(exec_none.ok && exec_api.ok);
+        assert!(
+            exec_none.data.unwrap()["stdout"]["excerpt"]
+                .as_str()
+                .unwrap_or("")
+                .contains("9099:9199")
+        );
+        assert!(
+            exec_api.data.unwrap()["stdout"]["excerpt"]
+                .as_str()
+                .unwrap_or("")
+                .contains("9099:9199")
+        );
+
+        let up_all = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    action: EnvAction::Up,
+                    target_service: Some("all".into()),
+                    command: None,
+                },
+            )
+            .await;
+        assert!(up_all.ok, "up_all failed: {:?}", up_all.error);
+        for _ in 0..40 {
+            if up_log.is_file() && fs::read_to_string(&up_log).unwrap_or_default().contains("up-web:") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            fs::read_to_string(&up_log)
+                .unwrap_or_default()
+                .contains("up-web:9099:9199:web")
+        );
+        let _ = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    action: EnvAction::Down,
+                    target_service: Some("all".into()),
+                    command: None,
+                },
+            )
+            .await;
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn r10_bus_template_pack_validates_and_carries_migrations_into_upgrade() {
+        let home = temp_dir("r10-bus-mig");
+        let src = home.join("src");
+        let consumer = home.join("consumer");
+        let pkg_v1 = home.join("v1.tplpkg");
+        let pkg_v2 = home.join("v2.tplpkg");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("r10bus"));
+        let bus = CommandBus::new(profile);
+
+        assert!(
+            bus.dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: src.to_string_lossy().to_string(),
+                    name: "MigSrc".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .ok
+        );
+        fs::create_dir_all(src.join("deploy")).unwrap();
+        fs::write(src.join("deploy/old.yml"), "k: 1\n").unwrap();
+
+        // Invalid migrations (from == to, traversal, duplicate from) MUST fail closed
+        let bad_same = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&src),
+                CommandRequest::TemplatePack {
+                    output_path: pkg_v1.to_string_lossy().to_string(),
+                    template_id: "mig-bus".into(),
+                    name: "Mig Bus".into(),
+                    version: "1.0.0".into(),
+                    description: "v1".into(),
+                    clean_skeleton: true,
+                    extra_managed_paths: vec!["deploy/old.yml".into()],
+                    migrations: Some(TemplateMigrationManifest {
+                        renames: vec![wpmmcc_protocol::TemplateRenameRule {
+                            from: "deploy/old.yml".into(),
+                            to: "deploy/old.yml".into(),
+                        }],
+                    }),
+                },
+            )
+            .await;
+        assert!(!bad_same.ok);
+        assert_eq!(bad_same.error.unwrap().code, ErrorCode::InvalidParams);
+
+        let bad_trav = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&src),
+                CommandRequest::TemplatePack {
+                    output_path: pkg_v1.to_string_lossy().to_string(),
+                    template_id: "mig-bus".into(),
+                    name: "Mig Bus".into(),
+                    version: "1.0.0".into(),
+                    description: "v1".into(),
+                    clean_skeleton: true,
+                    extra_managed_paths: vec!["deploy/old.yml".into()],
+                    migrations: Some(TemplateMigrationManifest {
+                        renames: vec![wpmmcc_protocol::TemplateRenameRule {
+                            from: "../escape.yml".into(),
+                            to: "deploy/new.yml".into(),
+                        }],
+                    }),
+                },
+            )
+            .await;
+        assert!(!bad_trav.ok);
+
+        // Pack v1 -> Import -> Pack v2 with valid rename migration -> UpgradeWithMigrations
+        assert!(
+            bus.dispatch(
+                &CallerContext::HumanUi,
+                Some(&src),
+                CommandRequest::TemplatePack {
+                    output_path: pkg_v1.to_string_lossy().to_string(),
+                    template_id: "mig-bus".into(),
+                    name: "Mig Bus".into(),
+                    version: "1.0.0".into(),
+                    description: "v1".into(),
+                    clean_skeleton: true,
+                    extra_managed_paths: vec!["deploy/old.yml".into()],
+                    migrations: None,
+                },
+            )
+            .await
+            .ok
+        );
+        assert!(
+            bus.dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateImport {
+                    template_path: pkg_v1.to_string_lossy().to_string(),
+                    dest_dir: consumer.to_string_lossy().to_string(),
+                    project_name: "Consumer".into(),
+                    overwrite: false,
+                    allow_unsigned: false,
+                    wizard_answers: BTreeMap::new(),
+                },
+            )
+            .await
+            .ok
+        );
+        fs::remove_file(src.join("deploy/old.yml")).unwrap();
+        fs::write(src.join("deploy/new.yml"), "k: 2\n").unwrap();
+        let pack2 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&src),
+                CommandRequest::TemplatePack {
+                    output_path: pkg_v2.to_string_lossy().to_string(),
+                    template_id: "mig-bus".into(),
+                    name: "Mig Bus".into(),
+                    version: "2.0.0".into(),
+                    description: "v2".into(),
+                    clean_skeleton: true,
+                    extra_managed_paths: vec!["deploy/new.yml".into()],
+                    migrations: Some(TemplateMigrationManifest {
+                        renames: vec![wpmmcc_protocol::TemplateRenameRule {
+                            from: "deploy/old.yml".into(),
+                            to: "deploy/new.yml".into(),
+                        }],
+                    }),
+                },
+            )
+            .await;
+        assert!(pack2.ok, "pack2 failed: {:?}", pack2.error);
+        let manifest2: wpmmcc_protocol::TemplateManifest =
+            serde_json::from_value(pack2.data.unwrap()).unwrap();
+        assert_eq!(manifest2.migrations.as_ref().unwrap().renames.len(), 1);
+
+        let upg = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&consumer),
+                CommandRequest::TemplateUpgradeWithMigrations {
+                    template_path: pkg_v2.to_string_lossy().to_string(),
+                    accept_conflicts: vec![],
+                    accept_new_managed_paths: vec![],
+                    accept_delete_paths: vec![],
+                    accept_renames: vec!["deploy/old.yml->deploy/new.yml".into()],
+                    wizard_answers: BTreeMap::new(),
+                },
+            )
+            .await;
+        assert!(upg.ok, "upg failed: {:?}", upg.error);
+        let upg_rep: wpmmcc_protocol::TemplateUpgradeReport =
+            serde_json::from_value(upg.data.unwrap()).unwrap();
+        assert!(upg_rep.fully_applied);
+        assert!(!consumer.join("deploy/old.yml").exists());
+        assert_eq!(fs::read_to_string(consumer.join("deploy/new.yml")).unwrap(), "k: 2\n");
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn r14_bus_p2p_sync_apply_preserves_unbased_conflicts_across_two_rounds() {
+        let home = temp_dir("r14-bus-sync");
+        let peer_a = home.join("peer-a");
+        let peer_b = home.join("peer-b");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("r14bus"));
+        let bus = CommandBus::new(profile);
+
+        for (dir, name) in [(&peer_a, "PeerA"), (&peer_b, "PeerB")] {
+            assert!(
+                bus.dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::ProjectInit {
+                        dir: dir.to_string_lossy().to_string(),
+                        name: name.into(),
+                        profile: ProjectProfile::Script,
+                        overwrite: false,
+                    },
+                )
+                .await
+                .ok
+            );
+        }
+
+        // Divergent local file on peer_b with NO `.wpmmcc-dev/sync-baseline.json` yet
+        fs::create_dir_all(peer_a.join("src")).unwrap();
+        fs::create_dir_all(peer_b.join("src")).unwrap();
+        fs::write(peer_b.join("src/notes.txt"), "local-b-must-survive\n").unwrap();
+        fs::write(peer_a.join("src/notes.txt"), "remote-a-round1\n").unwrap();
+        fs::write(peer_a.join("src/clean.txt"), "clean-round1\n").unwrap();
+
+        let b1 = home.join("bundle-r1.tar.zst");
+        assert!(
+            bus.dispatch(
+                &CallerContext::HumanUi,
+                Some(&peer_a),
+                CommandRequest::P2pSyncPack {
+                    output_path: b1.to_string_lossy().to_string(),
+                    base_manifest_path: None,
+                },
+            )
+            .await
+            .ok
+        );
+
+        // Round 1 apply on peer_b MUST NOT overwrite `src/notes.txt`, MUST write `.sync-conflict-peer`,
+        // MUST apply `src/clean.txt`, and MUST record ONLY `src/clean.txt` (not conflicted `src/notes.txt`) in `.wpmmcc-dev/sync-baseline.json`!
+        let app1 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&peer_b),
+                CommandRequest::P2pSyncApply {
+                    bundle_path: b1.to_string_lossy().to_string(),
+                },
+            )
+            .await;
+        assert!(app1.ok, "app1 failed: {:?}", app1.error);
+        assert!(
+            app1.advisory_warnings
+                .iter()
+                .any(|w| w.code == "P2P_SYNC_CONFLICTS_PRESERVED")
+        );
+        let rep1: wpmmcc_protocol::SyncApplyReport =
+            serde_json::from_value(app1.data.unwrap()).unwrap();
+        assert!(rep1.conflict_files.contains(&"src/notes.txt".to_string()));
+        assert!(rep1.applied_files.contains(&"src/clean.txt".to_string()));
+        assert_eq!(
+            fs::read_to_string(peer_b.join("src/notes.txt")).unwrap(),
+            "local-b-must-survive\n"
+        );
+        assert_eq!(
+            fs::read_to_string(peer_b.join("src/notes.txt.sync-conflict-peer")).unwrap(),
+            "remote-a-round1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(peer_b.join("src/clean.txt")).unwrap(),
+            "clean-round1\n"
+        );
+        let base1: SyncManifest =
+            read_json_optional(&local_sync_baseline_path(&peer_b)).expect("baseline must be written");
+        assert!(base1.files.contains_key("src/clean.txt"));
+        assert!(!base1.files.contains_key("src/notes.txt"));
+
+        // Round 2: peer_a updates BOTH files; peer_b still hasn't resolved `src/notes.txt`.
+        fs::write(peer_a.join("src/notes.txt"), "remote-a-round2\n").unwrap();
+        fs::write(peer_a.join("src/clean.txt"), "clean-round2\n").unwrap();
+        let b2 = home.join("bundle-r2.tar.zst");
+        assert!(
+            bus.dispatch(
+                &CallerContext::HumanUi,
+                Some(&peer_a),
+                CommandRequest::P2pSyncPack {
+                    output_path: b2.to_string_lossy().to_string(),
+                    base_manifest_path: None,
+                },
+            )
+            .await
+            .ok
+        );
+
+        let app2 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&peer_b),
+                CommandRequest::P2pSyncApply {
+                    bundle_path: b2.to_string_lossy().to_string(),
+                },
+            )
+            .await;
+        assert!(app2.ok, "app2 failed: {:?}", app2.error);
+        let rep2: wpmmcc_protocol::SyncApplyReport =
+            serde_json::from_value(app2.data.unwrap()).unwrap();
+        assert!(rep2.conflict_files.contains(&"src/notes.txt".to_string()));
+        assert!(rep2.applied_files.contains(&"src/clean.txt".to_string()));
+        assert_eq!(
+            fs::read_to_string(peer_b.join("src/notes.txt")).unwrap(),
+            "local-b-must-survive\n"
+        );
+        assert_eq!(
+            fs::read_to_string(peer_b.join("src/notes.txt.sync-conflict-peer-2")).unwrap(),
+            "remote-a-round2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(peer_b.join("src/clean.txt")).unwrap(),
+            "clean-round2\n"
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn r17_bus_git_nul_parsing_chinese_filenames_git_mv_and_truncation_warning() {
+        // 1. Unit check NUL parser with R/C dual paths + >5000 truncation flag
+        let mut synthetic_status = Vec::new();
+        synthetic_status.extend_from_slice("R  src/新中文.txt\0src/旧中文.txt\0".as_bytes());
+        synthetic_status.extend_from_slice("?? 中文.txt\0".as_bytes());
+        let (parsed, trunc_small) = parse_git_status_porcelain_v1_z(&synthetic_status, 5000);
+        assert!(!trunc_small);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].1, "src/新中文.txt");
+        assert_eq!(parsed[0].2.as_deref(), Some("src/旧中文.txt"));
+        assert_eq!(parsed[1].1, "中文.txt");
+
+        let mut big_status = Vec::new();
+        for i in 0..5005 {
+            big_status.extend_from_slice(format!("?? f{i}.txt\0").as_bytes());
+        }
+        let (parsed_big, trunc_big) = parse_git_status_porcelain_v1_z(&big_status, 5000);
+        assert!(trunc_big, "expected truncation flag when >5000 dirty entries exist");
+        assert_eq!(parsed_big.len(), 5000);
+
+        let mut big_diff = Vec::new();
+        for i in 0..5003 {
+            big_diff.extend_from_slice(format!("src/d{i}.txt\0").as_bytes());
+        }
+        let (diff_paths, diff_trunc) = parse_git_diff_name_only_z(&big_diff, 5000);
+        assert!(diff_trunc);
+        assert_eq!(diff_paths.len(), 5000);
+
+        // 2. Real git repo (core.quotePath=true explicitly set!) + real Chinese filename + real `git mv` via CommandBus
+        let home = temp_dir("r17-bus-git-zh");
+        let proj = home.join("proj");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("r17bus"));
+        let bus = CommandBus::new(profile);
+
+        assert!(
+            bus.dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "R17 Git".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .ok
+        );
+
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&proj)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "core.quotePath", "true"]);
+        fs::write(proj.join("旧中文.txt"), "initial\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        // Create card first so baseline_commit & created_at are established
+        let c1 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-R17".into()),
+                    title: "Chinese & Rename".into(),
+                    column: BoardColumn::Doing,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+            )
+            .await;
+        assert!(c1.ok, "c1 failed: {:?}", c1.error);
+
+        // Perform real `git mv` of Chinese filename AND create untracked `中文.txt`
+        run_git(&["mv", "旧中文.txt", "新中文.txt"]);
+        fs::write(proj.join("中文.txt"), "hello zh\n").unwrap();
+
+        let c2 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-R17".into()),
+                    title: "Chinese & Rename Updated".into(),
+                    column: BoardColumn::Doing,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+            )
+            .await;
+        assert!(c2.ok, "c2 failed: {:?}", c2.error);
+        let card: BoardCard = serde_json::from_value(c2.data.unwrap()).unwrap();
+        assert!(
+            card.heuristic_mtime_files.contains(&"中文.txt".to_string()),
+            "expected 中文.txt in heuristic_mtime_files, got: {:?}",
+            card.heuristic_mtime_files
+        );
+        assert!(
+            card.heuristic_mtime_files.contains(&"新中文.txt".to_string()),
+            "expected 新中文.txt in heuristic_mtime_files, got: {:?}",
+            card.heuristic_mtime_files
+        );
+        assert!(
+            !card
+                .heuristic_mtime_files
+                .iter()
+                .any(|p| p.contains("\\344") || p.contains("/344")),
+            "must never contain octal escaped paths: {:?}",
+            card.heuristic_mtime_files
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn m04_bus_template_trust_reset_l3_recovers_corrupt_and_rotated_pins() {
+        let home = temp_dir("m04-trust-reset");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("m04reset"));
+        profile.ensure_dirs().unwrap();
+        let bus = CommandBus::new(profile.clone());
+
+        let trust_path = bus.trusted_template_registries_path();
+        fs::write(&trust_path, "{corrupt json").unwrap();
+
+        // 1. Corrupt store MUST fail closed on resolve
+        let err = bus
+            .resolve_trusted_template_registry_pubkey_with_env(
+                "https://cloud.example.com",
+                "pub_new",
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::CorruptTrustStore);
+
+        // 2. MCP & non-ticket CLI MUST be rejected with AuthHumanApprovalRequired
+        let mcp_res = bus
+            .dispatch(
+                &CallerContext::AgentMcp {
+                    session_project_id: None,
+                    session_id: "s1".into(),
+                },
+                None,
+                CommandRequest::TemplateTrustReset { registry_url: None },
+            )
+            .await;
+        assert!(!mcp_res.ok);
+        assert_eq!(mcp_res.error.unwrap().code, ErrorCode::AuthHumanApprovalRequired);
+
+        // 3. HumanUi L3 TemplateTrustReset backs up corrupt file & clears store cleanly
+        let reset_corrupt = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateTrustReset { registry_url: None },
+            )
+            .await;
+        assert!(reset_corrupt.ok, "reset_corrupt failed: {:?}", reset_corrupt.error);
+        let rep1: TemplateTrustResetReport =
+            serde_json::from_value(reset_corrupt.data.unwrap()).unwrap();
+        assert!(rep1.reset);
+        assert!(Path::new(rep1.backup_path.as_deref().unwrap()).is_file());
+        assert!(!trust_path.exists());
+
+        // 4. Pin two registries, then reset ONLY one rotated registry URL
+        bus.pin_template_registry_pubkey("https://cloud-a.example.com", "pub_a_v1")
+            .unwrap();
+        bus.pin_template_registry_pubkey("https://cloud-b.example.com", "pub_b_v1")
+            .unwrap();
+
+        let reset_one = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateTrustReset {
+                    registry_url: Some("https://cloud-a.example.com/".into()),
+                },
+            )
+            .await;
+        assert!(reset_one.ok, "reset_one failed: {:?}", reset_one.error);
+        let rep2: TemplateTrustResetReport =
+            serde_json::from_value(reset_one.data.unwrap()).unwrap();
+        assert!(rep2.reset);
+        assert_eq!(rep2.cleared_entries, 1);
+        assert_eq!(
+            rep2.registry_url.as_deref(),
+            Some("https://cloud-a.example.com")
+        );
+
+        let pins_after = bus.load_trusted_template_registries().unwrap();
+        assert!(!pins_after.contains_key("https://cloud-a.example.com"));
+        assert_eq!(
+            pins_after.get("https://cloud-b.example.com").map(String::as_str),
+            Some("pub_b_v1")
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn m05_bus_hw_doctor_surfaces_sidecar_staging_failure_advisory() {
+        let home = temp_dir("m05-doctor-staging");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("m05doc"));
+        let mut bus = CommandBus::new(profile);
+        // Simulate a captured sidecar staging diagnostic error on CommandBus
+        bus.staging_error = Some("failed to stage wpmmcc-dev into bin_dir: permission denied".into());
+
+        let env = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::HwDoctor)
+            .await;
+        assert!(env.ok, "hw.doctor failed: {:?}", env.error);
+        assert!(
+            env.advisory_warnings
+                .iter()
+                .any(|w| w.code == "SIDECAR_STAGING_FAILED" && w.message.contains("permission denied")),
+            "expected SIDECAR_STAGING_FAILED advisory, got: {:?}",
+            env.advisory_warnings
+        );
+        let hw: wpmmcc_protocol::HardwareReport = serde_json::from_value(env.data.unwrap()).unwrap();
+        assert!(
+            hw.recommendations
+                .iter()
+                .any(|r| r.contains("permission denied")),
+            "expected staging error in recommendations: {:?}",
+            hw.recommendations
         );
 
         let _ = fs::remove_dir_all(home);

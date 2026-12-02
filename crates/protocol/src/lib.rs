@@ -964,6 +964,18 @@ pub struct TemplateMigrations {
     pub renames: Vec<TemplateRenameRule>,
 }
 
+/// Alias for declarative template migration manifest passed via `CommandRequest::TemplatePack` (`R-10`).
+pub type TemplateMigrationManifest = TemplateMigrations;
+
+/// Result of resetting the TOFU template registry public-key pin store (`M-04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateTrustResetReport {
+    pub reset: bool,
+    pub registry_url: Option<String>,
+    pub backup_path: Option<String>,
+    pub cleared_entries: u32,
+}
+
 /// Pending managed-path rename requiring user opt-in during template upgrade.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplatePendingRename {
@@ -1658,6 +1670,8 @@ pub enum CommandRequest {
         clean_skeleton: bool,
         #[serde(default)]
         extra_managed_paths: Vec<String>,
+        #[serde(default)]
+        migrations: Option<TemplateMigrationManifest>,
     },
     TemplatePreview {
         template_path: String,
@@ -1694,6 +1708,10 @@ pub enum CommandRequest {
         accept_renames: Vec<String>,
         #[serde(default)]
         wizard_answers: BTreeMap<String, String>,
+    },
+    TemplateTrustReset {
+        #[serde(default)]
+        registry_url: Option<String>,
     },
     CloudSessionStatus,
     CloudLogin {
@@ -2015,6 +2033,7 @@ const DESC_AUDIT_LOG_LIST: CommandDescriptor = desc("audit.log.list", Permission
 const DESC_ISSUE_CLAIM: CommandDescriptor = desc("issue.claim", PermissionLevel::L1LocalSoftWrite, Some("manage_issues"), "wpmmcc.cmd.issue_claim.v2", "wpmmcc.res.issue_record.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
 const DESC_BOARD_RELEASE_LEASE: CommandDescriptor = desc("board.release_lease", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.board_release_lease.v2", "wpmmcc.res.board_card.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_AGENT_RUN_LIST: CommandDescriptor = desc("agent.run.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.agent_run_list.v2", "wpmmcc.res.agent_run_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_TRUST_RESET: CommandDescriptor = desc("template.trust.reset", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_trust_reset.v2", "wpmmcc.res.template_trust_reset.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -2062,6 +2081,7 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_TEMPLATE_IMPORT,
     DESC_TEMPLATE_UPGRADE,
     DESC_TEMPLATE_UPGRADE_WITH_MIGRATIONS,
+    DESC_TEMPLATE_TRUST_RESET,
     DESC_CLOUD_SESSION_STATUS,
     DESC_CLOUD_LOGIN,
     DESC_CLOUD_LOGOUT,
@@ -2146,6 +2166,7 @@ impl CommandRequest {
             Self::TemplateImport { .. } => &DESC_TEMPLATE_IMPORT,
             Self::TemplateUpgrade { .. } => &DESC_TEMPLATE_UPGRADE,
             Self::TemplateUpgradeWithMigrations { .. } => &DESC_TEMPLATE_UPGRADE_WITH_MIGRATIONS,
+            Self::TemplateTrustReset { .. } => &DESC_TEMPLATE_TRUST_RESET,
             Self::CloudSessionStatus => &DESC_CLOUD_SESSION_STATUS,
             Self::CloudLogin { .. } => &DESC_CLOUD_LOGIN,
             Self::CloudLogout => &DESC_CLOUD_LOGOUT,
@@ -2259,6 +2280,7 @@ impl CommandRequest {
             | Self::TemplateImport { .. }
             | Self::TemplateUpgrade { .. }
             | Self::TemplateUpgradeWithMigrations { .. }
+            | Self::TemplateTrustReset { .. }
             | Self::CloudLogin { .. }
             | Self::CloudLogout
             | Self::CloudTemplateInstall { .. }
@@ -2563,7 +2585,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 78);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 79);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -2703,6 +2725,7 @@ mod tests {
                 description: "d".into(),
                 clean_skeleton: true,
                 extra_managed_paths: vec![],
+                migrations: None,
             },
             CommandRequest::TemplatePreview { template_path: "p".into() },
             CommandRequest::TemplateImport {
@@ -2727,6 +2750,7 @@ mod tests {
                 accept_renames: vec![],
                 wizard_answers: BTreeMap::new(),
             },
+            CommandRequest::TemplateTrustReset { registry_url: None },
             CommandRequest::CloudSessionStatus,
             CommandRequest::CloudLogin {
                 api_base_url: "http://127.0.0.1".into(),
@@ -2966,6 +2990,52 @@ mod tests {
         };
         assert_eq!(upg_mig.permission_level(), PermissionLevel::L3HumanOnly);
         assert!(!upg_mig.is_mcp_exposed());
+
+        let trust_reset = CommandRequest::TemplateTrustReset {
+            registry_url: Some("https://cloud.example.com".into()),
+        };
+        assert_eq!(trust_reset.command_id(), "template.trust.reset");
+        assert_eq!(trust_reset.permission_level(), PermissionLevel::L3HumanOnly);
+        assert!(!trust_reset.is_mcp_exposed());
+
+        // R-10: TemplatePack optional migrations deserializes both omitted and populated
+        let legacy_pack: CommandRequest = serde_json::from_value(serde_json::json!({
+            "command": "template_pack",
+            "params": {
+                "output_path": "out.tplpkg",
+                "template_id": "tpl-1",
+                "name": "Tpl",
+                "version": "1.0.0",
+                "description": "desc"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy_pack,
+            CommandRequest::TemplatePack { migrations: None, .. }
+        ));
+        let mig_pack: CommandRequest = serde_json::from_value(serde_json::json!({
+            "command": "template_pack",
+            "params": {
+                "output_path": "out.tplpkg",
+                "template_id": "tpl-1",
+                "name": "Tpl",
+                "version": "2.0.0",
+                "description": "desc",
+                "migrations": {
+                    "renames": [{ "from": "deploy/old.yml", "to": "deploy/new.yml" }]
+                }
+            }
+        }))
+        .unwrap();
+        match mig_pack {
+            CommandRequest::TemplatePack { migrations: Some(m), .. } => {
+                assert_eq!(m.renames.len(), 1);
+                assert_eq!(m.renames[0].from, "deploy/old.yml");
+                assert_eq!(m.renames[0].to, "deploy/new.yml");
+            }
+            other => panic!("expected TemplatePack with migrations, got {other:?}"),
+        }
 
         // Strictly 10 MCP tools remain
         let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS

@@ -207,6 +207,8 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             consumed_bytes INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL CHECK (status IN ('active', 'settled', 'expired', 'released')),
             expires_at INTEGER NOT NULL,
+            claimed_instance_id TEXT,
+            claimed_at TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -445,6 +447,13 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
     ensure_sqlite_column(conn, "membership_grants", "included_remaining_bytes", "INTEGER NOT NULL DEFAULT 0")?;
 
     ensure_sqlite_column(conn, "relay_usage_events", "reservation_id", "TEXT")?;
+    ensure_sqlite_column(
+        conn,
+        "relay_quota_reservations",
+        "claimed_instance_id",
+        "TEXT",
+    )?;
+    ensure_sqlite_column(conn, "relay_quota_reservations", "claimed_at", "TEXT")?;
 
     ensure_sqlite_column(conn, "shared_projects", "key_epoch", "INTEGER NOT NULL DEFAULT 1")?;
     ensure_sqlite_column(conn, "shared_project_members", "public_key_b64", "TEXT")?;

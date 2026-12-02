@@ -1,5 +1,6 @@
 //! Executable entrypoint for the `wpmmcc-cloud-api` lightweight commercial control plane.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -99,6 +100,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.listen,
         state.relay_public_key_b64()
     );
-    axum::serve(listener, build_router(state)).await?;
+    axum::serve(
+        listener,
+        build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }

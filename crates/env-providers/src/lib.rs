@@ -4,8 +4,9 @@
 
 pub mod app_hw;
 pub mod process_mgr;
+pub use toml;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -127,6 +128,7 @@ pub struct EnvContext {
     pub project_root: PathBuf,
     pub scoped_env: BTreeMap<String, String>,
     pub allocated_ports: BTreeMap<String, u32>,
+    pub explicit_env_keys: BTreeSet<String>,
 }
 
 #[async_trait]
@@ -509,23 +511,30 @@ pub fn service_port_env_vars(
     vars
 }
 
+fn should_preserve_scoped_key(ctx: &EnvContext, already_scoped: bool, key: &str) -> bool {
+    (ctx.explicit_env_keys.contains(key) || already_scoped) && ctx.scoped_env.contains_key(key)
+}
+
 /// Produce a service-scoped `EnvContext` with `WPMMCC_SERVICE_ID` and per-service port vars
 /// overwriting any first-service defaults in `ctx.scoped_env` (or clearing them if portless),
-/// while preserving explicit caller overrides when `ctx.scoped_env["WPMMCC_SERVICE_ID"] == spec.id`.
+/// while preserving explicit user-supplied overrides (`ctx.explicit_env_keys`) identically across
+/// both `all` and targeted service calls (and preserving already-scoped caller overrides).
 pub fn service_scoped_context(ctx: &EnvContext, spec: &ServiceSpec) -> EnvContext {
     let mut scoped_env = ctx.scoped_env.clone();
     let already_scoped = scoped_env
         .get("WPMMCC_SERVICE_ID")
         .map(|id| id == &spec.id)
         .unwrap_or(false);
-    if !already_scoped && effective_service_port(ctx, spec).is_none() {
-        scoped_env.remove("PORT");
-        scoped_env.remove("WPMMCC_PORT");
-        scoped_env.remove("APP_PORT");
+    if effective_service_port(ctx, spec).is_none() {
+        for key in ["PORT", "WPMMCC_PORT", "APP_PORT"] {
+            if !should_preserve_scoped_key(ctx, already_scoped, key) {
+                scoped_env.remove(key);
+            }
+        }
     }
     scoped_env.insert("WPMMCC_SERVICE_ID".to_string(), spec.id.clone());
     for (k, v) in service_port_env_vars(ctx, spec, None) {
-        if already_scoped {
+        if should_preserve_scoped_key(ctx, already_scoped, &k) {
             scoped_env.entry(k).or_insert(v);
         } else {
             scoped_env.insert(k, v);
@@ -536,6 +545,7 @@ pub fn service_scoped_context(ctx: &EnvContext, spec: &ServiceSpec) -> EnvContex
         project_root: ctx.project_root.clone(),
         scoped_env,
         allocated_ports: ctx.allocated_ports.clone(),
+        explicit_env_keys: ctx.explicit_env_keys.clone(),
     }
 }
 
@@ -1609,22 +1619,24 @@ fn apply_compose_env<C: ComposeCmdEnv>(
         cmd.set_env(k, v);
     }
     cmd.set_env("WPMMCC_SERVICE_ID", &spec.id);
-    if !already_scoped && port.is_none() {
-        cmd.remove_env("PORT");
-        cmd.remove_env("WPMMCC_PORT");
-        cmd.remove_env("APP_PORT");
+    if port.is_none() {
+        for key in ["PORT", "WPMMCC_PORT", "APP_PORT"] {
+            if !should_preserve_scoped_key(ctx, already_scoped, key) {
+                cmd.remove_env(key);
+            }
+        }
     }
     if let Some(p) = port {
         let port_str = p.to_string();
-        if !already_scoped || !ctx.scoped_env.contains_key("PORT") {
+        if !should_preserve_scoped_key(ctx, already_scoped, "PORT") {
             cmd.set_env("PORT", &port_str);
         }
-        if !already_scoped || !ctx.scoped_env.contains_key("APP_PORT") {
+        if !should_preserve_scoped_key(ctx, already_scoped, "APP_PORT") {
             cmd.set_env("APP_PORT", &port_str);
         }
     }
     for (k, v) in service_port_env_vars(ctx, spec, port) {
-        if !already_scoped || !ctx.scoped_env.contains_key(&k) {
+        if !should_preserve_scoped_key(ctx, already_scoped, &k) {
             cmd.set_env(&k, &v);
         }
     }
@@ -2399,14 +2411,16 @@ pub(crate) async fn run_shell_in_service_with_timeout_and_cancel(
         .get("WPMMCC_SERVICE_ID")
         .map(String::as_str)
         == Some(spec.id.as_str());
-    if !already_scoped && effective_service_port(ctx, spec).is_none() {
-        effective_env.remove("PORT");
-        effective_env.remove("WPMMCC_PORT");
-        effective_env.remove("APP_PORT");
+    if effective_service_port(ctx, spec).is_none() {
+        for key in ["PORT", "WPMMCC_PORT", "APP_PORT"] {
+            if !should_preserve_scoped_key(ctx, already_scoped, key) {
+                effective_env.remove(key);
+            }
+        }
     }
     effective_env.insert("WPMMCC_SERVICE_ID".to_string(), spec.id.clone());
     for (k, v) in service_port_env_vars(ctx, spec, None) {
-        if already_scoped {
+        if should_preserve_scoped_key(ctx, already_scoped, &k) {
             effective_env.entry(k).or_insert(v);
         } else {
             effective_env.insert(k, v);
@@ -2622,6 +2636,7 @@ provider = "podman-compose"
             project_root: dir.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let spec = ServiceSpec {
             id: "local-llm".into(),
@@ -2662,6 +2677,7 @@ provider = "podman-compose"
             project_root: dir.clone(),
             scoped_env,
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
 
         let orch = EnvOrchestrator::default();
@@ -2717,6 +2733,7 @@ provider = "podman-compose"
             project_root: dir.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports,
+            explicit_env_keys: BTreeSet::new(),
         };
 
         let orch = EnvOrchestrator::default();
@@ -2800,6 +2817,7 @@ provider = "podman-compose"
             project_root: dir.clone(),
             scoped_env,
             allocated_ports,
+            explicit_env_keys: BTreeSet::new(),
         };
 
         let orch = EnvOrchestrator::default();
@@ -2857,6 +2875,7 @@ provider = "podman-compose"
             project_root: dir.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let spec = ServiceSpec {
             id: "llm".into(),
@@ -2907,6 +2926,7 @@ prepare_cmd = "echo deps-installed"
             project_root: dir.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let orch = EnvOrchestrator::default();
         let res = orch.prepare_service(&ctx, &recipe, Some("web")).await.unwrap();
@@ -2932,6 +2952,7 @@ prepare_cmd = "echo deps-installed"
             project_root: dir.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports,
+            explicit_env_keys: BTreeSet::new(),
         };
         let spec_allocated = ServiceSpec {
             id: "theme-dev".into(),
@@ -3133,6 +3154,7 @@ echo "compose-ok"
             project_root: dir.clone(),
             scoped_env,
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
 
         let orch = EnvOrchestrator::default();
@@ -3257,6 +3279,7 @@ echo "compose-ok"
             project_root: dir_a.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports: ports_a,
+            explicit_env_keys: BTreeSet::new(),
         };
 
         let mut ports_b = BTreeMap::new();
@@ -3267,6 +3290,7 @@ echo "compose-ok"
             project_root: dir_b.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports: ports_b,
+            explicit_env_keys: BTreeSet::new(),
         };
 
         assert_eq!(effective_service_port(&ctx_a, &spec), Some(18201));
@@ -3344,6 +3368,7 @@ echo "compose-ok"
             project_root: dir.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
 
         let orch = EnvOrchestrator::default();
@@ -3440,6 +3465,7 @@ echo "compose-ok"
             project_root: dir.clone(),
             scoped_env,
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
 
         let orch = EnvOrchestrator::default();
@@ -3625,6 +3651,7 @@ echo "compose-ok"
             project_root: dir.clone(),
             scoped_env,
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let spec = ServiceSpec {
             id: "web".into(),
@@ -3668,6 +3695,7 @@ echo "compose-ok"
             project_root: dir.clone(),
             scoped_env,
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let spec = ServiceSpec {
             id: "db".into(),
@@ -3789,6 +3817,7 @@ echo "compose-ok"
             project_root: dir.clone(),
             scoped_env,
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
 
         // 1. No manifest -> Ok(None)
@@ -3846,6 +3875,7 @@ echo "compose-ok"
             project_root: dir.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let spec = ServiceSpec {
             id: "worker".into(),
@@ -3928,6 +3958,7 @@ echo "compose-ok"
             project_root: dir.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let spec = ServiceSpec {
             id: "worker".into(),
@@ -4105,6 +4136,7 @@ compose_file = "/etc/docker-compose.yml"
             project_root: dir.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let orch = EnvOrchestrator::default();
         let prov = orch.try_resolve("mise").unwrap();
@@ -4166,6 +4198,7 @@ compose_file = "deploy/docker-compose.yml"
             project_root: dir.clone(),
             scoped_env: empty_path_env,
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let recipe = load_workspace_recipe(&dir).unwrap();
         let orch = EnvOrchestrator::default();
@@ -4230,6 +4263,7 @@ echo "ok"
             project_root: dir.clone(),
             scoped_env,
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
 
         // Container running: exec succeeds, passes `exec -T api sh -lc ...`, persists BOTH redacted stdout & stderr!
@@ -4304,6 +4338,7 @@ echo "ok"
             project_root: dir.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let spec = ServiceSpec {
             id: "svc".into(),
@@ -4385,6 +4420,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
             project_root: dir.clone(),
             scoped_env,
             allocated_ports,
+            explicit_env_keys: BTreeSet::new(),
         };
         let orch = EnvOrchestrator::default();
         let res = orch.prepare_service(&ctx, &recipe, Some("all")).await.unwrap();
@@ -4471,6 +4507,7 @@ workdir = "."
             project_root: dir.clone(),
             scoped_env: scoped_api_override,
             allocated_ports: allocated_ports.clone(),
+            explicit_env_keys: BTreeSet::new(),
         };
 
         let orch = EnvOrchestrator::default();
@@ -4489,6 +4526,7 @@ workdir = "."
             project_root: dir.clone(),
             scoped_env: scoped_web,
             allocated_ports,
+            explicit_env_keys: BTreeSet::new(),
         };
         orch.exec_service(&ctx_other_svc, &recipe, Some("api"), "echo ok")
             .await
@@ -4521,6 +4559,7 @@ workdir = "."
             project_root: ctx_other_svc.project_root.clone(),
             scoped_env: scoped_with_app_port,
             allocated_ports: ctx_other_svc.allocated_ports.clone(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let worker_scoped = service_scoped_context(&ctx_with_app_port, &recipe.services[2]);
         assert_eq!(
@@ -4606,6 +4645,7 @@ compose_service = "worker"
             project_root: dir.clone(),
             scoped_env: scoped_api_override,
             allocated_ports: allocated_ports.clone(),
+            explicit_env_keys: BTreeSet::new(),
         };
         let _ = orch.logs(&ctx_override, &recipe, Some("api"));
 
@@ -4621,6 +4661,7 @@ compose_service = "worker"
             project_root: dir.clone(),
             scoped_env: scoped_web,
             allocated_ports,
+            explicit_env_keys: BTreeSet::new(),
         };
         let _ = orch.logs(&ctx_web, &recipe, Some("api"));
 
@@ -4654,6 +4695,186 @@ compose_service = "worker"
             "logs must strip stale ports for portless service worker: {}",
             lines[2]
         );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn r05_explicit_user_port_preserved_across_all_and_targeted_prepare_up_exec_logs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("r05-explicit-port");
+        fs::create_dir_all(dir.join("deploy")).unwrap();
+        fs::write(
+            dir.join("deploy/docker-compose.yml"),
+            "services:\n  api:\n    image: alpine:3.20\n",
+        )
+        .unwrap();
+        let up_log = dir.join("up_port.log");
+        fs::write(
+            dir.join("workspace.toml"),
+            format!(
+                r#"schema_version = "1.0"
+profile = "monorepo"
+
+[[services]]
+id = "web"
+label = "Web"
+provider = "mise"
+workdir = "."
+port = 41001
+prepare_cmd = "echo \"web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
+start_cmd = "echo \"up:web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\" >> \"{}\""
+
+[[services]]
+id = "api"
+label = "API"
+provider = "docker-compose"
+compose_file = "deploy/docker-compose.yml"
+compose_service = "api"
+port = 41002
+prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
+
+[[services]]
+id = "worker"
+label = "Worker"
+provider = "mise"
+workdir = "."
+prepare_cmd = "echo \"worker:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
+"#,
+                up_log.display()
+            ),
+        )
+        .unwrap();
+        let recipe = load_workspace_recipe(&dir).unwrap();
+
+        let fake_bin = dir.join("fakebin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let compose_log = dir.join("compose_env.log");
+        let docker_bin = fake_bin.join("docker");
+        fs::write(
+            &docker_bin,
+            format!(
+                "#!/bin/sh\necho \"PORT=${{PORT:-UNSET}} WPMMCC_PORT=${{WPMMCC_PORT:-UNSET}} WPMMCC_SERVICE_ID=${{WPMMCC_SERVICE_ID:-UNSET}} ARGS=$*\" >> \"{}\"\necho compose-ok\n",
+                compose_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut allocated_ports = BTreeMap::new();
+        allocated_ports.insert("web".to_string(), 41001);
+        allocated_ports.insert("api".to_string(), 41002);
+
+        let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+        let combined_path = format!("{}:{base_path}", fake_bin.display());
+
+        // 1. Explicit user PORT=9099 and WPMMCC_PORT=9199 with NO pre-set WPMMCC_SERVICE_ID (`all` call)
+        let mut explicit_env = BTreeMap::new();
+        explicit_env.insert("PATH".to_string(), combined_path.clone());
+        explicit_env.insert("PORT".to_string(), "9099".to_string());
+        explicit_env.insert("WPMMCC_PORT".to_string(), "9199".to_string());
+        let mut explicit_keys = BTreeSet::new();
+        explicit_keys.insert("PORT".to_string());
+        explicit_keys.insert("WPMMCC_PORT".to_string());
+
+        let ctx_all = EnvContext {
+            project_id: "proj_r05".into(),
+            project_root: dir.clone(),
+            scoped_env: explicit_env.clone(),
+            allocated_ports: allocated_ports.clone(),
+            explicit_env_keys: explicit_keys.clone(),
+        };
+        let mut targeted_env = explicit_env.clone();
+        targeted_env.insert("WPMMCC_SERVICE_ID".to_string(), "web".to_string());
+        let ctx_targeted_web = EnvContext {
+            project_id: "proj_r05".into(),
+            project_root: dir.clone(),
+            scoped_env: targeted_env,
+            allocated_ports: allocated_ports.clone(),
+            explicit_env_keys: explicit_keys.clone(),
+        };
+
+        // service_scoped_context MUST return identical PORT=9099 & WPMMCC_PORT=9199 for `all` vs targeted (including portless `worker`)
+        for svc in &recipe.services {
+            let from_all = service_scoped_context(&ctx_all, svc);
+            let from_targeted = service_scoped_context(&ctx_targeted_web, svc);
+            assert_eq!(from_all.scoped_env.get("PORT").map(String::as_str), Some("9099"));
+            assert_eq!(from_targeted.scoped_env.get("PORT").map(String::as_str), Some("9099"));
+            assert_eq!(
+                from_all.scoped_env.get("WPMMCC_PORT").map(String::as_str),
+                Some("9199")
+            );
+            assert_eq!(
+                from_targeted.scoped_env.get("WPMMCC_PORT").map(String::as_str),
+                Some("9199")
+            );
+        }
+
+        let orch = EnvOrchestrator::default();
+        // prepare all vs targeted web
+        let prep_all = orch.prepare_service(&ctx_all, &recipe, Some("all")).await.unwrap();
+        let web_all_stdout = prep_all["results"][0]["stdout"]["excerpt"].as_str().unwrap_or("");
+        assert!(web_all_stdout.contains("web:9099:9199:web"), "got: {web_all_stdout}");
+        let worker_all_stdout = prep_all["results"][2]["stdout"]["excerpt"].as_str().unwrap_or("");
+        assert!(worker_all_stdout.contains("worker:9099:9199:worker"), "got: {worker_all_stdout}");
+
+        let prep_web = orch.prepare_service(&ctx_targeted_web, &recipe, Some("web")).await.unwrap();
+        let web_target_stdout = prep_web["results"][0]["stdout"]["excerpt"].as_str().unwrap_or("");
+        assert!(web_target_stdout.contains("web:9099:9199:web"), "got: {web_target_stdout}");
+
+        // exec on web (via ctx_all and ctx_targeted_web)
+        let exec_all = orch
+            .exec_service(&ctx_all, &recipe, Some("web"), "echo \"$PORT:$WPMMCC_PORT\"")
+            .await
+            .unwrap();
+        let exec_target = orch
+            .exec_service(&ctx_targeted_web, &recipe, Some("web"), "echo \"$PORT:$WPMMCC_PORT\"")
+            .await
+            .unwrap();
+        assert!(exec_all.stdout.excerpt.contains("9099:9199"), "got: {}", exec_all.stdout.excerpt);
+        assert!(exec_target.stdout.excerpt.contains("9099:9199"), "got: {}", exec_target.stdout.excerpt);
+
+        // up on web (ProcessManager::spawn_service MUST also preserve explicit PORT=9099)
+        let web_ctx_from_all = service_scoped_context(&ctx_all, &recipe.services[0]);
+        let prov = orch.try_resolve("mise").unwrap();
+        prov.up(&web_ctx_from_all, &recipe.services[0]).await.unwrap();
+        for _ in 0..40 {
+            if up_log.is_file() && fs::read_to_string(&up_log).unwrap_or_default().contains("up:web:") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let up_recorded = fs::read_to_string(&up_log).unwrap_or_default();
+        assert!(up_recorded.contains("up:web:9099:9199:web"), "up_recorded={up_recorded}");
+        let _ = prov.down(&web_ctx_from_all, &recipe.services[0]).await;
+
+        // logs on api (compose) via ctx_all MUST preserve PORT=9099 & WPMMCC_PORT=9199
+        let _ = orch.logs(&ctx_all, &recipe, Some("api"));
+        let compose_recorded = fs::read_to_string(&compose_log).unwrap_or_default();
+        assert!(
+            compose_recorded.contains("PORT=9099 WPMMCC_PORT=9199 WPMMCC_SERVICE_ID=api"),
+            "compose_recorded={compose_recorded}"
+        );
+
+        // 2. When user did NOT explicitly set PORT (`explicit_env_keys` empty), per-service isolation MUST hold!
+        let mut default_env = BTreeMap::new();
+        default_env.insert("PATH".to_string(), combined_path);
+        default_env.insert("PORT".to_string(), "41001".to_string());
+        default_env.insert("WPMMCC_PORT".to_string(), "41001".to_string());
+        let ctx_default = EnvContext {
+            project_id: "proj_r05_def".into(),
+            project_root: dir.clone(),
+            scoped_env: default_env,
+            allocated_ports,
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let api_default = service_scoped_context(&ctx_default, &recipe.services[1]);
+        let worker_default = service_scoped_context(&ctx_default, &recipe.services[2]);
+        assert_eq!(api_default.scoped_env.get("PORT").map(String::as_str), Some("41002"));
+        assert_eq!(api_default.scoped_env.get("WPMMCC_PORT").map(String::as_str), Some("41002"));
+        assert!(!worker_default.scoped_env.contains_key("PORT"));
+        assert!(!worker_default.scoped_env.contains_key("WPMMCC_PORT"));
 
         let _ = fs::remove_dir_all(dir);
     }

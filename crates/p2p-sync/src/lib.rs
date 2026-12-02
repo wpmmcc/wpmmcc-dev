@@ -129,7 +129,31 @@ mod tests {
         assert!(pack.lf_normalized_files >= 1);
         assert!(pack.ignored_count >= 3);
 
-        let apply = sync_bundle::apply_sync_bundle_safe(&owner_dir, &bundle).unwrap();
+        // R-14: First-time / unbased apply MUST preserve divergent local src/index.ts and write a conflict copy!
+        let unbased_apply = sync_bundle::apply_sync_bundle_safe(&owner_dir, &bundle).unwrap();
+        assert!(unbased_apply.safety_checkpoint_id.starts_with("CP-"));
+        assert!(unbased_apply.conflict_files.iter().any(|p| p == "src/index.ts"));
+        assert_eq!(
+            fs::read_to_string(owner_dir.join("src/index.ts")).unwrap(),
+            "export const v = 1;\n"
+        );
+        let conflict_copy = owner_dir.join("src/index.ts.sync-conflict-peer");
+        let conflict_src = fs::read_to_string(&conflict_copy).unwrap();
+        assert!(!conflict_src.contains("\r\n"));
+        assert!(conflict_src.contains("export const v = 2;"));
+        let _ = fs::remove_file(&conflict_copy);
+
+        // With matching local baseline, apply cleanly updates src/index.ts with LF normalization!
+        let (owner_base, _) = sync_bundle::build_sync_manifest(&owner_dir).unwrap();
+        let apply = sync_bundle::apply_sync_bundle_with_options(
+            &owner_dir,
+            &bundle,
+            &sync_bundle::SyncApplyOptions {
+                local_base_manifest: Some(owner_base),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(apply.safety_checkpoint_id.starts_with("CP-"));
         assert!(apply.applied_files.iter().any(|p| p == "src/index.ts"));
 
@@ -737,10 +761,18 @@ mod tests {
         );
         assert!(!receiver_diverged.join("src/changed.txt").exists());
 
-        // Receiver 3 has exact baseline unchanged.txt (even with CRLF) -> succeeds cleanly!
+        // Receiver 3 has exact baseline unchanged.txt (even with CRLF) and matching local baseline -> succeeds cleanly!
         fs::write(receiver_ok.join("src/unchanged.txt"), "base-unchanged\r\n").unwrap();
         fs::write(receiver_ok.join("src/changed.txt"), "v1\n").unwrap();
-        let apply_ok = sync_bundle::apply_sync_bundle_safe(&receiver_ok, &bundle_v2).unwrap();
+        let apply_ok = sync_bundle::apply_sync_bundle_with_options(
+            &receiver_ok,
+            &bundle_v2,
+            &sync_bundle::SyncApplyOptions {
+                local_base_manifest: Some(manifest_v1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(apply_ok.applied_files, vec!["src/changed.txt".to_string()]);
         assert_eq!(
             fs::read_to_string(receiver_ok.join("src/changed.txt")).unwrap(),
@@ -1257,5 +1289,88 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("SYNC_BUNDLE_TOO_LARGE"));
+    }
+
+    #[test]
+    fn r14_unbased_sync_preserves_conflicts_and_selective_baseline_survives_two_rounds() {
+        let g = TempGuard::new("r14-two-rounds");
+        let sender = g.0.join("sender");
+        let receiver = g.0.join("receiver");
+        fs::create_dir_all(sender.join("src")).unwrap();
+        fs::create_dir_all(receiver.join("src")).unwrap();
+
+        // Receiver has an unbased divergent `src/shared.txt` and no `src/clean.txt`.
+        fs::write(receiver.join("src/shared.txt"), "receiver-local-edit\n").unwrap();
+
+        // Round 1: sender packs both `src/shared.txt` (divergent) and `src/clean.txt` (new).
+        fs::write(sender.join("src/shared.txt"), "sender-v1\n").unwrap();
+        fs::write(sender.join("src/clean.txt"), "clean-v1\n").unwrap();
+        let bundle1 = g.0.join("r1.tar.zst");
+        let (_, manifest1) =
+            sync_bundle::pack_incremental_sync_bundle_with_manifest(&sender, &bundle1, None)
+                .unwrap();
+
+        let opts1 = sync_bundle::SyncApplyOptions {
+            local_base_manifest: None,
+            conflict_node_id: Some("peerA".into()),
+            ..Default::default()
+        };
+        assert!(opts1.preserve_unbased_conflicts);
+        let rep1 = sync_bundle::apply_sync_bundle_with_options(&receiver, &bundle1, &opts1).unwrap();
+        assert_eq!(rep1.conflict_files, vec!["src/shared.txt".to_string()]);
+        assert_eq!(rep1.applied_files, vec!["src/clean.txt".to_string()]);
+        assert_eq!(
+            fs::read_to_string(receiver.join("src/shared.txt")).unwrap(),
+            "receiver-local-edit\n"
+        );
+        assert_eq!(
+            fs::read_to_string(receiver.join("src/shared.txt.sync-conflict-peerA")).unwrap(),
+            "sender-v1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(receiver.join("src/clean.txt")).unwrap(),
+            "clean-v1\n"
+        );
+
+        // Selective baseline MUST record ONLY `src/clean.txt`, NOT unresolved `src/shared.txt`!
+        let base1 = sync_bundle::advance_sync_baseline_selective(None, &manifest1, &rep1);
+        assert!(base1.files.contains_key("src/clean.txt"));
+        assert!(!base1.files.contains_key("src/shared.txt"));
+
+        // Round 2: sender updates BOTH files and pushes a second full bundle while `src/shared.txt` is still unresolved.
+        fs::write(sender.join("src/shared.txt"), "sender-v2\n").unwrap();
+        fs::write(sender.join("src/clean.txt"), "clean-v2\n").unwrap();
+        let bundle2 = g.0.join("r2.tar.zst");
+        let (_, manifest2) =
+            sync_bundle::pack_incremental_sync_bundle_with_manifest(&sender, &bundle2, None)
+                .unwrap();
+
+        let opts2 = sync_bundle::SyncApplyOptions {
+            local_base_manifest: Some(base1.clone()),
+            conflict_node_id: Some("peerA".into()),
+            ..Default::default()
+        };
+        let rep2 = sync_bundle::apply_sync_bundle_with_options(&receiver, &bundle2, &opts2).unwrap();
+        assert_eq!(rep2.conflict_files, vec!["src/shared.txt".to_string()]);
+        assert_eq!(rep2.applied_files, vec!["src/clean.txt".to_string()]);
+        assert_eq!(
+            fs::read_to_string(receiver.join("src/shared.txt")).unwrap(),
+            "receiver-local-edit\n"
+        );
+        assert_eq!(
+            fs::read_to_string(receiver.join("src/shared.txt.sync-conflict-peerA-2")).unwrap(),
+            "sender-v2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(receiver.join("src/clean.txt")).unwrap(),
+            "clean-v2\n"
+        );
+
+        let base2 = sync_bundle::advance_sync_baseline_selective(Some(&base1), &manifest2, &rep2);
+        assert_eq!(
+            base2.files.get("src/clean.txt").map(|e| e.blake3.as_str()),
+            manifest2.files.get("src/clean.txt").map(|e| e.blake3.as_str())
+        );
+        assert!(!base2.files.contains_key("src/shared.txt"));
     }
 }

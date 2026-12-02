@@ -885,37 +885,23 @@ pub async fn execute_run_target_in_context_with_timeout_and_cancel(
     if let Some(ref svc) = bound_service
         && is_container_target
     {
-        let mut merged_scoped = env_ctx
-            .map(|c| c.scoped_env.clone())
-            .unwrap_or_default();
-        let temp_ctx = wpmmcc_env_providers::EnvContext {
+        let base_ctx = wpmmcc_env_providers::EnvContext {
             project_id: env_ctx
                 .map(|c| c.project_id.clone())
                 .unwrap_or_else(|| read_project_id_fallback(project_root)),
             project_root: project_root.to_path_buf(),
-            scoped_env: BTreeMap::new(),
+            scoped_env: env_ctx.map(|c| c.scoped_env.clone()).unwrap_or_default(),
             allocated_ports: env_ctx
                 .map(|c| c.allocated_ports.clone())
                 .unwrap_or_default(),
+            explicit_env_keys: env_ctx
+                .map(|c| c.explicit_env_keys.clone())
+                .unwrap_or_default(),
         };
-        if wpmmcc_env_providers::effective_service_port(&temp_ctx, svc).is_none() {
-            merged_scoped.remove("PORT");
-            merged_scoped.remove("WPMMCC_PORT");
-            merged_scoped.remove("APP_PORT");
-        }
-        merged_scoped.insert("WPMMCC_SERVICE_ID".to_string(), svc.id.clone());
-        for (k, v) in wpmmcc_env_providers::service_port_env_vars(&temp_ctx, svc, None) {
-            merged_scoped.insert(k, v);
-        }
+        let mut effective_ctx = wpmmcc_env_providers::service_scoped_context(&base_ctx, svc);
         for (k, v) in scoped_env {
-            merged_scoped.insert(k.clone(), v.clone());
+            effective_ctx.scoped_env.insert(k.clone(), v.clone());
         }
-        let effective_ctx = wpmmcc_env_providers::EnvContext {
-            project_id: temp_ctx.project_id,
-            project_root: project_root.to_path_buf(),
-            scoped_env: merged_scoped,
-            allocated_ports: temp_ctx.allocated_ports,
-        };
         let mut extra_env = BTreeMap::new();
         for (k, v) in input_envs {
             extra_env.insert(k, v);
@@ -980,25 +966,21 @@ pub async fn execute_run_target_in_context_with_timeout_and_cancel(
                 declared_runtimes.insert(k.clone(), v.clone());
             }
         }
-        let temp_ctx = wpmmcc_env_providers::EnvContext {
+        let base_ctx = wpmmcc_env_providers::EnvContext {
             project_id: env_ctx
                 .map(|c| c.project_id.clone())
                 .unwrap_or_else(|| read_project_id_fallback(project_root)),
             project_root: project_root.to_path_buf(),
-            scoped_env: BTreeMap::new(),
+            scoped_env: effective_env,
             allocated_ports: env_ctx
                 .map(|c| c.allocated_ports.clone())
                 .unwrap_or_default(),
+            explicit_env_keys: env_ctx
+                .map(|c| c.explicit_env_keys.clone())
+                .unwrap_or_default(),
         };
-        if wpmmcc_env_providers::effective_service_port(&temp_ctx, svc).is_none() {
-            effective_env.remove("PORT");
-            effective_env.remove("WPMMCC_PORT");
-            effective_env.remove("APP_PORT");
-        }
-        effective_env.insert("WPMMCC_SERVICE_ID".to_string(), svc.id.clone());
-        for (k, v) in wpmmcc_env_providers::service_port_env_vars(&temp_ctx, svc, None) {
-            effective_env.insert(k, v);
-        }
+        let scoped_svc = wpmmcc_env_providers::service_scoped_context(&base_ctx, svc);
+        effective_env = scoped_svc.scoped_env;
     } else if let Ok(recipe) = wpmmcc_env_providers::load_workspace_recipe(project_root) {
         for svc in recipe.services {
             for (k, v) in svc.runtimes {
@@ -1902,6 +1884,7 @@ compose_service = "api"
             project_root: dir.clone(),
             scoped_env: BTreeMap::new(),
             allocated_ports: alloc,
+            explicit_env_keys: std::collections::BTreeSet::new(),
         };
         let local_res = execute_run_target_in_context(
             &dir,
@@ -2059,6 +2042,7 @@ port = 41003
             project_root: dir.clone(),
             scoped_env,
             allocated_ports: alloc,
+            explicit_env_keys: std::collections::BTreeSet::new(),
         };
 
         let res = execute_run_target_in_context(
@@ -2239,6 +2223,93 @@ port = 41003
             );
         }
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn r05_run_target_preserves_explicit_user_port_from_env_context() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-pp-r05-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("workspace.toml"),
+            r#"schema_version = "1.0"
+profile = "monorepo"
+
+[[services]]
+id = "web"
+label = "Web"
+provider = "mise"
+workdir = "."
+port = 41001
+
+[[services]]
+id = "api"
+label = "API"
+provider = "mise"
+workdir = "."
+port = 41002
+"#,
+        )
+        .unwrap();
+        let cmd_str = if cfg!(windows) {
+            "echo PORT=%PORT% WPMMCC_PORT=%WPMMCC_PORT% SVC=%WPMMCC_SERVICE_ID%"
+        } else {
+            "echo \"PORT=$PORT WPMMCC_PORT=$WPMMCC_PORT SVC=$WPMMCC_SERVICE_ID\""
+        };
+        fs::write(
+            dir.join("run.json"),
+            serde_json::json!({
+                "schema_version": "1.0",
+                "targets": [{
+                    "id": "api_check",
+                    "label": "API Check",
+                    "service_id": "api",
+                    "command": cmd_str
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut alloc = BTreeMap::new();
+        alloc.insert("web".to_string(), 41001);
+        alloc.insert("api".to_string(), 41002);
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert("PORT".to_string(), "9099".to_string());
+        scoped_env.insert("WPMMCC_PORT".to_string(), "9199".to_string());
+        let mut explicit_env_keys = std::collections::BTreeSet::new();
+        explicit_env_keys.insert("PORT".to_string());
+        explicit_env_keys.insert("WPMMCC_PORT".to_string());
+
+        let env_ctx = wpmmcc_env_providers::EnvContext {
+            project_id: "proj_r05_pp".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports: alloc,
+            explicit_env_keys,
+        };
+
+        let res = execute_run_target_in_context(
+            &dir,
+            "api_check",
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            Some(&env_ctx),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            res.stdout_excerpt.contains("PORT=9099")
+                && res.stdout_excerpt.contains("WPMMCC_PORT=9199")
+                && res.stdout_excerpt.contains("SVC=api"),
+            "explicit PORT/WPMMCC_PORT must be preserved in run.json target: {}",
+            res.stdout_excerpt
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

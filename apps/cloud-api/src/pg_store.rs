@@ -20,8 +20,8 @@ use crate::{
     },
     billing::{OrderRecord, RelayUsageItem, UserRelayBalance, compute_chained_membership_expiry},
     collab::{
-        AcceptInvitationResult, CreatedInvitationResult, PeerEntry, ReservedRelayTicketGrant,
-        SharedProjectInvitationItem, SharedProjectMemberItem,
+        AcceptInvitationResult, CreatedInvitationResult, PeerEntry, RelayReservationClaimResult,
+        ReservedRelayTicketGrant, SharedProjectInvitationItem, SharedProjectMemberItem,
     },
     db::{
         DEFAULT_RELAY_RESERVATION_BYTES, MAX_ACTIVE_DEVICES_PER_USER,
@@ -54,6 +54,8 @@ pub const PG_MIGRATION_0010: &str =
     include_str!("../migrations/0010_relay_quota_reservations.sql");
 pub const PG_MIGRATION_0011: &str =
     include_str!("../migrations/0011_stage3_cloud_ops_extensions.sql");
+pub const PG_MIGRATION_0012: &str =
+    include_str!("../migrations/0012_relay_reservation_instance_claim.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -67,6 +69,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0009", PG_MIGRATION_0009),
     ("0010", PG_MIGRATION_0010),
     ("0011", PG_MIGRATION_0011),
+    ("0012", PG_MIGRATION_0012),
 ];
 
 /// PostgreSQL transactional advisory lock SQL statements (ISS-17 / N-41).
@@ -4277,6 +4280,107 @@ impl PgMirrorStore {
         })
     }
 
+    pub async fn claim_relay_reservation(
+        &self,
+        reservation_id: &str,
+        relay_id: &str,
+        instance_id: &str,
+        expected_user_id: Option<&str>,
+    ) -> Result<RelayReservationClaimResult, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let row = sqlx::query(
+            "SELECT user_id, relay_id, reserved_bytes, consumed_bytes, status, expires_at, claimed_instance_id
+             FROM relay_quota_reservations
+             WHERE reservation_id = $1
+             FOR UPDATE",
+        )
+        .bind(reservation_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("锁定中转流量预留行失败", e))?;
+
+        let Some(row) = row else {
+            return Err(CloudError::NotFound("中转流量预留不存在".to_string()));
+        };
+        let row_user_id = row.try_get::<String, _>(0).map_err(map_row_err)?;
+        let row_relay_id = row.try_get::<String, _>(1).map_err(map_row_err)?;
+        let reserved_bytes = row.try_get::<i64, _>(2).map_err(map_row_err)?;
+        let consumed_bytes = row.try_get::<i64, _>(3).map_err(map_row_err)?;
+        let status = row.try_get::<String, _>(4).map_err(map_row_err)?;
+        let expires_at = row.try_get::<i64, _>(5).map_err(map_row_err)?;
+        let claimed_instance_id = row.try_get::<Option<String>, _>(6).map_err(map_row_err)?;
+
+        if let Some(uid) = expected_user_id
+            && uid != row_user_id
+        {
+            return Err(CloudError::Unauthorized(
+                "中转流量预留与票据用户不匹配".to_string(),
+            ));
+        }
+        if row_relay_id != relay_id {
+            return Err(CloudError::Conflict(format!(
+                "中转流量预留 `{reservation_id}` 目标节点 `{row_relay_id}` 与请求 `{relay_id}` 不匹配"
+            )));
+        }
+
+        let now_unix = Utc::now().timestamp();
+        if status != "active" || now_unix > expires_at {
+            return Err(CloudError::PaymentRequired(
+                "中转流量预留已结算、释放或过期，请重新向云端申请票据".to_string(),
+            ));
+        }
+        if consumed_bytes >= reserved_bytes {
+            return Err(CloudError::PaymentRequired(
+                "中转流量预留配额已耗尽，请重新向云端申请票据".to_string(),
+            ));
+        }
+
+        let existing_claim = claimed_instance_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let already_claimed_by_self = match existing_claim {
+            Some(owner) if owner == instance_id => true,
+            Some(_) => {
+                return Err(CloudError::Conflict(format!(
+                    "中转流量预留 `{reservation_id}` 已被其他中转实例认领，禁止跨实例重复消费"
+                )));
+            }
+            None => {
+                let res = sqlx::query(
+                    "UPDATE relay_quota_reservations
+                     SET claimed_instance_id = $2, claimed_at = NOW(), updated_at = NOW()
+                     WHERE reservation_id = $1
+                       AND status = 'active'
+                       AND (claimed_instance_id IS NULL OR claimed_instance_id = '')",
+                )
+                .bind(reservation_id)
+                .bind(instance_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("原子写入中转流量预留认领实例失败", e))?;
+                if res.rows_affected() != 1 {
+                    return Err(CloudError::Conflict(format!(
+                        "中转流量预留 `{reservation_id}` 认领竞争失败，已被其他中转实例认领"
+                    )));
+                }
+                false
+            }
+        };
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交中转预留认领事务失败", e))?;
+        Ok(RelayReservationClaimResult {
+            reservation_id: reservation_id.to_string(),
+            relay_id: row_relay_id,
+            claimed_instance_id: instance_id.to_string(),
+            reserved_bytes: reserved_bytes.max(0) as u64,
+            consumed_bytes: consumed_bytes.max(0) as u64,
+            already_claimed_by_self,
+        })
+    }
+
     async fn ensure_project_member_tx(
         tx: &mut Transaction<'_, Postgres>,
         proj_id: &str,
@@ -5899,11 +6003,11 @@ pub fn parse_pg_migration_statements(sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Offline parity validation checking that migrations `0001` through `0011`
+/// Offline parity validation checking that migrations `0001` through `0012`
 /// define all core tables/columns and avoid SQLite-only `PRAGMA` statements.
 pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
     let combined = format!(
-        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}\n{PG_MIGRATION_0007}\n{PG_MIGRATION_0008}\n{PG_MIGRATION_0009}\n{PG_MIGRATION_0010}\n{PG_MIGRATION_0011}"
+        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}\n{PG_MIGRATION_0007}\n{PG_MIGRATION_0008}\n{PG_MIGRATION_0009}\n{PG_MIGRATION_0010}\n{PG_MIGRATION_0011}\n{PG_MIGRATION_0012}"
     );
     let upper = combined.to_ascii_uppercase();
     if upper.contains("PRAGMA ") {
@@ -6050,6 +6154,12 @@ pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
         }
     }
 
+    for item in ["relay_quota_reservations", "claimed_instance_id", "claimed_at"] {
+        if !PG_MIGRATION_0012.contains(item) {
+            return Err(format!("0012 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
+
     Ok(found)
 }
 
@@ -6078,7 +6188,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 11);
+        assert_eq!(MIGRATIONS.len(), 12);
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

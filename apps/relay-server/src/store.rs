@@ -466,6 +466,105 @@ impl RelayStore {
         .map_err(|e| RelayError::Internal(e.to_string()))
     }
 
+    /// Read-only pre-check of local reservation, per-ticket, and user ledger quota bounds.
+    /// Used before contacting `cloud-api` to claim a reservation so locally finalized or exhausted
+    /// reservations fail immediately with `402 QuotaExhausted` without unnecessary claim roundtrips.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_ticket_usage_allowed(
+        &self,
+        ticket_id: &str,
+        reservation_id: &str,
+        user_id: &str,
+        bytes: u64,
+        reserved_bytes: u64,
+        ticket_remaining: u64,
+        issued_used_bytes: u64,
+    ) -> Result<(), RelayError> {
+        let conn = self.conn.lock().expect("relay store lock");
+
+        if !reservation_id.is_empty() {
+            let existing_rsv: Option<(i64, i64, i64)> = conn
+                .query_row(
+                    "SELECT reserved_bytes, used_bytes, finalized
+                     FROM relay_reservations WHERE reservation_id = ?1",
+                    params![reservation_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| RelayError::Internal(e.to_string()))?;
+
+            if let Some((stored_reserved, stored_used, finalized)) = existing_rsv {
+                if finalized != 0 {
+                    return Err(RelayError::QuotaExhausted(
+                        "当前中转流量预留已释放或结算，请向云端重新申请票据".to_string(),
+                    ));
+                }
+                let cap = (stored_reserved.max(0) as u64).min(reserved_bytes);
+                let used = stored_used.max(0) as u64;
+                if used.saturating_add(bytes) > cap {
+                    return Err(RelayError::QuotaExhausted(
+                        "本次中转流量超出当前 RelayTicket 预留配额上限".to_string(),
+                    ));
+                }
+            } else if bytes > reserved_bytes {
+                return Err(RelayError::QuotaExhausted(
+                    "本次中转流量超出当前 RelayTicket 预留配额上限".to_string(),
+                ));
+            }
+        }
+
+        let ticket_used: u64 = if ticket_id.is_empty() {
+            0
+        } else {
+            conn.query_row(
+                "SELECT used_bytes FROM relay_ticket_usage WHERE ticket_id = ?1",
+                params![ticket_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|e| RelayError::Internal(e.to_string()))?
+            .map(|v| v.max(0) as u64)
+            .unwrap_or(0)
+        };
+        if !ticket_id.is_empty() && ticket_used.saturating_add(bytes) > ticket_remaining {
+            return Err(RelayError::QuotaExhausted(
+                "本次中转流量超出当前 RelayTicket 允许的剩余配额".to_string(),
+            ));
+        }
+
+        let (settled_bytes, cloud_synced_used_bytes): (u64, u64) = conn
+            .query_row(
+                "SELECT settled_bytes, cloud_synced_used_bytes FROM relay_user_ledger WHERE user_id = ?1",
+                params![user_id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()
+            .map_err(|e| RelayError::Internal(e.to_string()))?
+            .map(|(s, c)| (s.max(0) as u64, c.max(0) as u64))
+            .unwrap_or((0, 0));
+
+        let unsettled: u64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(bytes_used), 0) FROM relay_usage_outbox WHERE user_id = ?1",
+                params![user_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(|e| RelayError::Internal(e.to_string()))?
+            .max(0) as u64;
+
+        let baseline_used = settled_bytes
+            .max(cloud_synced_used_bytes)
+            .max(issued_used_bytes);
+        let effective_used = baseline_used.saturating_add(unsettled);
+        let ticket_ceiling = issued_used_bytes.saturating_add(ticket_remaining);
+        if effective_used.saturating_add(bytes) > ticket_ceiling {
+            return Err(RelayError::QuotaExhausted(
+                "本次中转流量超出当前账号可用中转配额上限（含已结算与待结算用量）".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Atomically enforce per-`reservation_id` bound (`relay_reservations`), per-ticket quota
     /// (`relay_ticket_usage`), AND cumulative user ceiling, then persist both the durable outbox
     /// event and reservation/ticket usage inside a single `IMMEDIATE` SQLite transaction.

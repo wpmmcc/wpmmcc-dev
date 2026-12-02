@@ -185,8 +185,8 @@ impl ProfileConfig {
                 }],
             });
         }
-        let entries = match fs::read_dir(source_dir) {
-            Ok(rd) => rd,
+        let mut source_read_dir = match fs::read_dir(source_dir) {
+            Ok(rd) => Some(rd),
             Err(e) => {
                 let msg = format!(
                     "failed to read sidecar source dir `{}`: {e}",
@@ -206,12 +206,13 @@ impl ProfileConfig {
             }
         };
         let suffix = std::env::consts::EXE_SUFFIX;
-        let files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
         let is_cargo_deps_dir = source_dir.file_name() == Some(std::ffi::OsStr::new("deps"));
+        if is_cargo_deps_dir {
+            // Never iterate Cargo's `target/*/deps` (which can hold hundreds of thousands of
+            // artifacts); `deps/` only ever matches exact binary names via O(1) path probes.
+            drop(source_read_dir.take());
+        }
+        let mut prefixed_candidates: Option<Vec<(String, PathBuf)>> = None;
 
         let mut failures = Vec::new();
         for (base_name, dest_path) in [
@@ -219,31 +220,52 @@ impl ProfileConfig {
             ("wpmmcc-dev", self.cli_binary_path()),
         ] {
             let exact_name = format!("{base_name}{suffix}");
-            let exact_match = files
-                .iter()
-                .find(|p| p.file_name().and_then(|s| s.to_str()) == Some(exact_name.as_str()));
+            let exact_path = source_dir.join(&exact_name);
+            let exact_match = exact_path.is_file().then_some(exact_path);
 
             let chosen = exact_match.or_else(|| {
                 if is_cargo_deps_dir {
                     return None;
                 }
+                let candidates = prefixed_candidates.get_or_insert_with(|| {
+                    let mut found = Vec::new();
+                    if let Some(rd) = source_read_dir.take() {
+                        for entry in rd.flatten() {
+                            let fname_os = entry.file_name();
+                            let Some(fname) = fname_os.to_str() else {
+                                continue;
+                            };
+                            // Filter by filename prefix BEFORE calling `is_file()` so unrelated
+                            // entries in large directories are never `stat()`-ed.
+                            if !fname.starts_with("wpmmcc-dev-") {
+                                continue;
+                            }
+                            let path = entry.path();
+                            if path.is_file() {
+                                found.push((fname.to_string(), path));
+                            }
+                        }
+                    }
+                    found.sort_by(|a, b| a.0.cmp(&b.0));
+                    found
+                });
                 let prefix = format!("{base_name}-");
-                files.iter().find(|p| {
-                    let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
-                        return false;
-                    };
+                candidates.iter().find_map(|(fname, path)| {
                     if !fname.starts_with(&prefix) {
-                        return false;
+                        return None;
                     }
                     if !suffix.is_empty() && !fname.ends_with(suffix) {
-                        return false;
+                        return None;
                     }
                     // Ensure `wpmmcc-dev-` never accidentally matches `wpmmcc-dev-mcp*`
                     if base_name == "wpmmcc-dev" && fname.starts_with("wpmmcc-dev-mcp") {
-                        return false;
+                        return None;
                     }
                     // Skip Cargo's `*-<16hex>` hashed test-runner / artifact executables
-                    !is_cargo_hashed_binary(fname, suffix)
+                    if is_cargo_hashed_binary(fname, suffix) {
+                        return None;
+                    }
+                    Some(path.clone())
                 })
             });
 
@@ -251,6 +273,7 @@ impl ProfileConfig {
                 outcome.not_bundled.push(base_name.to_string());
                 continue;
             };
+            let src = src.as_path();
             let src_meta = match fs::metadata(src) {
                 Ok(m) => m,
                 Err(e) => {
@@ -796,6 +819,80 @@ mod tests {
         assert_eq!(
             fs::read(cfg_bundle.mcp_binary_path()).unwrap(),
             b"real-mcp-sidecar"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_binaries_o1_exact_probe_and_deps_skips_directory_iteration() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-profile-o1-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let suffix = std::env::consts::EXE_SUFFIX;
+
+        // 1. Inside `deps/`, exact binary names are staged via O(1) probe while hashed/unrelated
+        //    entries do not trigger scanning or staging.
+        let deps_dir = root.join("target/debug/deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+        for i in 0..200 {
+            fs::write(deps_dir.join(format!("unrelated_crate_{i:04}.rlib")), b"x").unwrap();
+        }
+        fs::write(
+            deps_dir.join(format!("wpmmcc-dev-0123456789abcdef{suffix}")),
+            b"hashed-cli",
+        )
+        .unwrap();
+        fs::write(
+            deps_dir.join(format!("wpmmcc-dev-mcp{suffix}")),
+            b"exact-mcp-in-deps",
+        )
+        .unwrap();
+
+        let cfg_deps = ProfileConfig::resolve_with_home(&root.join("home_deps"), Some("o1-deps"));
+        let deps_out = cfg_deps.stage_binaries_from_dir(&deps_dir).unwrap();
+        assert_eq!(deps_out.staged.len(), 1);
+        assert_eq!(deps_out.not_bundled, vec!["wpmmcc-dev".to_string()]);
+        assert_eq!(
+            fs::read(cfg_deps.mcp_binary_path()).unwrap(),
+            b"exact-mcp-in-deps"
+        );
+        assert!(!cfg_deps.cli_binary_path().exists());
+
+        // 2. Outside `deps/`, exact matches win in O(1), and lazy prefix scan finds sidecars
+        //    while ignoring unrelated files and non-file directories matching prefix.
+        let bundle_dir = root.join("bundle");
+        fs::create_dir_all(&bundle_dir).unwrap();
+        fs::create_dir_all(bundle_dir.join("wpmmcc-dev-dir-entry")).unwrap();
+        fs::write(bundle_dir.join("unrelated.bin"), b"ignored").unwrap();
+        fs::write(
+            bundle_dir.join(format!("wpmmcc-dev{suffix}")),
+            b"exact-cli-wins",
+        )
+        .unwrap();
+        fs::write(
+            bundle_dir.join(format!("wpmmcc-dev-aarch64-apple-darwin{suffix}")),
+            b"triple-cli-fallback",
+        )
+        .unwrap();
+        fs::write(
+            bundle_dir.join(format!("wpmmcc-dev-mcp-aarch64-apple-darwin{suffix}")),
+            b"triple-mcp-sidecar",
+        )
+        .unwrap();
+
+        let cfg_bundle =
+            ProfileConfig::resolve_with_home(&root.join("home_bundle"), Some("o1-bundle"));
+        let bundle_out = cfg_bundle.stage_binaries_from_dir(&bundle_dir).unwrap();
+        assert_eq!(bundle_out.staged.len(), 2);
+        assert_eq!(
+            fs::read(cfg_bundle.cli_binary_path()).unwrap(),
+            b"exact-cli-wins"
+        );
+        assert_eq!(
+            fs::read(cfg_bundle.mcp_binary_path()).unwrap(),
+            b"triple-mcp-sidecar"
         );
 
         let _ = fs::remove_dir_all(&root);
