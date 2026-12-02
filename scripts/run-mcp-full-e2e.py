@@ -7,20 +7,21 @@ Exercises:
      (real `DaemonHandle` + `/api/ui/events`, with fallback loopback HTTP daemon matching `daemon.rs`).
   2. Real `wpmmcc-dev-mcp --profile mcp-full-e2e` over stdio speaking newline-delimited MCP JSON-RPC 2.0
      (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`).
-  3. Strict security & surface checks: exactly 10 MCP tools, 0 L3 tools, and L3 guardrail blocking
-     `update_board_card(column="done")` with `AUTH_HUMAN_APPROVAL_REQUIRED`.
-  4. All 10 MCP tools + L3 PTY CLI & HumanUi governance workflows:
+  3. Strict security & surface checks: exactly 11 L0-L2 MCP tools (contract v2.1, 0 L3 tools),
+     and L3 guardrail blocking `update_board_card(column="done")` with `AUTH_HUMAN_APPROVAL_REQUIRED`.
+  4. All 11 MCP tools + L3 PTY CLI & HumanUi governance workflows:
      - `get_project_brief`
      - `vcs_checkpoint` (`status`, `create`) + L3 CLI `checkpoint restore`
      - `request_user_decision` + L3 CLI `decision resolve`
      - `manage_spec` (`get`, `propose`, `list_deltas`) + L3 CLI `spec freeze` + CLI `change create/list`
-     - `update_board_card` (`doing`, blocked `done`) + git init + L3 CLI `worktree create/list/remove`
+     - `update_board_card` (`doing`, blocked `done`) + git init + L3 CLI `worktree create/list/remove` (K17 clean `.wpmmcc-worktree.env`)
      - `env_control` (`status`, `prepare`, `up`, `exec`, `logs`, `down`) on a live HTTP service
      - `sync_project_assets` (`requirement`, `doc`, `knowledge`, `run_manifest`) + CLI `test run`
      - `manage_issues` (`list`, `create`, `resolve`) + L3 reopen (`approved=false`) & close (`approved=true`)
      - `submit_for_testing` + L3 CLI `board complete`
      - `prepare_release_artifacts` + L3 CLI `release export` + CLI `diagnostics export` +
        L3 CLI `hw migrate-storage` + L3 CLI `projects delete` / `reindex` / `delete --purge-files`
+     - `manage_operation` (`get` / `wait` / `cancel` single-project jail)
   5. Real-time daemon `.completed` event delivery from `wpmmcc-dev-mcp`.
 """
 
@@ -82,6 +83,7 @@ EXPECTED_MCP_TOOLS = {
     "sync_project_assets",
     "vcs_checkpoint",
     "prepare_release_artifacts",
+    "manage_operation",
 }
 
 FORBIDDEN_L3_KEYWORDS = (
@@ -676,7 +678,25 @@ class McpFullE2eRunner:
         web_port = self.configure_ephemeral_web_service()
         self.pass_check(f"Initialized official-web-vite-api project `{project_id}` (web port {web_port})")
 
-        # 3. Spawn real wpmmcc-dev-mcp over stdio locked to project_dir
+        # 3. Verify --self-check contract v2.1 & spawn real wpmmcc-dev-mcp over stdio locked to project_dir
+        sc_proc = subprocess.run(
+            [str(self.mcp_bin), "--self-check"],
+            env=build_isolated_env(self.isolated_home),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assert_true(sc_proc.returncode == 0, f"wpmmcc-dev-mcp --self-check failed: {sc_proc.stderr}")
+        sc_json = json.loads(sc_proc.stdout.strip())
+        self.assert_true(
+            sc_json.get("ok") is True
+            and sc_json.get("tool_count") == 11
+            and sc_json.get("mcp_contract_version") == "2.1"
+            and sc_json.get("l3_exposed") is False
+            and set(sc_json.get("tools") or []) == EXPECTED_MCP_TOOLS,
+            f"Unexpected wpmmcc-dev-mcp --self-check output: {sc_json}",
+        )
+
         self.mcp = McpStdioClient(
             self.mcp_bin,
             self.project_dir,
@@ -690,8 +710,8 @@ class McpFullE2eRunner:
         tools = self.mcp.list_tools()
         tool_names = {t["name"] for t in tools}
         self.assert_true(
-            len(tools) == 10 and tool_names == EXPECTED_MCP_TOOLS,
-            f"Expected strictly 10 MCP tools {sorted(EXPECTED_MCP_TOOLS)}, got {sorted(tool_names)}",
+            len(tools) == 11 and tool_names == EXPECTED_MCP_TOOLS,
+            f"Expected strictly 11 MCP tools {sorted(EXPECTED_MCP_TOOLS)}, got {sorted(tool_names)}",
         )
         for tname in tool_names:
             for kw in FORBIDDEN_L3_KEYWORDS:
@@ -699,7 +719,16 @@ class McpFullE2eRunner:
                     kw not in tname,
                     f"MCP tool `{tname}` contains forbidden L3 keyword `{kw}`",
                 )
-        self.pass_check("MCP `tools/list` returned strictly 10 L0-L2 tools and 0 L3 tools")
+        # B2: Exercise Tool #11 `manage_operation` (unknown op -> PROJECT_NOT_FOUND, invalid action -> INVALID_PARAMS)
+        op_miss = self.mcp.call_tool(
+            "manage_operation",
+            {"action": "get", "operation_id": "op_nonexistent_mcp_e2e_probe"},
+        )
+        self.assert_true(
+            op_miss.get("ok") is False and (op_miss.get("error") or {}).get("code") == "PROJECT_NOT_FOUND",
+            f"Expected PROJECT_NOT_FOUND from manage_operation(get unknown), got: {op_miss}",
+        )
+        self.pass_check("MCP `--self-check` & `tools/list` returned strictly 11 L0-L2 tools (contract v2.1, 0 L3) + `manage_operation` verified")
 
         # 4. Tool #1: get_project_brief
         brief_env = self.mcp.call_tool(
@@ -917,8 +946,9 @@ class McpFullE2eRunner:
             wt_task1 is not None
             and isinstance(wt_task1.get("allocated_port_base"), int)
             and wt_task1["exists_on_disk"] is True
+            and wt_task1.get("dirty") is False
             and ".wpmmcc-dev/worktrees/TASK-1" in wt_task1["path"].replace("\\", "/"),
-            f"Worktree list entry invalid: {wt_list_env}",
+            f"Worktree list entry invalid (expected dirty == False per K17): {wt_list_env}",
         )
         wt_env_file = expected_wt_dir / ".wpmmcc-worktree.env"
         self.assert_true(
@@ -1483,8 +1513,26 @@ class McpFullE2eRunner:
             project_dir=self.project_dir,
         )
         self.assert_true(
-            rc == 0 and reindex_env is not None and reindex_env.get("ok") is True,
-            f"CLI projects reindex failed: {reindex_env}",
+            rc == 0
+            and reindex_env is not None
+            and reindex_env.get("ok") is True
+            and reindex_env["data"].get("origin") == "opened_existing"
+            and reindex_env["data"].get("exec_trusted_by_human") is False,
+            f"CLI projects reindex failed or missing B3 untrusted defaults: {reindex_env}",
+        )
+
+        # B3: Explicitly grant human execution trust via L3 CLI `projects trust`
+        rc, trust_env, _ = self.run_cli(
+            ["projects", "trust", "--project-id", project_id, "--trusted", "true"],
+            project_dir=self.project_dir,
+            use_pty=True,
+        )
+        self.assert_true(
+            rc == 0
+            and trust_env is not None
+            and trust_env.get("ok") is True
+            and trust_env["data"].get("exec_trusted_by_human") is True,
+            f"L3 CLI projects trust failed: {trust_env}",
         )
 
         rc, del_purge_env, _ = self.run_cli(

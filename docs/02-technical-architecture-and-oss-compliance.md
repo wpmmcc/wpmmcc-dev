@@ -19,7 +19,7 @@ flowchart TB
     subgraph L1["1. 四端零业务薄壳层 (Thin Surfaces)"]
         UI["Tauri 2 桌面端\n(React + TS + shadcn/ui + tauri-specta)"]
         CLI["wpmmcc-dev CLI\n(clap + --json + --profile)"]
-        MCP["wpmmcc-dev-mcp\n(官方 rmcp: stdio + Streamable HTTP)"]
+        MCP["wpmmcc-dev-mcp\n(官方 rmcp: stdio-first · 11 L0-L2 / 0 L3)"]
         Portal["官网与创作者管理台\n(apps/web-portal)"]
     end
 
@@ -92,7 +92,7 @@ flowchart TB
 | 所属层 | 选定开源项目 | 开源协议 | 六平台支持实况 | 集成形态与工程取舍说明 |
 |---|---|---|---|---|
 | **桌面壳与通信** | **Tauri 2** + **`tauri-specta`** | MIT / Apache-2.0 | ✅ 全六平台 | 安装包 ~15MB；全纯 Rust `rustls` TLS 避开 OpenSSL 交叉编译坑；`tauri-specta` 消灭 `ts-rs` 符号链接跨端故障 |
-| **MCP 与 CLI** | **`rmcp` (official Rust SDK)** + **`clap`** | Apache-2.0 / MIT | ✅ 全六平台 | `rmcp` 原生支持 `stdio` + `Streamable HTTP` + `schemars` 自动 Schema；`clap` 提供单二进制 CLI |
+| **MCP 与 CLI** | **`rmcp` (official Rust SDK)** + **`clap`** | Apache-2.0 / MIT | ✅ 全六平台 | `rmcp` 采用 **stdio-first**（`transport-io`，拒绝固定端口静态 Token HTTP MCP）+ `schemars` 自动 Schema；`clap` 提供单二进制 CLI |
 | **容器底座** | **Podman** + **`bollard`** | Apache-2.0 | ✅ 全六平台（含 Win ARM64 MSI & Mac AppleHV） | `bollard` 直连兼容 Docker API 的 Socket；无 Docker 时引导安装开源 Podman，已有 Docker/OrbStack/Colima 自动复用 |
 | **多语言运行时** | **Mise** + **uv** + **Pixi** | MIT / Apache-2.0 / BSD-3 | ✅ 全六平台（均为 Rust 单二进制） | Mise 管 Node/Go/Rust/PHP/Java/Flutter；uv 管常规 Python；Pixi 管含 C++/CUDA/OpenCV 的 AI 复杂依赖 |
 | **本地路由 HTTPS** | **Caddy** + **mkcert** | Apache-2.0 / BSD-3 | ✅ 全六平台（Go 单二进制） | 私有托管，负责 `https://*.localhost` 本地域名路由与本地静态/反代服务 |

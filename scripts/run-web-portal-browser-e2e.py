@@ -8,9 +8,9 @@ across all 6 Web Portal panels against a live `wpmmcc-cloud-api` backend and
 the compiled static SPA bundle (`apps/web-portal/dist`):
 
   1. LegalComplianceModal  — open terms modal, verify all 5 compliance tabs, close
-  2. AccountPanel          — configure API Base URL, register account, verify
-                             DeepLink (`wpmmcc-dev://auth/callback`), email
-                             verification token flow, and active device sessions
+  2. AccountPanel          — configure API Base URL (explicit apply), register account,
+                             verify K30 60s single-use desktop exchange code (`wpc_...`),
+                             email verification token flow, and active device sessions
   3. BillingPanel          — $15/year Pro checkout, signed webhook settlement,
                              UI refresh -> Pro badge + 1024 GB (1 TB) quota,
                              electronic receipt drawer (`RCPT-...`)
@@ -1061,10 +1061,11 @@ class PortalBrowserE2E:
         self.pass_check("LegalComplianceModal opened, verified all 5 compliance tabs, and closed")
 
         # =====================================================================
-        # Panel 2: AccountPanel (API Base URL, Register, DeepLink, Verify, Sessions)
+        # Panel 2: AccountPanel (API Base URL, Register, K30 Desktop Code, Verify, Sessions)
         # =====================================================================
         log("\n[Panel 2/6] AccountPanel")
         cdp.set_input_value('input[aria-label="Cloud API Base URL"]', self.cloud_url)
+        cdp.click_button_text("连接/应用", exact=True, container_selector="header")
         # Clear any pre-configuration network error logged for default :8787
         cdp.wait_for(
             """(() => {
@@ -1087,22 +1088,33 @@ class PortalBrowserE2E:
         cdp.set_input_value('input[placeholder="设备标识 (device_id)"]', CREATOR_DEVICE)
         cdp.click_button_text("注册并登录官网", exact=True)
 
-        # Verify DeepLink & authenticated user state
+        # K30/B5: Verify authenticated user state & 60s single-use desktop exchange code (zero plaintext access_token DeepLink)
         cdp.wait_for(
             f'document.body.innerText.includes({json.dumps(CREATOR_EMAIL)}) && '
-            'document.body.innerText.includes("wpmmcc-dev://auth/callback")',
-            desc="creator registration & DeepLink rendering",
+            'Boolean(document.querySelector(\'[data-testid="generate-desktop-code-btn"]\'))',
+            desc="creator registration & K30 desktop exchange code card rendering",
         )
-        deeplink_href = cdp.eval_js(
+        legacy_token_link = cdp.eval_js(
             'document.querySelector(\'a[href^="wpmmcc-dev://auth/callback"]\')?.getAttribute("href") || ""'
         )
         self.assert_true(
-            isinstance(deeplink_href, str)
-            and deeplink_href.startswith("wpmmcc-dev://auth/callback")
-            and "token=" in deeplink_href,
-            f"Missing or malformed DeepLink anchor href: {deeplink_href!r}",
+            not legacy_token_link,
+            f"K30 violation: legacy plaintext token DeepLink anchor MUST NOT be rendered: {legacy_token_link!r}",
         )
-        self.pass_check(f"Registered {CREATOR_EMAIL} in UI and verified DeepLink ({deeplink_href[:48]}...)")
+        cdp.click_selector('[data-testid="generate-desktop-code-btn"]')
+        desktop_code = cdp.wait_for(
+            """(() => {
+                const card = document.querySelector('[data-testid="desktop-manual-code-card"]');
+                const m = (card?.innerText || "").match(/wpc_[A-Za-z0-9_-]{16,}/);
+                return m ? m[0] : "";
+            })()""",
+            desc="K30 single-use 60s desktop exchange code (wpc_...) rendered",
+        )
+        self.assert_true(
+            isinstance(desktop_code, str) and desktop_code.startswith("wpc_"),
+            f"Missing or malformed K30 desktop exchange code: {desktop_code!r}",
+        )
+        self.pass_check(f"Registered {CREATOR_EMAIL} in UI and verified K30 single-use desktop code ({desktop_code[:18]}...)")
 
         # Trigger email verification & submit dev-exposed verify token
         cdp.wait_for(
@@ -1359,18 +1371,33 @@ class PortalBrowserE2E:
         )
 
         # Pre-create second paid user via API
-        collab_uid, _ = self._provision_paid_user_api(COLLAB_EMAIL, COLLAB_PASS, "collab-api-dev")
+        collab_uid, collab_tok = self._provision_paid_user_api(COLLAB_EMAIL, COLLAB_PASS, "collab-api-dev")
 
-        # Invite collaborator via UI form
+        # K29: Send collaboration invitation via UI form (opaque anti-enumeration response) & accept as invitee
         cdp.set_input_value('input[placeholder="受邀付费成员邮箱或 usr_ ID"]', COLLAB_EMAIL)
-        cdp.click_button_text("邀请成员", exact=True)
+        cdp.click_button_text("发送协作邀请", exact=True)
         cdp.wait_for(
-            f'(document.querySelector(\'[aria-live="polite"]\')?.innerText || "").includes({json.dumps(collab_uid)}) || '
-            'document.body.innerText.includes("2/5 成员")',
-            desc="collaborator added to shared project",
+            '(document.querySelector(\'[aria-live="polite"]\')?.innerText || "").includes("邀请已发送")',
+            desc="K29 opaque collaboration invitation notice rendered",
         )
-
-        # Open member management panel for our created project
+        st_ci, collab_invs = http_json(f"{self.cloud_url}/v1/shared-projects/invitations", token=collab_tok)
+        self.assert_true(st_ci == 200, f"GET collab invitations failed: HTTP {st_ci} {collab_invs}")
+        pending_inv = next(
+            (i for i in collab_invs.get("invitations", []) if i.get("shared_project_id") == shared_id and i.get("status") == "pending"),
+            None,
+        )
+        self.assert_true(pending_inv is not None, f"Missing pending invitation for {shared_id}: {collab_invs}")
+        st_acc, acc_resp = http_json(
+            f"{self.cloud_url}/v1/shared-projects/invitations/{pending_inv['invitation_id']}/accept",
+            method="POST",
+            token=collab_tok,
+        )
+        self.assert_true(
+            st_acc == 200 and acc_resp.get("member_user_id") == collab_uid,
+            f"Collab invitation accept failed: HTTP {st_acc} {acc_resp}",
+        )
+        cdp.click_button_text("刷新状态", exact=False, container_selector="header")
+        # Open member management panel for our created project and verify collaborator appears
         opened_mgr = cdp.eval_js(
             f"""(() => {{
                 const cards = Array.from(document.querySelectorAll("div")).filter(

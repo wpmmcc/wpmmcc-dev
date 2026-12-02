@@ -492,6 +492,7 @@ def check_gate_03_mcp_zero_l3_firewall(root: pathlib.Path) -> GateResult:
         "sync_project_assets",
         "vcs_checkpoint",
         "prepare_release_artifacts",
+        "manage_operation",
     }
     forbidden_keywords = (
         "freeze",
@@ -540,15 +541,21 @@ def check_gate_03_mcp_zero_l3_firewall(root: pathlib.Path) -> GateResult:
                 cid == "board.checklist.toggle" and perm == "L3HumanOnly" and not mcp
                 for cid, perm, mcp in entries
             )
+            mcp_contract_m = re.search(
+                r'pub const MCP_CONTRACT_VERSION:\s*&str\s*=\s*"([^"]+)";',
+                proto_text,
+            )
+            mcp_contract_ver = mcp_contract_m.group(1) if mcp_contract_m else None
             checks.append(
                 CheckItem(
-                    "Protocol ALL_COMMAND_DESCRIPTORS zero L3 MCP exposure & P4 L3 checklist toggle",
+                    "Protocol ALL_COMMAND_DESCRIPTORS zero L3 MCP exposure, contract v2.1 & P4 L3 checklist toggle",
                     len(entries) >= 30
                     and not missing_refs
                     and len(l3_with_mcp) == 0
                     and proto_tools == expected_tools
+                    and mcp_contract_ver == "2.1"
                     and checklist_l3,
-                    f"descriptors={len(entries)}, missing_refs={len(missing_refs)}, l3_exposed={len(l3_with_mcp)}, mcp_tools={len(proto_tools)}, checklist_l3={checklist_l3}",
+                    f"descriptors={len(entries)}, missing_refs={len(missing_refs)}, l3_exposed={len(l3_with_mcp)}, mcp_tools={len(proto_tools)}, mcp_contract_version={mcp_contract_ver}, checklist_l3={checklist_l3}",
                 )
             )
         else:
@@ -567,8 +574,8 @@ def check_gate_03_mcp_zero_l3_firewall(root: pathlib.Path) -> GateResult:
         bad_kw = [t for t in tool_fns if any(kw in t for kw in forbidden_keywords)]
         checks.append(
             CheckItem(
-                "MCP server registers strictly 10 L0-L2 tools",
-                len(tool_fns) == 10 and tool_set == expected_tools and not bad_kw,
+                "MCP server registers strictly 11 L0-L2 tools",
+                len(tool_fns) == 11 and tool_set == expected_tools and not bad_kw,
                 f"registered={len(tool_fns)}, bad_keywords={bad_kw}",
             )
         )
@@ -602,8 +609,8 @@ def check_gate_03_mcp_zero_l3_firewall(root: pathlib.Path) -> GateResult:
 
     return _make_gate(
         3,
-        "mcp_10_tools_zero_l3_firewall",
-        "DOC-11 Gate 3: 10 MCP Tools, Zero L3 Exposure & Human Confirmation Guard",
+        "mcp_11_tools_zero_l3_firewall",
+        "DOC-11 Gate 3: 11 MCP Tools (Contract v2.1), Zero L3 Exposure & Human Confirmation Guard",
         checks,
     )
 
@@ -2236,7 +2243,7 @@ DYNAMIC_LOCAL_SUITES: tuple[tuple[str, str], ...] = (
     ),
     (
         "scripts/run-mcp-full-e2e.py",
-        "Live MCP stdio (10 L0-L2 tools, 0 L3) + Desktop UI Bridge L3 CLI E2E",
+        "Live MCP stdio (11 L0-L2 tools, contract v2.1, 0 L3) + Desktop UI Bridge L3 CLI E2E",
     ),
     (
         "scripts/run-native-window-e2e.py",

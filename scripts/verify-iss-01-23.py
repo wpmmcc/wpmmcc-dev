@@ -104,6 +104,8 @@ def clean_env(home_dir: Path, extra: dict[str, str] | None = None) -> dict[str, 
         env.pop(k, None)
     env["NO_PROXY"] = "127.0.0.1,localhost"
     env["HOME"] = str(home_dir)
+    env["WPMMCC_SECRET_BACKEND"] = "file"
+    env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
     if extra:
         env.update(extra)
     return env
@@ -905,13 +907,34 @@ def main() -> int:
         assert_true(st_sp == 200 and sp_resp.get("shared_project_id"), f"create shared proj failed: {sp_resp}")
         shr_e2ee = sp_resp["shared_project_id"]
 
-        st_add_c, add_c_resp = http_json(
+        # K29: Direct POST /members MUST return 410 Gone; use invitation + invitee acceptance flow
+        st_gone, gone_r = http_json(
             f"{cloud_url}/v1/shared-projects/{shr_e2ee}/members",
             method="POST",
             token=p2p_tok,
             json_body={"email_or_id": "p2p-collab@example.com"},
         )
-        assert_true(st_add_c == 200 and add_c_resp.get("ok"), f"add collab to shr_e2ee failed: {st_add_c} {add_c_resp}")
+        assert_true(st_gone == 410, f"K29 expected 410 Gone on direct POST /members, got {st_gone} {gone_r}")
+        st_inv_c, inv_c_resp = http_json(
+            f"{cloud_url}/v1/shared-projects/{shr_e2ee}/invitations",
+            method="POST",
+            token=p2p_tok,
+            json_body={"email_or_id": "p2p-collab@example.com"},
+        )
+        assert_true(st_inv_c == 200 and inv_c_resp.get("ok"), f"invite collab to shr_e2ee failed: {st_inv_c} {inv_c_resp}")
+        st_ci, ci_resp = http_json(f"{cloud_url}/v1/shared-projects/invitations", token=p2p_collab_tok)
+        assert_true(st_ci == 200, f"list collab invitations failed: {st_ci} {ci_resp}")
+        inv_c = next(
+            (i for i in ci_resp.get("invitations", []) if i.get("shared_project_id") == shr_e2ee and i.get("status") == "pending"),
+            None,
+        )
+        assert_true(inv_c is not None, f"pending invitation for {shr_e2ee} missing in collab inbox: {ci_resp}")
+        st_acc_c, acc_c_resp = http_json(
+            f"{cloud_url}/v1/shared-projects/invitations/{inv_c['invitation_id']}/accept",
+            method="POST",
+            token=p2p_collab_tok,
+        )
+        assert_true(st_acc_c == 200 and acc_c_resp.get("ok"), f"accept shr_e2ee invitation failed: {st_acc_c} {acc_c_resp}")
 
         # Bind CLI profiles A (owner sender) and B (collaborator receiver) to their respective cloud accounts
         for prof_name, email_addr, acc_tok in (
@@ -1126,8 +1149,14 @@ def main() -> int:
         # ISS-06: Per-ticket / unsettled outbox quota avoids lifetime double-counting
         # =====================================================================
         run_cargo_test("wpmmcc-relay-server", "iss06_per_ticket_and_unsettled_outbox_quota")
-        # Also verify live flush + fresh ticket works against real cloud-api + relay-server
-        st_fl, fl_resp = http_json(f"{relay_url}/v1/relay/flush", method="POST")
+        # Also verify live flush (with X-Relay-Ops-Token) + fresh ticket works against real cloud-api + relay-server
+        st_fl_unauth, _ = http_json(f"{relay_url}/v1/relay/flush", method="POST")
+        assert_true(st_fl_unauth == 401, f"ISS-06 unauthenticated relay flush must return 401, got {st_fl_unauth}")
+        st_fl, fl_resp = http_json(
+            f"{relay_url}/v1/relay/flush",
+            method="POST",
+            headers={"X-Relay-Ops-Token": INTERNAL_SECRET},
+        )
         assert_true(st_fl == 200 and fl_resp.get("ok"), f"ISS-06 live flush failed: {st_fl} {fl_resp}")
         st_tk, tk_resp = http_json(
             f"{cloud_url}/v1/shared-projects/{shr_e2ee}/relay-ticket",
@@ -1188,7 +1217,11 @@ def main() -> int:
         )
         assert_true(st_u7 == 200, f"ISS-07 upload failed: {st_u7}")
         # Flush fails because mock cloud returns 500
-        st_f7, _ = http_json(f"{iss07_relay_url}/v1/relay/flush", method="POST")
+        st_f7, _ = http_json(
+            f"{iss07_relay_url}/v1/relay/flush",
+            method="POST",
+            headers={"X-Relay-Ops-Token": INTERNAL_SECRET},
+        )
         assert_true(st_f7 >= 500, f"ISS-07 expected 5xx flush failure while cloud is 500, got {st_f7}")
 
         db7 = sqlite3.connect(str(iss07_relay_data / "relay.sqlite"))
@@ -1203,7 +1236,11 @@ def main() -> int:
         mock_state["relay_usage_fail"] = False
         r7_b = spawn_iss07_relay()
 
-        st_f7_ok, f7_ok = http_json(f"{iss07_relay_url}/v1/relay/flush", method="POST")
+        st_f7_ok, f7_ok = http_json(
+            f"{iss07_relay_url}/v1/relay/flush",
+            method="POST",
+            headers={"X-Relay-Ops-Token": INTERNAL_SECRET},
+        )
         assert_true(st_f7_ok == 200 and f7_ok.get("ok") is True, f"ISS-07 retry flush failed: {st_f7_ok} {f7_ok}")
         db7 = sqlite3.connect(str(iss07_relay_data / "relay.sqlite"))
         outbox_after = db7.execute("SELECT event_id FROM relay_usage_outbox").fetchall()
@@ -1587,6 +1624,12 @@ def main() -> int:
         m2 = checkout_order(cloud_url, u14_tok, "membership_annual_15usd", "stripe")["order_id"]
         stripe_settle_order(cloud_url, m1)
         stripe_settle_order(cloud_url, m2)
+        # K01: Two stacked annual memberships MUST expose strictly 1 TiB active annual-cycle quota (NOT 2 TiB stacking)
+        _, me14_pre = http_json(f"{cloud_url}/v1/me", token=u14_tok)
+        assert_true(
+            int(me14_pre.get("relay_included_bytes", -1)) == ONE_TB_BYTES,
+            f"K01 expected 1 TiB active annual-cycle quota across 2 stacked renewals, got {me14_pre}",
+        )
         st_rm1, rm1 = http_json(
             f"{cloud_url}/v1/admin/orders/{m1}/refund",
             method="POST",
@@ -1909,8 +1952,10 @@ def main() -> int:
         pg_ord = checkout_order(pg_cloud_url, pg_owner_tok, "membership_annual_15usd", "stripe")
         stripe_settle_order(pg_cloud_url, pg_ord["order_id"])
 
+        member_toks: dict[int, str] = {}
         for idx in (2, 3, 4, 5, 6):
-            mid, _ = register_and_login(pg_cloud_url, f"pg-m{idx}@example.com")
+            mid, mtok = register_and_login(pg_cloud_url, f"pg-m{idx}@example.com")
+            member_toks[idx] = mtok
             st_mg, mg_r = http_json(
                 f"{pg_cloud_url}/v1/admin/users/{mid}/membership-grant",
                 method="POST",
@@ -1928,33 +1973,53 @@ def main() -> int:
         assert_true(st_psp == 200 and psp.get("shared_project_id"), f"ISS-17 create proj failed: {psp}")
         pg_shr_id = psp["shared_project_id"]
 
-        # Seed to 4/5 members (owner + m2, m3, m4)
-        for idx in (2, 3, 4):
-            st_am, am_r = http_json(
-                f"{pg_cloud_url}/v1/shared-projects/{pg_shr_id}/members",
+        def pg_invite_id(idx: int) -> str:
+            st_iv, iv_r = http_json(
+                f"{pg_cloud_url}/v1/shared-projects/{pg_shr_id}/invitations",
                 method="POST",
                 token=pg_owner_tok,
                 json_body={"email_or_id": f"pg-m{idx}@example.com"},
             )
-            assert_true(st_am == 200, f"ISS-17 add member {idx} failed: {st_am} {am_r}")
+            assert_true(st_iv == 200 and iv_r.get("ok"), f"ISS-17 invite member {idx} failed: {st_iv} {iv_r}")
+            st_in, inbox = http_json(f"{pg_cloud_url}/v1/shared-projects/invitations", token=member_toks[idx])
+            assert_true(st_in == 200, f"ISS-17 inbox member {idx} failed: {st_in} {inbox}")
+            item = next(
+                (i for i in inbox.get("invitations", []) if i.get("shared_project_id") == pg_shr_id and i.get("status") == "pending"),
+                None,
+            )
+            assert_true(item is not None, f"ISS-17 pending invitation missing for m{idx}: {inbox}")
+            return str(item["invitation_id"])
+
+        # Seed to 4/5 members (owner + m2, m3, m4) via K29 invitations + invitee accept
+        for idx in (2, 3, 4):
+            inv_id = pg_invite_id(idx)
+            st_am, am_r = http_json(
+                f"{pg_cloud_url}/v1/shared-projects/invitations/{inv_id}/accept",
+                method="POST",
+                token=member_toks[idx],
+            )
+            assert_true(st_am == 200, f"ISS-17 accept member {idx} failed: {st_am} {am_r}")
+
+        # Invite BOTH m5 and m6 while at 4/5, then barrier-race their concurrent accept calls!
+        inv_5_id = pg_invite_id(5)
+        inv_6_id = pg_invite_id(6)
 
         barrier = threading.Barrier(2)
         race_results: list[tuple[str, int, dict[str, Any]]] = []
         race_lock = threading.Lock()
 
-        def try_add(email: str) -> None:
+        def try_accept(email: str, inv_id: str, mtok: str) -> None:
             barrier.wait()
             st_r, body_r = http_json(
-                f"{pg_cloud_url}/v1/shared-projects/{pg_shr_id}/members",
+                f"{pg_cloud_url}/v1/shared-projects/invitations/{inv_id}/accept",
                 method="POST",
-                token=pg_owner_tok,
-                json_body={"email_or_id": email},
+                token=mtok,
             )
             with race_lock:
                 race_results.append((email, st_r, body_r))
 
-        t_a = threading.Thread(target=try_add, args=("pg-m5@example.com",))
-        t_b = threading.Thread(target=try_add, args=("pg-m6@example.com",))
+        t_a = threading.Thread(target=try_accept, args=("pg-m5@example.com", inv_5_id, member_toks[5]))
+        t_b = threading.Thread(target=try_accept, args=("pg-m6@example.com", inv_6_id, member_toks[6]))
         t_a.start()
         t_b.start()
         t_a.join(timeout=20)

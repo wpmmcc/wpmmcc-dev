@@ -135,6 +135,7 @@ def clean_env(home_dir: Path, extra: dict[str, str] | None = None) -> dict[str, 
     env["HOME"] = str(home_dir)
     env["USERPROFILE"] = str(home_dir)
     env["WPMMCC_SECRET_BACKEND"] = "file"
+    env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
     if extra:
         env.update(extra)
     return env
@@ -2315,14 +2316,34 @@ class ReviewHarness:
         assert_true(st_sp == 200 and sp_resp.get("shared_project_id"), f"Create shared project failed: {sp_resp}")
         shr_id = sp_resp["shared_project_id"]
 
-        # Add Peer B initially (Peer C joins later to verify R-02 fallback to full baseline!)
-        st_ab, ab_r = http_json(
+        # K29: Direct POST /members MUST return 410 Gone; invite Peer B initially & accept (Peer C joins later for R-02)
+        st_gone, gone_r = http_json(
             f"{cloud_url}/v1/shared-projects/{shr_id}/members",
             method="POST",
             token=tok_a,
             json_body={"email_or_id": "p2p-b@example.com"},
         )
-        assert_true(st_ab == 200 and ab_r.get("ok"), f"Add peer B failed: {st_ab} {ab_r}")
+        assert_true(st_gone == 410, f"K29 expected 410 Gone on direct POST /members, got {st_gone} {gone_r}")
+        st_ib, ib_r = http_json(
+            f"{cloud_url}/v1/shared-projects/{shr_id}/invitations",
+            method="POST",
+            token=tok_a,
+            json_body={"email_or_id": "p2p-b@example.com"},
+        )
+        assert_true(st_ib == 200 and ib_r.get("ok"), f"Invite peer B failed: {st_ib} {ib_r}")
+        st_bi, bi_r = http_json(f"{cloud_url}/v1/shared-projects/invitations", token=tok_b)
+        assert_true(st_bi == 200, f"List peer B invitations failed: {st_bi} {bi_r}")
+        inv_b = next(
+            (i for i in bi_r.get("invitations", []) if i.get("shared_project_id") == shr_id and i.get("status") == "pending"),
+            None,
+        )
+        assert_true(inv_b is not None, f"Pending invitation for peer B missing: {bi_r}")
+        st_ab, ab_r = http_json(
+            f"{cloud_url}/v1/shared-projects/invitations/{inv_b['invitation_id']}/accept",
+            method="POST",
+            token=tok_b,
+        )
+        assert_true(st_ab == 200 and ab_r.get("ok"), f"Peer B accept invitation failed: {st_ab} {ab_r}")
 
         # ---- R-04 & ISS-09-CONCURRENT: Relay SQLite persistence across restart, stale Ticket B ceiling, 2-thread poll barrier ----
         uid_q, tok_q = self.register_user(cloud_url, "r04-quota@example.com")
@@ -2482,7 +2503,13 @@ class ReviewHarness:
             st_fb1 in (402, 429),
             f"R-04-FRESH Ticket B 2000B before flush MUST be rejected (402/429), got {st_fb1} {r_fb1}",
         )
-        st_fl, _ = http_json(f"{fresh_relay_url}/v1/relay/flush", method="POST")
+        st_fl_unauth, _ = http_json(f"{fresh_relay_url}/v1/relay/flush", method="POST")
+        assert_true(st_fl_unauth == 401, f"R-04-FRESH unauthenticated relay flush MUST return 401, got {st_fl_unauth}")
+        st_fl, _ = http_json(
+            f"{fresh_relay_url}/v1/relay/flush",
+            method="POST",
+            headers={"X-Relay-Ops-Token": INTERNAL_SECRET},
+        )
         assert_true(st_fl == 200, f"R-04-FRESH relay flush failed: {st_fl}")
         st_fb2, r_fb2 = http_json(
             f"{fresh_relay_url}/v1/relay/chunks/r04_fresh_b_postflush/0",
@@ -2718,14 +2745,27 @@ class ReviewHarness:
         )
         assert_true(rc_b1 == 0 and env_b1.get("ok"), f"R-02 peer B pull1 failed: {env_b1}")
 
-        # Now add fresh Peer C (never pulled -> workspace_manifest_blake3 is NULL!)
-        st_ac, ac_r = http_json(
-            f"{cloud_url}/v1/shared-projects/{shr_id}/members",
+        # Now add fresh Peer C via K29 invitation + accept (never pulled -> workspace_manifest_blake3 is NULL!)
+        st_ic, ic_r = http_json(
+            f"{cloud_url}/v1/shared-projects/{shr_id}/invitations",
             method="POST",
             token=tok_a,
             json_body={"email_or_id": "p2p-c@example.com"},
         )
-        assert_true(st_ac == 200 and ac_r.get("ok"), f"Add peer C failed: {st_ac} {ac_r}")
+        assert_true(st_ic == 200 and ic_r.get("ok"), f"Invite peer C failed: {st_ic} {ic_r}")
+        st_ci, ci_r = http_json(f"{cloud_url}/v1/shared-projects/invitations", token=tok_c)
+        assert_true(st_ci == 200, f"List peer C invitations failed: {st_ci} {ci_r}")
+        inv_c = next(
+            (i for i in ci_r.get("invitations", []) if i.get("shared_project_id") == shr_id and i.get("status") == "pending"),
+            None,
+        )
+        assert_true(inv_c is not None, f"Pending invitation for peer C missing: {ci_r}")
+        st_ac, ac_r = http_json(
+            f"{cloud_url}/v1/shared-projects/invitations/{inv_c['invitation_id']}/accept",
+            method="POST",
+            token=tok_c,
+        )
+        assert_true(st_ac == 200 and ac_r.get("ok"), f"Peer C accept invitation failed: {st_ac} {ac_r}")
 
         # Modify ONLY 1 file on Peer A and push (WITHOUT --full): because Peer C lacks matching baseline, MUST auto-fallback to FULL!
         (dir_a / "src" / "extra.ts").write_text("export const EXTRA = 'v2_with_peer_c';\n", encoding="utf-8")
@@ -3048,6 +3088,7 @@ class ReviewHarness:
         prod_env = clean_env(self.home_dir, {"WPMMCC_ENV": "production"})
         for k in (
             "WPMMCC_BILLING_HMAC_SECRET",
+            "WPMMCC_GRANT_WEBHOOK_HMAC_SECRET",
             "WPMMCC_INTERNAL_HMAC_SECRET",
             "WPMMCC_CDN_HMAC_SECRET",
             "WPMMCC_ADMIN_SECRET",
@@ -3188,7 +3229,31 @@ class ReviewHarness:
         threading.Thread(target=mitm_srv.serve_forever, daemon=True).start()
 
         prof_inst = "p004-inst-prof"
-        # 1) Intact signed download succeeds
+        # 0) A8/K30: Unpinned non-official template registry MUST fail closed with AUTH_SCOPE_VIOLATION (silent TOFU disabled)
+        mitm_state["mode"] = "pass"
+        dest_unpinned = self.tmp_root / "p004-dest-unpinned"
+        rc_unp, env_unp, _ = self.run_cli_l3(
+            ["cloud", "install-template", "--api-base-url", mitm_url, "--template-id", tpl_id, "--dest", str(dest_unpinned), "--name", "P004 Unpinned"],
+            prof_inst,
+        )
+        assert_true(
+            rc_unp != 0
+            and env_unp.get("ok") is False
+            and env_unp.get("error", {}).get("code") == "AUTH_SCOPE_VIOLATION",
+            f"A8/K30 unpinned non-official registry MUST reject silent TOFU with AUTH_SCOPE_VIOLATION, got rc={rc_unp} env={env_unp}",
+        )
+
+        # Explicitly pin mitm_url's Ed25519 template registry pubkey before verifying intact/tampered/forged downloads
+        st_tpk, tpk_resp = http_json(f"{cloud_url}/v1/meta/template-public-key")
+        assert_true(st_tpk == 200 and bool(tpk_resp.get("public_key_b64")), f"P0-04 template pubkey fetch failed: {st_tpk} {tpk_resp}")
+        inst_prof_dir = self.home_dir / f".wpmmcc-dev-{prof_inst}"
+        inst_prof_dir.mkdir(parents=True, exist_ok=True)
+        (inst_prof_dir / "trusted-template-registries.json").write_text(
+            json.dumps({mitm_url.rstrip("/"): tpk_resp["public_key_b64"]}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        # 1) Intact signed download succeeds after explicit trust pin
         mitm_state["mode"] = "pass"
         dest_ok = self.tmp_root / "p004-dest-ok"
         rc_ok, env_ok, _ = self.run_cli_l3(

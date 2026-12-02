@@ -1,6 +1,12 @@
 # wpmmcc-dev 立项文档中心与双向追溯矩阵
 
-本目录为 **`wpmmcc-dev`** 项目的官方立项架构文档集（基线版本 `v1.0.0`）。所有文档在**命名规范、商业常量、开源许可边界、架构模块与上下游依赖关系**上保持 100% 单源一致。
+本目录为 **`wpmmcc-dev`** 项目的官方立项架构与工程治理文档集（基线版本 `v1.0.0`）。所有文档在**命名规范、商业常量、开源许可边界、架构模块与上下游依赖关系**上保持 100% 单源一致。
+
+> **工程治理入口（必读）**：
+> * 仓库级 AI Agent 与贡献者红线规范：[../AGENTS.md](../AGENTS.md)
+> * 数据、配置、检查点与协议兼容性规范：[./compatibility.md](./compatibility.md)
+> * 生产 PostgreSQL / R2 容灾演练手册：[./ops-dr-runbook.md](./ops-dr-runbook.md)
+> * 全仓第三方依赖零 OpenSSL / 零 GPL 清单：[./THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md)
 
 ---
 
@@ -93,16 +99,34 @@ flowchart LR
 
 ---
 
-## 三、按角色快速导读
+## 三、文件级工程追溯矩阵（`Code -> Doc -> Test`）
 
-* **架构师 / 核心研发**：按顺序精读 `DOC-00` → `DOC-02` → `DOC-03` → `DOC-05` → `DOC-08` → `DOC-10`。
-* **产品经理 / UI 设计师**：重点阅读 `DOC-00` → `DOC-01` → `DOC-04` → `DOC-06` → `DOC-07`。
-* **运营官 / 商业化负责人**：重点阅读 `DOC-01` → `DOC-04` → `DOC-08` → `DOC-09`。
-* **QA 测试 / SRE 发布运维**：重点阅读 `DOC-02` → `DOC-03` → `DOC-05` → `DOC-09` → `DOC-10`。
+任何协议、状态机、落盘格式或安全边界改动，请按以下文件级索引同步更新文档并执行对应回归测试（详见 [../AGENTS.md](../AGENTS.md) 与 [./compatibility.md](./compatibility.md)）：
+
+| 子系统 | 核心源码入口（Code） | 权威归属文档（Doc） | 对应验证与回归测试（Test） |
+|---|---|---|---|
+| **Protocol / Owner / CommandBus / Sandbox** | `crates/protocol/src/lib.rs`<br/>`crates/core-bus/src/{lib,owner,sandbox,daemon,profile}.rs` | [DOC-05](./05-unified-control-plane-cli-mcp-protocol.md)<br/>[compatibility.md](./compatibility.md)<br/>[AGENTS.md](../AGENTS.md) | `cargo test -p wpmmcc-protocol -p wpmmcc-core-bus`<br/>`scripts/verify-iss-01-23.py`<br/>`scripts/verify-fix-review-r01-17.py` |
+| **MCP Server / CLI / Agent 适配器** | `crates/app-mcp/src/main.rs`<br/>`crates/app-cli/src/main.rs`<br/>`crates/agent-adapters/src/lib.rs`<br/>`registry/agent-adapters.json` | [DOC-05](./05-unified-control-plane-cli-mcp-protocol.md)<br/>[DOC-06](./06-agent-integration-skills-and-plugins.md) | `cargo test -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-agent-adapters`<br/>`cargo run -p wpmmcc-app-mcp -- --self-check`<br/>`scripts/run-mcp-full-e2e.py` |
+| **Checkpoints / BLAKE3 CAS / 索引 / 模板 / Watcher** | `crates/pm-engine/src/{lib,checkpoint,index,template,official_templates,watcher,lock}.rs` *(含 `fs_atomic` 统一原子写层)* | [DOC-04](./04-template-standard-and-acl-ecosystem.md)<br/>[DOC-05](./05-unified-control-plane-cli-mcp-protocol.md)<br/>[compatibility.md](./compatibility.md) | `cargo test -p wpmmcc-pm-engine`<br/>`scripts/verify-beginner-workflow-e2e.py` |
+| **Secrets Vault / Worktree / 外部看板同步** | `crates/pm-engine/src/secrets.rs`<br/>`crates/pm-engine/src/worktree.rs`<br/>`crates/pm-engine/src/issue_sync.rs` | [DOC-05](./05-unified-control-plane-cli-mcp-protocol.md)<br/>[DOC-09](./09-delivery-packaging-and-external-triggers.md)<br/>[compatibility.md](./compatibility.md) | `cargo test -p wpmmcc-pm-engine`<br/>`scripts/run-external-api-mock-e2e.py` |
+| **P2P E2EE 协同与三向同步** | `crates/p2p-sync/src/{lib,sync_bundle,chunked,e2ee,identity,transport,stun_punch,assist}.rs` | [DOC-08](./08-p2p-collaboration-cloud-and-billing.md) | `cargo test -p wpmmcc-p2p-sync`<br/>`scripts/run-local-mock-e2e.py` |
+| **硬件体检 / 运行时托管 / 多引擎环境 / 预览反代** | `crates/hw-advisor/src/lib.rs`<br/>`crates/runtime-mgr/src/{lib,signed_registry}.rs`<br/>`crates/env-providers/src/{lib,process_mgr,app_hw}.rs`<br/>`crates/preview-proxy/src/lib.rs`<br/>`registry/mirrors.json` | [DOC-03](./03-hardware-advisor-and-multi-engine-env.md)<br/>[DOC-07](./07-ui-ux-and-domain-adaptive-interaction.md) | `cargo test -p wpmmcc-hw-advisor -p wpmmcc-runtime-mgr -p wpmmcc-env-providers -p wpmmcc-preview-proxy`<br/>`scripts/verify-all-profile-containers.py`<br/>`scripts/verify-6platform-runner.py` |
+| **离线交付打包与发版前安检** | `crates/delivery/src/lib.rs` | [DOC-09](./09-delivery-packaging-and-external-triggers.md) | `cargo test -p wpmmcc-delivery`<br/>`scripts/run-external-api-mock-e2e.py`<br/>`scripts/verify-beginner-workflow-e2e.py` |
+| **Cloud API / Relay Server / Web Portal** | `apps/cloud-api/src/{lib,auth,billing,payment_providers,collab,templates,template_scan,admin,pg_store,db,storage,security}.rs`<br/>`apps/cloud-api/migrations/*.sql`<br/>`apps/cloud-api/openapi.yaml`<br/>`apps/relay-server/src/{lib,limiter,metering,store,ticket}.rs`<br/>`apps/web-portal/src/{App.tsx,api.ts}` | [DOC-04](./04-template-standard-and-acl-ecosystem.md)<br/>[DOC-08](./08-p2p-collaboration-cloud-and-billing.md)<br/>[ops-dr-runbook.md](./ops-dr-runbook.md) | `cargo test -p wpmmcc-cloud-api -p wpmmcc-relay-server`<br/>`node --test apps/web-portal/tests/api.test.mjs`<br/>`pnpm --filter wpmmcc-web-portal build`<br/>`scripts/run-postgres-prod-e2e.py`<br/>`scripts/run-web-portal-browser-e2e.py` |
+| **Desktop GUI（Tauri 2 + React/TS）** | `apps/desktop/src-tauri/src/{lib,main,shell_log}.rs`<br/>`apps/desktop/src/{App.tsx,bindings.ts,i18n.tsx}`<br/>`apps/desktop/src/{components,controllers,services,utils}/` | [DOC-07](./07-ui-ux-and-domain-adaptive-interaction.md)<br/>[DOC-10](./10-qa-sre-dogfooding-and-roadmap.md)<br/>[DOC-11](./11-public-beta-readiness-and-iteration-plan.md) | `cargo test -p wpmmcc-desktop`<br/>`pnpm --filter wpmmcc-desktop test && pnpm --filter wpmmcc-desktop build`<br/>`scripts/run-native-window-e2e.py`<br/>`scripts/public-beta-go-nogo.py` |
 
 ---
 
-## 四、全局权威基准常量与术语注册表
+## 四、按角色快速导读
+
+* **架构师 / 核心研发**：按顺序精读 [AGENTS.md](../AGENTS.md) → [compatibility.md](./compatibility.md) → `DOC-00` → `DOC-02` → `DOC-03` → `DOC-05` → `DOC-08` → `DOC-10`。
+* **产品经理 / UI 设计师**：重点阅读 `DOC-00` → `DOC-01` → `DOC-04` → `DOC-06` → `DOC-07`。
+* **运营官 / 商业化负责人**：重点阅读 `DOC-01` → `DOC-04` → `DOC-08` → `DOC-09`。
+* **QA 测试 / SRE 发布运维**：重点阅读 `DOC-02` → `DOC-03` → `DOC-05` → `DOC-09` → `DOC-10` → `DOC-11` → [ops-dr-runbook.md](./ops-dr-runbook.md)。
+
+---
+
+## 五、全局权威基准常量与术语注册表
 
 所有代码模块与后续设计文档必须严格复用以下唯一命名，禁止私自变体：
 
@@ -110,7 +134,7 @@ flowchart LR
 |---|---|---|
 | **项目与仓库** | `wpmmcc-dev` · `/Users/macos/wpmmcc-dev` | 本项目唯一规范名称与立项仓库根目录 |
 | **CLI 二进制** | `wpmmcc-dev` | 支持 `--json`（非 TTY 自动净输出）与 `--profile <name>` 隔离参数 |
-| **MCP Server** | `wpmmcc-dev-mcp` | 稳定安装路径：`~/.wpmmcc-dev/bin/wpmmcc-dev-mcp`，支持 `stdio` 与 `Streamable HTTP` |
+| **MCP Server** | `wpmmcc-dev-mcp` | 稳定安装路径：`~/.wpmmcc-dev/bin/wpmmcc-dev-mcp`；**stdio-first**（`rmcp` `transport-io`，拒绝固定端口静态 Token HTTP MCP）；`MCP_CONTRACT_VERSION = "2.1"`，严格暴露 **11 个 L0–L2 工具、0 个 L3** |
 | **应用数据目录** | `~/.wpmmcc-dev/` | 带 `--profile <name>` 时隔离为 `~/.wpmmcc-dev-<profile>/` |
 | **项目核心文件** | `wpmmcc.json`, `workspace.toml`, `.template-lock.json`, `run.json`, `AGENTS.md`, `.agents/skills/` | `wpmmcc.json` 为项目元数据；`workspace.toml` 为多引擎环境配方；`run.json` 为测试目标声明 |
 | **6 大项目类型** | `web`, `script`, `ai-llm`, `app`, `hardware`, `monorepo` | 一期聚焦 `web` / `script` / `ai-llm` 与基础 `monorepo`，二期 `app`，三期 `hardware` |

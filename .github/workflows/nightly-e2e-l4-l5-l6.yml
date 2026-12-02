@@ -87,7 +87,7 @@ jobs:
         run: |
           cargo test -p wpmmcc-hw-advisor -p wpmmcc-env-providers -p wpmmcc-pm-engine -p wpmmcc-p2p-sync -p wpmmcc-relay-server -p wpmmcc-cloud-api -- --nocapture
 
-      - name: L6 — Isolated Profile CLI, MCP 10-Tool Guard & Desktop Smoke with User File Preservation
+      - name: L6 — Isolated Profile CLI, MCP 11-Tool Guard & Desktop Smoke with User File Preservation
         shell: bash
         run: |
           python - <<'PY'
@@ -105,7 +105,7 @@ jobs:
 
               r_mcp = subprocess.run([mcp, "--profile", "nightly-l6", "--self-check"], check=True, capture_output=True, encoding="utf-8")
               mcp_info = json.loads(r_mcp.stdout)
-              assert mcp_info["tool_count"] == 10 and mcp_info["l3_exposed"] is False, mcp_info
+              assert mcp_info["tool_count"] == 11 and mcp_info["l3_exposed"] is False and mcp_info.get("mcp_contract_version") == "2.1", mcp_info
 
               r_desk = subprocess.run([desktop, "--profile", "nightly-l6", "--smoke-test"], check=True, capture_output=True, encoding="utf-8")
               assert json.loads(r_desk.stdout)["ok"] is True

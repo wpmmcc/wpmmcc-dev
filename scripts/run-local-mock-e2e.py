@@ -243,6 +243,18 @@ class LocalMockHarness:
         self.assert_true(st == 200 and bool(pk_resp.get("public_key_b64")), "relay public key fetch failed")
         cloud_pub_b64 = pk_resp["public_key_b64"]
 
+        st_tpk, tpk_resp = http_json(f"{self.cloud_url}/v1/meta/template-public-key")
+        self.assert_true(st_tpk == 200 and bool(tpk_resp.get("public_key_b64")), "template public key fetch failed")
+        # A8/K30: Non-official template registries disable silent TOFU; explicitly pin test cloud-api pubkey for test profiles.
+        tpl_pub_b64 = str(tpk_resp["public_key_b64"])
+        for prof in ("mock-free", "mock-paid-collab", "mock-paid-creator"):
+            prof_dir = self.home_dir / f".wpmmcc-dev-{prof}"
+            prof_dir.mkdir(parents=True, exist_ok=True)
+            (prof_dir / "trusted-template-registries.json").write_text(
+                json.dumps({self.cloud_url.rstrip("/"): tpl_pub_b64}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
         self.relay_proc = subprocess.Popen(
             [
                 str(self.relay_bin),
@@ -292,6 +304,7 @@ class LocalMockHarness:
         env["HOME"] = str(self.home_dir)
         env["USERPROFILE"] = str(self.home_dir)
         env["WPMMCC_SECRET_BACKEND"] = "file"
+        env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
         env["WPMMCC_UI_BRIDGE_TOKEN"] = tok
         proc = subprocess.Popen(
             [str(self.desktop_bin), "--profile", profile, "--ui-bridge", "127.0.0.1:0"],
@@ -327,6 +340,7 @@ class LocalMockHarness:
         env["HOME"] = str(self.home_dir)
         env["USERPROFILE"] = str(self.home_dir)
         env["WPMMCC_SECRET_BACKEND"] = "file"
+        env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
 
         def _invoke(ui_ticket: str | None = None) -> tuple[int, dict[str, Any]]:
             cmd = [str(self.cli_bin), "--json", "--profile", profile]
@@ -1229,28 +1243,68 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
     h.assert_true(st == 200 and sp_resp.get("max_members") == 5, f"create shared project failed: {st} {sp_resp}")
     shr_id = sp_resp["shared_project_id"]
 
-    # Inviting free user fails (403); inviting paid collaborator succeeds (200)
-    st, _ = http_json(
-        f"{h.cloud_url}/v1/shared-projects/{shr_id}/members",
-        method="POST",
-        token=creator_tok,
-        json_body={"email_or_id": "free@mock.local"},
-    )
-    h.assert_true(st == 403, f"expected 403 inviting unpaid member, got {st}")
-
-    st, add_resp = http_json(
+    # K29: Direct POST /members MUST return 410 Gone; invitations are opaque (anti-enumeration) and require invitee consent
+    st_gone, gone_resp = http_json(
         f"{h.cloud_url}/v1/shared-projects/{shr_id}/members",
         method="POST",
         token=creator_tok,
         json_body={"email_or_id": "collab@mock.local"},
     )
-    h.assert_true(st == 200 and add_resp.get("member_user_id") == collab_uid, f"invite collab failed: {st} {add_resp}")
+    h.assert_true(
+        st_gone == 410 and gone_resp.get("code") == "DIRECT_ADD_DEPRECATED",
+        f"K29 expected 410 DIRECT_ADD_DEPRECATED for direct POST /members, got {st_gone} {gone_resp}",
+    )
+
+    # Inviting free user returns opaque 200 (anti-enumeration) while free user's inbox receives 0 invitations
+    st, free_inv_resp = http_json(
+        f"{h.cloud_url}/v1/shared-projects/{shr_id}/invitations",
+        method="POST",
+        token=creator_tok,
+        json_body={"email_or_id": "free@mock.local"},
+    )
+    h.assert_true(
+        st == 200 and free_inv_resp.get("ok") and free_inv_resp.get("accepted") is True,
+        f"expected opaque 200 inviting free user, got {st} {free_inv_resp}",
+    )
+    st_fi, free_inbox = http_json(f"{h.cloud_url}/v1/shared-projects/invitations", token=free_tok)
+    h.assert_true(
+        st_fi == 200 and len(free_inbox.get("invitations", [])) == 0,
+        f"unpaid user must receive 0 invitations, got {st_fi} {free_inbox}",
+    )
+
+    # Inviting paid collaborator delivers pending invitation to collaborator's inbox; collaborator explicitly accepts
+    st, inv_resp = http_json(
+        f"{h.cloud_url}/v1/shared-projects/{shr_id}/invitations",
+        method="POST",
+        token=creator_tok,
+        json_body={"email_or_id": "collab@mock.local"},
+    )
+    h.assert_true(
+        st == 200 and inv_resp.get("ok") and inv_resp.get("accepted") is True,
+        f"invite collab failed: {st} {inv_resp}",
+    )
+    st_ci, collab_inbox = http_json(f"{h.cloud_url}/v1/shared-projects/invitations", token=collab_tok)
+    h.assert_true(st_ci == 200, f"list collab invitations failed: {st_ci} {collab_inbox}")
+    pending_inv = next(
+        (i for i in collab_inbox.get("invitations", []) if i.get("shared_project_id") == shr_id and i.get("status") == "pending"),
+        None,
+    )
+    h.assert_true(pending_inv is not None, f"pending invitation for {shr_id} missing in collab inbox: {collab_inbox}")
+    st_acc, acc_resp = http_json(
+        f"{h.cloud_url}/v1/shared-projects/invitations/{pending_inv['invitation_id']}/accept",
+        method="POST",
+        token=collab_tok,
+    )
+    h.assert_true(
+        st_acc == 200 and acc_resp.get("member_user_id") == collab_uid,
+        f"accept collab invitation failed: {st_acc} {acc_resp}",
+    )
 
     st, mem_resp = http_json(
         f"{h.cloud_url}/v1/shared-projects/{shr_id}/members", token=collab_tok
     )
     h.assert_true(st == 200 and len(mem_resp.get("members", [])) == 2, f"expected 2 members: {mem_resp}")
-    h.pass_check("Shared project (100x5) rejected free invitee (403), added paid collaborator & listed 2 members")
+    h.pass_check("Shared project (100x5) enforced K29 (POST /members=410, opaque free invite=0 inbox, paid invite+accept -> 2 members)")
 
     # Prepare Creator sender & Collaborator receiver workspaces
     sender_dir = h.tmp_root / "sync-sender"
@@ -1413,9 +1467,14 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
     h.pass_check("Live E2EE Relay chunk sync pushed/pulled cleanly with LF norm, .env shield & pre-apply shadow checkpoint")
 
     # Flush any remaining pending relay metering to cloud-api and verify exact quota deductions.
-    # Note: Relay's background outbox flusher may already have flushed the push report before
-    # manual flush on slower CI runners; exact cloud-side deductions for both users are asserted below.
-    st, flush_resp = http_json(f"{h.relay_url}/v1/relay/flush", method="POST")
+    # Relay ops endpoints require X-Relay-Ops-Token (defaults to internal_hmac_secret when WPMMCC_RELAY_OPS_TOKEN unset).
+    st_unauth, _ = http_json(f"{h.relay_url}/v1/relay/flush", method="POST")
+    h.assert_true(st_unauth == 401, f"expected 401 on unauthenticated relay flush, got {st_unauth}")
+    st, flush_resp = http_json(
+        f"{h.relay_url}/v1/relay/flush",
+        method="POST",
+        headers={"X-Relay-Ops-Token": INTERNAL_HMAC_SECRET},
+    )
     h.assert_true(st == 200 and flush_resp.get("ok") is True, f"relay flush failed: {flush_resp}")
 
     for label, tok in [("creator", creator_tok), ("collab", collab_tok)]:

@@ -51,26 +51,30 @@ flowchart LR
 
 ### 模式 B：拉取到本地处理再同步回传（Pull → Local → Sync Back）
 * **典型场景**：高手把小白的项目拉回自己电脑，调用本地最强 Agent 工具与算力快速开发/修完 Bug，再把修改同步回给小白验收。
-* **技术传输链路**：
-  1. 增量传输采用 **`iroh-blobs`（BLAKE3 校验断点续传）+ `gitoxide (gix)` 差异包 + `zstd` 压缩**。
-  2. 强制经过 **`.syncignore` 与跨端规范化引擎**：自动过滤 `node_modules/`、`.venv/`、`target/`、数据库卷和大模型权重；同步过程自动统一 POSIX 路径与 LF 换行符（解决 Windows 与 macOS 成员协同时的换行符污染）。
-  3. 协作者本机自动按 `workspace.toml` 还原同款隔离环境，本地调通自测后点「回传变更」。
-  4. **绝不暴力覆盖小白本地工作区**：回传数据包到达小白电脑时，先自动触发 `gix` **影子时光机快照**，再在桌面端弹出可视化变更预览（「xxx 回传了 5 个文件改动与修复说明」），小白点击「应用并预览」后直接在本地测试，不满意一键瞬时回滚。同步默认排除 `.env` 文件（若确需同步测试密钥，须 Owner 显式勾选走单独 E2EE 临时信道）。
+* **技术传输链路与三向同步安全**：
+  1. 增量传输采用 **`iroh-blobs`（BLAKE3 校验断点续传）+ 统一三向同步规划器 + `zstd` 压缩**；`diff` 与 `apply` 共享同一规划器，接收端强校验 **`base_manifest_blake3` 因果血缘**（不同源或无基线全量包遇内容差异保留冲突副本而不静默覆盖，`I01`），并支持本地删除保护（`F-02`）、大小写重命名中转（`H01`）、文件↔目录互转（`H02`/`G02`）与全量兜底有限 **tombstone 日志**（`F-03`）。
+  2. 强制经过 **团队共享 `.syncignore` 与跨端规范化引擎**：自动过滤 `node_modules/`、`.venv/`、`target/`、数据库卷和大模型权重；新增忽略规则走 `untracked.json` 停跟元数据而绝不进入 `deleted.json`，且接收端受本地 `.syncignore` 保护（`G01`/`H03`）；同步过程自动统一 POSIX 路径与 LF 换行符。
+  3. 协作者本机自动按 `workspace.toml` 还原同款隔离环境，本地调通自测后点「回传变更」（桌面端支持显式切换增量/全量打包）。
+  4. **绝不暴力覆盖小白本地工作区**：回传数据包到达小白电脑时，先自动触发增量 **Delta 安全快照**（`scope: "delta"`，记录 `paths_to_delete_on_restore`），再在桌面端弹出可视化变更预览，小白点击「应用并预览」后直接在本地测试，不满意一键瞬时回滚；若本地同步基线或收件箱持久化失败，**严禁上报云端摘要**，必须返回结构化错误与 `safety_checkpoint_id`（`F-04`/`K21`）。同步默认排除 `.env` 文件（若确需同步测试密钥，须 Owner 显式勾选走单独 E2EE 临时信道）。
 
 ---
 
 ## 四、官方商业计量中转集群（`apps/relay-server`）
 
-由于原生 `iroh-relay` 只做基础无状态转发，我们基于 MIT/Apache-2.0 的 `iroh-relay` 源码封装独立服务 `app-relay`，落盘以下 3 项商业化计费与限速机制：
+由于原生 `iroh-relay` 只做基础无状态转发，我们基于 MIT/Apache-2.0 的 `iroh-relay` 源码封装独立服务 `app-relay`，落盘以下商业化计费、限速与容错机制：
 
-1. **短时效签名票据准入（防白嫖代理）**：
-   * 客户端仅在直连失败需要走中转时，向 `cloud-api` 申请有效期 **10 分钟** 的 `RelayTicket`（含 `user_id`、`shared_project_id`、`node_id`、`max_bps = 10_000_000`、`remaining_bytes` 与服务端 Ed25519 签名）。
-   * `app-relay` 离线验签通过后才建立转发流，彻底防止外部扫描器或非共享成员蹭流量。
+1. **短时效签名票据与按大小预留（防白嫖与防超额）**：
+   * 客户端仅在直连失败需要走中转时，按实际传输体量向 `cloud-api` 申请有效期 **10 分钟** 的 `RelayTicket`（含 `user_id`、`shared_project_id`、`node_id`、`max_bps = 10_000_000`、`remaining_bytes` 与服务端 Ed25519 签名），服务端强制单次预留硬上限（`F-05`）；若因并发预留触发 `402`，客户端自动释放旧预留并续票。
+   * `app-relay` 离线验签通过后才建立转发流，彻底防止外部扫描器或非共享成员蹭流量；运维端点 `/v1/relay/flush` 与 `/v1/relay/stats` 强制内部鉴权。
 2. **单流/单户 10 Mbps 令牌桶限速**：
    * 在中转数据包转发循环内挂载令牌桶整形器（Token Bucket），将单用户中转通道峰值带宽严格控制在 **10 Mbps（1.25 MB/s）**。
-3. **30 秒批量字节计量与精准扣账**：
-   * `app-relay` 在内存中实时累计每个 `user_id` 的实际转发字节数，每 30 秒及会话结束时通过幂等事件 ID 上报至 `cloud-api`（Redis 原子扣减 + PostgreSQL 账本异步对账）。
-   * 每个付费会员默认赠送 **1 TB** 中转额度（随会员年周期重置），耗尽时在桌面端清晰提醒，引导购买 **$3 / 1 TB** 流量包（购买的流量包可保留跨期有效）；额度为 0 时仅关闭中转隧道，**P2P 直连协同依然永久免费畅通**。
+3. **持久化围栏账本、30 秒批量计量与串行年费周期 1 TB 额度（`N-02` / `K01`）**：
+   * **持久化账本与重启对账（`N-02`）**：`app-relay` 持久化稳定 `ledger_id`，每次启动递增单调 `fencing_epoch` 并加 `flock` 独占锁，重启启动期优先完成 `relay_usage_outbox` 对账后再对外放流；正常运行时每 30 秒及会话结束时通过幂等事件 ID 上报至 `cloud-api`。
+   * **串行年费周期窗口 `[start_i, end_i)` 1 TB 赠送额度（`K01`）**：每个付费会员的赠送 **1 TB** 中转额度严格按串行年费授予周期窗口 `[start_i, end_i)` 独立计算与重置——
+     * 赠送额度**不跨年累积**，周期到期后自动失效；
+     * 用户提前续费时，新周期顺延衔接 `[end_i, end_{i+1})`，完整保护当前周期剩余赠送额度；
+     * 若后续退订/退款某笔续费订单，仅精准撤销对应周期窗口，不误伤当期仍有效的赠送额度；
+     * 另行购买的 **$3 / 1 TB** 增值流量包（`quota_topup_batches`）独立于年费赠送窗口并保持跨期有效；额度耗尽时仅关闭中转隧道，**P2P 直连协同依然永久免费畅通**。
 
 ---
 
@@ -78,9 +82,21 @@ flowchart LR
 
 云端服务端保持极轻、无代码留存设计，显著降低运维与合规压力：
 
-* **技术栈**：`Rust Axum` + `PostgreSQL` + `Redis` + 对象存储 CDN（海外 Cloudflare R2 + 国内低成本对象存储）。
-* **核心职责**：
-  1. **官网统一登录与 DeepLink 桌面授权**：免费用户本地免登录；点击使用付费模板或开启 P2P 共享时唤起浏览器官网登录（邮箱 / 微信 / GitHub / Google OAuth），支付对接海外 **Stripe / Paddle** 与国内 **支付宝 / 微信支付**，回调 DeepLink 将签名令牌安全存入客户端 OS `keyring`。
-  2. **配额仲裁器**：硬性执行会员期限检查、`published_templates ≤ 100`、`shared_projects ≤ 100`、`project_members ≤ 5`、设备并发限额（限制单账号同时活跃 **3–5 台**设备防拼号共享）及中转流量校验。
-  3. **极轻 P2P 信令目录（Rendezvous）**：仅帮同一共享项目内已认证的最多 5 名在线成员交换当前 `NodeId` 地址向量，**永不持久化用户业务源码**。
-  4. **双轨资产与中转节点调度**：提供 `mirrors.json`、`agent-adapters.json` 与桌面端更新清单分发；依据区域网络策略优先调度低成本高性价比亚太/欧美中转边缘节点，结合 IPv6 高直连率严格守住单位经济模型健康度。
+* **技术栈**：`Rust Axum` + `PostgreSQL 16`（兼容开发/测试 SQLite 双存储）+ 对象存储 CDN（海外 Cloudflare R2 + 国内低成本对象存储）。
+* **核心职责与安全契约**：
+  1. **桌面回环 HTTP + PKCE + 60s 一次性换取码登录与安全登出（`B5` / `K30` / `K28`）**：
+     * 免费用户本地免登录；点击使用付费模板或开启 P2P 共享时，桌面端启动 **`127.0.0.1` 随机端口单次 HTTP 回调监听 + PKCE（`S256`）**，浏览器官网登录后仅向桌面回传 **60 秒有效的一次性换取码**（并保留**换取码手动粘贴兜底**），桌面端向 `cloud-api` 核销换取**独立桌面设备会话**（与网页端会话互相隔离）。
+     * 收紧旧版 `wpmmcc://` 回调，禁止无确认自动登录与 URL 明文 Token；桌面端写入会话前必须经 `ConfirmL3Modal` 明确展示目标 `api_url` 并先验证 `GET /v1/me` 成功再落盘。
+     * **安全登出（`POST /v1/auth/logout` · SQLite + PG 双实现）**：仅吊销当前桌面设备会话而不踢出网页端；`cloud.logout` 先吊销服务端会话再调用 `delete_account_secret` 真实删除本地钥匙串/凭证并**严格传播本地清理错误**（绝不用 `let _ =` 吞错，`K28`）；离线登出时先清本地凭证并返回结构化告警。`optional_cloud_token` 严格校验 `cloud-session.json` 存在且 `api_base_url` 匹配；`web-portal` 将 Token 绑定至签发 `apiBase`，修改 `apiBase` 须显式确认并先清空旧 Token。
+     * **官方 API 白名单与内置模板仓 Ed25519 根公钥（`B5`）**：默认仅放行官方 HTTPS API（`api.wpmmcc.dev`），使用自定义 HTTPS API 须在设置中显式开启开关并通过确认弹窗；客户端内置官方模板仓 Ed25519 根公钥，对非官方仓**禁用静默 TOFU**（信任缓存 `trusted-template-registries.json` 损坏时返回 `ErrorCode::CorruptTrustStore` 阻断安装）。
+  2. **共享项目严格邀请同意制与防枚举（`K29`）**：
+     * **废除直加成员**：旧端点 `POST /v1/shared-projects/{id}/members` 返回 **`410 Gone`**，任何协作者必须经本人显式同意邀请方可加入共享项目。
+     * **完整邀请收件箱闭环**：提供 `POST /v1/shared-projects/{id}/invitations`（发起邀请）、`GET /v1/shared-projects/invitations`（Web Portal 与桌面端“我的邀请”收件箱）、`POST /v1/shared-projects/invitations/accept`（接受）及 **`POST /v1/shared-projects/invitations/{id}/decline`**（显式拒绝）。
+     * **严格防枚举与频控**：对未注册、未付费或已禁用账号发起邀请时统一返回相同的**脱敏受理提示**，绝不泄露目标邮箱注册状态或会员身份；叠加每用户每小时邀请频控及单项目/单用户待处理邀请数量上限。
+  3. **配额仲裁器与模板授权安全（`K02` / `K03`）**：
+     * 硬性执行会员期限检查、`published_templates ≤ 100`、`shared_projects ≤ 100`、`project_members ≤ 5`、设备并发限额（单账号同时活跃 **3–5 台**设备防拼号共享）及中转流量校验；支付对接海外 **Stripe** 与国内 **支付宝 RSA2 / 微信支付 v3**。
+     * **模板邀请码幂等兑换（`K02`）**：同事务内先检调用方是否已持有该模板有效授权，重复兑换幂等返回 `200`（`already_granted: true`）而不重复扣减邀请码次数。
+     * **模板授权 Webhook 独立密钥与防重放（`K03`）**：`POST /v1/templates/{id}/grants/webhook` 强制使用独立环境变量 **`WPMMCC_GRANT_WEBHOOK_HMAC_SECRET`**（与计费/内部 HMAC 密钥物理隔离），签名规范严格绑定 **`(template_id, timestamp, nonce, body)`**，校验时间戳窗口并在 SQLite + PostgreSQL 持久 replay 表拦截重放与跨模板签名复用。
+  4. **极轻 P2P 信令目录（Rendezvous）与双轨资产调度**：
+     * 仅帮同一共享项目内已认证的最多 5 名在线成员交换当前 `NodeId` 地址向量，**永不持久化用户业务源码**。
+     * 提供 Ed25519 签名的 `mirrors.json`、`agent-adapters.json` 与桌面端更新清单分发；依据区域网络策略优先调度低成本高性价比亚太/欧美中转边缘节点，结合 IPv6 高直连率严格守住单位经济模型健康度。

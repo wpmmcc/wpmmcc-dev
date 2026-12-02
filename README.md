@@ -10,7 +10,7 @@
 
 1. **本机硬件系统协助 + 多引擎环境编排**：自动体检 CPU/内存/GPU 显存/WSL2/串口驱动/代理冲突，按项目目标动态组合 **Podman / Mise / uv / Pixi / Caddy / mkcert / Ollama**（以及二三期的 App / 智能硬件工具链），零污染私有托管在 `~/.wpmmcc-dev/runtimes/`。
 2. **零内置 LLM 的人机规范共创（软引导 + 硬红线）**：小白填极简启动卡，外部专业 Agent 通过官方 `wpmmcc-dev` CLI 与 `wpmmcc-dev-mcp` 反向发起白话澄清并起草规格书与验收单；流程采用**软规范引导（不卡死编码与提测）**，安全守死 **L3 人类独占红线**（项目作用域监禁、路径穿越拦截、`.env` 隔离脱敏、人类独占离线交付导出）。
-3. **跨平台图形界面 + 完整 CLI/MCP 同源控制面**：基于 **Rust 统一内核 + Tauri 2 + React/TS** 构建，所有业务能力收口在 `CommandBus`，编译期通过 `tauri-specta`、`clap` 与官方 Rust MCP SDK `rmcp`（`stdio` + `Streamable HTTP`）同源暴露。
+3. **跨平台图形界面 + 完整 CLI/MCP 同源控制面**：基于 **Rust 统一内核 + Tauri 2 + React/TS** 构建，所有业务能力收口在 `CommandBus`，编译期通过 `tauri-specta`、`clap` 与官方 Rust MCP SDK `rmcp`（**stdio-first**，`MCP_CONTRACT_VERSION = "2.1"`，严格注册 **11 个 L0–L2 工具、0 个 L3**，单项目 `cwd` 囚笼，拒绝固定端口静态 Token HTTP MCP）同源暴露。
 4. **可闭源商用的分层生态**：核心客户端、项目管理引擎、模板引擎、P2P 协同与云端控制面严格采用 **MIT / Apache-2.0 / BSD-3** 宽松依赖（彻底零 GPL/AGPL 源码传染）；协作平台（GitHub、Gitee、Forgejo、Plane）仅在用户显式 L3 授权下通过外部 HTTP API 同步看板/Issue（`board.sync.external`），而生产部署仅导出纯离线交付包与 `DEPLOY.md` 供用户手动导入自有运维面板（如 1Panel、宝塔、Coolify、Dokploy），绝不直连生产服务器或远程触发面板部署。
 
 ---
@@ -22,7 +22,7 @@ flowchart TB
     subgraph Client["wpmmcc-dev 桌面端与同源控制面 (Tauri 2 + Rust · 可闭源商用)"]
         UI["5 视图极简 GUI (React + TS + tauri-specta)"]
         CLI["wpmmcc-dev CLI (--json / --profile)"]
-        MCP["wpmmcc-dev-mcp (rmcp: stdio + Streamable HTTP)"]
+        MCP["wpmmcc-dev-mcp (rmcp: stdio-first · 11 L0-L2 / 0 L3)"]
         Bus["Rust 统一内核 (CommandBus + L0~L3 安全红线)"]
         HW["本机硬件/系统协助 (hw-advisor)"]
         Env["多引擎环境组合编排 (Podman / Mise / uv / Pixi / Caddy / Ollama)"]
@@ -78,15 +78,17 @@ flowchart TB
 
 | 文档编号 | 文档标题与链接 | 核心内容摘要 |
 |---|---|---|
-| **索引总表** | [docs/README.md](./docs/README.md) | 角色阅读导图、文档双向依赖拓扑、代码模块追溯矩阵与全局常量词典 |
+| **治理总览** | [AGENTS.md](./AGENTS.md) / [docs/compatibility.md](./docs/compatibility.md) | 仓库级 AI Agent 与贡献者红线、原子写与错误处理铁律、SQLite/JSON 兼容性与迁移规范 |
+| **索引总表** | [docs/README.md](./docs/README.md) | 角色阅读导图、文档双向依赖拓扑、文件级 `Code -> Doc -> Test` 追溯矩阵与全局常量词典 |
 | **DOC-00** | [00-project-charter-and-positioning.md](./docs/00-project-charter-and-positioning.md) | 立项背景、双边中立平台定位、核心边界铁律与 12 项锁定决策 |
 | **DOC-01** | [01-business-architecture-and-commercialization.md](./docs/01-business-architecture-and-commercialization.md) | 市场竞品对标、6 大业务域、零内置 LLM 共创、软硬治理、商业化与单位经济核算 |
 | **DOC-02** | [02-technical-architecture-and-oss-compliance.md](./docs/02-technical-architecture-and-oss-compliance.md) | 五层技术架构、商业开源合规防火墙、六平台开源选型矩阵、Monorepo 与物理隔离 |
 | **DOC-03** | [03-hardware-advisor-and-multi-engine-env.md](./docs/03-hardware-advisor-and-multi-engine-env.md) | 本机硬件/系统协助、`EnvironmentProvider` 多引擎组合、`workspace.toml` 与镜像加速 |
 | **DOC-04** | [04-template-standard-and-acl-ecosystem.md](./docs/04-template-standard-and-acl-ecosystem.md) | `.tplpkg` 标准、6 类模板差异规范、活模板升级、万级付费用户 ACL 与 CDN 授权 |
-| **DOC-05** | [05-unified-control-plane-cli-mcp-protocol.md](./docs/05-unified-control-plane-cli-mcp-protocol.md) | `CommandBus` 单总线、十大控制面能力、`wpmmcc-dev` CLI 与 `rmcp` MCP 协议 Schema |
+| **DOC-05** | [05-unified-control-plane-cli-mcp-protocol.md](./docs/05-unified-control-plane-cli-mcp-protocol.md) | `CommandBus` 单总线、11 个 stdio-first L0–L2 MCP 工具、有界等待/幂等对账、`B3` 执行信任门禁与安全边界声明 |
 | **DOC-06** | [06-agent-integration-skills-and-plugins.md](./docs/06-agent-integration-skills-and-plugins.md) | 外部 Agent 三层渐进对接（`AGENTS.md` / `SKILL.md` / MCP）、10+ 工具热更矩阵与防呆 |
 | **DOC-07** | [07-ui-ux-and-domain-adaptive-interaction.md](./docs/07-ui-ux-and-domain-adaptive-interaction.md) | 5 视图桌面信息架构、6 类项目动态 UI 适配、Axum 反代预览抓错与防呆体验 |
-| **DOC-08** | [08-p2p-collaboration-cloud-and-billing.md](./docs/08-p2p-collaboration-cloud-and-billing.md) | 双维项目管理、`iroh` P2P 远程协助与拉取同步、10Mbps/1TB 计量中转与云端控制面 |
-| **DOC-09** | [09-delivery-packaging-and-external-triggers.md](./docs/09-delivery-packaging-and-external-triggers.md) | 多类型标准离线交付产物、发版前安全扫描、多环境密钥表单与多平台部署指引规范 |
+| **DOC-08** | [08-p2p-collaboration-cloud-and-billing.md](./docs/08-p2p-collaboration-cloud-and-billing.md) | 双维项目管理、`iroh` P2P 三向同步、10Mbps/年费周期 1TB 计量中转、回环 PKCE 授权与邀请制协作 |
+| **DOC-09** | [09-delivery-packaging-and-external-triggers.md](./docs/09-delivery-packaging-and-external-triggers.md) | 多类型标准离线交付产物、分块二进制/UTF-16 密钥安检、Fail-Closed 钥匙串与多平台部署指引 |
 | **DOC-10** | [10-qa-sre-dogfooding-and-roadmap.md](./docs/10-qa-sre-dogfooding-and-roadmap.md) | 六层 QA 测试防线、六平台 CI 签名与双轨更新、自举压测（Dogfooding）与分期路线 |
+| **DOC-11** | [11-public-beta-readiness-and-iteration-plan.md](./docs/11-public-beta-readiness-and-iteration-plan.md) | 公测可用性、10 项静态工程门禁与商业化上线路线 |

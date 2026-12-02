@@ -1261,6 +1261,49 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
 
             self._send_json(404, {"error": f"Unhandled POST {path}"})
 
+        def do_PATCH(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            raw_body = self._read_body()
+            body_text = raw_body.decode("utf-8", errors="replace")
+
+            # 6a-patch. Mock GitHub Issues PATCH (K13 bidirectional update / close)
+            if path.startswith("/repos/acme/wp-app/issues/"):
+                auth = self.headers.get("Authorization", "")
+                if auth != f"Bearer {GITHUB_TOKEN}":
+                    self._send_json(401, {"message": "Bad credentials"})
+                    return
+                payload = json.loads(body_text) if body_text.strip() else {}
+                issue_num = path.rsplit("/", 1)[-1]
+                self._send_json(
+                    200,
+                    {
+                        "number": int(issue_num) if issue_num.isdigit() else issue_num,
+                        "title": payload.get("title", ""),
+                        "state": payload.get("state", "open"),
+                    },
+                )
+                return
+
+            # 6b-patch. Mock Plane Issues PATCH (K13 bidirectional update / close)
+            if path.startswith("/api/v1/workspaces/acme/issues/"):
+                if self.headers.get("X-API-Key", "") != PLANE_API_KEY:
+                    self._send_json(401, {"detail": "Invalid X-API-Key"})
+                    return
+                payload = json.loads(body_text) if body_text.strip() else {}
+                issue_id = path.rstrip("/").rsplit("/", 1)[-1]
+                self._send_json(
+                    200,
+                    {
+                        "id": issue_id,
+                        "name": payload.get("name", ""),
+                        "state": payload.get("state", "open"),
+                    },
+                )
+                return
+
+            self._send_json(404, {"error": f"Unhandled PATCH {path}"})
+
     return MockExternalHandler
 
 
@@ -1311,6 +1354,7 @@ class ExternalMockE2EHarness:
         env["NO_PROXY"] = "127.0.0.1,localhost"
         env["HOME"] = str(self.home_dir)
         env["WPMMCC_SECRET_BACKEND"] = "file"
+        env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
         return env
 
     @staticmethod
@@ -2586,6 +2630,19 @@ class ExternalMockE2EHarness:
             f"Forged static --ui-nonce must fail with AUTH_HUMAN_APPROVAL_REQUIRED: {forged_env}",
         )
         self.pass_check("ISS-01: Forged static `--ui-nonce ext-mock-e2e-approved` rejected with AUTH_HUMAN_APPROVAL_REQUIRED")
+
+        # A8/K30: Explicitly pin non-official local cloud-api Ed25519 template registry pubkey (silent TOFU disabled)
+        st_tpk, tpk_resp = http_json(f"{self.cloud_url}/v1/meta/template-public-key")
+        self.assert_true(
+            st_tpk == 200 and bool(tpk_resp.get("public_key_b64")),
+            f"GET /v1/meta/template-public-key failed: {st_tpk} {tpk_resp}",
+        )
+        prof_dir = self.home_dir / f".wpmmcc-dev-{self.profile_name}"
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        (prof_dir / "trusted-template-registries.json").write_text(
+            json.dumps({self.cloud_url.rstrip("/"): tpk_resp["public_key_b64"]}, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
         # Positive: real PTY interactive L3 `wpmmcc-dev cloud install-template` downloads presigned S3 URL & imports cleanly
         _, inst_env = self.run_cli_interactive_l3(

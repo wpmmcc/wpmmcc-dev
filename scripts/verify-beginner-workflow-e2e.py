@@ -3386,13 +3386,34 @@ class BeginnerWorkflowE2ERunner:
         assert_true(st_sp == 200 and sp.get("key_epoch") == 1, f"S1 create shared project failed: {st_sp} {sp}")
         sp_id = str(sp["shared_project_id"])
 
-        st_add, _ = http_json(
+        # K29: Direct POST /members MUST return 410 Gone; use invitation + invitee acceptance flow
+        st_gone, _ = http_json(
             f"{cloud_url}/v1/shared-projects/{sp_id}/members",
             method="POST",
             token=owner_tok,
             json_body={"email_or_id": "s1-collab@beginner.test"},
         )
-        assert_true(st_add == 200, f"S1 add member B failed: {st_add}")
+        assert_true(st_gone == 410, f"S1 K29 expected 410 Gone for direct POST /members, got {st_gone}")
+        st_inv, inv_r = http_json(
+            f"{cloud_url}/v1/shared-projects/{sp_id}/invitations",
+            method="POST",
+            token=owner_tok,
+            json_body={"email_or_id": "s1-collab@beginner.test"},
+        )
+        assert_true(st_inv == 200 and inv_r.get("ok"), f"S1 invite member B failed: {st_inv} {inv_r}")
+        st_in, inbox = http_json(f"{cloud_url}/v1/shared-projects/invitations", token=collab_tok)
+        assert_true(st_in == 200, f"S1 list collab invitations failed: {st_in} {inbox}")
+        inv_s1 = next(
+            (i for i in inbox.get("invitations", []) if i.get("shared_project_id") == sp_id and i.get("status") == "pending"),
+            None,
+        )
+        assert_true(inv_s1 is not None, f"S1 pending invitation missing for {sp_id}: {inbox}")
+        st_add, add_r = http_json(
+            f"{cloud_url}/v1/shared-projects/invitations/{inv_s1['invitation_id']}/accept",
+            method="POST",
+            token=collab_tok,
+        )
+        assert_true(st_add == 200 and add_r.get("ok"), f"S1 accept member B invitation failed: {st_add} {add_r}")
 
         owner_pub = "OWNER_ED25519_PUBKEY_S1_E2E=="
         collab_pub = "COLLAB_ED25519_PUBKEY_S1_E2E=="

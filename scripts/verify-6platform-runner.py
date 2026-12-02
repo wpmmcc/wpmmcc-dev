@@ -14,7 +14,7 @@ True Cross-OS 6-Platform Live Verification Runner for `wpmmcc-dev`.
 Verifies live on every OS against real compiled binaries:
   PLAT-01 (R-01): CLI L3 rejection -> Desktop UI Bridge approval -> single-use `--ui-ticket` + replay rejection
   PLAT-02 (ISS-22): Native shell task execution inside spaced path `"Program Files Test"` (`.cmd` on Windows, `.sh` on POSIX)
-  PLAT-03 (ISS-23): Project-scoped Agent MCP JSON (`.mcp.json`) & TOML (`.codex/config.toml`) install + scan + live stdio JSON-RPC `tools/list` (10 L0-L2, 0 L3) & `tools/call`
+  PLAT-03 (ISS-23): Project-scoped Agent MCP JSON (`.mcp.json`) & TOML (`.codex/config.toml`) install + scan + live stdio JSON-RPC `tools/list` (11 L0-L2, contract v2.1, 0 L3) & `tools/call`
   PLAT-04 (R-06 & R-07): Local HTTP runtime archive (`.zip` on Windows, `.tar.gz` on POSIX) mid-stream drop -> `.part` preserved -> HTTP 206 resume -> verified `installed-receipt.json` & tamper healing
   PLAT-05 (ISS-21): Multi-project (2 projects) + Git Worktree concurrent live HTTP allocation on 3 distinct dynamic ports
   PLAT-06 (R-02 & R-03 & R-08): Local P2P pack/apply `SYNC_BASELINE_MISMATCH` + live DirectSync TCP listener (`0.0.0.0` bind, non-loopback LAN IP if present, `ERR AUTH_FAILED` on tampered PUSH before ACK, direct push)
@@ -72,6 +72,7 @@ EXPECTED_MCP_TOOLS = {
     "sync_project_assets",
     "vcs_checkpoint",
     "prepare_release_artifacts",
+    "manage_operation",
 }
 
 FORBIDDEN_L3_KEYWORDS = (
@@ -163,6 +164,7 @@ def clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
         env.pop(k, None)
     env["NO_PROXY"] = "127.0.0.1,localhost"
     env["WPMMCC_SECRET_BACKEND"] = "file"
+    env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
     if extra:
         env.update(extra)
     return env
@@ -683,8 +685,8 @@ class SixPlatformRunner:
             tools = mcp.list_tools()
             tool_names = {str(t.get("name", "")) for t in tools}
             assert_true(
-                len(tools) == 10 and tool_names == EXPECTED_MCP_TOOLS,
-                f"PLAT-03 expected exact 10 L0-L2 MCP tools, got {len(tools)}: {sorted(tool_names)}",
+                len(tools) == 11 and tool_names == EXPECTED_MCP_TOOLS,
+                f"PLAT-03 expected exact 11 L0-L2 MCP tools, got {len(tools)}: {sorted(tool_names)}",
             )
             for name in tool_names:
                 lower = name.lower()
@@ -696,7 +698,7 @@ class SixPlatformRunner:
         finally:
             mcp.stop()
 
-        self.mark_pass("PLAT-03", "Project-scoped JSON (.mcp.json) & TOML (.codex/config.toml) MCP install/scan + live stdio JSON-RPC (10 L0-L2 tools, 0 L3) verified")
+        self.mark_pass("PLAT-03", "Project-scoped JSON (.mcp.json) & TOML (.codex/config.toml) MCP install/scan + live stdio JSON-RPC (11 L0-L2 tools, contract v2.1, 0 L3) verified")
 
     # ------------------------------------------------------------------
     # PLAT-04 (R-06 & R-07): Local HTTP archive drop -> .part preserved -> HTTP 206 resume -> installed-receipt.json
@@ -1030,13 +1032,37 @@ class SixPlatformRunner:
             )
             assert_true(st_sp == 200 and sp.get("shared_project_id"), f"create shared project failed: {sp}")
             shr_id = sp["shared_project_id"]
-            st_m, _ = http_json(
+            # K29: Direct POST /members MUST return 410 Gone; use invitation + invitee acceptance flow
+            st_gone, _ = http_json(
                 f"{cloud_url}/v1/shared-projects/{shr_id}/members",
                 method="POST",
                 token=tok_a,
                 json_body={"email_or_id": "plat06-b@example.com"},
             )
-            assert_true(st_m == 200, f"add member B failed: {st_m}")
+            assert_true(st_gone == 410, f"K29 expected 410 Gone for direct POST /members, got {st_gone}")
+            st_inv, inv_r = http_json(
+                f"{cloud_url}/v1/shared-projects/{shr_id}/invitations",
+                method="POST",
+                token=tok_a,
+                json_body={"email_or_id": "plat06-b@example.com"},
+            )
+            assert_true(st_inv == 200 and inv_r.get("ok"), f"create invitation for B failed: {st_inv} {inv_r}")
+            st_my, my_invs = http_json(
+                f"{cloud_url}/v1/shared-projects/invitations",
+                token=tok_b,
+            )
+            assert_true(st_my == 200, f"list B invitations failed: {st_my} {my_invs}")
+            inv_item = next(
+                (i for i in my_invs.get("invitations", []) if i.get("shared_project_id") == shr_id and i.get("status") == "pending"),
+                None,
+            )
+            assert_true(inv_item is not None, f"pending invitation for {shr_id} missing in B inbox: {my_invs}")
+            st_acc, acc_r = http_json(
+                f"{cloud_url}/v1/shared-projects/invitations/{inv_item['invitation_id']}/accept",
+                method="POST",
+                token=tok_b,
+            )
+            assert_true(st_acc == 200 and acc_r.get("ok"), f"accept invitation by B failed: {st_acc} {acc_r}")
 
             for prof, email, tok in (
                 (self.profile, "plat06-a@example.com", tok_a),
@@ -1192,6 +1218,14 @@ class SixPlatformRunner:
         assert_true(
             p_mcp.returncode == 0,
             f"PLAT-07 wpmmcc-dev-mcp --self-check failed (rc={p_mcp.returncode}):\n{p_mcp.stdout}\n{p_mcp.stderr}",
+        )
+        sc_data = json.loads(p_mcp.stdout.strip())
+        assert_true(
+            sc_data.get("ok") is True
+            and sc_data.get("tool_count") == 11
+            and sc_data.get("mcp_contract_version") == "2.1"
+            and sc_data.get("l3_exposed") is False,
+            f"PLAT-07 unexpected wpmmcc-dev-mcp --self-check payload: {sc_data}",
         )
 
         assert_true(

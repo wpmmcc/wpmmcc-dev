@@ -53,6 +53,7 @@ PG_DB = "wpmmcc_cloud"
 DRILL_DB = "wpmmcc_restore_drill"
 
 BILLING_HMAC_SECRET = "pg-e2e-billing-hmac-secret"
+GRANT_WEBHOOK_HMAC_SECRET = "pg-e2e-grant-webhook-hmac-secret"
 INTERNAL_HMAC_SECRET = "pg-e2e-internal-hmac-secret"
 CDN_HMAC_SECRET = "pg-e2e-cdn-hmac-secret"
 ADMIN_SECRET = "pg-e2e-admin-secret"
@@ -462,37 +463,70 @@ def run_phase2_governance_and_security(cloud_url: str) -> int:
     st_pre, _ = http_json(f"{cloud_url}/v1/templates/{wh_tpl_id}/acquire", method="POST", token=buyer_tok)
     assert_true(st_pre == 403, f"Expected 403 before webhook grant, got {st_pre}")
 
-    # Bad signature -> 401
+    # K03: Grant webhook requires dedicated WPMMCC_GRANT_WEBHOOK_HMAC_SECRET & canonical "{template_id}\n{timestamp}\n{nonce}\n" + body
     grant_payload = json.dumps({"grantee_email_or_id": buyer_email}).encode("utf-8")
+
+    def grant_webhook_headers(template_id: str, secret: str, nonce: str, ts: int | None = None) -> dict[str, str]:
+        ts_val = int(time.time()) if ts is None else ts
+        canonical = f"{template_id}\n{ts_val}\n{nonce}\n".encode("utf-8") + grant_payload
+        return {
+            "Content-Type": "application/json",
+            "X-Wpmmcc-Timestamp": str(ts_val),
+            "X-Wpmmcc-Nonce": nonce,
+            "X-Wpmmcc-Signature": sign_hmac_b64(secret, canonical),
+        }
+
+    # Bad signature & reusing BILLING_HMAC_SECRET -> 401
     st_bad_sig, _ = http_json(
         f"{cloud_url}/v1/templates/{wh_tpl_id}/grants/webhook",
         method="POST",
         raw_body=grant_payload,
-        headers={"Content-Type": "application/json", "X-Grant-Signature": "invalid-b64-signature"},
+        headers={
+            "Content-Type": "application/json",
+            "X-Wpmmcc-Timestamp": str(int(time.time())),
+            "X-Wpmmcc-Nonce": f"nonce_bad_{secrets.token_hex(6)}",
+            "X-Wpmmcc-Signature": "invalid-b64-signature",
+        },
     )
-    assert_true(st_bad_sig == 401, f"Expected 401 for bad X-Grant-Signature, got {st_bad_sig}")
+    assert_true(st_bad_sig == 401, f"Expected 401 for bad X-Wpmmcc-Signature, got {st_bad_sig}")
+
+    st_bill_sec, _ = http_json(
+        f"{cloud_url}/v1/templates/{wh_tpl_id}/grants/webhook",
+        method="POST",
+        raw_body=grant_payload,
+        headers=grant_webhook_headers(wh_tpl_id, BILLING_HMAC_SECRET, f"nonce_bill_{secrets.token_hex(6)}"),
+    )
+    assert_true(st_bill_sec == 401, f"K03 expected 401 when signing grant webhook with BILLING_HMAC_SECRET, got {st_bill_sec}")
 
     # Valid signature on nonexistent template -> 404 (not 500 FK error)
-    good_sig = sign_hmac_b64(BILLING_HMAC_SECRET, grant_payload)
     st_missing_tpl, _ = http_json(
         f"{cloud_url}/v1/templates/tpl_does_not_exist/grants/webhook",
         method="POST",
         raw_body=grant_payload,
-        headers={"Content-Type": "application/json", "X-Grant-Signature": good_sig},
+        headers=grant_webhook_headers("tpl_does_not_exist", GRANT_WEBHOOK_HMAC_SECRET, f"nonce_miss_{secrets.token_hex(6)}"),
     )
     assert_true(st_missing_tpl == 404, f"Expected 404 for webhook grant on missing template, got {st_missing_tpl}")
 
-    # Valid signature -> 200
+    # Valid signature -> 200, and replay of same nonce -> 409 Conflict
+    valid_nonce = f"nonce_ok_{secrets.token_hex(8)}"
+    valid_hdrs = grant_webhook_headers(wh_tpl_id, GRANT_WEBHOOK_HMAC_SECRET, valid_nonce)
     st_grant, grant_resp = http_json(
         f"{cloud_url}/v1/templates/{wh_tpl_id}/grants/webhook",
         method="POST",
         raw_body=grant_payload,
-        headers={"Content-Type": "application/json", "X-Grant-Signature": good_sig},
+        headers=valid_hdrs,
     )
     assert_true(
         st_grant == 200 and grant_resp.get("ok") and grant_resp.get("grantee_user_id") == buyer_uid,
         f"Webhook grant failed: {st_grant} {grant_resp}",
     )
+    st_replay, _ = http_json(
+        f"{cloud_url}/v1/templates/{wh_tpl_id}/grants/webhook",
+        method="POST",
+        raw_body=grant_payload,
+        headers=valid_hdrs,
+    )
+    assert_true(st_replay == 409, f"K03 expected 409 Conflict on grant webhook nonce replay, got {st_replay}")
 
     # Acquire -> 200 with signed CDN URL
     st_acq, acq_resp = http_json(f"{cloud_url}/v1/templates/{wh_tpl_id}/acquire", method="POST", token=buyer_tok)
@@ -1069,6 +1103,7 @@ def main() -> int:
         cloud_data.mkdir(parents=True, exist_ok=True)
         cloud_env = os.environ.copy()
         cloud_env["WPMMCC_ADMIN_TOTP_SECRET"] = ADMIN_TOTP_SECRET
+        cloud_env["WPMMCC_GRANT_WEBHOOK_HMAC_SECRET"] = GRANT_WEBHOOK_HMAC_SECRET
         cloud_env["WPMMCC_EXPOSE_DEV_TOKENS"] = "1"
         cloud_env["WPMMCC_RATE_LIMIT_PER_MIN"] = "300"
 
