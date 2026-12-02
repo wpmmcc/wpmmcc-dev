@@ -5322,16 +5322,15 @@ prepare_cmd = "echo \"worker:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
         let fake_bin = dir.join("fakebin");
         fs::create_dir_all(&fake_bin).unwrap();
         let compose_log = dir.join("compose_env.log");
-        let docker_bin = fake_bin.join("docker");
-        fs::write(
-            &docker_bin,
-            format!(
-                "#!/bin/sh\necho \"PORT=${{PORT:-UNSET}} WPMMCC_PORT=${{WPMMCC_PORT:-UNSET}} WPMMCC_SERVICE_ID=${{WPMMCC_SERVICE_ID:-UNSET}} ARGS=$*\" >> \"{}\"\necho compose-ok\n",
-                compose_log.display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let stub_script = format!(
+            "#!/bin/sh\necho \"PORT=${{PORT:-UNSET}} WPMMCC_PORT=${{WPMMCC_PORT:-UNSET}} WPMMCC_SERVICE_ID=${{WPMMCC_SERVICE_ID:-UNSET}} ARGS=$*\" >> \"{}\"\necho compose-ok\n",
+            compose_log.display()
+        );
+        for bin_name in ["podman", "docker"] {
+            let stub_bin = fake_bin.join(bin_name);
+            fs::write(&stub_bin, &stub_script).unwrap();
+            fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let mut allocated_ports = BTreeMap::new();
         allocated_ports.insert("web".to_string(), 41001);

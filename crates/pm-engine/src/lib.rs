@@ -1094,13 +1094,26 @@ mod tests {
                 if entry.file_type().is_file()
                     && let Ok(text) = fs::read_to_string(entry.path())
                 {
-                    assert_eq!(
-                        redact_secrets(&text),
-                        text,
-                        "secret pattern leaked in {} ({})",
-                        entry.path().display(),
-                        tpl.template_id
-                    );
+                    let redacted = redact_secrets(&text);
+                    if entry.file_name() == ".template-lock.json" {
+                        // `.template-lock.json` legitimately records local `source_path`,
+                        // whose user home prefix (e.g. Windows `C:\Users\...\AppData\Local\Temp`)
+                        // is scrubbed to `~` by `redact_secrets`; assert zero secret tokens leaked.
+                        assert!(
+                            !redacted.contains("[REDACTED]"),
+                            "secret pattern leaked in {} ({}): {redacted}",
+                            entry.path().display(),
+                            tpl.template_id
+                        );
+                    } else {
+                        assert_eq!(
+                            redacted,
+                            text,
+                            "secret pattern leaked in {} ({})",
+                            entry.path().display(),
+                            tpl.template_id
+                        );
+                    }
                 }
             }
         }
