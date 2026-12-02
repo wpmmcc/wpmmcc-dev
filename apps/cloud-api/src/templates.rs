@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use axum::{
@@ -14,7 +15,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::{Duration, Utc};
 use regex::Regex;
-use rusqlite::{ErrorCode, OptionalExtension, params};
+use rusqlite::{ErrorCode, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -1253,6 +1254,21 @@ pub async fn create_invite_code(
     })))
 }
 
+/// K03: Build the canonical HMAC-SHA256 signing payload for template grant webhooks,
+/// binding `{template_id}\n{timestamp}\n{nonce}\n` to the raw HTTP request body bytes.
+pub fn build_grant_webhook_signing_payload(
+    template_id: &str,
+    timestamp: i64,
+    nonce: &str,
+    raw_body: &[u8],
+) -> Vec<u8> {
+    let prefix = format!("{template_id}\n{timestamp}\n{nonce}\n");
+    let mut msg = Vec::with_capacity(prefix.len() + raw_body.len());
+    msg.extend_from_slice(prefix.as_bytes());
+    msg.extend_from_slice(raw_body);
+    msg
+}
+
 pub async fn redeem_invite_code(
     State(state): State<CloudState>,
     headers: HeaderMap,
@@ -1261,7 +1277,7 @@ pub async fn redeem_invite_code(
     let authed = auth::authenticate_required(&state, &headers).await?;
     let code_hash = blake3::hash(req.code.trim().as_bytes()).to_hex().to_string();
 
-    let tpl_id = if let Some(pg) = &state.pg_store {
+    let (tpl_id, already_granted) = if let Some(pg) = &state.pg_store {
         pg.redeem_invite_code(&authed.user_id, &code_hash).await?
     } else {
         let now = Utc::now().to_rfc3339();
@@ -1272,7 +1288,7 @@ pub async fn redeem_invite_code(
             ));
         }
 
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<(String, i64, i64, Option<String>)> = tx
             .query_row(
                 "SELECT template_id, max_uses, used_count, expires_at FROM template_invite_codes WHERE code_hash = ?1",
@@ -1286,32 +1302,51 @@ pub async fn redeem_invite_code(
         if exp.as_ref().is_some_and(|e| e < &now) {
             return Err(CloudError::BadRequest("兑换码已过期".to_string()));
         }
-        if used_count >= max_uses {
-            return Err(CloudError::ForbiddenQuota("兑换码领取人数已满".to_string()));
-        }
 
-        tx.execute(
-            "UPDATE template_invite_codes SET used_count = used_count + 1 WHERE code_hash = ?1",
-            params![code_hash],
-        )?;
-        tx.execute(
-            "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
-             VALUES (?1, ?2, 'invite_code', ?3, NULL)
-             ON CONFLICT(template_id, grantee_user_id) DO UPDATE SET
-               grant_source = 'invite_code',
-               granted_at = excluded.granted_at,
-               revoked_at = NULL",
-            params![tpl_id, authed.user_id, now],
-        )?;
-        tx.commit()?;
-        tpl_id
+        // K02: Idempotent redemption — if the user already holds an active (`revoked_at IS NULL`)
+        // grant for this template, return 200 OK without incrementing `used_count` or failing on `max_uses`.
+        let existing_grant: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM template_grants
+                 WHERE template_id = ?1 AND grantee_user_id = ?2 AND revoked_at IS NULL",
+                params![tpl_id, authed.user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_grant.is_some() {
+            tx.commit()?;
+            (tpl_id, true)
+        } else {
+            if used_count >= max_uses {
+                return Err(CloudError::ForbiddenQuota("兑换码领取人数已满".to_string()));
+            }
+            tx.execute(
+                "UPDATE template_invite_codes SET used_count = used_count + 1 WHERE code_hash = ?1",
+                params![code_hash],
+            )?;
+            tx.execute(
+                "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
+                 VALUES (?1, ?2, 'invite_code', ?3, NULL)
+                 ON CONFLICT(template_id, grantee_user_id) DO UPDATE SET
+                   grant_source = 'invite_code',
+                   granted_at = excluded.granted_at,
+                   revoked_at = NULL",
+                params![tpl_id, authed.user_id, now],
+            )?;
+            tx.commit()?;
+            (tpl_id, false)
+        }
     };
 
     Ok(Json(serde_json::json!({
         "ok": true,
-        "template_id": tpl_id
+        "template_id": tpl_id,
+        "already_granted": already_granted
     })))
 }
+
+const GRANT_WEBHOOK_MAX_SKEW_SECS: i64 = 300;
+const GRANT_WEBHOOK_NONCE_TTL_SECS: i64 = 600;
 
 pub async fn grant_webhook(
     State(state): State<CloudState>,
@@ -1319,21 +1354,80 @@ pub async fn grant_webhook(
     AxumPath(tpl_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<impl IntoResponse, CloudError> {
-    let sig = headers
-        .get("X-Grant-Signature")
+    let ts_raw = headers
+        .get("X-Wpmmcc-Timestamp")
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| CloudError::Unauthorized("缺少 X-Grant-Signature 签名".to_string()))?;
-    if !verify_hmac_b64(&state.billing_hmac_secret, &body, sig) {
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CloudError::Unauthorized("缺少 X-Wpmmcc-Timestamp 请求头".to_string())
+        })?;
+    let timestamp = ts_raw
+        .parse::<i64>()
+        .map_err(|_| CloudError::Unauthorized("X-Wpmmcc-Timestamp 必须为 Unix 秒级整数".to_string()))?;
+
+    let now = Utc::now();
+    let now_unix = now.timestamp();
+    if (now_unix - timestamp).abs() > GRANT_WEBHOOK_MAX_SKEW_SECS {
+        return Err(CloudError::Unauthorized(format!(
+            "Webhook 时间戳超出允许偏差（±{GRANT_WEBHOOK_MAX_SKEW_SECS} 秒）"
+        )));
+    }
+
+    let nonce = headers
+        .get("X-Wpmmcc-Nonce")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CloudError::Unauthorized("缺少 X-Wpmmcc-Nonce 请求头".to_string()))?;
+    if nonce.len() > 256 || nonce.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(CloudError::Unauthorized("X-Wpmmcc-Nonce 格式无效".to_string()));
+    }
+
+    let sig = headers
+        .get("X-Wpmmcc-Signature")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CloudError::Unauthorized("缺少 X-Wpmmcc-Signature 签名".to_string()))?;
+
+    let canonical_payload = build_grant_webhook_signing_payload(&tpl_id, timestamp, nonce, &body);
+    if !verify_hmac_b64(&state.grant_hmac_secret, &canonical_payload, sig) {
         return Err(CloudError::Unauthorized("Webhook 授权验签失败".to_string()));
     }
 
     let payload: WebhookGrantPayload = serde_json::from_slice(&body)?;
     let target = payload.grantee_email_or_id.trim();
+    let nonce_expires_at = now_unix.saturating_add(GRANT_WEBHOOK_NONCE_TTL_SECS);
+    let now_str = now.to_rfc3339();
+
+    // K03: Record nonce atomically to prevent replay (409 Conflict on duplicate nonce).
+    if let Some(pg) = &state.pg_store {
+        pg.record_grant_webhook_nonce(nonce, &tpl_id, now_unix, nonce_expires_at)
+            .await?;
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM grant_webhook_nonces WHERE expires_at <= ?1",
+            params![now_unix],
+        )?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO grant_webhook_nonces (nonce, template_id, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![nonce, tpl_id, nonce_expires_at, now_str],
+        )?;
+        if inserted == 0 {
+            return Err(CloudError::Conflict(
+                "Webhook Nonce 已被使用（检测到重放请求）".to_string(),
+            ));
+        }
+        tx.commit()?;
+    }
 
     let uid = if let Some(pg) = &state.pg_store {
         pg.grant_webhook(&tpl_id, target).await?
     } else {
-        let now = Utc::now().to_rfc3339();
         let conn = state.db.conn.lock().expect("db lock");
         let tpl_exists: Option<String> = conn
             .query_row(
@@ -1366,7 +1460,7 @@ pub async fn grant_webhook(
                grant_source = 'webhook',
                granted_at = excluded.granted_at,
                revoked_at = NULL",
-            params![tpl_id, uid, now],
+            params![tpl_id, uid, now_str],
         )?;
         uid
     };
@@ -1444,7 +1538,11 @@ pub async fn acquire_template(
     let sig_b64 = sign_hmac_b64(&state.cdn_hmac_secret, msg.as_bytes());
     let sig_url = base64_url_encode(sig_b64.as_bytes());
     let local_url = format!("/v1/cdn/templates/{tpl_id}/{version}?exp={exp}&sig={sig_url}");
-    let object_key = derive_object_key(&file_path, &tpl_id, &version);
+    let storage_root = state
+        .object_store
+        .local_base_dir()
+        .or(Some(state.storage_dir.as_path()));
+    let object_key = derive_object_key(storage_root, &file_path, &tpl_id, &version);
     let download_url = state
         .object_store
         .presign_get_url(&object_key, 300, local_url);
@@ -1827,15 +1925,49 @@ pub fn build_immutable_template_object_key(tpl_id: &str, pkg_sha256: &str) -> St
     format!("templates/{tpl_id}/ver_{version_uuid}_{sha16}.tplpkg")
 }
 
-fn derive_object_key(file_path: &str, tpl_id: &str, version: &str) -> String {
+fn strip_storage_root_object_key(storage_root: &Path, file_path: &Path) -> Option<String> {
+    let rel = if let Ok(r) = file_path.strip_prefix(storage_root) {
+        r.to_path_buf()
+    } else {
+        let canon_root = fs::canonicalize(storage_root).ok()?;
+        let canon_file = fs::canonicalize(file_path).ok()?;
+        canon_file.strip_prefix(&canon_root).ok()?.to_path_buf()
+    };
+    let key = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if key.is_empty() { None } else { Some(key) }
+}
+
+fn derive_object_key(
+    storage_root: Option<&Path>,
+    file_path: &str,
+    tpl_id: &str,
+    version: &str,
+) -> String {
     if let Some(rest) = file_path.strip_prefix("s3://")
         && let Some((_bucket, key)) = rest.split_once('/')
         && !key.is_empty()
     {
         return key.to_string();
     }
-    if let Some(idx) = file_path.find("templates/") {
-        return file_path[idx..].to_string();
+    if let Some(root) = storage_root
+        && let Some(key) = strip_storage_root_object_key(root, Path::new(file_path))
+    {
+        return key;
+    }
+    let normalized = file_path.replace('\\', "/");
+    if normalized.starts_with("templates/") {
+        return normalized;
+    }
+    let tpl_needle = format!("templates/{tpl_id}/");
+    if let Some(idx) = normalized.rfind(&tpl_needle) {
+        return normalized[idx..].to_string();
     }
     let fallback_hash = blake3::hash(version.as_bytes()).to_hex().to_string();
     format!("templates/{tpl_id}/legacy_{}.tplpkg", &fallback_hash[..16])
@@ -1995,9 +2127,13 @@ pub async fn admin_orphan_storage_cleanup(
         out
     };
 
+    let storage_root = state
+        .object_store
+        .local_base_dir()
+        .or(Some(state.storage_dir.as_path()));
     let mut referenced_keys = HashSet::with_capacity(referenced_rows.len());
     for (tpl_id, version, file_path) in referenced_rows {
-        let key = derive_object_key(&file_path, &tpl_id, &version);
+        let key = derive_object_key(storage_root, &file_path, &tpl_id, &version);
         referenced_keys.insert(key);
     }
 

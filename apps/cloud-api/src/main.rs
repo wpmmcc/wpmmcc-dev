@@ -28,6 +28,12 @@ struct CloudCli {
     billing_hmac_secret: String,
     #[arg(
         long,
+        env = "WPMMCC_GRANT_WEBHOOK_HMAC_SECRET",
+        default_value = "dev-grant-webhook-hmac-secret"
+    )]
+    grant_hmac_secret: String,
+    #[arg(
+        long,
         env = "WPMMCC_INTERNAL_HMAC_SECRET",
         default_value = "dev-internal-hmac-secret"
     )]
@@ -55,7 +61,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cli.internal_hmac_secret,
         cli.cdn_hmac_secret,
         cli.admin_secret,
-    )?;
+    )?
+    .with_grant_hmac_secret(cli.grant_hmac_secret);
 
     state
         .validate_production_readiness(&cli.listen)

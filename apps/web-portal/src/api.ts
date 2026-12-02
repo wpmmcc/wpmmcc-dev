@@ -200,6 +200,36 @@ export interface AuthResponse {
   email_verified?: boolean;
 }
 
+export interface AuthLogoutResp {
+  ok: boolean;
+  logged_out: boolean;
+  revoked?: boolean;
+  device_id?: string | null;
+}
+
+export interface DesktopCodeReq {
+  code_challenge?: string;
+  code_challenge_method?: "S256";
+  manual_mode?: boolean;
+  device_name?: string;
+}
+
+export interface DesktopCodeResp {
+  ok: boolean;
+  code: string;
+  expires_in_secs: number;
+  expires_at: string;
+  manual_mode: boolean;
+}
+
+export interface DesktopConnectRequest {
+  callbackUrl: string;
+  state: string;
+  codeChallenge: string;
+  codeChallengeMethod: "S256";
+  deviceName?: string;
+}
+
 export interface EmailVerifyRequestResp {
   ok: boolean;
   message?: string;
@@ -306,6 +336,52 @@ export interface RemoveSharedProjectMemberResp {
   shared_project_id?: string;
   removed_user_id?: string;
   user_id?: string;
+}
+
+export type SharedProjectInvitationStatus =
+  | "pending"
+  | "accepted"
+  | "declined"
+  | "revoked"
+  | "expired"
+  | (string & {});
+
+export interface SharedProjectInvitationItem {
+  invitation_id: string;
+  shared_project_id: string;
+  project_name: string;
+  inviter_user_id: string;
+  inviter_email?: string;
+  invitee_user_id: string;
+  invitee_email: string;
+  status: SharedProjectInvitationStatus;
+  expires_at: string;
+  created_at: string;
+  responded_at?: string | null;
+}
+
+export interface CreateInvitationResp {
+  ok: boolean;
+  accepted: boolean;
+  status: string;
+  shared_project_id: string;
+  message: string;
+}
+
+export interface AcceptInvitationResp {
+  ok: boolean;
+  invitation_id: string;
+  shared_project_id: string;
+  member_user_id: string;
+  role: string;
+  key_epoch: number;
+}
+
+export interface DeclineInvitationResp {
+  ok: boolean;
+  invitation_id: string;
+  shared_project_id: string;
+  status: string;
 }
 
 export interface AcquireTemplateResp {
@@ -1149,5 +1225,242 @@ export async function deleteUserAccount(
         confirm,
       }),
     }
+  );
+}
+
+/**
+ * K28: Revoke ONLY the current browser Bearer session on the server before clearing local storage.
+ */
+export async function logoutSession(
+  apiBase: string,
+  token: string
+): Promise<AuthLogoutResp> {
+  if (!token || !token.trim()) {
+    return { ok: true, logged_out: true, revoked: false };
+  }
+  return apiRequest<AuthLogoutResp>(apiBase, "/v1/auth/logout", token, {
+    method: "POST",
+  });
+}
+
+/**
+ * K30 / B5: Validate that a desktop loopback callback URL strictly targets
+ * `http://127.0.0.1:<port>/auth/callback/<alnum_nonce>` with no credentials, query, or hash.
+ */
+export function validateDesktopLoopbackCallback(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:") return null;
+  if (parsed.hostname !== "127.0.0.1") return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return null;
+  }
+  const portNum = Number(parsed.port);
+  if (!parsed.port || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    return null;
+  }
+  if (!/^\/auth\/callback\/[A-Za-z0-9_-]{8,128}$/.test(parsed.pathname)) {
+    return null;
+  }
+  return `${parsed.protocol}//${parsed.hostname}:${portNum}${parsed.pathname}`;
+}
+
+/**
+ * K30 / B5: Parse and validate desktop loopback PKCE query parameters from `window.location.search`.
+ */
+export function parseDesktopConnectParams(
+  search: string
+): DesktopConnectRequest | null {
+  const params = new URLSearchParams(search);
+  const rawCallback = params.get("desktop_callback") ?? "";
+  const state = (params.get("state") ?? "").trim();
+  const codeChallenge = (params.get("code_challenge") ?? "").trim();
+  const method = (params.get("code_challenge_method") ?? "S256").trim().toUpperCase();
+  const deviceName = (params.get("device_name") ?? "").trim() || undefined;
+
+  const callbackUrl = validateDesktopLoopbackCallback(rawCallback);
+  if (!callbackUrl) return null;
+  if (!state || state.length > 128) return null;
+  if (method !== "S256") return null;
+  if (!/^[A-Za-z0-9_-]{43}$/.test(codeChallenge)) return null;
+
+  return {
+    callbackUrl,
+    state,
+    codeChallenge,
+    codeChallengeMethod: "S256",
+    deviceName,
+  };
+}
+
+/**
+ * K30 / B5: Build the loopback redirect URL carrying ONLY the 60s single-use code + state + api_url
+ * (NEVER exposing the 30-day access_token in URLs).
+ */
+export function buildDesktopLoopbackRedirectUrl(
+  callbackUrl: string,
+  code: string,
+  state: string,
+  apiBase: string
+): string {
+  const validated = validateDesktopLoopbackCallback(callbackUrl);
+  if (!validated) {
+    throw new Error("无效的桌面端本地回环回调地址（仅允许 http://127.0.0.1:<port>/auth/callback/<nonce>）");
+  }
+  const url = new URL(validated);
+  url.searchParams.set("code", code.trim());
+  url.searchParams.set("state", state.trim());
+  const cleanBase = normalizeApiBase(apiBase);
+  if (cleanBase) {
+    url.searchParams.set("api_url", cleanBase);
+  }
+  return url.toString();
+}
+
+/**
+ * K30 / B5: Request a 60-second single-use desktop exchange code (PKCE S256 or explicit manual_mode).
+ */
+export async function requestDesktopCode(
+  apiBase: string,
+  token: string,
+  req: DesktopCodeReq
+): Promise<DesktopCodeResp> {
+  if (!token || !token.trim()) {
+    throw new Error("请先登录账号后再签发一次性桌面登录码");
+  }
+  return apiRequest<DesktopCodeResp>(apiBase, "/v1/auth/desktop-code", token, {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+/**
+ * K29: Send a shared project collaboration invitation (replaces deprecated direct POST /members).
+ */
+export async function inviteSharedProjectMember(
+  apiBase: string,
+  token: string,
+  sharedProjectId: string,
+  emailOrId: string,
+  expiresInHours?: number
+): Promise<CreateInvitationResp> {
+  if (!token || !token.trim()) {
+    throw new Error("请先登录账号后再发送协作邀请");
+  }
+  const cleanProjectId = sharedProjectId.trim();
+  const cleanTarget = emailOrId.trim();
+  if (!cleanProjectId || !cleanTarget) {
+    throw new Error("共享项目 ID 与受邀成员邮箱或 usr_ ID 不能为空");
+  }
+  return apiRequest<CreateInvitationResp>(
+    apiBase,
+    `/v1/shared-projects/${encodeURIComponent(cleanProjectId)}/invitations`,
+    token,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        email_or_id: cleanTarget,
+        ...(expiresInHours !== undefined ? { expires_in_hours: expiresInHours } : {}),
+      }),
+    }
+  );
+}
+
+export async function fetchMyInvitations(
+  apiBase: string,
+  token: string
+): Promise<SharedProjectInvitationItem[]> {
+  if (!token || !token.trim()) {
+    return [];
+  }
+  const resp = await apiRequest<{
+    ok: boolean;
+    invitations?: SharedProjectInvitationItem[];
+  }>(apiBase, "/v1/shared-projects/invitations", token, { method: "GET" });
+  return Array.isArray(resp.invitations) ? resp.invitations : [];
+}
+
+export async function fetchProjectInvitations(
+  apiBase: string,
+  token: string,
+  sharedProjectId: string
+): Promise<SharedProjectInvitationItem[]> {
+  if (!token || !token.trim()) {
+    return [];
+  }
+  const cleanId = sharedProjectId.trim();
+  if (!cleanId) return [];
+  const resp = await apiRequest<{
+    ok: boolean;
+    invitations?: SharedProjectInvitationItem[];
+  }>(
+    apiBase,
+    `/v1/shared-projects/${encodeURIComponent(cleanId)}/invitations`,
+    token,
+    { method: "GET" }
+  );
+  return Array.isArray(resp.invitations) ? resp.invitations : [];
+}
+
+export async function acceptSharedProjectInvitation(
+  apiBase: string,
+  token: string,
+  invitationId: string
+): Promise<AcceptInvitationResp> {
+  if (!token || !token.trim()) {
+    throw new Error("请先登录账号后再接受协作邀请");
+  }
+  const cleanId = invitationId.trim();
+  if (!cleanId) {
+    throw new Error("邀请 ID 不能为空");
+  }
+  return apiRequest<AcceptInvitationResp>(
+    apiBase,
+    `/v1/shared-projects/invitations/${encodeURIComponent(cleanId)}/accept`,
+    token,
+    { method: "POST" }
+  );
+}
+
+export async function declineSharedProjectInvitation(
+  apiBase: string,
+  token: string,
+  invitationId: string
+): Promise<DeclineInvitationResp> {
+  if (!token || !token.trim()) {
+    throw new Error("请先登录账号后再拒绝协作邀请");
+  }
+  const cleanId = invitationId.trim();
+  if (!cleanId) {
+    throw new Error("邀请 ID 不能为空");
+  }
+  return apiRequest<DeclineInvitationResp>(
+    apiBase,
+    `/v1/shared-projects/invitations/${encodeURIComponent(cleanId)}/decline`,
+    token,
+    { method: "POST" }
+  );
+}
+
+export async function revokeSharedProjectInvitation(
+  apiBase: string,
+  token: string,
+  sharedProjectId: string,
+  invitationId: string
+): Promise<{ ok: boolean; invitation_id: string; status: string }> {
+  if (!token || !token.trim()) {
+    throw new Error("请先登录账号后再撤回协作邀请");
+  }
+  return apiRequest<{ ok: boolean; invitation_id: string; status: string }>(
+    apiBase,
+    `/v1/shared-projects/${encodeURIComponent(sharedProjectId.trim())}/invitations/${encodeURIComponent(invitationId.trim())}`,
+    token,
+    { method: "DELETE" }
   );
 }

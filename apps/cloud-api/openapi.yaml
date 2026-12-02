@@ -140,6 +140,85 @@ paths:
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
+  /v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Immediately revoke the caller's current Bearer session token
+      operationId: authLogout
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Current session revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthLogoutResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/auth/desktop-code:
+    post:
+      tags: [Auth]
+      summary: Issue a 60-second single-use PKCE S256 (or manual-mode) desktop login exchange code
+      operationId: authCreateDesktopCode
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DesktopCodeReq"
+      responses:
+        "200":
+          description: Single-use desktop exchange code issued (60s TTL)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DesktopCodeResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/auth/desktop-exchange:
+    post:
+      tags: [Auth]
+      summary: Atomically redeem a 60-second single-use desktop exchange code for an independent desktop device session
+      operationId: authExchangeDesktopCode
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DesktopExchangeReq"
+      responses:
+        "200":
+          description: Independent desktop session created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DesktopExchangeResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
   /v1/auth/request-email-verify:
     post:
       tags: [Auth]
@@ -268,6 +347,27 @@ paths:
           $ref: "#/components/responses/ErrorUnauthorized"
         "403":
           $ref: "#/components/responses/ErrorQuotaExceeded"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/auth/sessions/current:
+    delete:
+      tags: [Auth]
+      summary: Revoke the caller's current Bearer session (alias for POST /v1/auth/logout)
+      operationId: revokeCurrentAuthSession
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Current session revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthLogoutResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
         "429":
           $ref: "#/components/responses/ErrorRateLimited"
         "500":
@@ -990,13 +1090,24 @@ paths:
   /v1/templates/{id}/grants/webhook:
     post:
       tags: [Templates]
-      summary: Grant designated template access via HMAC-signed external webhook
+      summary: Grant designated template access via canonical HMAC-signed webhook with replay protection
       operationId: grantTemplateWebhook
       security:
         - GrantSignatureAuth: []
       parameters:
         - name: id
           in: path
+          required: true
+          schema:
+            type: string
+        - name: X-Wpmmcc-Timestamp
+          in: header
+          required: true
+          schema:
+            type: integer
+            format: int64
+        - name: X-Wpmmcc-Nonce
+          in: header
           required: true
           schema:
             type: string
@@ -1021,6 +1132,8 @@ paths:
           $ref: "#/components/responses/ErrorQuotaExceeded"
         "404":
           $ref: "#/components/responses/ErrorNotFound"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
@@ -2062,7 +2175,8 @@ paths:
           $ref: "#/components/responses/ErrorInternal"
     post:
       tags: [Collaboration]
-      summary: Add a paid member to a shared project (owner only, max 5 members)
+      deprecated: true
+      summary: Deprecated direct member add endpoint (returns 410 Gone; use POST /invitations)
       operationId: addSharedProjectMember
       security:
         - BearerAuth: []
@@ -2079,20 +2193,10 @@ paths:
             schema:
               $ref: "#/components/schemas/AddMemberReq"
       responses:
-        "200":
-          description: Member added to shared project
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AddMemberResp"
-        "400":
-          $ref: "#/components/responses/ErrorBadRequest"
         "401":
           $ref: "#/components/responses/ErrorUnauthorized"
-        "403":
-          $ref: "#/components/responses/ErrorQuotaExceeded"
-        "404":
-          $ref: "#/components/responses/ErrorNotFound"
+        "410":
+          $ref: "#/components/responses/ErrorGone"
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
@@ -2226,7 +2330,7 @@ paths:
   /v1/shared-projects/invitations/accept:
     post:
       tags: [Collaboration]
-      summary: Accept a pending shared project invitation using its single-use invite token
+      summary: Accept a pending shared project invitation by invitation_id or invite_token
       operationId: acceptSharedProjectInvitation
       security:
         - BearerAuth: []
@@ -2249,6 +2353,70 @@ paths:
           $ref: "#/components/responses/ErrorUnauthorized"
         "403":
           $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/shared-projects/invitations/{invitation_id}/accept:
+    post:
+      tags: [Collaboration]
+      summary: Accept a pending shared project invitation directly from the invitee inbox
+      operationId: acceptSharedProjectInvitationById
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: invitation_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Invitation accepted and user added as collaborator
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AcceptInvitationResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/shared-projects/invitations/{invitation_id}/decline:
+    post:
+      tags: [Collaboration]
+      summary: Decline a pending shared project invitation as the invited user
+      operationId: declineSharedProjectInvitation
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: invitation_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Invitation declined
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeclineInvitationResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
         "404":
           $ref: "#/components/responses/ErrorNotFound"
         "409":
@@ -2284,7 +2452,7 @@ paths:
           $ref: "#/components/responses/ErrorInternal"
     post:
       tags: [Collaboration]
-      summary: Create a single-use collaborator invitation for a paid member (owner only)
+      summary: Submit a collaborator invitation with anti-enumeration response and hourly rate limiting (owner only)
       operationId: createSharedProjectInvitation
       security:
         - BearerAuth: []
@@ -2302,7 +2470,7 @@ paths:
               $ref: "#/components/schemas/CreateInvitationReq"
       responses:
         "200":
-          description: Invitation created
+          description: Opaque invitation submission acknowledgement (no target account status leaked)
           content:
             application/json:
               schema:
@@ -2315,8 +2483,8 @@ paths:
           $ref: "#/components/responses/ErrorQuotaExceeded"
         "404":
           $ref: "#/components/responses/ErrorNotFound"
-        "409":
-          $ref: "#/components/responses/ErrorConflict"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
@@ -2449,8 +2617,8 @@ components:
     GrantSignatureAuth:
       type: apiKey
       in: header
-      name: X-Grant-Signature
-      description: Base64 HMAC-SHA256 signature computed with billing_hmac_secret
+      name: X-Wpmmcc-Signature
+      description: Base64 HMAC-SHA256 signature computed with grant_hmac_secret over "{template_id}\n{timestamp}\n{nonce}\n" + raw request body
 
   responses:
     ErrorBadRequest:
@@ -2495,6 +2663,12 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
+    ErrorGone:
+      description: Endpoint permanently deprecated and removed
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
     ErrorRateLimited:
       description: Rate limit exceeded (`Retry-After` header included)
       headers:
@@ -2535,6 +2709,7 @@ components:
         - QUOTA_EXCEEDED
         - NOT_FOUND
         - CONFLICT
+        - DIRECT_ADD_DEPRECATED
         - RATE_LIMITED
         - INTERNAL_ERROR
         - BAD_GATEWAY
@@ -3256,6 +3431,13 @@ components:
           type: string
         instance_id:
           type: string
+        ledger_id:
+          type: string
+          nullable: true
+        fencing_epoch:
+          type: integer
+          format: int64
+          nullable: true
         user_id:
           type: string
           nullable: true
@@ -3270,6 +3452,7 @@ components:
         - reserved_bytes
         - consumed_bytes
         - already_claimed_by_self
+        - reclaimed
       properties:
         ok:
           type: boolean
@@ -3279,6 +3462,13 @@ components:
           type: string
         claimed_instance_id:
           type: string
+        claimed_ledger_id:
+          type: string
+          nullable: true
+        claimed_fencing_epoch:
+          type: integer
+          format: int64
+          nullable: true
         reserved_bytes:
           type: integer
           format: int64
@@ -3286,6 +3476,8 @@ components:
           type: integer
           format: int64
         already_claimed_by_self:
+          type: boolean
+        reclaimed:
           type: boolean
 
     TemplateCatalogItem:
@@ -3632,12 +3824,14 @@ components:
 
     RedeemCodeResp:
       type: object
-      required: [ok, template_id]
+      required: [ok, template_id, already_granted]
       properties:
         ok:
           type: boolean
         template_id:
           type: string
+        already_granted:
+          type: boolean
 
     WebhookGrantPayload:
       type: object
@@ -4786,29 +4980,20 @@ components:
       type: object
       required:
         - ok
-        - invitation_id
-        - shared_project_id
-        - invitee_user_id
-        - invitee_email
-        - invite_token
+        - accepted
         - status
-        - expires_at
+        - shared_project_id
+        - message
       properties:
         ok:
           type: boolean
-        invitation_id:
+        accepted:
+          type: boolean
+        status:
           type: string
         shared_project_id:
           type: string
-        invitee_user_id:
-          type: string
-        invitee_email:
-          type: string
-        invite_token:
-          type: string
-        status:
-          type: string
-        expires_at:
+        message:
           type: string
 
     SharedProjectInvitationItem:
@@ -4818,6 +5003,7 @@ components:
         - shared_project_id
         - project_name
         - inviter_user_id
+        - inviter_email
         - invitee_user_id
         - invitee_email
         - status
@@ -4832,13 +5018,15 @@ components:
           type: string
         inviter_user_id:
           type: string
+        inviter_email:
+          type: string
         invitee_user_id:
           type: string
         invitee_email:
           type: string
         status:
           type: string
-          enum: [pending, accepted, revoked, expired]
+          enum: [pending, accepted, declined, revoked, expired]
         expires_at:
           type: string
         created_at:
@@ -4884,11 +5072,102 @@ components:
         status:
           type: string
 
+    DeclineInvitationResp:
+      type: object
+      required: [ok, invitation_id, shared_project_id, status]
+      properties:
+        ok:
+          type: boolean
+        invitation_id:
+          type: string
+        shared_project_id:
+          type: string
+        status:
+          type: string
+
     AcceptInvitationReq:
       type: object
-      required: [invite_token]
       properties:
         invite_token:
+          type: string
+          nullable: true
+        invitation_id:
+          type: string
+          nullable: true
+
+    AuthLogoutResp:
+      type: object
+      required: [ok, logged_out, revoked]
+      properties:
+        ok:
+          type: boolean
+        logged_out:
+          type: boolean
+        revoked:
+          type: boolean
+        device_id:
+          type: string
+          nullable: true
+
+    DesktopCodeReq:
+      type: object
+      properties:
+        code_challenge:
+          type: string
+          nullable: true
+        code_challenge_method:
+          type: string
+          nullable: true
+        manual_mode:
+          type: boolean
+        device_name:
+          type: string
+          nullable: true
+
+    DesktopCodeResp:
+      type: object
+      required: [ok, code, expires_in_secs, expires_at, manual_mode]
+      properties:
+        ok:
+          type: boolean
+        code:
+          type: string
+        expires_in_secs:
+          type: integer
+          format: int64
+        expires_at:
+          type: string
+        manual_mode:
+          type: boolean
+
+    DesktopExchangeReq:
+      type: object
+      required: [code]
+      properties:
+        code:
+          type: string
+        code_verifier:
+          type: string
+          nullable: true
+        device_name:
+          type: string
+          nullable: true
+
+    DesktopExchangeResp:
+      type: object
+      required: [ok, access_token, device_id, user_id, email, expires_at]
+      properties:
+        ok:
+          type: boolean
+        access_token:
+          type: string
+        device_id:
+          type: string
+        user_id:
+          type: string
+        email:
+          type: string
+        expires_at:
           type: string
 
     AcceptInvitationResp:

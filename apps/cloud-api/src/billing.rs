@@ -68,6 +68,12 @@ pub struct RelayUsageItem {
 #[derive(Debug, Deserialize)]
 pub struct RelayUsageBatchPayload {
     pub reports: Vec<RelayUsageItem>,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub ledger_id: Option<String>,
+    #[serde(default)]
+    pub fencing_epoch: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -792,7 +798,7 @@ pub async fn billing_webhook(
 }
 
 /// Deterministic chaining calculation for active membership grants.
-pub(crate) fn compute_chained_membership_expiry(
+pub fn compute_chained_membership_expiry(
     grants: &[(DateTime<Utc>, i64)],
 ) -> Option<DateTime<Utc>> {
     let mut cursor: Option<DateTime<Utc>> = None;
@@ -804,6 +810,116 @@ pub(crate) fn compute_chained_membership_expiry(
         cursor = Some(start + Duration::days(days));
     }
     cursor
+}
+
+/// Input grant record for K01 chained annual-cycle window calculation.
+#[derive(Debug, Clone)]
+pub(crate) struct MembershipGrantWindowInput {
+    pub grant_id: String,
+    pub granted_at: DateTime<Utc>,
+    pub days: i64,
+    pub included_remaining_bytes: i64,
+}
+
+/// Chained annual-cycle interval `[start, end)` for a single active membership grant.
+#[derive(Debug, Clone)]
+pub(crate) struct MembershipCycleWindow {
+    pub grant_id: String,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub included_remaining_bytes: i64,
+}
+
+/// K01: Compute chained annual-cycle windows `[start_i, end_i)` across active membership grants
+/// (strictly matching `compute_chained_membership_expiry`).
+pub(crate) fn compute_chained_membership_windows(
+    grants: &[MembershipGrantWindowInput],
+) -> Vec<MembershipCycleWindow> {
+    let mut cursor: Option<DateTime<Utc>> = None;
+    let mut windows = Vec::with_capacity(grants.len());
+    for g in grants {
+        let start = match cursor {
+            Some(prev_end) if prev_end > g.granted_at => prev_end,
+            _ => g.granted_at,
+        };
+        let end = start + Duration::days(g.days.max(0));
+        cursor = Some(end);
+        windows.push(MembershipCycleWindow {
+            grant_id: g.grant_id.clone(),
+            start,
+            end,
+            included_remaining_bytes: g.included_remaining_bytes.max(0),
+        });
+    }
+    windows
+}
+
+/// K01: Return the single active annual-cycle window covering `now` (`start <= now < end`).
+/// Allows a tiny 5ms tolerance for freshly inserted grants if database timestamp rounding
+/// (e.g., PostgreSQL microsecond `TIMESTAMPTZ` rounding) places `start` microseconds after `now`.
+pub(crate) fn select_active_membership_window(
+    windows: &[MembershipCycleWindow],
+    now: DateTime<Utc>,
+) -> Option<&MembershipCycleWindow> {
+    if let Some(exact) = windows.iter().find(|w| w.start <= now && now < w.end) {
+        return Some(exact);
+    }
+    windows
+        .iter()
+        .find(|w| w.end > now && (w.start - now) <= Duration::milliseconds(5))
+}
+
+/// K01: Compute the live active-cycle included relay remaining bytes for SQLite `membership_grants`.
+/// Returns `Ok(Some(bytes))` when the user has a `membership_grants` ledger, or `Ok(None)` when
+/// no grant ledger rows exist (legacy direct-quota fallback).
+pub(crate) fn compute_sqlite_live_included_bytes(
+    conn: &rusqlite::Connection,
+    user_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<i64>, CloudError> {
+    let has_ledger: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM membership_grants WHERE user_id = ?1",
+        params![user_id],
+        |r| r.get(0),
+    )?;
+    if has_ledger == 0 {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT grant_id, granted_at, days, included_remaining_bytes
+         FROM membership_grants
+         WHERE user_id = ?1 AND status = 'active'
+         ORDER BY granted_at ASC, CASE WHEN grant_id LIKE 'mgr_legacy_%' THEN 0 ELSE 1 END ASC, grant_id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![user_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let inputs: Vec<MembershipGrantWindowInput> = rows
+        .into_iter()
+        .map(|(grant_id, granted_at_str, days, rem_bytes)| {
+            let dt = DateTime::parse_from_rfc3339(&granted_at_str)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or(now);
+            MembershipGrantWindowInput {
+                grant_id,
+                granted_at: dt,
+                days,
+                included_remaining_bytes: rem_bytes.max(0),
+            }
+        })
+        .collect();
+    let windows = compute_chained_membership_windows(&inputs);
+    let active_rem = select_active_membership_window(&windows, now)
+        .map(|w| w.included_remaining_bytes)
+        .unwrap_or(0);
+    Ok(Some(active_rem))
 }
 
 /// R-10: Defensive legacy auto-adoption before mutating or recomputing `membership_grants`.
@@ -852,12 +968,13 @@ pub(crate) fn ensure_legacy_membership_backfilled(
         .unwrap_or(0)
         .max(0);
     let grant_id = format!("mgr_legacy_{user_id}");
-    let now_str = now.to_rfc3339();
+    // Anchor backfilled legacy grant 1ms prior to `now` so any same-transaction renewal strictly chains after it.
+    let legacy_granted_str = (now - chrono::Duration::milliseconds(1)).to_rfc3339();
     tx.execute(
         "INSERT OR IGNORE INTO membership_grants
          (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at)
          VALUES (?1, ?2, NULL, ?3, ?4, ?4, 'active', ?5, NULL)",
-        params![grant_id, user_id, rem_days, inc, now_str],
+        params![grant_id, user_id, rem_days, inc, legacy_granted_str],
     )?;
     Ok(())
 }
@@ -900,6 +1017,9 @@ pub(crate) fn ensure_legacy_topup_backfilled(
 }
 
 /// Recompute `memberships` expiry and `relay_quotas.included_remaining_bytes` deterministically from active `membership_grants`.
+/// K01: Only the single chained annual-cycle window `[start_i, end_i)` covering `now` contributes to
+/// `included_remaining_bytes`; expired windows (`end_i <= now`) and future stacked renewals (`start_i > now`)
+/// NEVER stack onto the active cycle balance.
 pub(crate) fn recompute_sqlite_membership_from_grants(
     tx: &rusqlite::Transaction<'_>,
     user_id: &str,
@@ -908,35 +1028,43 @@ pub(crate) fn recompute_sqlite_membership_from_grants(
     ensure_legacy_membership_backfilled(tx, user_id, now)?;
     let now_str = now.to_rfc3339();
     let mut stmt = tx.prepare(
-        "SELECT granted_at, days, included_remaining_bytes
+        "SELECT grant_id, granted_at, days, included_remaining_bytes
          FROM membership_grants
          WHERE user_id = ?1 AND status = 'active'
-         ORDER BY granted_at ASC, grant_id ASC",
+         ORDER BY granted_at ASC, CASE WHEN grant_id LIKE 'mgr_legacy_%' THEN 0 ELSE 1 END ASC, grant_id ASC",
     )?;
     let rows = stmt
         .query_map(params![user_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
+                r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
 
-    let mut parsed_grants = Vec::with_capacity(rows.len());
-    let mut active_included_sum: i64 = 0;
-    for (granted_at_str, days, rem_bytes) in rows {
+    let mut grant_inputs = Vec::with_capacity(rows.len());
+    for (grant_id, granted_at_str, days, rem_bytes) in rows {
         let dt = DateTime::parse_from_rfc3339(&granted_at_str)
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or(now);
-        parsed_grants.push((dt, days));
-        active_included_sum = active_included_sum.saturating_add(rem_bytes.max(0));
+        grant_inputs.push(MembershipGrantWindowInput {
+            grant_id,
+            granted_at: dt,
+            days,
+            included_remaining_bytes: rem_bytes.max(0),
+        });
     }
 
-    if let Some(exp_dt) = compute_chained_membership_expiry(&parsed_grants) {
+    let windows = compute_chained_membership_windows(&grant_inputs);
+    if let Some(exp_dt) = windows.last().map(|w| w.end) {
         let status = if exp_dt > now { "active" } else { "expired" };
         let exp_str = exp_dt.to_rfc3339();
+        let active_included_bytes = select_active_membership_window(&windows, now)
+            .map(|w| w.included_remaining_bytes)
+            .unwrap_or(0);
         tx.execute(
             "INSERT INTO memberships (user_id, status, expires_at, updated_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -952,7 +1080,7 @@ pub(crate) fn recompute_sqlite_membership_from_grants(
              ON CONFLICT(user_id) DO UPDATE SET
                included_remaining_bytes = ?2,
                updated_at = ?3",
-            params![user_id, active_included_sum, now_str],
+            params![user_id, active_included_bytes, now_str],
         )?;
         Ok(Some(exp_str))
     } else {
@@ -1582,7 +1710,8 @@ pub async fn ingest_relay_usage(
     let (applied, duplicates, user_balances) = if let Some(pg) = &state.pg_store {
         pg.ingest_relay_usage(&payload.reports).await?
     } else {
-        let now_str = Utc::now().to_rfc3339();
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
         let mut applied = 0u32;
         let mut duplicates = 0u32;
         let touched_users: BTreeSet<String> = payload
@@ -1623,7 +1752,8 @@ pub async fn ingest_relay_usage(
                     .optional()?;
                 let (inc, top) = quota.unwrap_or((0, 0));
 
-                // 1. Deduct from included quota first (FIFO across active membership_grants when present).
+                // 1. K01: Deduct from the active annual-cycle window `[start_i, end_i)` covering `now` ONLY
+                // (never deduct from expired cycles or future pre-renewed cycles).
                 let has_grant_ledger: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM membership_grants WHERE user_id = ?1",
                     params![rep.user_id],
@@ -1631,42 +1761,54 @@ pub async fn ingest_relay_usage(
                 )?;
                 let (from_inc, new_inc) = if has_grant_ledger > 0 {
                     let mut g_stmt = tx.prepare(
-                        "SELECT grant_id, included_remaining_bytes
+                        "SELECT grant_id, granted_at, days, included_remaining_bytes
                          FROM membership_grants
-                         WHERE user_id = ?1 AND status = 'active' AND included_remaining_bytes > 0
-                         ORDER BY granted_at ASC, grant_id ASC",
+                         WHERE user_id = ?1 AND status = 'active'
+                         ORDER BY granted_at ASC, CASE WHEN grant_id LIKE 'mgr_legacy_%' THEN 0 ELSE 1 END ASC, grant_id ASC",
                     )?;
                     let grants = g_stmt
                         .query_map(params![rep.user_id], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, i64>(3)?,
+                            ))
                         })?
                         .collect::<Result<Vec<_>, _>>()?;
                     drop(g_stmt);
 
-                    let mut rem = rep.bytes;
-                    let mut deducted = 0i64;
-                    for (grant_id, g_rem) in grants {
-                        if rem <= 0 {
-                            break;
+                    let grant_inputs: Vec<MembershipGrantWindowInput> = grants
+                        .into_iter()
+                        .map(|(grant_id, granted_at_str, days, g_rem)| {
+                            let dt = DateTime::parse_from_rfc3339(&granted_at_str)
+                                .map(|d| d.with_timezone(&Utc))
+                                .unwrap_or(now);
+                            MembershipGrantWindowInput {
+                                grant_id,
+                                granted_at: dt,
+                                days,
+                                included_remaining_bytes: g_rem.max(0),
+                            }
+                        })
+                        .collect();
+                    let windows = compute_chained_membership_windows(&grant_inputs);
+
+                    if let Some(active_win) = select_active_membership_window(&windows, now) {
+                        let take = rep.bytes.min(active_win.included_remaining_bytes);
+                        if take > 0 {
+                            tx.execute(
+                                "UPDATE membership_grants
+                                 SET included_remaining_bytes = included_remaining_bytes - ?2
+                                 WHERE grant_id = ?1",
+                                params![active_win.grant_id, take],
+                            )?;
                         }
-                        let take = rem.min(g_rem);
-                        tx.execute(
-                            "UPDATE membership_grants
-                             SET included_remaining_bytes = included_remaining_bytes - ?2
-                             WHERE grant_id = ?1",
-                            params![grant_id, take],
-                        )?;
-                        rem -= take;
-                        deducted += take;
+                        let updated_inc = active_win.included_remaining_bytes.saturating_sub(take);
+                        (take, updated_inc)
+                    } else {
+                        (0, 0)
                     }
-                    let updated_inc: i64 = tx.query_row(
-                        "SELECT COALESCE(SUM(included_remaining_bytes), 0)
-                         FROM membership_grants
-                         WHERE user_id = ?1 AND status = 'active'",
-                        params![rep.user_id],
-                        |r| r.get(0),
-                    )?;
-                    (deducted, updated_inc)
                 } else {
                     let take = rep.bytes.min(inc);
                     (take, inc.saturating_sub(take))

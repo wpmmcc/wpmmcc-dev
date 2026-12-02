@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Check,
   Copy,
+  Mail,
   PlusCircle,
   RefreshCw,
   Share2,
@@ -10,11 +11,18 @@ import {
   X,
 } from "lucide-react";
 import {
+  acceptSharedProjectInvitation,
   apiRequest,
+  declineSharedProjectInvitation,
+  fetchMyInvitations,
+  fetchProjectInvitations,
   fetchSharedProjectMembers,
+  inviteSharedProjectMember,
   removeSharedProjectMember,
+  revokeSharedProjectInvitation,
   type PortalMe,
   type PortalSharedProject,
+  type SharedProjectInvitationItem,
   type SharedProjectMemberItem,
 } from "../api";
 
@@ -42,19 +50,55 @@ export default function SharedProjectsPanel({
   const [busyInvite, setBusyInvite] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Member list & removal state
+  // Member list, project invitations & removal state
   const [managingProjectId, setManagingProjectId] = useState<string | null>(null);
   const [membersByProject, setMembersByProject] = useState<
     Record<string, SharedProjectMemberItem[]>
   >({});
+  const [projectInvitationsByProject, setProjectInvitationsByProject] = useState<
+    Record<string, SharedProjectInvitationItem[]>
+  >({});
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [removingUserId, setRemovingUserId] = useState<string | null>(null);
+  const [revokingInvitationId, setRevokingInvitationId] = useState<string | null>(null);
+
+  // K29: Incoming invitations inbox ("我的协作邀请")
+  const [myInvitations, setMyInvitations] = useState<SharedProjectInvitationItem[]>([]);
+  const [loadingMyInvitations, setLoadingMyInvitations] = useState(false);
+  const [respondingInvitationId, setRespondingInvitationId] = useState<string | null>(null);
 
   const effectiveProjectId =
     selectedSharedId.trim() || sharedProjects[0]?.shared_project_id || "";
 
   const managedProject =
     sharedProjects.find((p) => p.shared_project_id === managingProjectId) ?? null;
+
+  const loadMyInvitations = useCallback(async () => {
+    if (!token) {
+      setMyInvitations([]);
+      return;
+    }
+    setLoadingMyInvitations(true);
+    try {
+      const items = await fetchMyInvitations(apiBase, token);
+      setMyInvitations(items);
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? `加载我的协作邀请失败：${err.message}` : "加载我的协作邀请失败",
+        "error"
+      );
+    } finally {
+      setLoadingMyInvitations(false);
+    }
+  }, [apiBase, onNotify, token]);
+
+  useEffect(() => {
+    if (token) {
+      void loadMyInvitations();
+    } else {
+      setMyInvitations([]);
+    }
+  }, [apiBase, token, loadMyInvitations]);
 
   const loadProjectMembers = async (projectId: string) => {
     if (!token) {
@@ -68,13 +112,88 @@ export default function SharedProjectsPanel({
         ...prev,
         [projectId]: resp.members,
       }));
+      const proj = sharedProjects.find((p) => p.shared_project_id === projectId);
+      const isOwner =
+        proj?.my_role === "owner" ||
+        (!!me?.user_id && proj?.owner_user_id === me.user_id);
+      if (isOwner) {
+        try {
+          const sentInvites = await fetchProjectInvitations(apiBase, token, projectId);
+          setProjectInvitationsByProject((prev) => ({
+            ...prev,
+            [projectId]: sentInvites,
+          }));
+        } catch {
+          // Non-owner or transient error: ignore sent invitations fetch
+        }
+      }
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : "加载共享项目成员列表失败",
+        err instanceof Error ? "加载共享项目成员列表失败：" + err.message : "加载共享项目成员列表失败",
         "error"
       );
     } finally {
       setLoadingMembers(false);
+    }
+  };
+
+  const handleAcceptInvitation = async (inv: SharedProjectInvitationItem) => {
+    if (!token) return;
+    setRespondingInvitationId(inv.invitation_id);
+    try {
+      const resp = await acceptSharedProjectInvitation(
+        apiBase,
+        token,
+        inv.invitation_id
+      );
+      onNotify(
+        `已接受协作邀请并加入共享项目 ${inv.project_name} (${resp.shared_project_id})。`,
+        "success"
+      );
+      await Promise.all([loadMyInvitations(), onRefreshProjects()]);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "接受协作邀请失败", "error");
+    } finally {
+      setRespondingInvitationId(null);
+    }
+  };
+
+  const handleDeclineInvitation = async (inv: SharedProjectInvitationItem) => {
+    if (!token) return;
+    setRespondingInvitationId(inv.invitation_id);
+    try {
+      await declineSharedProjectInvitation(apiBase, token, inv.invitation_id);
+      onNotify(
+        `已拒绝共享项目 ${inv.project_name} (${inv.shared_project_id}) 的协作邀请。`,
+        "info"
+      );
+      await loadMyInvitations();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "拒绝协作邀请失败", "error");
+    } finally {
+      setRespondingInvitationId(null);
+    }
+  };
+
+  const handleRevokeSentInvitation = async (
+    projectId: string,
+    inv: SharedProjectInvitationItem
+  ) => {
+    if (!token) return;
+    setRevokingInvitationId(inv.invitation_id);
+    try {
+      await revokeSharedProjectInvitation(
+        apiBase,
+        token,
+        projectId,
+        inv.invitation_id
+      );
+      onNotify(`已撤回发往 ${inv.invitee_email} 的协作邀请。`, "info");
+      await loadProjectMembers(projectId);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "撤回协作邀请失败", "error");
+    } finally {
+      setRevokingInvitationId(null);
     }
   };
 
@@ -145,9 +264,9 @@ export default function SharedProjectsPanel({
     }
   };
 
-  const handleAddMember = async () => {
+  const handleSendInvitation = async () => {
     if (!token) {
-      onNotify("请先登录账号后再邀请共享协作成员。", "error");
+      onNotify("请先登录账号后再发送共享项目协作邀请。", "error");
       return;
     }
     if (!effectiveProjectId || !inviteMemberEmail.trim()) {
@@ -156,30 +275,23 @@ export default function SharedProjectsPanel({
     }
     setBusyInvite(true);
     try {
-      const resp = await apiRequest<{
-        ok: boolean;
-        shared_project_id: string;
-        member_user_id: string;
-      }>(
+      const resp = await inviteSharedProjectMember(
         apiBase,
-        `/v1/shared-projects/${encodeURIComponent(effectiveProjectId)}/members`,
         token,
-        {
-          method: "POST",
-          body: JSON.stringify({ email_or_id: inviteMemberEmail.trim() }),
-        }
+        effectiveProjectId,
+        inviteMemberEmail.trim()
       );
       setInviteMemberEmail("");
       onNotify(
-        `已将成员 ${resp.member_user_id} 加入项目 ${resp.shared_project_id}（每项目上限 5 人，须为有效 Pro 会员）。`,
+        resp.message ||
+          "如果该邮箱满足协作条件，邀请已发送至对方收件箱。",
         "success"
       );
-      await onRefreshProjects();
-      if (managingProjectId === resp.shared_project_id) {
-        await loadProjectMembers(resp.shared_project_id);
+      if (managingProjectId === effectiveProjectId) {
+        await loadProjectMembers(effectiveProjectId);
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "邀请成员失败", "error");
+      onNotify(err instanceof Error ? err.message : "发送协作邀请失败", "error");
     } finally {
       setBusyInvite(false);
     }
@@ -252,14 +364,113 @@ export default function SharedProjectsPanel({
           <button
             type="button"
             disabled={busyInvite}
-            onClick={() => void handleAddMember()}
+            onClick={() => void handleSendInvitation()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 font-semibold text-slate-900 hover:bg-slate-100 disabled:opacity-50"
           >
-            <Users className="h-3.5 w-3.5" />
-            {busyInvite ? "邀请中..." : "邀请成员"}
+            <Mail className="h-3.5 w-3.5" />
+            {busyInvite ? "发送邀请中..." : "发送协作邀请"}
           </button>
         </div>
       </div>
+
+      {/* K29: Incoming Invitations Inbox ("我的协作邀请") */}
+      {token && (
+        <div
+          data-testid="my-invitations-inbox"
+          className="space-y-2.5 rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-slate-900">
+              <Mail className="h-4 w-4 text-indigo-600" />
+              <span>我的协作邀请</span>
+              {myInvitations.filter((i) => i.status === "pending").length > 0 && (
+                <span className="rounded-full bg-indigo-600 px-2 py-0.5 text-[10px] font-semibold text-white">
+                  {myInvitations.filter((i) => i.status === "pending").length} 待处理
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={loadingMyInvitations}
+              onClick={() => void loadMyInvitations()}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${loadingMyInvitations ? "animate-spin" : ""}`}
+              />
+              刷新邀请
+            </button>
+          </div>
+          {myInvitations.length === 0 ? (
+            <p className="text-[11px] text-slate-500">
+              {loadingMyInvitations
+                ? "正在加载协作邀请收件箱..."
+                : "暂无收到的共享项目协作邀请；所有协作加入均需经您在此显式同意。"}
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {myInvitations.map((inv) => {
+                const isPending = inv.status === "pending";
+                const isBusy = respondingInvitationId === inv.invitation_id;
+                return (
+                  <div
+                    key={inv.invitation_id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-slate-900">
+                          {inv.project_name}
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-500">
+                          {inv.shared_project_id}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                            inv.status === "pending"
+                              ? "bg-amber-100 text-amber-800"
+                              : inv.status === "accepted"
+                              ? "bg-emerald-100 text-emerald-800"
+                              : "bg-slate-100 text-slate-600"
+                          }`}
+                        >
+                          {inv.status}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        邀请人：{inv.inviter_email || inv.inviter_user_id} · 有效期至{" "}
+                        {new Date(inv.expires_at).toLocaleString()}
+                      </div>
+                    </div>
+                    {isPending && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleAcceptInvitation(inv)}
+                          className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                        >
+                          <Check className="h-3 w-3" />
+                          {isBusy ? "处理中..." : "接受邀请"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleDeclineInvitation(inv)}
+                          className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                        >
+                          <X className="h-3 w-3" />
+                          拒绝
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Shared Projects Grid */}
       {!token ? (
@@ -479,6 +690,62 @@ export default function SharedProjectsPanel({
                     })}
                   </tbody>
                 </table>
+              </div>
+            );
+          })()}
+
+          {/* Owner view of sent invitations for this project */}
+          {(() => {
+            const isOwner =
+              managedProject.my_role === "owner" ||
+              (!!me?.user_id && managedProject.owner_user_id === me.user_id);
+            const sentInvites =
+              projectInvitationsByProject[managedProject.shared_project_id] ?? [];
+            if (!isOwner || sentInvites.length === 0) {
+              return null;
+            }
+            return (
+              <div className="space-y-2 border-t border-emerald-200/80 pt-3">
+                <div className="text-[11px] font-semibold text-slate-700">
+                  已发出的协作邀请（仅项目所有者可见）
+                </div>
+                <div className="space-y-1.5">
+                  {sentInvites.map((inv) => (
+                    <div
+                      key={inv.invitation_id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-slate-900">
+                          {inv.invitee_email}
+                        </span>
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                          {inv.status}
+                        </span>
+                        <span className="text-[10px] text-slate-400">
+                          截止 {new Date(inv.expires_at).toLocaleString()}
+                        </span>
+                      </div>
+                      {inv.status === "pending" && (
+                        <button
+                          type="button"
+                          disabled={revokingInvitationId === inv.invitation_id}
+                          onClick={() =>
+                            void handleRevokeSentInvitation(
+                              managedProject.shared_project_id,
+                              inv
+                            )
+                          }
+                          className="rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                        >
+                          {revokingInvitationId === inv.invitation_id
+                            ? "撤回中..."
+                            : "撤回邀请"}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
               </div>
             );
           })()}

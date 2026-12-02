@@ -37,8 +37,13 @@ pub const OFFICIAL_SYSTEM_EMAIL: &str = "official@wpmmcc.dev";
 pub const MIGRATION_0008_LEGACY_REFUND_V2: &str = "0008_reconcile_legacy_refund_grants_v2";
 pub const DEFAULT_RELAY_ID: &str = "relay-default";
 pub const DEFAULT_RELAY_RESERVATION_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_RELAY_RESERVATION_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_RESERVATION_RECLAIM_GRACE_SECS: i64 = 60;
 pub const DEFAULT_RELAY_TICKET_TTL_SECS: i64 = 600;
+pub const MAX_INVITATIONS_PER_INVITER_PER_HOUR: u32 = 20;
+pub const MAX_PENDING_INVITATIONS_PER_PROJECT: i64 = 50;
+pub const MAX_PENDING_INVITATIONS_PER_INVITEE: i64 = 100;
+pub const DEFAULT_GRANT_WEBHOOK_HMAC_SECRET: &str = "dev-grant-webhook-hmac-secret";
 
 #[derive(Clone)]
 pub struct CloudDb {
@@ -112,6 +117,54 @@ fn ensure_sqlite_column(
         conn.execute(&alter, [])?;
     }
     Ok(())
+}
+
+fn ensure_sqlite_invitations_allow_declined(conn: &mut Connection) -> Result<(), CloudError> {
+    let table_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'shared_project_invitations'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(sql) = table_sql else {
+        return Ok(());
+    };
+    if sql.contains("'declined'") {
+        return Ok(());
+    }
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    let rebuild_res: Result<(), CloudError> = (|| {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE shared_project_invitations_new (
+                id TEXT PRIMARY KEY,
+                shared_project_id TEXT NOT NULL REFERENCES shared_projects(id),
+                inviter_user_id TEXT NOT NULL REFERENCES users(id),
+                invitee_user_id TEXT NOT NULL REFERENCES users(id),
+                invitee_email TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'declined', 'revoked', 'expired')),
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                responded_at TEXT
+            );
+            INSERT INTO shared_project_invitations_new
+                (id, shared_project_id, inviter_user_id, invitee_user_id, invitee_email, token_hash, status, expires_at, created_at, responded_at)
+            SELECT id, shared_project_id, inviter_user_id, invitee_user_id, invitee_email, token_hash, status, expires_at, created_at, responded_at
+            FROM shared_project_invitations;
+            DROP TABLE shared_project_invitations;
+            ALTER TABLE shared_project_invitations_new RENAME TO shared_project_invitations;
+            CREATE INDEX IF NOT EXISTS idx_shr_inv_project_status
+                ON shared_project_invitations (shared_project_id, status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_shr_inv_invitee_status
+                ON shared_project_invitations (invitee_user_id, status, expires_at);",
+        )?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+    rebuild_res
 }
 
 fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
@@ -208,6 +261,8 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             status TEXT NOT NULL CHECK (status IN ('active', 'settled', 'expired', 'released')),
             expires_at INTEGER NOT NULL,
             claimed_instance_id TEXT,
+            claimed_ledger_id TEXT,
+            claimed_fencing_epoch INTEGER,
             claimed_at TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
@@ -357,7 +412,7 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             invitee_user_id TEXT NOT NULL REFERENCES users(id),
             invitee_email TEXT NOT NULL,
             token_hash TEXT NOT NULL UNIQUE,
-            status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'revoked', 'expired')),
+            status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'declined', 'revoked', 'expired')),
             expires_at TEXT NOT NULL,
             created_at TEXT NOT NULL,
             responded_at TEXT
@@ -366,6 +421,28 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             ON shared_project_invitations (shared_project_id, status, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_shr_inv_invitee_status
             ON shared_project_invitations (invitee_user_id, status, expires_at);
+
+        CREATE TABLE IF NOT EXISTS grant_webhook_nonces (
+            nonce TEXT PRIMARY KEY,
+            template_id TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_grant_webhook_nonces_exp
+            ON grant_webhook_nonces (expires_at);
+
+        CREATE TABLE IF NOT EXISTS auth_exchange_codes (
+            code_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id),
+            code_challenge TEXT,
+            manual_mode INTEGER NOT NULL DEFAULT 0,
+            device_name TEXT NOT NULL DEFAULT '',
+            expires_at TEXT NOT NULL,
+            consumed_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_auth_exchange_codes_user
+            ON auth_exchange_codes (user_id, expires_at);
 
         CREATE TABLE IF NOT EXISTS admin_users (
             id TEXT PRIMARY KEY,
@@ -453,7 +530,21 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
         "claimed_instance_id",
         "TEXT",
     )?;
+    ensure_sqlite_column(
+        conn,
+        "relay_quota_reservations",
+        "claimed_ledger_id",
+        "TEXT",
+    )?;
+    ensure_sqlite_column(
+        conn,
+        "relay_quota_reservations",
+        "claimed_fencing_epoch",
+        "INTEGER",
+    )?;
     ensure_sqlite_column(conn, "relay_quota_reservations", "claimed_at", "TEXT")?;
+
+    ensure_sqlite_invitations_allow_declined(conn)?;
 
     ensure_sqlite_column(conn, "shared_projects", "key_epoch", "INTEGER NOT NULL DEFAULT 1")?;
     ensure_sqlite_column(conn, "shared_project_members", "public_key_b64", "TEXT")?;

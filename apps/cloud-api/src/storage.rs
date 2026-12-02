@@ -40,6 +40,13 @@ impl TemplateObjectStore {
         Self::LocalDisk { base_dir }
     }
 
+    pub fn local_base_dir(&self) -> Option<&Path> {
+        match self {
+            Self::LocalDisk { base_dir } => Some(base_dir.as_path()),
+            Self::S3Compatible { .. } => None,
+        }
+    }
+
     pub fn s3(cfg: S3Config) -> Result<Self, CloudError> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))

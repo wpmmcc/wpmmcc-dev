@@ -15,18 +15,25 @@ use crate::{
         BeginRefundAttemptOutcome, MarkRefundPendingOutcome,
     },
     auth::{
-        AuthedUser, EmailOutboxAdminItem, EmailOutboxRecord, EmailOutboxStatusCounts, MeQuotaData,
-        SessionInfo,
+        AuthedUser, DesktopExchangeSessionResult, EmailOutboxAdminItem, EmailOutboxRecord,
+        EmailOutboxStatusCounts, MeQuotaData, SessionInfo, build_desktop_device_id,
+        verify_pkce_s256_verifier,
     },
-    billing::{OrderRecord, RelayUsageItem, UserRelayBalance, compute_chained_membership_expiry},
+    billing::{
+        MembershipGrantWindowInput, OrderRecord, RelayUsageItem, UserRelayBalance,
+        compute_chained_membership_windows, select_active_membership_window,
+    },
     collab::{
-        AcceptInvitationResult, CreatedInvitationResult, PeerEntry, RelayReservationClaimResult,
-        ReservedRelayTicketGrant, SharedProjectInvitationItem, SharedProjectMemberItem,
+        AcceptInvitationResult, CreatedInvitationResult, DeclineInvitationResult, PeerEntry,
+        RelayReservationClaimResult, ReservedRelayTicketGrant, SharedProjectInvitationItem,
+        SharedProjectMemberItem,
     },
     db::{
         DEFAULT_RELAY_RESERVATION_BYTES, MAX_ACTIVE_DEVICES_PER_USER,
-        MAX_MEMBERS_PER_SHARED_PROJECT, MAX_PUBLISHED_TEMPLATES, MAX_SHARED_PROJECTS_PER_USER,
-        MIGRATION_0008_LEGACY_REFUND_V2, ONE_TB_BYTES, next_ledger_id,
+        MAX_MEMBERS_PER_SHARED_PROJECT, MAX_PENDING_INVITATIONS_PER_INVITEE,
+        MAX_PENDING_INVITATIONS_PER_PROJECT, MAX_PUBLISHED_TEMPLATES, MAX_RELAY_RESERVATION_BYTES,
+        MAX_SHARED_PROJECTS_PER_USER, MIGRATION_0008_LEGACY_REFUND_V2, ONE_TB_BYTES,
+        next_ledger_id,
     },
     templates::{
         NewTemplateRecord, NewTemplateVersionRecord, TemplateCatalogItem, TemplateListFilters,
@@ -56,6 +63,8 @@ pub const PG_MIGRATION_0011: &str =
     include_str!("../migrations/0011_stage3_cloud_ops_extensions.sql");
 pub const PG_MIGRATION_0012: &str =
     include_str!("../migrations/0012_relay_reservation_instance_claim.sql");
+pub const PG_MIGRATION_0013: &str =
+    include_str!("../migrations/0013_security_collab_and_relay_fencing.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -70,6 +79,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0010", PG_MIGRATION_0010),
     ("0011", PG_MIGRATION_0011),
     ("0012", PG_MIGRATION_0012),
+    ("0013", PG_MIGRATION_0013),
 ];
 
 /// PostgreSQL transactional advisory lock SQL statements (ISS-17 / N-41).
@@ -87,6 +97,7 @@ pub const PG_LOCK_ORDER_REFUND_SQL: &str =
 pub const EXPECTED_TABLES: &[&str] = &[
     "users",
     "sessions",
+    "auth_exchange_codes",
     "email_verifications",
     "password_resets",
     "email_outbox",
@@ -106,6 +117,7 @@ pub const EXPECTED_TABLES: &[&str] = &[
     "template_versions",
     "template_grants",
     "template_invite_codes",
+    "grant_webhook_nonces",
     "shared_projects",
     "shared_project_members",
     "shared_project_invitations",
@@ -399,13 +411,60 @@ impl PgMirrorStore {
         .await
         .map_err(|e| map_pg_err("查询中转配额失败", e))?;
 
-        let (included_bytes, topup_bytes, used_bytes) = match quota_row {
+        let (raw_included_bytes, topup_bytes, used_bytes) = match quota_row {
             Some(r) => (
                 r.try_get::<i64, _>(0).map_err(map_row_err)?,
                 r.try_get::<i64, _>(1).map_err(map_row_err)?,
                 r.try_get::<i64, _>(2).map_err(map_row_err)?,
             ),
             None => (0, 0, 0),
+        };
+
+        // K01: Compute live active-cycle included relay remaining bytes when a grant ledger exists.
+        let grant_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM membership_grants WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("统计会员授权批次失败", e))?;
+        let included_bytes = if grant_count > 0 {
+            let now = Utc::now();
+            let g_rows = sqlx::query(
+                "SELECT grant_id,
+                        to_char(granted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                        days::BIGINT,
+                        included_remaining_bytes
+                 FROM membership_grants
+                 WHERE user_id = $1 AND status = 'active'
+                 ORDER BY granted_at ASC, CASE WHEN grant_id LIKE 'mgr_legacy_%' THEN 0 ELSE 1 END ASC, grant_id ASC",
+            )
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("读取有效会员周期批次失败", e))?;
+            let mut inputs = Vec::with_capacity(g_rows.len());
+            for r in g_rows {
+                let grant_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+                let granted_str = r.try_get::<String, _>(1).map_err(map_row_err)?;
+                let days = r.try_get::<i64, _>(2).map_err(map_row_err)?;
+                let rem_bytes = r.try_get::<i64, _>(3).map_err(map_row_err)?;
+                let dt = DateTime::parse_from_rfc3339(&granted_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or(now);
+                inputs.push(MembershipGrantWindowInput {
+                    grant_id,
+                    granted_at: dt,
+                    days,
+                    included_remaining_bytes: rem_bytes.max(0),
+                });
+            }
+            let windows = compute_chained_membership_windows(&inputs);
+            select_active_membership_window(&windows, now)
+                .map(|w| w.included_remaining_bytes)
+                .unwrap_or(0)
+        } else {
+            raw_included_bytes
         };
 
         let published_templates_count: i64 = sqlx::query_scalar(
@@ -589,6 +648,12 @@ impl PgMirrorStore {
             .await
             .map_err(|e| map_pg_err("清理旧设备会话失败", e))?;
 
+        sqlx::query("DELETE FROM auth_exchange_codes WHERE user_id = $1")
+            .bind(&user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("清理一次性桌面换取码失败", e))?;
+
         tx.commit()
             .await
             .map_err(|e| map_pg_err("提交密码重置事务失败", e))?;
@@ -638,6 +703,201 @@ impl PgMirrorStore {
             .await
             .map_err(|e| map_pg_err("吊销设备会话失败", e))?;
         Ok(res.rows_affected())
+    }
+
+    pub async fn revoke_session_by_token(
+        &self,
+        user_id: &str,
+        token: &str,
+    ) -> Result<Option<String>, CloudError> {
+        sqlx::query_scalar(
+            "DELETE FROM sessions WHERE user_id = $1 AND token = $2 RETURNING device_id",
+        )
+        .bind(user_id)
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("吊销当前登录会话失败", e))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_desktop_exchange_code(
+        &self,
+        code_hash: &str,
+        user_id: &str,
+        code_challenge: Option<&str>,
+        manual_mode: bool,
+        device_name: &str,
+        now_str: &str,
+        exp_str: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        sqlx::query("DELETE FROM auth_exchange_codes WHERE expires_at <= NOW()")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("清理过期一次性桌面换取码失败", e))?;
+        sqlx::query(
+            "INSERT INTO auth_exchange_codes
+             (code_hash, user_id, code_challenge, manual_mode, device_name, expires_at, consumed_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6::timestamptz, NULL, $7::timestamptz)",
+        )
+        .bind(code_hash)
+        .bind(user_id)
+        .bind(code_challenge)
+        .bind(manual_mode)
+        .bind(device_name)
+        .bind(exp_str)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入一次性桌面换取码失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交一次性桌面换取码事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn exchange_desktop_code(
+        &self,
+        code_hash: &str,
+        code_verifier: Option<&str>,
+        req_device_name: Option<&str>,
+    ) -> Result<DesktopExchangeSessionResult, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let row = sqlx::query(
+            "SELECT c.user_id, c.code_challenge, c.manual_mode, c.device_name,
+                    (c.expires_at <= NOW()), (c.consumed_at IS NOT NULL), u.email, u.status
+             FROM auth_exchange_codes c
+             JOIN users u ON u.id = c.user_id
+             WHERE c.code_hash = $1
+             FOR UPDATE",
+        )
+        .bind(code_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询一次性桌面换取码失败", e))?;
+
+        let Some(r) = row else {
+            return Err(CloudError::Unauthorized(
+                "一次性桌面登录码无效".to_string(),
+            ));
+        };
+        let user_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let code_challenge = r.try_get::<Option<String>, _>(1).map_err(map_row_err)?;
+        let manual_mode = r.try_get::<bool, _>(2).map_err(map_row_err)?;
+        let stored_device_name = r.try_get::<String, _>(3).map_err(map_row_err)?;
+        let is_expired = r.try_get::<bool, _>(4).map_err(map_row_err)?;
+        let is_consumed = r.try_get::<bool, _>(5).map_err(map_row_err)?;
+        let email = r.try_get::<String, _>(6).map_err(map_row_err)?;
+        let user_status = r.try_get::<String, _>(7).map_err(map_row_err)?;
+
+        if is_consumed {
+            return Err(CloudError::Unauthorized(
+                "一次性桌面登录码已被使用".to_string(),
+            ));
+        }
+        if is_expired {
+            return Err(CloudError::Unauthorized(
+                "一次性桌面登录码已过期".to_string(),
+            ));
+        }
+        if user_status == "system" {
+            return Err(CloudError::Unauthorized("系统保留账号禁止登录".to_string()));
+        }
+        if user_status == "deleted" {
+            return Err(CloudError::Unauthorized("账号已注销".to_string()));
+        }
+        if user_status == "banned" {
+            return Err(CloudError::ForbiddenQuota(
+                "账号已被管理员封禁".to_string(),
+            ));
+        }
+
+        if let Some(ref expected_challenge) = code_challenge {
+            let verifier = code_verifier
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CloudError::Unauthorized("缺少 PKCE code_verifier".to_string())
+                })?;
+            verify_pkce_s256_verifier(verifier, expected_challenge)?;
+        } else if !manual_mode {
+            return Err(CloudError::Unauthorized(
+                "登录码缺少 PKCE 绑定，拒绝核销".to_string(),
+            ));
+        }
+
+        let upd = sqlx::query(
+            "UPDATE auth_exchange_codes
+             SET consumed_at = NOW()
+             WHERE code_hash = $1 AND consumed_at IS NULL",
+        )
+        .bind(code_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("核销一次性桌面换取码失败", e))?;
+        if upd.rows_affected() != 1 {
+            return Err(CloudError::Unauthorized(
+                "一次性桌面登录码已被使用".to_string(),
+            ));
+        }
+
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let sess_exp_str = (now + Duration::days(30)).to_rfc3339();
+        let desktop_device_id = build_desktop_device_id(req_device_name, &stored_device_name);
+        let access_token = format!("wpt_{}", Uuid::new_v4().simple());
+
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1 AND expires_at <= NOW()")
+            .bind(&user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("清理过期会话失败", e))?;
+
+        let active_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM sessions WHERE user_id = $1")
+                .bind(&user_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("统计活跃设备会话数失败", e))?;
+        if active_count >= MAX_ACTIVE_DEVICES_PER_USER {
+            let excess = active_count - MAX_ACTIVE_DEVICES_PER_USER + 1;
+            sqlx::query(
+                "DELETE FROM sessions WHERE token IN (
+                    SELECT token FROM sessions WHERE user_id = $1 ORDER BY created_at ASC LIMIT $2
+                )",
+            )
+            .bind(&user_id)
+            .bind(excess)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("淘汰最旧设备会话失败", e))?;
+        }
+
+        sqlx::query(
+            "INSERT INTO sessions (token, user_id, device_id, created_at, expires_at)
+             VALUES ($1, $2, $3, $4::timestamptz, $5::timestamptz)",
+        )
+        .bind(&access_token)
+        .bind(&user_id)
+        .bind(&desktop_device_id)
+        .bind(&now_str)
+        .bind(&sess_exp_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("签发独立桌面设备会话失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交桌面换取码会话事务失败", e))?;
+
+        Ok(DesktopExchangeSessionResult {
+            access_token,
+            device_id: desktop_device_id,
+            user_id,
+            email,
+            expires_at: sess_exp_str,
+        })
     }
 
     pub async fn get_user_password_hash(&self, user_id: &str) -> Result<Option<String>, CloudError> {
@@ -883,6 +1143,11 @@ impl PgMirrorStore {
             .execute(&mut *tx)
             .await
             .map_err(|e| map_pg_err("吊销已注销用户会话失败", e))?;
+        sqlx::query("DELETE FROM auth_exchange_codes WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("清理已注销用户一次性换取码失败", e))?;
         sqlx::query("DELETE FROM email_verifications WHERE user_id = $1")
             .bind(user_id)
             .execute(&mut *tx)
@@ -1297,7 +1562,7 @@ impl PgMirrorStore {
         .unwrap_or(0)
         .max(0);
         let grant_id = format!("mgr_legacy_{user_id}");
-        let now_str = now.to_rfc3339();
+        let legacy_granted_str = (now - chrono::Duration::milliseconds(1)).to_rfc3339();
         sqlx::query(
             "INSERT INTO membership_grants
              (grant_id, user_id, order_id, days, included_bytes, included_remaining_bytes, status, granted_at, revoked_at)
@@ -1308,7 +1573,7 @@ impl PgMirrorStore {
         .bind(user_id)
         .bind(rem_days_i32)
         .bind(inc)
-        .bind(&now_str)
+        .bind(&legacy_granted_str)
         .execute(&mut **tx)
         .await
         .map_err(|e| map_pg_err("回填历史会员授权批次失败", e))?;
@@ -1367,34 +1632,43 @@ impl PgMirrorStore {
     ) -> Result<Option<String>, CloudError> {
         Self::ensure_legacy_membership_backfilled_tx(tx, user_id, now).await?;
         let rows = sqlx::query(
-            "SELECT to_char(granted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+            "SELECT grant_id,
+                    to_char(granted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
                     days::BIGINT,
                     included_remaining_bytes
              FROM membership_grants
              WHERE user_id = $1 AND status = 'active'
-             ORDER BY granted_at ASC, grant_id ASC",
+             ORDER BY granted_at ASC, CASE WHEN grant_id LIKE 'mgr_legacy_%' THEN 0 ELSE 1 END ASC, grant_id ASC",
         )
         .bind(user_id)
         .fetch_all(&mut **tx)
         .await
         .map_err(|e| map_pg_err("读取有效会员授权批次失败", e))?;
 
-        let mut parsed = Vec::with_capacity(rows.len());
-        let mut active_included_sum: i64 = 0;
+        let mut inputs = Vec::with_capacity(rows.len());
         for r in rows {
-            let granted_str = r.try_get::<String, _>(0).map_err(map_row_err)?;
-            let days = r.try_get::<i64, _>(1).map_err(map_row_err)?;
-            let rem_bytes = r.try_get::<i64, _>(2).map_err(map_row_err)?;
+            let grant_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+            let granted_str = r.try_get::<String, _>(1).map_err(map_row_err)?;
+            let days = r.try_get::<i64, _>(2).map_err(map_row_err)?;
+            let rem_bytes = r.try_get::<i64, _>(3).map_err(map_row_err)?;
             let dt = DateTime::parse_from_rfc3339(&granted_str)
                 .map(|d| d.with_timezone(&Utc))
                 .unwrap_or(now);
-            parsed.push((dt, days));
-            active_included_sum = active_included_sum.saturating_add(rem_bytes.max(0));
+            inputs.push(MembershipGrantWindowInput {
+                grant_id,
+                granted_at: dt,
+                days,
+                included_remaining_bytes: rem_bytes.max(0),
+            });
         }
 
-        if let Some(exp_dt) = compute_chained_membership_expiry(&parsed) {
+        let windows = compute_chained_membership_windows(&inputs);
+        if let Some(exp_dt) = windows.last().map(|w| w.end) {
             let status = if exp_dt > now { "active" } else { "expired" };
             let exp_str = exp_dt.to_rfc3339();
+            let active_included_bytes = select_active_membership_window(&windows, now)
+                .map(|w| w.included_remaining_bytes)
+                .unwrap_or(0);
             sqlx::query(
                 "INSERT INTO memberships (user_id, status, expires_at, updated_at)
                  VALUES ($1, $2, $3::timestamptz, NOW())
@@ -1418,7 +1692,7 @@ impl PgMirrorStore {
                    updated_at = NOW()",
             )
             .bind(user_id)
-            .bind(active_included_sum)
+            .bind(active_included_bytes)
             .execute(&mut **tx)
             .await
             .map_err(|e| map_pg_err("同步会员赠送中转流量余额失败", e))?;
@@ -2265,11 +2539,15 @@ impl PgMirrorStore {
                 .map_err(|e| map_pg_err("查询会员授权批次数量失败", e))?;
 
                 let (from_inc, new_inc) = if grant_count > 0 {
+                    let now = Utc::now();
                     let g_rows = sqlx::query(
-                        "SELECT grant_id, included_remaining_bytes
+                        "SELECT grant_id,
+                                to_char(granted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                                days::BIGINT,
+                                included_remaining_bytes
                          FROM membership_grants
-                         WHERE user_id = $1 AND status = 'active' AND included_remaining_bytes > 0
-                         ORDER BY granted_at ASC, grant_id ASC
+                         WHERE user_id = $1 AND status = 'active'
+                         ORDER BY granted_at ASC, CASE WHEN grant_id LIKE 'mgr_legacy_%' THEN 0 ELSE 1 END ASC, grant_id ASC
                          FOR UPDATE",
                     )
                     .bind(&rep.user_id)
@@ -2277,38 +2555,43 @@ impl PgMirrorStore {
                     .await
                     .map_err(|e| map_pg_err("锁定有效会员赠送流量批次失败", e))?;
 
-                    let mut rem = rep.bytes;
-                    let mut deducted = 0i64;
+                    let mut inputs = Vec::with_capacity(g_rows.len());
                     for r in g_rows {
-                        if rem <= 0 {
-                            break;
-                        }
                         let grant_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
-                        let g_rem = r.try_get::<i64, _>(1).map_err(map_row_err)?;
-                        let take = rem.min(g_rem);
-                        sqlx::query(
-                            "UPDATE membership_grants
-                             SET included_remaining_bytes = included_remaining_bytes - $2
-                             WHERE grant_id = $1",
-                        )
-                        .bind(&grant_id)
-                        .bind(take)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| map_pg_err("FIFO 扣减会员赠送流量批次失败", e))?;
-                        rem -= take;
-                        deducted += take;
+                        let granted_str = r.try_get::<String, _>(1).map_err(map_row_err)?;
+                        let days = r.try_get::<i64, _>(2).map_err(map_row_err)?;
+                        let g_rem = r.try_get::<i64, _>(3).map_err(map_row_err)?;
+                        let dt = DateTime::parse_from_rfc3339(&granted_str)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or(now);
+                        inputs.push(MembershipGrantWindowInput {
+                            grant_id,
+                            granted_at: dt,
+                            days,
+                            included_remaining_bytes: g_rem.max(0),
+                        });
                     }
-                    let updated_inc: i64 = sqlx::query_scalar(
-                        "SELECT COALESCE(SUM(included_remaining_bytes), 0)::BIGINT
-                         FROM membership_grants
-                         WHERE user_id = $1 AND status = 'active'",
-                    )
-                    .bind(&rep.user_id)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(|e| map_pg_err("汇总会员剩余赠送流量失败", e))?;
-                    (deducted, updated_inc)
+                    let windows = compute_chained_membership_windows(&inputs);
+
+                    if let Some(active_win) = select_active_membership_window(&windows, now) {
+                        let take = rep.bytes.min(active_win.included_remaining_bytes);
+                        if take > 0 {
+                            sqlx::query(
+                                "UPDATE membership_grants
+                                 SET included_remaining_bytes = included_remaining_bytes - $2
+                                 WHERE grant_id = $1",
+                            )
+                            .bind(&active_win.grant_id)
+                            .bind(take)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| map_pg_err("扣减当期会员赠送流量批次失败", e))?;
+                        }
+                        let updated_inc = active_win.included_remaining_bytes.saturating_sub(take);
+                        (take, updated_inc)
+                    } else {
+                        (0, 0)
+                    }
                 } else {
                     let take = rep.bytes.min(inc);
                     (take, inc.saturating_sub(take))
@@ -2895,7 +3178,7 @@ impl PgMirrorStore {
         &self,
         user_id: &str,
         code_hash: &str,
-    ) -> Result<String, CloudError> {
+    ) -> Result<(String, bool), CloudError> {
         let mut tx = self.begin_tx().await?;
         if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
             return Err(CloudError::ForbiddenQuota(
@@ -2924,6 +3207,27 @@ impl PgMirrorStore {
         if expired {
             return Err(CloudError::BadRequest("兑换码已过期".to_string()));
         }
+
+        // K02: Idempotent redemption — return already_granted=true without incrementing used_count
+        // or failing on max_uses when the user already holds an active grant.
+        let already_granted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM template_grants
+                WHERE template_id = $1 AND grantee_user_id = $2 AND revoked_at IS NULL
+             )",
+        )
+        .bind(&tpl_id)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("检查已有模板授权失败", e))?;
+        if already_granted {
+            tx.commit()
+                .await
+                .map_err(|e| map_pg_err("提交幂等兑换码事务失败", e))?;
+            return Ok((tpl_id, true));
+        }
+
         if used_count >= max_uses {
             return Err(CloudError::ForbiddenQuota("兑换码领取人数已满".to_string()));
         }
@@ -2953,7 +3257,42 @@ impl PgMirrorStore {
         tx.commit()
             .await
             .map_err(|e| map_pg_err("提交兑换码事务失败", e))?;
-        Ok(tpl_id)
+        Ok((tpl_id, false))
+    }
+
+    pub async fn record_grant_webhook_nonce(
+        &self,
+        nonce: &str,
+        tpl_id: &str,
+        now_unix: i64,
+        expires_at: i64,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        sqlx::query("DELETE FROM grant_webhook_nonces WHERE expires_at <= $1")
+            .bind(now_unix)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("清理过期 Grant Webhook Nonce 失败", e))?;
+        let res = sqlx::query(
+            "INSERT INTO grant_webhook_nonces (nonce, template_id, expires_at, created_at)
+             VALUES ($1, $2, $3, NOW())
+             ON CONFLICT (nonce) DO NOTHING",
+        )
+        .bind(nonce)
+        .bind(tpl_id)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("记录 Grant Webhook Nonce 失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::Conflict(
+                "Webhook Nonce 已被使用（检测到重放请求）".to_string(),
+            ));
+        }
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交 Grant Webhook Nonce 事务失败", e))?;
+        Ok(())
     }
 
     pub async fn grant_webhook(&self, tpl_id: &str, target: &str) -> Result<String, CloudError> {
@@ -3360,45 +3699,6 @@ impl PgMirrorStore {
             return Err(CloudError::Unauthorized("仅共享项目所有者可发送协作邀请".to_string()));
         }
 
-        let target_row = sqlx::query(
-            "SELECT id, email, status FROM users WHERE email = $1 OR id = $2",
-        )
-        .bind(target.to_ascii_lowercase())
-        .bind(target)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| map_pg_err("查找被邀请用户失败", e))?;
-        let Some(tr) = target_row else {
-            return Err(CloudError::NotFound("被邀请用户未在官网注册".to_string()));
-        };
-        let target_uid = tr.try_get::<String, _>(0).map_err(map_row_err)?;
-        let target_email = tr.try_get::<String, _>(1).map_err(map_row_err)?;
-        let target_status = tr.try_get::<String, _>(2).map_err(map_row_err)?;
-
-        if target_status != "active" {
-            return Err(CloudError::BadRequest("被邀请用户状态不可用".to_string()));
-        }
-        if target_uid == owner_id {
-            return Err(CloudError::BadRequest("不能邀请项目所有者自己".to_string()));
-        }
-        if !Self::is_active_paid_member_tx(&mut tx, &target_uid).await? {
-            return Err(CloudError::ForbiddenQuota(
-                "被邀请成员须为有效付费会员（$15/年）".to_string(),
-            ));
-        }
-
-        let already_member: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM shared_project_members WHERE shared_project_id = $1 AND user_id = $2)",
-        )
-        .bind(proj_id)
-        .bind(&target_uid)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| map_pg_err("检查成员是否已存在失败", e))?;
-        if already_member {
-            return Err(CloudError::Conflict("该用户已经是共享项目成员".to_string()));
-        }
-
         let cur_members: i64 = sqlx::query_scalar(
             "SELECT COUNT(*)::BIGINT FROM shared_project_members WHERE shared_project_id = $1",
         )
@@ -3422,49 +3722,111 @@ impl PgMirrorStore {
         .await
         .map_err(|e| map_pg_err("过期历史协作邀请失败", e))?;
 
-        let dup_pending: bool = sqlx::query_scalar(
-            "SELECT EXISTS(
-                SELECT 1 FROM shared_project_invitations
-                WHERE shared_project_id = $1 AND invitee_user_id = $2 AND status = 'pending'
-             )",
+        let proj_pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM shared_project_invitations
+             WHERE shared_project_id = $1 AND status = 'pending'",
         )
         .bind(proj_id)
-        .bind(&target_uid)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| map_pg_err("检查重复待处理邀请失败", e))?;
-        if dup_pending {
-            return Err(CloudError::Conflict("该用户已存在待处理的邀请".to_string()));
+        .map_err(|e| map_pg_err("统计项目待处理协作邀请数失败", e))?;
+        if proj_pending >= MAX_PENDING_INVITATIONS_PER_PROJECT {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "该项目待处理协作邀请已达上限（{MAX_PENDING_INVITATIONS_PER_PROJECT} 条），请先清理过期或冗余邀请"
+            )));
         }
 
-        sqlx::query(
-            "INSERT INTO shared_project_invitations
-             (id, shared_project_id, inviter_user_id, invitee_user_id, invitee_email, token_hash, status, expires_at, created_at, responded_at)
-             VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7::timestamptz, $8::timestamptz, NULL)",
+        // K29 Strict Anti-Enumeration: silently skip creating the row when target fails any check.
+        let target_row = sqlx::query(
+            "SELECT id, email, status FROM users WHERE email = $1 OR id = $2",
         )
-        .bind(inv_id)
-        .bind(proj_id)
-        .bind(owner_user_id)
-        .bind(&target_uid)
-        .bind(&target_email)
-        .bind(token_hash)
-        .bind(exp_str)
-        .bind(now_str)
-        .execute(&mut *tx)
+        .bind(target.to_ascii_lowercase())
+        .bind(target)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| map_pg_err("写入协作邀请记录失败", e))?;
+        .map_err(|e| map_pg_err("查找被邀请用户失败", e))?;
+
+        let mut created = false;
+        if let Some(tr) = target_row {
+            let target_uid = tr.try_get::<String, _>(0).map_err(map_row_err)?;
+            let target_email = tr.try_get::<String, _>(1).map_err(map_row_err)?;
+            let target_status = tr.try_get::<String, _>(2).map_err(map_row_err)?;
+
+            if target_status == "active"
+                && target_uid != owner_id
+                && Self::is_active_paid_member_tx(&mut tx, &target_uid).await?
+            {
+                let already_member: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM shared_project_members WHERE shared_project_id = $1 AND user_id = $2)",
+                )
+                .bind(proj_id)
+                .bind(&target_uid)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("检查成员是否已存在失败", e))?;
+
+                let dup_pending: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM shared_project_invitations
+                        WHERE shared_project_id = $1 AND invitee_user_id = $2 AND status = 'pending'
+                     )",
+                )
+                .bind(proj_id)
+                .bind(&target_uid)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("检查重复待处理邀请失败", e))?;
+
+                let invitee_pending: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*)::BIGINT FROM shared_project_invitations
+                     WHERE invitee_user_id = $1 AND status = 'pending' AND expires_at > NOW()",
+                )
+                .bind(&target_uid)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("统计被邀请人待处理邀请数失败", e))?;
+
+                let target_projects: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(DISTINCT shared_project_id)::BIGINT FROM shared_project_members WHERE user_id = $1",
+                )
+                .bind(&target_uid)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("统计被邀请人共享项目数失败", e))?;
+
+                if !already_member
+                    && !dup_pending
+                    && invitee_pending < MAX_PENDING_INVITATIONS_PER_INVITEE
+                    && target_projects < MAX_SHARED_PROJECTS_PER_USER
+                {
+                    sqlx::query(
+                        "INSERT INTO shared_project_invitations
+                         (id, shared_project_id, inviter_user_id, invitee_user_id, invitee_email, token_hash, status, expires_at, created_at, responded_at)
+                         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7::timestamptz, $8::timestamptz, NULL)",
+                    )
+                    .bind(inv_id)
+                    .bind(proj_id)
+                    .bind(owner_user_id)
+                    .bind(&target_uid)
+                    .bind(&target_email)
+                    .bind(token_hash)
+                    .bind(exp_str)
+                    .bind(now_str)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_pg_err("写入协作邀请记录失败", e))?;
+                    created = true;
+                }
+            }
+        }
 
         tx.commit()
             .await
             .map_err(|e| map_pg_err("提交创建协作邀请事务失败", e))?;
 
         Ok(CreatedInvitationResult {
-            invitation_id: inv_id.to_string(),
+            created,
             shared_project_id: proj_id.to_string(),
-            invitee_user_id: target_uid,
-            invitee_email: target_email,
-            status: "pending".to_string(),
-            expires_at: exp_str.to_string(),
         })
     }
 
@@ -3498,13 +3860,14 @@ impl PgMirrorStore {
         .map_err(|e| map_pg_err("更新过期邀请状态失败", e))?;
 
         let rows = sqlx::query(
-            "SELECT i.id, i.shared_project_id, sp.name, i.inviter_user_id, i.invitee_user_id,
-                    i.invitee_email, i.status,
+            "SELECT i.id, i.shared_project_id, sp.name, i.inviter_user_id, COALESCE(inv.email, ''),
+                    i.invitee_user_id, i.invitee_email, i.status,
                     to_char(i.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
                     to_char(i.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
                     to_char(i.responded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
              FROM shared_project_invitations i
              JOIN shared_projects sp ON sp.id = i.shared_project_id
+             LEFT JOIN users inv ON inv.id = i.inviter_user_id
              WHERE i.shared_project_id = $1
              ORDER BY i.created_at DESC",
         )
@@ -3535,13 +3898,14 @@ impl PgMirrorStore {
         .map_err(|e| map_pg_err("更新用户过期邀请状态失败", e))?;
 
         let rows = sqlx::query(
-            "SELECT i.id, i.shared_project_id, sp.name, i.inviter_user_id, i.invitee_user_id,
-                    i.invitee_email, i.status,
+            "SELECT i.id, i.shared_project_id, sp.name, i.inviter_user_id, COALESCE(inv.email, ''),
+                    i.invitee_user_id, i.invitee_email, i.status,
                     to_char(i.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
                     to_char(i.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
                     to_char(i.responded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
              FROM shared_project_invitations i
              JOIN shared_projects sp ON sp.id = i.shared_project_id
+             LEFT JOIN users inv ON inv.id = i.inviter_user_id
              WHERE i.invitee_user_id = $1
              ORDER BY i.created_at DESC",
         )
@@ -3638,19 +4002,51 @@ impl PgMirrorStore {
         user_id: &str,
         token_hash: &str,
     ) -> Result<AcceptInvitationResult, CloudError> {
+        self.accept_project_invitation_inner(user_id, None, Some(token_hash))
+            .await
+    }
+
+    pub async fn accept_project_invitation_by_id(
+        &self,
+        user_id: &str,
+        inv_id: &str,
+    ) -> Result<AcceptInvitationResult, CloudError> {
+        self.accept_project_invitation_inner(user_id, Some(inv_id), None)
+            .await
+    }
+
+    async fn accept_project_invitation_inner(
+        &self,
+        user_id: &str,
+        by_id: Option<&str>,
+        by_token_hash: Option<&str>,
+    ) -> Result<AcceptInvitationResult, CloudError> {
         let mut tx = self.begin_tx().await?;
-        let row = sqlx::query(
-            "SELECT id, shared_project_id, invitee_user_id, status, (expires_at <= NOW())
-             FROM shared_project_invitations
-             WHERE token_hash = $1
-             FOR UPDATE",
-        )
-        .bind(token_hash)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| map_pg_err("查找协作邀请令牌失败", e))?;
+        let row = if let Some(inv_id) = by_id {
+            sqlx::query(
+                "SELECT id, shared_project_id, invitee_user_id, status, (expires_at <= NOW())
+                 FROM shared_project_invitations
+                 WHERE id = $1
+                 FOR UPDATE",
+            )
+            .bind(inv_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("查找协作邀请记录失败", e))?
+        } else {
+            sqlx::query(
+                "SELECT id, shared_project_id, invitee_user_id, status, (expires_at <= NOW())
+                 FROM shared_project_invitations
+                 WHERE token_hash = $1
+                 FOR UPDATE",
+            )
+            .bind(by_token_hash.unwrap_or_default())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("查找协作邀请令牌失败", e))?
+        };
         let Some(r) = row else {
-            return Err(CloudError::NotFound("协作邀请令牌无效".to_string()));
+            return Err(CloudError::NotFound("协作邀请不存在或令牌无效".to_string()));
         };
         let inv_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
         let proj_id = r.try_get::<String, _>(1).map_err(map_row_err)?;
@@ -3663,6 +4059,9 @@ impl PgMirrorStore {
         }
         if status == "accepted" {
             return Err(CloudError::Conflict("该协作邀请已被接受".to_string()));
+        }
+        if status == "declined" {
+            return Err(CloudError::Conflict("该协作邀请已被拒绝".to_string()));
         }
         if status == "revoked" {
             return Err(CloudError::Conflict("该协作邀请已被项目所有者撤回".to_string()));
@@ -3782,6 +4181,72 @@ impl PgMirrorStore {
             shared_project_id: proj_id,
             member_user_id: user_id.to_string(),
             key_epoch,
+        })
+    }
+
+    pub async fn decline_project_invitation(
+        &self,
+        user_id: &str,
+        inv_id: &str,
+    ) -> Result<DeclineInvitationResult, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let row = sqlx::query(
+            "SELECT shared_project_id, invitee_user_id, status, (expires_at <= NOW())
+             FROM shared_project_invitations
+             WHERE id = $1
+             FOR UPDATE",
+        )
+        .bind(inv_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询协作邀请记录失败", e))?;
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("协作邀请不存在".to_string()));
+        };
+        let proj_id = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let invitee_uid = r.try_get::<String, _>(1).map_err(map_row_err)?;
+        let status = r.try_get::<String, _>(2).map_err(map_row_err)?;
+        let is_expired = r.try_get::<bool, _>(3).map_err(map_row_err)?;
+
+        if invitee_uid != user_id {
+            return Err(CloudError::Unauthorized("该协作邀请不属于当前登录账号".to_string()));
+        }
+        if status == "pending" && is_expired {
+            sqlx::query("UPDATE shared_project_invitations SET status = 'expired' WHERE id = $1")
+                .bind(inv_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("更新过期邀请状态失败", e))?;
+            tx.commit()
+                .await
+                .map_err(|e| map_pg_err("提交过期邀请状态事务失败", e))?;
+            return Err(CloudError::BadRequest("协作邀请已过期".to_string()));
+        }
+        if status != "pending" {
+            return Err(CloudError::Conflict(format!(
+                "邀请当前状态为 `{status}`，仅待处理邀请可拒绝"
+            )));
+        }
+
+        let upd = sqlx::query(
+            "UPDATE shared_project_invitations
+             SET status = 'declined', responded_at = NOW()
+             WHERE id = $1 AND status = 'pending'",
+        )
+        .bind(inv_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("拒绝协作邀请失败", e))?;
+        if upd.rows_affected() != 1 {
+            return Err(CloudError::Conflict("协作邀请状态已变更，请刷新重试".to_string()));
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交拒绝协作邀请事务失败", e))?;
+        Ok(DeclineInvitationResult {
+            invitation_id: inv_id.to_string(),
+            shared_project_id: proj_id,
         })
     }
 
@@ -4125,6 +4590,18 @@ impl PgMirrorStore {
     ) -> Result<ReservedRelayTicketGrant, CloudError> {
         let mut tx = self.begin_tx().await?;
         Self::lock_user_ledger_tx(&mut tx, user_id).await?;
+        let now = Utc::now();
+        // K01: Refresh active annual-cycle included quota window before checking eligibility & quota.
+        let has_grants: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM membership_grants WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("统计会员授权批次失败", e))?;
+        if has_grants > 0 {
+            Self::recompute_membership_from_grants_tx(&mut tx, user_id, now).await?;
+        }
         if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
             return Err(CloudError::ForbiddenQuota(
                 "仅有效付费会员可签发官方中转 RelayTicket".to_string(),
@@ -4132,7 +4609,7 @@ impl PgMirrorStore {
         }
         Self::ensure_project_member_tx(&mut tx, proj_id, user_id).await?;
 
-        let now_unix = Utc::now().timestamp();
+        let now_unix = now.timestamp();
         let reclaim_cutoff = now_unix.saturating_sub(grace_secs.max(0));
         sqlx::query(
             "UPDATE relay_quota_reservations
@@ -4199,7 +4676,9 @@ impl PgMirrorStore {
                         .to_string(),
                 ));
             }
-            let grant = req_bytes.min(available);
+            let grant = req_bytes
+                .min(MAX_RELAY_RESERVATION_BYTES)
+                .min(available);
             let rsv_id = format!("rsv_{}", Uuid::new_v4().simple());
             let exp = now_unix.saturating_add(ttl_secs.max(1));
             sqlx::query(
@@ -4285,11 +4764,14 @@ impl PgMirrorStore {
         reservation_id: &str,
         relay_id: &str,
         instance_id: &str,
+        req_ledger_id: Option<&str>,
+        req_fencing_epoch: Option<i64>,
         expected_user_id: Option<&str>,
     ) -> Result<RelayReservationClaimResult, CloudError> {
         let mut tx = self.begin_tx().await?;
         let row = sqlx::query(
-            "SELECT user_id, relay_id, reserved_bytes, consumed_bytes, status, expires_at, claimed_instance_id
+            "SELECT user_id, relay_id, reserved_bytes, consumed_bytes, status, expires_at,
+                    claimed_instance_id, claimed_ledger_id, claimed_fencing_epoch
              FROM relay_quota_reservations
              WHERE reservation_id = $1
              FOR UPDATE",
@@ -4309,6 +4791,8 @@ impl PgMirrorStore {
         let status = row.try_get::<String, _>(4).map_err(map_row_err)?;
         let expires_at = row.try_get::<i64, _>(5).map_err(map_row_err)?;
         let claimed_instance_id = row.try_get::<Option<String>, _>(6).map_err(map_row_err)?;
+        let claimed_ledger_id = row.try_get::<Option<String>, _>(7).map_err(map_row_err)?;
+        let claimed_fencing_epoch = row.try_get::<Option<i64>, _>(8).map_err(map_row_err)?;
 
         if let Some(uid) = expected_user_id
             && uid != row_user_id
@@ -4335,38 +4819,116 @@ impl PgMirrorStore {
             ));
         }
 
-        let existing_claim = claimed_instance_id
+        let existing_instance = claimed_instance_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let already_claimed_by_self = match existing_claim {
-            Some(owner) if owner == instance_id => true,
-            Some(_) => {
-                return Err(CloudError::Conflict(format!(
-                    "中转流量预留 `{reservation_id}` 已被其他中转实例认领，禁止跨实例重复消费"
-                )));
-            }
-            None => {
-                let res = sqlx::query(
-                    "UPDATE relay_quota_reservations
-                     SET claimed_instance_id = $2, claimed_at = NOW(), updated_at = NOW()
-                     WHERE reservation_id = $1
-                       AND status = 'active'
-                       AND (claimed_instance_id IS NULL OR claimed_instance_id = '')",
-                )
-                .bind(reservation_id)
-                .bind(instance_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| map_pg_err("原子写入中转流量预留认领实例失败", e))?;
-                if res.rows_affected() != 1 {
-                    return Err(CloudError::Conflict(format!(
-                        "中转流量预留 `{reservation_id}` 认领竞争失败，已被其他中转实例认领"
-                    )));
+        let existing_ledger = claimed_ledger_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let existing_epoch = claimed_fencing_epoch.unwrap_or(0);
+
+        let (already_claimed_by_self, reclaimed, final_ledger, final_epoch) =
+            match existing_instance {
+                None => {
+                    let res = sqlx::query(
+                        "UPDATE relay_quota_reservations
+                         SET claimed_instance_id = $2,
+                             claimed_ledger_id = $3,
+                             claimed_fencing_epoch = $4,
+                             claimed_at = NOW(),
+                             updated_at = NOW()
+                         WHERE reservation_id = $1
+                           AND status = 'active'
+                           AND (claimed_instance_id IS NULL OR claimed_instance_id = '')",
+                    )
+                    .bind(reservation_id)
+                    .bind(instance_id)
+                    .bind(req_ledger_id)
+                    .bind(req_fencing_epoch)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| map_pg_err("原子写入中转流量预留认领实例失败", e))?;
+                    if res.rows_affected() != 1 {
+                        return Err(CloudError::Conflict(format!(
+                            "中转流量预留 `{reservation_id}` 认领竞争失败，已被其他中转实例认领"
+                        )));
+                    }
+                    (false, false, req_ledger_id.map(ToString::to_string), req_fencing_epoch)
                 }
-                false
-            }
-        };
+                Some(owner_inst) if owner_inst == instance_id => {
+                    if let (Some(ex_ldg), Some(req_ldg)) = (existing_ledger, req_ledger_id)
+                        && ex_ldg != req_ldg
+                    {
+                        return Err(CloudError::Conflict(format!(
+                            "中转流量预留 `{reservation_id}` 已绑定其他持久化账本 `{ex_ldg}`"
+                        )));
+                    }
+                    if let Some(req_ep) = req_fencing_epoch
+                        && req_ep < existing_epoch
+                    {
+                        return Err(CloudError::Conflict(format!(
+                            "中转流量预留 `{reservation_id}` 已被更新纪元 (epoch {existing_epoch} > {req_ep}) 接管，拒绝过期实例认领"
+                        )));
+                    }
+                    let bumped_epoch = match (claimed_fencing_epoch, req_fencing_epoch) {
+                        (Some(ex), Some(req_ep)) => Some(ex.max(req_ep)),
+                        (None, Some(req_ep)) => Some(req_ep),
+                        (ex, None) => ex,
+                    };
+                    let final_ldg = existing_ledger.or(req_ledger_id).map(ToString::to_string);
+                    if final_ldg.as_deref() != existing_ledger
+                        || bumped_epoch != claimed_fencing_epoch
+                    {
+                        sqlx::query(
+                            "UPDATE relay_quota_reservations
+                             SET claimed_ledger_id = $2,
+                                 claimed_fencing_epoch = $3,
+                                 updated_at = NOW()
+                             WHERE reservation_id = $1 AND status = 'active'",
+                        )
+                        .bind(reservation_id)
+                        .bind(&final_ldg)
+                        .bind(bumped_epoch)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| map_pg_err("更新中转流量预留纪元失败", e))?;
+                    }
+                    (true, false, final_ldg, bumped_epoch)
+                }
+                Some(_) => {
+                    if let (Some(ex_ldg), Some(req_ldg), Some(req_ep)) =
+                        (existing_ledger, req_ledger_id, req_fencing_epoch)
+                        && ex_ldg == req_ldg
+                    {
+                        if req_ep < existing_epoch {
+                            return Err(CloudError::Conflict(format!(
+                                "中转流量预留 `{reservation_id}` 已被更新纪元 (epoch {existing_epoch} > {req_ep}) 接管，拒绝过期重启实例认领"
+                            )));
+                        }
+                        sqlx::query(
+                            "UPDATE relay_quota_reservations
+                             SET claimed_instance_id = $2,
+                                 claimed_fencing_epoch = $3,
+                                 claimed_at = NOW(),
+                                 updated_at = NOW()
+                             WHERE reservation_id = $1 AND status = 'active'",
+                        )
+                        .bind(reservation_id)
+                        .bind(instance_id)
+                        .bind(req_ep)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| map_pg_err("持久化中转重启接管预留失败", e))?;
+                        (true, true, Some(ex_ldg.to_string()), Some(req_ep))
+                    } else {
+                        return Err(CloudError::Conflict(format!(
+                            "中转流量预留 `{reservation_id}` 已被其他中转实例认领，禁止跨实例重复消费"
+                        )));
+                    }
+                }
+            };
 
         tx.commit()
             .await
@@ -4375,9 +4937,12 @@ impl PgMirrorStore {
             reservation_id: reservation_id.to_string(),
             relay_id: row_relay_id,
             claimed_instance_id: instance_id.to_string(),
+            claimed_ledger_id: final_ledger,
+            claimed_fencing_epoch: final_epoch,
             reserved_bytes: reserved_bytes.max(0) as u64,
             consumed_bytes: consumed_bytes.max(0) as u64,
             already_claimed_by_self,
+            reclaimed,
         })
     }
 
@@ -5906,12 +6471,13 @@ fn map_pg_invitation_rows(
             shared_project_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
             project_name: r.try_get::<String, _>(2).map_err(map_row_err)?,
             inviter_user_id: r.try_get::<String, _>(3).map_err(map_row_err)?,
-            invitee_user_id: r.try_get::<String, _>(4).map_err(map_row_err)?,
-            invitee_email: r.try_get::<String, _>(5).map_err(map_row_err)?,
-            status: r.try_get::<String, _>(6).map_err(map_row_err)?,
-            expires_at: r.try_get::<String, _>(7).map_err(map_row_err)?,
-            created_at: r.try_get::<String, _>(8).map_err(map_row_err)?,
-            responded_at: r.try_get::<Option<String>, _>(9).map_err(map_row_err)?,
+            inviter_email: r.try_get::<String, _>(4).map_err(map_row_err)?,
+            invitee_user_id: r.try_get::<String, _>(5).map_err(map_row_err)?,
+            invitee_email: r.try_get::<String, _>(6).map_err(map_row_err)?,
+            status: r.try_get::<String, _>(7).map_err(map_row_err)?,
+            expires_at: r.try_get::<String, _>(8).map_err(map_row_err)?,
+            created_at: r.try_get::<String, _>(9).map_err(map_row_err)?,
+            responded_at: r.try_get::<Option<String>, _>(10).map_err(map_row_err)?,
         });
     }
     Ok(out)
@@ -6003,11 +6569,11 @@ pub fn parse_pg_migration_statements(sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Offline parity validation checking that migrations `0001` through `0012`
+/// Offline parity validation checking that migrations `0001` through `0013`
 /// define all core tables/columns and avoid SQLite-only `PRAGMA` statements.
 pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
     let combined = format!(
-        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}\n{PG_MIGRATION_0007}\n{PG_MIGRATION_0008}\n{PG_MIGRATION_0009}\n{PG_MIGRATION_0010}\n{PG_MIGRATION_0011}\n{PG_MIGRATION_0012}"
+        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}\n{PG_MIGRATION_0007}\n{PG_MIGRATION_0008}\n{PG_MIGRATION_0009}\n{PG_MIGRATION_0010}\n{PG_MIGRATION_0011}\n{PG_MIGRATION_0012}\n{PG_MIGRATION_0013}"
     );
     let upper = combined.to_ascii_uppercase();
     if upper.contains("PRAGMA ") {
@@ -6160,6 +6726,18 @@ pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
         }
     }
 
+    for item in [
+        "grant_webhook_nonces",
+        "auth_exchange_codes",
+        "declined",
+        "claimed_ledger_id",
+        "claimed_fencing_epoch",
+    ] {
+        if !PG_MIGRATION_0013.contains(item) {
+            return Err(format!("0013 PostgreSQL 迁移缺少增量定义 `{item}`"));
+        }
+    }
+
     Ok(found)
 }
 
@@ -6188,7 +6766,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 12);
+        assert_eq!(MIGRATIONS.len(), 13);
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

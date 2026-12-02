@@ -91,6 +91,9 @@ pub fn build_cors_layer(origins: &[String]) -> CorsLayer {
             HeaderName::from_static("x-template-changelog"),
             HeaderName::from_static("x-billing-signature"),
             HeaderName::from_static("x-grant-signature"),
+            HeaderName::from_static("x-wpmmcc-timestamp"),
+            HeaderName::from_static("x-wpmmcc-nonce"),
+            HeaderName::from_static("x-wpmmcc-signature"),
         ])
 }
 
@@ -224,66 +227,94 @@ impl SharedRateLimiter {
         db: &CloudDb,
         key: &str,
     ) -> Result<Result<(), u64>, CloudError> {
-        let now_ms = Utc::now().timestamp_millis();
-        let window_ms = self.window_ms.max(1000);
-        let mut conn = db.conn.lock().expect("db lock");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        if now_ms.rem_euclid(64) == 0 {
-            tx.execute(
-                "DELETE FROM rate_limit_buckets WHERE updated_at_ms < ?1",
-                params![now_ms - 2 * window_ms],
-            )?;
-        }
-
-        let existing: Option<(i64, i64, i64)> = tx
-            .query_row(
-                "SELECT window_start_ms, current_count, prev_count
-                 FROM rate_limit_buckets
-                 WHERE bucket_key = ?1",
-                params![key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-
-        let (win_start, cur, prev) = match existing {
-            Some((ws, c, p)) => {
-                let elapsed = now_ms - ws;
-                if elapsed >= 2 * window_ms {
-                    (now_ms, 0_i64, 0_i64)
-                } else if elapsed >= window_ms {
-                    (ws + window_ms, 0_i64, c.max(0))
-                } else {
-                    (ws, c.max(0), p.max(0))
-                }
-            }
-            None => (now_ms, 0_i64, 0_i64),
-        };
-
-        let elapsed_ms = (now_ms - win_start).clamp(0, window_ms);
-        let prev_weight = (window_ms - elapsed_ms) as f64 / window_ms as f64;
-        let effective = cur + (prev as f64 * prev_weight).floor() as i64;
-
-        if effective >= self.limit_per_min as i64 {
-            let retry_after = (((win_start + window_ms - now_ms) + 999) / 1000).clamp(1, 60) as u64;
-            tx.commit()?;
-            return Ok(Err(retry_after));
-        }
-
-        tx.execute(
-            "INSERT INTO rate_limit_buckets
-             (bucket_key, window_start_ms, current_count, prev_count, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (bucket_key) DO UPDATE SET
-                 window_start_ms = excluded.window_start_ms,
-                 current_count = excluded.current_count,
-                 prev_count = excluded.prev_count,
-                 updated_at_ms = excluded.updated_at_ms",
-            params![key, win_start, cur + 1, prev, now_ms],
-        )?;
-        tx.commit()?;
-        Ok(Ok(()))
+        check_and_record_window_sqlite(db, key, self.limit_per_min, self.window_ms)
     }
+}
+
+pub(crate) fn check_and_record_window_sqlite(
+    db: &CloudDb,
+    key: &str,
+    limit: u32,
+    window_ms: i64,
+) -> Result<Result<(), u64>, CloudError> {
+    if limit == 0 {
+        return Ok(Ok(()));
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let window_ms = window_ms.max(1000);
+    let mut conn = db.conn.lock().expect("db lock");
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let res = check_and_record_window_sqlite_tx(&tx, key, limit, window_ms, now_ms)?;
+    tx.commit()?;
+    Ok(res)
+}
+
+pub(crate) fn check_and_record_window_sqlite_tx(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    limit: u32,
+    window_ms: i64,
+    now_ms: i64,
+) -> Result<Result<(), u64>, CloudError> {
+    if limit == 0 {
+        return Ok(Ok(()));
+    }
+    let window_ms = window_ms.max(1000);
+
+    if now_ms.rem_euclid(64) == 0 {
+        tx.execute(
+            "DELETE FROM rate_limit_buckets WHERE updated_at_ms < ?1",
+            params![now_ms - 2 * window_ms],
+        )?;
+    }
+
+    let existing: Option<(i64, i64, i64)> = tx
+        .query_row(
+            "SELECT window_start_ms, current_count, prev_count
+             FROM rate_limit_buckets
+             WHERE bucket_key = ?1",
+            params![key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    let (win_start, cur, prev) = match existing {
+        Some((ws, c, p)) => {
+            let elapsed = now_ms - ws;
+            if elapsed >= 2 * window_ms {
+                (now_ms, 0_i64, 0_i64)
+            } else if elapsed >= window_ms {
+                (ws + window_ms, 0_i64, c.max(0))
+            } else {
+                (ws, c.max(0), p.max(0))
+            }
+        }
+        None => (now_ms, 0_i64, 0_i64),
+    };
+
+    let elapsed_ms = (now_ms - win_start).clamp(0, window_ms);
+    let prev_weight = (window_ms - elapsed_ms) as f64 / window_ms as f64;
+    let effective = cur + (prev as f64 * prev_weight).floor() as i64;
+
+    if effective >= limit as i64 {
+        let max_retry = (window_ms / 1000).max(1);
+        let retry_after =
+            (((win_start + window_ms - now_ms) + 999) / 1000).clamp(1, max_retry) as u64;
+        return Ok(Err(retry_after));
+    }
+
+    tx.execute(
+        "INSERT INTO rate_limit_buckets
+         (bucket_key, window_start_ms, current_count, prev_count, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (bucket_key) DO UPDATE SET
+             window_start_ms = excluded.window_start_ms,
+             current_count = excluded.current_count,
+             prev_count = excluded.prev_count,
+             updated_at_ms = excluded.updated_at_ms",
+        params![key, win_start, cur + 1, prev, now_ms],
+    )?;
+    Ok(Ok(()))
 }
 
 #[derive(Debug, Default)]

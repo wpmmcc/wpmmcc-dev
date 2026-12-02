@@ -26,6 +26,8 @@ struct RelayCli {
         default_value = "dev-internal-hmac-secret"
     )]
     internal_hmac_secret: String,
+    #[arg(long, env = "WPMMCC_RELAY_OPS_TOKEN")]
+    ops_token: Option<String>,
 }
 
 async fn shutdown_signal() {
@@ -63,13 +65,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .map_err(|e| format!("relay production readiness check failed: {e}"))?;
 
-    let state = RelayState::new_with_config(
+    let mut state = RelayState::new_with_config(
         cli.cloud_pub_b64,
         cli.cloud_api_url.clone(),
         cli.internal_hmac_secret.clone(),
         cli.data_dir.as_deref(),
         cli.relay_id.as_deref(),
     )?;
+    if let Some(ref ops_tok) = cli.ops_token {
+        state = state.with_ops_token(ops_tok);
+    }
+
+    // N-02: Reconcile any pending outbox metering records from a prior boot before serving traffic.
+    if cli.cloud_api_url.is_some() {
+        match state.reconcile_pending_outbox_on_boot().await {
+            Ok((pending, flushed)) if pending > 0 => {
+                tracing::info!(
+                    "startup reconciled {flushed}/{pending} pending relay usage outbox rows (ledger_id={}, fencing_epoch={})",
+                    state.ledger_id,
+                    state.fencing_epoch
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    "startup outbox reconciliation deferred (will retry before reservation claims): {err}"
+                );
+            }
+        }
+    }
 
     let flush_task = if let Some(cloud_url) = cli.cloud_api_url.clone() {
         let meter = state.meter.clone();

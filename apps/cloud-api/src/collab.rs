@@ -19,9 +19,12 @@ use crate::{
     CloudError, CloudState, auth,
     db::{
         DEFAULT_RELAY_ID, DEFAULT_RELAY_RESERVATION_BYTES, DEFAULT_RELAY_TICKET_TTL_SECS,
-        MAX_MEMBERS_PER_SHARED_PROJECT, MAX_RELAY_BPS, MAX_SHARED_PROJECTS_PER_USER,
+        MAX_INVITATIONS_PER_INVITER_PER_HOUR, MAX_MEMBERS_PER_SHARED_PROJECT,
+        MAX_PENDING_INVITATIONS_PER_INVITEE, MAX_PENDING_INVITATIONS_PER_PROJECT,
+        MAX_RELAY_BPS, MAX_RELAY_RESERVATION_BYTES, MAX_SHARED_PROJECTS_PER_USER,
         count_user_shared_projects, is_user_active_paid_member,
     },
+    security::check_and_record_window_sqlite,
     storage::sha256_hex,
     verify_hmac_b64,
 };
@@ -71,6 +74,10 @@ pub struct RelayReservationClaimReq {
     pub relay_id: String,
     pub instance_id: String,
     #[serde(default)]
+    pub ledger_id: Option<String>,
+    #[serde(default)]
+    pub fencing_epoch: Option<i64>,
+    #[serde(default)]
     pub user_id: Option<String>,
 }
 
@@ -79,9 +86,12 @@ pub struct RelayReservationClaimResult {
     pub reservation_id: String,
     pub relay_id: String,
     pub claimed_instance_id: String,
+    pub claimed_ledger_id: Option<String>,
+    pub claimed_fencing_epoch: Option<i64>,
     pub reserved_bytes: u64,
     pub consumed_bytes: u64,
     pub already_claimed_by_self: bool,
+    pub reclaimed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,7 +125,10 @@ pub struct CreateInvitationReq {
 
 #[derive(Debug, Deserialize)]
 pub struct AcceptInvitationReq {
-    pub invite_token: String,
+    #[serde(default)]
+    pub invite_token: Option<String>,
+    #[serde(default)]
+    pub invitation_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,6 +142,7 @@ pub struct SharedProjectInvitationItem {
     pub shared_project_id: String,
     pub project_name: String,
     pub inviter_user_id: String,
+    pub inviter_email: String,
     pub invitee_user_id: String,
     pub invitee_email: String,
     pub status: String,
@@ -139,12 +153,14 @@ pub struct SharedProjectInvitationItem {
 
 #[derive(Debug, Clone)]
 pub struct CreatedInvitationResult {
+    pub created: bool,
+    pub shared_project_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeclineInvitationResult {
     pub invitation_id: String,
     pub shared_project_id: String,
-    pub invitee_user_id: String,
-    pub invitee_email: String,
-    pub status: String,
-    pub expires_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -244,89 +260,19 @@ pub async fn list_shared_projects(
     Ok(Json(serde_json::json!({ "ok": true, "shared_projects": projects })))
 }
 
+/// K29: Direct member addition is permanently deprecated (`410 Gone`).
+/// Callers MUST send an invitation via `POST /v1/shared-projects/{id}/invitations` and wait for invitee consent.
 pub async fn add_member(
     State(state): State<CloudState>,
     headers: HeaderMap,
-    AxumPath(proj_id): AxumPath<String>,
-    Json(req): Json<AddMemberReq>,
+    AxumPath(_proj_id): AxumPath<String>,
+    Json(_req): Json<AddMemberReq>,
 ) -> Result<impl IntoResponse, CloudError> {
-    let authed = auth::authenticate_required(&state, &headers).await?;
-    let target = req.email_or_id.trim();
-
-    let target_uid = if let Some(pg) = &state.pg_store {
-        pg.add_project_member(&authed.user_id, &proj_id, target)
-            .await?
-    } else {
-        let mut conn = state.db.conn.lock().expect("db lock");
-        let owner: Option<String> = conn
-            .query_row(
-                "SELECT owner_user_id FROM shared_projects WHERE id = ?1",
-                params![proj_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(owner_id) = owner else {
-            return Err(CloudError::NotFound("共享项目不存在".to_string()));
-        };
-        if owner_id != authed.user_id {
-            return Err(CloudError::Unauthorized("仅共享项目所有者可邀请成员".to_string()));
-        }
-
-        let target_uid: String = conn
-            .query_row(
-                "SELECT id FROM users WHERE email = ?1 OR id = ?2",
-                params![target.to_ascii_lowercase(), target],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| CloudError::NotFound("被邀请用户未在官网注册".to_string()))?;
-
-        if !is_user_active_paid_member(&conn, &target_uid)? {
-            return Err(CloudError::ForbiddenQuota(
-                "被邀请成员须为有效付费会员（$15/年）".to_string(),
-            ));
-        }
-
-        let cur_members: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM shared_project_members WHERE shared_project_id = ?1",
-            params![proj_id],
-            |r| r.get(0),
-        )?;
-        if cur_members >= MAX_MEMBERS_PER_SHARED_PROJECT {
-            return Err(CloudError::ForbiddenQuota(format!(
-                "每个共享项目最多支持 {MAX_MEMBERS_PER_SHARED_PROJECT} 名成员"
-            )));
-        }
-
-        let member_projects = count_user_shared_projects(&conn, &target_uid)?;
-        if member_projects >= MAX_SHARED_PROJECTS_PER_USER {
-            return Err(CloudError::ForbiddenQuota(format!(
-                "对方已达最多 {MAX_SHARED_PROJECTS_PER_USER} 个共享项目上限"
-            )));
-        }
-
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT OR IGNORE INTO shared_project_members (shared_project_id, user_id, role, node_id, direct_addrs_json, last_seen_at)
-             VALUES (?1, ?2, 'collaborator', '', '[]', NULL)",
-            params![proj_id, target_uid],
-        )?;
-        let now_str = Utc::now().to_rfc3339();
-        tx.execute(
-            "UPDATE shared_project_invitations
-             SET status = 'accepted', responded_at = ?3
-             WHERE shared_project_id = ?1 AND invitee_user_id = ?2 AND status = 'pending'",
-            params![proj_id, target_uid, now_str],
-        )?;
-        tx.commit()?;
-        target_uid
-    };
-
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "shared_project_id": proj_id,
-        "member_user_id": target_uid
-    })))
+    let _authed = auth::authenticate_required(&state, &headers).await?;
+    Err::<Json<serde_json::Value>, CloudError>(CloudError::DirectAddDeprecated(
+        "直接添加共享项目成员接口已下线，请改用 POST /v1/shared-projects/{id}/invitations 发送协作邀请并由对方同意"
+            .to_string(),
+    ))
 }
 
 pub async fn list_members(
@@ -448,6 +394,9 @@ pub async fn remove_member(
     })))
 }
 
+const INVITE_HOURLY_WINDOW_MS: i64 = 3_600_000;
+const OPAQUE_INVITATION_MESSAGE: &str = "如果该邮箱满足协作条件，邀请已发送至对方收件箱。";
+
 pub async fn create_invitation(
     State(state): State<CloudState>,
     headers: HeaderMap,
@@ -466,8 +415,31 @@ pub async fn create_invitation(
     let inv_id = format!("inv_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let raw_token = format!("spi_{}", Uuid::new_v4().simple());
     let token_hash = sha256_hex(raw_token.as_bytes());
+    let rate_key = format!("invite_hour:{}", authed.user_id);
 
-    let res = if let Some(pg) = &state.pg_store {
+    // K29: Enforce per-inviter hourly rate limit BEFORE target lookup so probing cannot bypass limits.
+    let rate_res = if let Some(pg) = &state.pg_store {
+        pg.check_and_record_rate_limit(
+            &rate_key,
+            MAX_INVITATIONS_PER_INVITER_PER_HOUR,
+            INVITE_HOURLY_WINDOW_MS,
+        )
+        .await?
+    } else {
+        check_and_record_window_sqlite(
+            &state.db,
+            &rate_key,
+            MAX_INVITATIONS_PER_INVITER_PER_HOUR,
+            INVITE_HOURLY_WINDOW_MS,
+        )?
+    };
+    if let Err(retry_secs) = rate_res {
+        return Err(CloudError::TooManyRequests(format!(
+            "发送协作邀请过于频繁（上限 {MAX_INVITATIONS_PER_INVITER_PER_HOUR} 次/小时），请在 {retry_secs} 秒后重试"
+        )));
+    }
+
+    let _res = if let Some(pg) = &state.pg_store {
         pg.create_project_invitation(
             &authed.user_id,
             &proj_id,
@@ -495,40 +467,6 @@ pub async fn create_invitation(
             return Err(CloudError::Unauthorized("仅共享项目所有者可发送协作邀请".to_string()));
         }
 
-        let target_row: Option<(String, String, String)> = tx
-            .query_row(
-                "SELECT id, email, status FROM users WHERE email = ?1 OR id = ?2",
-                params![target.to_ascii_lowercase(), target],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((target_uid, target_email, target_status)) = target_row else {
-            return Err(CloudError::NotFound("被邀请用户未在官网注册".to_string()));
-        };
-        if target_status != "active" {
-            return Err(CloudError::BadRequest("被邀请用户状态不可用".to_string()));
-        }
-        if target_uid == owner_id {
-            return Err(CloudError::BadRequest("不能邀请项目所有者自己".to_string()));
-        }
-        if !is_user_active_paid_member(&tx, &target_uid)? {
-            return Err(CloudError::ForbiddenQuota(
-                "被邀请成员须为有效付费会员（$15/年）".to_string(),
-            ));
-        }
-
-        let already_member: bool = tx
-            .query_row(
-                "SELECT 1 FROM shared_project_members WHERE shared_project_id = ?1 AND user_id = ?2",
-                params![proj_id, target_uid],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if already_member {
-            return Err(CloudError::Conflict("该用户已经是共享项目成员".to_string()));
-        }
-
         let cur_members: i64 = tx.query_row(
             "SELECT COUNT(*) FROM shared_project_members WHERE shared_project_id = ?1",
             params![proj_id],
@@ -547,55 +485,100 @@ pub async fn create_invitation(
             params![proj_id, now_str],
         )?;
 
-        let dup_pending: bool = tx
-            .query_row(
-                "SELECT 1 FROM shared_project_invitations
-                 WHERE shared_project_id = ?1 AND invitee_user_id = ?2 AND status = 'pending'",
-                params![proj_id, target_uid],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if dup_pending {
-            return Err(CloudError::Conflict("该用户已存在待处理的邀请".to_string()));
+        let proj_pending: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM shared_project_invitations
+             WHERE shared_project_id = ?1 AND status = 'pending'",
+            params![proj_id],
+            |r| r.get(0),
+        )?;
+        if proj_pending >= MAX_PENDING_INVITATIONS_PER_PROJECT {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "该项目待处理协作邀请已达上限（{MAX_PENDING_INVITATIONS_PER_PROJECT} 条），请先清理过期或冗余邀请"
+            )));
         }
 
-        tx.execute(
-            "INSERT INTO shared_project_invitations
-             (id, shared_project_id, inviter_user_id, invitee_user_id, invitee_email, token_hash, status, expires_at, created_at, responded_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, NULL)",
-            params![
-                inv_id,
-                proj_id,
-                authed.user_id,
-                target_uid,
-                target_email,
-                token_hash,
-                exp_str,
-                now_str
-            ],
-        )?;
+        // K29 Strict Anti-Enumeration:
+        // Never leak whether target email/id exists, is active/suspended/banned, is a paid member,
+        // is already a member, has a duplicate pending invite, or hit their personal pending cap.
+        let target_row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT id, email, status FROM users WHERE email = ?1 OR id = ?2",
+                params![target.to_ascii_lowercase(), target],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let mut created = false;
+        if let Some((target_uid, target_email, target_status)) = target_row
+            && target_status == "active"
+            && target_uid != owner_id
+            && is_user_active_paid_member(&tx, &target_uid)?
+        {
+            let already_member: bool = tx
+                .query_row(
+                    "SELECT 1 FROM shared_project_members WHERE shared_project_id = ?1 AND user_id = ?2",
+                    params![proj_id, target_uid],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+
+            let dup_pending: bool = tx
+                .query_row(
+                    "SELECT 1 FROM shared_project_invitations
+                     WHERE shared_project_id = ?1 AND invitee_user_id = ?2 AND status = 'pending'",
+                    params![proj_id, target_uid],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+
+            let invitee_pending: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM shared_project_invitations
+                 WHERE invitee_user_id = ?1 AND status = 'pending' AND expires_at > ?2",
+                params![target_uid, now_str],
+                |r| r.get(0),
+            )?;
+
+            let target_projects = count_user_shared_projects(&tx, &target_uid)?;
+
+            if !already_member
+                && !dup_pending
+                && invitee_pending < MAX_PENDING_INVITATIONS_PER_INVITEE
+                && target_projects < MAX_SHARED_PROJECTS_PER_USER
+            {
+                tx.execute(
+                    "INSERT INTO shared_project_invitations
+                     (id, shared_project_id, inviter_user_id, invitee_user_id, invitee_email, token_hash, status, expires_at, created_at, responded_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, NULL)",
+                    params![
+                        inv_id,
+                        proj_id,
+                        authed.user_id,
+                        target_uid,
+                        target_email,
+                        token_hash,
+                        exp_str,
+                        now_str
+                    ],
+                )?;
+                created = true;
+            }
+        }
         tx.commit()?;
 
         CreatedInvitationResult {
-            invitation_id: inv_id,
+            created,
             shared_project_id: proj_id.clone(),
-            invitee_user_id: target_uid,
-            invitee_email: target_email,
-            status: "pending".to_string(),
-            expires_at: exp_str,
         }
     };
 
     Ok(Json(serde_json::json!({
         "ok": true,
-        "invitation_id": res.invitation_id,
-        "shared_project_id": res.shared_project_id,
-        "invitee_user_id": res.invitee_user_id,
-        "invitee_email": res.invitee_email,
-        "invite_token": raw_token,
-        "status": res.status,
-        "expires_at": res.expires_at
+        "accepted": true,
+        "status": "invitation_submitted",
+        "shared_project_id": proj_id,
+        "message": OPAQUE_INVITATION_MESSAGE
     })))
 }
 
@@ -636,10 +619,11 @@ pub async fn list_project_invitations(
 
         let out = {
             let mut stmt = tx.prepare(
-                "SELECT i.id, i.shared_project_id, sp.name, i.inviter_user_id, i.invitee_user_id,
-                        i.invitee_email, i.status, i.expires_at, i.created_at, i.responded_at
+                "SELECT i.id, i.shared_project_id, sp.name, i.inviter_user_id, COALESCE(inv.email, ''),
+                        i.invitee_user_id, i.invitee_email, i.status, i.expires_at, i.created_at, i.responded_at
                  FROM shared_project_invitations i
                  JOIN shared_projects sp ON sp.id = i.shared_project_id
+                 LEFT JOIN users inv ON inv.id = i.inviter_user_id
                  WHERE i.shared_project_id = ?1
                  ORDER BY i.created_at DESC",
             )?;
@@ -649,12 +633,13 @@ pub async fn list_project_invitations(
                     shared_project_id: r.get(1)?,
                     project_name: r.get(2)?,
                     inviter_user_id: r.get(3)?,
-                    invitee_user_id: r.get(4)?,
-                    invitee_email: r.get(5)?,
-                    status: r.get(6)?,
-                    expires_at: r.get(7)?,
-                    created_at: r.get(8)?,
-                    responded_at: r.get(9)?,
+                    inviter_email: r.get(4)?,
+                    invitee_user_id: r.get(5)?,
+                    invitee_email: r.get(6)?,
+                    status: r.get(7)?,
+                    expires_at: r.get(8)?,
+                    created_at: r.get(9)?,
+                    responded_at: r.get(10)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -690,10 +675,11 @@ pub async fn list_my_invitations(
         )?;
         let out = {
             let mut stmt = tx.prepare(
-                "SELECT i.id, i.shared_project_id, sp.name, i.inviter_user_id, i.invitee_user_id,
-                        i.invitee_email, i.status, i.expires_at, i.created_at, i.responded_at
+                "SELECT i.id, i.shared_project_id, sp.name, i.inviter_user_id, COALESCE(inv.email, ''),
+                        i.invitee_user_id, i.invitee_email, i.status, i.expires_at, i.created_at, i.responded_at
                  FROM shared_project_invitations i
                  JOIN shared_projects sp ON sp.id = i.shared_project_id
+                 LEFT JOIN users inv ON inv.id = i.inviter_user_id
                  WHERE i.invitee_user_id = ?1
                  ORDER BY i.created_at DESC",
             )?;
@@ -703,12 +689,13 @@ pub async fn list_my_invitations(
                     shared_project_id: r.get(1)?,
                     project_name: r.get(2)?,
                     inviter_user_id: r.get(3)?,
-                    invitee_user_id: r.get(4)?,
-                    invitee_email: r.get(5)?,
-                    status: r.get(6)?,
-                    expires_at: r.get(7)?,
-                    created_at: r.get(8)?,
-                    responded_at: r.get(9)?,
+                    inviter_email: r.get(4)?,
+                    invitee_user_id: r.get(5)?,
+                    invitee_email: r.get(6)?,
+                    status: r.get(7)?,
+                    expires_at: r.get(8)?,
+                    created_at: r.get(9)?,
+                    responded_at: r.get(10)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -796,26 +783,41 @@ pub async fn revoke_invitation(
     })))
 }
 
-pub async fn accept_invitation(
-    State(state): State<CloudState>,
-    headers: HeaderMap,
-    Json(req): Json<AcceptInvitationReq>,
-) -> Result<impl IntoResponse, CloudError> {
-    let authed = auth::authenticate_required(&state, &headers).await?;
-    let token = req.invite_token.trim();
-    if token.is_empty() {
-        return Err(CloudError::BadRequest("invite_token 不能为空".to_string()));
-    }
-    let token_hash = sha256_hex(token.as_bytes());
-    let now_str = Utc::now().to_rfc3339();
+enum InvitationLookup<'a> {
+    ById(&'a str),
+    ByTokenHash(&'a str),
+}
 
-    let accepted = if let Some(pg) = &state.pg_store {
-        pg.accept_project_invitation(&authed.user_id, &token_hash)
-            .await?
-    } else {
-        let mut conn = state.db.conn.lock().expect("db lock");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(String, String, String, String, String)> = tx
+async fn accept_invitation_inner(
+    state: &CloudState,
+    user_id: &str,
+    lookup: InvitationLookup<'_>,
+) -> Result<AcceptInvitationResult, CloudError> {
+    if let Some(pg) = &state.pg_store {
+        return match lookup {
+            InvitationLookup::ById(inv_id) => {
+                pg.accept_project_invitation_by_id(user_id, inv_id).await
+            }
+            InvitationLookup::ByTokenHash(token_hash) => {
+                pg.accept_project_invitation(user_id, token_hash).await
+            }
+        };
+    }
+
+    let now_str = Utc::now().to_rfc3339();
+    let mut conn = state.db.conn.lock().expect("db lock");
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row: Option<(String, String, String, String, String)> = match lookup {
+        InvitationLookup::ById(inv_id) => tx
+            .query_row(
+                "SELECT id, shared_project_id, invitee_user_id, status, expires_at
+                 FROM shared_project_invitations
+                 WHERE id = ?1",
+                params![inv_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?,
+        InvitationLookup::ByTokenHash(token_hash) => tx
             .query_row(
                 "SELECT id, shared_project_id, invitee_user_id, status, expires_at
                  FROM shared_project_invitations
@@ -823,93 +825,129 @@ pub async fn accept_invitation(
                 params![token_hash],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
-            .optional()?;
-        let Some((inv_id, proj_id, invitee_uid, status, expires_at)) = row else {
-            return Err(CloudError::NotFound("协作邀请令牌无效".to_string()));
-        };
-        if invitee_uid != authed.user_id {
-            return Err(CloudError::Unauthorized("该协作邀请不属于当前登录账号".to_string()));
+            .optional()?,
+    };
+    let Some((inv_id, proj_id, invitee_uid, status, expires_at)) = row else {
+        return Err(CloudError::NotFound("协作邀请不存在或令牌无效".to_string()));
+    };
+    if invitee_uid != user_id {
+        return Err(CloudError::Unauthorized("该协作邀请不属于当前登录账号".to_string()));
+    }
+    if status == "accepted" {
+        return Err(CloudError::Conflict("该协作邀请已被接受".to_string()));
+    }
+    if status == "declined" {
+        return Err(CloudError::Conflict("该协作邀请已被拒绝".to_string()));
+    }
+    if status == "revoked" {
+        return Err(CloudError::Conflict("该协作邀请已被项目所有者撤回".to_string()));
+    }
+    if status == "expired" || expires_at <= now_str {
+        if status == "pending" {
+            tx.execute(
+                "UPDATE shared_project_invitations SET status = 'expired' WHERE id = ?1",
+                params![inv_id],
+            )?;
+            tx.commit()?;
         }
-        if status == "accepted" {
-            return Err(CloudError::Conflict("该协作邀请已被接受".to_string()));
-        }
-        if status == "revoked" {
-            return Err(CloudError::Conflict("该协作邀请已被项目所有者撤回".to_string()));
-        }
-        if status == "expired" || expires_at <= now_str {
-            if status == "pending" {
-                tx.execute(
-                    "UPDATE shared_project_invitations SET status = 'expired' WHERE id = ?1",
-                    params![inv_id],
-                )?;
-                tx.commit()?;
-            }
-            return Err(CloudError::BadRequest("协作邀请已过期".to_string()));
-        }
-        if !is_user_active_paid_member(&tx, &authed.user_id)? {
-            return Err(CloudError::ForbiddenQuota(
-                "接受协作邀请须为有效付费会员（$15/年）".to_string(),
-            ));
-        }
+        return Err(CloudError::BadRequest("协作邀请已过期".to_string()));
+    }
+    if !is_user_active_paid_member(&tx, user_id)? {
+        return Err(CloudError::ForbiddenQuota(
+            "接受协作邀请须为有效付费会员（$15/年）".to_string(),
+        ));
+    }
 
-        let already_member: bool = tx
-            .query_row(
-                "SELECT 1 FROM shared_project_members WHERE shared_project_id = ?1 AND user_id = ?2",
-                params![proj_id, authed.user_id],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if already_member {
-            return Err(CloudError::Conflict("您已经是该共享项目成员".to_string()));
-        }
+    let already_member: bool = tx
+        .query_row(
+            "SELECT 1 FROM shared_project_members WHERE shared_project_id = ?1 AND user_id = ?2",
+            params![proj_id, user_id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if already_member {
+        return Err(CloudError::Conflict("您已经是该共享项目成员".to_string()));
+    }
 
-        let cur_members: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM shared_project_members WHERE shared_project_id = ?1",
-            params![proj_id],
-            |r| r.get(0),
-        )?;
-        if cur_members >= MAX_MEMBERS_PER_SHARED_PROJECT {
-            return Err(CloudError::ForbiddenQuota(format!(
-                "每个共享项目最多支持 {MAX_MEMBERS_PER_SHARED_PROJECT} 名成员"
-            )));
-        }
+    let cur_members: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM shared_project_members WHERE shared_project_id = ?1",
+        params![proj_id],
+        |r| r.get(0),
+    )?;
+    if cur_members >= MAX_MEMBERS_PER_SHARED_PROJECT {
+        return Err(CloudError::ForbiddenQuota(format!(
+            "每个共享项目最多支持 {MAX_MEMBERS_PER_SHARED_PROJECT} 名成员"
+        )));
+    }
 
-        let member_projects = count_user_shared_projects(&tx, &authed.user_id)?;
-        if member_projects >= MAX_SHARED_PROJECTS_PER_USER {
-            return Err(CloudError::ForbiddenQuota(format!(
-                "已达每个账号最多 {MAX_SHARED_PROJECTS_PER_USER} 个共享项目上限"
-            )));
-        }
+    let member_projects = count_user_shared_projects(&tx, user_id)?;
+    if member_projects >= MAX_SHARED_PROJECTS_PER_USER {
+        return Err(CloudError::ForbiddenQuota(format!(
+            "已达每个账号最多 {MAX_SHARED_PROJECTS_PER_USER} 个共享项目上限"
+        )));
+    }
 
-        let updated = tx.execute(
-            "UPDATE shared_project_invitations
-             SET status = 'accepted', responded_at = ?2
-             WHERE id = ?1 AND status = 'pending'",
-            params![inv_id, now_str],
-        )?;
-        if updated != 1 {
-            return Err(CloudError::Conflict("协作邀请状态已变更，请刷新重试".to_string()));
-        }
-        tx.execute(
-            "INSERT OR IGNORE INTO shared_project_members
-             (shared_project_id, user_id, role, node_id, direct_addrs_json, last_seen_at)
-             VALUES (?1, ?2, 'collaborator', '', '[]', NULL)",
-            params![proj_id, authed.user_id],
-        )?;
-        let key_epoch: i64 = tx.query_row(
-            "SELECT key_epoch FROM shared_projects WHERE id = ?1",
-            params![proj_id],
-            |r| r.get(0),
-        )?;
-        tx.commit()?;
+    let updated = tx.execute(
+        "UPDATE shared_project_invitations
+         SET status = 'accepted', responded_at = ?2
+         WHERE id = ?1 AND status = 'pending'",
+        params![inv_id, now_str],
+    )?;
+    if updated != 1 {
+        return Err(CloudError::Conflict("协作邀请状态已变更，请刷新重试".to_string()));
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO shared_project_members
+         (shared_project_id, user_id, role, node_id, direct_addrs_json, last_seen_at)
+         VALUES (?1, ?2, 'collaborator', '', '[]', NULL)",
+        params![proj_id, user_id],
+    )?;
+    let key_epoch: i64 = tx.query_row(
+        "SELECT key_epoch FROM shared_projects WHERE id = ?1",
+        params![proj_id],
+        |r| r.get(0),
+    )?;
+    tx.commit()?;
 
-        AcceptInvitationResult {
-            invitation_id: inv_id,
-            shared_project_id: proj_id,
-            member_user_id: authed.user_id,
-            key_epoch,
-        }
+    Ok(AcceptInvitationResult {
+        invitation_id: inv_id,
+        shared_project_id: proj_id,
+        member_user_id: user_id.to_string(),
+        key_epoch,
+    })
+}
+
+pub async fn accept_invitation(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<AcceptInvitationReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+    let accepted = if let Some(inv_id) = req
+        .invitation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        accept_invitation_inner(&state, &authed.user_id, InvitationLookup::ById(inv_id)).await?
+    } else if let Some(token) = req
+        .invite_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let token_hash = sha256_hex(token.as_bytes());
+        accept_invitation_inner(
+            &state,
+            &authed.user_id,
+            InvitationLookup::ByTokenHash(&token_hash),
+        )
+        .await?
+    } else {
+        return Err(CloudError::BadRequest(
+            "invitation_id 或 invite_token 不能同时为空".to_string(),
+        ));
     };
 
     Ok(Json(serde_json::json!({
@@ -919,6 +957,99 @@ pub async fn accept_invitation(
         "member_user_id": accepted.member_user_id,
         "role": "collaborator",
         "key_epoch": accepted.key_epoch
+    })))
+}
+
+pub async fn accept_invitation_by_id(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(invitation_id): AxumPath<String>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+    let inv_id = invitation_id.trim();
+    if inv_id.is_empty() {
+        return Err(CloudError::BadRequest("invitation_id 不能为空".to_string()));
+    }
+    let accepted =
+        accept_invitation_inner(&state, &authed.user_id, InvitationLookup::ById(inv_id)).await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "invitation_id": accepted.invitation_id,
+        "shared_project_id": accepted.shared_project_id,
+        "member_user_id": accepted.member_user_id,
+        "role": "collaborator",
+        "key_epoch": accepted.key_epoch
+    })))
+}
+
+/// K29: Let an invited user explicitly decline a pending shared project invitation (`status = 'declined'`).
+pub async fn decline_invitation(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(invitation_id): AxumPath<String>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+    let inv_id = invitation_id.trim();
+    if inv_id.is_empty() {
+        return Err(CloudError::BadRequest("invitation_id 不能为空".to_string()));
+    }
+
+    let declined = if let Some(pg) = &state.pg_store {
+        pg.decline_project_invitation(&authed.user_id, inv_id)
+            .await?
+    } else {
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT shared_project_id, invitee_user_id, status, expires_at
+                 FROM shared_project_invitations
+                 WHERE id = ?1",
+                params![inv_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((proj_id, invitee_uid, status, expires_at)) = row else {
+            return Err(CloudError::NotFound("协作邀请不存在".to_string()));
+        };
+        if invitee_uid != authed.user_id {
+            return Err(CloudError::Unauthorized("该协作邀请不属于当前登录账号".to_string()));
+        }
+        if status == "pending" && expires_at <= now_str {
+            tx.execute(
+                "UPDATE shared_project_invitations SET status = 'expired' WHERE id = ?1",
+                params![inv_id],
+            )?;
+            tx.commit()?;
+            return Err(CloudError::BadRequest("协作邀请已过期".to_string()));
+        }
+        if status != "pending" {
+            return Err(CloudError::Conflict(format!(
+                "邀请当前状态为 `{status}`，仅待处理邀请可拒绝"
+            )));
+        }
+        let updated = tx.execute(
+            "UPDATE shared_project_invitations
+             SET status = 'declined', responded_at = ?2
+             WHERE id = ?1 AND status = 'pending'",
+            params![inv_id, now_str],
+        )?;
+        if updated != 1 {
+            return Err(CloudError::Conflict("协作邀请状态已变更，请刷新重试".to_string()));
+        }
+        tx.commit()?;
+        DeclineInvitationResult {
+            invitation_id: inv_id.to_string(),
+            shared_project_id: proj_id,
+        }
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "invitation_id": declined.invitation_id,
+        "shared_project_id": declined.shared_project_id,
+        "status": "declined"
     })))
 }
 
@@ -1211,6 +1342,16 @@ pub async fn issue_relay_ticket(
     } else {
         let mut conn = state.db.conn.lock().expect("db lock");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Utc::now();
+        // K01: Refresh active annual-cycle included quota window before checking eligibility & quota.
+        let has_grants: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM membership_grants WHERE user_id = ?1",
+            params![authed.user_id],
+            |r| r.get(0),
+        )?;
+        if has_grants > 0 {
+            crate::billing::recompute_sqlite_membership_from_grants(&tx, &authed.user_id, now)?;
+        }
         if !is_user_active_paid_member(&tx, &authed.user_id)? {
             return Err(CloudError::ForbiddenQuota(
                 "仅有效付费会员可签发官方中转 RelayTicket".to_string(),
@@ -1218,7 +1359,6 @@ pub async fn issue_relay_ticket(
         }
         ensure_project_member(&tx, &proj_id, &authed.user_id)?;
 
-        let now = Utc::now();
         let now_unix = now.timestamp();
         let now_str = now.to_rfc3339();
         let reclaim_cutoff = now_unix.saturating_sub(grace_secs.max(0));
@@ -1268,7 +1408,9 @@ pub async fn issue_relay_ticket(
                             .to_string(),
                     ));
                 }
-                let granted = req_bytes.min(available);
+                let granted = req_bytes
+                    .min(MAX_RELAY_RESERVATION_BYTES)
+                    .min(available);
                 let rsv_id = format!("rsv_{}", Uuid::new_v4().simple());
                 let exp = now_unix.saturating_add(ttl_secs.max(1));
                 tx.execute(
@@ -1370,9 +1512,11 @@ pub async fn issue_relay_ticket(
     })))
 }
 
-/// R-11: Atomically bind an active `relay_quota_reservations` row to a single per-boot Relay
-/// `instance_id` before the Relay is allowed to meter or forward bytes. Any second Relay instance
-/// (even misconfigured with the same `WPMMCC_RELAY_ID`) is rejected with `409 Conflict`.
+/// R-11 + N-02: Atomically bind an active `relay_quota_reservations` row to a Relay instance and
+/// persistent `(ledger_id, fencing_epoch)` pair before the Relay is allowed to meter or forward bytes.
+/// - Same `claimed_ledger_id` with `fencing_epoch >= claimed_fencing_epoch` cleanly reclaims across
+///   persistent Relay restarts and fences off stale older boots (`fencing_epoch < claimed_fencing_epoch` -> `409`).
+/// - Any distinct Relay (`ledger_id` mismatch or different ephemeral `instance_id`) is rejected with `409 Conflict`.
 pub async fn claim_relay_reservation(
     State(state): State<CloudState>,
     headers: HeaderMap,
@@ -1392,6 +1536,12 @@ pub async fn claim_relay_reservation(
     let rsv_id = req.reservation_id.trim();
     let relay_id = req.relay_id.trim();
     let instance_id = req.instance_id.trim();
+    let req_ledger_id = req
+        .ledger_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let req_fencing_epoch = req.fencing_epoch;
     let expected_user_id = req
         .user_id
         .as_deref()
@@ -1409,10 +1559,34 @@ pub async fn claim_relay_reservation(
     {
         return Err(CloudError::BadRequest("instance_id 格式无效".to_string()));
     }
+    if let Some(lid) = req_ledger_id
+        && lid.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(CloudError::BadRequest("ledger_id 格式无效".to_string()));
+    }
+    if let Some(epoch) = req_fencing_epoch
+        && epoch < 1
+    {
+        return Err(CloudError::BadRequest(
+            "fencing_epoch 必须为正整数".to_string(),
+        ));
+    }
+    let effective_epoch = match (req_ledger_id, req_fencing_epoch) {
+        (Some(_), Some(ep)) => Some(ep),
+        (Some(_), None) => Some(1),
+        (None, ep) => ep,
+    };
 
     let claimed = if let Some(pg) = &state.pg_store {
-        pg.claim_relay_reservation(rsv_id, relay_id, instance_id, expected_user_id)
-            .await?
+        pg.claim_relay_reservation(
+            rsv_id,
+            relay_id,
+            instance_id,
+            req_ledger_id,
+            effective_epoch,
+            expected_user_id,
+        )
+        .await?
     } else {
         struct ReservationClaimRow {
             user_id: String,
@@ -1422,12 +1596,15 @@ pub async fn claim_relay_reservation(
             status: String,
             expires_at: i64,
             claimed_instance_id: Option<String>,
+            claimed_ledger_id: Option<String>,
+            claimed_fencing_epoch: Option<i64>,
         }
         let mut conn = state.db.conn.lock().expect("db lock");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<ReservationClaimRow> = tx
             .query_row(
-                "SELECT user_id, relay_id, reserved_bytes, consumed_bytes, status, expires_at, claimed_instance_id
+                "SELECT user_id, relay_id, reserved_bytes, consumed_bytes, status, expires_at,
+                        claimed_instance_id, claimed_ledger_id, claimed_fencing_epoch
                  FROM relay_quota_reservations
                  WHERE reservation_id = ?1",
                 params![rsv_id],
@@ -1440,6 +1617,8 @@ pub async fn claim_relay_reservation(
                         status: r.get(4)?,
                         expires_at: r.get(5)?,
                         claimed_instance_id: r.get(6)?,
+                        claimed_ledger_id: r.get(7)?,
+                        claimed_fencing_epoch: r.get(8)?,
                     })
                 },
             )
@@ -1452,6 +1631,8 @@ pub async fn claim_relay_reservation(
             status,
             expires_at,
             claimed_instance_id,
+            claimed_ledger_id,
+            claimed_fencing_epoch,
         }) = row
         else {
             return Err(CloudError::NotFound("中转流量预留不存在".to_string()));
@@ -1484,43 +1665,112 @@ pub async fn claim_relay_reservation(
             ));
         }
 
-        let existing_claim = claimed_instance_id
+        let existing_instance = claimed_instance_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let already_claimed_by_self = match existing_claim {
-            Some(owner) if owner == instance_id => true,
-            Some(_) => {
-                return Err(CloudError::Conflict(format!(
-                    "中转流量预留 `{rsv_id}` 已被其他中转实例认领，禁止跨实例重复消费"
-                )));
-            }
-            None => {
-                let changed = tx.execute(
-                    "UPDATE relay_quota_reservations
-                     SET claimed_instance_id = ?2, claimed_at = ?3, updated_at = ?3
-                     WHERE reservation_id = ?1
-                       AND status = 'active'
-                       AND (claimed_instance_id IS NULL OR claimed_instance_id = '')",
-                    params![rsv_id, instance_id, now_str],
-                )?;
-                if changed != 1 {
-                    return Err(CloudError::Conflict(format!(
-                        "中转流量预留 `{rsv_id}` 认领竞争失败，已被其他中转实例认领"
-                    )));
+        let existing_ledger = claimed_ledger_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let existing_epoch = claimed_fencing_epoch.unwrap_or(0);
+
+        let (already_claimed_by_self, reclaimed, final_ledger, final_epoch) =
+            match existing_instance {
+                None => {
+                    let changed = tx.execute(
+                        "UPDATE relay_quota_reservations
+                         SET claimed_instance_id = ?2,
+                             claimed_ledger_id = ?3,
+                             claimed_fencing_epoch = ?4,
+                             claimed_at = ?5,
+                             updated_at = ?5
+                         WHERE reservation_id = ?1
+                           AND status = 'active'
+                           AND (claimed_instance_id IS NULL OR claimed_instance_id = '')",
+                        params![rsv_id, instance_id, req_ledger_id, effective_epoch, now_str],
+                    )?;
+                    if changed != 1 {
+                        return Err(CloudError::Conflict(format!(
+                            "中转流量预留 `{rsv_id}` 认领竞争失败，已被其他中转实例认领"
+                        )));
+                    }
+                    (false, false, req_ledger_id.map(ToString::to_string), effective_epoch)
                 }
-                false
-            }
-        };
+                Some(owner_inst) if owner_inst == instance_id => {
+                    if let (Some(ex_ldg), Some(req_ldg)) = (existing_ledger, req_ledger_id)
+                        && ex_ldg != req_ldg
+                    {
+                        return Err(CloudError::Conflict(format!(
+                            "中转流量预留 `{rsv_id}` 已绑定其他持久化账本 `{ex_ldg}`"
+                        )));
+                    }
+                    if let Some(req_ep) = effective_epoch
+                        && req_ep < existing_epoch
+                    {
+                        return Err(CloudError::Conflict(format!(
+                            "中转流量预留 `{rsv_id}` 已被更新纪元 (epoch {existing_epoch} > {req_ep}) 接管，拒绝过期实例认领"
+                        )));
+                    }
+                    let bumped_epoch = match (claimed_fencing_epoch, effective_epoch) {
+                        (Some(ex), Some(req_ep)) => Some(ex.max(req_ep)),
+                        (None, Some(req_ep)) => Some(req_ep),
+                        (ex, None) => ex,
+                    };
+                    let final_ldg = existing_ledger.or(req_ledger_id).map(ToString::to_string);
+                    if final_ldg.as_deref() != existing_ledger
+                        || bumped_epoch != claimed_fencing_epoch
+                    {
+                        tx.execute(
+                            "UPDATE relay_quota_reservations
+                             SET claimed_ledger_id = ?2,
+                                 claimed_fencing_epoch = ?3,
+                                 updated_at = ?4
+                             WHERE reservation_id = ?1 AND status = 'active'",
+                            params![rsv_id, final_ldg, bumped_epoch, now_str],
+                        )?;
+                    }
+                    (true, false, final_ldg, bumped_epoch)
+                }
+                Some(_) => {
+                    if let (Some(ex_ldg), Some(req_ldg), Some(req_ep)) =
+                        (existing_ledger, req_ledger_id, effective_epoch)
+                        && ex_ldg == req_ldg
+                    {
+                        if req_ep < existing_epoch {
+                            return Err(CloudError::Conflict(format!(
+                                "中转流量预留 `{rsv_id}` 已被更新纪元 (epoch {existing_epoch} > {req_ep}) 接管，拒绝过期重启实例认领"
+                            )));
+                        }
+                        tx.execute(
+                            "UPDATE relay_quota_reservations
+                             SET claimed_instance_id = ?2,
+                                 claimed_fencing_epoch = ?3,
+                                 claimed_at = ?4,
+                                 updated_at = ?4
+                             WHERE reservation_id = ?1 AND status = 'active'",
+                            params![rsv_id, instance_id, req_ep, now_str],
+                        )?;
+                        (true, true, Some(ex_ldg.to_string()), Some(req_ep))
+                    } else {
+                        return Err(CloudError::Conflict(format!(
+                            "中转流量预留 `{rsv_id}` 已被其他中转实例认领，禁止跨实例重复消费"
+                        )));
+                    }
+                }
+            };
 
         tx.commit()?;
         RelayReservationClaimResult {
             reservation_id: rsv_id.to_string(),
             relay_id: row_relay_id,
             claimed_instance_id: instance_id.to_string(),
+            claimed_ledger_id: final_ledger,
+            claimed_fencing_epoch: final_epoch,
             reserved_bytes: reserved_bytes.max(0) as u64,
             consumed_bytes: consumed_bytes.max(0) as u64,
             already_claimed_by_self,
+            reclaimed,
         }
     };
 
@@ -1529,9 +1779,12 @@ pub async fn claim_relay_reservation(
         "reservation_id": claimed.reservation_id,
         "relay_id": claimed.relay_id,
         "claimed_instance_id": claimed.claimed_instance_id,
+        "claimed_ledger_id": claimed.claimed_ledger_id,
+        "claimed_fencing_epoch": claimed.claimed_fencing_epoch,
         "reserved_bytes": claimed.reserved_bytes,
         "consumed_bytes": claimed.consumed_bytes,
-        "already_claimed_by_self": claimed.already_claimed_by_self
+        "already_claimed_by_self": claimed.already_claimed_by_self,
+        "reclaimed": claimed.reclaimed
     })))
 }
 

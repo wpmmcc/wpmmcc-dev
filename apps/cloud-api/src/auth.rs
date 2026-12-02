@@ -9,9 +9,12 @@ use axum::{
     http::HeaderMap,
     response::IntoResponse,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD},
+};
 use chrono::{Duration, Utc};
-use ring::pbkdf2;
+use ring::{digest, pbkdf2};
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -25,6 +28,7 @@ use crate::{
         MAX_RELAY_BPS, MAX_SHARED_PROJECTS_PER_USER, count_user_published_templates,
         count_user_shared_projects, is_user_active_paid_member,
     },
+    storage::sha256_hex,
 };
 
 const PBKDF2_ITERS: u32 = 100_000;
@@ -312,13 +316,16 @@ pub async fn me(
             )
             .optional()?;
 
-        let (included_bytes, topup_bytes, used_bytes): (i64, i64, i64) = conn
+        let (raw_included_bytes, topup_bytes, used_bytes): (i64, i64, i64) = conn
             .query_row(
                 "SELECT included_remaining_bytes, topup_remaining_bytes, total_used_bytes FROM relay_quotas WHERE user_id = ?1",
                 params![authed.user_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap_or((0, 0, 0));
+        let included_bytes =
+            crate::billing::compute_sqlite_live_included_bytes(&conn, &authed.user_id, Utc::now())?
+                .unwrap_or(raw_included_bytes);
 
         let tpl_count = count_user_published_templates(&conn, &authed.user_id)?;
         let shr_count = count_user_shared_projects(&conn, &authed.user_id)?;
@@ -1239,6 +1246,10 @@ pub async fn password_reset_confirm(
             params![user_id, new_hash],
         )?;
         tx.execute("DELETE FROM sessions WHERE user_id = ?1", params![user_id])?;
+        tx.execute(
+            "DELETE FROM auth_exchange_codes WHERE user_id = ?1",
+            params![user_id],
+        )?;
         tx.commit()?;
     }
 
@@ -1320,6 +1331,456 @@ pub async fn revoke_session(
         "ok": true,
         "device_id": target_device,
         "revoked_count": deleted
+    })))
+}
+
+pub const DESKTOP_EXCHANGE_CODE_TTL_SECS: i64 = 60;
+
+#[derive(Debug, Deserialize)]
+pub struct DesktopCodeReq {
+    #[serde(default)]
+    pub code_challenge: Option<String>,
+    #[serde(default)]
+    pub code_challenge_method: Option<String>,
+    #[serde(default)]
+    pub manual_mode: bool,
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DesktopExchangeReq {
+    pub code: String,
+    #[serde(default)]
+    pub code_verifier: Option<String>,
+    #[serde(default)]
+    pub device_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopExchangeSessionResult {
+    pub access_token: String,
+    pub device_id: String,
+    pub user_id: String,
+    pub email: String,
+    pub expires_at: String,
+}
+
+fn sanitize_device_name(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect()
+}
+
+pub(crate) fn build_desktop_device_id(
+    req_device_name: Option<&str>,
+    stored_device_name: &str,
+) -> String {
+    let raw = req_device_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(stored_device_name.trim());
+    let slug: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(24)
+        .collect();
+    let rand_hex = Uuid::new_v4().simple().to_string();
+    if slug.is_empty() {
+        format!("desktop-{}", &rand_hex[..12])
+    } else if slug.starts_with("desktop-") {
+        format!("{slug}-{}", &rand_hex[..8])
+    } else {
+        format!("desktop-{slug}-{}", &rand_hex[..8])
+    }
+}
+
+fn validate_pkce_s256_challenge(raw: &str) -> Result<String, CloudError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 43
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(CloudError::BadRequest(
+            "code_challenge 必须为 43 字符的 Base64URL(SHA-256) 无填充编码".to_string(),
+        ));
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(trimmed.as_bytes())
+        .map_err(|_| CloudError::BadRequest("code_challenge Base64URL 解码失败".to_string()))?;
+    if decoded.len() != 32 {
+        return Err(CloudError::BadRequest(
+            "code_challenge 解码后长度必须为 32 字节（SHA-256）".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    let da = digest::digest(&digest::SHA256, a);
+    let db = digest::digest(&digest::SHA256, b);
+    let mut diff = 0u8;
+    for (&x, &y) in da.as_ref().iter().zip(db.as_ref().iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+pub(crate) fn verify_pkce_s256_verifier(
+    code_verifier: &str,
+    expected_challenge: &str,
+) -> Result<(), CloudError> {
+    let v = code_verifier.trim();
+    if !(43..=128).contains(&v.len())
+        || !v
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
+    {
+        return Err(CloudError::Unauthorized(
+            "PKCE code_verifier 格式无效".to_string(),
+        ));
+    }
+    let hashed = digest::digest(&digest::SHA256, v.as_bytes());
+    let computed = URL_SAFE_NO_PAD.encode(hashed.as_ref());
+    if !constant_time_eq_bytes(computed.as_bytes(), expected_challenge.as_bytes()) {
+        return Err(CloudError::Unauthorized(
+            "PKCE code_verifier 校验失败".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn generate_desktop_exchange_code() -> Result<String, CloudError> {
+    let rng = SystemRandom::new();
+    let mut raw = [0u8; 32];
+    rng.fill(&mut raw)
+        .map_err(|_| CloudError::Internal("生成一次性桌面登录码随机数失败".to_string()))?;
+    Ok(format!("wpc_{}", URL_SAFE_NO_PAD.encode(raw)))
+}
+
+/// K28: Immediately revoke ONLY the caller's current Bearer session (`POST /v1/auth/logout` & `DELETE /v1/auth/sessions/current`).
+pub async fn logout(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = authenticate_required(&state, &headers).await?;
+    let current_token = extract_bearer_token(&headers)
+        .ok_or_else(|| CloudError::Unauthorized("需要有效的登录 Bearer Token".to_string()))?;
+
+    let revoked_device_id = if let Some(pg) = &state.pg_store {
+        pg.revoke_session_by_token(&authed.user_id, current_token)
+            .await?
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let dev_id: Option<String> = tx
+            .query_row(
+                "SELECT device_id FROM sessions WHERE token = ?1 AND user_id = ?2",
+                params![current_token, authed.user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "DELETE FROM sessions WHERE token = ?1 AND user_id = ?2",
+            params![current_token, authed.user_id],
+        )?;
+        tx.commit()?;
+        dev_id
+    };
+
+    tracing::info!(
+        user_id = %authed.user_id,
+        device_id = revoked_device_id.as_deref().unwrap_or(""),
+        "auth.logout.succeeded"
+    );
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "logged_out": true,
+        "revoked": revoked_device_id.is_some(),
+        "device_id": revoked_device_id
+    })))
+}
+
+/// K30 / B5: Issue a single-use 60-second exchange code bound to a PKCE S256 challenge
+/// (or explicit `manual_mode: true` one-time paste code) for creating an independent desktop session.
+pub async fn create_desktop_code(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<DesktopCodeReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = authenticate_required(&state, &headers).await?;
+
+    if let Some(ref method) = req.code_challenge_method {
+        let clean = method.trim();
+        if !clean.is_empty() && !clean.eq_ignore_ascii_case("S256") {
+            return Err(CloudError::BadRequest(
+                "仅支持 PKCE code_challenge_method = S256".to_string(),
+            ));
+        }
+    }
+
+    let validated_challenge = match req
+        .code_challenge
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ch) => Some(validate_pkce_s256_challenge(ch)?),
+        None => {
+            if !req.manual_mode {
+                return Err(CloudError::BadRequest(
+                    "缺少 PKCE code_challenge（或显式启用 manual_mode: true 生成手动粘贴一次性码）"
+                        .to_string(),
+                ));
+            }
+            None
+        }
+    };
+
+    let device_name = sanitize_device_name(req.device_name.as_deref());
+    let raw_code = generate_desktop_exchange_code()?;
+    let code_hash = sha256_hex(raw_code.as_bytes());
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+    let exp_str = (now + Duration::seconds(DESKTOP_EXCHANGE_CODE_TTL_SECS)).to_rfc3339();
+
+    if let Some(pg) = &state.pg_store {
+        pg.create_desktop_exchange_code(
+            &code_hash,
+            &authed.user_id,
+            validated_challenge.as_deref(),
+            req.manual_mode,
+            &device_name,
+            &now_str,
+            &exp_str,
+        )
+        .await?;
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM auth_exchange_codes WHERE expires_at <= ?1",
+            params![now_str],
+        )?;
+        tx.execute(
+            "INSERT INTO auth_exchange_codes
+             (code_hash, user_id, code_challenge, manual_mode, device_name, expires_at, consumed_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+            params![
+                code_hash,
+                authed.user_id,
+                validated_challenge,
+                if req.manual_mode { 1i64 } else { 0i64 },
+                device_name,
+                exp_str,
+                now_str
+            ],
+        )?;
+        tx.commit()?;
+    }
+
+    tracing::info!(
+        user_id = %authed.user_id,
+        manual_mode = req.manual_mode,
+        "auth.desktop_code.issued"
+    );
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "code": raw_code,
+        "expires_in_secs": DESKTOP_EXCHANGE_CODE_TTL_SECS,
+        "expires_at": exp_str,
+        "manual_mode": req.manual_mode
+    })))
+}
+
+/// K30 / B5: Unauthenticated atomic exchange of a single-use 60s code (+ PKCE S256 verifier)
+/// for a brand-new independent desktop device session (`device_id` + `access_token`).
+pub async fn exchange_desktop_code(
+    State(state): State<CloudState>,
+    Json(req): Json<DesktopExchangeReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let raw_code = req.code.trim();
+    if raw_code.is_empty() {
+        return Err(CloudError::BadRequest("code 不能为空".to_string()));
+    }
+    let code_hash = sha256_hex(raw_code.as_bytes());
+    let req_device_name = req
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let session = if let Some(pg) = &state.pg_store {
+        pg.exchange_desktop_code(
+            &code_hash,
+            req.code_verifier.as_deref(),
+            req_device_name,
+        )
+        .await?
+    } else {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let sess_exp_str = (now + Duration::days(30)).to_rfc3339();
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            Option<String>,
+            i64,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+        )> = tx
+            .query_row(
+                "SELECT c.user_id, c.code_challenge, c.manual_mode, c.device_name,
+                        c.expires_at, c.consumed_at, u.email, u.status
+                 FROM auth_exchange_codes c
+                 JOIN users u ON u.id = c.user_id
+                 WHERE c.code_hash = ?1",
+                params![code_hash],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let Some((
+            user_id,
+            code_challenge,
+            manual_mode_i64,
+            stored_device_name,
+            expires_at,
+            consumed_at,
+            email,
+            user_status,
+        )) = row
+        else {
+            return Err(CloudError::Unauthorized(
+                "一次性桌面登录码无效".to_string(),
+            ));
+        };
+
+        if consumed_at.is_some() {
+            return Err(CloudError::Unauthorized(
+                "一次性桌面登录码已被使用".to_string(),
+            ));
+        }
+        if expires_at <= now_str {
+            return Err(CloudError::Unauthorized(
+                "一次性桌面登录码已过期".to_string(),
+            ));
+        }
+        if user_status == "system" {
+            return Err(CloudError::Unauthorized("系统保留账号禁止登录".to_string()));
+        }
+        if user_status == "deleted" {
+            return Err(CloudError::Unauthorized("账号已注销".to_string()));
+        }
+        if user_status == "banned" {
+            return Err(CloudError::ForbiddenQuota(
+                "账号已被管理员封禁".to_string(),
+            ));
+        }
+
+        let manual_mode = manual_mode_i64 != 0;
+        if let Some(ref expected_challenge) = code_challenge {
+            let verifier = req
+                .code_verifier
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CloudError::Unauthorized("缺少 PKCE code_verifier".to_string())
+                })?;
+            verify_pkce_s256_verifier(verifier, expected_challenge)?;
+        } else if !manual_mode {
+            return Err(CloudError::Unauthorized(
+                "登录码缺少 PKCE 绑定，拒绝核销".to_string(),
+            ));
+        }
+
+        let updated = tx.execute(
+            "UPDATE auth_exchange_codes
+             SET consumed_at = ?2
+             WHERE code_hash = ?1 AND consumed_at IS NULL",
+            params![code_hash, now_str],
+        )?;
+        if updated != 1 {
+            return Err(CloudError::Unauthorized(
+                "一次性桌面登录码已被使用".to_string(),
+            ));
+        }
+
+        let desktop_device_id = build_desktop_device_id(req_device_name, &stored_device_name);
+        let access_token = format!("wpt_{}", Uuid::new_v4().simple());
+
+        tx.execute(
+            "DELETE FROM sessions WHERE user_id = ?1 AND expires_at <= ?2",
+            params![user_id, now_str],
+        )?;
+        let active_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE user_id = ?1",
+            params![user_id],
+            |r| r.get(0),
+        )?;
+        if active_count >= MAX_ACTIVE_DEVICES_PER_USER {
+            let excess = active_count - MAX_ACTIVE_DEVICES_PER_USER + 1;
+            tx.execute(
+                "DELETE FROM sessions WHERE token IN (
+                    SELECT token FROM sessions WHERE user_id = ?1 ORDER BY created_at ASC LIMIT ?2
+                )",
+                params![user_id, excess],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO sessions (token, user_id, device_id, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![access_token, user_id, desktop_device_id, now_str, sess_exp_str],
+        )?;
+        tx.commit()?;
+
+        DesktopExchangeSessionResult {
+            access_token,
+            device_id: desktop_device_id,
+            user_id,
+            email,
+            expires_at: sess_exp_str,
+        }
+    };
+
+    tracing::info!(
+        user_id = %session.user_id,
+        device_id = %session.device_id,
+        "auth.desktop_exchange.succeeded"
+    );
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "access_token": session.access_token,
+        "device_id": session.device_id,
+        "user_id": session.user_id,
+        "email": session.email,
+        "expires_at": session.expires_at
     })))
 }
 
@@ -1566,6 +2027,10 @@ pub async fn delete_account(
         let mut conn = state.db.conn.lock().expect("db lock");
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM sessions WHERE user_id = ?1", params![authed.user_id])?;
+        tx.execute(
+            "DELETE FROM auth_exchange_codes WHERE user_id = ?1",
+            params![authed.user_id],
+        )?;
         tx.execute(
             "DELETE FROM email_verifications WHERE user_id = ?1",
             params![authed.user_id],

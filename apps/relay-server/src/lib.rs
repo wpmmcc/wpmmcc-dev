@@ -6,9 +6,9 @@ pub mod store;
 pub mod ticket;
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -16,11 +16,13 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path as AxumPath, Query, State},
-    http::{HeaderMap, StatusCode, header::CONTENT_TYPE},
+    http::{HeaderMap, StatusCode, header::{AUTHORIZATION, CONTENT_TYPE}},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use chrono::Utc;
+use fs2::FileExt;
+use ring::digest;
 use serde::Deserialize;
 use thiserror::Error;
 use uuid::Uuid;
@@ -36,6 +38,7 @@ use crate::{
 const DEFAULT_MAILBOX_LEASE_MS: i64 = 30_000;
 pub const DEFAULT_RELAY_ID: &str = "relay-default";
 pub const RELAY_INSTANCE_ID_FILE: &str = "relay-instance-id";
+pub const RELAY_LOCK_FILE: &str = "relay.lock";
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -88,10 +91,16 @@ pub struct RelayState {
     pub relay_id: String,
     /// Per-boot unique instance identifier used for atomic reservation claiming on `cloud-api`.
     pub instance_id: String,
+    /// N-02: Stable persistent ledger identifier stored inside `relay.sqlite` (`relay_meta`).
+    pub ledger_id: String,
+    /// N-02: Strictly monotonically increasing fencing epoch incremented on every boot.
+    pub fencing_epoch: i64,
     allow_legacy_default_ticket_audience: bool,
     pub cloud_pub_b64: String,
     pub cloud_api_url: Option<String>,
     pub internal_hmac_secret: String,
+    /// Internal ops auth token required on `/v1/relay/flush` and `/v1/relay/stats`.
+    pub ops_token: String,
     pub limiter: Arc<TokenBucketRegistry>,
     pub meter: Arc<UsageMeter>,
     pub store: Arc<RelayStore>,
@@ -100,6 +109,9 @@ pub struct RelayState {
     pub poll_locks: Arc<StdMutex<PollLockMap>>,
     claimed_reservations: Arc<StdMutex<HashSet<String>>>,
     claim_locks: Arc<StdMutex<ClaimLockMap>>,
+    boot_outbox_reconciled: Arc<AtomicBool>,
+    boot_reconcile_lock: Arc<tokio::sync::Mutex<()>>,
+    _data_dir_lock: Option<Arc<File>>,
     http_client: reqwest::Client,
 }
 
@@ -193,11 +205,44 @@ impl RelayState {
         data_dir: Option<&Path>,
         explicit_relay_id: Option<&str>,
     ) -> Result<Self, RelayError> {
+        let data_dir_lock = if let Some(dir) = data_dir {
+            fs::create_dir_all(dir).map_err(|e| RelayError::Internal(e.to_string()))?;
+            let lock_path = dir.join(RELAY_LOCK_FILE);
+            let lock_file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|e| {
+                    RelayError::Internal(format!(
+                        "无法打开中转数据目录锁文件 {}: {e}",
+                        lock_path.display()
+                    ))
+                })?;
+            lock_file.try_lock_exclusive().map_err(|e| {
+                RelayError::Conflict(format!(
+                    "中转数据目录 {} 已被另一实例独占锁定，禁止共享同一 SQLite 账本: {e}",
+                    lock_path.display()
+                ))
+            })?;
+            Some(Arc::new(lock_file))
+        } else {
+            None
+        };
+
         let store = Arc::new(match data_dir {
             Some(dir) => RelayStore::open(&dir.join("relay.sqlite"))?,
             None => RelayStore::open_in_memory()?,
         });
-        let meter = Arc::new(UsageMeter::with_store(store.clone()));
+        let (ledger_id, fencing_epoch) = store.init_ledger_identity()?;
+        let instance_id = format!("rinst_{}", Uuid::new_v4().simple());
+        let meter = Arc::new(UsageMeter::with_store_and_identity(
+            store.clone(),
+            instance_id.clone(),
+            ledger_id.clone(),
+            fencing_epoch,
+        ));
         let (relay_id, auto_generated) =
             resolve_relay_id_with_data_dir(explicit_relay_id, data_dir)?;
         let is_prod_env = std::env::var("WPMMCC_ENV").ok().is_some_and(|v| {
@@ -206,6 +251,11 @@ impl RelayState {
                 "prod" | "production"
             )
         });
+        let ops_token = std::env::var("WPMMCC_RELAY_OPS_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| internal_hmac_secret.trim().to_string());
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .no_proxy()
@@ -213,11 +263,14 @@ impl RelayState {
             .map_err(|e| RelayError::Internal(format!("构建中转 HTTP 客户端失败: {e}")))?;
         Ok(Self {
             relay_id,
-            instance_id: format!("rinst_{}", Uuid::new_v4().simple()),
+            instance_id,
+            ledger_id,
+            fencing_epoch,
             allow_legacy_default_ticket_audience: !is_prod_env && auto_generated,
             cloud_pub_b64,
             cloud_api_url,
             internal_hmac_secret,
+            ops_token,
             limiter: Arc::new(TokenBucketRegistry::new()),
             meter,
             store,
@@ -226,8 +279,44 @@ impl RelayState {
             poll_locks: Arc::new(StdMutex::new(HashMap::new())),
             claimed_reservations: Arc::new(StdMutex::new(HashSet::new())),
             claim_locks: Arc::new(StdMutex::new(HashMap::new())),
+            boot_outbox_reconciled: Arc::new(AtomicBool::new(false)),
+            boot_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
+            _data_dir_lock: data_dir_lock,
             http_client,
         })
+    }
+
+    pub fn with_ops_token(mut self, token: impl Into<String>) -> Self {
+        let trimmed = token.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.ops_token = trimmed;
+        }
+        self
+    }
+
+    /// N-02: Flush and reconcile any pending outbox metering records left over from a prior boot
+    /// before resuming reservation claims on `cloud-api`.
+    pub async fn reconcile_pending_outbox_on_boot(&self) -> Result<(u32, u32), RelayError> {
+        if self.boot_outbox_reconciled.load(Ordering::Acquire) {
+            return Ok((0, 0));
+        }
+        let Some(ref cloud_url) = self.cloud_api_url else {
+            self.boot_outbox_reconciled.store(true, Ordering::Release);
+            return Ok((0, 0));
+        };
+        let _guard = self.boot_reconcile_lock.lock().await;
+        if self.boot_outbox_reconciled.load(Ordering::Acquire) {
+            return Ok((0, 0));
+        }
+        let res = if self.meter.pending_report_count() > 0 {
+            self.meter
+                .flush_pending_to_cloud(cloud_url, &self.internal_hmac_secret)
+                .await?
+        } else {
+            (0, 0)
+        };
+        self.boot_outbox_reconciled.store(true, Ordering::Release);
+        Ok(res)
     }
 
     pub fn with_relay_id(mut self, relay_id: impl Into<String>) -> Self {
@@ -355,6 +444,8 @@ async fn health(State(state): State<RelayState>) -> impl IntoResponse {
         "service": "wpmmcc-relay-server",
         "relay_id": state.relay_id,
         "instance_id": state.instance_id,
+        "ledger_id": state.ledger_id,
+        "fencing_epoch": state.fencing_epoch,
         "max_bps": 10_000_000u64
     }))
 }
@@ -403,13 +494,62 @@ fn collect_stats_snapshot(state: &RelayState) -> Result<RelayStatsSnapshot, Rela
     })
 }
 
-async fn relay_stats(State(state): State<RelayState>) -> Result<impl IntoResponse, RelayError> {
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    let da = digest::digest(&digest::SHA256, a);
+    let db = digest::digest(&digest::SHA256, b);
+    let mut diff = 0u8;
+    for (&x, &y) in da.as_ref().iter().zip(db.as_ref().iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn verify_ops_auth(state: &RelayState, headers: &HeaderMap) -> Result<(), RelayError> {
+    let expected = state.ops_token.trim();
+    if expected.is_empty() {
+        return Err(RelayError::Unauthorized(
+            "未配置中转运维鉴权令牌，拒绝访问运维端点".to_string(),
+        ));
+    }
+    let candidate = headers
+        .get("X-Relay-Ops-Token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|raw| raw.strip_prefix("Bearer "))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let Some(provided) = candidate else {
+        return Err(RelayError::Unauthorized(
+            "缺少中转运维鉴权头（需提供 X-Relay-Ops-Token 或 Authorization: Bearer）".to_string(),
+        ));
+    };
+    if !constant_time_eq_bytes(provided.as_bytes(), expected.as_bytes()) {
+        return Err(RelayError::Unauthorized(
+            "中转运维鉴权令牌无效".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn relay_stats(
+    State(state): State<RelayState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, RelayError> {
+    verify_ops_auth(&state, &headers)?;
     let s = collect_stats_snapshot(&state)?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "service": "wpmmcc-relay-server",
         "relay_id": state.relay_id,
         "instance_id": state.instance_id,
+        "ledger_id": state.ledger_id,
+        "fencing_epoch": state.fencing_epoch,
         "max_bps": 10_000_000u64,
         "envelopes_relayed_total": s.envelopes_relayed_total,
         "envelopes_polled_total": s.envelopes_polled_total,
@@ -803,7 +943,11 @@ async fn chunk_download(
         .into_response())
 }
 
-async fn relay_flush(State(state): State<RelayState>) -> Result<impl IntoResponse, RelayError> {
+async fn relay_flush(
+    State(state): State<RelayState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, RelayError> {
+    verify_ops_auth(&state, &headers)?;
     let (drained_count, flushed_count) = if let Some(url) = &state.cloud_api_url {
         state
             .meter
@@ -886,6 +1030,9 @@ async fn ensure_reservation_claimed(
         return Ok(());
     }
 
+    // N-02: Reconcile any pending outbox metering records left over from a prior boot before claiming.
+    state.reconcile_pending_outbox_on_boot().await?;
+
     match claim_reservation_on_cloud(
         &state.http_client,
         cloud_url,
@@ -893,6 +1040,8 @@ async fn ensure_reservation_claimed(
         rsv_id,
         &ticket.relay_id,
         &state.instance_id,
+        Some(&state.ledger_id),
+        Some(state.fencing_epoch),
         &ticket.user_id,
     )
     .await
@@ -1314,6 +1463,7 @@ mod tests {
 
         let stats: serde_json::Value = client
             .get(format!("{relay_url}/v1/relay/stats"))
+            .header("X-Relay-Ops-Token", "internal_sec")
             .send()
             .await
             .unwrap()
@@ -1476,6 +1626,7 @@ mod tests {
         // Flush to cloud -> outbox becomes 0, cloud remaining drops from 1000 to 400!
         let fl = client
             .post(format!("{relay_url}/v1/relay/flush"))
+            .header("X-Relay-Ops-Token", "sec")
             .send()
             .await
             .unwrap();
@@ -1943,6 +2094,7 @@ mod tests {
 
         let fl = client
             .post(format!("{relay_url}/v1/relay/flush"))
+            .header("X-Relay-Ops-Token", "sec")
             .send()
             .await
             .unwrap();
@@ -2088,6 +2240,7 @@ mod tests {
 
         let fl = client
             .post(format!("{relay_url}/v1/relay/flush"))
+            .header("X-Relay-Ops-Token", "sec")
             .send()
             .await
             .unwrap();
@@ -2267,5 +2420,107 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn n02_relay_exclusive_lock_prevents_concurrent_data_dir_and_increments_fencing_epoch() {
+        let (_kp, pub_b64) = test_signing_key();
+        let data_dir = std::env::temp_dir().join(format!(
+            "wpmmcc-relay-n02-lock-{}",
+            Uuid::new_v4().simple()
+        ));
+
+        let state_1 =
+            RelayState::new_with_data_dir(pub_b64.clone(), None, "sec".into(), Some(&data_dir))
+                .expect("first boot must acquire exclusive relay.lock");
+        let ledger_1 = state_1.ledger_id.clone();
+        assert!(ledger_1.starts_with("rldg_"), "unexpected ledger_id: {ledger_1}");
+        assert_eq!(state_1.fencing_epoch, 1);
+        assert!(data_dir.join("relay.lock").exists());
+
+        // Second concurrent instance on the same data_dir MUST fail with Conflict
+        let second =
+            RelayState::new_with_data_dir(pub_b64.clone(), None, "sec".into(), Some(&data_dir));
+        match second {
+            Err(RelayError::Conflict(msg)) => {
+                assert!(
+                    msg.contains("relay.lock") || msg.contains("独占锁定"),
+                    "unexpected lock error: {msg}"
+                );
+            }
+            Ok(_) => panic!("expected exclusive lock conflict on concurrent data_dir open"),
+            Err(other) => panic!("expected Conflict, got {other:?}"),
+        }
+
+        // Dropping instance 1 releases OS lock; instance 2 reboots cleanly with fencing_epoch == 2
+        drop(state_1);
+        let state_2 = RelayState::new_with_data_dir(pub_b64, None, "sec".into(), Some(&data_dir))
+            .expect("restart after clean shutdown must succeed");
+        assert_eq!(state_2.ledger_id, ledger_1);
+        assert_eq!(state_2.fencing_epoch, 2);
+
+        drop(state_2);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn relay_ops_endpoints_require_internal_auth_token() {
+        let (_kp, pub_b64) = test_signing_key();
+        let state = RelayState::new(pub_b64, None, "internal_hmac_sec".into())
+            .with_ops_token("custom_ops_token_abc123");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Missing token -> 401
+        let r_stats_noauth = client
+            .get(format!("{relay_url}/v1/relay/stats"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_stats_noauth.status(), StatusCode::UNAUTHORIZED);
+
+        let r_flush_noauth = client
+            .post(format!("{relay_url}/v1/relay/flush"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_flush_noauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong token (including internal_hmac_secret when distinct ops_token is set) -> 401
+        let r_wrong = client
+            .get(format!("{relay_url}/v1/relay/stats"))
+            .header("X-Relay-Ops-Token", "internal_hmac_sec")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_wrong.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid X-Relay-Ops-Token -> 200
+        let r_ok_hdr = client
+            .get(format!("{relay_url}/v1/relay/stats"))
+            .header("X-Relay-Ops-Token", "custom_ops_token_abc123")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok_hdr.status(), StatusCode::OK);
+        let stats: serde_json::Value = r_ok_hdr.json().await.unwrap();
+        assert_eq!(stats["ok"], true);
+        assert!(stats["fencing_epoch"].is_i64());
+
+        // Valid Authorization: Bearer -> 200
+        let r_ok_bearer = client
+            .post(format!("{relay_url}/v1/relay/flush"))
+            .header("Authorization", "Bearer custom_ops_token_abc123")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok_bearer.status(), StatusCode::OK);
+
+        srv_task.abort();
     }
 }

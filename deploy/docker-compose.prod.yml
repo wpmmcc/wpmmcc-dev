@@ -33,6 +33,7 @@ services:
       WPMMCC_PUBLIC_API_URL: ${WPMMCC_PUBLIC_API_URL:-https://api.wpmmcc.dev}
       WPMMCC_DATABASE_URL: postgres://${POSTGRES_USER:-wpmmcc}:${POSTGRES_PASSWORD:?required}@postgres:5432/${POSTGRES_DB:-wpmmcc_cloud}?sslmode=disable
       WPMMCC_BILLING_HMAC_SECRET: ${WPMMCC_BILLING_HMAC_SECRET:?required}
+      WPMMCC_GRANT_WEBHOOK_HMAC_SECRET: ${WPMMCC_GRANT_WEBHOOK_HMAC_SECRET:?required}
       WPMMCC_INTERNAL_HMAC_SECRET: ${WPMMCC_INTERNAL_HMAC_SECRET:?required}
       WPMMCC_CDN_HMAC_SECRET: ${WPMMCC_CDN_HMAC_SECRET:?required}
       WPMMCC_ADMIN_SECRET: ${WPMMCC_ADMIN_SECRET:?required}
@@ -99,6 +100,7 @@ services:
       WPMMCC_CLOUD_API_URL: http://cloud-api:8787
       WPMMCC_CLOUD_PUB_B64: ${WPMMCC_CLOUD_PUB_B64:-}
       WPMMCC_INTERNAL_HMAC_SECRET: ${WPMMCC_INTERNAL_HMAC_SECRET:?required}
+      WPMMCC_RELAY_OPS_TOKEN: ${WPMMCC_RELAY_OPS_TOKEN:-}
     volumes:
       - relay_data:/var/lib/wpmmcc-relay
     ports:

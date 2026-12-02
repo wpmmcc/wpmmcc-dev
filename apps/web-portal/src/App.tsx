@@ -14,7 +14,11 @@ import {
 import {
   apiRequest,
   DEFAULT_CLOUD_API,
+  logoutSession,
+  normalizeApiBase,
+  parseDesktopConnectParams,
   type AuthResponse,
+  type DesktopConnectRequest,
   type PortalMe,
   type PortalSharedProject,
   type PortalTemplateItem,
@@ -39,6 +43,7 @@ interface NoticeState {
 }
 
 const STORAGE_TOKEN_KEY = "wpmmcc_portal_token";
+const STORAGE_TOKEN_API_KEY = "wpmmcc_portal_token_api_base";
 const STORAGE_API_KEY = "wpmmcc_portal_api_base";
 
 function readSessionStorage(key: string): string | null {
@@ -72,17 +77,36 @@ function detectInitialView(): TopView {
   return "portal";
 }
 
+function detectInitialDesktopConnect(): DesktopConnectRequest | null {
+  if (typeof window === "undefined") return null;
+  return parseDesktopConnectParams(window.location.search);
+}
+
 export default function App() {
   const [topView, setTopView] = useState<TopView>(detectInitialView);
   const [portalSection, setPortalSection] = useState<PortalSection>("all");
 
-  const [apiBase, setApiBase] = useState<string>(
-    () => readSessionStorage(STORAGE_API_KEY) || DEFAULT_CLOUD_API
+  const [apiBase, setApiBase] = useState<string>(() =>
+    normalizeApiBase(readSessionStorage(STORAGE_API_KEY) || DEFAULT_CLOUD_API)
   );
-  const [token, setToken] = useState<string | null>(() =>
-    readSessionStorage(STORAGE_TOKEN_KEY)
+  const [apiBaseInput, setApiBaseInput] = useState<string>(() =>
+    normalizeApiBase(readSessionStorage(STORAGE_API_KEY) || DEFAULT_CLOUD_API)
   );
-  const [deeplinkUrl, setDeeplinkUrl] = useState<string | null>(null);
+  const [token, setToken] = useState<string | null>(() => {
+    const activeBase = normalizeApiBase(
+      readSessionStorage(STORAGE_API_KEY) || DEFAULT_CLOUD_API
+    );
+    const savedTok = readSessionStorage(STORAGE_TOKEN_KEY);
+    const savedTokBase = readSessionStorage(STORAGE_TOKEN_API_KEY);
+    if (!savedTok) return null;
+    if (savedTokBase && normalizeApiBase(savedTokBase) !== activeBase) {
+      return null;
+    }
+    return savedTok;
+  });
+  const [desktopConnect, setDesktopConnect] = useState<DesktopConnectRequest | null>(
+    detectInitialDesktopConnect
+  );
   const [me, setMe] = useState<PortalMe | null>(null);
   const [templates, setTemplates] = useState<PortalTemplateItem[]>([]);
   const [sharedProjects, setSharedProjects] = useState<PortalSharedProject[]>([]);
@@ -136,18 +160,49 @@ export default function App() {
     [apiBase, notify, token]
   );
 
+  // Initial load only; switching apiBase is handled explicitly in handleApplyApiBase
+  // so editing the URL input NEVER leaks the current Bearer token to a new host.
   useEffect(() => {
     writeSessionStorage(STORAGE_API_KEY, apiBase);
     void refreshPortal(token, apiBase);
-  }, [apiBase]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleApplyApiBase = async () => {
+    const nextBase = normalizeApiBase(apiBaseInput);
+    if (!nextBase) {
+      notify("Cloud API 地址不能为空。", "error");
+      return;
+    }
+    const currentBase = normalizeApiBase(apiBase);
+    if (nextBase === currentBase) {
+      await refreshPortal(token, nextBase);
+      return;
+    }
+    // Strictly bind Bearer tokens to their issuing apiBase: clear old token BEFORE switching host!
+    setToken(null);
+    writeSessionStorage(STORAGE_TOKEN_KEY, null);
+    writeSessionStorage(STORAGE_TOKEN_API_KEY, null);
+    setMe(null);
+    setSharedProjects([]);
+    setApiBase(nextBase);
+    setApiBaseInput(nextBase);
+    writeSessionStorage(STORAGE_API_KEY, nextBase);
+    notify(
+      `已切换 Cloud API 地址至 ${nextBase}，并已清空原地址会话令牌，请重新登录。`,
+      "info"
+    );
+    await refreshPortal(null, nextBase);
+  };
 
   const handleAuthSuccess = async (
     resp: AuthResponse,
     mode: "login" | "register"
   ) => {
+    const normalizedBase = normalizeApiBase(apiBase);
     setToken(resp.access_token);
     writeSessionStorage(STORAGE_TOKEN_KEY, resp.access_token);
-    setDeeplinkUrl(resp.deeplink_url);
+    writeSessionStorage(STORAGE_TOKEN_API_KEY, normalizedBase);
     notify(
       mode === "register"
         ? `注册并登录成功：${resp.email}`
@@ -157,13 +212,21 @@ export default function App() {
     await refreshPortal(resp.access_token, apiBase);
   };
 
-  const handleLogout = () => {
+  const handleLogout = async (options?: { skipServerRevoke?: boolean }) => {
+    const activeTok = token;
+    if (activeTok && !options?.skipServerRevoke) {
+      try {
+        await logoutSession(apiBase, activeTok);
+      } catch {
+        // Still clear local session even if server is offline or token already expired
+      }
+    }
     setToken(null);
     writeSessionStorage(STORAGE_TOKEN_KEY, null);
-    setDeeplinkUrl(null);
+    writeSessionStorage(STORAGE_TOKEN_API_KEY, null);
     setMe(null);
     setSharedProjects([]);
-    notify("已退出官网账号，当前为免登录公开访客视角。", "info");
+    notify("已吊销当前官网会话并退出登录，当前为免登录公开访客视角。", "info");
     void refreshPortal(null, apiBase);
   };
 
@@ -241,12 +304,25 @@ export default function App() {
             <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1">
               <Globe className="h-3.5 w-3.5 text-slate-400" />
               <input
-                value={apiBase}
-                onChange={(e) => setApiBase(e.target.value)}
+                value={apiBaseInput}
+                onChange={(e) => setApiBaseInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    void handleApplyApiBase();
+                  }
+                }}
                 aria-label="Cloud API Base URL"
                 className="w-48 bg-transparent font-mono text-[11px] text-slate-700 focus:outline-none"
               />
             </div>
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => void handleApplyApiBase()}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              连接/应用
+            </button>
             <button
               type="button"
               disabled={refreshing}
@@ -363,7 +439,8 @@ export default function App() {
                 apiBase={apiBase}
                 token={token}
                 me={me}
-                deeplinkUrl={deeplinkUrl}
+                desktopConnect={desktopConnect}
+                onClearDesktopConnect={() => setDesktopConnect(null)}
                 onAuthSuccess={handleAuthSuccess}
                 onLogout={handleLogout}
                 onRefreshMe={() => refreshPortal(token, apiBase)}

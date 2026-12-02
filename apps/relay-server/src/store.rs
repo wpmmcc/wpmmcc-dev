@@ -69,6 +69,59 @@ impl RelayStore {
         })
     }
 
+    /// N-02: Initialize or load the persistent `ledger_id` (`rldg_<uuid>`) and atomically
+    /// increment the monotonically increasing `fencing_epoch` on every Relay boot.
+    pub fn init_ledger_identity(&self) -> Result<(String, i64), RelayError> {
+        let mut conn = self.conn.lock().expect("relay store lock");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| RelayError::Internal(e.to_string()))?;
+
+        let existing_ledger: Option<String> = tx
+            .query_row(
+                "SELECT value FROM relay_meta WHERE key = 'ledger_id'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| RelayError::Internal(e.to_string()))?;
+        let ledger_id = match existing_ledger.filter(|s| !s.trim().is_empty()) {
+            Some(id) => id,
+            None => {
+                let id = format!("rldg_{}", Uuid::new_v4().simple());
+                tx.execute(
+                    "INSERT INTO relay_meta (key, value) VALUES ('ledger_id', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![id],
+                )
+                .map_err(|e| RelayError::Internal(e.to_string()))?;
+                id
+            }
+        };
+
+        let prev_epoch: i64 = tx
+            .query_row(
+                "SELECT value FROM relay_meta WHERE key = 'fencing_epoch'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| RelayError::Internal(e.to_string()))?
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        let next_epoch = prev_epoch.saturating_add(1).max(1);
+        tx.execute(
+            "INSERT INTO relay_meta (key, value) VALUES ('fencing_epoch', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![next_epoch.to_string()],
+        )
+        .map_err(|e| RelayError::Internal(e.to_string()))?;
+
+        tx.commit()
+            .map_err(|e| RelayError::Internal(e.to_string()))?;
+        Ok((ledger_id, next_epoch))
+    }
+
     /// Persist a new E2EE envelope into the recipient's mailbox and return its unique `envelope_id`.
     pub fn push_envelope(
         &self,
@@ -1180,6 +1233,11 @@ fn init_schema(conn: &Connection) -> Result<(), RelayError> {
             settled_bytes           INTEGER NOT NULL DEFAULT 0,
             cloud_synced_used_bytes INTEGER NOT NULL DEFAULT 0,
             updated_at_ms           INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS relay_meta (
+            key                     TEXT PRIMARY KEY,
+            value                   TEXT NOT NULL
         );
         ",
     )

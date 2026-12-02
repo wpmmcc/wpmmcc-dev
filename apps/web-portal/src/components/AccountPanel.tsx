@@ -16,12 +16,15 @@ import {
 } from "lucide-react";
 import {
   apiRequest,
-  buildEffectiveDeeplink,
+  buildDesktopLoopbackRedirectUrl,
   deleteUserAccount,
   exportAccountData,
   isCurrentAccountRequest,
+  requestDesktopCode,
   type AccountExportData,
   type AuthResponse,
+  type DesktopCodeResp,
+  type DesktopConnectRequest,
   type EmailVerifyRequestResp,
   type PasswordResetRequestResp,
   type PortalMe,
@@ -32,9 +35,10 @@ interface Props {
   apiBase: string;
   token: string | null;
   me: PortalMe | null;
-  deeplinkUrl: string | null;
+  desktopConnect: DesktopConnectRequest | null;
+  onClearDesktopConnect: () => void;
   onAuthSuccess: (resp: AuthResponse, mode: "login" | "register") => Promise<void>;
-  onLogout: () => void;
+  onLogout: (options?: { skipServerRevoke?: boolean }) => Promise<void> | void;
   onRefreshMe: () => Promise<void>;
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
 }
@@ -45,7 +49,8 @@ export default function AccountPanel({
   apiBase,
   token,
   me,
-  deeplinkUrl,
+  desktopConnect,
+  onClearDesktopConnect,
   onAuthSuccess,
   onLogout,
   onRefreshMe,
@@ -72,7 +77,14 @@ export default function AccountPanel({
   // Active sessions
   const [sessions, setSessions] = useState<PortalSessionItem[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
-  const [copiedLink, setCopiedLink] = useState(false);
+
+  // K30 / B5: 60-second single-use desktop exchange code (PKCE loopback + manual paste fallback)
+  const [busyDesktopCode, setBusyDesktopCode] = useState(false);
+  const [manualDesktopCode, setManualDesktopCode] = useState<DesktopCodeResp | null>(
+    null
+  );
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [loopbackRedirecting, setLoopbackRedirecting] = useState(false);
 
   // Compliance: Data export & permanent account deletion (PIPL / GDPR)
   const [exportingAccount, setExportingAccount] = useState(false);
@@ -90,14 +102,9 @@ export default function AccountPanel({
     setExportingAccount(false);
     setDeletePassword("");
     setDeleteConfirmed(false);
+    setManualDesktopCode(null);
+    setCopiedCode(false);
   }, [token]);
-
-  const effectiveDeeplink = buildEffectiveDeeplink(
-    deeplinkUrl,
-    apiBase,
-    me?.email,
-    token ?? undefined
-  );
 
   const loadSessions = async (activeTok: string | null = token) => {
     if (!activeTok) {
@@ -304,7 +311,7 @@ export default function AccountPanel({
       );
       if (isCurrent || targetDeviceId === deviceId.trim()) {
         onNotify(`已注销设备 ${targetDeviceId} 并退出当前会话。`, "info");
-        onLogout();
+        await onLogout({ skipServerRevoke: true });
       } else {
         onNotify(`已下线设备会话：${targetDeviceId}`, "success");
         await loadSessions(token);
@@ -314,14 +321,74 @@ export default function AccountPanel({
     }
   };
 
-  const copyDeeplink = async () => {
-    if (!effectiveDeeplink) return;
+  const handleGenerateManualDesktopCode = async () => {
+    if (!token) {
+      onNotify("请先登录账号后再生成一次性桌面登录码。", "error");
+      return;
+    }
+    setBusyDesktopCode(true);
     try {
-      await navigator.clipboard.writeText(effectiveDeeplink);
-      setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 2000);
+      const resp = await requestDesktopCode(apiBase, token, {
+        manual_mode: true,
+        device_name: "desktop-manual",
+      });
+      setManualDesktopCode(resp);
+      setCopiedCode(false);
+      onNotify(
+        `已生成一次性桌面登录码（${resp.expires_in_secs} 秒内单次有效），请粘贴到桌面端完成独立会话绑定。`,
+        "success"
+      );
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : "生成一次性桌面登录码失败",
+        "error"
+      );
+    } finally {
+      setBusyDesktopCode(false);
+    }
+  };
+
+  const handleAuthorizeDesktopLoopback = async () => {
+    if (!token || !desktopConnect) {
+      onNotify("请先登录官网账号后再授权桌面端登录。", "error");
+      return;
+    }
+    setLoopbackRedirecting(true);
+    try {
+      const resp = await requestDesktopCode(apiBase, token, {
+        code_challenge: desktopConnect.codeChallenge,
+        code_challenge_method: "S256",
+        manual_mode: false,
+        device_name: desktopConnect.deviceName || "desktop-app",
+      });
+      const targetUrl = buildDesktopLoopbackRedirectUrl(
+        desktopConnect.callbackUrl,
+        resp.code,
+        desktopConnect.state,
+        apiBase
+      );
+      onNotify("已签发 PKCE 一次性换取码，正在跳转回桌面端本地回环回调...", "success");
+      if (typeof window !== "undefined") {
+        window.location.assign(targetUrl);
+      }
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : "桌面端 PKCE 授权失败",
+        "error"
+      );
+      setLoopbackRedirecting(false);
+    }
+  };
+
+  const copyManualDesktopCode = async () => {
+    if (!manualDesktopCode?.code) return;
+    try {
+      await navigator.clipboard.writeText(manualDesktopCode.code);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2000);
+      onNotify("已复制一次性桌面登录码（60 秒内单次有效，不含长效 Token）。", "info");
     } catch {
-      onNotify("剪贴板写入受限，请手动复制 DeepLink。", "info");
+      onNotify("剪贴板写入受限，请手动复制一次性登录码。", "info");
     }
   };
 
@@ -413,7 +480,7 @@ export default function AccountPanel({
         `账号 ${resp.user_id} 已永久注销并匿名化（所有设备会话与云端权益已即时吊销）。`,
         "info"
       );
-      onLogout();
+      await onLogout({ skipServerRevoke: true });
     } catch (err) {
       onNotify(
         err instanceof Error ? `账号注销失败：${err.message}` : "账号注销失败",
@@ -432,7 +499,7 @@ export default function AccountPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-semibold text-slate-900">
               <KeyRound className="h-4 w-4 text-emerald-600" />
-              <span>账号认证 & 桌面端 DeepLink 授权</span>
+              <span>账号认证 & 桌面端 PKCE 一次性换取码授权</span>
             </div>
             <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
               <button
@@ -512,7 +579,7 @@ export default function AccountPanel({
                 {token && (
                   <button
                     type="button"
-                    onClick={onLogout}
+                    onClick={() => void onLogout()}
                     className="ml-auto inline-flex items-center gap-1 rounded-lg border border-rose-200 px-3 py-2 text-rose-600 hover:bg-rose-50"
                   >
                     <LogOut className="h-3.5 w-3.5" /> 退出登录
@@ -573,32 +640,105 @@ export default function AccountPanel({
             </div>
           )}
 
-          {effectiveDeeplink && (
-            <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-900 p-3 text-xs text-slate-100">
+          {/* K30 / B5: Verified Desktop Loopback PKCE Callback Banner */}
+          {desktopConnect && (
+            <div
+              data-testid="desktop-loopback-connect-card"
+              className="space-y-2.5 rounded-xl border border-emerald-500/40 bg-emerald-950 p-3.5 text-xs text-emerald-50"
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold text-emerald-300">
-                  桌面端快捷授权通道（DeepLink）
+                  桌面端本地回环 PKCE 授权请求（安全单次换取码）
                 </span>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void copyDeeplink()}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
-                  >
-                    <Copy className="h-3 w-3" />
-                    {copiedLink ? "已复制" : "复制链接"}
-                  </button>
-                  <a
-                    href={effectiveDeeplink}
-                    className="inline-flex items-center gap-1 rounded-md bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400"
-                  >
-                    <ExternalLink className="h-3 w-3" /> 一键登录桌面端
-                  </a>
+                <button
+                  type="button"
+                  onClick={onClearDesktopConnect}
+                  className="rounded border border-emerald-700 px-2 py-0.5 text-[10px] text-emerald-200 hover:bg-emerald-900"
+                >
+                  取消本次授权
+                </button>
+              </div>
+              <div className="space-y-1 text-[11px] text-emerald-100/90">
+                <div>
+                  回调地址（已校验本机回环）：
+                  <span className="ml-1 font-mono text-emerald-300">
+                    {desktopConnect.callbackUrl}
+                  </span>
+                </div>
+                <div>
+                  目标 Cloud API：
+                  <span className="ml-1 font-mono text-emerald-300">{apiBase}</span>
                 </div>
               </div>
-              <div className="break-all font-mono text-[11px] text-emerald-300/90">
-                {effectiveDeeplink}
+              {token ? (
+                <button
+                  type="button"
+                  disabled={loopbackRedirecting}
+                  onClick={() => void handleAuthorizeDesktopLoopback()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-400 px-3.5 py-1.5 font-semibold text-slate-950 hover:bg-emerald-300 disabled:opacity-50"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  {loopbackRedirecting
+                    ? "正在签发并回传..."
+                    : "授权并回传一次性登录码至桌面端"}
+                </button>
+              ) : (
+                <p className="text-[11px] text-amber-200">
+                  请先在上方登录或注册您的官网账号，登录后点击授权即可将 60 秒一次性 PKCE 换取码回传给桌面端。
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* K30 / B5: Manual 60s Single-Use Desktop Exchange Code (never exposes 30-day access_token) */}
+          {token && (
+            <div
+              data-testid="desktop-manual-code-card"
+              className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-900 p-3.5 text-xs text-slate-100"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-semibold text-emerald-300">
+                    桌面端安全登录（60 秒一次性换取码）
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    桌面端核销后将签发独立设备会话（互不踢下线），绝不在 URL 或剪贴板暴露 30 天长效令牌。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="generate-desktop-code-btn"
+                  disabled={busyDesktopCode}
+                  onClick={() => void handleGenerateManualDesktopCode()}
+                  className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  {busyDesktopCode
+                    ? "签发中..."
+                    : "生成一次性桌面登录码（60秒有效）"}
+                </button>
               </div>
+              {manualDesktopCode && (
+                <div className="space-y-1.5 rounded-lg border border-slate-700 bg-slate-950/70 p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="break-all font-mono text-[11px] text-emerald-300">
+                      {manualDesktopCode.code}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copyManualDesktopCode()}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 px-2.5 py-1 text-[11px] text-slate-200 hover:bg-slate-800"
+                    >
+                      <Copy className="h-3 w-3" />
+                      {copiedCode ? "已复制" : "复制登录码"}
+                    </button>
+                  </div>
+                  <div className="text-[10px] text-slate-400">
+                    单次有效 · 有效期 {manualDesktopCode.expires_in_secs} 秒（过期时间：
+                    {new Date(manualDesktopCode.expires_at).toLocaleTimeString()}）
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

@@ -2,27 +2,38 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
+  acceptSharedProjectInvitation,
   adminRefundOrder,
   adminUnsuspendTemplate,
   adminUploadOfficialTemplate,
   apiRequest,
   buildAdminHeaders,
+  buildDesktopLoopbackRedirectUrl,
   buildEffectiveDeeplink,
+  declineSharedProjectInvitation,
   deleteUserAccount,
   describeAdminRefundOutcome,
   encodeHeaderValue,
   exportAccountData,
   extractRevenueByCurrency,
+  fetchMyInvitations,
+  fetchProjectInvitations,
   fetchSharedProjectMembers,
   formatBytes,
   formatCurrencyCents,
   formatMoney,
+  inviteSharedProjectMember,
   isCurrentAccountRequest,
+  logoutSession,
   normalizeTemplateTags,
+  parseDesktopConnectParams,
   publishTemplateVersion,
   removeSharedProjectMember,
+  requestDesktopCode,
   resolveDownloadUrl,
+  revokeSharedProjectInvitation,
   uploadBinaryTemplate,
+  validateDesktopLoopbackCallback,
 } from "../src/api.ts";
 
 test("resolveDownloadUrl handles S3 presigned URLs and relative CDN paths", () => {
@@ -1069,4 +1080,205 @@ test("M3C AdminConsolePanel removes client-supplied X-Admin-Actor and wires sess
     canOrders: false,
     canAuditLogs: false,
   });
+});
+
+test("K28 logoutSession posts to /v1/auth/logout with bearer token", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured = null;
+  globalThis.fetch = async (url, init) => {
+    captured = { url, init };
+    return new Response(
+      JSON.stringify({ ok: true, logged_out: true, revoked: true, device_id: "web-portal" }),
+      { status: 200 }
+    );
+  };
+  try {
+    const resp = await logoutSession("https://api.wpmmcc.dev/", "wpt_sess_1");
+    assert.equal(resp.ok, true);
+    assert.equal(resp.logged_out, true);
+    assert.equal(resp.revoked, true);
+    assert.equal(captured.url, "https://api.wpmmcc.dev/v1/auth/logout");
+    assert.equal(captured.init.method, "POST");
+    assert.equal(captured.init.headers.Authorization, "Bearer wpt_sess_1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("K30/B5 desktop loopback callback validator, query parser, redirect URL builder, and requestDesktopCode", async () => {
+  // Valid strict loopback URL
+  assert.equal(
+    validateDesktopLoopbackCallback("http://127.0.0.1:43210/auth/callback/abc12345"),
+    "http://127.0.0.1:43210/auth/callback/abc12345"
+  );
+  // Reject non-loopback, https, localhost, missing port, bad path, query, fragment
+  for (const bad of [
+    "http://localhost:43210/auth/callback/abc12345",
+    "https://127.0.0.1:43210/auth/callback/abc12345",
+    "http://127.0.0.1/auth/callback/abc12345",
+    "http://127.0.0.1:43210/auth/callback/short",
+    "http://127.0.0.1:43210/other/abc12345",
+    "http://127.0.0.1:43210/auth/callback/abc12345?x=1",
+    "http://127.0.0.1:43210/auth/callback/abc12345#frag",
+    "https://evil.example/auth/callback/abc12345",
+  ]) {
+    assert.equal(validateDesktopLoopbackCallback(bad), null, `should reject ${bad}`);
+  }
+
+  const parsed = parseDesktopConnectParams(
+    "?desktop_callback=http%3A%2F%2F127.0.0.1%3A51234%2Fauth%2Fcallback%2Fnonce123456&state=st_xyz&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&device_name=macbook"
+  );
+  assert.deepEqual(parsed, {
+    callbackUrl: "http://127.0.0.1:51234/auth/callback/nonce123456",
+    state: "st_xyz",
+    codeChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+    codeChallengeMethod: "S256",
+    deviceName: "macbook",
+  });
+  assert.equal(
+    parseDesktopConnectParams(
+      "?desktop_callback=http%3A%2F%2Fevil.com%3A51234%2Fauth%2Fcallback%2Fnonce123456&state=st&code_challenge=abc12345678901234567890123456789012345678901"
+    ),
+    null
+  );
+
+  const redirect = buildDesktopLoopbackRedirectUrl(
+    "http://127.0.0.1:51234/auth/callback/nonce123456",
+    "wpc_onetime_60s",
+    "st_xyz",
+    "https://api.wpmmcc.dev/"
+  );
+  assert.ok(redirect.includes("code=wpc_onetime_60s"));
+  assert.ok(redirect.includes("state=st_xyz"));
+  assert.ok(redirect.includes("api_url=https%3A%2F%2Fapi.wpmmcc.dev"));
+  assert.ok(!redirect.includes("token="), "loopback redirect must NEVER contain long-lived token");
+
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        code: "wpc_test_code",
+        expires_in_secs: 60,
+        expires_at: "2026-12-03T00:01:00Z",
+        manual_mode: JSON.parse(init.body).manual_mode === true,
+      }),
+      { status: 200 }
+    );
+  };
+  try {
+    const pkceResp = await requestDesktopCode("https://api.wpmmcc.dev/", "wpt_web", {
+      code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+      code_challenge_method: "S256",
+      device_name: "macbook",
+    });
+    assert.equal(pkceResp.code, "wpc_test_code");
+    assert.equal(pkceResp.expires_in_secs, 60);
+    assert.equal(calls[0].url, "https://api.wpmmcc.dev/v1/auth/desktop-code");
+    assert.equal(calls[0].init.headers.Authorization, "Bearer wpt_web");
+    assert.deepEqual(JSON.parse(calls[0].init.body), {
+      code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+      code_challenge_method: "S256",
+      device_name: "macbook",
+    });
+
+    const manualResp = await requestDesktopCode("https://api.wpmmcc.dev/", "wpt_web", {
+      manual_mode: true,
+      device_name: "desktop-manual",
+    });
+    assert.equal(manualResp.manual_mode, true);
+    assert.deepEqual(JSON.parse(calls[1].init.body), {
+      manual_mode: true,
+      device_name: "desktop-manual",
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("K29 shared project invitation endpoints (invite, list inbox/project, accept, decline, revoke)", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        accepted: true,
+        status: "invitation_submitted",
+        shared_project_id: "shr_k29",
+        message: "如果该邮箱满足协作条件，邀请已发送至对方收件箱。",
+        invitations: [],
+        invitation_id: "spi_1",
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const inv = await inviteSharedProjectMember(
+      "https://api.wpmmcc.dev/",
+      "wpt_owner",
+      "shr_k29",
+      "peer@example.com"
+    );
+    assert.equal(inv.status, "invitation_submitted");
+    assert.equal(calls[0].url, "https://api.wpmmcc.dev/v1/shared-projects/shr_k29/invitations");
+    assert.equal(calls[0].init.method, "POST");
+
+    await fetchMyInvitations("https://api.wpmmcc.dev/", "wpt_peer");
+    assert.equal(calls[1].url, "https://api.wpmmcc.dev/v1/shared-projects/invitations");
+    assert.equal(calls[1].init.method, "GET");
+
+    await fetchProjectInvitations("https://api.wpmmcc.dev/", "wpt_owner", "shr_k29");
+    assert.equal(calls[2].url, "https://api.wpmmcc.dev/v1/shared-projects/shr_k29/invitations");
+    assert.equal(calls[2].init.method, "GET");
+
+    await acceptSharedProjectInvitation("https://api.wpmmcc.dev/", "wpt_peer", "spi_1");
+    assert.equal(calls[3].url, "https://api.wpmmcc.dev/v1/shared-projects/invitations/spi_1/accept");
+    assert.equal(calls[3].init.method, "POST");
+
+    await declineSharedProjectInvitation("https://api.wpmmcc.dev/", "wpt_peer", "spi_1");
+    assert.equal(calls[4].url, "https://api.wpmmcc.dev/v1/shared-projects/invitations/spi_1/decline");
+    assert.equal(calls[4].init.method, "POST");
+
+    await revokeSharedProjectInvitation("https://api.wpmmcc.dev/", "wpt_owner", "shr_k29", "spi_1");
+    assert.equal(calls[5].url, "https://api.wpmmcc.dev/v1/shared-projects/shr_k29/invitations/spi_1");
+    assert.equal(calls[5].init.method, "DELETE");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("K28/K29/K30 UI contract checks for apiBase token isolation, logout revocation, PKCE desktop code, and invitation inbox", () => {
+  const appSrc = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const accountSrc = readFileSync(
+    new URL("../src/components/AccountPanel.tsx", import.meta.url),
+    "utf8"
+  );
+  const sharedSrc = readFileSync(
+    new URL("../src/components/SharedProjectsPanel.tsx", import.meta.url),
+    "utf8"
+  );
+
+  // App.tsx: apiBaseInput decoupled from active apiBase; token bound to apiBase; handleLogout calls logoutSession
+  assert.match(appSrc, /apiBaseInput/);
+  assert.match(appSrc, /STORAGE_TOKEN_API_KEY/);
+  assert.match(appSrc, /handleApplyApiBase/);
+  assert.match(appSrc, /logoutSession\(/);
+
+  // AccountPanel.tsx: no raw long-lived token deeplink UI; exposes 60s single-use desktop code & loopback PKCE
+  assert.doesNotMatch(accountSrc, /buildEffectiveDeeplink/);
+  assert.match(accountSrc, /requestDesktopCode/);
+  assert.match(accountSrc, /生成一次性桌面登录码（60秒有效）/);
+  assert.match(accountSrc, /buildDesktopLoopbackRedirectUrl/);
+
+  // SharedProjectsPanel.tsx: uses invitation workflow (never POST .../members) and renders inbox with accept/decline
+  assert.doesNotMatch(sharedSrc, /\/members["'`],\s*token,\s*\{\s*method:\s*["']POST["']/);
+  assert.match(sharedSrc, /inviteSharedProjectMember/);
+  assert.match(sharedSrc, /我的协作邀请/);
+  assert.match(sharedSrc, /acceptSharedProjectInvitation/);
+  assert.match(sharedSrc, /declineSharedProjectInvitation/);
 });

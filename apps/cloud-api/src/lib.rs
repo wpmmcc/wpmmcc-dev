@@ -64,6 +64,10 @@ pub enum CloudError {
     NotFound(String),
     #[error("资源冲突: {0}")]
     Conflict(String),
+    #[error("接口已下线: {0}")]
+    DirectAddDeprecated(String),
+    #[error("请求过于频繁: {0}")]
+    TooManyRequests(String),
     #[error("上游网关错误: {0}")]
     BadGateway(String),
     #[error("服务暂不可用: {0}")]
@@ -82,6 +86,8 @@ impl IntoResponse for CloudError {
             Self::ForbiddenQuota(_) => (StatusCode::FORBIDDEN, "QUOTA_EXCEEDED"),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
+            Self::DirectAddDeprecated(_) => (StatusCode::GONE, "DIRECT_ADD_DEPRECATED"),
+            Self::TooManyRequests(_) => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED"),
             Self::BadGateway(_) => (StatusCode::BAD_GATEWAY, "BAD_GATEWAY"),
             Self::ServiceUnavailable(_) => {
                 (StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE")
@@ -107,6 +113,7 @@ pub struct CloudState {
     pub object_store: TemplateObjectStore,
     pub relay_signing_key: Arc<Ed25519KeyPair>,
     pub billing_hmac_secret: String,
+    pub grant_hmac_secret: String,
     pub internal_hmac_secret: String,
     pub cdn_hmac_secret: String,
     pub admin_secret: String,
@@ -275,6 +282,8 @@ impl CloudState {
                 .and_then(|s| s.parse::<i64>().ok())
                 .filter(|&v| v >= 0)
                 .unwrap_or(db::DEFAULT_RESERVATION_RECLAIM_GRACE_SECS);
+        let grant_hmac_secret = env_first_nonempty(&["WPMMCC_GRANT_WEBHOOK_HMAC_SECRET"])
+            .unwrap_or_else(|| db::DEFAULT_GRANT_WEBHOOK_HMAC_SECRET.to_string());
 
         admin::seed_sqlite_bootstrap_admin_from_env(&db)?;
 
@@ -285,6 +294,7 @@ impl CloudState {
             object_store,
             relay_signing_key: Arc::new(kp),
             billing_hmac_secret,
+            grant_hmac_secret,
             internal_hmac_secret,
             cdn_hmac_secret,
             admin_secret,
@@ -327,6 +337,11 @@ impl CloudState {
 
     pub fn with_reservation_reclaim_grace_secs(mut self, secs: i64) -> Self {
         self.reservation_reclaim_grace_secs = secs.max(0);
+        self
+    }
+
+    pub fn with_grant_hmac_secret(mut self, secret: String) -> Self {
+        self.grant_hmac_secret = secret;
         self
     }
 
@@ -616,6 +631,7 @@ impl CloudState {
 
         const FORBIDDEN_DEFAULTS: &[&str] = &[
             "dev-billing-hmac-secret",
+            "dev-grant-webhook-hmac-secret",
             "dev-internal-hmac-secret",
             "dev-cdn-hmac-secret",
             "dev-admin-secret",
@@ -624,6 +640,10 @@ impl CloudState {
 
         for (name, val) in [
             ("WPMMCC_BILLING_HMAC_SECRET", self.billing_hmac_secret.as_str()),
+            (
+                "WPMMCC_GRANT_WEBHOOK_HMAC_SECRET",
+                self.grant_hmac_secret.as_str(),
+            ),
             ("WPMMCC_INTERNAL_HMAC_SECRET", self.internal_hmac_secret.as_str()),
             ("WPMMCC_CDN_HMAC_SECRET", self.cdn_hmac_secret.as_str()),
             ("WPMMCC_ADMIN_SECRET", self.admin_secret.as_str()),
@@ -640,6 +660,13 @@ impl CloudState {
                     "生产模式拒绝启动: 密钥 `{name}` 为空、长度不足 16 字符或仍为开发占位值"
                 ));
             }
+        }
+
+        if self.grant_hmac_secret.trim() == self.billing_hmac_secret.trim() {
+            return Err(
+                "生产模式拒绝启动: WPMMCC_GRANT_WEBHOOK_HMAC_SECRET 必须独立配置，禁止复用 WPMMCC_BILLING_HMAC_SECRET"
+                    .to_string(),
+            );
         }
 
         if self.expose_dev_tokens {
@@ -693,6 +720,12 @@ pub fn build_router(state: CloudState) -> Router {
         // Auth Lifecycle, GDPR/PIPL Account Controls & Quotas
         .route("/v1/auth/register", post(auth::register))
         .route("/v1/auth/login", post(auth::login))
+        .route("/v1/auth/logout", post(auth::logout))
+        .route("/v1/auth/desktop-code", post(auth::create_desktop_code))
+        .route(
+            "/v1/auth/desktop-exchange",
+            post(auth::exchange_desktop_code),
+        )
         .route(
             "/v1/auth/request-email-verify",
             post(auth::request_email_verify),
@@ -707,6 +740,7 @@ pub fn build_router(state: CloudState) -> Router {
             post(auth::password_reset_confirm),
         )
         .route("/v1/auth/sessions", get(auth::list_sessions))
+        .route("/v1/auth/sessions/current", delete(auth::logout))
         .route(
             "/v1/auth/sessions/{device_id}",
             delete(auth::revoke_session),
@@ -842,6 +876,14 @@ pub fn build_router(state: CloudState) -> Router {
         .route(
             "/v1/shared-projects/invitations/accept",
             post(collab::accept_invitation),
+        )
+        .route(
+            "/v1/shared-projects/invitations/{invitation_id}/accept",
+            post(collab::accept_invitation_by_id),
+        )
+        .route(
+            "/v1/shared-projects/invitations/{invitation_id}/decline",
+            post(collab::decline_invitation),
         )
         .route(
             "/v1/shared-projects/{id}/invitations",
@@ -1061,6 +1103,53 @@ mod tests {
         (uid, tok)
     }
 
+    async fn invite_and_accept_member(
+        client: &reqwest::Client,
+        base: &str,
+        sp_id: &str,
+        owner_tok: &str,
+        invitee_email: &str,
+        invitee_tok: &str,
+    ) -> StatusCode {
+        let inv_resp = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/invitations"))
+            .bearer_auth(owner_tok)
+            .json(&serde_json::json!({ "email_or_id": invitee_email }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inv_resp.status(), StatusCode::OK);
+        let inv_json: serde_json::Value = inv_resp.json().await.unwrap();
+        assert_eq!(inv_json["status"], "invitation_submitted");
+
+        let my_invs: serde_json::Value = client
+            .get(format!("{base}/v1/shared-projects/invitations"))
+            .bearer_auth(invitee_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let inv_id = my_invs["invitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["shared_project_id"] == sp_id && i["status"] == "pending")
+            .expect("expected pending invitation in invitee inbox")["invitation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        client
+            .post(format!("{base}/v1/shared-projects/invitations/{inv_id}/accept"))
+            .bearer_auth(invitee_tok)
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
     #[tokio::test]
     async fn free_public_templates_require_zero_login_and_paid_quotas_are_enforced() {
         let (_dir, _state, base, handle) = spawn_cloud("quotas").await;
@@ -1160,27 +1249,47 @@ mod tests {
             .unwrap();
         let sp_id = sp["shared_project_id"].as_str().unwrap();
 
+        let mut m_toks = Vec::new();
         for i in 1..=4 {
             let email = format!("m{i}@example.com");
-            register_and_pay(&client, &base, &email, true).await;
-            let add_r = client
-                .post(format!("{base}/v1/shared-projects/{sp_id}/members"))
-                .bearer_auth(&author_tok)
-                .json(&serde_json::json!({ "email_or_id": email }))
-                .send()
-                .await
-                .unwrap();
-            assert!(add_r.status().is_success());
+            let (_uid, tok) = register_and_pay(&client, &base, &email, true).await;
+            let status =
+                invite_and_accept_member(&client, &base, sp_id, &author_tok, &email, &tok).await;
+            assert_eq!(status, StatusCode::OK);
+            m_toks.push(tok);
         }
-        register_and_pay(&client, &base, "m5@example.com", true).await;
-        let sixth = client
+        let (_m5_uid, m5_tok) = register_and_pay(&client, &base, "m5@example.com", true).await;
+        // K29: Direct POST /members is permanently retired with 410 Gone
+        let direct_deprecated = client
             .post(format!("{base}/v1/shared-projects/{sp_id}/members"))
             .bearer_auth(&author_tok)
             .json(&serde_json::json!({ "email_or_id": "m5@example.com" }))
             .send()
             .await
             .unwrap();
-        assert_eq!(sixth.status(), StatusCode::FORBIDDEN);
+        assert_eq!(direct_deprecated.status(), StatusCode::GONE);
+        // Inviting a 6th member when the owner's project is already at 5/5 cap MUST return 403 ForbiddenQuota
+        let sixth_inv = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/invitations"))
+            .bearer_auth(&author_tok)
+            .json(&serde_json::json!({ "email_or_id": "m5@example.com" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sixth_inv.status(), StatusCode::FORBIDDEN);
+        let m5_inbox: serde_json::Value = client
+            .get(format!("{base}/v1/shared-projects/invitations"))
+            .bearer_auth(&m5_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            m5_inbox["invitations"].as_array().unwrap().is_empty(),
+            "6th member must NOT receive invitation when project is already at 5-member cap"
+        );
 
         handle.abort();
     }
@@ -1338,13 +1447,18 @@ mod tests {
             .unwrap();
         let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
 
-        client
-            .post(format!("{cloud_url}/v1/shared-projects/{sp_id}/members"))
-            .bearer_auth(&owner_tok)
-            .json(&serde_json::json!({ "email_or_id": "c@p2p.test" }))
-            .send()
-            .await
-            .unwrap();
+        assert_eq!(
+            invite_and_accept_member(
+                &client,
+                &cloud_url,
+                &sp_id,
+                &owner_tok,
+                "c@p2p.test",
+                &collab_tok
+            )
+            .await,
+            StatusCode::OK
+        );
 
         let dev_owner = DeviceIdentity::generate_ephemeral().unwrap();
         let dev_collab = DeviceIdentity::generate_ephemeral().unwrap();
@@ -1398,6 +1512,7 @@ mod tests {
         // Flush metered usage from relay-server -> cloud-api and assert 0% ledger discrepancy
         let flush_r: serde_json::Value = client
             .post(format!("{relay_url}/v1/relay/flush"))
+            .header("X-Relay-Ops-Token", "internal_sec")
             .send()
             .await
             .unwrap()
@@ -3268,14 +3383,18 @@ mod tests {
             .unwrap();
         let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
 
-        let add_r = client
-            .post(format!("{base}/v1/shared-projects/{sp_id}/members"))
-            .bearer_auth(&owner_tok)
-            .json(&serde_json::json!({ "email_or_id": "col@shr.test" }))
-            .send()
-            .await
-            .unwrap();
-        assert!(add_r.status().is_success());
+        assert_eq!(
+            invite_and_accept_member(
+                &client,
+                &base,
+                &sp_id,
+                &owner_tok,
+                "col@shr.test",
+                &collab_tok
+            )
+            .await,
+            StatusCode::OK
+        );
 
         // Non-member cannot list members
         let non_mem = client
@@ -5013,14 +5132,11 @@ mod tests {
             .unwrap();
         let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
 
-        let add = client
-            .post(format!("{base}/v1/shared-projects/{sp_id}/members"))
-            .bearer_auth(&tok1)
-            .json(&serde_json::json!({ "email_or_id": "peer2@iss17.test" }))
-            .send()
-            .await
-            .unwrap();
-        assert!(add.status().is_success());
+        assert_eq!(
+            invite_and_accept_member(&client, &base, &sp_id, &tok1, "peer2@iss17.test", &tok2)
+                .await,
+            StatusCode::OK
+        );
 
         // Peer 1 registers its Ed25519 public_key_b64
         let pk1 = B64.encode(b"peer1_ed25519_pubkey_32bytes_001");
@@ -5216,9 +5332,11 @@ mod tests {
             (1093..=1096).contains(&rem_days),
             "expected ~1095 days (730 legacy + 365 renewal), got {rem_days}"
         );
+        // K01: Chained annual-cycle windowing preserves Year 1's active remaining quota (500,000B);
+        // early renewal queues Year 2's fresh 1 TB for when Year 1 expires instead of stacking!
         assert_eq!(
             me_after_mem["relay_included_bytes"].as_i64().unwrap(),
-            db::ONE_TB_BYTES + 500_000
+            500_000
         );
 
         // 2. User buys 1TB top-up -> topup_remaining_bytes MUST be ONE_TB_BYTES + 222222 (old balance NEVER lost)!
@@ -6620,14 +6738,11 @@ mod tests {
         assert_eq!(sp["key_epoch"], 1);
         let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
 
-        let add = client
-            .post(format!("{base}/v1/shared-projects/{sp_id}/members"))
-            .bearer_auth(&tok1)
-            .json(&serde_json::json!({ "email_or_id": "col@collab.test" }))
-            .send()
-            .await
-            .unwrap();
-        assert!(add.status().is_success());
+        assert_eq!(
+            invite_and_accept_member(&client, &base, &sp_id, &tok1, "col@collab.test", &tok2)
+                .await,
+            StatusCode::OK
+        );
 
         let pk1 = B64.encode(b"owner_ed25519_pubkey_32bytes_001");
         let manifest1 = "b3_abcdef0123456789_manifest_v1";
@@ -6881,7 +6996,7 @@ mod tests {
             .is_err());
 
         let strong_db = CloudDb::open(&prod_dir.0.join("strong.sqlite")).unwrap();
-        let strong_state = CloudState::new(
+        let strong_state_missing_grant = CloudState::new(
             strong_db,
             prod_dir.0.join("strong-storage"),
             "strong_billing_secret_123456".into(),
@@ -6890,6 +7005,17 @@ mod tests {
             "strong_admin_secret_123456".into(),
         )
         .unwrap();
+        // K03: Default dev grant webhook secret and secret reusing billing_hmac_secret MUST fail in prod
+        assert!(strong_state_missing_grant
+            .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
+            .is_err());
+        assert!(strong_state_missing_grant
+            .clone()
+            .with_grant_hmac_secret("strong_billing_secret_123456".into())
+            .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
+            .is_err());
+        let strong_state = strong_state_missing_grant
+            .with_grant_hmac_secret("strong_grant_secret_123456".into());
         assert!(strong_state
             .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
             .is_ok());
@@ -7840,14 +7966,11 @@ mod tests {
             .await
             .unwrap();
         let sp_id = sp_resp["shared_project_id"].as_str().unwrap().to_string();
-        let add_m = client
-            .post(format!("{base}/v1/shared-projects/{sp_id}/members"))
-            .bearer_auth(&owner_tok)
-            .json(&serde_json::json!({ "email_or_id": "user@gdpr.test" }))
-            .send()
-            .await
-            .unwrap();
-        assert!(add_m.status().is_success());
+        assert_eq!(
+            invite_and_accept_member(&client, &base, &sp_id, &owner_tok, "user@gdpr.test", &tok)
+                .await,
+            StatusCode::OK
+        );
 
         // 1. Export returns full personal data (and never leaks raw tokens)
         let export: serde_json::Value = client
@@ -8007,6 +8130,7 @@ mod tests {
             "strong_admin_secret_123456".into(),
         )
         .unwrap()
+        .with_grant_hmac_secret("strong_grant_secret_123456".into())
         .with_stripe_config(None, None)
         .with_stripe_webhook_secret(None);
 
@@ -8670,14 +8794,18 @@ mod tests {
         let sp_id = sp_resp["shared_project_id"].as_str().unwrap().to_string();
         assert_eq!(sp_resp["key_epoch"], 1);
 
-        let add_resp = client
-            .post(format!("{base}/v1/shared-projects/{sp_id}/members"))
-            .bearer_auth(&owner_tok)
-            .json(&serde_json::json!({ "email_or_id": "collab@s1collab.test" }))
-            .send()
-            .await
-            .unwrap();
-        assert!(add_resp.status().is_success());
+        assert_eq!(
+            invite_and_accept_member(
+                &client,
+                &base,
+                &sp_id,
+                &owner_tok,
+                "collab@s1collab.test",
+                &collab_tok
+            )
+            .await,
+            StatusCode::OK
+        );
 
         // Owner and collaborator both register device public keys via rendezvous
         let owner_pub = "OWNER_ED25519_PUBKEY_BASE64_TEST==";
@@ -10983,7 +11111,9 @@ mod tests {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap();
-            assert_eq!(q6_inc, one_tb * 2, "mixed account included quota MUST sum legacy + non-legacy");
+            // K01: Chained annual-cycle windowing only counts the currently active cycle (legacy 1TB),
+            // while newer stacked Year 2 activates after Year 1 ends; topup quota still stacks to 2TB!
+            assert_eq!(q6_inc, one_tb, "mixed account included quota MUST only reflect active cycle");
             assert_eq!(q6_top, one_tb * 2, "mixed account topup quota MUST sum legacy + non-legacy");
 
             // 7. usr_mixed_revoke: legacy revoked, newer non-legacy preserved (active + 1TB included + 1TB topup)!
@@ -11445,6 +11575,7 @@ mod tests {
 
         // Case 3: Crash & restart Relay A BEFORE flush; inspect pending outbox for replay test later!
         h_a.abort();
+        let _ = h_a.await;
         let relay_a_restarted = RelayState::new_with_data_dir(
             relay_pub.clone(),
             Some(cloud_url.clone()),
@@ -11496,6 +11627,7 @@ mod tests {
         assert!(
             client
                 .post(format!("{url_a2}/v1/relay/flush"))
+                .header("X-Relay-Ops-Token", "internal_sec")
                 .send()
                 .await
                 .unwrap()
@@ -11505,6 +11637,7 @@ mod tests {
         assert!(
             client
                 .post(format!("{url_b}/v1/relay/flush"))
+                .header("X-Relay-Ops-Token", "internal_sec")
                 .send()
                 .await
                 .unwrap()
@@ -11672,6 +11805,7 @@ mod tests {
         assert!(
             client
                 .post(format!("{url_ra}/v1/relay/flush"))
+                .header("X-Relay-Ops-Token", "internal_sec")
                 .send()
                 .await
                 .unwrap()
@@ -11712,6 +11846,7 @@ mod tests {
         assert!(
             client
                 .post(format!("{url_rb}/v1/relay/flush"))
+                .header("X-Relay-Ops-Token", "internal_sec")
                 .send()
                 .await
                 .unwrap()
@@ -12092,7 +12227,13 @@ mod tests {
         let flush_client = client.clone();
         let flush_url = format!("{url_ra}/v1/relay/flush");
         let flush_1 = tokio::spawn(async move {
-            flush_client.post(&flush_url).send().await.unwrap().status()
+            flush_client
+                .post(&flush_url)
+                .header("X-Relay-Ops-Token", "internal_sec")
+                .send()
+                .await
+                .unwrap()
+                .status()
         });
         in_flight_notify.notified().await;
 
@@ -12126,7 +12267,14 @@ mod tests {
         let c2 = client.clone();
         let u1 = format!("{url_ra}/v1/relay/flush");
         let u2 = format!("{url_ra}/v1/relay/flush");
-        let (r1, r2) = tokio::join!(c1.post(&u1).send(), c2.post(&u2).send());
+        let (r1, r2) = tokio::join!(
+            c1.post(&u1)
+                .header("X-Relay-Ops-Token", "internal_sec")
+                .send(),
+            c2.post(&u2)
+                .header("X-Relay-Ops-Token", "internal_sec")
+                .send()
+        );
         assert_eq!(r1.unwrap().status(), StatusCode::OK);
         assert_eq!(r2.unwrap().status(), StatusCode::OK);
         assert_eq!(usage_posts.load(Ordering::SeqCst), 2);
@@ -12183,7 +12331,7 @@ mod tests {
         let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
         assert_eq!(sp["key_epoch"], 1);
 
-        // 1. Invite c1 -> pending -> wrong user rejected 401 -> revoke -> accept rejected 409
+        // 1. Invite c1 -> opaque submission -> pending in c1 inbox -> wrong user rejected 401 -> revoke -> accept rejected 409
         let inv1: serde_json::Value = client
             .post(format!("{base}/v1/shared-projects/{sp_id}/invitations"))
             .bearer_auth(&owner_tok)
@@ -12195,10 +12343,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(inv1["ok"], true);
-        assert_eq!(inv1["status"], "pending");
-        let inv1_id = inv1["invitation_id"].as_str().unwrap().to_string();
-        let inv1_tok = inv1["invite_token"].as_str().unwrap().to_string();
-        assert!(inv1_tok.starts_with("spi_"));
+        assert_eq!(inv1["accepted"], true);
+        assert_eq!(inv1["status"], "invitation_submitted");
+        assert!(inv1.get("invitation_id").is_none(), "K29 anti-enumeration must not return invitation_id");
 
         let my_invs: serde_json::Value = client
             .get(format!("{base}/v1/shared-projects/invitations"))
@@ -12210,11 +12357,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(my_invs["invitations"].as_array().unwrap().len(), 1);
+        let inv1_id = my_invs["invitations"][0]["invitation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         let wrong_accept = client
-            .post(format!("{base}/v1/shared-projects/invitations/accept"))
+            .post(format!("{base}/v1/shared-projects/invitations/{inv1_id}/accept"))
             .bearer_auth(&c2_tok)
-            .json(&serde_json::json!({ "invite_token": inv1_tok }))
             .send()
             .await
             .unwrap();
@@ -12231,15 +12381,14 @@ mod tests {
         assert_eq!(rev_resp.status(), StatusCode::OK);
 
         let revoked_accept = client
-            .post(format!("{base}/v1/shared-projects/invitations/accept"))
+            .post(format!("{base}/v1/shared-projects/invitations/{inv1_id}/accept"))
             .bearer_auth(&c1_tok)
-            .json(&serde_json::json!({ "invite_token": inv1_tok }))
             .send()
             .await
             .unwrap();
         assert_eq!(revoked_accept.status(), StatusCode::CONFLICT);
 
-        // 2. Re-invite c1 -> accept -> replay rejected 409
+        // 2. Re-invite c1 -> accept via legacy /invitations/accept with invitation_id -> replay rejected 409
         let inv2: serde_json::Value = client
             .post(format!("{base}/v1/shared-projects/{sp_id}/invitations"))
             .bearer_auth(&owner_tok)
@@ -12250,12 +12399,26 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let inv2_tok = inv2["invite_token"].as_str().unwrap().to_string();
+        assert_eq!(inv2["status"], "invitation_submitted");
+
+        let my_invs2: serde_json::Value = client
+            .get(format!("{base}/v1/shared-projects/invitations"))
+            .bearer_auth(&c1_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let inv2_id = my_invs2["invitations"][0]["invitation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         let acc2: serde_json::Value = client
             .post(format!("{base}/v1/shared-projects/invitations/accept"))
             .bearer_auth(&c1_tok)
-            .json(&serde_json::json!({ "invite_token": inv2_tok }))
+            .json(&serde_json::json!({ "invitation_id": inv2_id }))
             .send()
             .await
             .unwrap()
@@ -12266,9 +12429,8 @@ mod tests {
         assert_eq!(acc2["role"], "collaborator");
 
         let replay = client
-            .post(format!("{base}/v1/shared-projects/invitations/accept"))
+            .post(format!("{base}/v1/shared-projects/invitations/{inv2_id}/accept"))
             .bearer_auth(&c1_tok)
-            .json(&serde_json::json!({ "invite_token": inv2_tok }))
             .send()
             .await
             .unwrap();
@@ -12285,8 +12447,20 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let inv_exp_id = inv_exp["invitation_id"].as_str().unwrap().to_string();
-        let inv_exp_tok = inv_exp["invite_token"].as_str().unwrap().to_string();
+        assert_eq!(inv_exp["status"], "invitation_submitted");
+        let c2_invs: serde_json::Value = client
+            .get(format!("{base}/v1/shared-projects/invitations"))
+            .bearer_auth(&c2_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let inv_exp_id = c2_invs["invitations"][0]["invitation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         {
             let conn = state.db.conn.lock().unwrap();
             let past = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
@@ -12297,9 +12471,8 @@ mod tests {
             .unwrap();
         }
         let exp_accept = client
-            .post(format!("{base}/v1/shared-projects/invitations/accept"))
+            .post(format!("{base}/v1/shared-projects/invitations/{inv_exp_id}/accept"))
             .bearer_auth(&c2_tok)
-            .json(&serde_json::json!({ "invite_token": inv_exp_tok }))
             .send()
             .await
             .unwrap();
@@ -12316,22 +12489,33 @@ mod tests {
             .json()
             .await
             .unwrap();
-        let inv_c5_tok = inv_c5["invite_token"].as_str().unwrap().to_string();
+        assert_eq!(inv_c5["status"], "invitation_submitted");
+        let c5_invs: serde_json::Value = client
+            .get(format!("{base}/v1/shared-projects/invitations"))
+            .bearer_auth(&c5_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let inv_c5_id = c5_invs["invitations"][0]["invitation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
-        for email in ["c2@collab.test", "c3@collab.test", "c4@collab.test"] {
-            let r = client
-                .post(format!("{base}/v1/shared-projects/{sp_id}/members"))
-                .bearer_auth(&owner_tok)
-                .json(&serde_json::json!({ "email_or_id": email }))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(r.status(), StatusCode::OK);
+        for (email, tok) in [
+            ("c2@collab.test", &c2_tok),
+            ("c3@collab.test", &c3_tok),
+            ("c4@collab.test", &c4_tok),
+        ] {
+            let status =
+                invite_and_accept_member(&client, &base, &sp_id, &owner_tok, email, tok).await;
+            assert_eq!(status, StatusCode::OK);
         }
         let cap_accept = client
-            .post(format!("{base}/v1/shared-projects/invitations/accept"))
+            .post(format!("{base}/v1/shared-projects/invitations/{inv_c5_id}/accept"))
             .bearer_auth(&c5_tok)
-            .json(&serde_json::json!({ "invite_token": inv_c5_tok }))
             .send()
             .await
             .unwrap();
@@ -14235,8 +14419,8 @@ mod tests {
         let router_ops = extract_axum_router_operations(lib_src);
         let router_paths: std::collections::BTreeSet<String> =
             router_ops.iter().map(|(_, p)| p.clone()).collect();
-        assert_eq!(router_paths.len(), 66, "expected 66 Axum route paths");
-        assert_eq!(router_ops.len(), 72, "expected 72 Axum HTTP operations");
+        assert_eq!(router_paths.len(), 72, "expected 72 Axum route paths");
+        assert_eq!(router_ops.len(), 78, "expected 78 Axum HTTP operations");
 
         let paths_map = doc
             .get("paths")
@@ -14379,9 +14563,10 @@ mod tests {
                         }
                     }
                 }
+                let is_deprecated = op.get("deprecated") == Some(&YamlVal::Bool(true));
                 assert!(
-                    has_2xx,
-                    "operation {method_upper} {path} must define at least one 2xx response"
+                    has_2xx || (is_deprecated && responses.contains_key("410")),
+                    "operation {method_upper} {path} must define at least one 2xx response (or 410 if deprecated)"
                 );
             }
         }
@@ -14395,7 +14580,7 @@ mod tests {
 
         // Verify 1:1 parity of emitted error codes against components.schemas.ErrorCode.enum.
         let actual_error_codes = extract_emitted_error_codes(lib_src, sec_src);
-        assert_eq!(actual_error_codes.len(), 11, "expected 11 emitted error codes");
+        assert_eq!(actual_error_codes.len(), 12, "expected 12 emitted error codes");
 
         let schemas = doc
             .get("components")
@@ -14644,6 +14829,7 @@ mod tests {
         assert!(
             client
                 .post(format!("{url_r1}/v1/relay/flush"))
+                .header("X-Relay-Ops-Token", "internal_sec")
                 .send()
                 .await
                 .unwrap()
@@ -14653,6 +14839,7 @@ mod tests {
         assert!(
             client
                 .post(format!("{url_r2}/v1/relay/flush"))
+                .header("X-Relay-Ops-Token", "internal_sec")
                 .send()
                 .await
                 .unwrap()
@@ -14758,6 +14945,7 @@ mod tests {
         assert!(
             client
                 .post(format!("{url_r1}/v1/relay/flush"))
+                .header("X-Relay-Ops-Token", "internal_sec")
                 .send()
                 .await
                 .unwrap()
@@ -14767,6 +14955,7 @@ mod tests {
         assert!(
             client
                 .post(format!("{url_r2}/v1/relay/flush"))
+                .header("X-Relay-Ops-Token", "internal_sec")
                 .send()
                 .await
                 .unwrap()
@@ -15112,6 +15301,1208 @@ mod tests {
                 "cloud publish must reject unsupported wizard field type for {slug}"
             );
         }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn k01_chained_annual_cycle_windowing_early_renewal_refund_and_expiry() {
+        let (_dir, state, base, handle) = spawn_cloud("k01-annual-cycle").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (uid, tok) = register_and_pay(&client, &base, "k01@cycle.test", true).await;
+
+        // Buy 1 TB top-up pack (must remain preserved & stack independently of annual cycle)
+        let chk_top: serde_json::Value = client
+            .post(format!("{base}/v1/billing/checkout"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "sku": "relay_topup_1tb_3usd", "provider": "sandbox" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        settle_order_internal(&client, &base, chk_top["order_id"].as_str().unwrap(), None).await;
+
+        let sp: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "name": "K01 Relay Space" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
+
+        // 1. Burn 600,000 bytes in Year 1
+        let burn1 = serde_json::to_vec(&serde_json::json!({
+            "reports": [{
+                "event_id": "ev_k01_1",
+                "user_id": uid,
+                "shared_project_id": sp_id,
+                "bytes": 600_000
+            }]
+        }))
+        .unwrap();
+        assert!(client
+            .post(format!("{base}/v1/internal/relay/usage"))
+            .header("X-Relay-Signature", sign_hmac_b64("internal_sec", &burn1))
+            .header("Content-Type", "application/json")
+            .body(burn1)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+
+        // 2. Early renewal (Year 2) MUST extend expiry to ~730d WITHOUT stacking included quota to 2 TB!
+        let chk_y2: serde_json::Value = client
+            .post(format!("{base}/v1/billing/checkout"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "sandbox" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ord_y2 = chk_y2["order_id"].as_str().unwrap().to_string();
+        settle_order_internal(&client, &base, &ord_y2, None).await;
+
+        let me_y2: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let exp_y2 = chrono::DateTime::parse_from_rfc3339(
+            me_y2["membership_expires_at"].as_str().unwrap(),
+        )
+        .unwrap()
+        .with_timezone(&Utc);
+        let days_y2 = (exp_y2 - Utc::now()).num_days();
+        assert!((728..=731).contains(&days_y2), "expected ~730d, got {days_y2}");
+        assert_eq!(
+            me_y2["relay_included_bytes"].as_i64().unwrap(),
+            db::ONE_TB_BYTES - 600_000,
+            "early renewal MUST NOT stack Year 2's 1 TB onto Year 1's active cycle"
+        );
+        assert_eq!(me_y2["relay_topup_bytes"].as_i64().unwrap(), db::ONE_TB_BYTES);
+
+        // 3. Burn remaining Year 1 + 500,000B extra -> overflow MUST deduct from topup, NEVER Year 2!
+        let burn_overflow = serde_json::to_vec(&serde_json::json!({
+            "reports": [{
+                "event_id": "ev_k01_overflow",
+                "user_id": uid,
+                "shared_project_id": sp_id,
+                "bytes": (db::ONE_TB_BYTES - 600_000) + 500_000
+            }]
+        }))
+        .unwrap();
+        assert!(client
+            .post(format!("{base}/v1/internal/relay/usage"))
+            .header(
+                "X-Relay-Signature",
+                sign_hmac_b64("internal_sec", &burn_overflow)
+            )
+            .header("Content-Type", "application/json")
+            .body(burn_overflow)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+
+        let me_overflow: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_overflow["relay_included_bytes"].as_i64().unwrap(), 0);
+        assert_eq!(
+            me_overflow["relay_topup_bytes"].as_i64().unwrap(),
+            db::ONE_TB_BYTES - 500_000
+        );
+
+        // 4. Refund Year 2 -> Year 1 stays active (~365d) and topup remains intact!
+        let refund_r = client
+            .post(format!("{base}/v1/admin/orders/{ord_y2}/refund"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({ "reason": "k01 year 2 refund" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refund_r.status(), StatusCode::OK);
+
+        let me_after_ref: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_after_ref["is_paid_member"], true);
+        let exp_ref = chrono::DateTime::parse_from_rfc3339(
+            me_after_ref["membership_expires_at"].as_str().unwrap(),
+        )
+        .unwrap()
+        .with_timezone(&Utc);
+        let days_ref = (exp_ref - Utc::now()).num_days();
+        assert!((363..=366).contains(&days_ref), "expected ~365d, got {days_ref}");
+        assert_eq!(me_after_ref["relay_included_bytes"].as_i64().unwrap(), 0);
+        assert_eq!(
+            me_after_ref["relay_topup_bytes"].as_i64().unwrap(),
+            db::ONE_TB_BYTES - 500_000
+        );
+
+        // 5. Re-purchase Year 2, then simulate rollover past Year 1 end -> Year 2 activates fresh 1 TB!
+        let chk_y2b: serde_json::Value = client
+            .post(format!("{base}/v1/billing/checkout"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "sku": "membership_annual_15usd", "provider": "sandbox" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        settle_order_internal(&client, &base, chk_y2b["order_id"].as_str().unwrap(), None).await;
+
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let t_y1 = (Utc::now() - chrono::Duration::days(366)).to_rfc3339();
+            let t_y2 = (Utc::now() - chrono::Duration::days(10)).to_rfc3339();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT grant_id FROM membership_grants
+                     WHERE user_id = ?1 AND status = 'active'
+                     ORDER BY granted_at ASC, grant_id ASC",
+                )
+                .unwrap();
+            let ids: Vec<String> = stmt
+                .query_map(params![uid], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(ids.len(), 2);
+            conn.execute(
+                "UPDATE membership_grants SET granted_at = ?2 WHERE grant_id = ?1",
+                params![ids[0], t_y1],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE membership_grants SET granted_at = ?2 WHERE grant_id = ?1",
+                params![ids[1], t_y2],
+            )
+            .unwrap();
+        }
+        let me_rollover: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            me_rollover["relay_included_bytes"].as_i64().unwrap(),
+            db::ONE_TB_BYTES,
+            "entering Year 2 cycle MUST activate Year 2's fresh 1 TB"
+        );
+
+        // 6. Simulate both cycles fully expired -> active included quota MUST reset to 0!
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let t_old1 = (Utc::now() - chrono::Duration::days(800)).to_rfc3339();
+            let t_old2 = (Utc::now() - chrono::Duration::days(790)).to_rfc3339();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT grant_id FROM membership_grants
+                     WHERE user_id = ?1 AND status = 'active'
+                     ORDER BY granted_at ASC, grant_id ASC",
+                )
+                .unwrap();
+            let ids: Vec<String> = stmt
+                .query_map(params![uid], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            conn.execute(
+                "UPDATE membership_grants SET granted_at = ?2 WHERE grant_id = ?1",
+                params![ids[0], t_old1],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE membership_grants SET granted_at = ?2 WHERE grant_id = ?1",
+                params![ids[1], t_old2],
+            )
+            .unwrap();
+        }
+        let me_expired: serde_json::Value = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            me_expired["relay_included_bytes"].as_i64().unwrap(),
+            0,
+            "expired annual cycles MUST reset included remaining bytes to 0"
+        );
+        assert_eq!(
+            me_expired["relay_topup_bytes"].as_i64().unwrap(),
+            db::ONE_TB_BYTES - 500_000,
+            "non-expiring topup balance MUST remain intact"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn k02_idempotent_template_invite_code_redemption_preserves_max_uses() {
+        let (_dir, state, base, handle) = spawn_cloud("k02-redeem-idem").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (_owner_uid, owner_tok) = register_and_pay(&client, &base, "author@k02.test", true).await;
+        let (_u1, tok1) = register_and_pay(&client, &base, "u1@k02.test", true).await;
+        let (_u2, tok2) = register_and_pay(&client, &base, "u2@k02.test", true).await;
+        let (_u3, tok3) = register_and_pay(&client, &base, "u3@k02.test", true).await;
+
+        let pub_r: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "slug": "k02-paid-tpl",
+                "name": "K02 Paid Kit",
+                "profile": "web",
+                "visibility": "designated_paid",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(make_spec_tplpkg("web", vec![]))
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tpl_id = pub_r["template_id"].as_str().unwrap().to_string();
+
+        // Code 1 with max_uses = 1
+        let c1: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{tpl_id}/invite-codes"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "max_uses": 1 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code1 = c1["invite_code"].as_str().unwrap().to_string();
+
+        // First redemption by u1 -> grants access and increments used_count to 1
+        let r1_first: serde_json::Value = client
+            .post(format!("{base}/v1/templates/redeem"))
+            .bearer_auth(&tok1)
+            .json(&serde_json::json!({ "code": code1 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r1_first["ok"], true);
+        assert_eq!(r1_first["already_granted"], false);
+
+        // Repeat redemption by u1 on the SAME maxed-out code MUST return 200 already_granted=true without failing!
+        let r1_repeat = client
+            .post(format!("{base}/v1/templates/redeem"))
+            .bearer_auth(&tok1)
+            .json(&serde_json::json!({ "code": code1 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1_repeat.status(), StatusCode::OK);
+        let r1_rep_json: serde_json::Value = r1_repeat.json().await.unwrap();
+        assert_eq!(r1_rep_json["already_granted"], true);
+
+        // Different user u2 MUST be rejected because max_uses=1 is exhausted
+        let r2_exhausted = client
+            .post(format!("{base}/v1/templates/redeem"))
+            .bearer_auth(&tok2)
+            .json(&serde_json::json!({ "code": code1 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2_exhausted.status(), StatusCode::FORBIDDEN);
+
+        // Code 2 with max_uses = 2: u1 redeeming again MUST NOT increment used_count!
+        let c2: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{tpl_id}/invite-codes"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "max_uses": 2 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let code2 = c2["invite_code"].as_str().unwrap().to_string();
+
+        for _ in 0..3 {
+            let r_idem: serde_json::Value = client
+                .post(format!("{base}/v1/templates/redeem"))
+                .bearer_auth(&tok1)
+                .json(&serde_json::json!({ "code": code2 }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(r_idem["already_granted"], true);
+        }
+
+        // Verify used_count is still 0, so both u2 and u3 can redeem code2!
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let code2_hash = blake3::hash(code2.as_bytes()).to_hex().to_string();
+            let used: i64 = conn
+                .query_row(
+                    "SELECT used_count FROM template_invite_codes WHERE code_hash = ?1",
+                    params![code2_hash],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(used, 0);
+        }
+        let r2_ok: serde_json::Value = client
+            .post(format!("{base}/v1/templates/redeem"))
+            .bearer_auth(&tok2)
+            .json(&serde_json::json!({ "code": code2 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r2_ok["already_granted"], false);
+
+        let r3_ok: serde_json::Value = client
+            .post(format!("{base}/v1/templates/redeem"))
+            .bearer_auth(&tok3)
+            .json(&serde_json::json!({ "code": code2 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r3_ok["already_granted"], false);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn k03_grant_webhook_dedicated_secret_canonical_signing_and_replay_protection() {
+        let dir = TempDir::new("k03-grant-wh");
+        let db = CloudDb::open(&dir.0.join("cloud.sqlite")).unwrap();
+        let grant_sec = "dedicated_grant_webhook_secret_123456";
+        let state = CloudState::new(
+            db,
+            dir.0.join("storage"),
+            "bill_sec_1234567890".into(),
+            "internal_sec_123456".into(),
+            "cdn_sec_1234567890".into(),
+            "admin_sec_12345678".into(),
+        )
+        .unwrap()
+        .with_grant_hmac_secret(grant_sec.into())
+        .with_allow_mock_checkout_fallback(true);
+        let (base, handle) = spawn_cloud_with_state(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (_owner_uid, owner_tok) = register_and_pay(&client, &base, "owner@k03.test", false).await;
+        // Grant membership via admin so register_and_pay doesn't depend on bill_sec name
+        let chk_owner = client
+            .post(format!("{base}/v1/admin/users/{_owner_uid}/membership-grant"))
+            .header("X-Admin-Secret", "admin_sec_12345678")
+            .json(&serde_json::json!({ "days": 365, "reason": "k03 setup" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chk_owner.status(), StatusCode::OK);
+
+        let (stu_uid, stu_tok) = register_and_pay(&client, &base, "stu@k03.test", false).await;
+        let chk_stu = client
+            .post(format!("{base}/v1/admin/users/{stu_uid}/membership-grant"))
+            .header("X-Admin-Secret", "admin_sec_12345678")
+            .json(&serde_json::json!({ "days": 365, "reason": "k03 setup" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chk_stu.status(), StatusCode::OK);
+
+        let mut tpl_ids = Vec::new();
+        for slug in ["k03-tpl-a", "k03-tpl-b"] {
+            let r: serde_json::Value = client
+                .post(format!("{base}/v1/templates"))
+                .bearer_auth(&owner_tok)
+                .json(&serde_json::json!({
+                    "slug": slug,
+                    "name": slug,
+                    "profile": "web",
+                    "visibility": "designated_paid",
+                    "version": "1.0.0",
+                    "tplpkg_b64": B64.encode(make_spec_tplpkg("web", vec![]))
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            tpl_ids.push(r["template_id"].as_str().unwrap().to_string());
+        }
+        let tpl_a = &tpl_ids[0];
+        let tpl_b = &tpl_ids[1];
+
+        let now_ts = Utc::now().timestamp();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "grantee_email_or_id": "stu@k03.test"
+        }))
+        .unwrap();
+
+        // 1. Billing secret MUST be rejected (401)
+        let canonical_a =
+            templates::build_grant_webhook_signing_payload(tpl_a, now_ts, "nonce_bill", &body);
+        let r_bill = client
+            .post(format!("{base}/v1/templates/{tpl_a}/grants/webhook"))
+            .header("X-Wpmmcc-Timestamp", now_ts.to_string())
+            .header("X-Wpmmcc-Nonce", "nonce_bill")
+            .header("X-Wpmmcc-Signature", sign_hmac_b64("bill_sec_1234567890", &canonical_a))
+            .header("Content-Type", "application/json")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bill.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Legacy header without timestamp/nonce MUST be rejected (401)
+        let r_legacy = client
+            .post(format!("{base}/v1/templates/{tpl_a}/grants/webhook"))
+            .header("X-Grant-Signature", sign_hmac_b64(grant_sec, &body))
+            .header("Content-Type", "application/json")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_legacy.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Stale timestamp (>300s skew) MUST be rejected (401)
+        let stale_ts = now_ts - 400;
+        let canonical_stale =
+            templates::build_grant_webhook_signing_payload(tpl_a, stale_ts, "nonce_stale", &body);
+        let r_stale = client
+            .post(format!("{base}/v1/templates/{tpl_a}/grants/webhook"))
+            .header("X-Wpmmcc-Timestamp", stale_ts.to_string())
+            .header("X-Wpmmcc-Nonce", "nonce_stale")
+            .header("X-Wpmmcc-Signature", sign_hmac_b64(grant_sec, &canonical_stale))
+            .header("Content-Type", "application/json")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_stale.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Cross-template replay (signature bound to tpl_a sent to tpl_b) MUST be rejected (401)
+        let canonical_valid =
+            templates::build_grant_webhook_signing_payload(tpl_a, now_ts, "nonce_ok_1", &body);
+        let sig_valid = sign_hmac_b64(grant_sec, &canonical_valid);
+        let r_cross = client
+            .post(format!("{base}/v1/templates/{tpl_b}/grants/webhook"))
+            .header("X-Wpmmcc-Timestamp", now_ts.to_string())
+            .header("X-Wpmmcc-Nonce", "nonce_ok_1")
+            .header("X-Wpmmcc-Signature", &sig_valid)
+            .header("Content-Type", "application/json")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_cross.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. Valid canonical request to tpl_a succeeds (200) and grants acquire access
+        let r_ok = client
+            .post(format!("{base}/v1/templates/{tpl_a}/grants/webhook"))
+            .header("X-Wpmmcc-Timestamp", now_ts.to_string())
+            .header("X-Wpmmcc-Nonce", "nonce_ok_1")
+            .header("X-Wpmmcc-Signature", &sig_valid)
+            .header("Content-Type", "application/json")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status(), StatusCode::OK);
+
+        let acq_a = client
+            .post(format!("{base}/v1/templates/{tpl_a}/acquire"))
+            .bearer_auth(&stu_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(acq_a.status(), StatusCode::OK);
+
+        // 6. Exact nonce replay MUST return 409 Conflict!
+        let r_replay = client
+            .post(format!("{base}/v1/templates/{tpl_a}/grants/webhook"))
+            .header("X-Wpmmcc-Timestamp", now_ts.to_string())
+            .header("X-Wpmmcc-Nonce", "nonce_ok_1")
+            .header("X-Wpmmcc-Signature", &sig_valid)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_replay.status(), StatusCode::CONFLICT);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn k28_k30_server_side_logout_and_pkce_60s_desktop_exchange_independent_sessions() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use ring::digest::{SHA256, digest};
+
+        let (_dir, state, base, handle) = spawn_cloud("k28-k30-auth").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (uid, web_tok) = register_and_pay(&client, &base, "auth@k30.test", false).await;
+
+        // 1. K30 PKCE S256 desktop-code + desktop-exchange
+        let verifier = "pkce_verifier_high_entropy_0123456789_abcdefghijklmnopqrstuvwxyz";
+        let challenge = URL_SAFE_NO_PAD.encode(digest(&SHA256, verifier.as_bytes()).as_ref());
+
+        let code_resp: serde_json::Value = client
+            .post(format!("{base}/v1/auth/desktop-code"))
+            .bearer_auth(&web_tok)
+            .json(&serde_json::json!({
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "device_name": "macbook-pro"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(code_resp["ok"], true);
+        assert_eq!(code_resp["expires_in_secs"], 60);
+        assert_eq!(code_resp["manual_mode"], false);
+        let pkce_code = code_resp["code"].as_str().unwrap().to_string();
+        assert!(pkce_code.starts_with("wpc_"));
+
+        // Wrong code_verifier rejected 401
+        let bad_ex = client
+            .post(format!("{base}/v1/auth/desktop-exchange"))
+            .json(&serde_json::json!({
+                "code": pkce_code,
+                "code_verifier": "wrong_verifier_0123456789_abcdefghijklmnopqrstuvwxyz_999"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_ex.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid code_verifier succeeds and mints an independent desktop session!
+        let ok_ex: serde_json::Value = client
+            .post(format!("{base}/v1/auth/desktop-exchange"))
+            .json(&serde_json::json!({
+                "code": pkce_code,
+                "code_verifier": verifier
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_ex["ok"], true);
+        assert_eq!(ok_ex["user_id"], uid);
+        let desktop_tok = ok_ex["access_token"].as_str().unwrap().to_string();
+        let desktop_dev = ok_ex["device_id"].as_str().unwrap().to_string();
+        assert_ne!(desktop_tok, web_tok, "desktop session MUST be distinct from browser session");
+        assert!(desktop_dev.starts_with("desktop-macbook-pro-"));
+
+        // Replay of consumed code MUST fail 401
+        let replay_ex = client
+            .post(format!("{base}/v1/auth/desktop-exchange"))
+            .json(&serde_json::json!({
+                "code": pkce_code,
+                "code_verifier": verifier
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_ex.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Manual 60s single-use code fallback
+        let manual_resp: serde_json::Value = client
+            .post(format!("{base}/v1/auth/desktop-code"))
+            .bearer_auth(&web_tok)
+            .json(&serde_json::json!({
+                "manual_mode": true,
+                "device_name": "desktop-manual"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(manual_resp["manual_mode"], true);
+        let manual_code = manual_resp["code"].as_str().unwrap().to_string();
+
+        let manual_ex: serde_json::Value = client
+            .post(format!("{base}/v1/auth/desktop-exchange"))
+            .json(&serde_json::json!({ "code": manual_code }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(manual_ex["ok"], true);
+        let desktop_tok_2 = manual_ex["access_token"].as_str().unwrap().to_string();
+        assert_ne!(desktop_tok_2, web_tok);
+        assert_ne!(desktop_tok_2, desktop_tok);
+
+        // Expired code MUST fail 401
+        let exp_resp: serde_json::Value = client
+            .post(format!("{base}/v1/auth/desktop-code"))
+            .bearer_auth(&web_tok)
+            .json(&serde_json::json!({ "manual_mode": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let exp_code = exp_resp["code"].as_str().unwrap().to_string();
+        {
+            let conn = state.db.conn.lock().unwrap();
+            let past = (Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+            conn.execute(
+                "UPDATE auth_exchange_codes SET expires_at = ?1 WHERE consumed_at IS NULL",
+                params![past],
+            )
+            .unwrap();
+        }
+        let exp_ex = client
+            .post(format!("{base}/v1/auth/desktop-exchange"))
+            .json(&serde_json::json!({ "code": exp_code }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exp_ex.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. K28: POST /v1/auth/logout revokes ONLY browser session while desktop sessions remain active!
+        let lo_web: serde_json::Value = client
+            .post(format!("{base}/v1/auth/logout"))
+            .bearer_auth(&web_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lo_web["ok"], true);
+        assert_eq!(lo_web["logged_out"], true);
+        assert_eq!(lo_web["revoked"], true);
+
+        let web_after = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&web_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(web_after.status(), StatusCode::UNAUTHORIZED);
+
+        let desk_still_ok = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&desktop_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(desk_still_ok.status(), StatusCode::OK);
+
+        // 4. DELETE /v1/auth/sessions/current alias revokes desktop_tok immediately
+        let lo_desk = client
+            .delete(format!("{base}/v1/auth/sessions/current"))
+            .bearer_auth(&desktop_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lo_desk.status(), StatusCode::OK);
+
+        let desk_after = client
+            .get(format!("{base}/v1/me"))
+            .bearer_auth(&desktop_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(desk_after.status(), StatusCode::UNAUTHORIZED);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn k29_invitation_only_consent_decline_strict_anti_enumeration_and_hourly_rate_limit() {
+        let (_dir, _state, base, handle) = spawn_cloud("k29-collab-sec").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (_owner_uid, owner_tok) = register_and_pay(&client, &base, "owner@k29.test", true).await;
+        let (_valid_uid, valid_tok) = register_and_pay(&client, &base, "valid@k29.test", true).await;
+        let (_unpaid_uid, unpaid_tok) = register_and_pay(&client, &base, "unpaid@k29.test", false).await;
+        let (banned_uid, _banned_tok) = register_and_pay(&client, &base, "banned@k29.test", true).await;
+
+        // Ban banned@k29.test
+        let ban_r = client
+            .post(format!("{base}/v1/admin/users/{banned_uid}/status"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({ "status": "banned", "reason": "k29 anti-enum test" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ban_r.status(), StatusCode::OK);
+
+        let sp: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "name": "K29 Secure Collab" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
+
+        // 1. Direct POST /members MUST return 410 Gone with DIRECT_ADD_DEPRECATED
+        let gone_resp = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/members"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "email_or_id": "valid@k29.test" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gone_resp.status(), StatusCode::GONE);
+        let gone_json: serde_json::Value = gone_resp.json().await.unwrap();
+        assert_eq!(gone_json["code"], "DIRECT_ADD_DEPRECATED");
+
+        // 2. Strict Anti-Enumeration: nonexistent, unpaid, banned, and valid targets MUST return byte-for-byte identical 200 OK JSON!
+        let mut bodies = Vec::new();
+        for email in [
+            "nobody@k29.test",
+            "unpaid@k29.test",
+            "banned@k29.test",
+            "valid@k29.test",
+        ] {
+            let r = client
+                .post(format!("{base}/v1/shared-projects/{sp_id}/invitations"))
+                .bearer_auth(&owner_tok)
+                .json(&serde_json::json!({ "email_or_id": email }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "expected uniform 200 OK for {email}");
+            bodies.push(r.text().await.unwrap());
+        }
+        assert_eq!(bodies[0], bodies[1]);
+        assert_eq!(bodies[0], bodies[2]);
+        assert_eq!(bodies[0], bodies[3]);
+
+        // Unpaid user received 0 invitations; valid paid user received 1 invitation
+        let unpaid_inbox: serde_json::Value = client
+            .get(format!("{base}/v1/shared-projects/invitations"))
+            .bearer_auth(&unpaid_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(unpaid_inbox["invitations"].as_array().unwrap().is_empty());
+
+        let valid_inbox: serde_json::Value = client
+            .get(format!("{base}/v1/shared-projects/invitations"))
+            .bearer_auth(&valid_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let invs = valid_inbox["invitations"].as_array().unwrap();
+        assert_eq!(invs.len(), 1);
+        assert_eq!(invs[0]["inviter_email"], "owner@k29.test");
+        let inv_id = invs[0]["invitation_id"].as_str().unwrap().to_string();
+
+        // 3. Decline endpoint sets status=declined and blocks later acceptance (409)
+        let dec_resp: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects/invitations/{inv_id}/decline"))
+            .bearer_auth(&valid_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dec_resp["ok"], true);
+        assert_eq!(dec_resp["status"], "declined");
+
+        let accept_after_decline = client
+            .post(format!("{base}/v1/shared-projects/invitations/{inv_id}/accept"))
+            .bearer_auth(&valid_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(accept_after_decline.status(), StatusCode::CONFLICT);
+
+        // 4. Per-inviter hourly rate limit (20/hour): 4 already sent -> 16 more succeed (200), 21st MUST return 429!
+        for idx in 5..=20 {
+            let r = client
+                .post(format!("{base}/v1/shared-projects/{sp_id}/invitations"))
+                .bearer_auth(&owner_tok)
+                .json(&serde_json::json!({ "email_or_id": format!("probe{idx}@k29.test") }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "invite #{idx} within 20/hr cap must succeed");
+        }
+        let r21 = client
+            .post(format!("{base}/v1/shared-projects/{sp_id}/invitations"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "email_or_id": "probe21@k29.test" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r21.status(), StatusCode::TOO_MANY_REQUESTS);
+        let r21_json: serde_json::Value = r21.json().await.unwrap();
+        assert_eq!(r21_json["code"], "RATE_LIMITED");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn n02_f05_persistent_relay_restart_reclaim_fencing_epoch_and_256mib_reservation_cap() {
+        let (_dir, _state, cloud_url, cloud_handle) = spawn_cloud("n02-f05").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (uid, tok) = register_and_pay(&client, &cloud_url, "n02@relay.test", true).await;
+        let sp: serde_json::Value = client
+            .post(format!("{cloud_url}/v1/shared-projects"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({ "name": "N02 F05 Space" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
+
+        // 1. F-05: Server-side reservation cap clamps requested_bytes > 256 MiB to strictly 256 MiB!
+        let oversized_req: i64 = 500 * 1024 * 1024;
+        let capped_val: serde_json::Value = client
+            .post(format!("{cloud_url}/v1/shared-projects/{sp_id}/relay-ticket"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "node_id": "nd_cap",
+                "relay_id": "relay-cap-test",
+                "requested_bytes": oversized_req
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let capped_tkt: RelayTicket = serde_json::from_value(capped_val["ticket"].clone()).unwrap();
+        assert_eq!(
+            capped_tkt.reserved_bytes,
+            db::MAX_RELAY_RESERVATION_BYTES,
+            "F-05: reservation MUST be capped at 256 MiB"
+        );
+
+        // 2. N-02: Persistent Relay restart reconciles outbox, reclaims active reservation with epoch=2, and fences out epoch=1 & foreign ledgers!
+        let meta_pub: serde_json::Value = client
+            .get(format!("{cloud_url}/v1/meta/relay-public-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let relay_pub = meta_pub["public_key_b64"].as_str().unwrap().to_string();
+
+        let dir_a = TempDir::new("n02-persist-a");
+        let relay_a1 = RelayState::new_with_data_dir(
+            relay_pub.clone(),
+            Some(cloud_url.clone()),
+            "internal_sec".into(),
+            Some(&dir_a.0),
+        )
+        .unwrap()
+        .with_relay_id("relay-n02");
+        let ledger_id = relay_a1.ledger_id.clone();
+        let inst_1 = relay_a1.instance_id.clone();
+        assert_eq!(relay_a1.fencing_epoch, 1);
+
+        let l_a1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_a1 = format!("http://{}", l_a1.local_addr().unwrap());
+        let h_a1 = tokio::spawn(async move {
+            let _ = axum::serve(l_a1, build_relay_router(relay_a1)).await;
+        });
+
+        let tkt_val: serde_json::Value = client
+            .post(format!("{cloud_url}/v1/shared-projects/{sp_id}/relay-ticket"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "node_id": "nd_n02",
+                "relay_id": "relay-n02",
+                "requested_bytes": 2048
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tkt: RelayTicket = serde_json::from_value(tkt_val["ticket"].clone()).unwrap();
+
+        // Upload 600B on boot #1 (epoch=1) and crash WITHOUT explicit flush
+        let up1 = client
+            .put(format!("{url_a1}/v1/relay/chunks/n02_1/0"))
+            .header("X-Relay-Ticket", tkt.to_header_b64().unwrap())
+            .body(vec![0x11u8; 600])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up1.status(), StatusCode::OK);
+
+        h_a1.abort();
+        let _ = h_a1.await;
+
+        // Boot #2 on same persistent data_dir: same ledger_id, fencing_epoch == 2!
+        let relay_a2 = RelayState::new_with_data_dir(
+            relay_pub,
+            Some(cloud_url.clone()),
+            "internal_sec".into(),
+            Some(&dir_a.0),
+        )
+        .unwrap()
+        .with_relay_id("relay-n02");
+        assert_eq!(relay_a2.ledger_id, ledger_id);
+        assert_eq!(relay_a2.fencing_epoch, 2);
+        assert_ne!(relay_a2.instance_id, inst_1);
+
+        // Reconcile pending outbox on boot BEFORE claims -> 600B immediately settled on cloud-api!
+        relay_a2.reconcile_pending_outbox_on_boot().await.unwrap();
+        let me_reconciled: serde_json::Value = client
+            .get(format!("{cloud_url}/v1/me"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_reconciled["relay_total_used_bytes"], 600);
+
+        let l_a2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_a2 = format!("http://{}", l_a2.local_addr().unwrap());
+        let h_a2 = tokio::spawn(async move {
+            let _ = axum::serve(l_a2, build_relay_router(relay_a2)).await;
+        });
+
+        // Upload 400B with SAME reservation on boot #2 -> succeeds (200 OK via epoch=2 reclaim!)
+        let up2 = client
+            .put(format!("{url_a2}/v1/relay/chunks/n02_2/0"))
+            .header("X-Relay-Ticket", tkt.to_header_b64().unwrap())
+            .body(vec![0x22u8; 400])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up2.status(), StatusCode::OK);
+
+        // Stale boot #1 (epoch=1) trying to claim MUST be fenced out with 409 Conflict!
+        let stale_claim = serde_json::to_vec(&serde_json::json!({
+            "reservation_id": tkt.reservation_id,
+            "relay_id": "relay-n02",
+            "instance_id": inst_1,
+            "ledger_id": ledger_id,
+            "fencing_epoch": 1
+        }))
+        .unwrap();
+        let stale_resp = client
+            .post(format!("{cloud_url}/v1/internal/relay/reservations/claim"))
+            .header("X-Relay-Signature", sign_hmac_b64("internal_sec", &stale_claim))
+            .header("Content-Type", "application/json")
+            .body(stale_claim)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+
+        // Distinct Relay with foreign ledger_id (even with higher epoch=99) MUST be rejected with 409 Conflict!
+        let foreign_claim = serde_json::to_vec(&serde_json::json!({
+            "reservation_id": tkt.reservation_id,
+            "relay_id": "relay-n02",
+            "instance_id": "rinst_foreign",
+            "ledger_id": "rldg_foreign_ledger",
+            "fencing_epoch": 99
+        }))
+        .unwrap();
+        let foreign_resp = client
+            .post(format!("{cloud_url}/v1/internal/relay/reservations/claim"))
+            .header("X-Relay-Signature", sign_hmac_b64("internal_sec", &foreign_claim))
+            .header("Content-Type", "application/json")
+            .body(foreign_claim)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign_resp.status(), StatusCode::CONFLICT);
+
+        // Flush boot #2 and verify exact 1000B total settled for uid
+        let fl2 = client
+            .post(format!("{url_a2}/v1/relay/flush"))
+            .header("X-Relay-Ops-Token", "internal_sec")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fl2.status(), StatusCode::OK);
+        let me_final: serde_json::Value = client
+            .get(format!("{cloud_url}/v1/me"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(me_final["user_id"], uid);
+        assert_eq!(me_final["relay_total_used_bytes"], 1000);
+
+        h_a2.abort();
+        cloud_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn gc_orphan_cleanup_preserves_live_templates_when_storage_root_contains_templates_segment() {
+        let root_tmp = TempDir::new("gc-templates-prefix");
+        // Deliberately nest storage root under `<tmp>/templates/root` so `file_path.find("templates/")`
+        // would have matched the wrong segment and falsely marked live templates as orphans!
+        let storage_root = root_tmp.0.join("templates").join("root");
+        fs::create_dir_all(&storage_root).unwrap();
+
+        let db = CloudDb::open(&root_tmp.0.join("cloud.sqlite")).unwrap();
+        let state = CloudState::new(
+            db,
+            storage_root.clone(),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_allow_mock_checkout_fallback(true);
+        let (base, handle) = spawn_cloud_with_state(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (_uid, tok) = register_and_pay(&client, &base, "gc@prefix.test", true).await;
+        let pkg_bytes = make_spec_tplpkg("web", vec![]);
+        let pub_r: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "slug": "gc-live-tpl",
+                "name": "GC Live Template",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg_bytes)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tpl_id = pub_r["template_id"].as_str().unwrap().to_string();
+
+        // Plant a real orphan file next to the live template under `<tmp>/templates/root/templates/...`
+        let orphan_path = storage_root
+            .join("templates")
+            .join("tpl_orphan_dead")
+            .join("1.0.0.tplpkg");
+        fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
+        fs::write(&orphan_path, b"dead-orphan-bytes").unwrap();
+        assert!(orphan_path.exists());
+
+        // Run destructive orphan cleanup (`dry_run: false, min_age_secs: 0`)
+        let gc_resp: serde_json::Value = client
+            .post(format!("{base}/v1/admin/storage/orphan-cleanup"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({
+                "dry_run": false,
+                "min_age_secs": 0
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gc_resp["ok"], true);
+        assert_eq!(gc_resp["referenced_count"], 1, "live template MUST remain in referenced_keys");
+        assert_eq!(
+            gc_resp["orphan_keys"].as_array().unwrap().len(),
+            1,
+            "MUST detect strictly 1 orphan, never live template"
+        );
+        assert_eq!(gc_resp["deleted_count"], 1);
+        assert!(!orphan_path.exists(), "orphan file must be deleted");
+
+        // Live template MUST still exist and be downloadable via CDN!
+        let acq: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{tpl_id}/acquire"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dl_url = format!("{base}{}", acq["download_url"].as_str().unwrap());
+        let dl = client.get(dl_url).send().await.unwrap();
+        assert_eq!(dl.status(), StatusCode::OK);
+        assert_eq!(dl.bytes().await.unwrap().as_ref(), pkg_bytes.as_slice());
 
         handle.abort();
     }

@@ -37,6 +37,9 @@ pub struct RelayUsageReport {
 /// 2. `max(settled_bytes, cloud_synced_used_bytes) + unsettled_outbox_bytes + bytes <= issued_used_bytes + ticket_remaining`
 pub struct UsageMeter {
     store: Arc<RelayStore>,
+    instance_id: Option<String>,
+    ledger_id: Option<String>,
+    fencing_epoch: Option<i64>,
     quota_lock: Mutex<()>,
     flush_lock: tokio::sync::Mutex<()>,
     cumulative_user_bytes: Mutex<HashMap<String, u64>>,
@@ -59,6 +62,27 @@ impl UsageMeter {
     pub fn with_store(store: Arc<RelayStore>) -> Self {
         Self {
             store,
+            instance_id: None,
+            ledger_id: None,
+            fencing_epoch: None,
+            quota_lock: Mutex::new(()),
+            flush_lock: tokio::sync::Mutex::new(()),
+            cumulative_user_bytes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Construct a durable `UsageMeter` tagged with persistent `ledger_id` + `fencing_epoch` + `instance_id`.
+    pub fn with_store_and_identity(
+        store: Arc<RelayStore>,
+        instance_id: String,
+        ledger_id: String,
+        fencing_epoch: i64,
+    ) -> Self {
+        Self {
+            store,
+            instance_id: Some(instance_id),
+            ledger_id: Some(ledger_id),
+            fencing_epoch: Some(fencing_epoch),
             quota_lock: Mutex::new(()),
             flush_lock: tokio::sync::Mutex::new(()),
             cumulative_user_bytes: Mutex::new(HashMap::new()),
@@ -255,7 +279,16 @@ impl UsageMeter {
             rows.iter().map(|r| (r.event_id.clone(), r.finalize)).collect();
         let reports: Vec<RelayUsageReport> = rows.into_iter().map(row_to_report).collect();
 
-        match flush_to_cloud_with_balances(cloud_api_url, internal_hmac_secret, reports).await {
+        match flush_to_cloud_with_balances(
+            cloud_api_url,
+            internal_hmac_secret,
+            reports,
+            self.instance_id.as_deref(),
+            self.ledger_id.as_deref(),
+            self.fencing_epoch,
+        )
+        .await
+        {
             Ok((flushed, cloud_user_used)) => {
                 self.store
                     .settle_usage_outbox_events_guarded(&guarded_events, &cloud_user_used)?;
@@ -294,8 +327,9 @@ pub fn sign_hmac_b64(secret: &str, body: &[u8]) -> String {
     B64.encode(tag.as_ref())
 }
 
-/// R-11: Atomically claim exclusive ownership of `reservation_id` for this per-boot Relay
-/// `instance_id` on `cloud-api` (`/v1/internal/relay/reservations/claim`) before relaying bytes.
+/// R-11 + N-02: Atomically claim ownership of `reservation_id` for this Relay instance & persistent
+/// `(ledger_id, fencing_epoch)` on `cloud-api` (`/v1/internal/relay/reservations/claim`) before relaying bytes.
+#[allow(clippy::too_many_arguments)]
 pub async fn claim_reservation_on_cloud(
     client: &reqwest::Client,
     cloud_api_url: &str,
@@ -303,15 +337,23 @@ pub async fn claim_reservation_on_cloud(
     reservation_id: &str,
     relay_id: &str,
     instance_id: &str,
+    ledger_id: Option<&str>,
+    fencing_epoch: Option<i64>,
     user_id: &str,
 ) -> Result<(), RelayError> {
-    let body = serde_json::to_vec(&serde_json::json!({
+    let mut payload = serde_json::json!({
         "reservation_id": reservation_id,
         "relay_id": relay_id,
         "instance_id": instance_id,
         "user_id": user_id
-    }))
-    .map_err(|e| RelayError::Internal(e.to_string()))?;
+    });
+    if let Some(ldg) = ledger_id {
+        payload["ledger_id"] = serde_json::Value::String(ldg.to_string());
+    }
+    if let Some(ep) = fencing_epoch {
+        payload["fencing_epoch"] = serde_json::Value::from(ep);
+    }
+    let body = serde_json::to_vec(&payload).map_err(|e| RelayError::Internal(e.to_string()))?;
     let sig = sign_hmac_b64(internal_hmac_secret, &body);
     let url = format!(
         "{}/v1/internal/relay/reservations/claim",
@@ -354,7 +396,8 @@ pub async fn flush_to_cloud(
     reports: Vec<RelayUsageReport>,
 ) -> Result<u32, RelayError> {
     let (count, _) =
-        flush_to_cloud_with_balances(cloud_api_url, internal_hmac_secret, reports).await?;
+        flush_to_cloud_with_balances(cloud_api_url, internal_hmac_secret, reports, None, None, None)
+            .await?;
     Ok(count)
 }
 
@@ -362,13 +405,25 @@ async fn flush_to_cloud_with_balances(
     cloud_api_url: &str,
     internal_hmac_secret: &str,
     reports: Vec<RelayUsageReport>,
+    instance_id: Option<&str>,
+    ledger_id: Option<&str>,
+    fencing_epoch: Option<i64>,
 ) -> Result<(u32, HashMap<String, u64>), RelayError> {
     if reports.is_empty() {
         return Ok((0, HashMap::new()));
     }
     let count = reports.len().min(u32::MAX as usize) as u32;
-    let body = serde_json::to_vec(&serde_json::json!({ "reports": reports }))
-        .map_err(|e| RelayError::Internal(e.to_string()))?;
+    let mut payload = serde_json::json!({ "reports": reports });
+    if let Some(inst) = instance_id {
+        payload["instance_id"] = serde_json::Value::String(inst.to_string());
+    }
+    if let Some(ldg) = ledger_id {
+        payload["ledger_id"] = serde_json::Value::String(ldg.to_string());
+    }
+    if let Some(ep) = fencing_epoch {
+        payload["fencing_epoch"] = serde_json::Value::from(ep);
+    }
+    let body = serde_json::to_vec(&payload).map_err(|e| RelayError::Internal(e.to_string()))?;
     let sig = sign_hmac_b64(internal_hmac_secret, &body);
 
     let client = reqwest::Client::builder()
