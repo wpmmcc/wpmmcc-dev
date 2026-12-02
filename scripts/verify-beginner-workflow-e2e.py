@@ -2345,6 +2345,9 @@ class BeginnerWorkflowE2ERunner:
         )
         assert_true(len(crash_body.encode("utf-8")) > 65 * 1024, "Expected crash log > 65KB")
         crash_p.write_text(crash_body, encoding="utf-8")
+        # Ensure deterministic newest mtime across coarse NTFS/FAT filesystem timestamp ticks
+        newest_ts = time.time() + 10.0
+        os.utime(crash_p, (newest_ts, newest_ts))
 
         diag_tar = self.tmp_root / "il05-diagnostics.tar.gz"
         diag_res = self.bridge.dispatch(
