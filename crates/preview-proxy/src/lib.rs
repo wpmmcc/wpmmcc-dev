@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -18,16 +18,23 @@ use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
 use chrono::Utc;
+use futures::StreamExt;
 use serde::Deserialize;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use wpmmcc_env_providers::{compress_build_log, redact_secrets};
-use wpmmcc_protocol::{PreviewProxyInfo, PreviewTelemetryEvent, RunExecutionResult, RunTargetDef};
+use wpmmcc_protocol::{
+    PreviewProxyInfo, PreviewTelemetryEvent, PreviewTelemetrySummary, RunExecutionResult,
+    RunTargetDef,
+};
 
 const MAX_TELEMETRY_EVENTS: usize = 100;
 const MAX_WS_HANDSHAKE_BYTES: usize = 32 * 1024;
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const UPSTREAM_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_HTML_PROXY_BYTES: usize = 16 * 1024 * 1024;
 
 const PROBE_SCRIPT: &str = r#"<script>(function(){if(window.__wpmmccProbe)return;window.__wpmmccProbe=true;const send=(k,m,u,s)=>{try{navigator.sendBeacon("/__wpmmcc/telemetry",new Blob([JSON.stringify({kind:k,message:String(m).slice(0,500),url:u||location.href,status:s??null})],{type:"application/json"}))}catch(_){}};const oe=console.error.bind(console);console.error=function(...a){send("console_error",a.map(String).join(" "));oe(...a)};window.addEventListener("error",e=>send("window_error",e.message||"Script error"));window.addEventListener("unhandledrejection",e=>send("unhandled_rejection",e.reason));const of=window.fetch.bind(window);window.fetch=async function(...a){const r=await of(...a);if(!r.ok)send("http_error","HTTP "+r.status,r.url,r.status);return r};})();</script>"#;
 
@@ -53,6 +60,89 @@ struct ProxyState {
     proxy_port: u16,
     client: reqwest::Client,
     events: Arc<Mutex<VecDeque<PreviewTelemetryEvent>>>,
+    last_activity: Arc<Mutex<Instant>>,
+}
+
+fn touch_instant(slot: &Arc<Mutex<Instant>>) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Instant::now();
+    }
+}
+
+fn push_telemetry_event(
+    events: &Arc<Mutex<VecDeque<PreviewTelemetryEvent>>>,
+    ev: PreviewTelemetryEvent,
+) {
+    if let Ok(mut q) = events.lock() {
+        if q.len() >= MAX_TELEMETRY_EVENTS {
+            q.pop_front();
+        }
+        q.push_back(ev);
+    }
+}
+
+fn record_proxy_error_event(
+    events: &Arc<Mutex<VecDeque<PreviewTelemetryEvent>>>,
+    kind: &str,
+    message: &str,
+    url: Option<&str>,
+    status: Option<u32>,
+) {
+    push_telemetry_event(
+        events,
+        PreviewTelemetryEvent {
+            timestamp: Utc::now().to_rfc3339(),
+            kind: redact_secrets(kind),
+            message: redact_secrets(message),
+            url: url.map(redact_secrets),
+            status,
+        },
+    );
+}
+
+fn is_error_telemetry_event(ev: &PreviewTelemetryEvent) -> bool {
+    let kind = ev.kind.to_ascii_lowercase();
+    kind.contains("error")
+        || kind.contains("reject")
+        || kind.contains("timeout")
+        || kind.contains("too_large")
+        || kind.contains("fail")
+        || ev.status.is_some_and(|s| s >= 400)
+}
+
+fn validate_loopback_upstream_url(upstream_url: &str) -> Result<String, PreviewError> {
+    let trimmed = upstream_url.trim().trim_end_matches('/').to_string();
+    let parsed = reqwest::Url::parse(&trimmed).map_err(|e| {
+        PreviewError::InvalidUrl(format!("无效的上游预览地址 `{trimmed}`: {e}"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(PreviewError::InvalidUrl(
+            "仅支持 http:// 或 https:// 本地预览地址".to_string(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(PreviewError::InvalidUrl(
+            "本地预览上游地址禁止携带凭据".to_string(),
+        ));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        PreviewError::InvalidUrl("本地预览上游地址缺少主机名".to_string())
+    })?;
+    let bare_host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let is_loopback = bare_host.eq_ignore_ascii_case("localhost")
+        || bare_host == "127.0.0.1"
+        || bare_host.parse::<IpAddr>().is_ok_and(|ip| {
+            ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || ip == IpAddr::V6(Ipv6Addr::LOCALHOST)
+        });
+    if !is_loopback {
+        return Err(PreviewError::InvalidUrl(format!(
+            "仅允许代理本机回环地址（127.0.0.1 / ::1 / localhost），已拒绝非回环上游主机 `{host}`"
+        )));
+    }
+    Ok(trimmed)
 }
 
 struct PrefixedStream {
@@ -132,23 +222,30 @@ pub struct PreviewProxyServer {
     pub proxy_url: String,
     pub upstream_url: String,
     events: Arc<Mutex<VecDeque<PreviewTelemetryEvent>>>,
+    last_activity: Arc<Mutex<Instant>>,
     shutdown_tx: Option<watch::Sender<bool>>,
 }
 
-impl PreviewProxyServer {
-    /// Start an ephemeral local reverse proxy forwarding to `upstream_url`.
-    pub async fn start(upstream_url: String) -> Result<Self, PreviewError> {
-        let trimmed = upstream_url.trim().trim_end_matches('/').to_string();
-        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-            return Err(PreviewError::InvalidUrl(
-                "仅支持 http:// 或 https:// 本地预览地址".to_string(),
-            ));
-        }
+/// Alias for [`PreviewProxyServer`] handle.
+pub type PreviewProxyHandle = PreviewProxyServer;
 
+/// Start a loopback-only local reverse proxy forwarding to `upstream_url`.
+pub async fn start_preview_proxy(upstream_url: String) -> Result<PreviewProxyServer, PreviewError> {
+    PreviewProxyServer::start(upstream_url).await
+}
+
+impl PreviewProxyServer {
+    /// Start an ephemeral local reverse proxy forwarding to a loopback `upstream_url`.
+    pub async fn start(upstream_url: String) -> Result<Self, PreviewError> {
+        let trimmed = validate_loopback_upstream_url(&upstream_url)?;
+
+        // K08/K09: Never set a whole-request `.timeout(...)` on the shared client because it
+        // kills SSE (`text/event-stream`) and long-lived streaming responses after 20s!
+        // Use `connect_timeout` here and enforce a dedicated response-header timeout around `.send()`.
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(20))
+            .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
             .build()
             .map_err(|e| PreviewError::InvalidUrl(e.to_string()))?;
 
@@ -157,11 +254,13 @@ impl PreviewProxyServer {
         let proxy_url = format!("http://{addr}");
 
         let events = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_TELEMETRY_EVENTS)));
+        let last_activity = Arc::new(Mutex::new(Instant::now()));
         let state = ProxyState {
             upstream_base: trimmed.clone(),
             proxy_port: addr.port(),
             client,
             events: Arc::clone(&events),
+            last_activity: Arc::clone(&last_activity),
         };
 
         let app = Router::new()
@@ -173,6 +272,7 @@ impl PreviewProxyServer {
         let mut serve_shutdown_rx = shutdown_tx.subscribe();
         let (conn_tx, conn_rx) = mpsc::channel::<(PrefixedStream, SocketAddr)>(128);
         let upstream_for_ws = trimmed.clone();
+        let activity_for_accept = Arc::clone(&last_activity);
         let proxy_port = addr.port();
 
         tokio::spawn(async move {
@@ -187,6 +287,7 @@ impl PreviewProxyServer {
                         let Ok((stream, peer_addr)) = accepted else {
                             break;
                         };
+                        touch_instant(&activity_for_accept);
                         let conn_tx = conn_tx.clone();
                         let upstream_base = upstream_for_ws.clone();
                         tokio::spawn(async move {
@@ -224,8 +325,32 @@ impl PreviewProxyServer {
             proxy_url,
             upstream_url: trimmed,
             events,
+            last_activity,
             shutdown_tx: Some(shutdown_tx),
         })
+    }
+
+    /// Refresh the scoped activity lease timestamp (`B6`).
+    pub fn touch_lease(&self) {
+        touch_instant(&self.last_activity);
+    }
+
+    /// Return whether the proxy lease has been idle for at least `ttl` (`B6`).
+    pub fn is_lease_expired(&self, ttl: Duration) -> bool {
+        self.last_activity
+            .lock()
+            .map(|last| last.elapsed() >= ttl)
+            .unwrap_or(true)
+    }
+
+    /// Upstream loopback URL forwarded by this preview proxy.
+    pub fn upstream_url(&self) -> &str {
+        &self.upstream_url
+    }
+
+    /// Local bound proxy URL served by this preview proxy.
+    pub fn proxy_url(&self) -> &str {
+        &self.proxy_url
     }
 
     /// Snapshot redacted telemetry events captured from the proxied WebView.
@@ -234,6 +359,29 @@ impl PreviewProxyServer {
             .lock()
             .map(|q| q.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Build a compact telemetry summary exposed to MCP Agents (`B1`).
+    pub fn telemetry_summary(&self, max_events: usize) -> PreviewTelemetrySummary {
+        let (error_count, recent_events) = match self.events.lock() {
+            Ok(q) => {
+                let err_count = q
+                    .iter()
+                    .filter(|ev| is_error_telemetry_event(ev))
+                    .count() as u32;
+                let skip = q.len().saturating_sub(max_events);
+                let recent = q.iter().skip(skip).cloned().collect();
+                (err_count, recent)
+            }
+            Err(_) => (0, Vec::new()),
+        };
+        PreviewTelemetrySummary {
+            proxy_active: true,
+            proxy_url: Some(self.proxy_url.clone()),
+            upstream_url: Some(self.upstream_url.clone()),
+            error_count,
+            recent_events,
+        }
     }
 
     pub fn info(&self) -> PreviewProxyInfo {
@@ -285,7 +433,12 @@ fn parse_http_host_port(upstream_base: &str) -> Option<(String, u16)> {
     if parsed.scheme() != "http" {
         return None;
     }
-    let host = parsed.host_str()?.to_string();
+    let raw_host = parsed.host_str()?;
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host)
+        .to_string();
     let port = parsed.port_or_known_default().unwrap_or(80);
     Some((host, port))
 }
@@ -485,6 +638,7 @@ async fn ingest_telemetry(
     State(state): State<ProxyState>,
     Json(payload): Json<TelemetryPayload>,
 ) -> StatusCode {
+    touch_instant(&state.last_activity);
     let ev = PreviewTelemetryEvent {
         timestamp: Utc::now().to_rfc3339(),
         kind: redact_secrets(&payload.kind),
@@ -492,16 +646,12 @@ async fn ingest_telemetry(
         url: payload.url.map(|u| redact_secrets(&u)),
         status: payload.status,
     };
-    if let Ok(mut q) = state.events.lock() {
-        if q.len() >= MAX_TELEMETRY_EVENTS {
-            q.pop_front();
-        }
-        q.push_back(ev);
-    }
+    push_telemetry_event(&state.events, ev);
     StatusCode::NO_CONTENT
 }
 
 async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {
+    touch_instant(&state.last_activity);
     let (parts, body) = req.into_parts();
     let path_query = parts
         .uri
@@ -510,6 +660,7 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         .unwrap_or("/");
     let target_url = format!("{}{path_query}", state.upstream_base);
 
+    let is_head = parts.method == axum::http::Method::HEAD;
     let method = reqwest::Method::from_bytes(parts.method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::GET);
 
@@ -562,28 +713,57 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         req_builder = req_builder.body(req_body);
     }
 
-    let upstream_resp = match req_builder.send().await {
-        Ok(r) => r,
-        Err(err) => {
-            return Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Body::from(format!("Upstream proxy error: {err}")))
-                .unwrap();
-        }
-    };
+    let upstream_resp =
+        match tokio::time::timeout(UPSTREAM_RESPONSE_HEADER_TIMEOUT, req_builder.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                record_proxy_error_event(
+                    &state.events,
+                    "proxy_upstream_error",
+                    &format!("Upstream proxy error: {err}"),
+                    Some(&target_url),
+                    Some(StatusCode::BAD_GATEWAY.as_u16() as u32),
+                );
+                return Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .body(Body::from(format!("Upstream proxy error: {err}")))
+                    .unwrap();
+            }
+            Err(_) => {
+                record_proxy_error_event(
+                    &state.events,
+                    "proxy_upstream_timeout",
+                    "Upstream response headers timed out",
+                    Some(&target_url),
+                    Some(StatusCode::GATEWAY_TIMEOUT.as_u16() as u32),
+                );
+                return Response::builder()
+                    .status(StatusCode::GATEWAY_TIMEOUT)
+                    .body(Body::from("Upstream response headers timed out"))
+                    .unwrap();
+            }
+        };
 
     let status = StatusCode::from_u16(upstream_resp.status().as_u16())
         .unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut headers_out = axum::http::HeaderMap::new();
-    let mut is_html = false;
+    let is_html = upstream_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("text/html"))
+        .unwrap_or(false);
+    let will_inject_html = is_html && !status.is_redirection() && !is_head;
 
+    let mut headers_out = axum::http::HeaderMap::new();
     for (k, v) in upstream_resp.headers() {
         let lower = k.as_str().to_ascii_lowercase();
         if lower == "x-frame-options"
             || lower == "content-security-policy"
             || lower == "content-security-policy-report-only"
-            || lower == "content-length"
             || lower == "transfer-encoding"
+            || lower == "connection"
+            || lower == "keep-alive"
+            || (will_inject_html && lower == "content-length")
         {
             continue;
         }
@@ -603,13 +783,6 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
                 continue;
             }
         }
-        if lower == "content-type"
-            && v.to_str()
-                .map(|s| s.to_ascii_lowercase().contains("text/html"))
-                .unwrap_or(false)
-        {
-            is_html = true;
-        }
         if let Ok(name) = axum::http::header::HeaderName::from_bytes(k.as_str().as_bytes())
             && let Ok(val) = HeaderValue::from_bytes(v.as_bytes())
         {
@@ -617,20 +790,98 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Respons
         }
     }
 
-    let bytes = upstream_resp.bytes().await.unwrap_or_default();
-    let body_bytes = if is_html && !status.is_redirection() {
-        let html = String::from_utf8_lossy(&bytes);
-        let injected = if let Some(idx) = html.rfind("</body>") {
-            format!("{}{}{}", &html[..idx], PROBE_SCRIPT, &html[idx..])
-        } else {
-            format!("{html}{PROBE_SCRIPT}")
-        };
-        injected.into_bytes()
+    if !will_inject_html {
+        // K08/K09: Stream non-HTML responses (including SSE / binary / JSON) incrementally without
+        // buffering and propagate upstream stream errors cleanly instead of returning a fake empty 200.
+        let events_for_stream = Arc::clone(&state.events);
+        let activity_for_stream = Arc::clone(&state.last_activity);
+        let url_for_stream = target_url.clone();
+        let body_stream = upstream_resp.bytes_stream().map(move |chunk_res| {
+            touch_instant(&activity_for_stream);
+            match chunk_res {
+                Ok(bytes) => Ok::<_, io::Error>(bytes),
+                Err(err) => {
+                    record_proxy_error_event(
+                        &events_for_stream,
+                        "proxy_stream_error",
+                        &format!("Upstream stream interrupted: {err}"),
+                        Some(&url_for_stream),
+                        None,
+                    );
+                    Err(io::Error::new(io::ErrorKind::BrokenPipe, err.to_string()))
+                }
+            }
+        });
+        let mut resp = Response::new(Body::from_stream(body_stream));
+        *resp.status_mut() = status;
+        *resp.headers_mut() = headers_out;
+        return resp;
+    }
+
+    // HTML responses need bounded buffering for PROBE_SCRIPT injection; fail closed with 502 +
+    // telemetry error if the upstream disconnects mid-body or exceeds MAX_HTML_PROXY_BYTES.
+    if upstream_resp
+        .content_length()
+        .is_some_and(|len| len > MAX_HTML_PROXY_BYTES as u64)
+    {
+        record_proxy_error_event(
+            &state.events,
+            "proxy_html_too_large",
+            &format!("Upstream HTML response exceeded {MAX_HTML_PROXY_BYTES} byte cap"),
+            Some(&target_url),
+            Some(StatusCode::BAD_GATEWAY.as_u16() as u32),
+        );
+        return Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .body(Body::from("Upstream HTML response exceeded proxy buffer limit"))
+            .unwrap();
+    }
+
+    let mut html_bytes = Vec::new();
+    let mut stream = upstream_resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        touch_instant(&state.last_activity);
+        match chunk_res {
+            Ok(chunk) => {
+                if html_bytes.len().saturating_add(chunk.len()) > MAX_HTML_PROXY_BYTES {
+                    record_proxy_error_event(
+                        &state.events,
+                        "proxy_html_too_large",
+                        &format!("Upstream HTML response exceeded {MAX_HTML_PROXY_BYTES} byte cap"),
+                        Some(&target_url),
+                        Some(StatusCode::BAD_GATEWAY.as_u16() as u32),
+                    );
+                    return Response::builder()
+                        .status(StatusCode::BAD_GATEWAY)
+                        .body(Body::from("Upstream HTML response exceeded proxy buffer limit"))
+                        .unwrap();
+                }
+                html_bytes.extend_from_slice(&chunk);
+            }
+            Err(err) => {
+                record_proxy_error_event(
+                    &state.events,
+                    "proxy_upstream_body_error",
+                    &format!("Upstream HTML body read error: {err}"),
+                    Some(&target_url),
+                    Some(StatusCode::BAD_GATEWAY.as_u16() as u32),
+                );
+                return Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .body(Body::from(format!("Upstream HTML body read error: {err}")))
+                    .unwrap();
+            }
+        }
+    }
+
+    let html = String::from_utf8_lossy(&html_bytes);
+    let injected = if let Some(idx) = html.rfind("</body>") {
+        format!("{}{}{}", &html[..idx], PROBE_SCRIPT, &html[idx..])
     } else {
-        bytes.to_vec()
+        format!("{html}{PROBE_SCRIPT}")
     };
 
-    let mut resp = Response::new(Body::from(body_bytes));
+    let mut resp = Response::new(Body::from(injected.into_bytes()));
     *resp.status_mut() = status;
     *resp.headers_mut() = headers_out;
     resp
@@ -2311,5 +2562,271 @@ port = 41002
             res.stdout_excerpt
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn k08_k09_sse_streams_incrementally_and_preserves_non_html_content_length() {
+        use tokio::sync::oneshot;
+
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        let release_for_route = Arc::clone(&release_rx);
+
+        let upstream = Router::new()
+            .route(
+                "/events",
+                get(move || {
+                    let rx_holder = Arc::clone(&release_for_route);
+                    async move {
+                        let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, io::Error>>(4);
+                        tokio::spawn(async move {
+                            let _ = tx.send(Ok(axum::body::Bytes::from_static(b"data: chunk-1\n\n"))).await;
+                            // Hold stream open until client proves it already received chunk-1!
+                            if let Some(rx_wait) = rx_holder.lock().await.take() {
+                                let _ = rx_wait.await;
+                            }
+                            let _ = tx.send(Ok(axum::body::Bytes::from_static(b"data: chunk-2\n\n"))).await;
+                        });
+                        let stream = futures::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        let mut resp = Response::new(Body::from_stream(stream));
+                        resp.headers_mut().insert(
+                            "content-type",
+                            HeaderValue::from_static("text/event-stream"),
+                        );
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/asset.bin",
+                get(|| async {
+                    let payload = b"0123456789abcdef";
+                    let mut resp = Response::new(Body::from(payload.as_slice()));
+                    resp.headers_mut().insert(
+                        "content-type",
+                        HeaderValue::from_static("application/octet-stream"),
+                    );
+                    resp.headers_mut().insert(
+                        "content-length",
+                        HeaderValue::from_static("16"),
+                    );
+                    resp
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let server = PreviewProxyServer::start(format!("http://{addr}")).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. SSE must flush chunk-1 BEFORE the upstream sends chunk-2 or closes!
+        let mut sse_resp = client
+            .get(format!("{}/events", server.proxy_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let first_chunk = tokio::time::timeout(Duration::from_secs(3), sse_resp.chunk())
+            .await
+            .expect("chunk-1 must arrive incrementally before stream closes")
+            .unwrap()
+            .expect("expected first SSE chunk");
+        assert_eq!(&first_chunk[..], b"data: chunk-1\n\n");
+
+        // Now release chunk-2 and close stream
+        let _ = release_tx.send(());
+        let mut rest = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(3), sse_resp.chunk())
+            .await
+            .expect("remaining SSE chunks must arrive")
+            .unwrap()
+        {
+            rest.extend_from_slice(&chunk);
+        }
+        assert_eq!(rest, b"data: chunk-2\n\n");
+
+        // 2. Non-HTML response preserves explicit Content-Length header
+        let bin_resp = client
+            .get(format!("{}/asset.bin", server.proxy_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bin_resp.status(), StatusCode::OK);
+        assert_eq!(
+            bin_resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok()),
+            Some("16"),
+            "non-HTML Content-Length must be preserved"
+        );
+        let bin_body = bin_resp.bytes().await.unwrap();
+        assert_eq!(&bin_body[..], b"0123456789abcdef");
+
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn k08_k09_mid_stream_disconnect_fails_closed_for_non_html_and_returns_502_for_html() {
+        // Raw TCP upstream that advertises Content-Length: 4096 then abruptly closes mid-body
+        let raw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_addr = raw_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = raw_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req_head = String::from_utf8_lossy(&req_buf[..n]);
+                    if req_head.starts_with("GET /broken-html") {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n<html><body>partial",
+                            )
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4096\r\nConnection: close\r\n\r\npartial-binary",
+                            )
+                            .await;
+                    }
+                    let _ = sock.flush().await;
+                    // Drop TCP socket immediately without sending remaining bytes
+                    drop(sock);
+                });
+            }
+        });
+
+        let server = PreviewProxyServer::start(format!("http://{raw_addr}")).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Non-HTML mid-stream disconnect MUST surface a read error (NOT fake clean empty 200!)
+        let non_html_resp = client
+            .get(format!("{}/broken-bin", server.proxy_url))
+            .send()
+            .await
+            .unwrap();
+        let non_html_body = non_html_resp.bytes().await;
+        assert!(
+            non_html_body.is_err(),
+            "non-HTML mid-stream disconnect MUST NOT return a clean complete 200 body: {non_html_body:?}"
+        );
+
+        // 2. HTML mid-stream disconnect MUST return 502 Bad Gateway + record telemetry error
+        let html_resp = client
+            .get(format!("{}/broken-html", server.proxy_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(html_resp.status(), StatusCode::BAD_GATEWAY);
+
+        let summary = server.telemetry_summary(10);
+        assert!(
+            summary.error_count >= 2,
+            "expected stream + html body errors recorded in telemetry: {summary:?}"
+        );
+        assert!(
+            summary
+                .recent_events
+                .iter()
+                .any(|e| e.kind == "proxy_upstream_body_error"),
+            "expected proxy_upstream_body_error event: {:?}",
+            summary.recent_events
+        );
+
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn loopback_only_upstream_rejects_non_loopback_and_ssrf_targets() {
+        for forbidden in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://192.168.1.10:3000",
+            "http://10.0.0.1:8080",
+            "http://0.0.0.0:3000",
+            "http://example.com:8080",
+            "http://localhost.evil.com:3000",
+            "http://127.0.0.1.evil.com:3000",
+            "http://user:pass@127.0.0.1:3000",
+            "ftp://127.0.0.1:21",
+        ] {
+            let err = start_preview_proxy(forbidden.to_string()).await;
+            assert!(
+                err.is_err(),
+                "non-loopback / unsafe upstream `{forbidden}` MUST be rejected"
+            );
+        }
+
+        // Loopback targets (127.0.0.1, localhost, ::1) are accepted
+        for allowed in [
+            "http://127.0.0.1:18080",
+            "http://localhost:18080",
+            "http://[::1]:18080",
+        ] {
+            let srv = start_preview_proxy(allowed.to_string())
+                .await
+                .unwrap_or_else(|e| panic!("loopback `{allowed}` must be allowed: {e}"));
+            assert_eq!(srv.upstream_url(), allowed);
+            srv.shutdown();
+        }
+    }
+
+    #[tokio::test]
+    async fn b1_b6_lease_expiration_and_telemetry_summary_work_correctly() {
+        let server = PreviewProxyServer::start("http://127.0.0.1:19999".to_string())
+            .await
+            .unwrap();
+        assert_eq!(server.upstream_url(), "http://127.0.0.1:19999");
+        assert!(!server.is_lease_expired(Duration::from_secs(60)));
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(server.is_lease_expired(Duration::from_millis(20)));
+
+        server.touch_lease();
+        assert!(!server.is_lease_expired(Duration::from_secs(60)));
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let samples = [
+            ("console_error", "err 1", Some(500u32)),
+            ("console_info", "benign info", Some(200u32)),
+            ("window_error", "err 2", None),
+            ("unhandled_rejection", "err 3", None),
+            ("http_error", "HTTP 502", Some(502u32)),
+        ];
+        for (kind, msg, status) in samples {
+            let res = client
+                .post(format!("{}/__wpmmcc/telemetry", server.proxy_url))
+                .json(&serde_json::json!({
+                    "kind": kind,
+                    "message": msg,
+                    "url": "http://127.0.0.1:19999/app",
+                    "status": status
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        }
+
+        let summary = server.telemetry_summary(3);
+        assert!(summary.proxy_active);
+        assert_eq!(summary.proxy_url.as_deref(), Some(server.proxy_url()));
+        assert_eq!(summary.upstream_url.as_deref(), Some("http://127.0.0.1:19999"));
+        assert_eq!(summary.error_count, 4, "summary={summary:?}");
+        assert_eq!(summary.recent_events.len(), 3);
+        assert_eq!(summary.recent_events[0].kind, "window_error");
+        assert_eq!(summary.recent_events[1].kind, "unhandled_rejection");
+        assert_eq!(summary.recent_events[2].kind, "http_error");
+
+        server.shutdown();
     }
 }

@@ -3,17 +3,16 @@
 
 pub mod signed_registry;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use flate2::read::{DeflateDecoder, GzDecoder};
+use fs2::FileExt;
 use futures::StreamExt;
 use reqwest::header::{RANGE, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -1122,18 +1121,40 @@ fn read_runtime_receipt(path: &Path) -> Option<InstalledRuntimeReceipt> {
 }
 
 fn temp_sibling_path(dest: &Path) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
     let fname = dest
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file");
-    let tmp_name = format!(".{fname}.tmp-{}-{nanos}", std::process::id());
+    let tmp_name = format!(".{fname}.{}.tmp", uuid::Uuid::new_v4().simple());
     match dest.parent() {
         Some(parent) => parent.join(tmp_name),
         None => PathBuf::from(tmp_name),
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct TempDirGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -1211,21 +1232,23 @@ fn utc_now_rfc3339() -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
-const LIVE_LOCK_MAX_AGE: Duration = Duration::from_secs(30 * 60);
-const LOCK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+static IN_PROCESS_INSTALL_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
 
 struct InstallLockGuard {
-    path: PathBuf,
-    stop_heartbeat: Arc<AtomicBool>,
+    // Field drop order matters: release & close the OS file lock BEFORE releasing the in-process mutex.
+    file: File,
+    _in_proc_guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl Drop for InstallLockGuard {
     fn drop(&mut self) {
-        self.stop_heartbeat.store(true, Ordering::Relaxed);
-        let _ = fs::remove_file(&self.path);
+        let _ = self.file.unlock();
+        // Never unlink the lockfile while/after held so concurrent processes always lock the same inode.
     }
 }
 
+#[cfg(test)]
 fn parse_lock_pid(lock_path: &Path) -> Option<u32> {
     let raw = fs::read_to_string(lock_path).ok()?;
     raw.lines().find_map(|line| {
@@ -1235,139 +1258,157 @@ fn parse_lock_pid(lock_path: &Path) -> Option<u32> {
     })
 }
 
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
+fn in_process_lock_for_path(lock_path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    let canonical_key = match (lock_path.parent(), lock_path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            canon_parent.join(name)
+        }
+        _ => lock_path.to_path_buf(),
+    };
+    let map = IN_PROCESS_INSTALL_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        guard
+            .entry(canonical_key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
+fn is_lock_contended_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::WouldBlock
+        || err.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
+fn open_install_lock_file_hygienic(lock_path: &Path) -> Result<File, RuntimeError> {
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(RuntimeError::Manifest(format!(
+                    "安装锁文件禁止为符号链接: {}",
+                    lock_path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(RuntimeError::Manifest(format!(
+                    "安装锁路径必须是普通文件: {}",
+                    lock_path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(RuntimeError::Io(e)),
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        opts.custom_flags(0x20000); // O_NOFOLLOW
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        opts.custom_flags(0x10000); // O_NOFOLLOW
+    }
+
+    let file = match opts.open(lock_path) {
+        Ok(f) => f,
+        Err(e) => {
+            #[cfg(unix)]
+            {
+                let is_eloop = matches!(e.raw_os_error(), Some(40 | 62));
+                if is_eloop {
+                    return Err(RuntimeError::Manifest(format!(
+                        "安装锁文件禁止为符号链接 (O_NOFOLLOW): {}",
+                        lock_path.display()
+                    )));
+                }
+            }
+            return Err(RuntimeError::Io(e));
+        }
+    };
+
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(RuntimeError::Manifest(format!(
+            "安装锁文件不是普通文件: {}",
+            lock_path.display()
+        )));
     }
     #[cfg(unix)]
     {
-        let Ok(out) = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return false;
-        };
-        if !out.status.success() {
-            return false;
+        use std::os::unix::fs::MetadataExt;
+        if fd_meta.nlink() != 1 {
+            return Err(RuntimeError::Manifest(format!(
+                "安装锁文件硬链接计数异常 (nlink={})，拒绝加锁: {}",
+                fd_meta.nlink(),
+                lock_path.display()
+            )));
         }
-        let stat = String::from_utf8_lossy(&out.stdout);
-        let trimmed = stat.trim();
-        !trimmed.is_empty() && !trimmed.starts_with('Z') && !trimmed.starts_with('X')
-    }
-    #[cfg(windows)]
-    {
-        let Ok(out) = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return false;
-        };
-        if !out.status.success() {
-            return false;
+        let path_meta = fs::symlink_metadata(lock_path)?;
+        if path_meta.file_type().is_symlink()
+            || path_meta.ino() != fd_meta.ino()
+            || path_meta.dev() != fd_meta.dev()
+        {
+            return Err(RuntimeError::Manifest(format!(
+                "安装锁文件 inode 校验不一致或疑似符号链接替换: {}",
+                lock_path.display()
+            )));
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        text.contains(&format!(",\"{pid}\","))
     }
-}
 
-fn spawn_lock_heartbeat(
-    lock_path: PathBuf,
-    owner_pid: u32,
-    stop: Arc<AtomicBool>,
-    interval: Duration,
-) {
-    let sleep_step = interval.min(Duration::from_millis(500)).max(Duration::from_millis(10));
-    std::thread::spawn(move || {
-        let mut last_tick = Instant::now();
-        while !stop.load(Ordering::Relaxed) {
-            std::thread::sleep(sleep_step);
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            if last_tick.elapsed() >= interval {
-                last_tick = Instant::now();
-                if parse_lock_pid(&lock_path) == Some(owner_pid)
-                    && let Ok(mut f) = OpenOptions::new().write(true).truncate(true).open(&lock_path)
-                {
-                    let _ = write!(f, "pid={owner_pid}\nts={}\n", utc_now_rfc3339());
-                    let _ = f.sync_all();
-                }
-            }
-        }
-    });
+    Ok(file)
 }
 
 async fn acquire_install_lock(
     lock_path: &Path,
-    stale_after: Duration,
     wait_timeout: Duration,
-) -> Result<InstallLockGuard, RuntimeError> {
-    acquire_install_lock_with_heartbeat(lock_path, stale_after, wait_timeout, LOCK_HEARTBEAT_INTERVAL)
-        .await
-}
-
-async fn acquire_install_lock_with_heartbeat(
-    lock_path: &Path,
-    stale_after: Duration,
-    wait_timeout: Duration,
-    heartbeat_interval: Duration,
 ) -> Result<InstallLockGuard, RuntimeError> {
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent)?;
     }
 
     let deadline = Instant::now() + wait_timeout;
-    let mut backoff_ms = 25u64;
+    let in_proc_mutex = in_process_lock_for_path(lock_path);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let in_proc_guard = tokio::time::timeout(remaining, in_proc_mutex.lock_owned())
+        .await
+        .map_err(|_| {
+            RuntimeError::Manifest(format!(
+                "等待运行时安装锁超时（{}），请确认无其他安装任务占用",
+                lock_path.display()
+            ))
+        })?;
+
+    let mut file = open_install_lock_file_hygienic(lock_path)?;
+    let mut backoff_ms = 15u64;
 
     loop {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            Ok(mut f) => {
-                let owner_pid = std::process::id();
-                let _ = write!(f, "pid={owner_pid}\nts={}\n", utc_now_rfc3339());
-                let _ = f.sync_all();
-                drop(f);
-                let stop_heartbeat = Arc::new(AtomicBool::new(false));
-                spawn_lock_heartbeat(
-                    lock_path.to_path_buf(),
-                    owner_pid,
-                    Arc::clone(&stop_heartbeat),
-                    heartbeat_interval,
-                );
+        match file.try_lock_exclusive() {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = write!(file, "pid={}\nts={}\n", std::process::id(), utc_now_rfc3339());
+                let _ = file.flush();
                 return Ok(InstallLockGuard {
-                    path: lock_path.to_path_buf(),
-                    stop_heartbeat,
+                    file,
+                    _in_proc_guard: in_proc_guard,
                 });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if let Ok(meta) = fs::metadata(lock_path)
-                    && let Ok(modified) = meta.modified()
-                    && let Ok(age) = modified.elapsed()
-                {
-                    let holder_alive = parse_lock_pid(lock_path).is_some_and(is_pid_alive);
-                    let effective_stale = if holder_alive {
-                        LIVE_LOCK_MAX_AGE.max(stale_after)
-                    } else {
-                        stale_after
-                    };
-                    if age >= effective_stale {
-                        let _ = fs::remove_file(lock_path);
-                        continue;
-                    }
-                }
+            Err(e) if is_lock_contended_error(&e) => {
                 if Instant::now() >= deadline {
                     return Err(RuntimeError::Manifest(format!(
                         "等待运行时安装锁超时（{}），请确认无其他安装进程占用",
                         lock_path.display()
                     )));
                 }
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                backoff_ms = (backoff_ms * 2).min(200);
+                let sleep_dur = Duration::from_millis(backoff_ms)
+                    .min(deadline.saturating_duration_since(Instant::now()));
+                tokio::time::sleep(sleep_dur).await;
+                backoff_ms = (backoff_ms * 2).min(100);
             }
             Err(e) => return Err(RuntimeError::Io(e)),
         }
@@ -1407,8 +1448,7 @@ pub async fn install_managed_runtime(
     }
 
     let lock_path = runtimes_dir.join(&entry.tool_id).join(".install.lock");
-    let _install_lock =
-        acquire_install_lock(&lock_path, Duration::from_secs(120), Duration::from_secs(30)).await?;
+    let _install_lock = acquire_install_lock(&lock_path, Duration::from_secs(30)).await?;
 
     let platform_asset = entry.current_platform_asset().cloned();
     let exe = platform_asset
@@ -1601,30 +1641,38 @@ pub async fn install_managed_runtime(
             && (archive_name_lower.ends_with(".zip")
                 || (offline_archive.is_none() && effective_format == "zip")));
 
-    clean_stale_version_dir(&version_dir, &archive_path, &receipt_path)?;
+    // K07: Extract/stage strictly inside a fresh isolated staging directory with RAII cleanup,
+    // and verify the executable ONLY inside staging so pre-existing stale binaries in `version_dir`
+    // can NEVER be falsely picked up.
+    let stage_parent = version_dir.parent().unwrap_or(runtimes_dir);
+    fs::create_dir_all(stage_parent)?;
+    let staging_dir = stage_parent.join(format!(".stage-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&staging_dir)?;
+    let _stage_guard = TempDirGuard {
+        path: staging_dir.clone(),
+        armed: true,
+    };
 
     if is_zip {
-        import_offline_zip(&archive_path, &version_dir, None)?;
+        import_offline_zip(&archive_path, &staging_dir, None)?;
     } else if is_tgz {
-        import_offline_tar_gz(&archive_path, &version_dir, None)?;
+        import_offline_tar_gz(&archive_path, &staging_dir, None)?;
     } else {
-        let dest_exe = version_dir.join(&exe);
-        let src_canon = fs::canonicalize(&archive_path).unwrap_or_else(|_| archive_path.clone());
-        let dst_canon = fs::canonicalize(&dest_exe).unwrap_or_else(|_| dest_exe.clone());
-        if src_canon != dst_canon {
-            fs::copy(&archive_path, &dest_exe)?;
-        }
+        let staged_dest_exe = staging_dir.join(&exe);
+        fs::copy(&archive_path, &staged_dest_exe)?;
     }
 
-    let installed_exe = find_executable_recursive(&version_dir, &exe).ok_or_else(|| {
+    let staged_exe = find_executable_recursive(&staging_dir, &exe).ok_or_else(|| {
         RuntimeError::Manifest(format!(
-            "安装完成但未在 {} 中找到可执行文件 `{exe}`",
-            version_dir.display()
+            "离线/下载包校验失败：未在隔离暂存目录中找到可执行文件 `{exe}`"
         ))
     })?;
+    ensure_executable_perms(&staged_exe)?;
 
-    ensure_executable_perms(&installed_exe)?;
-    copy_file_atomic(&installed_exe, &target_bin)?;
+    clean_stale_version_dir(&version_dir, &archive_path, &receipt_path)?;
+    copy_dir_contents_recursive(&staging_dir, &version_dir, &archive_path)?;
+
+    copy_file_atomic(&staged_exe, &target_bin)?;
     ensure_executable_perms(&target_bin)?;
 
     let installed_binary_sha = sha256_file(&target_bin)?;
@@ -1661,7 +1709,11 @@ pub fn create_tar_gz_from_bytes(
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = output_path.with_extension("tar.gz.tmp");
+    let tmp = temp_sibling_path(output_path);
+    let mut guard = TempFileGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
     {
         let enc = flate2::write::GzEncoder::new(
             File::create(&tmp)?,
@@ -1686,7 +1738,12 @@ pub fn create_tar_gz_from_bytes(
         }
         builder.into_inner()?.finish()?;
     }
+    #[cfg(windows)]
+    if output_path.exists() {
+        let _ = fs::remove_file(output_path);
+    }
     fs::rename(&tmp, output_path)?;
+    guard.armed = false;
     Ok(fs::metadata(output_path)?.len().min(u32::MAX as u64) as u32)
 }
 
@@ -1736,6 +1793,37 @@ fn find_executable_recursive(root: &Path, exe: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn copy_dir_contents_recursive(
+    src_dir: &Path,
+    dst_dir: &Path,
+    preserve_archive: &Path,
+) -> Result<(), RuntimeError> {
+    fs::create_dir_all(dst_dir)?;
+    let archive_canon =
+        fs::canonicalize(preserve_archive).unwrap_or_else(|_| preserve_archive.to_path_buf());
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(entry.file_name());
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            copy_dir_contents_recursive(&src_path, &dst_path, preserve_archive)?;
+        } else if ft.is_file() {
+            let dst_canon = fs::canonicalize(&dst_path).unwrap_or_else(|_| dst_path.clone());
+            if dst_path == preserve_archive || dst_canon == archive_canon {
+                continue;
+            }
+            fs::copy(&src_path, &dst_path)?;
+            #[cfg(unix)]
+            {
+                let perms = fs::metadata(&src_path)?.permissions();
+                let _ = fs::set_permissions(&dst_path, perms);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn clean_stale_version_dir(
@@ -3325,66 +3413,348 @@ mod tests {
             "one install should download and the second should reuse cache: r1={r1:?}, r2={r2:?}"
         );
         let lock_file = runtimes_dir.join("uv").join(".install.lock");
-        assert!(!lock_file.exists(), "lock file must be cleaned up on drop");
+        // A1/K24: OS-level fs2 lockfile is NEVER unlinked while/after held so concurrent processes
+        // always contend on the exact same inode.
+        assert!(lock_file.is_file(), "fs2 lock file should remain on disk as stable inode");
 
-        // 2. Stale lock recovery when lock age exceeds stale_after
+        // 2. Pre-existing stale/unlocked lock file (from a crashed process) is immediately acquirable via fs2!
         fs::write(&lock_file, "pid=999999\n").unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
         {
-            let _guard = acquire_install_lock(
-                &lock_file,
-                Duration::from_millis(10),
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap();
+            let _guard = acquire_install_lock(&lock_file, Duration::from_secs(2))
+                .await
+                .unwrap();
             assert!(lock_file.is_file());
+            assert_eq!(parse_lock_pid(&lock_file), Some(std::process::id()));
         }
-        assert!(!lock_file.exists(), "RAII guard must remove lock file on drop");
 
         let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
-    async fn n33_install_lock_respects_live_pid_and_refreshes_heartbeat() {
+    async fn n33_install_lock_serializes_in_process_and_cross_handle_fs2_exclusivity() {
         let dir = temp_dir("n33-lock-live");
         let lock_file = dir.join(".install.lock");
 
-        // 1. Live PID lock MUST NOT be broken even when age > stale_after (< 30 min)
-        fs::write(&lock_file, format!("pid={}\nts=2026-01-01T00:00:00Z\n", std::process::id()))
+        // 1. Holding InstallLockGuard blocks both a second in-process waiter and an external OS flock handle!
+        let guard = acquire_install_lock(&lock_file, Duration::from_secs(2))
+            .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        let err = acquire_install_lock(
-            &lock_file,
-            Duration::from_millis(10),
-            Duration::from_millis(120),
-        )
-        .await;
-        assert!(
-            err.is_err(),
-            "lock owned by a live PID must NOT be broken before 30 min"
-        );
-        let _ = fs::remove_file(&lock_file);
+        assert_eq!(parse_lock_pid(&lock_file), Some(std::process::id()));
 
-        // 2. Heartbeat thread refreshes the lock file while guard is held
-        let guard = acquire_install_lock_with_heartbeat(
-            &lock_file,
-            Duration::from_secs(60),
-            Duration::from_secs(2),
-            Duration::from_millis(40),
+        let in_proc_err = acquire_install_lock(&lock_file, Duration::from_millis(120)).await;
+        assert!(
+            in_proc_err.is_err(),
+            "in-process concurrent acquisition must time out while guard is held"
+        );
+
+        // External independent FD attempting fs2::try_lock_exclusive MUST fail with contention!
+        let external_fd = OpenOptions::new().read(true).write(true).open(&lock_file).unwrap();
+        let ext_res = external_fd.try_lock_exclusive();
+        assert!(
+            ext_res.is_err(),
+            "OS-level fs2 exclusive lock must reject external handle while held"
+        );
+
+        // 2. Dropping guard releases BOTH OS flock and in-process mutex immediately!
+        drop(guard);
+        assert!(lock_file.is_file(), "lockfile inode must not be unlinked on drop");
+        external_fd
+            .try_lock_exclusive()
+            .expect("OS flock must be released once InstallLockGuard drops");
+
+        // While external OS handle holds flock, acquire_install_lock must time out cleanly!
+        let os_contended = acquire_install_lock(&lock_file, Duration::from_millis(120)).await;
+        assert!(
+            os_contended.is_err(),
+            "acquire_install_lock must respect external OS fs2 lock"
+        );
+        let _ = external_fd.unlock();
+        drop(external_fd);
+
+        // After external OS unlock, acquire_install_lock succeeds immediately!
+        let _reacquired = acquire_install_lock(&lock_file, Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn k24_a1_fifteen_task_concurrent_install_stress_test() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = temp_dir("k24-15-stress");
+        let runtimes_dir = dir.join("runtimes");
+        let bin_dir = dir.join("bin");
+        let exe = exe_name("uv");
+
+        let payload = b"#!/bin/sh\necho stress-uv-15\n";
+        let tgz_path = dir.join("uv-stress.tar.gz");
+        {
+            let enc = GzEncoder::new(File::create(&tgz_path).unwrap(), Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, &exe, &payload[..]).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let tgz_bytes = fs::read(&tgz_path).unwrap();
+        let tgz_sha = sha256_file(&tgz_path).unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let in_flight_srv = in_flight.clone();
+        let max_srv = max_concurrent.clone();
+        let data_srv = tgz_bytes.clone();
+        let app = Router::new().route(
+            "/uv-stress.tar.gz",
+            get(move || {
+                let c = hits_srv.clone();
+                let inf = in_flight_srv.clone();
+                let mx = max_srv.clone();
+                let d = data_srv.clone();
+                async move {
+                    let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                    mx.fetch_max(cur, Ordering::SeqCst);
+                    c.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    inf.fetch_sub(1, Ordering::SeqCst);
+                    d
+                }
+            }),
+        );
+        let base = spawn_test_server(app).await;
+
+        let plat = current_platform_key();
+        let manifest_path = dir.join("mirrors-stress.json");
+        fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "schema_version": "1.1",
+                "layers": { "binaries": {}, "package_managers": {} },
+                "catalog": [{
+                    "tool_id": "uv",
+                    "display_name": "uv",
+                    "version": "0.6.3",
+                    "binary_name": "uv",
+                    "archive_format": "tar.gz",
+                    "install_strategy": "managed_archive",
+                    "install_kind": "managed_archive",
+                    "official": format!("{base}/uv-stress.tar.gz"),
+                    "cn_mirror": format!("{base}/uv-stress.tar.gz"),
+                    "platforms": {
+                        plat: {
+                            "url": format!("{base}/uv-stress.tar.gz"),
+                            "archive_format": "tar.gz",
+                            "sha256": tgz_sha,
+                            "executable": exe.clone()
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut join_set = JoinSet::new();
+        for _ in 0..15 {
+            let rt = runtimes_dir.clone();
+            let bd = bin_dir.clone();
+            let mp = manifest_path.clone();
+            join_set.spawn(async move {
+                install_managed_runtime("uv", &rt, &bd, "auto", None, None, None, Some(&mp)).await
+            });
+        }
+
+        let mut downloaded_count = 0usize;
+        let mut reused_count = 0usize;
+        while let Some(res) = join_set.join_next().await {
+            let report = res.unwrap().unwrap();
+            if report.reused_existing {
+                reused_count += 1;
+            } else {
+                downloaded_count += 1;
+            }
+        }
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "exactly 1 HTTP download across 15 tasks");
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1, "zero concurrent downloads allowed");
+        assert_eq!(downloaded_count, 1);
+        assert_eq!(reused_count, 14);
+        assert_eq!(fs::read(bin_dir.join(&exe)).unwrap(), payload);
+
+        // Verify zero leftover staging directories
+        let leftover_stages: Vec<String> = fs::read_dir(runtimes_dir.join("uv"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".stage-"))
+            .collect();
+        assert!(leftover_stages.is_empty(), "leftover staging dirs: {leftover_stages:?}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn k24_a1_lock_rejects_symlink_and_hardlink_lockfiles() {
+        let dir = temp_dir("k24-hygiene");
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "do-not-touch").unwrap();
+
+        // 1. Symlink lockfile MUST be rejected!
+        let sym_lock = dir.join("sym.install.lock");
+        std::os::unix::fs::symlink(&victim, &sym_lock).unwrap();
+        let sym_err = acquire_install_lock(&sym_lock, Duration::from_secs(1))
+            .await
+            .err()
+            .expect("symlink lockfile must be rejected");
+        assert!(
+            sym_err.to_string().contains("符号链接"),
+            "unexpected symlink lock error: {sym_err}"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "do-not-touch");
+
+        // 2. Hardlinked lockfile (nlink > 1) MUST be rejected!
+        let hard_lock = dir.join("hard.install.lock");
+        fs::hard_link(&victim, &hard_lock).unwrap();
+        let hard_err = acquire_install_lock(&hard_lock, Duration::from_secs(1))
+            .await
+            .err()
+            .expect("hardlinked lockfile must be rejected");
+        assert!(
+            hard_err.to_string().contains("硬链接") || hard_err.to_string().contains("nlink"),
+            "unexpected hardlink lock error: {hard_err}"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "do-not-touch");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn k07_offline_archive_without_executable_fails_despite_stale_binary_in_version_dir() {
+        let dir = temp_dir("k07-staging");
+        let runtimes_dir = dir.join("runtimes");
+        let bin_dir = dir.join("bin");
+        let exe = exe_name("uv");
+
+        let manifest_path = dir.join("mirrors-k07.json");
+        fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "schema_version": "1.1",
+                "layers": { "binaries": {}, "package_managers": {} },
+                "catalog": [{
+                    "tool_id": "uv",
+                    "display_name": "uv",
+                    "version": "0.6.3",
+                    "binary_name": "uv",
+                    "archive_format": "tar.gz",
+                    "install_strategy": "managed_archive",
+                    "install_kind": "managed_archive",
+                    "official": "https://example.invalid/uv.tar.gz",
+                    "cn_mirror": "https://example.invalid/uv.tar.gz",
+                    "platforms": {}
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Pre-populate version_dir with BOTH a top-level stale binary AND a stale binary
+        // next to the offline archive inside a subdirectory of version_dir!
+        let version_dir = runtimes_dir.join("uv").join("0.6.3");
+        let sub_dir = version_dir.join("inbox");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(version_dir.join(&exe), b"STALE-TOP-BINARY").unwrap();
+        fs::write(sub_dir.join(&exe), b"STALE-SUB-BINARY").unwrap();
+
+        // Build an offline archive containing NO executable (only README.txt)
+        let bad_archive = sub_dir.join("empty-uv.tar.gz");
+        {
+            let enc = GzEncoder::new(File::create(&bad_archive).unwrap(), Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let readme = b"no executable inside this archive\n";
+            let mut header = Header::new_gnu();
+            header.set_size(readme.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, "README.txt", &readme[..]).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let err = install_managed_runtime(
+            "uv",
+            &runtimes_dir,
+            &bin_dir,
+            "auto",
+            None,
+            None,
+            Some(&bad_archive),
+            Some(&manifest_path),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(&exe),
+            "expected missing executable error for `{exe}`, got: {err}"
+        );
+        assert!(
+            !bin_dir.join(&exe).exists(),
+            "stale binary MUST NEVER be copied into bin_dir on failed offline import"
+        );
+        assert!(
+            bad_archive.is_file(),
+            "caller's offline_archive inside version_dir MUST NOT be deleted"
+        );
+
+        // Now verify a valid offline archive placed INSIDE version_dir succeeds AND does not delete itself!
+        let good_archive = sub_dir.join("valid-uv.tar.gz");
+        let fresh_payload = b"#!/bin/sh\necho fresh-offline-uv\n";
+        {
+            let enc = GzEncoder::new(File::create(&good_archive).unwrap(), Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = Header::new_gnu();
+            header.set_size(fresh_payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, format!("nested/{exe}"), &fresh_payload[..])
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let report = install_managed_runtime(
+            "uv",
+            &runtimes_dir,
+            &bin_dir,
+            "auto",
+            None,
+            None,
+            Some(&good_archive),
+            Some(&manifest_path),
         )
         .await
         .unwrap();
-        let mtime_before = fs::metadata(&lock_file).unwrap().modified().unwrap();
-        tokio::time::sleep(Duration::from_millis(160)).await;
-        let mtime_after = fs::metadata(&lock_file).unwrap().modified().unwrap();
+        assert!(!report.reused_existing);
+        assert_eq!(fs::read(bin_dir.join(&exe)).unwrap(), fresh_payload);
         assert!(
-            mtime_after >= mtime_before,
-            "heartbeat should keep lock file fresh"
+            good_archive.is_file(),
+            "caller's valid offline_archive inside version_dir MUST survive installation"
         );
-        assert_eq!(parse_lock_pid(&lock_file), Some(std::process::id()));
-        drop(guard);
-        assert!(!lock_file.exists());
+
+        // Zero leftover staging directories
+        let leftover_stages: Vec<String> = fs::read_dir(runtimes_dir.join("uv"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".stage-"))
+            .collect();
+        assert!(leftover_stages.is_empty(), "leftover staging dirs: {leftover_stages:?}");
 
         let _ = fs::remove_dir_all(dir);
     }

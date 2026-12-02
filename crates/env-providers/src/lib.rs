@@ -8,19 +8,23 @@ pub use toml;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 pub use process_mgr::{
-    detect_binary_in_path, is_pid_alive, quote_executable_for_shell, quote_shell_arg,
-    resolve_binary_in_dirs, resolve_workdir_in_project, rewrite_command_for_managed_runtimes,
-    shell_command, validate_declared_runtimes_satisfiable,
+    ServicePidRecord, cleanup_orphan_services_for_project, detect_binary_in_path,
+    is_allowed_child_env_key, is_pid_alive, project_process_env, quote_executable_for_shell,
+    quote_shell_arg, resolve_binary_in_dirs, resolve_workdir_in_project,
+    rewrite_command_for_managed_runtimes, sanitize_child_env, sanitize_std_child_env,
+    shell_command, validate_declared_runtimes_satisfiable, verify_pid_matches_record,
 };
-use process_mgr::{ProcessManager, read_pid_record, read_service_logs};
+use process_mgr::{ProcessManager, atomic_write_bytes, read_pid_record, read_service_logs};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use wpmmcc_protocol::ProjectProfile;
 
@@ -295,8 +299,109 @@ pub fn extract_required_compose_vars(compose_text: &str) -> Vec<String> {
     vars
 }
 
-/// Scrub API keys, tokens, DB/broker credentials, env vars, and JSON secrets before logs leave local storage.
-pub fn redact_secrets(input: &str) -> String {
+const MAX_JSON_ESCAPE_REDACT_DEPTH: usize = 3;
+
+fn redact_json_escaped_strings(input: &str, depth: usize) -> String {
+    if depth == 0 || !input.contains("\\\"") {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut last_copied = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            let mut escaped = false;
+            let mut saw_escaped_quote = false;
+            let mut end_quote = None;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if escaped {
+                    if b == b'"' {
+                        saw_escaped_quote = true;
+                    }
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    end_quote = Some(i + 1);
+                    break;
+                } else if b == b'\n' || b == b'\r' {
+                    break;
+                }
+                i += 1;
+            }
+            if let Some(end) = end_quote {
+                i = end;
+                if saw_escaped_quote
+                    && let Ok(decoded) = serde_json::from_str::<String>(&input[start..end])
+                {
+                    let scrubbed_inner = redact_secrets_with_depth(&decoded, depth - 1);
+                    if scrubbed_inner != decoded
+                        && let Ok(reencoded) = serde_json::to_string(&scrubbed_inner)
+                    {
+                        out.push_str(&input[last_copied..start]);
+                        out.push_str(&reencoded);
+                        last_copied = end;
+                    }
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if last_copied == 0 {
+        input.to_string()
+    } else {
+        out.push_str(&input[last_copied..]);
+        out
+    }
+}
+
+fn replace_current_user_home_paths(mut text: String) -> String {
+    let mut home_candidates: Vec<String> = Vec::new();
+    let mut push_home = |p: PathBuf| {
+        let raw = p.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+        if raw.len() <= 1 {
+            return;
+        }
+        if !home_candidates.contains(&raw) {
+            home_candidates.push(raw.clone());
+        }
+        let fwd = raw.replace('\\', "/");
+        if fwd.len() > 1 && !home_candidates.contains(&fwd) {
+            home_candidates.push(fwd);
+        }
+        let json_esc = raw.replace('\\', "\\\\");
+        if json_esc != raw && json_esc.len() > 1 && !home_candidates.contains(&json_esc) {
+            home_candidates.push(json_esc);
+        }
+    };
+    if let Some(h) = dirs::home_dir() {
+        push_home(h);
+    }
+    for var in ["HOME", "USERPROFILE"] {
+        if let Some(val) = std::env::var_os(var)
+            && !val.is_empty()
+        {
+            push_home(PathBuf::from(val));
+        }
+    }
+    // Replace longer forms first (e.g. JSON double-escaped before single backslash).
+    home_candidates.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    for home in home_candidates {
+        if text.contains(&home) {
+            text = text.replace(&home, "~");
+        }
+    }
+    text
+}
+
+fn redact_secrets_with_depth(input: &str, depth: usize) -> String {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let regexes = PATTERNS.get_or_init(|| {
         vec![
@@ -315,6 +420,7 @@ pub fn redact_secrets(input: &str) -> String {
                 Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._\-]{8,}").unwrap(),
                 "Bearer ***REDACTED***",
             ),
+            // DB / broker URIs (keep user visible, scrub password)
             (
                 Regex::new(
                     r"(?i)\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://([^:\s/@]+):([^@\s/]+)@",
@@ -322,28 +428,87 @@ pub fn redact_secrets(input: &str) -> String {
                 .unwrap(),
                 "$1://$2:***REDACTED***@",
             ),
+            // Generic URL embedded credentials (`https://user:pass@host` -> `https://***:***@host`)
             (
                 Regex::new(
-                    r#"(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|PASS|SECRET|API_KEY|TOKEN|PRIVATE_KEY)[A-Z0-9_]*|DATABASE_URL|REDIS_URL)[ \t]*=[ \t]*(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;'"]+)"#,
+                    r#"(?i)\b(https?|wss?|ftps?)://([^:\s/@"'`<>]+):([^@\s/"'`<>]+)@"#,
                 )
                 .unwrap(),
-                "$1=***REDACTED***",
+                "$1://***:***@",
             ),
+            // Sensitive URL query / fragment parameters
             (
                 Regex::new(
-                    r#"(?i)"(password|passwd|secret|api_key|apikey|api_secret|access_token|refresh_token|auth_token|id_token|session_token|webhook_token|bearer_token|csrf_token|token|jwt|client_secret|client_key|private_key)"\s*:\s*"[^"]+""#,
+                    r#"(?i)([?&#])(token|access_token|refresh_token|id_token|api_key|apikey|secret|password|passwd|code|sig|signature)=([^&\s#"'`<>\\]+)"#,
+                )
+                .unwrap(),
+                "${1}${2}=***REDACTED***",
+            ),
+            // HTTP Cookie / Set-Cookie header lines
+            (
+                Regex::new(
+                    r#"(?im)(^|[\s,{])((?:Set-)?Cookie)[ \t]*:[ \t]*([^\r\n"'}\]]+)"#,
+                )
+                .unwrap(),
+                "${1}${2}: ***REDACTED***",
+            ),
+            // Environment / key=value secret assignments (skip `?`/`&`/`#` URL query prefixes already handled above)
+            (
+                Regex::new(
+                    r#"(?i)(^|[^A-Za-z0-9_?&#])([A-Z0-9_]*(?:PASSWORD|PASSWD|PASS|SECRET|API_KEY|TOKEN|PRIVATE_KEY)[A-Z0-9_]*|DATABASE_URL|REDIS_URL)[ \t]*=[ \t]*(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;'"]+)"#,
+                )
+                .unwrap(),
+                "${1}${2}=***REDACTED***",
+            ),
+            // JSON string fields
+            (
+                Regex::new(
+                    r#"(?i)"(password|passwd|secret|api_key|apikey|api_secret|access_token|refresh_token|auth_token|id_token|session_token|webhook_token|bearer_token|csrf_token|token|jwt|client_secret|client_key|private_key|cookie|set-cookie|set_cookie|authorization)"\s*:\s*"[^"]+""#,
                 )
                 .unwrap(),
                 "\"$1\":\"***REDACTED***\"",
             ),
+            // Fallback for bare/truncated JSON-escaped fields without outer enclosing quotes
+            (
+                Regex::new(
+                    r#"(?i)\\"(password|passwd|secret|api_key|apikey|api_secret|access_token|refresh_token|auth_token|id_token|session_token|webhook_token|bearer_token|csrf_token|token|jwt|client_secret|client_key|private_key|cookie|set-cookie|set_cookie|authorization)\\"\s*:\s*\\"[^"\\]+\\""#,
+                )
+                .unwrap(),
+                "\\\"$1\\\":\\\"***REDACTED***\\\"",
+            ),
+            // Generic home directory paths (Windows JSON-escaped, Windows raw, Windows slash, POSIX)
+            (
+                Regex::new(r#"(?i)[A-Z]:\\\\Users\\\\[^\\\s"'`<>|;,)\]}]+"#).unwrap(),
+                "~",
+            ),
+            (
+                Regex::new(r#"(?i)[A-Z]:\\Users\\[^\\\s"'`<>|;,)\]}]+"#).unwrap(),
+                "~",
+            ),
+            (
+                Regex::new(r#"(?i)[A-Z]:/Users/[^/\s"'`<>|;,)\]}]+"#).unwrap(),
+                "~",
+            ),
+            (
+                Regex::new(r#"(^|[\s"'`(=,:;\[{]|file://)/(?:Users|home)/[^/\s"'`<>|;,)\]}]+"#)
+                    .unwrap(),
+                "${1}~",
+            ),
         ]
     });
 
-    let mut out = input.to_string();
+    let mut out = redact_json_escaped_strings(input, depth);
+    out = replace_current_user_home_paths(out);
     for (re, repl) in regexes {
         out = re.replace_all(&out, *repl).into_owned();
     }
     out
+}
+
+/// Scrub API keys, tokens, DB/broker/URL credentials, sensitive URL query params, Cookie headers,
+/// env vars, home directory paths, and nested JSON-escaped secrets before logs leave local storage (`A10`).
+pub fn redact_secrets(input: &str) -> String {
+    redact_secrets_with_depth(input, MAX_JSON_ESCAPE_REDACT_DEPTH)
 }
 
 /// Compress verbose build/test output preserving the first error block + tail within 50 lines / 4KB.
@@ -436,6 +601,325 @@ pub async fn probe_http_health(url: &str, timeout_ms: u64) -> (bool, String) {
         }
         Err(err) => (false, err.to_string()),
     }
+}
+
+fn read_redacted_log_tail(log_path: &Path, max_lines: usize, max_bytes: usize) -> String {
+    let Ok(mut f) = fs::File::open(log_path) else {
+        return "(暂无日志输出)".to_string();
+    };
+    let read_cap: u64 = 16_384;
+    if let Ok(meta) = f.metadata()
+        && meta.is_file()
+        && meta.len() > read_cap
+    {
+        let _ = f.seek(SeekFrom::End(-(read_cap as i64)));
+    }
+    let mut buf = Vec::new();
+    let _ = f.take(read_cap).read_to_end(&mut buf);
+    let raw = String::from_utf8_lossy(&buf);
+    if raw.trim().is_empty() {
+        return "(暂无日志输出)".to_string();
+    }
+    // Redact BEFORE truncating so no partial secret leaks across a cut boundary.
+    let redacted = redact_secrets(&raw);
+    let lines: Vec<&str> = redacted.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    let mut tail = lines[start..].join("\n");
+    if tail.len() > max_bytes {
+        let mut cut = tail.len().saturating_sub(max_bytes);
+        while cut < tail.len() && !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail = format!("... [head trimmed] ...\n{}", &tail[cut..]);
+    }
+    tail
+}
+
+/// Post-spawn readiness probe (`A9`): polls `health_url` (HTTP 2xx) or `port` (TCP connect on
+/// `127.0.0.1:<port>`) up to `timeout`. On timeout, returns an actionable error containing the
+/// probed URL/port plus the **redacted tail** of `log_path`.
+pub async fn probe_service_readiness(
+    health_url: Option<&str>,
+    port: Option<u16>,
+    log_path: &Path,
+    timeout: Duration,
+) -> Result<(), String> {
+    let clean_url = health_url.map(str::trim).filter(|s| !s.is_empty());
+    let clean_port = port.filter(|&p| p > 0);
+    if clean_url.is_none() && clean_port.is_none() {
+        return Ok(());
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::from("not ready yet");
+
+    loop {
+        if let Some(url) = clean_url {
+            let remaining_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(200, 1000) as u64;
+            let (ok, detail) = probe_http_health(url, remaining_ms).await;
+            if ok {
+                return Ok(());
+            }
+            last_err = detail;
+        } else if let Some(p) = clean_port {
+            let connect_budget = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(500))
+                .max(Duration::from_millis(50));
+            match tokio::time::timeout(
+                connect_budget,
+                tokio::net::TcpStream::connect(("127.0.0.1", p)),
+            )
+            .await
+            {
+                Ok(Ok(_stream)) => return Ok(()),
+                Ok(Err(e)) => last_err = e.to_string(),
+                Err(_) => last_err = "TCP connect timed out".to_string(),
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            let target_desc = match (clean_url, clean_port) {
+                (Some(u), _) => u.to_string(),
+                (None, Some(p)) => format!("127.0.0.1:{p}"),
+                (None, None) => unreachable!(),
+            };
+            let redacted_tail = read_redacted_log_tail(log_path, 30, 4096);
+            return Err(format!(
+                "服务就绪探针超时 ({target_desc}, last_error={last_err})。最近日志(已脱敏):\n{redacted_tail}"
+            ));
+        }
+        let sleep_dur = Duration::from_millis(80).min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(sleep_dur).await;
+    }
+}
+
+/// Result of shared JS package manager resolution (`A9`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JsPackageManagerResolution {
+    pub manager: String,
+    pub source: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    pub binary_path: PathBuf,
+    pub install_args: Vec<String>,
+    #[serde(default)]
+    pub lockfile: Option<String>,
+}
+
+fn parse_js_pm_spec(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_hash = trimmed.split('+').next().unwrap_or(trimmed).trim();
+    let (name_raw, ver_opt) = match without_hash.split_once('@') {
+        Some((n, v)) => {
+            let v_clean = v.trim();
+            (n.trim(), (!v_clean.is_empty()).then(|| v_clean.to_string()))
+        }
+        None => (without_hash, None),
+    };
+    let normalized = name_raw.to_ascii_lowercase();
+    if matches!(normalized.as_str(), "pnpm" | "yarn" | "bun" | "npm") {
+        Some((normalized, ver_opt))
+    } else {
+        None
+    }
+}
+
+fn detect_declared_js_pm(
+    project_root: &Path,
+) -> (String, String, Option<String>, Option<String>) {
+    // Priority 1: `workspace.toml` (`[extensions].package_manager`, `[services.extensions].package_manager`, or `[services.runtimes]`)
+    if let Ok(recipe) = load_workspace_recipe(project_root) {
+        if let Some(raw) = recipe
+            .extensions
+            .get("package_manager")
+            .and_then(|v| v.as_str())
+            && let Some((mgr, ver)) = parse_js_pm_spec(raw)
+        {
+            return (mgr, "workspace.toml".to_string(), ver, None);
+        }
+        for svc in &recipe.services {
+            if let Some(raw) = svc
+                .extensions
+                .get("package_manager")
+                .and_then(|v| v.as_str())
+                && let Some((mgr, ver)) = parse_js_pm_spec(raw)
+            {
+                return (mgr, "workspace.toml".to_string(), ver, None);
+            }
+            if let Some(raw) = svc.runtimes.get("package_manager")
+                && let Some((mgr, ver)) = parse_js_pm_spec(raw)
+            {
+                return (mgr, "workspace.toml".to_string(), ver, None);
+            }
+            for mgr_key in ["pnpm", "yarn", "bun", "npm"] {
+                if let Some(ver) = svc.runtimes.get(mgr_key) {
+                    let clean_ver = ver.trim();
+                    return (
+                        mgr_key.to_string(),
+                        "workspace.toml".to_string(),
+                        (!clean_ver.is_empty()).then(|| clean_ver.to_string()),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    // Priority 2: `package.json#packageManager`
+    let pkg_json = project_root.join("package.json");
+    if pkg_json.is_file()
+        && let Ok(raw) = fs::read_to_string(&pkg_json)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(pm_str) = val.get("packageManager").and_then(|v| v.as_str())
+        && let Some((mgr, ver)) = parse_js_pm_spec(pm_str)
+    {
+        return (mgr, "package.json".to_string(), ver, None);
+    }
+
+    // Priority 3: Lockfiles (`pnpm-lock.yaml`, `yarn.lock`, `bun.lockb`/`bun.lock`, `package-lock.json`)
+    for (lock_name, mgr) in [
+        ("pnpm-lock.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("bun.lockb", "bun"),
+        ("bun.lock", "bun"),
+        ("package-lock.json", "npm"),
+    ] {
+        if project_root.join(lock_name).is_file() {
+            return (
+                mgr.to_string(),
+                "lockfile".to_string(),
+                None,
+                Some(lock_name.to_string()),
+            );
+        }
+    }
+
+    // Priority 4: Default `npm`
+    ("npm".to_string(), "default".to_string(), None, None)
+}
+
+/// Resolve the JS package manager for `project_root` (`A9`), checking priority:
+/// `workspace.toml` -> `package.json#packageManager` -> lockfiles -> `npm`.
+/// If the declared tool is missing on `PATH`/managed runtimes, returns an actionable error
+/// instead of silently swapping to a different package manager.
+pub fn resolve_js_package_manager(
+    project_root: &Path,
+) -> Result<JsPackageManagerResolution, EnvError> {
+    resolve_js_package_manager_with_env(project_root, &BTreeMap::new())
+}
+
+/// Resolve the JS package manager using `scoped_env` (`WPMMCC_BIN_DIR` + `PATH`).
+pub fn resolve_js_package_manager_with_env(
+    project_root: &Path,
+    scoped_env: &BTreeMap<String, String>,
+) -> Result<JsPackageManagerResolution, EnvError> {
+    let (manager, source, version, lockfile) = detect_declared_js_pm(project_root);
+    let Some(binary_path) = detect_binary_in_path(&manager, scoped_env) else {
+        let ver_hint = version
+            .as_deref()
+            .map(|v| format!("@{v}"))
+            .unwrap_or_default();
+        let src_desc = match lockfile.as_deref() {
+            Some(lf) => format!("{source} ({lf})"),
+            None => source,
+        };
+        return Err(EnvError::RuntimeMissing(format!(
+            "runtime missing: `{manager}{ver_hint}`（由 {src_desc} 声明，但未在 PATH 或托管运行时目录中找到 `{manager}`；拒绝静默替换为其他包管理器，请先安装 `{manager}` 后重试）"
+        )));
+    };
+    Ok(JsPackageManagerResolution {
+        manager,
+        source,
+        version,
+        binary_path,
+        install_args: vec!["install".to_string()],
+        lockfile,
+    })
+}
+
+pub const PREPARE_PENDING_REL_PATH: &str = ".wpmmcc-dev/prepare-pending.json";
+pub const PREPARE_FINGERPRINT_REL_PATH: &str = ".wpmmcc-dev/prepare-fingerprint.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparePendingMarker {
+    pub started_at: String,
+    pub target_service: String,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrepareFingerprintRecord {
+    pub completed_at: String,
+    pub target_service: String,
+    pub fingerprint: String,
+}
+
+const DEPENDENCY_FINGERPRINT_FILES: &[&str] = &[
+    "Cargo.lock",
+    "Cargo.toml",
+    "bun.lock",
+    "bun.lockb",
+    "composer.json",
+    "composer.lock",
+    "go.mod",
+    "go.sum",
+    "package-lock.json",
+    "package.json",
+    "platformio.ini",
+    "pnpm-lock.yaml",
+    "pubspec.lock",
+    "pubspec.yaml",
+    "pyproject.toml",
+    "requirements.txt",
+    "uv.lock",
+    "workspace.toml",
+    "yarn.lock",
+];
+
+/// Compute a deterministic SHA-256 hex fingerprint over known dependency manifests and lockfiles
+/// under `project_root` (`A9`).
+pub fn compute_dependency_fingerprint(project_root: &Path) -> Result<String, EnvError> {
+    let mut hasher = Sha256::new();
+    for rel in DEPENDENCY_FINGERPRINT_FILES {
+        let p = project_root.join(rel);
+        if p.is_file() {
+            let bytes = fs::read(&p)?;
+            hasher.update(rel.as_bytes());
+            hasher.update([0u8]);
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+            hasher.update([0xffu8]);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Read the active `.wpmmcc-dev/prepare-pending.json` marker if an interrupted/failed prepare left one.
+pub fn read_prepare_pending_marker(project_root: &Path) -> Option<PreparePendingMarker> {
+    let path = project_root.join(PREPARE_PENDING_REL_PATH);
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Read the last completed `.wpmmcc-dev/prepare-fingerprint.json` record.
+pub fn read_prepare_fingerprint(project_root: &Path) -> Option<PrepareFingerprintRecord> {
+    let path = project_root.join(PREPARE_FINGERPRINT_REL_PATH);
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 pub struct MiseProvider {
@@ -981,11 +1465,6 @@ impl EnvOrchestrator {
             })
     }
 
-    pub fn resolve(&self, provider_name: &str) -> &dyn EnvironmentProvider {
-        self.try_resolve(provider_name)
-            .unwrap_or_else(|_| self.providers[0].as_ref())
-    }
-
     pub async fn status(&self, ctx: &EnvContext, recipe: &WorkspaceRecipe) -> Vec<ServiceHealth> {
         let mut out = Vec::new();
         for svc in &recipe.services {
@@ -1124,6 +1603,27 @@ impl EnvOrchestrator {
             return Err(EnvError::Recipe("workspace.toml 中未声明任何服务".to_string()));
         }
 
+        let target_label = target_service
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                recipe
+                    .services
+                    .first()
+                    .map(|s| s.id.as_str())
+                    .unwrap_or("default")
+            });
+        let fingerprint = compute_dependency_fingerprint(&ctx.project_root)?;
+        let pending_path = ctx.project_root.join(PREPARE_PENDING_REL_PATH);
+        let pending_marker = PreparePendingMarker {
+            started_at: chrono::Utc::now().to_rfc3339(),
+            target_service: target_label.to_string(),
+            fingerprint: fingerprint.clone(),
+        };
+        let pending_json = serde_json::to_string_pretty(&pending_marker)
+            .map_err(|e| EnvError::Exec(format!("序列化 prepare-pending 标记失败: {e}")))?;
+        atomic_write_bytes(&pending_path, (pending_json + "\n").as_bytes())?;
+
         let mut results = Vec::with_capacity(targets.len());
         for svc in targets {
             if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
@@ -1194,13 +1694,27 @@ impl EnvOrchestrator {
             }
         }
 
+        let fp_path = ctx.project_root.join(PREPARE_FINGERPRINT_REL_PATH);
+        let fp_rec = PrepareFingerprintRecord {
+            completed_at: chrono::Utc::now().to_rfc3339(),
+            target_service: target_label.to_string(),
+            fingerprint: fingerprint.clone(),
+        };
+        let fp_json = serde_json::to_string_pretty(&fp_rec)
+            .map_err(|e| EnvError::Exec(format!("序列化 prepare-fingerprint 记录失败: {e}")))?;
+        atomic_write_bytes(&fp_path, (fp_json + "\n").as_bytes())?;
+        if pending_path.is_file() {
+            let _ = fs::remove_file(&pending_path);
+        }
+
         let summary = results
             .iter()
             .filter_map(|r| r.get("message").and_then(|m| m.as_str()))
             .collect::<Vec<_>>()
             .join("；");
         Ok(serde_json::json!({
-            "service_id": target_service.unwrap_or_else(|| recipe.services.first().map(|s| s.id.as_str()).unwrap_or("default")),
+            "service_id": target_label,
+            "dependency_fingerprint": fingerprint,
             "results": results,
             "message": summary,
         }))
@@ -1295,20 +1809,45 @@ fn infer_prepare_command(ctx: &EnvContext, spec: &ServiceSpec) -> Result<Option<
             if !workdir.join("package.json").is_file() {
                 None
             } else {
-                let pnpm = detect_binary("pnpm", ctx);
-                if pnpm.available {
-                    let pnpm_bin = quote_executable_for_shell(Path::new(&pnpm.detail), is_windows);
-                    Some(format!("{pnpm_bin} install"))
-                } else {
-                    let npm = detect_binary("npm", ctx);
-                    if npm.available {
-                        let npm_bin = quote_executable_for_shell(Path::new(&npm.detail), is_windows);
-                        Some(format!("{npm_bin} install"))
+                // Check explicit declaration in workdir (and workspace.toml at project_root if workdir is a subdir).
+                let (decl_mgr, decl_src, _, _) = detect_declared_js_pm(&workdir);
+                let explicit_root = if decl_src == "default" && workdir != ctx.project_root {
+                    let (_, root_src, _, _) = detect_declared_js_pm(&ctx.project_root);
+                    if root_src != "default" {
+                        &ctx.project_root
                     } else {
-                        return Err(EnvError::Exec(
-                            "runtime missing: node/npm（检测到 package.json，请先安装 Node/pnpm 运行时）"
-                                .into(),
-                        ));
+                        &workdir
+                    }
+                } else {
+                    &workdir
+                };
+                let (_, eff_src, _, _) = detect_declared_js_pm(explicit_root);
+                if eff_src != "default" {
+                    let resolved =
+                        resolve_js_package_manager_with_env(explicit_root, &ctx.scoped_env)?;
+                    let bin = quote_executable_for_shell(&resolved.binary_path, is_windows);
+                    Some(format!("{bin} {}", resolved.install_args.join(" ")))
+                } else {
+                    // No explicit packageManager/lockfile declaration: try shared resolver (`npm`),
+                    // falling back to `pnpm` if only `pnpm` is installed (preserving undeclared legacy behavior).
+                    let _ = decl_mgr;
+                    if let Ok(resolved) =
+                        resolve_js_package_manager_with_env(&workdir, &ctx.scoped_env)
+                    {
+                        let bin = quote_executable_for_shell(&resolved.binary_path, is_windows);
+                        Some(format!("{bin} {}", resolved.install_args.join(" ")))
+                    } else {
+                        let pnpm = detect_binary("pnpm", ctx);
+                        if pnpm.available {
+                            let pnpm_bin =
+                                quote_executable_for_shell(Path::new(&pnpm.detail), is_windows);
+                            Some(format!("{pnpm_bin} install"))
+                        } else {
+                            return Err(EnvError::Exec(
+                                "runtime missing: node/npm（检测到 package.json，请先安装 Node/pnpm 运行时）"
+                                    .into(),
+                            ));
+                        }
                     }
                 }
             }
@@ -1610,13 +2149,17 @@ fn apply_compose_env<C: ComposeCmdEnv>(
     compose_path: &Path,
     missing_var_placeholder: Option<&str>,
 ) {
+    // A3: Strip ALL inherited `WPMMCC_*` internal environment variables before projecting scoped contract vars.
+    for key in process_mgr::inherited_internal_env_keys_to_strip() {
+        cmd.remove_env(&key.to_string_lossy());
+    }
     let already_scoped = ctx
         .scoped_env
         .get("WPMMCC_SERVICE_ID")
         .map(String::as_str)
         == Some(spec.id.as_str());
-    for (k, v) in &ctx.scoped_env {
-        cmd.set_env(k, v);
+    for (k, v) in project_process_env(&ctx.scoped_env) {
+        cmd.set_env(&k, &v);
     }
     cmd.set_env("WPMMCC_SERVICE_ID", &spec.id);
     if port.is_none() {
@@ -2302,12 +2845,12 @@ pub async fn check_service_health(
                 port,
             };
         };
-        if !is_pid_alive(rec.pid) {
+        if !verify_pid_matches_record(&rec) {
             return ServiceHealth {
                 service_id: spec.id.clone(),
                 provider: provider.to_string(),
                 healthy: false,
-                detail: format!("受管服务进程已退出 (PID {})", rec.pid),
+                detail: format!("受管进程已退出或 PID 已被其他进程复用 (PID {})", rec.pid),
                 port: rec.port.or(port),
             };
         }
@@ -2439,9 +2982,7 @@ pub(crate) async fn run_shell_in_service_with_timeout_and_cancel(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    for (k, v) in &effective_env {
-        cmd.env(k, v);
-    }
+    sanitize_child_env(&mut cmd, &effective_env);
 
     let deadline = tokio::time::Instant::now() + timeout_dur;
     let mut child = cmd.spawn()?;
@@ -2737,7 +3278,7 @@ provider = "podman-compose"
         };
 
         let orch = EnvOrchestrator::default();
-        let prov = orch.resolve("mise");
+        let prov = orch.try_resolve("mise").unwrap();
         let up_msg = prov.up(&ctx, &spec).await.unwrap();
         assert!(up_msg.contains("18421"));
 
@@ -2821,7 +3362,7 @@ provider = "podman-compose"
         };
 
         let orch = EnvOrchestrator::default();
-        let prov = orch.resolve("caddy");
+        let prov = orch.try_resolve("caddy").unwrap();
         let up_msg = prov.up(&ctx, &spec).await.unwrap();
         assert!(up_msg.contains("18480"));
         #[cfg(not(target_os = "windows"))]
@@ -2977,17 +3518,44 @@ prepare_cmd = "echo deps-installed"
         let h_no_pid = http_or_ready_health("mise", &ctx, &spec_allocated).await;
         assert!(!h_no_pid.healthy, "must not report healthy without own PID: {:?}", h_no_pid);
 
-        // Write a live PID record (current test process PID) -> now probes dynamic {{port}}!
+        // Spawn a real dummy managed child process (not std::process::id()) so K25 identity
+        // verification passes honestly and probes dynamic {{port}}!
+        let mut dummy_child = if cfg!(target_os = "windows") {
+            tokio::process::Command::new("cmd")
+                .args(["/C", "ping -n 20 127.0.0.1 >nul"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        } else {
+            tokio::process::Command::new("sleep")
+                .arg("20")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let child_pid = dummy_child.id().unwrap();
+        let child_marker = process_mgr::capture_pid_start_marker(child_pid);
+        let child_fp = if cfg!(target_os = "windows") {
+            format!("exec=cmd|svc=theme-dev|port={port}")
+        } else {
+            format!("exec=sleep|svc=theme-dev|port={port}")
+        };
+
         let pids_dir = dir.join(".wpmmcc-dev/pids");
         fs::create_dir_all(&pids_dir).unwrap();
         let rec = process_mgr::ManagedProcessRecord {
             service_id: "theme-dev".into(),
-            pid: std::process::id(),
+            pid: child_pid,
+            pgid: None,
             port: Some(port),
             started_at: chrono::Utc::now().to_rfc3339(),
             log_path: String::new(),
-            command_fingerprint: None,
-            os_start_marker: None,
+            command_fingerprint: Some(child_fp.clone()),
+            os_start_marker: child_marker.clone(),
         };
         fs::write(
             pids_dir.join("theme-dev.json"),
@@ -3005,12 +3573,13 @@ prepare_cmd = "echo deps-installed"
         spec_explicit.port = Some(port);
         let rec2 = process_mgr::ManagedProcessRecord {
             service_id: "other".into(),
-            pid: std::process::id(),
+            pid: child_pid,
+            pgid: None,
             port: Some(port),
             started_at: chrono::Utc::now().to_rfc3339(),
             log_path: String::new(),
-            command_fingerprint: None,
-            os_start_marker: None,
+            command_fingerprint: Some(child_fp),
+            os_start_marker: child_marker,
         };
         fs::write(
             pids_dir.join("other.json"),
@@ -3021,6 +3590,8 @@ prepare_cmd = "echo deps-installed"
         assert!(h2.healthy, "expected healthy via spec.port: {:?}", h2);
         assert_eq!(h2.port, Some(port));
 
+        let _ = dummy_child.kill().await;
+        let _ = dummy_child.wait().await;
         srv.abort();
         let _ = fs::remove_dir_all(dir);
     }
@@ -3158,7 +3729,7 @@ echo "compose-ok"
         };
 
         let orch = EnvOrchestrator::default();
-        let prov = orch.resolve("podman-compose");
+        let prov = orch.try_resolve("podman-compose").unwrap();
 
         // 1. Empty ps output => unhealthy ("容器未启动")
         fs::write(&state_file, "").unwrap();
@@ -3309,7 +3880,7 @@ echo "compose-ok"
         );
 
         let orch = EnvOrchestrator::default();
-        let prov = orch.resolve("mise");
+        let prov = orch.try_resolve("mise").unwrap();
         let up_a = prov.up(&ctx_a, &spec).await.unwrap();
         let up_b = prov.up(&ctx_b, &spec).await.unwrap();
         assert!(up_a.contains("PORT 18201"), "up_a={up_a}");
@@ -3372,7 +3943,7 @@ echo "compose-ok"
         };
 
         let orch = EnvOrchestrator::default();
-        let prov = orch.resolve("mise");
+        let prov = orch.try_resolve("mise").unwrap();
 
         // Before `up`, even though unrelated server answers 200 on occupied_port, health MUST be false!
         let h_before = prov.health(&ctx, &spec).await;
@@ -4877,5 +5448,392 @@ prepare_cmd = "echo \"worker:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
         assert!(!worker_default.scoped_env.contains_key("WPMMCC_PORT"));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn k25_check_service_health_rejects_reused_pid_and_stays_strictly_read_only() {
+        let dir = temp_dir("k25-health-id");
+        let pids_dir = dir.join(".wpmmcc-dev/pids");
+        fs::create_dir_all(&pids_dir).unwrap();
+
+        // Spawn an unrelated process (`tail -f /dev/null`) that is alive on OS,
+        // and write a stale PID file claiming it's our `python3` API service.
+        let mut unrelated = tokio::process::Command::new("tail")
+            .args(["-f", "/dev/null"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let unrelated_pid = unrelated.id().unwrap();
+
+        let pid_file = pids_dir.join("api.json");
+        let stale_rec = process_mgr::ManagedProcessRecord {
+            service_id: "api".into(),
+            pid: unrelated_pid,
+            pgid: Some(unrelated_pid),
+            port: Some(18991),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            log_path: String::new(),
+            command_fingerprint: Some("exec=python3|svc=api|port=18991".into()),
+            os_start_marker: Some("1".into()),
+        };
+        fs::write(&pid_file, serde_json::to_string_pretty(&stale_rec).unwrap()).unwrap();
+
+        let ctx = EnvContext {
+            project_id: "proj_k25".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let spec = ServiceSpec {
+            id: "api".into(),
+            label: "API".into(),
+            provider: "uv".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: Some("python3 app.py".into()),
+            health_url: None,
+            compose_file: None,
+            compose_service: None,
+            models: vec![],
+            optional: false,
+            port: Some(18991),
+            runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
+        };
+
+        let h = check_service_health("uv", &ctx, &spec).await;
+        assert!(!h.healthy, "reused unrelated PID MUST report unhealthy: {h:?}");
+        assert!(
+            h.detail.contains("受管进程已退出或 PID 已被其他进程复用"),
+            "unexpected detail: {}",
+            h.detail
+        );
+        assert!(
+            pid_file.is_file(),
+            "check_service_health MUST remain strictly read-only and NOT delete PID file"
+        );
+        assert!(
+            is_pid_alive(unrelated_pid),
+            "check_service_health MUST NOT terminate unrelated process"
+        );
+
+        let _ = unrelated.kill().await;
+        let _ = unrelated.wait().await;
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn a3_exec_strips_forbidden_wpmmcc_vars_while_preserving_contract_vars() {
+        let dir = temp_dir("a3-env-sanitize");
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert("WPMMCC_OWNER_TOKEN".into(), "top-secret-owner".into());
+        scoped_env.insert("WPMMCC_UI_BRIDGE_TOKEN".into(), "top-secret-ui".into());
+        scoped_env.insert("WPMMCC_INTERNAL_HMAC_SECRET".into(), "top-secret-hmac".into());
+        scoped_env.insert("WPMMCC_RUN_INPUT_0".into(), "safe-input".into());
+        scoped_env.insert("APP_CUSTOM_VAR".into(), "hello-app".into());
+
+        let mut allocated_ports = BTreeMap::new();
+        allocated_ports.insert("api".to_string(), 19222);
+
+        let ctx = EnvContext {
+            project_id: "proj_a3".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports,
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let spec = ServiceSpec {
+            id: "api".into(),
+            label: "API".into(),
+            provider: "mise".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: None,
+            compose_service: None,
+            models: vec![],
+            optional: false,
+            port: Some(19222),
+            runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
+        };
+
+        let res = run_shell_in_service(
+            &ctx,
+            &spec,
+            "echo \"OWNER=${WPMMCC_OWNER_TOKEN:-UNSET} UI=${WPMMCC_UI_BRIDGE_TOKEN:-UNSET} HMAC=${WPMMCC_INTERNAL_HMAC_SECRET:-UNSET} SVC=$WPMMCC_SERVICE_ID PORT=$WPMMCC_PORT IN=$WPMMCC_RUN_INPUT_0 APP=$APP_CUSTOM_VAR\"",
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, 0);
+        let out = &res.stdout.excerpt;
+        assert!(out.contains("OWNER=UNSET"), "out={out}");
+        assert!(out.contains("UI=UNSET"), "out={out}");
+        assert!(out.contains("HMAC=UNSET"), "out={out}");
+        assert!(out.contains("SVC=api"), "out={out}");
+        assert!(out.contains("PORT=19222"), "out={out}");
+        assert!(out.contains("IN=safe-input"), "out={out}");
+        assert!(out.contains("APP=hello-app"), "out={out}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn a9_resolve_js_package_manager_priority_and_no_silent_swap_when_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("a9-js-pm");
+        let bin_dir = dir.join("bins");
+        fs::create_dir_all(&bin_dir).unwrap();
+        for tool in ["npm", "pnpm", "yarn", "bun"] {
+            let p = bin_dir.join(tool);
+            fs::write(&p, "#!/bin/sh\necho ok\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut env_all = BTreeMap::new();
+        env_all.insert("PATH".into(), bin_dir.to_string_lossy().to_string());
+
+        let proj = dir.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        // 1. Default -> npm when nothing declared
+        fs::write(proj.join("package.json"), r#"{"name":"demo"}"#).unwrap();
+        let r_def = resolve_js_package_manager_with_env(&proj, &env_all).unwrap();
+        assert_eq!(r_def.manager, "npm");
+        assert_eq!(r_def.source, "default");
+
+        // 2. Lockfile -> yarn.lock selects yarn
+        fs::write(proj.join("yarn.lock"), "# yarn lockfile\n").unwrap();
+        let r_lock = resolve_js_package_manager_with_env(&proj, &env_all).unwrap();
+        assert_eq!(r_lock.manager, "yarn");
+        assert_eq!(r_lock.source, "lockfile");
+        assert_eq!(r_lock.lockfile.as_deref(), Some("yarn.lock"));
+
+        // 3. package.json#packageManager overrides lockfile!
+        fs::write(
+            proj.join("package.json"),
+            r#"{"name":"demo","packageManager":"pnpm@9.12.0+sha512.abc"}"#,
+        )
+        .unwrap();
+        let r_pkg = resolve_js_package_manager_with_env(&proj, &env_all).unwrap();
+        assert_eq!(r_pkg.manager, "pnpm");
+        assert_eq!(r_pkg.source, "package.json");
+        assert_eq!(r_pkg.version.as_deref(), Some("9.12.0"));
+
+        // 4. workspace.toml overrides package.json#packageManager!
+        fs::write(
+            proj.join("workspace.toml"),
+            "schema_version = \"1.0\"\nprofile = \"web\"\n\n[extensions]\npackage_manager = \"bun@1.1.20\"\n",
+        )
+        .unwrap();
+        let r_ws = resolve_js_package_manager_with_env(&proj, &env_all).unwrap();
+        assert_eq!(r_ws.manager, "bun");
+        assert_eq!(r_ws.source, "workspace.toml");
+        assert_eq!(r_ws.version.as_deref(), Some("1.1.20"));
+
+        // 5. Missing declared tool MUST fail with actionable error rather than silently swapping to npm!
+        let npm_only_dir = dir.join("npm-only-bin");
+        fs::create_dir_all(&npm_only_dir).unwrap();
+        let npm_bin = npm_only_dir.join("npm");
+        fs::write(&npm_bin, "#!/bin/sh\necho npm\n").unwrap();
+        fs::set_permissions(&npm_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env_npm_only = BTreeMap::new();
+        env_npm_only.insert("PATH".into(), npm_only_dir.to_string_lossy().to_string());
+
+        let err = resolve_js_package_manager_with_env(&proj, &env_npm_only).unwrap_err();
+        assert!(
+            matches!(err, EnvError::RuntimeMissing(ref m) if m.contains("bun") && m.contains("workspace.toml")),
+            "expected actionable RuntimeMissing for missing bun, got: {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a9_prepare_tracks_pending_marker_and_dependency_fingerprint() {
+        let dir = temp_dir("a9-prep-fp");
+        fs::write(dir.join("package.json"), r#"{"name":"fp-demo","version":"1.0.0"}"#).unwrap();
+        fs::write(
+            dir.join("workspace.toml"),
+            r#"schema_version = "1.0"
+profile = "web"
+
+[[services]]
+id = "ok-svc"
+label = "OK"
+provider = "mise"
+workdir = "."
+prepare_cmd = "echo prepared-ok"
+
+[[services]]
+id = "fail-svc"
+label = "Fail"
+provider = "mise"
+workdir = "."
+prepare_cmd = "exit 1"
+"#,
+        )
+        .unwrap();
+
+        let fp1 = compute_dependency_fingerprint(&dir).unwrap();
+        assert_eq!(fp1.len(), 64);
+
+        let recipe = load_workspace_recipe(&dir).unwrap();
+        let ctx = EnvContext {
+            project_id: "proj_a9_fp".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let orch = EnvOrchestrator::default();
+
+        // 1. Successful prepare updates fingerprint and removes prepare-pending.json!
+        let ok_res = orch.prepare_service(&ctx, &recipe, Some("ok-svc")).await.unwrap();
+        assert_eq!(ok_res["dependency_fingerprint"].as_str(), Some(fp1.as_str()));
+        assert!(
+            read_prepare_pending_marker(&dir).is_none(),
+            "prepare-pending.json must be removed on success"
+        );
+        let saved_fp = read_prepare_fingerprint(&dir).expect("fingerprint must be saved");
+        assert_eq!(saved_fp.fingerprint, fp1);
+
+        // 2. Modifying dependency manifest changes fingerprint
+        fs::write(dir.join("package.json"), r#"{"name":"fp-demo","version":"2.0.0"}"#).unwrap();
+        let fp2 = compute_dependency_fingerprint(&dir).unwrap();
+        assert_ne!(fp1, fp2);
+
+        // 3. Failing prepare leaves prepare-pending.json in place!
+        let fail_err = orch.prepare_service(&ctx, &recipe, Some("fail-svc")).await;
+        assert!(fail_err.is_err());
+        let pending = read_prepare_pending_marker(&dir)
+            .expect("prepare-pending.json must remain when prepare fails");
+        assert_eq!(pending.target_service, "fail-svc");
+        assert_eq!(pending.fingerprint, fp2);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a9_probe_service_readiness_verifies_http_tcp_and_redacts_log_tail_on_timeout() {
+        let dir = temp_dir("a9-readiness");
+        let log_path = dir.join("svc.log");
+        fs::write(
+            &log_path,
+            "booting...\nAuthorization: Bearer super_secret_token_987654321\nERROR: failed to bind\n",
+        )
+        .unwrap();
+
+        // 1. Live HTTP + TCP listener passes immediately
+        let app = Router::new().route("/ready", get(|| async { "ready" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ready_url = format!("http://127.0.0.1:{live_port}/ready");
+        probe_service_readiness(Some(&ready_url), Some(live_port), &log_path, Duration::from_secs(2))
+            .await
+            .unwrap();
+        probe_service_readiness(None, Some(live_port), &log_path, Duration::from_secs(2))
+            .await
+            .unwrap();
+        srv.abort();
+
+        // 2. Unused port times out and returns probed port + REDACTED log tail!
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let timeout_err =
+            probe_service_readiness(None, Some(dead_port), &log_path, Duration::from_millis(250))
+                .await
+                .unwrap_err();
+        assert!(
+            timeout_err.contains(&format!("127.0.0.1:{dead_port}")),
+            "timeout error must include probed port: {timeout_err}"
+        );
+        assert!(
+            timeout_err.contains("ERROR: failed to bind"),
+            "timeout error must include log tail: {timeout_err}"
+        );
+        assert!(
+            !timeout_err.contains("super_secret_token_987654321"),
+            "log tail in readiness error MUST be redacted: {timeout_err}"
+        );
+        assert!(timeout_err.contains("***REDACTED***"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a10_redact_secrets_scrubs_home_dirs_urls_query_params_cookies_and_json_escaped_strings() {
+        let sample = concat!(
+            "mac=/Users/alice/projects/app linux=/home/bob/work ",
+            "win=C:\\Users\\Charlie\\repo win_json=\"C:\\\\Users\\\\Dana\\\\repo\" ",
+            "safe_url=https://example.com/home/docs ",
+            "cred_url=https://deploy:TopSecretPw@git.example.com/org/repo.git ",
+            "q_url=https://api.example.com/cb?code=oauth_code_123&access_token=at_secret_99&api_key=ak_44&sig=sig_55&safe=ok#token=frag_tok_77\n",
+            "Cookie: session_id=cookie_secret_abc; theme=dark\n",
+            "Set-Cookie: sid=set_cookie_secret_xyz; HttpOnly; Secure\n",
+            r#"{"nested":"{\"Authorization\":\"Bearer nested_bearer_secret_12345\",\"password\":\"nested_pw_88\",\"url\":\"https://u:nested_url_pw@host/p?signature=nested_sig_99\",\"safe\":\"visible\"}"}"#
+        );
+
+        let redacted = redact_secrets(sample);
+        for leaked in [
+            "/Users/alice",
+            "/home/bob",
+            "C:\\Users\\Charlie",
+            "C:\\\\Users\\\\Dana",
+            "TopSecretPw",
+            "oauth_code_123",
+            "at_secret_99",
+            "ak_44",
+            "sig_55",
+            "frag_tok_77",
+            "cookie_secret_abc",
+            "set_cookie_secret_xyz",
+            "nested_bearer_secret_12345",
+            "nested_pw_88",
+            "nested_url_pw",
+            "nested_sig_99",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "sensitive value `{leaked}` leaked in redacted output:\n{redacted}"
+            );
+        }
+
+        assert!(redacted.contains("mac=~/projects/app"), "redacted={redacted}");
+        assert!(redacted.contains("linux=~/work"), "redacted={redacted}");
+        assert!(redacted.contains("win=~\\repo"), "redacted={redacted}");
+        assert!(redacted.contains("win_json=\"~\\\\repo\""), "redacted={redacted}");
+        assert!(
+            redacted.contains("safe_url=https://example.com/home/docs"),
+            "non-home HTTP URL /home/docs must not be corrupted: {redacted}"
+        );
+        assert!(
+            redacted.contains("cred_url=https://***:***@git.example.com/org/repo.git"),
+            "redacted={redacted}"
+        );
+        assert!(
+            redacted.contains("?code=***REDACTED***&access_token=***REDACTED***&api_key=***REDACTED***&sig=***REDACTED***&safe=ok#token=***REDACTED***"),
+            "redacted={redacted}"
+        );
+        assert!(redacted.contains("Cookie: ***REDACTED***"), "redacted={redacted}");
+        assert!(redacted.contains("Set-Cookie: ***REDACTED***"), "redacted={redacted}");
+        assert!(redacted.contains(r#"\"safe\":\"visible\""#), "redacted={redacted}");
     }
 }

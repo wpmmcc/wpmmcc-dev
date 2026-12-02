@@ -29,6 +29,8 @@ pub enum P2pError {
     SyncBundle(String),
     #[error("传输层错误: {0}")]
     Transport(String),
+    #[error("中转流量配额不足 (402): {0}")]
+    QuotaExhausted(String),
     #[error("参数无效: {0}")]
     InvalidParam(String),
 }
@@ -143,11 +145,14 @@ mod tests {
         assert!(conflict_src.contains("export const v = 2;"));
         let _ = fs::remove_file(&conflict_copy);
 
-        // With matching local baseline, apply cleanly updates src/index.ts with LF normalization!
+        // With matching causal lineage (`bundle_based` packed from `owner_base`), apply cleanly updates src/index.ts with LF normalization!
         let (owner_base, _) = sync_bundle::build_sync_manifest(&owner_dir).unwrap();
+        let bundle_based = g.0.join("peer-based-diff.tar.zst");
+        sync_bundle::pack_incremental_sync_bundle(&peer_dir, &bundle_based, Some(&owner_base))
+            .unwrap();
         let apply = sync_bundle::apply_sync_bundle_with_options(
             &owner_dir,
-            &bundle,
+            &bundle_based,
             &sync_bundle::SyncApplyOptions {
                 local_base_manifest: Some(owner_base),
                 ..Default::default()
@@ -1337,12 +1342,12 @@ mod tests {
         assert!(base1.files.contains_key("src/clean.txt"));
         assert!(!base1.files.contains_key("src/shared.txt"));
 
-        // Round 2: sender updates BOTH files and pushes a second full bundle while `src/shared.txt` is still unresolved.
+        // Round 2: sender updates BOTH files and packs with causal lineage from `base1` while `src/shared.txt` is still unresolved.
         fs::write(sender.join("src/shared.txt"), "sender-v2\n").unwrap();
         fs::write(sender.join("src/clean.txt"), "clean-v2\n").unwrap();
         let bundle2 = g.0.join("r2.tar.zst");
         let (_, manifest2) =
-            sync_bundle::pack_incremental_sync_bundle_with_manifest(&sender, &bundle2, None)
+            sync_bundle::pack_incremental_sync_bundle_with_manifest(&sender, &bundle2, Some(&base1))
                 .unwrap();
 
         let opts2 = sync_bundle::SyncApplyOptions {
@@ -1372,5 +1377,602 @@ mod tests {
             manifest2.files.get("src/clean.txt").map(|e| e.blake3.as_str())
         );
         assert!(!base2.files.contains_key("src/shared.txt"));
+    }
+
+    #[test]
+    fn i01_receiver_enforces_causal_lineage_blocking_rollback_overwrite() {
+        let g = TempGuard::new("i01-lineage");
+        let alice = g.0.join("alice");
+        let bob = g.0.join("bob");
+        fs::create_dir_all(alice.join("src")).unwrap();
+        fs::create_dir_all(bob.join("src")).unwrap();
+
+        // Both Alice and Bob synced at v1
+        fs::write(alice.join("src/app.txt"), "v1-latest\n").unwrap();
+        fs::write(bob.join("src/app.txt"), "v1-latest\n").unwrap();
+        let (alice_base, _) = sync_bundle::build_sync_manifest(&alice).unwrap();
+
+        // Bob rolls back locally to v0 and packs an unbased (or differently-based) bundle
+        fs::write(bob.join("src/app.txt"), "v0-rolled-back\n").unwrap();
+        let (bob_stale_base, _) = sync_bundle::build_sync_manifest(&bob).unwrap();
+
+        // Case 1: unbased bundle (`base_manifest_blake3 == None`)
+        let unbased_bundle = g.0.join("bob-unbased.tar.zst");
+        sync_bundle::pack_incremental_sync_bundle(&bob, &unbased_bundle, None).unwrap();
+
+        let opts = sync_bundle::SyncApplyOptions {
+            local_base_manifest: Some(alice_base.clone()),
+            conflict_node_id: Some("bob".into()),
+            preserve_unbased_conflicts: true,
+            ..Default::default()
+        };
+        let diff1 =
+            chunked::diff_sync_bundle_against_workspace_with_options(&alice, &unbased_bundle, &opts)
+                .unwrap();
+        assert_eq!(diff1.conflict_count, 1);
+
+        let rep1 = sync_bundle::apply_sync_bundle_with_options(&alice, &unbased_bundle, &opts).unwrap();
+        assert!(rep1.conflict_files.contains(&"src/app.txt".to_string()));
+        assert_eq!(
+            fs::read_to_string(alice.join("src/app.txt")).unwrap(),
+            "v1-latest\n",
+            "Alice's v1 MUST NOT be silently overwritten by Bob's rolled-back bundle!"
+        );
+        assert_eq!(
+            fs::read_to_string(alice.join("src/app.txt.sync-conflict-bob")).unwrap(),
+            "v0-rolled-back\n"
+        );
+
+        // Case 2: differently-based bundle (`base_manifest_blake3 != hash(alice_base)`)
+        fs::write(bob.join("src/app.txt"), "v0-edit-after-rollback\n").unwrap();
+        let mismatched_bundle = g.0.join("bob-mismatched.tar.zst");
+        sync_bundle::pack_incremental_sync_bundle(&bob, &mismatched_bundle, Some(&bob_stale_base))
+            .unwrap();
+        let rep2 =
+            sync_bundle::apply_sync_bundle_with_options(&alice, &mismatched_bundle, &opts).unwrap();
+        assert!(rep2.conflict_files.contains(&"src/app.txt".to_string()));
+        assert_eq!(
+            fs::read_to_string(alice.join("src/app.txt")).unwrap(),
+            "v1-latest\n"
+        );
+    }
+
+    #[test]
+    fn f02_n03_local_delete_preserved_on_unchanged_and_conflicts_on_remote_modify_with_selective_baseline()
+    {
+        let g = TempGuard::new("f02-n03");
+        let alice = g.0.join("alice");
+        let bob = g.0.join("bob");
+        for dir in [&alice, &bob] {
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("src/keep_del.txt"), "base-keep-del\n").unwrap();
+            fs::write(dir.join("src/mod_del.txt"), "base-mod-del\n").unwrap();
+            fs::write(dir.join("src/same.txt"), "base-same\n").unwrap();
+        }
+        let (base, _) = sync_bundle::build_sync_manifest(&alice).unwrap();
+
+        // Bob locally deletes both keep_del.txt and mod_del.txt
+        fs::remove_file(bob.join("src/keep_del.txt")).unwrap();
+        fs::remove_file(bob.join("src/mod_del.txt")).unwrap();
+
+        // Alice modifies ONLY mod_del.txt and packs a full-content bundle with base lineage
+        fs::write(alice.join("src/mod_del.txt"), "alice-modified\n").unwrap();
+        let bundle = g.0.join("alice-full.tar.zst");
+        let (_, inc_manifest) = sync_bundle::pack_sync_bundle_with_options(
+            &alice,
+            &bundle,
+            &sync_bundle::SyncPackOptions {
+                include_all_files: true,
+                tombstone_base: Some(&base),
+                tombstones: &[],
+                bounds: sync_bundle::SyncBoundsConfig::default(),
+            },
+        )
+        .unwrap();
+
+        let opts = sync_bundle::SyncApplyOptions {
+            local_base_manifest: Some(base.clone()),
+            conflict_node_id: Some("alice".into()),
+            ..Default::default()
+        };
+        let diff = chunked::diff_sync_bundle_against_workspace_with_options(&bob, &bundle, &opts)
+            .unwrap();
+        assert_eq!(diff.conflict_count, 1);
+        assert!(diff.entries.iter().any(|e| e.path == "src/mod_del.txt" && e.conflict));
+        assert!(!diff.entries.iter().any(|e| e.path == "src/keep_del.txt"));
+
+        let rep = sync_bundle::apply_sync_bundle_with_options(&bob, &bundle, &opts).unwrap();
+        // keep_del.txt stays deleted (NOT resurrected!)
+        assert!(!bob.join("src/keep_del.txt").exists());
+        // mod_del.txt stays deleted, conflict copy holds Alice's edit!
+        assert!(!bob.join("src/mod_del.txt").exists());
+        assert_eq!(
+            fs::read_to_string(bob.join("src/mod_del.txt.sync-conflict-alice")).unwrap(),
+            "alice-modified\n"
+        );
+        assert!(rep.conflict_files.contains(&"src/mod_del.txt".to_string()));
+        assert!(rep.verified_identical_files.contains(&"src/same.txt".to_string()));
+
+        // N-03: Selective baseline updates verified_identical_files without overwriting/re-inserting conflicted or deleted paths!
+        let mut stale_base = base.clone();
+        stale_base.files.get_mut("src/same.txt").unwrap().blake3 = "stale_hash".to_string();
+        let next = sync_bundle::advance_sync_baseline_selective(Some(&stale_base), &inc_manifest, &rep);
+        assert_eq!(
+            next.files.get("src/same.txt").map(|e| e.blake3.as_str()),
+            inc_manifest.files.get("src/same.txt").map(|e| e.blake3.as_str()),
+            "verified_identical_files must refresh stale baseline entry"
+        );
+        // keep_del.txt keeps its prior base entry (never dropped or modified), so Bob's next push propagates deletion!
+        assert_eq!(
+            next.files.get("src/keep_del.txt").map(|e| e.blake3.as_str()),
+            base.files.get("src/keep_del.txt").map(|e| e.blake3.as_str())
+        );
+    }
+
+    #[test]
+    fn f03_full_fallback_bundle_with_bounded_tombstones_propagates_deletes_to_lagging_peer() {
+        let g = TempGuard::new("f03-tombstones");
+        let alice = g.0.join("alice");
+        let bob = g.0.join("bob");
+        for dir in [&alice, &bob] {
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("src/live.txt"), "v1\n").unwrap();
+            fs::write(dir.join("src/obsolete.txt"), "delete-me\n").unwrap();
+        }
+        let (v1_base, _) = sync_bundle::build_sync_manifest(&alice).unwrap();
+
+        // Alice deletes obsolete.txt in v2 and updates live.txt in v3 (so Bob at v1 is lagging!)
+        fs::remove_file(alice.join("src/obsolete.txt")).unwrap();
+        let (v2_base, _) = sync_bundle::build_sync_manifest(&alice).unwrap();
+        let present_v2: std::collections::BTreeSet<String> =
+            v2_base.files.keys().cloned().collect();
+        let tomb_log_path = g.0.join("tombstones.json");
+        let tombs = sync_bundle::update_tombstone_log(
+            &[],
+            &v1_base,
+            &["src/obsolete.txt".to_string()],
+            &present_v2,
+        );
+        sync_bundle::save_tombstone_log(&tomb_log_path, &tombs).unwrap();
+        let loaded_tombs = sync_bundle::load_tombstone_log(&tomb_log_path);
+        assert_eq!(loaded_tombs.len(), 1);
+
+        // Alice makes another edit so v2_base != v1_base, then packs full fallback bundle with tombstones
+        fs::write(alice.join("src/live.txt"), "v3\n").unwrap();
+        let full_bundle = g.0.join("full-with-tombs.tar.zst");
+        let (pack_rep, _) = sync_bundle::pack_sync_bundle_with_options(
+            &alice,
+            &full_bundle,
+            &sync_bundle::SyncPackOptions {
+                include_all_files: true,
+                tombstone_base: Some(&v2_base),
+                tombstones: &loaded_tombs,
+                bounds: sync_bundle::SyncBoundsConfig::default(),
+            },
+        )
+        .unwrap();
+        assert_eq!(pack_rep.deleted_count, 1);
+
+        // Lagging Bob applies with v1_base -> tombstone digest matches obsolete.txt, so it IS cleanly deleted!
+        let apply_rep = sync_bundle::apply_sync_bundle_with_options(
+            &bob,
+            &full_bundle,
+            &sync_bundle::SyncApplyOptions {
+                local_base_manifest: Some(v1_base),
+                conflict_node_id: Some("alice".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!bob.join("src/obsolete.txt").exists());
+        assert!(apply_rep.deleted_files.contains(&"src/obsolete.txt".to_string()));
+        // live.txt has lineage mismatch (v1 vs v2), so Bob keeps v1 + gets conflict copy safely!
+        assert!(apply_rep.conflict_files.contains(&"src/live.txt".to_string()));
+
+        // Verify tombstone log caps cleanly at MAX_SYNC_TOMBSTONES (500)
+        let mut huge = Vec::new();
+        for i in 0..600 {
+            huge.push(sync_bundle::TombstoneEntry {
+                path: format!("f{i}.txt"),
+                deleted_from_blake3: "abc".into(),
+                deleted_at: "2026-01-01T00:00:00Z".into(),
+            });
+        }
+        sync_bundle::save_tombstone_log(&tomb_log_path, &huge).unwrap();
+        assert_eq!(
+            sync_bundle::load_tombstone_log(&tomb_log_path).len(),
+            sync_bundle::MAX_SYNC_TOMBSTONES
+        );
+    }
+
+    #[test]
+    fn g01_h03_syncignore_moves_files_to_untracked_never_deleting_peer_files() {
+        let g = TempGuard::new("g01-h03");
+        let alice = g.0.join("alice");
+        let bob = g.0.join("bob");
+        for dir in [&alice, &bob] {
+            fs::create_dir_all(dir.join("data")).unwrap();
+            fs::write(dir.join("data/local.cache"), "precious-local-cache\n").unwrap();
+            fs::write(dir.join("src.txt"), "v1\n").unwrap();
+        }
+        let (base, _) = sync_bundle::build_sync_manifest(&alice).unwrap();
+
+        // Alice adds `*.cache` to `.syncignore` (file STILL exists on disk!)
+        fs::write(alice.join(".syncignore"), "*.cache\n").unwrap();
+        let bundle = g.0.join("ignore-update.tar.zst");
+        let (pack, inc_manifest) =
+            sync_bundle::pack_incremental_sync_bundle_with_manifest(&alice, &bundle, Some(&base))
+                .unwrap();
+        assert_eq!(
+            pack.deleted_count, 0,
+            "newly .syncignore-d file must go to untracked.json, NEVER deleted.json"
+        );
+
+        let rep = sync_bundle::apply_sync_bundle_with_options(
+            &bob,
+            &bundle,
+            &sync_bundle::SyncApplyOptions {
+                local_base_manifest: Some(base.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep.deleted_files.is_empty());
+        assert!(rep.untracked_files.contains(&"data/local.cache".to_string()));
+        assert_eq!(
+            fs::read_to_string(bob.join("data/local.cache")).unwrap(),
+            "precious-local-cache\n",
+            "Bob's local file must NOT be deleted when newly ignored"
+        );
+
+        // Baseline drops untracked file so Alice and Bob converge to identical manifest BLAKE3!
+        let bob_next = sync_bundle::advance_sync_baseline_selective(Some(&base), &inc_manifest, &rep);
+        assert!(!bob_next.files.contains_key("data/local.cache"));
+        assert_eq!(
+            sync_bundle::compute_manifest_blake3(&bob_next),
+            sync_bundle::compute_manifest_blake3(&inc_manifest)
+        );
+
+        // Receiver's own local `.syncignore` also protects ignored files from overwrite!
+        fs::write(bob.join(".syncignore"), "*.cache\nsecret_local.txt\n").unwrap();
+        fs::write(bob.join("secret_local.txt"), "bob-private-local\n").unwrap();
+        fs::write(alice.join("secret_local.txt"), "alice-overwrite-attempt\n").unwrap();
+        let b2 = g.0.join("b2.tar.zst");
+        sync_bundle::pack_incremental_sync_bundle(&alice, &b2, Some(&inc_manifest)).unwrap();
+        let rep2 = sync_bundle::apply_sync_bundle_with_options(
+            &bob,
+            &b2,
+            &sync_bundle::SyncApplyOptions {
+                local_base_manifest: Some(bob_next),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(rep2.untracked_files.contains(&"secret_local.txt".to_string()));
+        assert_eq!(
+            fs::read_to_string(bob.join("secret_local.txt")).unwrap(),
+            "bob-private-local\n"
+        );
+    }
+
+    #[test]
+    fn h01_case_only_rename_unchanged_and_modified_succeeds_and_dual_case_bundle_rejected() {
+        let g = TempGuard::new("h01-case");
+        let alice = g.0.join("alice");
+        let bob = g.0.join("bob");
+        for dir in [&alice, &bob] {
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("src/App.ts"), "export const x = 1;\n").unwrap();
+            fs::write(dir.join("src/Util.ts"), "export const u = 1;\n").unwrap();
+        }
+        let (base, _) = sync_bundle::build_sync_manifest(&alice).unwrap();
+
+        // Alice does a case-only rename with UNCHANGED content (`src/App.ts -> src/app.ts`)
+        // AND a case-only rename with MODIFIED content (`src/Util.ts -> src/util.ts`)!
+        fs::rename(alice.join("src/App.ts"), alice.join("src/app.ts.tmp")).unwrap();
+        fs::rename(alice.join("src/app.ts.tmp"), alice.join("src/app.ts")).unwrap();
+        fs::rename(alice.join("src/Util.ts"), alice.join("src/util.ts.tmp")).unwrap();
+        fs::rename(alice.join("src/util.ts.tmp"), alice.join("src/util.ts")).unwrap();
+        fs::write(alice.join("src/util.ts"), "export const u = 2;\n").unwrap();
+
+        let bundle = g.0.join("case-rename.tar.zst");
+        let (_, m_after) =
+            sync_bundle::pack_incremental_sync_bundle_with_manifest(&alice, &bundle, Some(&base))
+                .unwrap();
+
+        let opts = sync_bundle::SyncApplyOptions {
+            local_base_manifest: Some(base.clone()),
+            ..Default::default()
+        };
+        let rep = sync_bundle::apply_sync_bundle_with_options(&bob, &bundle, &opts).unwrap();
+        assert!(rep.conflict_files.is_empty(), "conflicts={:?}", rep.conflict_files);
+        assert!(rep.applied_files.contains(&"src/app.ts".to_string()));
+        assert!(rep.applied_files.contains(&"src/util.ts".to_string()));
+        assert!(rep.deleted_files.contains(&"src/App.ts".to_string()));
+        assert!(rep.deleted_files.contains(&"src/Util.ts".to_string()));
+
+        // Verify exact on-disk casing and contents survived cleanly even on APFS!
+        let names: Vec<String> = fs::read_dir(bob.join("src"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(names.contains(&"app.ts".to_string()), "names={names:?}");
+        assert!(names.contains(&"util.ts".to_string()), "names={names:?}");
+        assert!(!names.contains(&"App.ts".to_string()));
+        assert_eq!(
+            fs::read_to_string(bob.join("src/app.ts")).unwrap(),
+            "export const x = 1;\n"
+        );
+        assert_eq!(
+            fs::read_to_string(bob.join("src/util.ts")).unwrap(),
+            "export const u = 2;\n"
+        );
+
+        let bob_next = sync_bundle::advance_sync_baseline_selective(Some(&base), &m_after, &rep);
+        assert_eq!(
+            sync_bundle::compute_manifest_blake3(&bob_next),
+            sync_bundle::compute_manifest_blake3(&m_after)
+        );
+
+        // Dual-case collision inside a single bundle MUST be rejected during precheck!
+        let dual_bundle = g.0.join("dual-case.tar.zst");
+        let p_a = b"A\n";
+        let p_b = b"a\n";
+        let dual_manifest = serde_json::json!({
+            "schema_version": "1.0",
+            "files": {
+                "src/Dup.ts": { "path": "src/Dup.ts", "blake3": blake3::hash(p_a).to_hex().to_string(), "bytes": p_a.len() },
+                "src/dup.ts": { "path": "src/dup.ts", "blake3": blake3::hash(p_b).to_hex().to_string(), "bytes": p_b.len() }
+            }
+        })
+        .to_string();
+        {
+            let f = fs::File::create(&dual_bundle).unwrap();
+            let enc = zstd::stream::Encoder::new(f, 3).unwrap();
+            let mut b = tar::Builder::new(enc);
+            for (name, data) in [
+                ("sync-manifest.json", dual_manifest.as_bytes()),
+                ("deleted.json", b"[]".as_slice()),
+                ("files/src/Dup.ts", p_a.as_slice()),
+                ("files/src/dup.ts", p_b.as_slice()),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(&mut h, name, data).unwrap();
+            }
+            b.into_inner().unwrap().finish().unwrap();
+        }
+        let err_dual = sync_bundle::apply_sync_bundle_safe(&bob, &dual_bundle).unwrap_err();
+        assert!(
+            err_dual.to_string().contains("SYNC_CASE_COLLISION"),
+            "expected SYNC_CASE_COLLISION, got {err_dual:?}"
+        );
+    }
+
+    #[test]
+    fn h02_and_g02_file_dir_transitions_succeed_and_non_empty_local_dir_emits_conflict_copy() {
+        let g = TempGuard::new("h02-g02");
+        let alice = g.0.join("alice");
+        let bob = g.0.join("bob");
+        for dir in [&alice, &bob] {
+            fs::create_dir_all(dir.join("assets")).unwrap();
+            fs::write(dir.join("config"), "flat-config\n").unwrap();
+            fs::write(dir.join("assets/a.txt"), "asset-a\n").unwrap();
+        }
+        let (base, _) = sync_bundle::build_sync_manifest(&alice).unwrap();
+
+        // Alice flips `config` (file -> dir `config/app.json`) AND `assets/` (dir -> file `assets`)!
+        fs::remove_file(alice.join("config")).unwrap();
+        fs::create_dir_all(alice.join("config")).unwrap();
+        fs::write(alice.join("config/app.json"), "{\"ok\":true}\n").unwrap();
+
+        fs::remove_dir_all(alice.join("assets")).unwrap();
+        fs::write(alice.join("assets"), "now-a-regular-file\n").unwrap();
+
+        let bundle = g.0.join("type-flip.tar.zst");
+        sync_bundle::pack_incremental_sync_bundle(&alice, &bundle, Some(&base)).unwrap();
+
+        let opts = sync_bundle::SyncApplyOptions {
+            local_base_manifest: Some(base.clone()),
+            conflict_node_id: Some("alice".into()),
+            ..Default::default()
+        };
+        let rep = sync_bundle::apply_sync_bundle_with_options(&bob, &bundle, &opts).unwrap();
+        assert!(rep.conflict_files.is_empty(), "conflicts={:?}", rep.conflict_files);
+        assert_eq!(
+            fs::read_to_string(bob.join("config/app.json")).unwrap(),
+            "{\"ok\":true}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(bob.join("assets")).unwrap(),
+            "now-a-regular-file\n"
+        );
+
+        // G02: Local non-empty directory vs incoming file -> conflict copy in BOTH diff & apply (zero EISDIR!)
+        let carol = g.0.join("carol");
+        fs::create_dir_all(carol.join("assets")).unwrap();
+        fs::write(carol.join("config"), "flat-config\n").unwrap();
+        fs::write(carol.join("assets/a.txt"), "asset-a\n").unwrap();
+        fs::write(carol.join("assets/local_extra.txt"), "do-not-wipe\n").unwrap();
+
+        let diff = chunked::diff_sync_bundle_against_workspace_with_options(&carol, &bundle, &opts)
+            .unwrap();
+        assert!(
+            diff.entries.iter().any(|e| e.path == "assets" && e.conflict),
+            "diff must flag local-dir vs incoming-file conflict: {diff:?}"
+        );
+
+        let rep_c = sync_bundle::apply_sync_bundle_with_options(&carol, &bundle, &opts).unwrap();
+        assert!(rep_c.conflict_files.contains(&"assets".to_string()));
+        assert_eq!(
+            fs::read_to_string(carol.join("assets/local_extra.txt")).unwrap(),
+            "do-not-wipe\n"
+        );
+        assert_eq!(
+            fs::read_to_string(carol.join("assets.sync-conflict-alice")).unwrap(),
+            "now-a-regular-file\n"
+        );
+    }
+
+    #[test]
+    fn g05_rejects_duplicate_tar_entries_overlap_and_tampered_manifest_in_diff_and_apply() {
+        let g = TempGuard::new("g05-integrity");
+        let dst = g.0.join("dst");
+        fs::create_dir_all(&dst).unwrap();
+
+        let make_raw_bundle = |path: &PathBuf, entries: &[(&str, &[u8])]| {
+            let f = fs::File::create(path).unwrap();
+            let enc = zstd::stream::Encoder::new(f, 3).unwrap();
+            let mut b = tar::Builder::new(enc);
+            for (name, data) in entries {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(&mut h, *name, *data).unwrap();
+            }
+            b.into_inner().unwrap().finish().unwrap();
+        };
+
+        let payload = b"hello\n";
+        let good_b3 = blake3::hash(payload).to_hex().to_string();
+
+        // 1. Duplicate tar member path
+        let dup_bundle = g.0.join("dup.tar.zst");
+        let manifest_ok = serde_json::json!({
+            "schema_version": "1.0",
+            "files": { "a.txt": { "path": "a.txt", "blake3": good_b3, "bytes": payload.len() } }
+        })
+        .to_string();
+        make_raw_bundle(
+            &dup_bundle,
+            &[
+                ("sync-manifest.json", manifest_ok.as_bytes()),
+                ("deleted.json", b"[]"),
+                ("files/a.txt", payload),
+                ("files/a.txt", payload),
+            ],
+        );
+        assert!(chunked::diff_sync_bundle_against_workspace(&dst, &dup_bundle).is_err());
+        assert!(sync_bundle::apply_sync_bundle_safe(&dst, &dup_bundle).is_err());
+
+        // 2. Overlap between files/ and deleted.json
+        let overlap_bundle = g.0.join("overlap.tar.zst");
+        make_raw_bundle(
+            &overlap_bundle,
+            &[
+                ("sync-manifest.json", manifest_ok.as_bytes()),
+                ("deleted.json", br#"["a.txt"]"#),
+                ("files/a.txt", payload),
+            ],
+        );
+        assert!(chunked::diff_sync_bundle_against_workspace(&dst, &overlap_bundle).is_err());
+        assert!(sync_bundle::apply_sync_bundle_safe(&dst, &overlap_bundle).is_err());
+
+        // 3. Tampered payload digest mismatch vs sync-manifest.json
+        let tamper_bundle = g.0.join("tamper.tar.zst");
+        make_raw_bundle(
+            &tamper_bundle,
+            &[
+                ("sync-manifest.json", manifest_ok.as_bytes()),
+                ("deleted.json", b"[]"),
+                ("files/a.txt", b"EVIL!\n"),
+            ],
+        );
+        assert!(chunked::diff_sync_bundle_against_workspace(&dst, &tamper_bundle).is_err());
+        assert!(sync_bundle::apply_sync_bundle_safe(&dst, &tamper_bundle).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn j03_prunes_ignored_directories_so_unreadable_subdir_never_aborts_sync() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let g = TempGuard::new("j03-prune");
+        let ws = g.0.join("ws");
+        let locked_sub = ws.join("node_modules/locked_pkg/deep");
+        fs::create_dir_all(&locked_sub).unwrap();
+        fs::write(ws.join("src.txt"), "clean\n").unwrap();
+        fs::write(locked_sub.join("secret.bin"), "cannot-read").unwrap();
+
+        // Remove read+execute permissions from ignored subdir
+        fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let bundle = g.0.join("j03.tar.zst");
+        let res = sync_bundle::pack_incremental_sync_bundle(&ws, &bundle, None);
+
+        // Restore permissions BEFORE asserting so TempGuard cleans up cleanly even on failure
+        let _ = fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o755));
+
+        let rep = res.expect("pruned ignored directory with unreadable subdir must not abort pack");
+        assert_eq!(rep.files_packed, 1);
+        assert!(rep.ignored_count >= 1);
+    }
+
+    #[tokio::test]
+    async fn g04_f05_chunked_download_enforces_max_relay_chunks_and_surfaces_402_quota_exhausted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let ticket = transport::RelayTicket {
+            version: transport::RELAY_TICKET_VERSION_V2,
+            ticket_id: "tkt_1".into(),
+            reservation_id: "rsv_1".into(),
+            relay_id: "relay-1".into(),
+            user_id: "u1".into(),
+            shared_project_id: "shr_1".into(),
+            node_id: "nd_1".into(),
+            max_bps: 1_000_000,
+            reserved_bytes: 1024,
+            remaining_bytes: 1024,
+            issued_used_bytes: 0,
+            expires_at: chrono::Utc::now().timestamp() + 300,
+            signature_b64: "sig".into(),
+        };
+
+        // 1. OOM guard: total_chunks > MAX_RELAY_CHUNKS rejected immediately BEFORE any network call!
+        let err_oom = chunked::download_chunked_via_relay(
+            "http://127.0.0.1:1",
+            &ticket,
+            "xfer_oom",
+            chunked::MAX_RELAY_CHUNKS + 1,
+            "0000",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err_oom, P2pError::SyncBundle(m) if m.contains("SYNC_BUNDLE_TOO_LARGE")),
+            "got {err_oom:?}"
+        );
+
+        // 2. HTTP 402 Payment Required maps cleanly to P2pError::QuotaExhausted
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let resp = b"HTTP/1.1 402 Payment Required\r\nContent-Length: 15\r\nConnection: close\r\n\r\nquota exhausted";
+            let _ = stream.write_all(resp).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let err_402 = chunked::download_chunked_via_relay(
+            &format!("http://{addr}"),
+            &ticket,
+            "xfer_402",
+            1,
+            "0000",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_402, P2pError::QuotaExhausted(_)),
+            "expected QuotaExhausted on HTTP 402, got {err_402:?}"
+        );
+        srv.await.unwrap();
     }
 }

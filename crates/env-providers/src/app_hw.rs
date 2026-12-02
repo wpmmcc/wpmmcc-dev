@@ -295,13 +295,13 @@ mod tests {
     #[test]
     fn orchestrator_resolves_app_and_hardware_providers_including_aliases() {
         let orch = EnvOrchestrator::default();
-        assert_eq!(orch.resolve("flutter").id(), "flutter");
-        assert_eq!(orch.resolve("fvm").id(), "flutter");
-        assert_eq!(orch.resolve("gradle-android").id(), "gradle-android");
-        assert_eq!(orch.resolve("android").id(), "gradle-android");
-        assert_eq!(orch.resolve("platformio").id(), "platformio");
-        assert_eq!(orch.resolve("pio").id(), "platformio");
-        assert_eq!(orch.resolve("arduino-cli").id(), "arduino-cli");
+        assert_eq!(orch.try_resolve("flutter").unwrap().id(), "flutter");
+        assert_eq!(orch.try_resolve("fvm").unwrap().id(), "flutter");
+        assert_eq!(orch.try_resolve("gradle-android").unwrap().id(), "gradle-android");
+        assert_eq!(orch.try_resolve("android").unwrap().id(), "gradle-android");
+        assert_eq!(orch.try_resolve("platformio").unwrap().id(), "platformio");
+        assert_eq!(orch.try_resolve("pio").unwrap().id(), "platformio");
+        assert_eq!(orch.try_resolve("arduino-cli").unwrap().id(), "arduino-cli");
     }
 
     #[test]

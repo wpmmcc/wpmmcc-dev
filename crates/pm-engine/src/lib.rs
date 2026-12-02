@@ -6,6 +6,8 @@
 //! - Cross-process advisory locks and echo-suppressed file watcher
 
 pub mod checkpoint;
+pub mod checkpoint_cas;
+pub mod fs_atomic;
 pub mod index;
 pub mod issue_sync;
 pub mod lock;
@@ -16,13 +18,12 @@ pub mod watcher;
 pub mod worktree;
 
 use std::fs;
-use std::io::Write;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum PmError {
@@ -44,6 +45,16 @@ pub enum PmError {
     NotFound(String),
     #[error("项目写锁繁忙，请稍后重试: {0}")]
     LockBusy(String),
+    #[error("本地存储读写或格式校验失败: {0}")]
+    Storage(String),
+    #[error("外部平台同步失败: {0}")]
+    ExternalSync(String),
+    #[error("外部命令执行失败: {0}")]
+    CommandFailed(String),
+    #[error("系统钥匙串不可用: {0}")]
+    KeyringUnavailable(String),
+    #[error("工作区处于待恢复状态: {0}")]
+    RecoveryRequired(String),
 }
 
 /// Compute lowercase hex SHA-256 digest of a byte slice.
@@ -476,10 +487,33 @@ pub fn create_dir_in_sandbox(root: &Path, rel: &str) -> Result<PathBuf, PmError>
 
 /// Atomically write raw bytes strictly inside `root` at `rel`, creating missing parent directories
 /// component-by-component with symlink checks and verifying parent + target before atomic rename.
+/// Preserves the existing target file's POSIX mode when overwriting.
 pub fn atomic_write_bytes_in_sandbox(
     root: &Path,
     rel: &str,
     bytes: &[u8],
+) -> Result<PathBuf, PmError> {
+    atomic_write_bytes_in_sandbox_with_mode(root, rel, bytes, None)
+}
+
+/// Atomically write raw bytes strictly inside `root` at `rel` with optional explicit POSIX mode (`& 0o777`).
+/// When `mode` is `None`, inherits the existing file's POSIX mode if present.
+pub fn atomic_write_bytes_in_sandbox_with_mode(
+    root: &Path,
+    rel: &str,
+    bytes: &[u8],
+    mode: Option<u32>,
+) -> Result<PathBuf, PmError> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    atomic_write_reader_in_sandbox_with_mode(root, rel, &mut cursor, mode)
+}
+
+/// Atomically stream bytes from `reader` strictly inside `root` at `rel` with optional POSIX mode (`& 0o777`).
+pub fn atomic_write_reader_in_sandbox_with_mode<R: Read>(
+    root: &Path,
+    rel: &str,
+    reader: &mut R,
+    mode: Option<u32>,
 ) -> Result<PathBuf, PmError> {
     let canonical_root = fs::canonicalize(root)?;
     let target = resolve_sandbox_path_no_symlink(&canonical_root, rel)?;
@@ -521,31 +555,13 @@ pub fn atomic_write_bytes_in_sandbox(
         )));
     }
 
-    let tmp_name = format!(
-        ".{}.{}.tmp",
-        verified_target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("wpmmcc"),
-        Uuid::new_v4()
-    );
-    let tmp_path = canonical_parent.join(tmp_name);
-    {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-
-    if let Ok(meta) = fs::symlink_metadata(&verified_target)
-        && meta.file_type().is_symlink()
-    {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(PmError::SecurityBlocked(format!(
-            "重命名前检测到目标变为符号链接: {rel}"
-        )));
-    }
-
-    fs::rename(&tmp_path, &verified_target)?;
+    let opts = fs_atomic::AtomicWriteOptions {
+        mode: mode.map(|m| m & 0o777),
+        inherit_existing_mode: true,
+        symlink_policy: fs_atomic::SymlinkPolicy::RejectSymlink,
+        sync_all: true,
+    };
+    fs_atomic::atomic_write_from_reader(&verified_target, reader, &opts)?;
     Ok(target)
 }
 
@@ -586,27 +602,9 @@ pub fn remove_file_in_sandbox(root: &Path, rel: &str) -> Result<bool, PmError> {
     Ok(true)
 }
 
-/// Atomically write raw bytes to `path` via sibling temp file + sync + rename.
+/// Atomically write raw bytes to `path` via sibling temp file + sync + rename with RAII cleanup.
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), PmError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_name = format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("wpmmcc"),
-        Uuid::new_v4()
-    );
-    let tmp_path = parent.join(tmp_name);
-    {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    fs_atomic::atomic_write_bytes_with_options(path, bytes, &fs_atomic::AtomicWriteOptions::default())
 }
 
 /// Atomically serialize JSON with pretty formatting.
@@ -621,6 +619,7 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use tempfile_helper::TempDirGuard;
+    use uuid::Uuid;
     use wpmmcc_env_providers::redact_secrets;
     use wpmmcc_protocol::{
         BoardCard, BoardColumn, ChangeDeltaCard, IssueRecord, IssueStatus, ProjectMode,

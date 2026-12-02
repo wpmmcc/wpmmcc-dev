@@ -176,27 +176,12 @@ impl LocalIndex {
             .lock()
             .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
         let mut stmt = conn.prepare(
-            "SELECT project_id, slug, name, profile, mode, root_path, spec_frozen, updated_at
+            "SELECT project_id, slug, name, profile, mode, root_path, spec_frozen, updated_at,
+                    origin, exec_trusted_by_human
              FROM projects
              ORDER BY updated_at DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            let root_path: String = row.get(5)?;
-            let profile_raw: String = row.get(3)?;
-            let mode_raw: String = row.get(4)?;
-            let frozen_int: i32 = row.get(6)?;
-            Ok(IndexedProject {
-                project_id: row.get(0)?,
-                slug: row.get(1)?,
-                name: row.get(2)?,
-                profile: parse_profile(&profile_raw),
-                mode: parse_mode(&mode_raw),
-                exists_on_disk: Path::new(&root_path).join("wpmmcc.json").is_file(),
-                root_path,
-                spec_frozen: frozen_int != 0,
-                updated_at: row.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map([], map_project_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -204,7 +189,66 @@ impl LocalIndex {
         Ok(out)
     }
 
-    /// Rebuild a project's index and FTS5 documents completely from filesystem truth.
+    /// Look up a single indexed project by `project_id` (including `origin` and `exec_trusted_by_human`, `B3`).
+    pub fn get_project(&self, project_id: &str) -> Result<Option<IndexedProject>, PmError> {
+        let conn = self
+            .index_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let item = conn
+            .query_row(
+                "SELECT project_id, slug, name, profile, mode, root_path, spec_frozen, updated_at,
+                        origin, exec_trusted_by_human
+                 FROM projects
+                 WHERE project_id = ?1",
+                params![project_id],
+                map_project_row,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    /// Persist local-only provenance `origin` and human execution trust flag for a project (`B3`).
+    pub fn set_project_origin_and_trust(
+        &self,
+        project_id: &str,
+        origin: &str,
+        trusted: bool,
+    ) -> Result<(), PmError> {
+        let conn = self
+            .index_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        conn.execute(
+            "UPDATE projects
+             SET origin = ?1, exec_trusted_by_human = ?2
+             WHERE project_id = ?3",
+            params![origin, i32::from(trusted), project_id],
+        )?;
+        Ok(())
+    }
+
+    /// Update the local-only human execution trust flag for a project (`B3`).
+    pub fn set_project_exec_trusted(
+        &self,
+        project_id: &str,
+        trusted: bool,
+    ) -> Result<(), PmError> {
+        let conn = self
+            .index_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        conn.execute(
+            "UPDATE projects
+             SET exec_trusted_by_human = ?1
+             WHERE project_id = ?2",
+            params![i32::from(trusted), project_id],
+        )?;
+        Ok(())
+    }
+
+    /// Rebuild a project's index and FTS5 documents completely from filesystem truth while preserving
+    /// local-only `origin` and `exec_trusted_by_human` (`B3`).
     /// Never touches `control.sqlite` (`port_leases`, `l3_ui_tickets`, `command_audit_logs`, etc.).
     pub fn reindex_project_from_fs(&self, root: &Path) -> Result<IndexedProject, PmError> {
         let proj_path = root.join("wpmmcc.json");
@@ -217,7 +261,7 @@ impl LocalIndex {
         let now = Utc::now().to_rfc3339();
         let mode_str = mode_to_str(project.mode);
 
-        {
+        let (origin, exec_trusted_by_human) = {
             let mut conn = self
                 .index_conn
                 .lock()
@@ -267,8 +311,14 @@ impl LocalIndex {
                     params![project.project_id, item.kind, item.item_id, item.title, item.body],
                 )?;
             }
+            let (origin, trusted_int): (String, i32) = tx.query_row(
+                "SELECT origin, exec_trusted_by_human FROM projects WHERE project_id = ?1",
+                params![project.project_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             tx.commit()?;
-        }
+            (origin, trusted_int != 0)
+        };
 
         Ok(IndexedProject {
             project_id: project.project_id,
@@ -280,6 +330,8 @@ impl LocalIndex {
             spec_frozen: project.spec_frozen,
             exists_on_disk: true,
             updated_at: now,
+            origin,
+            exec_trusted_by_human,
         })
     }
 
@@ -827,7 +879,7 @@ impl LocalIndex {
     // A-01 / A-03 Control-Plane Operations, Executions, and Environment Instances
     // -------------------------------------------------------------------------
 
-    /// Insert a new runtime operation record into `control.sqlite`.
+    /// Insert a new runtime operation record into `control.sqlite` (atomically storing `project_scope` & `request_fingerprint`).
     pub fn insert_operation(&self, op: &OperationRecord) -> Result<(), PmError> {
         let conn = self
             .control_conn
@@ -843,8 +895,9 @@ impl LocalIndex {
             "INSERT INTO operations (
                 operation_id, idempotency_key, owner_instance_id, caller_kind, caller_id,
                 command_id, project_id, env_project_id, resource_scope, state,
-                result_json, error_json, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                result_json, error_json, created_at_ms, updated_at_ms,
+                project_scope, request_fingerprint
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 op.operation_id,
                 op.idempotency_key,
@@ -859,7 +912,9 @@ impl LocalIndex {
                 result_str,
                 error_str,
                 op.created_at_ms,
-                op.updated_at_ms
+                op.updated_at_ms,
+                op.project_scope,
+                op.request_fingerprint
             ],
         )?;
         Ok(())
@@ -875,7 +930,8 @@ impl LocalIndex {
             .query_row(
                 "SELECT operation_id, idempotency_key, owner_instance_id, caller_kind, caller_id,
                         command_id, project_id, env_project_id, resource_scope, state,
-                        result_json, error_json, created_at_ms, updated_at_ms
+                        result_json, error_json, created_at_ms, updated_at_ms,
+                        project_scope, request_fingerprint
                  FROM operations
                  WHERE operation_id = ?1",
                 params![operation_id],
@@ -898,7 +954,8 @@ impl LocalIndex {
             .query_row(
                 "SELECT operation_id, idempotency_key, owner_instance_id, caller_kind, caller_id,
                         command_id, project_id, env_project_id, resource_scope, state,
-                        result_json, error_json, created_at_ms, updated_at_ms
+                        result_json, error_json, created_at_ms, updated_at_ms,
+                        project_scope, request_fingerprint
                  FROM operations
                  WHERE idempotency_key = ?1",
                 params![key],
@@ -906,6 +963,19 @@ impl LocalIndex {
             )
             .optional()?;
         Ok(item)
+    }
+
+    /// Release `idempotency_key` for an operation that failed with a guaranteed zero-side-effect error (`G03`).
+    pub fn release_idempotency_key(&self, operation_id: &str) -> Result<(), PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        conn.execute(
+            "UPDATE operations SET idempotency_key = NULL WHERE operation_id = ?1",
+            params![operation_id],
+        )?;
+        Ok(())
     }
 
     /// Update an operation's lifecycle state, optional result JSON, and optional error payload.
@@ -957,7 +1027,8 @@ impl LocalIndex {
             let mut stmt = conn.prepare(
                 "SELECT operation_id, idempotency_key, owner_instance_id, caller_kind, caller_id,
                         command_id, project_id, env_project_id, resource_scope, state,
-                        result_json, error_json, created_at_ms, updated_at_ms
+                        result_json, error_json, created_at_ms, updated_at_ms,
+                        project_scope, request_fingerprint
                  FROM operations
                  WHERE project_id = ?1
                  ORDER BY created_at_ms DESC
@@ -971,7 +1042,8 @@ impl LocalIndex {
             let mut stmt = conn.prepare(
                 "SELECT operation_id, idempotency_key, owner_instance_id, caller_kind, caller_id,
                         command_id, project_id, env_project_id, resource_scope, state,
-                        result_json, error_json, created_at_ms, updated_at_ms
+                        result_json, error_json, created_at_ms, updated_at_ms,
+                        project_scope, request_fingerprint
                  FROM operations
                  ORDER BY created_at_ms DESC
                  LIMIT ?1",
@@ -993,7 +1065,8 @@ impl LocalIndex {
         let mut stmt = conn.prepare(
             "SELECT operation_id, idempotency_key, owner_instance_id, caller_kind, caller_id,
                     command_id, project_id, env_project_id, resource_scope, state,
-                    result_json, error_json, created_at_ms, updated_at_ms
+                    result_json, error_json, created_at_ms, updated_at_ms,
+                    project_scope, request_fingerprint
              FROM operations
              WHERE state IN ('queued', 'running')
              ORDER BY created_at_ms ASC",
@@ -1243,7 +1316,8 @@ impl LocalIndex {
         Ok(changed)
     }
 
-    /// Record or update an observed external-agent run in `control.sqlite` (`agent_runs`).
+    /// Record or update an observed external-agent run in `control.sqlite` (`agent_runs`),
+    /// strictly isolating `(session_id, card_id, issue_id)` runs so cards and issues never hijack each other (`K19`).
     #[allow(clippy::too_many_arguments)]
     pub fn record_agent_run_activity(
         &self,
@@ -1260,12 +1334,27 @@ impl LocalIndex {
             .lock()
             .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing_run_id: Option<String> = if let Some(cid) = card_id {
+        let existing_run_id: Option<String> = if let Some(iid) = issue_id {
+            // K19: Issue activity ONLY matches an active run for this exact `issue_id`
+            // or an untargeted run (`card_id IS NULL AND issue_id IS NULL`), NEVER hijacking
+            // another `issue_id` or a `card_id` run!
             tx.query_row(
                 "SELECT run_id FROM agent_runs
                  WHERE project_id = ?1 AND session_id = ?2 AND status = 'active'
-                   AND (card_id = ?3 OR card_id IS NULL)
-                 ORDER BY updated_at_ms DESC LIMIT 1",
+                   AND (issue_id = ?3 OR (card_id IS NULL AND issue_id IS NULL))
+                 ORDER BY CASE WHEN issue_id = ?3 THEN 0 ELSE 1 END, updated_at_ms DESC LIMIT 1",
+                params![project_id, session_id, iid],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else if let Some(cid) = card_id {
+            // K19: Card activity ONLY matches an active run for this exact `card_id` (with `issue_id IS NULL`)
+            // or an untargeted run (`card_id IS NULL AND issue_id IS NULL`), NEVER hijacking an `issue_id` run!
+            tx.query_row(
+                "SELECT run_id FROM agent_runs
+                 WHERE project_id = ?1 AND session_id = ?2 AND status = 'active'
+                   AND ((card_id = ?3 AND issue_id IS NULL) OR (card_id IS NULL AND issue_id IS NULL))
+                 ORDER BY CASE WHEN card_id = ?3 THEN 0 ELSE 1 END, updated_at_ms DESC LIMIT 1",
                 params![project_id, session_id, cid],
                 |r| r.get(0),
             )
@@ -1327,6 +1416,7 @@ impl LocalIndex {
 
     /// Transition active `agent_runs` for `(project_id, session_id)` (optionally scoped by card/issue)
     /// to a terminal status (`Completed`, `Abandoned`, `Unknown`).
+    /// When `issue_id` is `Some(iid)`, ONLY completes runs matching `issue_id = iid` even inside a card worktree (`K19`).
     pub fn complete_agent_runs_for_session(
         &self,
         project_id: &str,
@@ -1341,19 +1431,22 @@ impl LocalIndex {
             .control_conn
             .lock()
             .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
-        let changed = if let Some(cid) = card_id {
-            conn.execute(
-                "UPDATE agent_runs
-                 SET status = ?4, ended_at_ms = COALESCE(ended_at_ms, ?5), updated_at_ms = ?5
-                 WHERE project_id = ?1 AND session_id = ?2 AND status = 'active' AND card_id = ?3",
-                params![project_id, session_id, cid, status_s, now_ms],
-            )?
-        } else if let Some(iid) = issue_id {
+        let changed = if let Some(iid) = issue_id {
+            // K19: Check `issue_id` FIRST so resolving an issue inside a card worktree
+            // does NOT terminate the card's active run!
             conn.execute(
                 "UPDATE agent_runs
                  SET status = ?4, ended_at_ms = COALESCE(ended_at_ms, ?5), updated_at_ms = ?5
                  WHERE project_id = ?1 AND session_id = ?2 AND status = 'active' AND issue_id = ?3",
                 params![project_id, session_id, iid, status_s, now_ms],
+            )?
+        } else if let Some(cid) = card_id {
+            conn.execute(
+                "UPDATE agent_runs
+                 SET status = ?4, ended_at_ms = COALESCE(ended_at_ms, ?5), updated_at_ms = ?5
+                 WHERE project_id = ?1 AND session_id = ?2 AND status = 'active'
+                   AND card_id = ?3 AND issue_id IS NULL",
+                params![project_id, session_id, cid, status_s, now_ms],
             )?
         } else {
             conn.execute(
@@ -2039,6 +2132,78 @@ fn finalize_index_v4(index_conn: &mut Connection) -> Result<(), PmError> {
     Ok(())
 }
 
+fn column_exists(conn: &Connection, table_name: &str, col_name: &str) -> Result<bool, PmError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table_name})"))?;
+    let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for col in cols {
+        if col? == col_name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migrate_control_v5(control_conn: &mut Connection) -> Result<(), PmError> {
+    let ver: i32 = control_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver >= 5 {
+        return Ok(());
+    }
+    let has_scope = column_exists(control_conn, "operations", "project_scope")?;
+    let has_fp = column_exists(control_conn, "operations", "request_fingerprint")?;
+
+    let tx = control_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !has_scope {
+        tx.execute("ALTER TABLE operations ADD COLUMN project_scope TEXT", [])?;
+    }
+    if !has_fp {
+        tx.execute(
+            "ALTER TABLE operations ADD COLUMN request_fingerprint TEXT",
+            [],
+        )?;
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, name, checksum, applied_at_ms)
+         VALUES (5, 'n04_operations_idempotency_v5', 'v5', ?1)",
+        params![now_ms],
+    )?;
+    tx.execute_batch("PRAGMA user_version = 5;")?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_index_v5(index_conn: &mut Connection) -> Result<(), PmError> {
+    let ver: i32 = index_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver >= 5 {
+        return Ok(());
+    }
+    let has_origin = column_exists(index_conn, "projects", "origin")?;
+    let has_trusted = column_exists(index_conn, "projects", "exec_trusted_by_human")?;
+
+    let tx = index_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !has_origin {
+        tx.execute(
+            "ALTER TABLE projects ADD COLUMN origin TEXT NOT NULL DEFAULT 'created'",
+            [],
+        )?;
+    }
+    if !has_trusted {
+        tx.execute(
+            "ALTER TABLE projects ADD COLUMN exec_trusted_by_human INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, name, checksum, applied_at_ms)
+         VALUES (5, 'b3_project_origin_trust_v5', 'v5', ?1)",
+        params![now_ms],
+    )?;
+    tx.execute_batch("PRAGMA user_version = 5;")?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn init_split_schemas(
     index_conn: &mut Connection,
     control_conn: &mut Connection,
@@ -2049,8 +2214,32 @@ fn init_split_schemas(
     let index_ver = ensure_index_v3(index_conn)?;
     migrate_control_v4(index_conn, control_conn, index_path, index_ver)?;
     ensure_agent_runs_schema_idempotent(control_conn)?;
+    migrate_control_v5(control_conn)?;
     finalize_index_v4(index_conn)?;
+    migrate_index_v5(index_conn)?;
     Ok(())
+}
+
+fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedProject> {
+    let root_path: String = row.get(5)?;
+    let profile_raw: String = row.get(3)?;
+    let mode_raw: String = row.get(4)?;
+    let frozen_int: i32 = row.get(6)?;
+    let origin: String = row.get(8)?;
+    let trusted_int: i32 = row.get(9)?;
+    Ok(IndexedProject {
+        project_id: row.get(0)?,
+        slug: row.get(1)?,
+        name: row.get(2)?,
+        profile: parse_profile(&profile_raw),
+        mode: parse_mode(&mode_raw),
+        exists_on_disk: Path::new(&root_path).join("wpmmcc.json").is_file(),
+        root_path,
+        spec_frozen: frozen_int != 0,
+        updated_at: row.get(7)?,
+        origin,
+        exec_trusted_by_human: trusted_int != 0,
+    })
 }
 
 fn agent_run_status_str(status: AgentRunStatus) -> &'static str {
@@ -2115,6 +2304,8 @@ fn map_operation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRecor
         error,
         created_at_ms: row.get(12)?,
         updated_at_ms: row.get(13)?,
+        project_scope: row.get(14)?,
+        request_fingerprint: row.get(15)?,
     })
 }
 
@@ -2418,10 +2609,10 @@ mod tests {
             assert_eq!(v0, 0);
         }
 
-        // Opening via LocalIndex::open must cleanly run forward migrations 0 -> 1 -> 2 -> 3 -> 4 preserving all rows
+        // Opening via LocalIndex::open must cleanly run forward migrations 0 -> 1 -> 2 -> 3 -> 4 -> 5 preserving all rows
         let idx = LocalIndex::open(&db_path).unwrap();
-        assert_eq!(idx.schema_version().unwrap(), 4);
-        assert_eq!(idx.control_schema_version().unwrap(), 4);
+        assert_eq!(idx.schema_version().unwrap(), 5);
+        assert_eq!(idx.control_schema_version().unwrap(), 5);
 
         let projects = idx.list_projects().unwrap();
         assert_eq!(projects.len(), 1);
@@ -2475,10 +2666,10 @@ mod tests {
         assert!(all[0].ok);
         assert_eq!(all[0].duration_ms, 125);
 
-        // Re-opening is idempotent at schema_version == 4
+        // Re-opening is idempotent at schema_version == 5
         let reopened = LocalIndex::open(&db_path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 4);
-        assert_eq!(reopened.control_schema_version().unwrap(), 4);
+        assert_eq!(reopened.schema_version().unwrap(), 5);
+        assert_eq!(reopened.control_schema_version().unwrap(), 5);
         assert_eq!(reopened.list_audit_logs(None, 10).unwrap().len(), 2);
     }
 
@@ -2551,8 +2742,8 @@ mod tests {
         }
 
         let idx = LocalIndex::open(&db_path).unwrap();
-        assert_eq!(idx.schema_version().unwrap(), 4);
-        assert_eq!(idx.control_schema_version().unwrap(), 4);
+        assert_eq!(idx.schema_version().unwrap(), 5);
+        assert_eq!(idx.control_schema_version().unwrap(), 5);
         let logs = idx.list_audit_logs(Some("proj_v2"), 10).unwrap();
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].duration_ms, 0);
@@ -2606,8 +2797,8 @@ mod tests {
         }
 
         let idx = LocalIndex::open(&index_path).unwrap();
-        assert_eq!(idx.index_schema_version().unwrap(), 4);
-        assert_eq!(idx.control_schema_version().unwrap(), 4);
+        assert_eq!(idx.index_schema_version().unwrap(), 5);
+        assert_eq!(idx.control_schema_version().unwrap(), 5);
         assert!(control_path.is_file());
         assert!(bak_path.is_file());
         assert!(!g.0.join("index.sqlite.pre-v4.bak.tmp").exists());
@@ -2717,10 +2908,10 @@ mod tests {
             assert!(table_exists(&raw_idx, "l3_ui_tickets").unwrap());
         }
 
-        // Re-open MUST resume cleanly: finalize index.sqlite -> v4 without overwriting control.sqlite!
+        // Re-open MUST resume cleanly: finalize index.sqlite -> v5 without overwriting control.sqlite!
         let resumed = LocalIndex::open(&index_path).unwrap();
-        assert_eq!(resumed.index_schema_version().unwrap(), 4);
-        assert_eq!(resumed.control_schema_version().unwrap(), 4);
+        assert_eq!(resumed.index_schema_version().unwrap(), 5);
+        assert_eq!(resumed.control_schema_version().unwrap(), 5);
 
         {
             let raw_idx = Connection::open(&index_path).unwrap();
@@ -2808,8 +2999,8 @@ mod tests {
     #[test]
     fn a03_operations_executions_env_instances_crud_and_orphan_reconciliation() {
         let idx = LocalIndex::open_in_memory().unwrap();
-        assert_eq!(idx.index_schema_version().unwrap(), 4);
-        assert_eq!(idx.control_schema_version().unwrap(), 4);
+        assert_eq!(idx.index_schema_version().unwrap(), 5);
+        assert_eq!(idx.control_schema_version().unwrap(), 5);
 
         let op_old_run = OperationRecord {
             operation_id: "op_1".into(),
@@ -2826,6 +3017,8 @@ mod tests {
             error: None,
             created_at_ms: 1000,
             updated_at_ms: 1000,
+            project_scope: None,
+            request_fingerprint: None,
         };
         let op_old_queued = OperationRecord {
             operation_id: "op_2".into(),
@@ -2842,6 +3035,8 @@ mod tests {
             error: None,
             created_at_ms: 1100,
             updated_at_ms: 1100,
+            project_scope: None,
+            request_fingerprint: None,
         };
         let op_new_run = OperationRecord {
             operation_id: "op_3".into(),
@@ -2858,6 +3053,8 @@ mod tests {
             error: None,
             created_at_ms: 1200,
             updated_at_ms: 1200,
+            project_scope: None,
+            request_fingerprint: None,
         };
 
         idx.insert_operation(&op_old_run).unwrap();
@@ -2981,14 +3178,14 @@ mod tests {
                 "claude-100-aaaa",
                 "claude",
                 Some("TASK-1"),
-                Some("ISS-1"),
+                None,
                 None,
                 11_000,
             )
             .unwrap();
         assert_eq!(r1_again.run_id, r1.run_id);
         assert_eq!(r1_again.command_count, 2);
-        assert_eq!(r1_again.issue_id.as_deref(), Some("ISS-1"));
+        assert_eq!(r1_again.issue_id, None);
         assert_eq!(r1_again.worktree_path.as_deref(), Some("/tmp/wt/TASK-1"));
 
         // Different concurrent session/card stays distinct
@@ -3029,5 +3226,238 @@ mod tests {
             .unwrap();
         assert_eq!(unknown_runs.len(), 1);
         assert_eq!(unknown_runs[0].run_id, r2.run_id);
+    }
+
+    #[test]
+    fn k19_agent_runs_isolates_all_three_card_issue_and_worktree_collision_directions() {
+        let idx = LocalIndex::open_in_memory().unwrap();
+
+        // Direction 1: Card -> Issue inside the SAME session (even inside TASK-1 worktree!) MUST NOT hijack Card run!
+        let r_card = idx
+            .record_agent_run_activity(
+                "proj_k19",
+                "sess-1",
+                "claude",
+                Some("TASK-1"),
+                None,
+                Some("/tmp/wt/TASK-1"),
+                1_000,
+            )
+            .unwrap();
+        let r_iss1 = idx
+            .record_agent_run_activity(
+                "proj_k19",
+                "sess-1",
+                "claude",
+                Some("TASK-1"),
+                Some("ISS-1"),
+                Some("/tmp/wt/TASK-1"),
+                2_000,
+            )
+            .unwrap();
+        assert_ne!(
+            r_iss1.run_id, r_card.run_id,
+            "Issue activity in card worktree must NOT hijack card's active run"
+        );
+        assert_eq!(r_iss1.issue_id.as_deref(), Some("ISS-1"));
+
+        // Direction 2: Issue1 -> Issue2 in the same session MUST NOT hijack ISS-1's run!
+        let r_iss2 = idx
+            .record_agent_run_activity(
+                "proj_k19",
+                "sess-1",
+                "claude",
+                None,
+                Some("ISS-2"),
+                None,
+                3_000,
+            )
+            .unwrap();
+        assert_ne!(r_iss2.run_id, r_iss1.run_id);
+        assert_ne!(r_iss2.run_id, r_card.run_id);
+
+        // Direction 3: Issue -> Card in a fresh session MUST NOT hijack ISS-9's run!
+        let r_iss9 = idx
+            .record_agent_run_activity(
+                "proj_k19",
+                "sess-2",
+                "codex",
+                None,
+                Some("ISS-9"),
+                None,
+                4_000,
+            )
+            .unwrap();
+        let r_card9 = idx
+            .record_agent_run_activity(
+                "proj_k19",
+                "sess-2",
+                "codex",
+                Some("TASK-9"),
+                None,
+                None,
+                5_000,
+            )
+            .unwrap();
+        assert_ne!(
+            r_card9.run_id, r_iss9.run_id,
+            "Card activity must NOT hijack an active issue run whose card_id is NULL"
+        );
+
+        // Direction 4: Resolving ISS-1 inside TASK-1 worktree MUST close ONLY ISS-1, keeping TASK-1 active!
+        let closed = idx
+            .complete_agent_runs_for_session(
+                "proj_k19",
+                "sess-1",
+                Some("TASK-1"),
+                Some("ISS-1"),
+                AgentRunStatus::Completed,
+                6_000,
+            )
+            .unwrap();
+        assert_eq!(closed, 1);
+
+        let active_runs = idx
+            .list_agent_runs(Some("proj_k19"), Some(AgentRunStatus::Active), 20)
+            .unwrap();
+        assert!(
+            active_runs.iter().any(|r| r.run_id == r_card.run_id),
+            "TASK-1 card run must remain active after resolving ISS-1"
+        );
+        assert!(
+            !active_runs.iter().any(|r| r.run_id == r_iss1.run_id),
+            "ISS-1 run must be completed"
+        );
+        assert!(
+            active_runs.iter().any(|r| r.run_id == r_iss2.run_id),
+            "ISS-2 run must remain active"
+        );
+    }
+
+    #[test]
+    fn n04_g03_control_v4_to_v5_migrates_idempotency_columns_and_releases_key() {
+        let g = Guard::new("ctrl-v4-v5");
+        let index_path = g.0.join("index.sqlite");
+        let control_path = g.0.join("control.sqlite");
+
+        // Seed an authentic v4 control.sqlite WITHOUT project_scope / request_fingerprint columns
+        {
+            let idx_conn = Connection::open(&index_path).unwrap();
+            let mut ctrl_conn = Connection::open(&control_path).unwrap();
+            configure_pragmas(&idx_conn).unwrap();
+            configure_pragmas(&ctrl_conn).unwrap();
+            let v = ensure_index_v3(&idx_conn).unwrap();
+            migrate_control_v4(&idx_conn, &mut ctrl_conn, Some(&index_path), v).unwrap();
+            finalize_index_v4(&mut Connection::open(&index_path).unwrap()).unwrap();
+            assert!(!column_exists(&ctrl_conn, "operations", "project_scope").unwrap());
+            assert!(!column_exists(&ctrl_conn, "operations", "request_fingerprint").unwrap());
+        }
+
+        // Opening via LocalIndex migrates control.sqlite 4 -> 5 cleanly
+        let idx = LocalIndex::open(&index_path).unwrap();
+        assert_eq!(idx.control_schema_version().unwrap(), 5);
+        assert_eq!(idx.index_schema_version().unwrap(), 5);
+
+        let op = OperationRecord {
+            operation_id: "op_v5_1".into(),
+            idempotency_key: Some("idem_v5_key".into()),
+            owner_instance_id: "owner_a".into(),
+            caller_kind: "human_ui".into(),
+            caller_id: "desktop".into(),
+            command_id: "board.upsert".into(),
+            project_id: Some("proj_v5".into()),
+            env_project_id: Some("proj_v5".into()),
+            resource_scope: "board:TASK-1".into(),
+            state: OperationState::Failed,
+            result_json: None,
+            error: None,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+            project_scope: Some("/tmp/proj_v5".into()),
+            request_fingerprint: Some("sha256:abcdef012345".into()),
+        };
+        idx.insert_operation(&op).unwrap();
+
+        let fetched = idx
+            .get_operation_by_idempotency_key("idem_v5_key")
+            .unwrap()
+            .expect("must find by idempotency_key");
+        assert_eq!(fetched.project_scope.as_deref(), Some("/tmp/proj_v5"));
+        assert_eq!(
+            fetched.request_fingerprint.as_deref(),
+            Some("sha256:abcdef012345")
+        );
+
+        // Release idempotency_key on zero-side-effect failure -> key can be safely reused!
+        idx.release_idempotency_key("op_v5_1").unwrap();
+        assert!(
+            idx.get_operation_by_idempotency_key("idem_v5_key")
+                .unwrap()
+                .is_none()
+        );
+        let retry_op = OperationRecord {
+            operation_id: "op_v5_2".into(),
+            state: OperationState::Succeeded,
+            ..op
+        };
+        idx.insert_operation(&retry_op).unwrap();
+        assert_eq!(
+            idx.get_operation_by_idempotency_key("idem_v5_key")
+                .unwrap()
+                .unwrap()
+                .operation_id,
+            "op_v5_2"
+        );
+    }
+
+    #[test]
+    fn b3_index_v4_to_v5_persists_and_preserves_origin_and_trust_across_reindex() {
+        let g = Guard::new("idx-v4-v5-b3");
+        let index_path = g.0.join("index.sqlite");
+        let proj_dir = g.0.join("ext_proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        let proj = WpmmccProject {
+            schema_version: "1.0".into(),
+            project_id: "proj_b3_1".into(),
+            slug: "ext-proj".into(),
+            name: "Untrusted Imported App".into(),
+            profile: ProjectProfile::Web,
+            mode: ProjectMode::DevLocal,
+            governance_level: "soft_advisory".into(),
+            created_at: Utc::now().to_rfc3339(),
+            spec_frozen: false,
+        };
+        fs::write(
+            proj_dir.join("wpmmcc.json"),
+            serde_json::to_string_pretty(&proj).unwrap(),
+        )
+        .unwrap();
+
+        let idx = LocalIndex::open(&index_path).unwrap();
+        assert_eq!(idx.index_schema_version().unwrap(), 5);
+
+        let initial = idx.reindex_project_from_fs(&proj_dir).unwrap();
+        assert_eq!(initial.origin, "created");
+        assert!(initial.exec_trusted_by_human);
+
+        // Mark project as third-party template import & untrusted (`B3`)
+        idx.set_project_origin_and_trust(&proj.project_id, "template_import", false)
+            .unwrap();
+        let got = idx.get_project(&proj.project_id).unwrap().unwrap();
+        assert_eq!(got.origin, "template_import");
+        assert!(!got.exec_trusted_by_human);
+
+        // Reindexing from filesystem MUST preserve local-only origin and untrusted status!
+        let reindexed = idx.reindex_project_from_fs(&proj_dir).unwrap();
+        assert_eq!(reindexed.origin, "template_import");
+        assert!(!reindexed.exec_trusted_by_human);
+
+        // Human explicitly approves trust
+        idx.set_project_exec_trusted(&proj.project_id, true).unwrap();
+        let trusted = idx.get_project(&proj.project_id).unwrap().unwrap();
+        assert_eq!(trusted.origin, "template_import");
+        assert!(trusted.exec_trusted_by_human);
+        assert_eq!(idx.list_projects().unwrap()[0].origin, "template_import");
     }
 }

@@ -11,6 +11,9 @@ use specta::Type;
 /// Protocol version emitted by every `CommandEnvelope` and owner handshake.
 pub const PROTOCOL_VERSION: &str = "2.0";
 
+/// MCP tool-surface contract version advertised to external AI Agents (DOC-05).
+pub const MCP_CONTRACT_VERSION: &str = "2.1";
+
 /// Minimum protocol version accepted by the runtime execution owner.
 pub const MIN_SUPPORTED_PROTOCOL_VERSION: &str = "1.0";
 
@@ -25,6 +28,8 @@ pub struct ProtocolHandshake {
     pub pid: u32,
     pub profile: String,
     pub active_operations: u32,
+    #[serde(default)]
+    pub safe_mode: bool,
 }
 
 fn parse_major_minor_version(raw: &str) -> Option<(u32, u32)> {
@@ -133,6 +138,9 @@ pub enum ErrorCode {
     UnsupportedProtocolVersion,
     CorruptTrustStore,
     ValidationFailed,
+    UntrustedProject,
+    RecoveryRequired,
+    KeyringUnavailable,
 }
 
 /// Non-blocking soft governance warning emitted by `CommandBus` (DOC-01 / DOC-05).
@@ -304,6 +312,10 @@ pub struct OperationRecord {
     pub created_at_ms: i64,
     #[specta(type = f64)]
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub project_scope: Option<String>,
+    #[serde(default)]
+    pub request_fingerprint: Option<String>,
 }
 
 /// Persistent child process / compose execution record linked to an operation (`A-01`).
@@ -498,6 +510,16 @@ pub struct RunTargetDef {
     pub service_id: Option<String>,
     #[serde(default, alias = "cwd")]
     pub workdir: Option<String>,
+}
+
+/// Top-level declarative `run.json` manifest contract (`A11` schema export).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RunManifest {
+    pub schema_version: String,
+    #[serde(default)]
+    pub targets: Vec<RunTargetDef>,
+    #[serde(default)]
+    pub extensions: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -886,6 +908,23 @@ pub struct VcsCheckpointRecord {
     pub archive_bytes: u32,
     #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default = "default_checkpoint_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub paths_to_delete_on_restore: Vec<String>,
+    #[serde(default = "default_checkpoint_engine")]
+    pub storage_engine: String,
+    #[serde(default)]
+    #[specta(type = f64)]
+    pub archive_bytes_u64: u64,
+}
+
+fn default_checkpoint_scope() -> String {
+    "full".to_string()
+}
+
+fn default_checkpoint_engine() -> String {
+    "tar_zst".to_string()
 }
 
 /// Locally indexed project entry stored in SQLite (`LocalIndex`).
@@ -900,6 +939,14 @@ pub struct IndexedProject {
     pub spec_frozen: bool,
     pub exists_on_disk: bool,
     pub updated_at: String,
+    #[serde(default = "default_project_origin")]
+    pub origin: String,
+    #[serde(default = "default_true_bool")]
+    pub exec_trusted_by_human: bool,
+}
+
+fn default_project_origin() -> String {
+    "created".to_string()
 }
 
 /// Full-text search hit across indexed workspace assets (FTS5).
@@ -929,6 +976,8 @@ pub struct SecretKeyStatus {
     pub configured: bool,
     pub revision: u32,
     pub updated_at: String,
+    #[serde(default)]
+    pub storage_backend: String,
 }
 
 /// OpenSpec-style change delta proposal (`changes/CHG-xxx/delta.json`).
@@ -1124,6 +1173,25 @@ pub struct TemplateUpgradeReport {
     pub renamed_files: Vec<TemplateRenameRule>,
 }
 
+/// Type alias for `IssueRecord` used by workspace schema export (`A11`).
+pub type IssueCard = IssueRecord;
+
+/// Export `schemars` JSON Schemas for core workspace files (`wpmmcc.json`, `run.json`,
+/// `board/*.json`, `issues/*.json`, `specs/*.json`) (`A11`).
+pub fn export_workspace_json_schemas() -> serde_json::Value {
+    serde_json::json!({
+        "schema_bundle_version": "1.0",
+        "protocol_version": PROTOCOL_VERSION,
+        "schemas": {
+            "wpmmcc.json": schemars::schema_for!(WpmmccProject),
+            "run.json": schemars::schema_for!(RunManifest),
+            "board": schemars::schema_for!(BoardCard),
+            "issues": schemars::schema_for!(IssueCard),
+            "specs": schemars::schema_for!(SpecDocument),
+        }
+    })
+}
+
 /// Optional commercial cloud account & relay quota snapshot (`free` stays offline & login-free).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct CloudSessionInfo {
@@ -1144,6 +1212,8 @@ pub struct CloudSessionInfo {
     pub relay_remaining_bytes: String,
     pub relay_max_mbps: u32,
     pub node_id: String,
+    #[serde(default)]
+    pub device_id: Option<String>,
 }
 
 /// Cloud template marketplace catalog entry returned by `GET /v1/templates`.
@@ -1243,6 +1313,10 @@ pub struct SyncApplyReport {
     pub conflict_files: Vec<String>,
     #[serde(default)]
     pub conflict_copies: Vec<SyncConflictCopy>,
+    #[serde(default)]
+    pub verified_identical_files: Vec<String>,
+    #[serde(default)]
+    pub untracked_files: Vec<String>,
 }
 
 /// Single entry inside a read-only dry-run P2P diff preview (`p2p.sync.diff`).
@@ -1351,6 +1425,12 @@ pub struct StorageMigrationReport {
     pub migrated_files: u32,
     pub migrated_kb: u32,
     pub config_path: String,
+    #[serde(default)]
+    pub cleanup_hint: Option<String>,
+    #[serde(default)]
+    pub restart_recommended: bool,
+    #[serde(default)]
+    pub skipped_symlinks: u32,
 }
 
 /// Windows WSL2 host readiness & guided enablement report (L3 when executing).
@@ -1467,6 +1547,80 @@ pub struct IssueSyncReport {
     pub pushed_count: u32,
     pub skipped_count: u32,
     pub synced_at: String,
+    #[serde(default)]
+    pub conflict_count: u32,
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+}
+
+/// Pre-export file size entry surfaced before offline release archive packaging (`A11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ReleaseExportFileEntry {
+    pub path: String,
+    #[specta(type = f64)]
+    pub bytes: u64,
+}
+
+/// Pre-export content size manifest summary (`A11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ReleaseExportManifest {
+    pub total_files: u32,
+    #[specta(type = f64)]
+    pub total_bytes: u64,
+    pub largest_files: Vec<ReleaseExportFileEntry>,
+}
+
+/// Declarative preview of an external AI Agent adapter write/removal (`A11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct AdapterChangePreview {
+    pub agent_id: String,
+    pub scope: String,
+    pub target_path: String,
+    pub action: String,
+    pub diff_preview: String,
+}
+
+/// Compact preview-proxy runtime telemetry summary exposed to MCP Agents (`B1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct PreviewTelemetrySummary {
+    pub proxy_active: bool,
+    pub proxy_url: Option<String>,
+    pub upstream_url: Option<String>,
+    pub error_count: u32,
+    pub recent_events: Vec<PreviewTelemetryEvent>,
+}
+
+/// Cloud shared project invitation inbox entry (`K29`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CloudInvitationItem {
+    pub invitation_id: String,
+    pub shared_project_id: String,
+    pub project_name: String,
+    pub inviter_user_id: String,
+    pub inviter_email: String,
+    pub role: String,
+    pub status: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+/// Active managed local service summary surfaced in Desktop header (`B6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RunningServiceSummary {
+    pub project_id: String,
+    pub project_name: String,
+    pub service_id: String,
+    pub pid: Option<u32>,
+    pub port: Option<u32>,
+    pub preview_proxy_url: Option<String>,
+}
+
+/// Pre-restore conflict entry surfaced before checkpoint restore overwrites diverged files (`A7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CheckpointRestoreConflict {
+    pub path: String,
+    pub reason: String,
 }
 
 /// Parallel per-card isolated Git worktree metadata (`.wpmmcc-dev/worktrees/<card_id>`).
@@ -1502,6 +1656,8 @@ pub struct ProjectBriefData {
     pub constitution_markdown: Option<String>,
     #[serde(default)]
     pub charter_markdown: Option<String>,
+    #[serde(default)]
+    pub preview_telemetry: Option<PreviewTelemetrySummary>,
 }
 
 /// Strongly-typed command union routed through `CommandBus::dispatch`.
@@ -1724,6 +1880,8 @@ pub enum CommandRequest {
     P2pSyncPack {
         output_path: String,
         base_manifest_path: Option<String>,
+        #[serde(default)]
+        use_baseline: Option<bool>,
     },
     P2pSyncApply {
         bundle_path: String,
@@ -1866,6 +2024,50 @@ pub enum CommandRequest {
         #[serde(default)]
         status: Option<AgentRunStatus>,
     },
+    ManageOperation {
+        action: String,
+        operation_id: String,
+        #[serde(default)]
+        wait_ms: Option<u32>,
+    },
+    CloudAuthExchangeCode {
+        api_base_url: String,
+        code: String,
+        #[serde(default)]
+        code_verifier: Option<String>,
+        #[serde(default)]
+        device_name: Option<String>,
+        #[serde(default)]
+        allow_custom_api_url: bool,
+    },
+    CloudInvitationList,
+    CloudInvitationRespond {
+        invitation_id: String,
+        accept: bool,
+    },
+    CloudSharedProjectInvite {
+        shared_project_id: String,
+        email: String,
+        #[serde(default)]
+        role: Option<String>,
+    },
+    ProjectSetExecTrusted {
+        project_id: String,
+        trusted: bool,
+    },
+    CheckpointRestorePreview {
+        checkpoint_id: String,
+    },
+    RunningServicesList,
+    RunningServicesStopAll,
+    AdapterPreview {
+        agent_id: String,
+        scope: String,
+        #[serde(default)]
+        uninstall: bool,
+    },
+    ReleaseExportManifest,
+    SchemasExport,
 }
 
 /// Idempotency classification for runtime operation deduplication (`A-01` / `A-02`).
@@ -2034,6 +2236,18 @@ const DESC_ISSUE_CLAIM: CommandDescriptor = desc("issue.claim", PermissionLevel:
 const DESC_BOARD_RELEASE_LEASE: CommandDescriptor = desc("board.release_lease", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.board_release_lease.v2", "wpmmcc.res.board_card.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_AGENT_RUN_LIST: CommandDescriptor = desc("agent.run.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.agent_run_list.v2", "wpmmcc.res.agent_run_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_TEMPLATE_TRUST_RESET: CommandDescriptor = desc("template.trust.reset", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_trust_reset.v2", "wpmmcc.res.template_trust_reset.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_MANAGE_OPERATION: CommandDescriptor = desc("operation.manage", PermissionLevel::L2ControlledEnv, Some("manage_operation"), "wpmmcc.cmd.operation_manage.v2", "wpmmcc.res.operation_record.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
+const DESC_CLOUD_AUTH_EXCHANGE_CODE: CommandDescriptor = desc("cloud.auth.exchange", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_auth_exchange.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_CLOUD_INVITATION_LIST: CommandDescriptor = desc("cloud.invitation.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_invitation_list.v2", "wpmmcc.res.cloud_invitation_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CLOUD_INVITATION_RESPOND: CommandDescriptor = desc("cloud.invitation.respond", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_invitation_respond.v2", "wpmmcc.res.cloud_invitation_respond.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CLOUD_SHARED_PROJECT_INVITE: CommandDescriptor = desc("cloud.shared_project.invite", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_shared_project_invite.v2", "wpmmcc.res.cloud_shared_project_invite.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_PROJECT_SET_EXEC_TRUSTED: CommandDescriptor = desc("project.trust.set", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.project_trust_set.v2", "wpmmcc.res.indexed_project.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CHECKPOINT_RESTORE_PREVIEW: CommandDescriptor = desc("vcs.checkpoint.restore_preview", PermissionLevel::L0Read, None, "wpmmcc.cmd.vcs_checkpoint_restore_preview.v2", "wpmmcc.res.checkpoint_restore_preview.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_RUNNING_SERVICES_LIST: CommandDescriptor = desc("env.services.running", PermissionLevel::L0Read, None, "wpmmcc.cmd.env_services_running.v2", "wpmmcc.res.running_services.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_RUNNING_SERVICES_STOP_ALL: CommandDescriptor = desc("env.services.stop_all", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.env_services_stop_all.v2", "wpmmcc.res.running_services_stop_all.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_ADAPTER_PREVIEW: CommandDescriptor = desc("agent.adapter.preview", PermissionLevel::L0Read, None, "wpmmcc.cmd.agent_adapter_preview.v2", "wpmmcc.res.adapter_change_preview.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_RELEASE_EXPORT_MANIFEST: CommandDescriptor = desc("release.export.manifest", PermissionLevel::L0Read, None, "wpmmcc.cmd.release_export_manifest.v2", "wpmmcc.res.release_export_manifest.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_SCHEMAS_EXPORT: CommandDescriptor = desc("schemas.export", PermissionLevel::L0Read, None, "wpmmcc.cmd.schemas_export.v2", "wpmmcc.res.schemas_export.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -2116,6 +2330,18 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_ISSUE_CLAIM,
     DESC_BOARD_RELEASE_LEASE,
     DESC_AGENT_RUN_LIST,
+    DESC_MANAGE_OPERATION,
+    DESC_CLOUD_AUTH_EXCHANGE_CODE,
+    DESC_CLOUD_INVITATION_LIST,
+    DESC_CLOUD_INVITATION_RESPOND,
+    DESC_CLOUD_SHARED_PROJECT_INVITE,
+    DESC_PROJECT_SET_EXEC_TRUSTED,
+    DESC_CHECKPOINT_RESTORE_PREVIEW,
+    DESC_RUNNING_SERVICES_LIST,
+    DESC_RUNNING_SERVICES_STOP_ALL,
+    DESC_ADAPTER_PREVIEW,
+    DESC_RELEASE_EXPORT_MANIFEST,
+    DESC_SCHEMAS_EXPORT,
 ];
 
 impl CommandRequest {
@@ -2201,6 +2427,18 @@ impl CommandRequest {
             Self::IssueClaim { .. } => &DESC_ISSUE_CLAIM,
             Self::BoardReleaseLease { .. } => &DESC_BOARD_RELEASE_LEASE,
             Self::AgentRunList { .. } => &DESC_AGENT_RUN_LIST,
+            Self::ManageOperation { .. } => &DESC_MANAGE_OPERATION,
+            Self::CloudAuthExchangeCode { .. } => &DESC_CLOUD_AUTH_EXCHANGE_CODE,
+            Self::CloudInvitationList => &DESC_CLOUD_INVITATION_LIST,
+            Self::CloudInvitationRespond { .. } => &DESC_CLOUD_INVITATION_RESPOND,
+            Self::CloudSharedProjectInvite { .. } => &DESC_CLOUD_SHARED_PROJECT_INVITE,
+            Self::ProjectSetExecTrusted { .. } => &DESC_PROJECT_SET_EXEC_TRUSTED,
+            Self::CheckpointRestorePreview { .. } => &DESC_CHECKPOINT_RESTORE_PREVIEW,
+            Self::RunningServicesList => &DESC_RUNNING_SERVICES_LIST,
+            Self::RunningServicesStopAll => &DESC_RUNNING_SERVICES_STOP_ALL,
+            Self::AdapterPreview { .. } => &DESC_ADAPTER_PREVIEW,
+            Self::ReleaseExportManifest => &DESC_RELEASE_EXPORT_MANIFEST,
+            Self::SchemasExport => &DESC_SCHEMAS_EXPORT,
         }
     }
 
@@ -2240,7 +2478,13 @@ impl CommandRequest {
             | Self::WorktreeList
             | Self::AuditLogList { .. }
             | Self::AgentRunList { .. }
-            | Self::DeployHistoryList => PermissionLevel::L0Read,
+            | Self::DeployHistoryList
+            | Self::CloudInvitationList
+            | Self::CheckpointRestorePreview { .. }
+            | Self::RunningServicesList
+            | Self::AdapterPreview { .. }
+            | Self::ReleaseExportManifest
+            | Self::SchemasExport => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
@@ -2265,7 +2509,9 @@ impl CommandRequest {
             | Self::ReleasePrepare { .. }
             | Self::TemplatePack { .. }
             | Self::P2pAssistPropose { .. }
-            | Self::P2pNetPush { .. } => PermissionLevel::L2ControlledEnv,
+            | Self::P2pNetPush { .. }
+            | Self::ManageOperation { .. }
+            | Self::RunningServicesStopAll => PermissionLevel::L2ControlledEnv,
             Self::AgentInstall { .. }
             | Self::AgentUninstall { .. }
             | Self::SpecFreeze
@@ -2283,6 +2529,10 @@ impl CommandRequest {
             | Self::TemplateTrustReset { .. }
             | Self::CloudLogin { .. }
             | Self::CloudLogout
+            | Self::CloudAuthExchangeCode { .. }
+            | Self::CloudInvitationRespond { .. }
+            | Self::CloudSharedProjectInvite { .. }
+            | Self::ProjectSetExecTrusted { .. }
             | Self::CloudTemplateInstall { .. }
             | Self::P2pSyncApply { .. }
             | Self::P2pAssistApprove { .. }
@@ -2301,41 +2551,7 @@ impl CommandRequest {
     /// Whether this command is permitted to be invoked via `wpmmcc-dev-mcp`.
     pub fn is_mcp_exposed(&self) -> bool {
         !matches!(self.permission_level(), PermissionLevel::L3HumanOnly)
-            && !matches!(
-                self,
-                Self::HwDoctor
-                    | Self::MirrorRace { .. }
-                    | Self::AgentScan
-                    | Self::ProjectInit { .. }
-                    | Self::TestRun { .. }
-                    | Self::ReleasePreflight
-                    | Self::ProjectList
-                    | Self::ProjectReindex
-                    | Self::ProjectSearch { .. }
-                    | Self::TemplatePack { .. }
-                    | Self::TemplatePreview { .. }
-                    | Self::CloudSessionStatus
-                    | Self::CloudTemplatesList { .. }
-                    | Self::CloudSharedProjectsList
-                    | Self::P2pIdentity
-                    | Self::P2pSyncPack { .. }
-                    | Self::P2pAssistPropose { .. }
-                    | Self::P2pNetPush { .. }
-                    | Self::P2pSyncInbox { .. }
-                    | Self::RuntimeCatalogList
-                    | Self::TemplateCatalogOfficial
-                    | Self::DiagnosticsExport { .. }
-                    | Self::P2pSyncDiff { .. }
-                    | Self::HardwareSerialList
-                    | Self::HardwareSerialRead { .. }
-                    | Self::DecisionList
-                    | Self::WorktreeList
-                    | Self::BoardChecklistToggle { .. }
-                    | Self::AuditLogList { .. }
-                    | Self::AgentRunList { .. }
-                    | Self::DeployHistoryList
-                    | Self::BoardReleaseLease { .. }
-            )
+            && self.descriptor().mcp_tool_name.is_some()
     }
 }
 
@@ -2505,7 +2721,8 @@ mod tests {
             .iter()
             .filter_map(|d| d.mcp_tool_name)
             .collect();
-        assert_eq!(mcp_tools.len(), 10);
+        assert_eq!(mcp_tools.len(), 11);
+        assert_eq!(MCP_CONTRACT_VERSION, "2.1");
     }
 
     #[test]
@@ -2585,7 +2802,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 79);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 91);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -2759,7 +2976,11 @@ mod tests {
             },
             CommandRequest::CloudLogout,
             CommandRequest::P2pIdentity,
-            CommandRequest::P2pSyncPack { output_path: "o".into(), base_manifest_path: None },
+            CommandRequest::P2pSyncPack {
+                output_path: "o".into(),
+                base_manifest_path: None,
+                use_baseline: None,
+            },
             CommandRequest::P2pSyncApply { bundle_path: "b".into() },
             CommandRequest::P2pSyncDiff { bundle_path: "b".into() },
             CommandRequest::P2pAssistPropose {
@@ -2845,6 +3066,44 @@ mod tests {
             CommandRequest::IssueClaim { issue_id: "i".into(), agent_id: None },
             CommandRequest::BoardReleaseLease { card_id: "c".into() },
             CommandRequest::AgentRunList { limit: Some(20), status: None },
+            CommandRequest::ManageOperation {
+                action: "get".into(),
+                operation_id: "op_1".into(),
+                wait_ms: Some(1000),
+            },
+            CommandRequest::CloudAuthExchangeCode {
+                api_base_url: "https://api.wpmmcc.dev".into(),
+                code: "wpc_123".into(),
+                code_verifier: Some("verifier".into()),
+                device_name: Some("mac".into()),
+                allow_custom_api_url: false,
+            },
+            CommandRequest::CloudInvitationList,
+            CommandRequest::CloudInvitationRespond {
+                invitation_id: "inv_1".into(),
+                accept: true,
+            },
+            CommandRequest::CloudSharedProjectInvite {
+                shared_project_id: "shr_1".into(),
+                email: "peer@example.com".into(),
+                role: Some("collaborator".into()),
+            },
+            CommandRequest::ProjectSetExecTrusted {
+                project_id: "proj_1".into(),
+                trusted: true,
+            },
+            CommandRequest::CheckpointRestorePreview {
+                checkpoint_id: "cp_1".into(),
+            },
+            CommandRequest::RunningServicesList,
+            CommandRequest::RunningServicesStopAll,
+            CommandRequest::AdapterPreview {
+                agent_id: "claude-code".into(),
+                scope: "project".into(),
+                uninstall: false,
+            },
+            CommandRequest::ReleaseExportManifest,
+            CommandRequest::SchemasExport,
         ];
 
         assert_eq!(all_requests.len(), ALL_COMMAND_DESCRIPTORS.len());
@@ -2876,6 +3135,7 @@ mod tests {
             pid: 4242,
             profile: "default".into(),
             active_operations: 2,
+            safe_mode: false,
         };
         let hs_round: ProtocolHandshake =
             serde_json::from_str(&serde_json::to_string(&hs).unwrap()).unwrap();
@@ -2918,6 +3178,8 @@ mod tests {
             error: None,
             created_at_ms: 1700000000000,
             updated_at_ms: 1700000001000,
+            project_scope: None,
+            request_fingerprint: None,
         };
         let op_round: OperationRecord =
             serde_json::from_str(&serde_json::to_string(&op).unwrap()).unwrap();
@@ -3037,11 +3299,107 @@ mod tests {
             other => panic!("expected TemplatePack with migrations, got {other:?}"),
         }
 
-        // Strictly 10 MCP tools remain
+        // Strictly 11 L0-L2 MCP tools (0 L3 tools)
         let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
             .iter()
             .filter_map(|d| d.mcp_tool_name)
             .collect();
-        assert_eq!(mcp_tools.len(), 10);
+        assert_eq!(mcp_tools.len(), 11);
+        assert_eq!(MCP_CONTRACT_VERSION, "2.1");
+    }
+
+    #[test]
+    fn wave2_additive_contracts_mcp_11_tools_and_schema_export() {
+        assert_eq!(MCP_CONTRACT_VERSION, "2.1");
+        let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter_map(|d| d.mcp_tool_name)
+            .collect();
+        assert_eq!(mcp_tools.len(), 11);
+        assert!(mcp_tools.contains("manage_operation"));
+        let l3_mcp_count = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter(|d| d.permission == PermissionLevel::L3HumanOnly && d.mcp_tool_name.is_some())
+            .count();
+        assert_eq!(l3_mcp_count, 0);
+
+        // Legacy P2pSyncPack without use_baseline deserializes to use_baseline = None
+        let legacy_pack: CommandRequest = serde_json::from_value(serde_json::json!({
+            "command": "p2p_sync_pack",
+            "params": {
+                "output_path": "out.tar.zst",
+                "base_manifest_path": null
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy_pack,
+            CommandRequest::P2pSyncPack {
+                use_baseline: None,
+                ..
+            }
+        ));
+
+        // Explicit use_baseline true / false roundtrip
+        let auto_pack: CommandRequest = serde_json::from_value(serde_json::json!({
+            "command": "p2p_sync_pack",
+            "params": {
+                "output_path": "out.tar.zst",
+                "base_manifest_path": null,
+                "use_baseline": true
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            auto_pack,
+            CommandRequest::P2pSyncPack {
+                use_baseline: Some(true),
+                ..
+            }
+        ));
+
+        // ManageOperation roundtrip and L2 MCP exposure
+        let manage_op = CommandRequest::ManageOperation {
+            action: "wait".into(),
+            operation_id: "op_test_123".into(),
+            wait_ms: Some(15_000),
+        };
+        let manage_round: CommandRequest =
+            serde_json::from_str(&serde_json::to_string(&manage_op).unwrap()).unwrap();
+        assert_eq!(manage_round, manage_op);
+        assert_eq!(manage_op.command_id(), "operation.manage");
+        assert_eq!(manage_op.permission_level(), PermissionLevel::L2ControlledEnv);
+        assert!(manage_op.is_mcp_exposed());
+
+        // ProjectBriefData with preview_telemetry optional & default None
+        let brief_json = serde_json::json!({
+            "project": {
+                "schema_version": "1.0",
+                "project_id": "proj_1",
+                "slug": "demo",
+                "name": "Demo",
+                "profile": "web",
+                "mode": "DEV_LOCAL",
+                "governance_level": "soft",
+                "created_at": "2026-12-01T00:00:00Z",
+                "spec_frozen": false
+            },
+            "spec": null,
+            "open_issues_count": 0,
+            "pending_decisions_count": 0,
+            "board_cards_count": 0,
+            "hardware_summary": null,
+            "advisory_notes": []
+        });
+        let parsed_brief: ProjectBriefData = serde_json::from_value(brief_json).unwrap();
+        assert!(parsed_brief.preview_telemetry.is_none());
+
+        // Workspace JSON Schema export covers all 5 core workspace contracts
+        let schemas = export_workspace_json_schemas();
+        let map = schemas["schemas"].as_object().expect("schemas object");
+        for key in ["wpmmcc.json", "run.json", "board", "issues", "specs"] {
+            assert!(map.contains_key(key), "missing schema for {key}");
+            assert!(map[key].is_object(), "schema for {key} must be JSON object");
+        }
     }
 }

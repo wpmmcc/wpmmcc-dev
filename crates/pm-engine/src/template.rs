@@ -24,12 +24,13 @@ use wpmmcc_protocol::{
     parse_and_validate_run_manifest,
 };
 
+use crate::fs_atomic::read_file_mode;
 use crate::{
-    PmError, atomic_write_bytes_in_sandbox, checkpoint, create_dir_in_sandbox, dir_has_entries,
-    is_workspace_excluded, normalize_safe_rel_path, remove_file_in_sandbox, render_agents_md,
-    render_charter_md, render_constitution_md, render_default_run_json, render_default_skill_md,
-    render_default_workspace_toml, resolve_sandbox_path_no_symlink, sha256_hex, slugify_name,
-    validate_safe_id,
+    PmError, atomic_write_bytes_in_sandbox, atomic_write_bytes_in_sandbox_with_mode, checkpoint,
+    create_dir_in_sandbox, dir_has_entries, is_workspace_excluded, normalize_safe_rel_path,
+    remove_file_in_sandbox, render_agents_md, render_charter_md, render_constitution_md,
+    render_default_run_json, render_default_skill_md, render_default_workspace_toml,
+    resolve_sandbox_path_no_symlink, sha256_hex, slugify_name, validate_safe_id,
 };
 
 const TEMPLATE_LOCK_FILE: &str = ".template-lock.json";
@@ -785,33 +786,35 @@ pub fn import_template_with_wizard(
         )));
     }
 
-    // All in-memory rendering & post-render recipe checks passed; only NOW touch dest_dir.
-    fs::create_dir_all(dest_dir)?;
-    let canonical_dest = fs::canonicalize(dest_dir)?;
+    // All in-memory rendering & post-render recipe checks passed; build the full tree inside a
+    // sibling temporary staging directory (`.wpmmcc-import-stage-<uuid>`) with RAII cleanup (`A11`).
+    if dest_dir.is_dir() {
+        let canonical_existing = fs::canonicalize(dest_dir)?;
+        for (rel_posix, _) in &rendered_scaffold {
+            resolve_sandbox_path_no_symlink(&canonical_existing, rel_posix)?;
+        }
+        for (rel_posix, _) in &default_governance_files {
+            resolve_sandbox_path_no_symlink(&canonical_existing, rel_posix)?;
+        }
+        resolve_sandbox_path_no_symlink(&canonical_existing, "wpmmcc.json")?;
+        resolve_sandbox_path_no_symlink(&canonical_existing, TEMPLATE_LOCK_FILE)?;
+    }
 
-    // Pre-validate every destination path against pre-existing symlinks before backing up or writing any file.
-    for (rel_posix, _) in &rendered_scaffold {
-        resolve_sandbox_path_no_symlink(&canonical_dest, rel_posix)?;
-    }
-    for (rel_posix, _) in &default_governance_files {
-        resolve_sandbox_path_no_symlink(&canonical_dest, rel_posix)?;
-    }
-    resolve_sandbox_path_no_symlink(&canonical_dest, "wpmmcc.json")?;
-    resolve_sandbox_path_no_symlink(&canonical_dest, TEMPLATE_LOCK_FILE)?;
-
-    // If explicitly overwriting a non-empty directory, capture a shadow backup first.
-    if opts.overwrite && dest_non_empty {
-        checkpoint::create_checkpoint(
-            &canonical_dest,
-            "Auto backup before template import overwrite",
-        )?;
-    }
+    let dest_parent = dest_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dest_parent)?;
+    let stage_path = dest_parent.join(format!(".wpmmcc-import-stage-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&stage_path)?;
+    let mut stage_guard = StagingDirGuard::new(stage_path.clone());
+    let canonical_stage = fs::canonicalize(&stage_path)?;
 
     let mut managed_hashes = BTreeMap::new();
     let mut imported_files_count = 0u32;
 
     for (rel_posix, rendered) in &rendered_scaffold {
-        atomic_write_bytes_in_sandbox(&canonical_dest, rel_posix, rendered)?;
+        atomic_write_bytes_in_sandbox(&canonical_stage, rel_posix, rendered)?;
         imported_files_count = imported_files_count.saturating_add(1);
         if managed_set.contains(rel_posix) {
             managed_hashes.insert(rel_posix.clone(), sha256_hex(rendered));
@@ -833,23 +836,24 @@ pub fn import_template_with_wizard(
         ".wpmmcc-dev/logs",
         ".wpmmcc-dev/artifacts",
     ] {
-        create_dir_in_sandbox(&canonical_dest, sub)?;
+        create_dir_in_sandbox(&canonical_stage, sub)?;
     }
 
-    atomic_write_bytes_in_sandbox(&canonical_dest, "wpmmcc.json", &proj_bytes)?;
+    atomic_write_bytes_in_sandbox(&canonical_stage, "wpmmcc.json", &proj_bytes)?;
 
     // Synthesize any missing core governance files so minimal `.tplpkg` archives remain Agent-ready.
-    for (rel_posix, default_content) in default_governance_files {
-        let target_path = resolve_sandbox_path_no_symlink(&canonical_dest, rel_posix)?;
-        if !target_path.is_file() {
+    for (rel_posix, default_content) in &default_governance_files {
+        let already_in_stage = canonical_stage.join(rel_posix).is_file();
+        let already_in_dest = opts.overwrite && dest_non_empty && dest_dir.join(rel_posix).is_file();
+        if !already_in_stage && !already_in_dest {
             atomic_write_bytes_in_sandbox(
-                &canonical_dest,
+                &canonical_stage,
                 rel_posix,
                 default_content.as_bytes(),
             )?;
-            if managed_set.contains(rel_posix) {
+            if managed_set.contains(*rel_posix) {
                 managed_hashes.insert(
-                    rel_posix.to_string(),
+                    (*rel_posix).to_string(),
                     sha256_hex(default_content.as_bytes()),
                 );
             }
@@ -870,7 +874,49 @@ pub fn import_template_with_wizard(
         pending_renames: Vec::new(),
     };
     let lock_bytes = format!("{}\n", serde_json::to_string_pretty(&lock)?);
-    atomic_write_bytes_in_sandbox(&canonical_dest, TEMPLATE_LOCK_FILE, lock_bytes.as_bytes())?;
+    atomic_write_bytes_in_sandbox(&canonical_stage, TEMPLATE_LOCK_FILE, lock_bytes.as_bytes())?;
+
+    // Validate staged artifacts completely before committing to `dest_dir`.
+    let staged_wpmmcc = fs::read_to_string(canonical_stage.join("wpmmcc.json"))?;
+    let _: WpmmccProject = serde_json::from_str(&staged_wpmmcc)?;
+    let staged_lock = fs::read_to_string(canonical_stage.join(TEMPLATE_LOCK_FILE))?;
+    let _: TemplateLock = serde_json::from_str(&staged_lock)?;
+
+    // Commit staged directory atomically into `dest_dir` (with backup + rollback on overwrite).
+    let canonical_dest = if !dest_dir.exists() {
+        fs::rename(&stage_path, dest_dir)?;
+        stage_guard.defuse();
+        fs::canonicalize(dest_dir)?
+    } else if !dest_non_empty {
+        let ds_store = dest_dir.join(".DS_Store");
+        if ds_store.is_file() {
+            let _ = fs::remove_file(&ds_store);
+        }
+        if fs::remove_dir(dest_dir).is_ok() && fs::rename(&stage_path, dest_dir).is_ok() {
+            stage_guard.defuse();
+            fs::canonicalize(dest_dir)?
+        } else {
+            fs::create_dir_all(dest_dir)?;
+            let canon = fs::canonicalize(dest_dir)?;
+            commit_staged_tree_into_dest(&canonical_stage, &canon)?;
+            canon
+        }
+    } else {
+        // Explicit overwrite of a non-empty directory: capture safety snapshot and roll back on any failure.
+        let canon = fs::canonicalize(dest_dir)?;
+        let safety_cp = checkpoint::create_checkpoint(
+            &canon,
+            "Auto backup before template import overwrite",
+        )?;
+        if let Err(err) = commit_staged_tree_into_dest(&canonical_stage, &canon) {
+            let _ = checkpoint::restore_checkpoint(&canon, &safety_cp.checkpoint_id);
+            return Err(PmError::ArchiveError(format!(
+                "暂存模板提交覆盖失败（已回滚至安全快照 safety_checkpoint_id={}）: {err}",
+                safety_cp.checkpoint_id
+            )));
+        }
+        canon
+    };
 
     Ok(TemplateImportReport {
         project,
@@ -880,6 +926,69 @@ pub fn import_template_with_wizard(
         imported_files_count,
         managed_files_count: lock.managed_files.len().min(u32::MAX as usize) as u32,
     })
+}
+
+struct StagingDirGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn defuse(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Commit all directories and files from `canonical_stage` into `canonical_dest` inside sandbox,
+/// preserving existing destination POSIX file modes on overwrite (`A11`).
+fn commit_staged_tree_into_dest(
+    canonical_stage: &Path,
+    canonical_dest: &Path,
+) -> Result<(), PmError> {
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    for entry_res in WalkDir::new(canonical_stage).follow_links(false) {
+        let entry = entry_res.map_err(|e| PmError::ArchiveError(e.to_string()))?;
+        if entry.depth() == 0 {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(canonical_stage)
+            .map_err(|e| PmError::ArchiveError(e.to_string()))?;
+        let rel_posix = normalize_safe_rel_path(rel)?;
+        if entry.file_type().is_dir() {
+            dirs.push(rel_posix);
+        } else if entry.file_type().is_file() {
+            files.push((rel_posix, entry.path().to_path_buf()));
+        }
+    }
+    dirs.sort();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for dir_rel in dirs {
+        create_dir_in_sandbox(canonical_dest, &dir_rel)?;
+    }
+    for (file_rel, staged_abs) in files {
+        let bytes = fs::read(&staged_abs)?;
+        // mode=None inherits existing destination file mode if overwriting, otherwise uses staged/default mode.
+        let dest_existing = resolve_sandbox_path_no_symlink(canonical_dest, &file_rel)?;
+        let mode = read_file_mode(&dest_existing).or_else(|| read_file_mode(&staged_abs));
+        atomic_write_bytes_in_sandbox_with_mode(canonical_dest, &file_rel, &bytes, mode)?;
+    }
+    Ok(())
 }
 
 /// Perform a living upgrade on an imported project using safe defaults (preserving user-modified files
@@ -1246,15 +1355,28 @@ pub fn upgrade_template_with_options(
         let new_rel = format!("{rel_posix}.template-new");
 
         if let Some(cur_bytes) = entry.user_modified_bytes {
+            let existing_mode = resolve_sandbox_path_no_symlink(&canonical_root, rel_posix)
+                .ok()
+                .and_then(|p| read_file_mode(&p));
             if accept_conflicts_set.contains(rel_posix.as_str()) {
-                atomic_write_bytes_in_sandbox(&canonical_root, rel_posix, rendered)?;
+                atomic_write_bytes_in_sandbox_with_mode(
+                    &canonical_root,
+                    rel_posix,
+                    rendered,
+                    existing_mode,
+                )?;
                 let _ = remove_file_in_sandbox(&canonical_root, &new_rel);
                 lock.managed_files
                     .insert(rel_posix.clone(), sha256_hex(rendered));
                 updated_files.push(rel_posix.clone());
             } else {
                 // TL-08: Safe conflict preservation — NEVER overwrite user's file; emit `.template-new` + diff preview!
-                atomic_write_bytes_in_sandbox(&canonical_root, &new_rel, rendered)?;
+                atomic_write_bytes_in_sandbox_with_mode(
+                    &canonical_root,
+                    &new_rel,
+                    rendered,
+                    existing_mode,
+                )?;
                 let diff_preview = build_concise_unified_diff(rel_posix, &cur_bytes, rendered);
                 conflicted_files.push(TemplateConflictItem {
                     path: rel_posix.clone(),
@@ -1267,7 +1389,15 @@ pub fn upgrade_template_with_options(
                 ));
             }
         } else {
-            atomic_write_bytes_in_sandbox(&canonical_root, rel_posix, rendered)?;
+            let existing_mode = resolve_sandbox_path_no_symlink(&canonical_root, rel_posix)
+                .ok()
+                .and_then(|p| read_file_mode(&p));
+            atomic_write_bytes_in_sandbox_with_mode(
+                &canonical_root,
+                rel_posix,
+                rendered,
+                existing_mode,
+            )?;
             let _ = remove_file_in_sandbox(&canonical_root, &new_rel);
             lock.managed_files
                 .insert(rel_posix.clone(), sha256_hex(rendered));
@@ -1292,12 +1422,20 @@ pub fn upgrade_template_with_options(
             ));
             continue;
         }
+        let from_mode = resolve_sandbox_path_no_symlink(&canonical_root, from)
+            .ok()
+            .and_then(|p| read_file_mode(&p));
         if let Some(cur_bytes) = pr.old_user_modified_bytes {
             let conflict_accepted = accept_conflicts_set.contains(from.as_str())
                 || accept_conflicts_set.contains(to.as_str());
             if !conflict_accepted {
                 let new_rel = format!("{to}.template-new");
-                atomic_write_bytes_in_sandbox(&canonical_root, &new_rel, &pr.rendered_to)?;
+                atomic_write_bytes_in_sandbox_with_mode(
+                    &canonical_root,
+                    &new_rel,
+                    &pr.rendered_to,
+                    from_mode,
+                )?;
                 let diff_preview =
                     build_concise_unified_diff(from, &cur_bytes, &pr.rendered_to);
                 conflicted_files.push(TemplateConflictItem {
@@ -1317,7 +1455,7 @@ pub fn upgrade_template_with_options(
                 continue;
             }
         }
-        atomic_write_bytes_in_sandbox(&canonical_root, to, &pr.rendered_to)?;
+        atomic_write_bytes_in_sandbox_with_mode(&canonical_root, to, &pr.rendered_to, from_mode)?;
         let _ = remove_file_in_sandbox(&canonical_root, from)?;
         let _ = remove_file_in_sandbox(&canonical_root, &format!("{to}.template-new"));
         lock.managed_files.remove(from);
@@ -5737,5 +5875,133 @@ mod tests {
             inspect_archive_bytes_with_bounds(&zst_bytes, tight_entries),
             Err(PmError::ArchiveError(msg)) if msg.contains("TEMPLATE_ARCHIVE_TOO_MANY_ENTRIES")
         ));
+    }
+
+    #[test]
+    fn a11_staged_import_leaves_zero_staging_remnants_and_upgrade_preserves_posix_modes() {
+        let g = Guard::new("a11-stage-modes");
+        let author_v1 = g.0.join("author_v1");
+        fs::create_dir_all(author_v1.join("deploy")).unwrap();
+        atomic_write_bytes(
+            &author_v1.join("workspace.toml"),
+            b"schema_version = \"1.0\"\nprofile = \"web\"\n[[services]]\nid = \"web\"\nlabel = \"Web\"\nprovider = \"mise\"\nworkdir = \".\"\n",
+        )
+        .unwrap();
+        atomic_write_bytes(&author_v1.join("AGENTS.md"), b"# AGENTS v1\n").unwrap();
+        atomic_write_bytes(&author_v1.join("deploy/old.cfg"), b"v=1\n").unwrap();
+
+        let pkg_v1 = g.0.join("a11-v1.tplpkg");
+        pack_template_with_options(
+            &author_v1,
+            &pkg_v1,
+            "a11-tpl",
+            "A11 Tpl",
+            "1.0.0",
+            "v1",
+            None,
+            &TemplatePackOptions {
+                clean_skeleton: true,
+                extra_managed_paths: vec![],
+                include_deploy_managed: true,
+                migrations: None,
+            },
+        )
+        .unwrap();
+
+        let dest = g.0.join("app_dest");
+        import_template(&pkg_v1, &dest, "A11 App").unwrap();
+
+        // Verify zero leftover `.wpmmcc-import-stage-*` sibling directories
+        let leftovers: Vec<_> = fs::read_dir(&g.0)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".wpmmcc-import-stage-")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "leftover staging dirs: {leftovers:?}");
+
+        // Set custom POSIX modes (0755 on deploy/old.cfg and 0600 on AGENTS.md) before v2 upgrade + rename
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dest.join("AGENTS.md"), fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(
+                dest.join("deploy/old.cfg"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+
+        let author_v2 = g.0.join("author_v2");
+        fs::create_dir_all(author_v2.join("deploy")).unwrap();
+        atomic_write_bytes(
+            &author_v2.join("workspace.toml"),
+            b"schema_version = \"1.0\"\nprofile = \"web\"\n[[services]]\nid = \"web\"\nlabel = \"Web\"\nprovider = \"mise\"\nworkdir = \".\"\n",
+        )
+        .unwrap();
+        atomic_write_bytes(&author_v2.join("AGENTS.md"), b"# AGENTS v2\n").unwrap();
+        atomic_write_bytes(&author_v2.join("deploy/new.cfg"), b"v=2\n").unwrap();
+
+        let pkg_v2 = g.0.join("a11-v2.tplpkg");
+        pack_template_with_options(
+            &author_v2,
+            &pkg_v2,
+            "a11-tpl",
+            "A11 Tpl",
+            "2.0.0",
+            "v2",
+            None,
+            &TemplatePackOptions {
+                clean_skeleton: true,
+                extra_managed_paths: vec![],
+                include_deploy_managed: true,
+                migrations: Some(TemplateMigrations {
+                    renames: vec![TemplateRenameRule {
+                        from: "deploy/old.cfg".into(),
+                        to: "deploy/new.cfg".into(),
+                    }],
+                }),
+            },
+        )
+        .unwrap();
+
+        let upg = upgrade_template_with_options(
+            &dest,
+            &pkg_v2,
+            &TemplateUpgradeOptions {
+                accept_renames: vec!["deploy/old.cfg".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(upg.fully_applied);
+        assert!(dest.join("deploy/new.cfg").is_file());
+        assert!(!dest.join("deploy/old.cfg").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::symlink_metadata(dest.join("AGENTS.md"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "upgrade overwrite must preserve existing 0600 mode"
+            );
+            assert_eq!(
+                fs::symlink_metadata(dest.join("deploy/new.cfg"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755,
+                "managed rename must copy source 0755 mode onto destination"
+            );
+        }
     }
 }

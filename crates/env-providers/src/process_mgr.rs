@@ -1,13 +1,15 @@
 //! Managed child service process lifecycle, PID registry, and secret-redacted log reader.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sysinfo::{Pid, ProcessStatus, ProcessesToUpdate, System};
 use tokio::process::Child;
 use tokio::sync::Mutex;
 
@@ -24,6 +26,8 @@ const LOGS_REL_DIR: &str = ".wpmmcc-dev/logs";
 pub struct ManagedProcessRecord {
     pub service_id: String,
     pub pid: u32,
+    #[serde(default)]
+    pub pgid: Option<u32>,
     pub port: Option<u32>,
     pub started_at: String,
     pub log_path: String,
@@ -31,6 +35,160 @@ pub struct ManagedProcessRecord {
     pub command_fingerprint: Option<String>,
     #[serde(default)]
     pub os_start_marker: Option<String>,
+}
+
+/// Alias for `ManagedProcessRecord`.
+pub type ServicePidRecord = ManagedProcessRecord;
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(crate) fn atomic_write_bytes(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("target path missing parent: {}", path.display()),
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = parent.join(format!(".{fname}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut guard = TempFileGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
+
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..4 {
+            match fs::rename(&tmp, path) {
+                Ok(()) => {
+                    guard.armed = false;
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                    }
+                }
+            }
+        }
+        return Err(last_err.unwrap_or_else(|| {
+            std::io::Error::other("failed to atomically replace target file")
+        }));
+    }
+
+    #[cfg(not(windows))]
+    {
+        fs::rename(&tmp, path)?;
+        guard.armed = false;
+        Ok(())
+    }
+}
+
+/// Return true if `key` is permitted to be passed into a managed child process environment (`A3`).
+/// Non-platform variables (project vault secrets, recipe vars, `PATH`, `PORT`, etc.) are allowed;
+/// platform-prefixed `WPMMCC_*` / `__WPMMCC_*` keys are restricted strictly to the approved contract.
+pub fn is_allowed_child_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if !upper.starts_with("WPMMCC_") && !upper.starts_with("__WPMMCC_") {
+        return true;
+    }
+    upper == "WPMMCC_SERVICE_ID"
+        || upper == "WPMMCC_PORT"
+        || upper.starts_with("WPMMCC_PORT_")
+        || upper == "WPMMCC_RUNTIMES_DIR"
+        || upper == "WPMMCC_BIN_DIR"
+        || upper.starts_with("WPMMCC_RUN_INPUT_")
+}
+
+/// Filter `scoped_env` so only approved child-contract `WPMMCC_*` variables and project/runtime
+/// variables are projected into child processes (`A3`).
+pub fn project_process_env(scoped_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    scoped_env
+        .iter()
+        .filter(|(k, _)| is_allowed_child_env_key(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+pub(crate) fn inherited_internal_env_keys_to_strip() -> Vec<std::ffi::OsString> {
+    let mut keys: Vec<std::ffi::OsString> = std::env::vars_os()
+        .filter_map(|(k, _)| {
+            let upper = k.to_string_lossy().to_ascii_uppercase();
+            if upper.starts_with("WPMMCC_") || upper.starts_with("__WPMMCC_") {
+                Some(k)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for explicit in [
+        "WPMMCC_OWNER_TOKEN",
+        "WPMMCC_UI_BRIDGE_TOKEN",
+        "WPMMCC_INTERNAL_HMAC_SECRET",
+        "WPMMCC_SECRET_BACKEND",
+        "__WPMMCC_UI_BRIDGE__",
+    ] {
+        keys.push(std::ffi::OsString::from(explicit));
+    }
+    keys
+}
+
+/// Sanitize a `tokio::process::Command` environment (`A3`): strip all inherited `WPMMCC_*`
+/// internal variables from the host process first, then apply only approved `scoped_env` variables.
+pub fn sanitize_child_env(
+    cmd: &mut tokio::process::Command,
+    scoped_env: &BTreeMap<String, String>,
+) {
+    for k in inherited_internal_env_keys_to_strip() {
+        cmd.env_remove(k);
+    }
+    for (k, v) in project_process_env(scoped_env) {
+        cmd.env(k, v);
+    }
+}
+
+/// Sanitize a `std::process::Command` environment (`A3`): strip all inherited `WPMMCC_*`
+/// internal variables from the host process first, then apply only approved `scoped_env` variables.
+pub fn sanitize_std_child_env(
+    cmd: &mut std::process::Command,
+    scoped_env: &BTreeMap<String, String>,
+) {
+    for k in inherited_internal_env_keys_to_strip() {
+        cmd.env_remove(k);
+    }
+    for (k, v) in project_process_env(scoped_env) {
+        cmd.env(k, v);
+    }
 }
 
 /// Manages local background service processes spawned by `EnvironmentProvider::up`.
@@ -64,12 +222,6 @@ impl ProcessManager {
         fs::create_dir_all(&logs_dir)?;
 
         let log_path = logs_dir.join(format!("{}.log", spec.id));
-        #[cfg(windows)]
-        {
-            // Touch/truncate the log file and close the handle BEFORE spawning `cmd.exe`
-            // so `cmd.exe` can open it for redirection without sharing violations.
-            let _ = File::create(&log_path)?;
-        }
 
         let mut effective_env = ctx.scoped_env.clone();
         if !effective_env.contains_key("UV_PYTHON_INSTALL_DIR")
@@ -100,6 +252,13 @@ impl ProcessManager {
         validate_declared_runtimes_satisfiable(&interpolated, &effective_env, &spec.runtimes)?;
         let effective_cmd =
             rewrite_command_for_managed_runtimes(&interpolated, &effective_env, &spec.runtimes);
+
+        #[cfg(windows)]
+        {
+            // K10: Truncate/create log AFTER pre-spawn runtime validation succeeds so failed
+            // pre-spawn validation never wipes previous logs.
+            let _ = File::create(&log_path)?;
+        }
 
         #[cfg(windows)]
         let mut cmd = {
@@ -141,18 +300,21 @@ impl ProcessManager {
             tc
         };
 
-        for (k, v) in &effective_env {
-            cmd.env(k, v);
-        }
+        sanitize_child_env(&mut cmd, &effective_env);
 
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| EnvError::Exec(format!("启动服务 `{}` 失败: {e}", spec.id)))?;
         let pid = child.id().unwrap_or(0);
+        #[cfg(unix)]
+        let pgid = (pid > 0).then_some(pid);
+        #[cfg(not(unix))]
+        let pgid = None;
 
         let rec = ManagedProcessRecord {
             service_id: spec.id.clone(),
             pid,
+            pgid,
             port: allocated_port,
             started_at: Utc::now().to_rfc3339(),
             log_path: log_path.to_string_lossy().to_string(),
@@ -165,9 +327,22 @@ impl ProcessManager {
         };
 
         let pid_file = pids_dir.join(format!("{}.json", spec.id));
-        let json = serde_json::to_string_pretty(&rec)
-            .map_err(|e| EnvError::Exec(format!("序列化 PID 记录失败: {e}")))?;
-        fs::write(&pid_file, json + "\n")?;
+        let persist_res: Result<(), EnvError> = (|| {
+            let json = serde_json::to_string_pretty(&rec)
+                .map_err(|e| EnvError::Exec(format!("序列化 PID 记录失败: {e}")))?;
+            atomic_write_bytes(&pid_file, (json + "\n").as_bytes())?;
+            Ok(())
+        })();
+
+        if let Err(err) = persist_res {
+            // K10: Roll back immediately so a PID write failure NEVER leaves an unmanaged orphan running!
+            if pid > 0 {
+                let _ = terminate_pid(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(err);
+        }
 
         let key = process_key(&ctx.project_root, &spec.id);
         self.children.lock().await.insert(key, child);
@@ -239,42 +414,36 @@ pub fn read_pid_record(project_root: &Path, service_id: &str) -> Option<ManagedP
     serde_json::from_str(&raw).ok()
 }
 
+fn inspect_pid_sysinfo(pid: u32) -> Option<(u64, String, String, bool)> {
+    if pid == 0 {
+        return None;
+    }
+    let mut sys = System::new().ok()?;
+    let target = Pid::from_u32(pid);
+    sys.refresh_processes(ProcessesToUpdate::Some(&[target]), true);
+    let proc_info = sys.process(target)?;
+    let alive = !matches!(proc_info.status(), ProcessStatus::Zombie | ProcessStatus::Dead);
+    let start_time = proc_info.start_time();
+    let name_lower = proc_info.name().to_string_lossy().to_ascii_lowercase();
+    let cmd_joined = proc_info
+        .cmd()
+        .iter()
+        .map(|a| a.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    Some((start_time, name_lower, cmd_joined, alive))
+}
+
 /// Pure-safe check whether an OS process ID is currently alive (excluding Unix zombies).
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    #[cfg(unix)]
-    {
-        let Ok(out) = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return false;
-        };
-        if !out.status.success() {
-            return false;
-        }
-        let stat = String::from_utf8_lossy(&out.stdout);
-        let trimmed = stat.trim();
-        !trimmed.is_empty() && !trimmed.starts_with('Z') && !trimmed.starts_with('X')
+    if let Some((_, _, _, alive)) = inspect_pid_sysinfo(pid) {
+        return alive;
     }
-    #[cfg(windows)]
-    {
-        let Ok(out) = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return false;
-        };
-        if !out.status.success() {
-            return false;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        text.contains(&format!(",\"{pid}\","))
-    }
+    false
 }
 
 /// Default Windows `PATHEXT` extensions used when `PATHEXT` is unset.
@@ -1180,44 +1349,56 @@ fn parse_fingerprint_field<'a>(fp: &'a str, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Capture an OS-native process start marker (`ps -o lstart=` on Unix,
-/// `Win32_Process.CreationDate.Ticks` on Windows) so PID reuse can be detected reliably.
+#[cfg(unix)]
+fn capture_unix_ps_lstart(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let marker = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!marker.is_empty()).then_some(marker)
+}
+
+#[cfg(unix)]
+fn capture_unix_ps_cmdline(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let cmdline = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    (!cmdline.is_empty()).then_some(cmdline)
+}
+
+/// Capture an OS-native process start marker via fast targeted `sysinfo` single-PID refresh
+/// (falling back to Unix `ps -o lstart=` only if `start_time` is unavailable) so PID reuse can
+/// be detected reliably without spawning PowerShell on Windows.
 pub fn capture_pid_start_marker(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
     }
+    if let Some((start_time, _, _, alive)) = inspect_pid_sysinfo(pid)
+        && alive
+        && start_time > 0
+    {
+        return Some(start_time.to_string());
+    }
     #[cfg(unix)]
     {
-        let out = std::process::Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "lstart="])
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let marker = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!marker.is_empty()).then_some(marker)
+        capture_unix_ps_lstart(pid)
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
-        let out = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction SilentlyContinue).CreationDate.Ticks"
-                ),
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let marker = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!marker.is_empty() && marker.chars().all(|c| c.is_ascii_digit())).then_some(marker)
+        None
     }
 }
 
@@ -1249,8 +1430,18 @@ fn windows_image_matches_record(image_lower: &str, rec: &ManagedProcessRecord) -
     false
 }
 
-fn verify_pid_matches_record(rec: &ManagedProcessRecord) -> bool {
-    if rec.pid <= 1 || rec.pid == std::process::id() || !is_pid_alive(rec.pid) {
+/// Verify that the live OS process at `rec.pid` is alive (non-zombie), not our own process,
+/// matches `rec.os_start_marker` (when present), and matches the recorded command/image identity.
+/// Strictly read-only (never terminates processes or deletes PID files).
+pub fn verify_pid_matches_record(rec: &ManagedProcessRecord) -> bool {
+    if rec.pid <= 1 || rec.pid == std::process::id() {
+        return false;
+    }
+
+    let Some((start_time, name_lower, cmd_lower, alive)) = inspect_pid_sysinfo(rec.pid) else {
+        return false;
+    };
+    if !alive {
         return false;
     }
 
@@ -1259,55 +1450,151 @@ fn verify_pid_matches_record(rec: &ManagedProcessRecord) -> bool {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && capture_pid_start_marker(rec.pid).as_deref() != Some(expected_marker)
     {
-        return false;
+        let marker_matches = if expected_marker.chars().all(|c| c.is_ascii_digit()) {
+            start_time > 0 && start_time.to_string() == expected_marker
+        } else {
+            #[cfg(unix)]
+            {
+                capture_unix_ps_lstart(rec.pid).as_deref() == Some(expected_marker)
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
+        if !marker_matches {
+            return false;
+        }
     }
 
     #[cfg(unix)]
     {
-        let Ok(out) = std::process::Command::new("ps")
-            .args(["-p", &rec.pid.to_string(), "-o", "command="])
-            .stdin(Stdio::null())
-            .output()
-        else {
+        let cmdline = if !cmd_lower.is_empty() {
+            cmd_lower
+        } else if let Some(ps_cmd) = capture_unix_ps_cmdline(rec.pid) {
+            ps_cmd
+        } else if !name_lower.is_empty() {
+            name_lower
+        } else {
             return false;
         };
-        if !out.status.success() {
-            return false;
-        }
-        let cmdline = String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .to_ascii_lowercase();
-        if cmdline.is_empty() {
-            return false;
-        }
         cmdline_matches_managed_record(&cmdline, rec)
     }
     #[cfg(windows)]
     {
-        let Ok(out) = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {}", rec.pid), "/FO", "CSV", "/NH"])
-            .stdin(Stdio::null())
-            .output()
-        else {
-            return false;
-        };
-        if !out.status.success() {
-            return false;
-        }
-        let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-        if !text.contains(&format!(",\"{}\",", rec.pid)) {
-            return false;
-        }
-        let image = text
-            .lines()
-            .find(|l| l.contains(&format!(",\"{}\",", rec.pid)))
-            .and_then(|l| l.split(',').next())
-            .unwrap_or("")
-            .trim_matches('"');
-        windows_image_matches_record(image, rec)
+        let _ = cmd_lower;
+        windows_image_matches_record(&name_lower, rec)
     }
+}
+
+#[cfg(unix)]
+fn terminate_pid_and_pgid_sync(pid: u32, pgid: Option<u32>) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    let our_pgid = unix_pgid_of(std::process::id());
+    let target_pgid = pgid
+        .filter(|&g| g > 1 && our_pgid != Some(g))
+        .filter(|&g| unix_pgid_of(pid) == Some(g) || g == pid && is_unix_process_group_leader(pid));
+    let pid_str = pid.to_string();
+
+    let mut signaled = false;
+    if let Some(pg) = target_pgid {
+        let pg_arg = format!("-{pg}");
+        if std::process::Command::new("kill")
+            .args(["-TERM", "--", &pg_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            signaled = true;
+        }
+    }
+    if std::process::Command::new("kill")
+        .args(["-TERM", &pid_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        signaled = true;
+    }
+
+    for _ in 0..6 {
+        if !is_pid_alive(pid) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+
+    if let Some(pg) = target_pgid {
+        let pg_arg = format!("-{pg}");
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &pg_arg])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pid_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    signaled || !is_pid_alive(pid)
+}
+
+#[cfg(windows)]
+fn terminate_pid_and_pgid_sync(pid: u32, _pgid: Option<u32>) -> bool {
+    if pid <= 1 || pid == std::process::id() {
+        return false;
+    }
+    std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Clean up orphaned managed service processes left behind by a crashed owner (`A4`).
+/// Always verifies `verify_pid_matches_record` before terminating any PID/PGID so unrelated
+/// processes that reused a PID are never harmed. Returns the list of cleaned `service_id`s.
+pub fn cleanup_orphan_services_for_project(project_root: &Path) -> Vec<String> {
+    let pids_dir = project_root.join(PIDS_REL_DIR);
+    let Ok(entries) = fs::read_dir(&pids_dir) else {
+        return Vec::new();
+    };
+    let mut cleaned = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") || !path.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_str::<ManagedProcessRecord>(&raw) else {
+            continue;
+        };
+        if verify_pid_matches_record(&rec) {
+            if terminate_pid_and_pgid_sync(rec.pid, rec.pgid) {
+                cleaned.push(rec.service_id.clone());
+            }
+            let _ = fs::remove_file(&path);
+        } else {
+            // Stale or PID-reused record: NEVER signal the unrelated PID; just drop the stale file.
+            let _ = fs::remove_file(&path);
+        }
+    }
+    cleaned.sort();
+    cleaned
 }
 
 #[cfg(any(unix, test))]
@@ -1913,6 +2200,7 @@ mod tests {
         let stale_rec = ManagedProcessRecord {
             service_id: "api".to_string(),
             pid: unrelated_pid,
+            pgid: None,
             port: Some(18912),
             started_at: Utc::now().to_rfc3339(),
             log_path: String::new(),
@@ -1968,6 +2256,7 @@ mod tests {
         let matching_rec = ManagedProcessRecord {
             service_id: "worker".to_string(),
             pid,
+            pgid: Some(pid),
             port: Some(18950),
             started_at: Utc::now().to_rfc3339(),
             log_path: String::new(),
@@ -2013,6 +2302,7 @@ mod tests {
         let rec = ManagedProcessRecord {
             service_id: "api".to_string(),
             pid: 4242,
+            pgid: None,
             port: Some(8080),
             started_at: Utc::now().to_rfc3339(),
             log_path: String::new(),
@@ -2079,6 +2369,191 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a3_project_process_env_filters_internal_wpmmcc_vars_and_keeps_contract_vars() {
+        let mut scoped = BTreeMap::new();
+        scoped.insert("WPMMCC_SERVICE_ID".into(), "api".into());
+        scoped.insert("WPMMCC_PORT".into(), "18080".into());
+        scoped.insert("WPMMCC_PORT_API".into(), "18080".into());
+        scoped.insert("WPMMCC_RUNTIMES_DIR".into(), "/tmp/rt".into());
+        scoped.insert("WPMMCC_BIN_DIR".into(), "/tmp/bin".into());
+        scoped.insert("WPMMCC_RUN_INPUT_0".into(), "hello".into());
+        scoped.insert("DATABASE_URL".into(), "postgres://localhost/app".into());
+        // Forbidden internal platform secrets must be stripped!
+        scoped.insert("WPMMCC_OWNER_TOKEN".into(), "owner-secret".into());
+        scoped.insert("WPMMCC_UI_BRIDGE_TOKEN".into(), "ui-secret".into());
+        scoped.insert("WPMMCC_INTERNAL_HMAC_SECRET".into(), "hmac-secret".into());
+        scoped.insert("WPMMCC_SECRET_BACKEND".into(), "file".into());
+        scoped.insert("__WPMMCC_UI_BRIDGE__".into(), "secret".into());
+
+        let projected = project_process_env(&scoped);
+        assert_eq!(projected.get("WPMMCC_SERVICE_ID").map(String::as_str), Some("api"));
+        assert_eq!(projected.get("WPMMCC_PORT").map(String::as_str), Some("18080"));
+        assert_eq!(projected.get("WPMMCC_PORT_API").map(String::as_str), Some("18080"));
+        assert_eq!(projected.get("WPMMCC_RUNTIMES_DIR").map(String::as_str), Some("/tmp/rt"));
+        assert_eq!(projected.get("WPMMCC_BIN_DIR").map(String::as_str), Some("/tmp/bin"));
+        assert_eq!(projected.get("WPMMCC_RUN_INPUT_0").map(String::as_str), Some("hello"));
+        assert_eq!(projected.get("DATABASE_URL").map(String::as_str), Some("postgres://localhost/app"));
+
+        assert!(!projected.contains_key("WPMMCC_OWNER_TOKEN"));
+        assert!(!projected.contains_key("WPMMCC_UI_BRIDGE_TOKEN"));
+        assert!(!projected.contains_key("WPMMCC_INTERNAL_HMAC_SECRET"));
+        assert!(!projected.contains_key("WPMMCC_SECRET_BACKEND"));
+        assert!(!projected.contains_key("__WPMMCC_UI_BRIDGE__"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn k10_pid_write_failure_rolls_back_and_kills_spawned_child() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-k10-rollback-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let pids_dir = dir.join(PIDS_REL_DIR);
+        // Place a DIRECTORY at `pids/svc.json` so atomic rename fails with EISDIR AFTER spawn!
+        fs::create_dir_all(pids_dir.join("svc.json")).unwrap();
+        let marker_pid = dir.join("spawned.pid");
+
+        let pm = ProcessManager::new();
+        let ctx = EnvContext {
+            project_id: "proj_k10".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let spec = ServiceSpec {
+            id: "svc".into(),
+            label: "Rollback Svc".into(),
+            provider: "mise".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: None,
+            models: vec![],
+            optional: false,
+            port: None,
+            runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
+        };
+
+        let cmd = format!("echo $$ > '{}'; exec sleep 30", marker_pid.display());
+        let err = pm.spawn_service(&ctx, &spec, &cmd, None).await.unwrap_err();
+        assert!(matches!(err, EnvError::Io(_)), "expected IO error on PID write failure, got {err:?}");
+
+        // Wait briefly and verify zero `.tmp` leftovers and that the spawned child is DEAD (not leaked)!
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        if let Ok(raw_pid) = fs::read_to_string(&marker_pid)
+            && let Ok(pid) = raw_pid.trim().parse::<u32>()
+        {
+            assert!(
+                !is_pid_alive(pid),
+                "K10 rollback MUST kill spawned child PID {pid} when PID file write fails"
+            );
+        }
+        let leftovers: Vec<String> = fs::read_dir(&pids_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a4_cleanup_orphan_services_kills_verified_pgid_and_spares_unrelated_reused_pid() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-a4-orphan-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Spawn a real managed service (populates `pgid` + `os_start_marker` + `command_fingerprint`),
+        //    then drop `ProcessManager` without calling `stop_service` to simulate owner crash!
+        let orphan_pid;
+        {
+            let pm = ProcessManager::new();
+            let ctx = EnvContext {
+                project_id: "proj_a4".into(),
+                project_root: dir.clone(),
+                scoped_env: BTreeMap::new(),
+                allocated_ports: BTreeMap::new(),
+                explicit_env_keys: BTreeSet::new(),
+            };
+            let spec = ServiceSpec {
+                id: "orphan-api".into(),
+                label: "Orphan API".into(),
+                provider: "mise".into(),
+                workdir: ".".into(),
+                prepare_cmd: None,
+                start_cmd: None,
+                health_url: None,
+                compose_file: None,
+                models: vec![],
+                optional: false,
+                port: Some(18977),
+                runtimes: BTreeMap::new(),
+                exec_allowlist: Vec::new(),
+                compose_service: None,
+                extensions: BTreeMap::new(),
+                extra_unknown_fields: BTreeMap::new(),
+            };
+            let rec = pm
+                .spawn_service(&ctx, &spec, "sleep 30", Some(18977))
+                .await
+                .unwrap();
+            assert_eq!(rec.pgid, Some(rec.pid));
+            orphan_pid = rec.pid;
+        }
+        assert!(is_pid_alive(orphan_pid));
+
+        // 2. Also plant a stale PID record pointing to an UNRELATED process (`tail -f /dev/null`)!
+        let mut unrelated = tokio::process::Command::new("tail")
+            .args(["-f", "/dev/null"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let unrelated_pid = unrelated.id().unwrap();
+        let stale_rec = ManagedProcessRecord {
+            service_id: "stale-reused".into(),
+            pid: unrelated_pid,
+            pgid: Some(unrelated_pid),
+            port: Some(18978),
+            started_at: Utc::now().to_rfc3339(),
+            log_path: String::new(),
+            command_fingerprint: Some("exec=python3|svc=stale-reused|port=18978".into()),
+            os_start_marker: Some("1".into()),
+        };
+        fs::write(
+            dir.join(PIDS_REL_DIR).join("stale-reused.json"),
+            serde_json::to_string_pretty(&stale_rec).unwrap(),
+        )
+        .unwrap();
+
+        let cleaned = cleanup_orphan_services_for_project(&dir);
+        assert_eq!(cleaned, vec!["orphan-api".to_string()]);
+        assert!(!is_pid_alive(orphan_pid), "verified orphan must be terminated");
+        assert!(
+            is_pid_alive(unrelated_pid),
+            "unrelated reused PID MUST remain alive after orphan cleanup"
+        );
+        assert!(!dir.join(PIDS_REL_DIR).join("orphan-api.json").exists());
+        assert!(!dir.join(PIDS_REL_DIR).join("stale-reused.json").exists());
+
+        let _ = unrelated.kill().await;
+        let _ = unrelated.wait().await;
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -10,11 +10,12 @@ use chrono::Utc;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use regex::Regex;
+use regex::bytes::Regex as BytesRegex;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 use wpmmcc_protocol::{
     DeployHistoryRecord, DeployHistoryReport, PreflightFinding, ProjectProfile,
-    ReleasePreflightReport, WpmmccProject,
+    ReleaseExportFileEntry, ReleaseExportManifest, ReleasePreflightReport, WpmmccProject,
 };
 
 const ANY_DEPTH_SKIP_DIRS: &[&str] = &[
@@ -94,6 +95,10 @@ fn validate_delivery_entrypoints(project_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+const SECRET_SCAN_CHUNK_BYTES: usize = 256 * 1024;
+const SECRET_SCAN_OVERLAP_BYTES: usize = 4 * 1024;
+const SECRET_SCAN_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
 fn secret_regexes() -> &'static Vec<(&'static str, Regex)> {
     static SECRET_RE: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     SECRET_RE.get_or_init(|| {
@@ -112,6 +117,534 @@ fn secret_regexes() -> &'static Vec<(&'static str, Regex)> {
             ),
         ]
     })
+}
+
+fn secret_byte_regexes() -> &'static Vec<(&'static str, BytesRegex)> {
+    static SECRET_BYTES_RE: OnceLock<Vec<(&'static str, BytesRegex)>> = OnceLock::new();
+    SECRET_BYTES_RE.get_or_init(|| {
+        vec![
+            (
+                "SECRET_API_KEY",
+                BytesRegex::new(r"(?-u)sk-[A-Za-z0-9_-]{12,}").unwrap(),
+            ),
+            (
+                "SECRET_STRIPE_KEY",
+                BytesRegex::new(r"(?-u)(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}").unwrap(),
+            ),
+            (
+                "SECRET_WEBHOOK_KEY",
+                BytesRegex::new(r"(?-u)whsec_[A-Za-z0-9]{10,}").unwrap(),
+            ),
+            (
+                "SECRET_GH_TOKEN",
+                BytesRegex::new(r"(?-u)ghp_[A-Za-z0-9]{12,}").unwrap(),
+            ),
+            (
+                "SECRET_AWS_KEY",
+                BytesRegex::new(r"(?-u)AKIA[0-9A-Z]{16}").unwrap(),
+            ),
+            (
+                "SECRET_PRIVATE_KEY",
+                BytesRegex::new(r"(?-u)-----BEGIN [A-Z ]*PRIVATE KEY-----").unwrap(),
+            ),
+        ]
+    })
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn has_der_private_key_or_pkcs12_header(head: &[u8]) -> bool {
+    if head.len() < 16 || head[0] != 0x30 {
+        return false;
+    }
+    let len_byte = head[1];
+    let content_start = if len_byte < 0x80 {
+        2usize
+    } else if (0x81..=0x84).contains(&len_byte) {
+        2 + (len_byte - 0x80) as usize
+    } else {
+        return false;
+    };
+    if head.len() <= content_start + 5 {
+        return false;
+    }
+    let body = &head[content_start..head.len().min(4096)];
+
+    // PKCS#12 / PFX: SEQUENCE { version INTEGER 3, authSafe SEQUENCE { OID 1.2.840.113549.1.7.1 ... } }
+    const OID_PKCS7_DATA: &[u8] = &[
+        0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01,
+    ];
+    const OID_PKCS12_PREFIX: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x0C];
+    if body.starts_with(&[0x02, 0x01, 0x03])
+        && (contains_subslice(body, OID_PKCS7_DATA) || contains_subslice(body, OID_PKCS12_PREFIX))
+    {
+        return true;
+    }
+
+    // PKCS#8 PrivateKeyInfo: SEQUENCE { version INTEGER 0, algId SEQUENCE { OID ... }, OCTET STRING }
+    const OID_RSA: &[u8] = &[
+        0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01,
+    ];
+    const OID_EC_PUBKEY: &[u8] = &[0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+    const OID_ED25519: &[u8] = &[0x06, 0x03, 0x2B, 0x65, 0x70];
+    const OID_ED448: &[u8] = &[0x06, 0x03, 0x2B, 0x65, 0x71];
+    if body.starts_with(&[0x02, 0x01, 0x00, 0x30])
+        && (contains_subslice(body, OID_RSA)
+            || contains_subslice(body, OID_EC_PUBKEY)
+            || contains_subslice(body, OID_ED25519)
+            || contains_subslice(body, OID_ED448))
+    {
+        return true;
+    }
+
+    // PKCS#8 EncryptedPrivateKeyInfo: SEQUENCE { algId SEQUENCE { PBES2 / PKCS#5 / PKCS#12 PBE OID }, ... }
+    const OID_PBES2: &[u8] = &[
+        0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05, 0x0D,
+    ];
+    const OID_PKCS5_PREFIX: &[u8] = &[0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x05];
+    if body[0] == 0x30
+        && (contains_subslice(body, OID_PBES2)
+            || contains_subslice(body, OID_PKCS5_PREFIX)
+            || contains_subslice(body, OID_PKCS12_PREFIX))
+    {
+        return true;
+    }
+
+    // SEC1 ECPrivateKey: SEQUENCE { version INTEGER 1, privateKey OCTET STRING, ... }
+    const OID_PRIME256V1: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    const OID_SECP384R1: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
+    const OID_SECP256K1: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x0A];
+    if body.starts_with(&[0x02, 0x01, 0x01, 0x04])
+        && (contains_subslice(body, OID_PRIME256V1)
+            || contains_subslice(body, OID_SECP384R1)
+            || contains_subslice(body, OID_SECP256K1))
+    {
+        return true;
+    }
+
+    // PKCS#1 RSAPrivateKey: SEQUENCE { version INTEGER 0, modulus INTEGER (long-form len), ... }
+    if body.starts_with(&[0x02, 0x01, 0x00, 0x02]) && matches!(body[4], 0x81 | 0x82) {
+        return true;
+    }
+
+    false
+}
+
+fn detect_high_risk_binary_keystore(name: &str, head: &[u8]) -> Option<&'static str> {
+    let low = name.to_ascii_lowercase();
+    if matches!(low.as_str(), "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa") {
+        return Some("检测到高危 SSH 私钥文件（id_rsa / id_ed25519 / id_ecdsa），严禁打入交付包。");
+    }
+    for ext in [
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        ".kdbx",
+        ".key",
+        ".pem",
+        ".der",
+    ] {
+        if low.ends_with(ext) {
+            return Some("检测到高危密钥库/证书私钥文件（.p12/.pfx/.jks/.keystore/.kdbx/.key/.pem/.der），严禁打入交付包。");
+        }
+    }
+    if low.ends_with(".crt") && contains_subslice(head, b"PRIVATE KEY-----") {
+        return Some("检测到 .crt 文件包含明文私钥块（PRIVATE KEY），严禁打入交付包。");
+    }
+    // KeePass KDBX / KDB signature
+    if head.len() >= 4 && head[..4] == [0x03, 0xD9, 0xA2, 0x9A] {
+        return Some("检测到 KeePass 密钥库二进制文件头（KDBX/KDB），严禁打入交付包。");
+    }
+    // Java KeyStore (JKS / JCEKS) magic
+    if head.len() >= 4
+        && (head[..4] == [0xFE, 0xED, 0xFE, 0xED] || head[..4] == [0xCE, 0xCE, 0xCE, 0xCE])
+    {
+        return Some("检测到 Java KeyStore 二进制文件头（JKS/JCEKS），严禁打入交付包。");
+    }
+    if has_der_private_key_or_pkcs12_header(head) {
+        return Some("检测到 DER/PKCS#12/PKCS#8 二进制私钥或密钥库文件头，严禁打入交付包。");
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Utf16Endian {
+    Little,
+    Big,
+}
+
+fn is_utf16_ascii_text_byte(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7E)
+}
+
+fn detect_utf16_endianness(sample: &[u8]) -> Option<(Utf16Endian, usize)> {
+    if sample.len() >= 2 {
+        if sample.starts_with(&[0xFF, 0xFE])
+            && !(sample.len() >= 4 && sample[2] == 0x00 && sample[3] == 0x00)
+        {
+            return Some((Utf16Endian::Little, 2));
+        }
+        if sample.starts_with(&[0xFE, 0xFF]) {
+            return Some((Utf16Endian::Big, 2));
+        }
+    }
+    if !sample.contains(&0) {
+        return None;
+    }
+    let inspect_len = sample.len().min(4096) & !1;
+    if inspect_len < 8 {
+        return None;
+    }
+    let pairs = inspect_len / 2;
+    let mut le_ascii = 0usize;
+    let mut be_ascii = 0usize;
+    let mut odd_nul = 0usize;
+    let mut even_nul = 0usize;
+    for pair in sample[..inspect_len].as_chunks::<2>().0 {
+        if pair[1] == 0x00 {
+            odd_nul += 1;
+            if is_utf16_ascii_text_byte(pair[0]) {
+                le_ascii += 1;
+            }
+        }
+        if pair[0] == 0x00 {
+            even_nul += 1;
+            if is_utf16_ascii_text_byte(pair[1]) {
+                be_ascii += 1;
+            }
+        }
+    }
+    let min_ascii = if pairs < 20 {
+        (pairs / 2).max(4)
+    } else {
+        (pairs / 5).max(8)
+    };
+    if le_ascii >= min_ascii && le_ascii > be_ascii * 3 && odd_nul > even_nul * 3 {
+        return Some((Utf16Endian::Little, 0));
+    }
+    if be_ascii >= min_ascii && be_ascii > le_ascii * 3 && even_nul > odd_nul * 3 {
+        return Some((Utf16Endian::Big, 0));
+    }
+    None
+}
+
+fn decode_utf16_bytes(bytes: &[u8], endian: Utf16Endian) -> String {
+    let iter = bytes.as_chunks::<2>().0.iter().map(|&pair| match endian {
+        Utf16Endian::Little => u16::from_le_bytes(pair),
+        Utf16Endian::Big => u16::from_be_bytes(pair),
+    });
+    char::decode_utf16(iter)
+        .map(|r| r.unwrap_or('\u{FFFD}'))
+        .collect()
+}
+
+fn read_up_to<R: Read>(reader: &mut R, dst: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        match reader.read(&mut dst[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+fn scan_file_for_secrets_and_urls(
+    path: &Path,
+    rel: &str,
+    name: &str,
+    check_local_urls: bool,
+    dist_mode: bool,
+    findings: &mut Vec<PreflightFinding>,
+) -> Result<(), String> {
+    static LOCAL_URL_RE: OnceLock<Regex> = OnceLock::new();
+    static LOCAL_URL_BYTES_RE: OnceLock<BytesRegex> = OnceLock::new();
+
+    let secrets = secret_regexes();
+    let byte_secrets = secret_byte_regexes();
+    let local_url_re = LOCAL_URL_RE
+        .get_or_init(|| Regex::new(r"https?://(localhost|127\.0\.0\.1)(:\d+)?").unwrap());
+    let local_url_bytes_re = LOCAL_URL_BYTES_RE
+        .get_or_init(|| BytesRegex::new(r"(?-u)https?://(localhost|127\.0\.0\.1)(:\d+)?").unwrap());
+
+    let mut file = File::open(path).map_err(|e| format!("读取文件 `{rel}` 失败: {e}"))?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+
+    let mut chunk_buf = vec![0u8; SECRET_SCAN_CHUNK_BYTES];
+    let first_n = read_up_to(&mut file, &mut chunk_buf)
+        .map_err(|e| format!("读取文件 `{rel}` 内容失败: {e}"))?;
+    let first_slice = &chunk_buf[..first_n];
+
+    if let Some(reason) = detect_high_risk_binary_keystore(name, first_slice) {
+        findings.push(PreflightFinding {
+            severity: "error".to_string(),
+            rule: "secret_binary_keystore".to_string(),
+            file: rel.to_string(),
+            line: None,
+            message: reason.to_string(),
+        });
+        return Ok(());
+    }
+
+    let utf16 = detect_utf16_endianness(first_slice);
+    let hit_eof_on_first = first_n < SECRET_SCAN_CHUNK_BYTES;
+    let is_crt = name.to_ascii_lowercase().ends_with(".crt");
+    let secret_msg = if dist_mode {
+        "交付静态目录 dist/ 中检测到敏感密钥/私钥明文，已阻止打包。"
+    } else {
+        "源码中检测到疑似敏感密钥/私钥明文，请抽离至环境变量。"
+    };
+
+    // Fast path for normal UTF-8 source files <= 256 KiB without NUL bytes.
+    if hit_eof_on_first
+        && utf16.is_none()
+        && !first_slice.contains(&0)
+        && let Ok(content) = std::str::from_utf8(first_slice)
+    {
+        if dist_mode && name.ends_with(".env") && wpmmcc_env_providers::redact_secrets(content) != content
+        {
+            findings.push(PreflightFinding {
+                severity: "error".to_string(),
+                rule: "SECRET_ENV_FILE".to_string(),
+                file: rel.to_string(),
+                line: None,
+                message: "交付静态目录 dist/ 的环境文件包含明文敏感密钥，已阻止打包。".to_string(),
+            });
+            return Ok(());
+        }
+        for (idx, line) in content.lines().enumerate() {
+            let line_no = (idx + 1) as u32;
+            for (rule, re) in secrets {
+                if re.is_match(line) {
+                    let eff_rule = if is_crt && *rule == "SECRET_PRIVATE_KEY" {
+                        "secret_binary_keystore"
+                    } else {
+                        *rule
+                    };
+                    findings.push(PreflightFinding {
+                        severity: "error".to_string(),
+                        rule: eff_rule.to_string(),
+                        file: rel.to_string(),
+                        line: Some(line_no),
+                        message: secret_msg.to_string(),
+                    });
+                }
+            }
+            if check_local_urls
+                && !rel.ends_with(".md")
+                && !rel.ends_with(".toml")
+                && rel != "wpmmcc.json"
+                && local_url_re.is_match(line)
+            {
+                findings.push(PreflightFinding {
+                    severity: "warning".to_string(),
+                    rule: "HARDCODED_LOCAL_URL".to_string(),
+                    file: rel.to_string(),
+                    line: Some(line_no),
+                    message: "检测到硬编码本地地址，建议改由环境变量注入以便上线部署。".to_string(),
+                });
+            }
+        }
+        return Ok(());
+    }
+
+    // Bounded chunked streaming scan (256 KiB chunks, 4 KiB overlap, 32 MiB ceiling)
+    // covering non-UTF-8 (GBK / binary), UTF-16LE/BE, and large files without OOM.
+    let mut total_read = first_n as u64;
+    let mut is_binary = utf16.is_some() || first_slice.contains(&0);
+    let mut is_non_utf8 = is_binary || std::str::from_utf8(first_slice).is_err();
+    let mut buf = Vec::with_capacity(SECRET_SCAN_CHUNK_BYTES + SECRET_SCAN_OVERLAP_BYTES);
+    buf.extend_from_slice(first_slice);
+    let mut buf_file_offset: u64 = 0;
+    let mut newlines_before_buf: u32 = 0;
+    let mut utf16_lines_before_buf: u32 = 0;
+    let mut hit_eof = hit_eof_on_first;
+    let mut emitted_dist_env_secret = false;
+    let mut seen_byte_matches: BTreeSet<(&'static str, u64)> = BTreeSet::new();
+    let mut seen_utf16_matches: BTreeSet<(&'static str, u32)> = BTreeSet::new();
+    let mut seen_local_url_lines: BTreeSet<u32> = BTreeSet::new();
+
+    loop {
+        for (rule, bre) in byte_secrets {
+            for m in bre.find_iter(&buf) {
+                let abs_start = buf_file_offset + m.start() as u64;
+                if seen_byte_matches.insert((*rule, abs_start)) {
+                    let line_no = if is_binary {
+                        None
+                    } else {
+                        Some(
+                            newlines_before_buf
+                                + 1
+                                + buf[..m.start()].iter().filter(|&&b| b == b'\n').count() as u32,
+                        )
+                    };
+                    let eff_rule = if is_crt && *rule == "SECRET_PRIVATE_KEY" {
+                        "secret_binary_keystore"
+                    } else {
+                        *rule
+                    };
+                    findings.push(PreflightFinding {
+                        severity: "error".to_string(),
+                        rule: eff_rule.to_string(),
+                        file: rel.to_string(),
+                        line: line_no,
+                        message: secret_msg.to_string(),
+                    });
+                }
+            }
+        }
+
+        if dist_mode && name.ends_with(".env") && !emitted_dist_env_secret {
+            let lossy = String::from_utf8_lossy(&buf);
+            if wpmmcc_env_providers::redact_secrets(&lossy) != lossy {
+                emitted_dist_env_secret = true;
+                findings.push(PreflightFinding {
+                    severity: "error".to_string(),
+                    rule: "SECRET_ENV_FILE".to_string(),
+                    file: rel.to_string(),
+                    line: None,
+                    message: "交付静态目录 dist/ 的环境文件包含明文敏感密钥，已阻止打包。".to_string(),
+                });
+            }
+        }
+
+        if let Some((endian, bom_offset)) = utf16 {
+            let start_off = if buf_file_offset == 0 { bom_offset } else { 0 };
+            if buf.len() > start_off {
+                let usable_len = (buf.len() - start_off) & !1;
+                let decoded = decode_utf16_bytes(&buf[start_off..start_off + usable_len], endian);
+                if dist_mode && name.ends_with(".env") && !emitted_dist_env_secret
+                    && wpmmcc_env_providers::redact_secrets(&decoded) != decoded
+                {
+                    emitted_dist_env_secret = true;
+                    findings.push(PreflightFinding {
+                        severity: "error".to_string(),
+                        rule: "SECRET_ENV_FILE".to_string(),
+                        file: rel.to_string(),
+                        line: None,
+                        message: "交付静态目录 dist/ 的环境文件包含明文敏感密钥，已阻止打包。".to_string(),
+                    });
+                }
+                for (idx, line) in decoded.lines().enumerate() {
+                    let line_no = utf16_lines_before_buf + (idx as u32) + 1;
+                    for (rule, re) in secrets {
+                        if re.is_match(line) && seen_utf16_matches.insert((*rule, line_no)) {
+                            let eff_rule = if is_crt && *rule == "SECRET_PRIVATE_KEY" {
+                                "secret_binary_keystore"
+                            } else {
+                                *rule
+                            };
+                            findings.push(PreflightFinding {
+                                severity: "error".to_string(),
+                                rule: eff_rule.to_string(),
+                                file: rel.to_string(),
+                                line: Some(line_no),
+                                message: secret_msg.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if check_local_urls
+            && !is_non_utf8
+            && !rel.ends_with(".md")
+            && !rel.ends_with(".toml")
+            && rel != "wpmmcc.json"
+        {
+            for m in local_url_bytes_re.find_iter(&buf) {
+                let line_no = newlines_before_buf
+                    + 1
+                    + buf[..m.start()].iter().filter(|&&b| b == b'\n').count() as u32;
+                if seen_local_url_lines.insert(line_no) {
+                    findings.push(PreflightFinding {
+                        severity: "warning".to_string(),
+                        rule: "HARDCODED_LOCAL_URL".to_string(),
+                        file: rel.to_string(),
+                        line: Some(line_no),
+                        message: "检测到硬编码本地地址，建议改由环境变量注入以便上线部署。".to_string(),
+                    });
+                }
+            }
+        }
+
+        if hit_eof {
+            break;
+        }
+
+        if total_read >= SECRET_SCAN_MAX_BYTES {
+            let mut probe = [0u8; 1];
+            let has_more = file_len > total_read
+                || matches!(file.read(&mut probe), Ok(n) if n > 0);
+            if has_more {
+                findings.push(PreflightFinding {
+                    severity: "warning".to_string(),
+                    rule: "oversized_binary_partial_scan".to_string(),
+                    file: rel.to_string(),
+                    line: None,
+                    message: format!(
+                        "文件 `{rel}` 超过 32 MiB 扫描上限（总大小 {} 字节，仅扫描前 32 MiB），请确认其中不包含敏感密钥或凭据。",
+                        file_len.max(total_read)
+                    ),
+                });
+            }
+            break;
+        }
+
+        let keep_overlap = buf.len().min(SECRET_SCAN_OVERLAP_BYTES);
+        let mut drop_len = buf.len().saturating_sub(keep_overlap);
+        if let Some((endian, bom_offset)) = utf16 {
+            let start_off = if buf_file_offset == 0 { bom_offset } else { 0 };
+            if drop_len > start_off && (drop_len - start_off) % 2 != 0 {
+                drop_len -= 1;
+            }
+            if drop_len > start_off {
+                let dropped_u16_newlines = buf[start_off..drop_len]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .filter(|&&p| {
+                        let cu = match endian {
+                            Utf16Endian::Little => u16::from_le_bytes(p),
+                            Utf16Endian::Big => u16::from_be_bytes(p),
+                        };
+                        cu == b'\n' as u16
+                    })
+                    .count() as u32;
+                utf16_lines_before_buf = utf16_lines_before_buf.saturating_add(dropped_u16_newlines);
+            }
+        }
+        newlines_before_buf = newlines_before_buf
+            .saturating_add(buf[..drop_len].iter().filter(|&&b| b == b'\n').count() as u32);
+        buf.drain(..drop_len);
+        buf_file_offset += drop_len as u64;
+
+        let remaining = (SECRET_SCAN_MAX_BYTES - total_read) as usize;
+        let to_read = remaining.min(SECRET_SCAN_CHUNK_BYTES);
+        let n = read_up_to(&mut file, &mut chunk_buf[..to_read])
+            .map_err(|e| format!("读取文件 `{rel}` 内容失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if n < to_read {
+            hit_eof = true;
+        }
+        let next_slice = &chunk_buf[..n];
+        if !is_binary && next_slice.contains(&0) {
+            is_binary = true;
+            is_non_utf8 = true;
+        }
+        total_read += n as u64;
+        buf.extend_from_slice(next_slice);
+    }
+
+    Ok(())
 }
 
 fn is_disallowed_dotenv_filename(name: &str) -> bool {
@@ -471,6 +1004,15 @@ pub fn run_release_preflight(project_root: &Path) -> ReleasePreflightReport {
                 message: format_external_shared_resource_warning(&ext),
             });
         }
+        for (svc_name, image_ref) in collect_registry_build_image_services(&doc) {
+            findings.push(PreflightFinding {
+                severity: "warning".to_string(),
+                rule: "COMPOSE_BUILD_REGISTRY_IMAGE_PRESERVED".to_string(),
+                file: compose_rel.to_string(),
+                line: None,
+                message: format_registry_build_image_warning(&svc_name, &image_ref),
+            });
+        }
     }
 
     let error_count = findings.iter().filter(|f| f.severity == "error").count() as u32;
@@ -702,11 +1244,12 @@ pub fn prepare_release_bundle(
             })
         })
         .collect();
-    let advisory_warnings: Vec<String> = plan
+    let mut advisory_warnings: Vec<String> = plan
         .external_shared_resources
         .iter()
         .map(format_external_shared_resource_warning)
         .collect();
+    advisory_warnings.extend(plan.extra_advisory_warnings.iter().cloned());
 
     let manifest = serde_json::json!({
         "schema_version": "1.0",
@@ -824,9 +1367,8 @@ pub fn export_release_archive(
     }
 
     fs::rename(&tmp_path, &archive_path).map_err(|e| format!("提交交付归档失败: {e}"))?;
-    let archive_data = fs::read(&archive_path).map_err(|e| format!("读取交付归档失败: {e}"))?;
-    let archive_bytes = archive_data.len() as u64;
-    let sha256 = sha256_hex(&archive_data);
+    let (sha256, archive_bytes) = sha256_file_streaming(&archive_path)
+        .map_err(|e| format!("计算交付归档 SHA-256 失败: {e}"))?;
 
     let history_rec = DeployHistoryRecord {
         timestamp: Utc::now().to_rfc3339(),
@@ -856,12 +1398,6 @@ pub fn export_release_archive(
 }
 
 fn scan_dir(root: &Path, dir: &Path, findings: &mut Vec<PreflightFinding>) {
-    static LOCAL_URL_RE: OnceLock<Regex> = OnceLock::new();
-
-    let secrets = secret_regexes();
-    let local_url_re = LOCAL_URL_RE
-        .get_or_init(|| Regex::new(r"https?://(localhost|127\.0\.0\.1)(:\d+)?").unwrap());
-
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -902,41 +1438,19 @@ fn scan_dir(root: &Path, dir: &Path, findings: &mut Vec<PreflightFinding>) {
             continue;
         }
 
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        for (idx, line) in content.lines().enumerate() {
-            let line_no = (idx + 1) as u32;
-            for (rule, re) in secrets {
-                if re.is_match(line) {
-                    findings.push(PreflightFinding {
-                        severity: "error".to_string(),
-                        rule: (*rule).to_string(),
-                        file: rel.clone(),
-                        line: Some(line_no),
-                        message: "源码中检测到疑似敏感密钥/私钥明文，请抽离至环境变量。".to_string(),
-                    });
-                }
-            }
-            if !rel.ends_with(".md")
-                && !rel.ends_with(".toml")
-                && rel != "wpmmcc.json"
-                && local_url_re.is_match(line)
-            {
-                findings.push(PreflightFinding {
-                    severity: "warning".to_string(),
-                    rule: "HARDCODED_LOCAL_URL".to_string(),
-                    file: rel.clone(),
-                    line: Some(line_no),
-                    message: "检测到硬编码本地地址，建议改由环境变量注入以便上线部署。".to_string(),
-                });
-            }
+        if let Err(err) = scan_file_for_secrets_and_urls(&path, &rel, &name, true, false, findings) {
+            findings.push(PreflightFinding {
+                severity: "warning".to_string(),
+                rule: "UNREADABLE_FILE_SKIPPED".to_string(),
+                file: rel,
+                line: None,
+                message: err,
+            });
         }
     }
 }
 
 fn scan_deliverable_dist_dir(root: &Path, dir: &Path, findings: &mut Vec<PreflightFinding>) {
-    let secrets = secret_regexes();
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -978,38 +1492,19 @@ fn scan_deliverable_dist_dir(root: &Path, dir: &Path, findings: &mut Vec<Preflig
             });
             continue;
         }
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        if name.ends_with(".env") && wpmmcc_env_providers::redact_secrets(&content) != content {
+        if let Err(err) = scan_file_for_secrets_and_urls(&path, &rel, &name, false, true, findings) {
             findings.push(PreflightFinding {
                 severity: "error".to_string(),
-                rule: "SECRET_ENV_FILE".to_string(),
-                file: rel.clone(),
+                rule: "UNREADABLE_DIST_FILE".to_string(),
+                file: rel,
                 line: None,
-                message: "交付静态目录 dist/ 的环境文件包含明文敏感密钥，已阻止打包。".to_string(),
+                message: err,
             });
-            continue;
-        }
-        for (idx, line) in content.lines().enumerate() {
-            let line_no = (idx + 1) as u32;
-            for (rule, re) in secrets {
-                if re.is_match(line) {
-                    findings.push(PreflightFinding {
-                        severity: "error".to_string(),
-                        rule: (*rule).to_string(),
-                        file: rel.clone(),
-                        line: Some(line_no),
-                        message: "交付静态目录 dist/ 中检测到敏感密钥/私钥明文，已阻止打包。".to_string(),
-                    });
-                }
-            }
         }
     }
 }
 
 fn validate_deliverable_dist_tree(root: &Path, dir: &Path) -> Result<(), String> {
-    let secrets = secret_regexes();
     let entries = fs::read_dir(dir).map_err(|e| format!("读取 dist/ 目录失败: {e}"))?;
     for entry in entries.flatten() {
         let ft = entry
@@ -1035,19 +1530,13 @@ fn validate_deliverable_dist_tree(root: &Path, dir: &Path) -> Result<(), String>
         if is_disallowed_dotenv_filename(&name) {
             return Err(format!("交付目录 dist/ 禁止包含真实环境文件 `{rel}`"));
         }
-        if let Ok(content) = fs::read_to_string(&path) {
-            if name.ends_with(".env") && wpmmcc_env_providers::redact_secrets(&content) != content {
-                return Err(format!(
-                    "交付目录 dist/ 中的环境文件 `{rel}` 包含明文敏感密钥，已阻止打包"
-                ));
-            }
-            for (_rule, re) in secrets {
-                if re.is_match(&content) {
-                    return Err(format!(
-                        "交付目录 dist/ 中的文件 `{rel}` 包含明文敏感密钥，已阻止打包"
-                    ));
-                }
-            }
+        let mut file_findings = Vec::new();
+        scan_file_for_secrets_and_urls(&path, &rel, &name, false, true, &mut file_findings)?;
+        if let Some(err_finding) = file_findings.into_iter().find(|f| f.severity == "error") {
+            return Err(format!(
+                "交付目录 dist/ 中的文件 `{rel}` 未通过密钥安全门禁（{}）：{}",
+                err_finding.rule, err_finding.message
+            ));
         }
     }
     Ok(())
@@ -1195,9 +1684,9 @@ fn backup_prior_release_bundle(
     let mut archive_sha256 = None;
     let mut copied_archive_name = None;
     if prior_archive.is_file() && !is_symlink_path(prior_archive) {
-        if let Ok(bytes) = fs::read(prior_archive) {
-            archive_size = bytes.len() as u64;
-            archive_sha256 = Some(sha256_hex(&bytes));
+        if let Ok((sha, sz)) = sha256_file_streaming(prior_archive) {
+            archive_size = sz;
+            archive_sha256 = Some(sha);
         }
         if let Some(fname) = prior_archive.file_name().and_then(|s| s.to_str()) {
             fs::copy(prior_archive, backup_dir.join(fname)).map_err(|e| e.to_string())?;
@@ -1320,6 +1809,7 @@ struct DeploymentPlan {
     excluded_secret_files: BTreeSet<String>,
     secret_files: Vec<ComposeSecretFileEntry>,
     external_shared_resources: Vec<ComposeExternalResourceNote>,
+    extra_advisory_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1515,49 +2005,25 @@ fn build_monorepo_fullstack_plan(
             (df, hc)
         }
         MonorepoApiStack::Node => {
-            let node_ver = declared_runtimes
-                .get("node")
-                .map(String::as_str)
-                .unwrap_or("20");
-            let pkg_path = project_root.join("services/api/package.json");
+            let api_dir = project_root.join("services/api");
+            let pkg_path = api_dir.join("package.json");
             let pkg: serde_json::Value = fs::read_to_string(&pkg_path)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_else(|| serde_json::json!({}));
-            let scripts = pkg.get("scripts").and_then(|v| v.as_object());
-            let has_build = scripts.is_some_and(|s| s.contains_key("build"));
-            let has_start = scripts.is_some_and(|s| s.contains_key("start"));
-            let main_field = pkg
-                .get("main")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-
-            let build_step = if has_build {
-                "RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi\nRUN npm run build\n"
-            } else {
-                "RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi\n"
-            };
-
-            let api_cmd = if has_start {
-                "CMD [\"npm\", \"run\", \"start\"]".to_string()
-            } else if let Some(main_js) = main_field {
-                format!("CMD [\"node\", {main_js:?}]")
-            } else if let Some(found_js) = ["server.js", "index.js", "dist/index.js"]
-                .into_iter()
-                .find(|rel| project_root.join("services/api").join(rel).is_file())
-            {
-                format!("CMD [\"node\", {found_js:?}]")
-            } else {
-                "CMD [\"npm\", \"start\"]".to_string()
-            };
-
-            let df = format!(
-                "# Generated by wpmmcc-dev (monorepo-api-node / {profile})\nFROM node:{node_ver}-alpine\nWORKDIR /app\nCOPY app/services/api/ /app/\n{build_step}RUN chown -R node:node /app\nENV NODE_ENV=production\nENV HOST=0.0.0.0\nENV BIND_HOST=0.0.0.0\nENV PORT=8080\nEXPOSE 8080\nUSER node\n{api_cmd}\n",
-                profile = project.profile.as_str(),
-            );
-            let hc = r#"["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '8080') + '/health').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))\""]"#;
-            (df, hc)
+            render_js_dockerfile_and_healthcheck(
+                project_root,
+                &api_dir,
+                "app/services/api/",
+                &pkg,
+                &declared_runtimes,
+                "20",
+                "monorepo-api-node",
+                project.profile.as_str(),
+                "/health",
+                true,
+                false,
+            )
         }
         MonorepoApiStack::Go => {
             let build_pkg = if project_root.join("services/api/cmd/api/main.go").is_file() {
@@ -1606,6 +2072,7 @@ fn build_monorepo_fullstack_plan(
         excluded_secret_files: BTreeSet::new(),
         secret_files: Vec::new(),
         external_shared_resources: Vec::new(),
+        extra_advisory_warnings: Vec::new(),
     })
 }
 
@@ -1661,6 +2128,7 @@ fn detect_deployment_plan(
             excluded_secret_files: adapted.excluded_secret_files,
             secret_files: adapted.secret_files,
             external_shared_resources: adapted.external_shared_resources,
+            extra_advisory_warnings: adapted.advisory_warnings,
         });
     }
 
@@ -1684,6 +2152,7 @@ fn detect_deployment_plan(
                 excluded_secret_files: adapted.excluded_secret_files,
                 secret_files: adapted.secret_files,
                 external_shared_resources: adapted.external_shared_resources,
+                extra_advisory_warnings: adapted.advisory_warnings,
             });
         }
     }
@@ -1709,6 +2178,7 @@ fn detect_deployment_plan(
             excluded_secret_files: BTreeSet::new(),
             secret_files: Vec::new(),
             external_shared_resources: Vec::new(),
+            extra_advisory_warnings: Vec::new(),
         });
     }
 
@@ -1725,6 +2195,7 @@ fn detect_deployment_plan(
         let pkg_path = project_root.join(&pkg_rel);
         if pkg_path.is_file() {
             return Ok(build_node_plan(
+                project_root,
                 project,
                 clean_ver,
                 &pkg_path,
@@ -3253,7 +3724,6 @@ fn rewrite_build_value(
         YamlValue::Mapping(entries) => {
             let mut effective_ctx_segs = base_segs.to_vec();
             let mut has_context = false;
-            let mut has_dockerfile = false;
 
             for (k, v) in entries.iter_mut() {
                 if k == "context"
@@ -3270,8 +3740,6 @@ fn rewrite_build_value(
                         effective_ctx_segs = segs.clone();
                         sc.value = format_app_rel_from_segments(&segs);
                     }
-                } else if k == "dockerfile" {
-                    has_dockerfile = true;
                 } else if k == "additional_contexts" {
                     match v {
                         YamlValue::Mapping(ac_map) => {
@@ -3325,7 +3793,7 @@ fn rewrite_build_value(
                 }
             }
 
-            if has_dockerfile && !has_context {
+            if !has_context {
                 entries.insert(
                     0,
                     (
@@ -3421,6 +3889,58 @@ struct AdaptedComposeOutput {
     excluded_secret_files: BTreeSet<String>,
     secret_files: Vec<ComposeSecretFileEntry>,
     external_shared_resources: Vec<ComposeExternalResourceNote>,
+    advisory_warnings: Vec<String>,
+}
+
+fn image_has_explicit_registry(image: &str) -> bool {
+    let trimmed = image.trim();
+    let Some((first_seg, _)) = trimmed.split_once('/') else {
+        return false;
+    };
+    let seg = first_seg.trim();
+    !seg.is_empty()
+        && (seg.contains('.') || seg.contains(':') || seg.eq_ignore_ascii_case("localhost"))
+}
+
+fn format_registry_build_image_warning(svc_name: &str, image_ref: &str) -> String {
+    format!(
+        "Compose 服务 `{svc_name}` 同时声明了 `build` 与带显式远端镜像仓库域名的 `image: {image_ref}`；交付包已原样保留该镜像名称以避免破坏镜像推送流程，请确认目标主机不存在跨项目标签覆盖冲突。"
+    )
+}
+
+fn collect_registry_build_image_services(doc: &YamlValue) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let YamlValue::Mapping(top_entries) = doc else {
+        return out;
+    };
+    let Some(YamlValue::Mapping(services)) = top_entries
+        .iter()
+        .find_map(|(k, v)| (k == "services").then_some(v))
+    else {
+        return out;
+    };
+    for (svc_name, svc_val) in services {
+        let YamlValue::Mapping(entries) = svc_val else {
+            continue;
+        };
+        let has_build = entries.iter().any(|(k, _)| k == "build");
+        if !has_build {
+            continue;
+        }
+        if let Some(img) = entries.iter().find_map(|(k, v)| {
+            if k == "image"
+                && let YamlValue::Scalar(sc) = v
+            {
+                Some(sc.value.trim())
+            } else {
+                None
+            }
+        }) && image_has_explicit_registry(img)
+        {
+            out.push((svc_name.clone(), img.to_string()));
+        }
+    }
+    out
 }
 
 fn set_rewritten_scalar(sc: &mut YamlScalar, new_val: String) {
@@ -3789,6 +4309,7 @@ fn adapt_compose_for_prod(
     let mut secret_files: Vec<ComposeSecretFileEntry> = Vec::new();
     let mut seen_secret_names: BTreeSet<String> = BTreeSet::new();
     let mut external_shared_resources: Vec<ComposeExternalResourceNote> = Vec::new();
+    let mut advisory_warnings: Vec<String> = Vec::new();
     let mut seen_image_services: BTreeSet<String> = BTreeSet::new();
 
     // M-10: Unconditionally override any pre-existing top-level `name:` with `compose_ns`.
@@ -3844,10 +4365,7 @@ fn adapt_compose_for_prod(
                         && let YamlValue::Scalar(sc) = rv
                     {
                         let trimmed = sc.value.trim();
-                        if !trimmed.is_empty()
-                            && !trimmed.starts_with('$')
-                            && !trimmed.starts_with(&prefix)
-                        {
+                        if !trimmed.is_empty() && !trimmed.starts_with(&prefix) {
                             set_rewritten_scalar(sc, format!("{compose_ns}-{trimmed}"));
                         }
                     }
@@ -3898,16 +4416,20 @@ fn adapt_compose_for_prod(
         } else if top_key == "services"
             && let YamlValue::Mapping(services) = top_val
         {
+            // F-01: Map original local image names rewritten on `build + image` services to their
+            // new namespaced image tag so image-only sibling services in the same file stay in sync.
+            let mut rewritten_local_images: BTreeMap<String, String> = BTreeMap::new();
+
             for (svc_name, svc_val) in services.iter_mut() {
                 let YamlValue::Mapping(svc_entries) = svc_val else {
                     continue;
                 };
-                let mut has_image = false;
+                let mut image_idx: Option<usize> = None;
                 let mut has_build = false;
 
-                for (sk, sv) in svc_entries.iter_mut() {
+                for (idx, (sk, sv)) in svc_entries.iter_mut().enumerate() {
                     match sk.as_str() {
-                        "image" => has_image = true,
+                        "image" => image_idx = Some(idx),
                         "build" => {
                             has_build = true;
                             rewrite_build_value(sv, project_root, &base_segs, &mut explicit_assets)?;
@@ -3927,10 +4449,7 @@ fn adapt_compose_for_prod(
                             if let YamlValue::Scalar(sc) = sv {
                                 let trimmed = sc.value.trim();
                                 let prefix = format!("{compose_ns}-");
-                                if !trimmed.is_empty()
-                                    && !trimmed.starts_with('$')
-                                    && !trimmed.starts_with(&prefix)
-                                {
+                                if !trimmed.is_empty() && !trimmed.starts_with(&prefix) {
                                     set_rewritten_scalar(sc, format!("{compose_ns}-{trimmed}"));
                                 }
                             }
@@ -3979,16 +4498,60 @@ fn adapt_compose_for_prod(
                     }
                 }
 
-                if has_build && !has_image && !svc_name.trim().is_empty() {
-                    let safe_svc =
-                        allocate_unique_image_service_name(svc_name, &mut seen_image_services);
-                    svc_entries.insert(
-                        0,
-                        (
-                            "image".to_string(),
-                            YamlValue::plain(format!("{compose_ns}-{safe_svc}:{clean_ver}")),
-                        ),
-                    );
+                if has_build && !svc_name.trim().is_empty() {
+                    match image_idx {
+                        None => {
+                            let safe_svc = allocate_unique_image_service_name(
+                                svc_name,
+                                &mut seen_image_services,
+                            );
+                            svc_entries.insert(
+                                0,
+                                (
+                                    "image".to_string(),
+                                    YamlValue::plain(format!("{compose_ns}-{safe_svc}:{clean_ver}")),
+                                ),
+                            );
+                        }
+                        Some(idx) => {
+                            if let YamlValue::Scalar(sc) = &mut svc_entries[idx].1 {
+                                let orig = sc.value.trim().to_string();
+                                if image_has_explicit_registry(&orig) {
+                                    advisory_warnings
+                                        .push(format_registry_build_image_warning(svc_name, &orig));
+                                } else {
+                                    let safe_svc = allocate_unique_image_service_name(
+                                        svc_name,
+                                        &mut seen_image_services,
+                                    );
+                                    let rewritten = format!("{compose_ns}-{safe_svc}:{clean_ver}");
+                                    set_rewritten_scalar(sc, rewritten.clone());
+                                    if !orig.is_empty() {
+                                        rewritten_local_images.entry(orig).or_insert(rewritten);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !rewritten_local_images.is_empty() {
+                for (_, svc_val) in services.iter_mut() {
+                    let YamlValue::Mapping(svc_entries) = svc_val else {
+                        continue;
+                    };
+                    if svc_entries.iter().any(|(k, _)| k == "build") {
+                        continue;
+                    }
+                    for (sk, sv) in svc_entries.iter_mut() {
+                        if sk == "image"
+                            && let YamlValue::Scalar(sc) = sv
+                            && let Some(new_img) = rewritten_local_images.get(sc.value.trim())
+                        {
+                            set_rewritten_scalar(sc, new_img.clone());
+                        }
+                    }
                 }
             }
         }
@@ -4010,6 +4573,7 @@ fn adapt_compose_for_prod(
         excluded_secret_files,
         secret_files,
         external_shared_resources,
+        advisory_warnings,
     })
 }
 
@@ -4083,6 +4647,386 @@ fn parse_toml_string_value(raw: &str) -> Option<&str> {
         .or_else(|| t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
 }
 
+/// Supported JavaScript/TypeScript package managers detected for generated Dockerfiles (`A9`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsPackageManager {
+    Pnpm,
+    Yarn,
+    Bun,
+    Npm,
+}
+
+impl JsPackageManager {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pnpm => "pnpm",
+            Self::Yarn => "yarn",
+            Self::Bun => "bun",
+            Self::Npm => "npm",
+        }
+    }
+}
+
+fn parse_js_pm_token(raw: &str) -> Option<JsPackageManager> {
+    let trimmed = raw.trim();
+    let head = trimmed.split('@').next().unwrap_or(trimmed).trim();
+    match head.to_ascii_lowercase().as_str() {
+        "pnpm" => Some(JsPackageManager::Pnpm),
+        "yarn" => Some(JsPackageManager::Yarn),
+        "bun" => Some(JsPackageManager::Bun),
+        "npm" => Some(JsPackageManager::Npm),
+        _ => None,
+    }
+}
+
+fn inspect_workspace_pm_entry(
+    key: &str,
+    raw_val: &str,
+    explicit_pm: &mut Option<JsPackageManager>,
+    runtime_pm: &mut Option<JsPackageManager>,
+) {
+    let k = key.trim();
+    let val = parse_toml_string_value(raw_val);
+    if matches!(k, "package_manager" | "packageManager" | "pm") {
+        if let Some(pm) = val.and_then(parse_js_pm_token)
+            && explicit_pm.is_none()
+        {
+            *explicit_pm = Some(pm);
+        }
+    } else if let Some(pm) = parse_js_pm_token(k)
+        && val.is_some_and(|v| !v.trim().is_empty())
+        && runtime_pm.is_none()
+    {
+        *runtime_pm = Some(pm);
+    }
+}
+
+fn extract_workspace_js_pm(project_root: &Path) -> Option<JsPackageManager> {
+    if ensure_no_symlink_components_and_contained(project_root, "workspace.toml", false).is_err() {
+        return None;
+    }
+    let raw = fs::read_to_string(project_root.join("workspace.toml")).ok()?;
+    let mut in_runtimes_table = false;
+    let mut explicit_pm: Option<JsPackageManager> = None;
+    let mut runtime_pm: Option<JsPackageManager> = None;
+    let mut provider_pm: Option<JsPackageManager> = None;
+
+    for raw_line in raw.lines() {
+        let line = strip_toml_inline_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = line.trim_start_matches('[').trim_end_matches(']').trim();
+            in_runtimes_table = header == "runtimes" || header.ends_with(".runtimes");
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let lhs = lhs.trim();
+        let rhs = rhs.trim();
+        if in_runtimes_table {
+            inspect_workspace_pm_entry(lhs, rhs, &mut explicit_pm, &mut runtime_pm);
+        } else if let Some(rt_key) = lhs.strip_prefix("runtimes.") {
+            inspect_workspace_pm_entry(rt_key, rhs, &mut explicit_pm, &mut runtime_pm);
+        } else if lhs == "runtimes" && rhs.starts_with('{') && rhs.ends_with('}') {
+            let inner = &rhs[1..rhs.len() - 1];
+            for entry in inner.split(',') {
+                if let Some((ek, ev)) = entry.split_once('=') {
+                    inspect_workspace_pm_entry(ek, ev, &mut explicit_pm, &mut runtime_pm);
+                }
+            }
+        } else if matches!(lhs, "package_manager" | "packageManager" | "pm") {
+            if let Some(pm) = parse_toml_string_value(rhs).and_then(parse_js_pm_token)
+                && explicit_pm.is_none()
+            {
+                explicit_pm = Some(pm);
+            }
+        } else if lhs == "provider"
+            && let Some(pm) = parse_toml_string_value(rhs).and_then(parse_js_pm_token)
+            && provider_pm.is_none()
+        {
+            provider_pm = Some(pm);
+        }
+    }
+
+    explicit_pm.or(runtime_pm).or(provider_pm)
+}
+
+/// Detect the JS package manager by priority (`A9`):
+/// `workspace.toml` declared runtime/pm -> `package.json#packageManager` -> lockfile -> fallback `npm`.
+pub fn detect_js_package_manager(
+    project_root: &Path,
+    pkg_dir: &Path,
+    pkg_json: &serde_json::Value,
+) -> JsPackageManager {
+    if let Some(pm) = extract_workspace_js_pm(project_root) {
+        return pm;
+    }
+
+    if let Some(pm) = pkg_json
+        .get("packageManager")
+        .and_then(|v| v.as_str())
+        .and_then(parse_js_pm_token)
+    {
+        return pm;
+    }
+
+    if pkg_dir != project_root {
+        let root_pkg_path = project_root.join("package.json");
+        if !is_symlink_path(&root_pkg_path)
+            && root_pkg_path.is_file()
+            && let Ok(raw) = fs::read_to_string(&root_pkg_path)
+            && let Ok(root_pkg) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(pm) = root_pkg
+                .get("packageManager")
+                .and_then(|v| v.as_str())
+                .and_then(parse_js_pm_token)
+        {
+            return pm;
+        }
+    }
+
+    let search_dirs: Vec<&Path> = if pkg_dir != project_root {
+        vec![pkg_dir, project_root]
+    } else {
+        vec![pkg_dir]
+    };
+    let lock_candidates: &[(&str, JsPackageManager)] = &[
+        ("pnpm-lock.yaml", JsPackageManager::Pnpm),
+        ("yarn.lock", JsPackageManager::Yarn),
+        ("bun.lock", JsPackageManager::Bun),
+        ("bun.lockb", JsPackageManager::Bun),
+        ("package-lock.json", JsPackageManager::Npm),
+    ];
+    for dir in search_dirs {
+        for (fname, pm) in lock_candidates {
+            let p = dir.join(fname);
+            if !is_symlink_path(&p) && p.is_file() {
+                return *pm;
+            }
+        }
+    }
+
+    JsPackageManager::Npm
+}
+
+fn find_lockfile_copy_path(
+    project_root: &Path,
+    pkg_dir: &Path,
+    copy_src: &str,
+    candidates: &[&str],
+) -> Option<String> {
+    for fname in candidates {
+        let local = pkg_dir.join(fname);
+        if !is_symlink_path(&local) && local.is_file() {
+            return Some(format!("{copy_src}{fname}"));
+        }
+    }
+    if pkg_dir != project_root {
+        for fname in candidates {
+            let root_p = project_root.join(fname);
+            if !is_symlink_path(&root_p) && root_p.is_file() {
+                return Some(format!("app/{fname}"));
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_js_dockerfile_and_healthcheck(
+    project_root: &Path,
+    pkg_dir: &Path,
+    copy_src: &str,
+    pkg: &serde_json::Value,
+    declared_runtimes: &BTreeMap<String, String>,
+    default_node_ver: &str,
+    header_kind: &str,
+    profile: &str,
+    health_path: &str,
+    include_bind_host_env: bool,
+    allow_preview_fallback: bool,
+) -> (String, &'static str) {
+    let pm = detect_js_package_manager(project_root, pkg_dir, pkg);
+    let scripts = pkg.get("scripts").and_then(|v| v.as_object());
+    let has_build = scripts.is_some_and(|s| s.contains_key("build"));
+    let has_start = scripts.is_some_and(|s| s.contains_key("start"));
+    let has_preview = scripts.is_some_and(|s| s.contains_key("preview"));
+    let main_field = pkg
+        .get("main")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let found_entry_js = (!allow_preview_fallback).then(|| {
+        ["server.js", "index.js", "dist/index.js"]
+            .into_iter()
+            .find(|rel| pkg_dir.join(rel).is_file())
+    }).flatten();
+
+    let node_ver = declared_runtimes
+        .get("node")
+        .map(String::as_str)
+        .unwrap_or(default_node_ver);
+    let bun_ver = declared_runtimes
+        .get("bun")
+        .map(String::as_str)
+        .unwrap_or("1");
+
+    let (base_image, user_name, copy_and_install, cmd_line, hc) = match pm {
+        JsPackageManager::Pnpm => {
+            let lock = find_lockfile_copy_path(project_root, pkg_dir, copy_src, &["pnpm-lock.yaml"]);
+            let prod_flag = if has_build { "" } else { " --prod" };
+            let install = if let Some(lock_src) = lock {
+                format!(
+                    "COPY {copy_src}package.json {lock_src} /app/\nRUN corepack enable && pnpm install --frozen-lockfile{prod_flag}\nCOPY {copy_src} /app/\n{}",
+                    if has_build { "RUN pnpm run build\n" } else { "" }
+                )
+            } else {
+                format!(
+                    "COPY {copy_src}package.json /app/\nRUN corepack enable && if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile{prod_flag}; else pnpm install{prod_flag}; fi\nCOPY {copy_src} /app/\n{}",
+                    if has_build { "RUN pnpm run build\n" } else { "" }
+                )
+            };
+            let cmd = if has_start {
+                "CMD [\"pnpm\", \"run\", \"start\"]".to_string()
+            } else if let Some(main_js) = main_field {
+                format!("CMD [\"node\", {main_js:?}]")
+            } else if let Some(found_js) = found_entry_js {
+                format!("CMD [\"node\", {found_js:?}]")
+            } else if allow_preview_fallback && has_preview {
+                "CMD [\"pnpm\", \"run\", \"preview\", \"--\", \"--host\", \"0.0.0.0\", \"--port\", \"8080\"]"
+                    .to_string()
+            } else {
+                "CMD [\"pnpm\", \"start\"]".to_string()
+            };
+            let hc = if health_path == "/health" {
+                r#"["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '8080') + '/health').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))\""]"#
+            } else {
+                r#"["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '8080') + '/').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))\""]"#
+            };
+            (format!("node:{node_ver}-alpine"), "node", install, cmd, hc)
+        }
+        JsPackageManager::Yarn => {
+            let lock = find_lockfile_copy_path(project_root, pkg_dir, copy_src, &["yarn.lock"]);
+            let prod_flag = if has_build { "" } else { " --production" };
+            let install = if let Some(lock_src) = lock {
+                format!(
+                    "COPY {copy_src}package.json {lock_src} /app/\nRUN corepack enable && yarn install --frozen-lockfile{prod_flag}\nCOPY {copy_src} /app/\n{}",
+                    if has_build { "RUN yarn build\n" } else { "" }
+                )
+            } else {
+                format!(
+                    "COPY {copy_src}package.json /app/\nRUN corepack enable && if [ -f yarn.lock ]; then yarn install --frozen-lockfile{prod_flag}; else yarn install{prod_flag}; fi\nCOPY {copy_src} /app/\n{}",
+                    if has_build { "RUN yarn build\n" } else { "" }
+                )
+            };
+            let cmd = if has_start {
+                "CMD [\"yarn\", \"start\"]".to_string()
+            } else if let Some(main_js) = main_field {
+                format!("CMD [\"node\", {main_js:?}]")
+            } else if let Some(found_js) = found_entry_js {
+                format!("CMD [\"node\", {found_js:?}]")
+            } else if allow_preview_fallback && has_preview {
+                "CMD [\"yarn\", \"preview\", \"--host\", \"0.0.0.0\", \"--port\", \"8080\"]"
+                    .to_string()
+            } else {
+                "CMD [\"yarn\", \"start\"]".to_string()
+            };
+            let hc = if health_path == "/health" {
+                r#"["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '8080') + '/health').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))\""]"#
+            } else {
+                r#"["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '8080') + '/').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))\""]"#
+            };
+            (format!("node:{node_ver}-alpine"), "node", install, cmd, hc)
+        }
+        JsPackageManager::Bun => {
+            let lock = find_lockfile_copy_path(
+                project_root,
+                pkg_dir,
+                copy_src,
+                &["bun.lock", "bun.lockb"],
+            );
+            let prod_flag = if has_build { "" } else { " --production" };
+            let install = if let Some(lock_src) = lock {
+                format!(
+                    "COPY {copy_src}package.json {lock_src} /app/\nRUN bun install --frozen-lockfile{prod_flag}\nCOPY {copy_src} /app/\n{}",
+                    if has_build { "RUN bun run build\n" } else { "" }
+                )
+            } else {
+                format!(
+                    "COPY {copy_src}package.json /app/\nRUN if [ -f bun.lock ] || [ -f bun.lockb ]; then bun install --frozen-lockfile{prod_flag}; else bun install{prod_flag}; fi\nCOPY {copy_src} /app/\n{}",
+                    if has_build { "RUN bun run build\n" } else { "" }
+                )
+            };
+            let cmd = if has_start {
+                "CMD [\"bun\", \"run\", \"start\"]".to_string()
+            } else if let Some(main_js) = main_field {
+                format!("CMD [\"bun\", \"run\", {main_js:?}]")
+            } else if let Some(found_js) = found_entry_js {
+                format!("CMD [\"bun\", \"run\", {found_js:?}]")
+            } else if allow_preview_fallback && has_preview {
+                "CMD [\"bun\", \"run\", \"preview\", \"--\", \"--host\", \"0.0.0.0\", \"--port\", \"8080\"]"
+                    .to_string()
+            } else {
+                "CMD [\"bun\", \"start\"]".to_string()
+            };
+            let hc = if health_path == "/health" {
+                r#"["CMD-SHELL", "bun -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '8080') + '/health').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))\""]"#
+            } else {
+                r#"["CMD-SHELL", "bun -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '8080') + '/').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))\""]"#
+            };
+            (format!("oven/bun:{bun_ver}-alpine"), "bun", install, cmd, hc)
+        }
+        JsPackageManager::Npm => {
+            let lock =
+                find_lockfile_copy_path(project_root, pkg_dir, copy_src, &["package-lock.json"]);
+            let prod_flag = if has_build { "" } else { " --omit=dev" };
+            let install = if let Some(lock_src) = lock {
+                format!(
+                    "COPY {copy_src}package.json {lock_src} /app/\nRUN npm ci{prod_flag}\nCOPY {copy_src} /app/\n{}",
+                    if has_build { "RUN npm run build\n" } else { "" }
+                )
+            } else {
+                format!(
+                    "COPY {copy_src}package.json /app/\nRUN if [ -f package-lock.json ]; then npm ci{prod_flag}; else npm install{prod_flag}; fi\nCOPY {copy_src} /app/\n{}",
+                    if has_build { "RUN npm run build\n" } else { "" }
+                )
+            };
+            let cmd = if has_start {
+                "CMD [\"npm\", \"run\", \"start\"]".to_string()
+            } else if let Some(main_js) = main_field {
+                format!("CMD [\"node\", {main_js:?}]")
+            } else if let Some(found_js) = found_entry_js {
+                format!("CMD [\"node\", {found_js:?}]")
+            } else if allow_preview_fallback && has_preview {
+                "CMD [\"npm\", \"run\", \"preview\", \"--\", \"--host\", \"0.0.0.0\", \"--port\", \"8080\"]"
+                    .to_string()
+            } else {
+                "CMD [\"npm\", \"start\"]".to_string()
+            };
+            let hc = if health_path == "/health" {
+                r#"["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '8080') + '/health').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))\""]"#
+            } else {
+                r#"["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '8080') + '/').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))\""]"#
+            };
+            (format!("node:{node_ver}-alpine"), "node", install, cmd, hc)
+        }
+    };
+
+    let host_env = if include_bind_host_env {
+        "ENV HOST=0.0.0.0\nENV BIND_HOST=0.0.0.0\n"
+    } else {
+        ""
+    };
+    let df = format!(
+        "# Generated by wpmmcc-dev ({header_kind} / {profile} / pm={pm_name})\nFROM {base_image}\nWORKDIR /app\n{copy_and_install}RUN chown -R {user_name}:{user_name} /app\nENV NODE_ENV=production\n{host_env}ENV PORT=8080\nEXPOSE 8080\nUSER {user_name}\n{cmd_line}\n",
+        pm_name = pm.as_str(),
+    );
+    (df, hc)
+}
+
 fn extract_workspace_runtimes(project_root: &Path) -> BTreeMap<String, String> {
     let mut runtimes = BTreeMap::new();
     if ensure_no_symlink_components_and_contained(project_root, "workspace.toml", false).is_err() {
@@ -4094,7 +5038,7 @@ fn extract_workspace_runtimes(project_root: &Path) -> BTreeMap<String, String> {
 
     let mut record = |key: &str, raw_val: &str| {
         let k = key.trim();
-        if !matches!(k, "python" | "node") {
+        if !matches!(k, "python" | "node" | "bun") {
             return;
         }
         if let Some(val) = parse_toml_string_value(raw_val)
@@ -4140,6 +5084,7 @@ fn extract_workspace_runtimes(project_root: &Path) -> BTreeMap<String, String> {
 }
 
 fn build_node_plan(
+    project_root: &Path,
     project: &WpmmccProject,
     clean_ver: &str,
     pkg_path: &Path,
@@ -4151,49 +5096,27 @@ fn build_node_plan(
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| serde_json::json!({}));
 
-    let scripts = pkg.get("scripts").and_then(|v| v.as_object());
-    let has_build = scripts.is_some_and(|s| s.contains_key("build"));
-    let has_start = scripts.is_some_and(|s| s.contains_key("start"));
-    let has_preview = scripts.is_some_and(|s| s.contains_key("preview"));
-    let main_field = pkg
-        .get("main")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
+    let pkg_dir = pkg_path.parent().unwrap_or(project_root);
     let copy_src = if subdir.is_empty() {
         "app/".to_string()
     } else {
         format!("app/{subdir}/")
     };
 
-    let build_step = if has_build {
-        "RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi\nRUN npm run build\n"
-    } else {
-        "RUN if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi\n"
-    };
-
-    let cmd_line = if has_start {
-        "CMD [\"npm\", \"run\", \"start\"]".to_string()
-    } else if let Some(main_js) = main_field {
-        format!("CMD [\"node\", {main_js:?}]")
-    } else if has_preview {
-        "CMD [\"npm\", \"run\", \"preview\", \"--\", \"--host\", \"0.0.0.0\", \"--port\", \"8080\"]"
-            .to_string()
-    } else {
-        "CMD [\"npm\", \"start\"]".to_string()
-    };
-
-    let node_ver = declared_runtimes
-        .get("node")
-        .map(String::as_str)
-        .unwrap_or("22");
-    let dockerfile = format!(
-        "# Generated by wpmmcc-dev (node / {profile})\nFROM node:{node_ver}-alpine\nWORKDIR /app\nCOPY {copy_src} /app/\n{build_step}RUN chown -R node:node /app\nENV NODE_ENV=production\nENV PORT=8080\nEXPOSE 8080\nUSER node\n{cmd_line}\n",
-        profile = project.profile.as_str(),
+    let (dockerfile, healthcheck) = render_js_dockerfile_and_healthcheck(
+        project_root,
+        pkg_dir,
+        &copy_src,
+        &pkg,
+        declared_runtimes,
+        "22",
+        "node",
+        project.profile.as_str(),
+        "/",
+        false,
+        true,
     );
 
-    let healthcheck = r#"["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:' + (process.env.PORT || '8080') + '/').then(r => process.exit(r.status < 500 ? 0 : 1)).catch(() => process.exit(1))\""]"#;
     let compose = render_compose_prod(
         project,
         clean_ver,
@@ -4214,6 +5137,7 @@ fn build_node_plan(
         excluded_secret_files: BTreeSet::new(),
         secret_files: Vec::new(),
         external_shared_resources: Vec::new(),
+        extra_advisory_warnings: Vec::new(),
     }
 }
 
@@ -4415,6 +5339,7 @@ fn detect_python_plan(
             excluded_secret_files: BTreeSet::new(),
             secret_files: Vec::new(),
             external_shared_resources: Vec::new(),
+            extra_advisory_warnings: Vec::new(),
         }));
     }
 
@@ -4438,6 +5363,7 @@ fn detect_python_plan(
         excluded_secret_files: BTreeSet::new(),
         secret_files: Vec::new(),
         external_shared_resources: Vec::new(),
+        extra_advisory_warnings: Vec::new(),
     }))
 }
 
@@ -4475,6 +5401,7 @@ fn build_rust_plan(
         excluded_secret_files: BTreeSet::new(),
         secret_files: Vec::new(),
         external_shared_resources: Vec::new(),
+        extra_advisory_warnings: Vec::new(),
     }
 }
 
@@ -4521,6 +5448,7 @@ fn build_static_nginx_plan(
         excluded_secret_files: BTreeSet::new(),
         secret_files: Vec::new(),
         external_shared_resources: Vec::new(),
+        extra_advisory_warnings: Vec::new(),
     }
 }
 
@@ -5500,6 +6428,98 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+fn sha256_file_streaming(path: &Path) -> Result<(String, u64), String> {
+    let file = File::open(path).map_err(|e| format!("打开文件失败: {e}"))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_bytes: u64 = 0;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("流式读取文件失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total_bytes = total_bytes.saturating_add(n as u64);
+    }
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((hex, total_bytes))
+}
+
+fn collect_export_manifest_entries(
+    root: &Path,
+    dir: &Path,
+    total_files: &mut u32,
+    total_bytes: &mut u64,
+    entries_out: &mut Vec<ReleaseExportFileEntry>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("遍历项目目录失败: {e}"))?;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if ft.is_dir() {
+            if should_skip_dir(root, dir, &name) {
+                continue;
+            }
+            collect_export_manifest_entries(root, &path, total_files, total_bytes, entries_out)?;
+        } else if ft.is_file() {
+            if SKIP_APP_FILES.contains(&name.as_str())
+                || name == ".env"
+                || (name.starts_with(".env.") && !name.ends_with(".example"))
+            {
+                continue;
+            }
+            let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            *total_files = total_files.saturating_add(1);
+            *total_bytes = total_bytes.saturating_add(bytes);
+            entries_out.push(ReleaseExportFileEntry {
+                path: rel_posix,
+                bytes,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Compute a pre-export content size manifest (`total_files`, `total_bytes`, top-10 `largest_files`)
+/// respecting clean app tree exclusions (`A11`).
+pub fn build_release_export_manifest(project_root: &Path) -> Result<ReleaseExportManifest, String> {
+    if !project_root.is_dir() {
+        return Err(format!("项目目录不存在: {}", project_root.display()));
+    }
+    let mut total_files: u32 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut files: Vec<ReleaseExportFileEntry> = Vec::new();
+    collect_export_manifest_entries(
+        project_root,
+        project_root,
+        &mut total_files,
+        &mut total_bytes,
+        &mut files,
+    )?;
+    files.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+    files.truncate(10);
+    Ok(ReleaseExportManifest {
+        total_files,
+        total_bytes,
+        largest_files: files,
+    })
 }
 
 #[cfg(test)]
@@ -7704,5 +8724,588 @@ health_url = "http://127.0.0.1:11434/api/tags"
             "DEPLOY.md cron must not hardcode `app`:\n{py_md}"
         );
         let _ = fs::remove_dir_all(py_dir);
+    }
+
+    #[test]
+    fn k23_blocks_gbk_utf16_binary_keystores_and_warns_oversized_while_allowing_valid_binary_assets() {
+        // 1. GBK / invalid-UTF-8 file containing plaintext secret is blocked (src + dist)
+        let gbk_dir = temp_dir("k23-gbk");
+        let mut gbk_bytes = vec![0xC4, 0xE3, 0xBA, 0xC3, b'\n']; // GBK "你好\n" (invalid UTF-8)
+        gbk_bytes.extend_from_slice(b"API_KEY=sk-live1234567890abcdef\n");
+        fs::write(gbk_dir.join("legacy.cfg"), &gbk_bytes).unwrap();
+        let gbk_rep = run_release_preflight(&gbk_dir);
+        assert!(!gbk_rep.passed, "GBK secret file MUST fail preflight: {gbk_rep:?}");
+        assert!(
+            gbk_rep.findings.iter().any(|f| f.severity == "error" && f.rule == "SECRET_API_KEY"),
+            "expected SECRET_API_KEY finding: {gbk_rep:?}"
+        );
+        let _ = fs::remove_dir_all(gbk_dir);
+
+        // 1b. Non-UTF-8 secret inside dist/ is blocked by both scan_deliverable_dist_dir and validate_deliverable_dist_tree
+        let dist_gbk_dir = temp_dir("k23-dist-gbk");
+        fs::create_dir_all(dist_gbk_dir.join("dist")).unwrap();
+        fs::write(dist_gbk_dir.join("dist/index.html"), "<h1>OK</h1>").unwrap();
+        fs::write(dist_gbk_dir.join("dist/config.gbk"), &gbk_bytes).unwrap();
+        let dist_rep = run_release_preflight(&dist_gbk_dir);
+        assert!(!dist_rep.passed, "dist/ GBK secret MUST fail preflight: {dist_rep:?}");
+        assert!(validate_deliverable_dist_tree(&dist_gbk_dir, &dist_gbk_dir.join("dist")).is_err());
+        let _ = fs::remove_dir_all(dist_gbk_dir);
+
+        // 2. UTF-16LE (with BOM and BOM-less NUL-interleaved) + UTF-16BE secret files are blocked
+        let utf16_dir = temp_dir("k23-utf16");
+        let secret_text = "OPENAI_API_KEY=sk-utf16secret12345678\n";
+        let mut utf16le_bom = vec![0xFF, 0xFE];
+        for cu in secret_text.encode_utf16() {
+            utf16le_bom.extend_from_slice(&cu.to_le_bytes());
+        }
+        fs::write(utf16_dir.join("dump.env.bak"), &utf16le_bom).unwrap();
+        let rep_bom = run_release_preflight(&utf16_dir);
+        assert!(!rep_bom.passed, "UTF-16LE BOM secret MUST fail preflight: {rep_bom:?}");
+        assert!(
+            rep_bom.findings.iter().any(|f| f.severity == "error" && f.rule == "SECRET_API_KEY"),
+            "findings={:?}",
+            rep_bom.findings
+        );
+        fs::remove_file(utf16_dir.join("dump.env.bak")).unwrap();
+
+        // BOM-less UTF-16LE NUL-interleaved ASCII (valid UTF-8 due to NUL bytes!)
+        let mut utf16le_nobom = Vec::new();
+        for cu in "TOKEN=ghp_0123456789abcdefghij\n".encode_utf16() {
+            utf16le_nobom.extend_from_slice(&cu.to_le_bytes());
+        }
+        fs::write(utf16_dir.join("nobom.txt"), &utf16le_nobom).unwrap();
+        let rep_nobom = run_release_preflight(&utf16_dir);
+        assert!(!rep_nobom.passed, "BOM-less UTF-16LE secret MUST fail preflight: {rep_nobom:?}");
+        assert!(
+            rep_nobom.findings.iter().any(|f| f.severity == "error" && f.rule == "SECRET_GH_TOKEN"),
+            "findings={:?}",
+            rep_nobom.findings
+        );
+        fs::remove_file(utf16_dir.join("nobom.txt")).unwrap();
+
+        // UTF-16BE with BOM
+        let mut utf16be_bom = vec![0xFE, 0xFF];
+        for cu in "AWS=AKIAIOSFODNN7EXAMPLE\n".encode_utf16() {
+            utf16be_bom.extend_from_slice(&cu.to_be_bytes());
+        }
+        fs::write(utf16_dir.join("be.txt"), &utf16be_bom).unwrap();
+        let rep_be = run_release_preflight(&utf16_dir);
+        assert!(!rep_be.passed, "UTF-16BE secret MUST fail preflight: {rep_be:?}");
+        assert!(
+            rep_be.findings.iter().any(|f| f.severity == "error" && f.rule == "SECRET_AWS_KEY"),
+            "findings={:?}",
+            rep_be.findings
+        );
+        let _ = fs::remove_dir_all(utf16_dir);
+
+        // 3. High-risk binary keystores & extensions (.p12, .pfx, .kdbx, id_rsa, .crt private block, renamed KDBX/PKCS12 magic)
+        for (fname, content) in [
+            ("cert.p12", b"dummy p12 bytes".as_slice()),
+            ("prod.pfx", b"dummy pfx bytes".as_slice()),
+            ("vault.kdbx", b"\x03\xD9\xA2\x9A\x67\xFB\x4B\xB5dummy".as_slice()),
+            ("id_rsa", b"ssh key placeholder".as_slice()),
+            ("id_ed25519", b"ssh key placeholder".as_slice()),
+            ("tls.crt", b"-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n-----BEGIN RSA PRIVATE KEY-----\nBBB\n-----END RSA PRIVATE KEY-----\n".as_slice()),
+            ("disguised.bin", b"\x03\xD9\xA2\x9A\x67\xFB\x4B\xB5hidden keepass".as_slice()),
+            (
+                "disguised_pkcs12.dat",
+                &[
+                    0x30, 0x82, 0x00, 0x20, 0x02, 0x01, 0x03, 0x30, 0x10, 0x06, 0x09, 0x2A, 0x86,
+                    0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01, 0x00, 0x00,
+                ],
+            ),
+        ] {
+            let ks_dir = temp_dir("k23-ks");
+            fs::write(ks_dir.join(fname), content).unwrap();
+            let rep = run_release_preflight(&ks_dir);
+            assert!(!rep.passed, "keystore `{fname}` MUST fail preflight: {rep:?}");
+            assert!(
+                rep.findings
+                    .iter()
+                    .any(|f| f.severity == "error" && f.rule == "secret_binary_keystore"),
+                "expected secret_binary_keystore for `{fname}`, got: {:?}",
+                rep.findings
+            );
+            let _ = fs::remove_dir_all(ks_dir);
+        }
+
+        // 4. Secret straddling a 256 KiB chunk boundary in a non-UTF-8 binary file is still caught!
+        let boundary_dir = temp_dir("k23-boundary");
+        let mut chunk_crossing = vec![0xFFu8; SECRET_SCAN_CHUNK_BYTES + 128];
+        let secret = b"sk-chunkboundary1234567890";
+        let start = SECRET_SCAN_CHUNK_BYTES - 8;
+        chunk_crossing[start..start + secret.len()].copy_from_slice(secret);
+        fs::write(boundary_dir.join("blob.bin"), &chunk_crossing).unwrap();
+        let b_rep = run_release_preflight(&boundary_dir);
+        assert!(!b_rep.passed, "chunk-boundary secret MUST be caught: {b_rep:?}");
+        assert!(
+            b_rep.findings.iter().any(|f| f.severity == "error" && f.rule == "SECRET_API_KEY"),
+            "findings={:?}",
+            b_rep.findings
+        );
+        let _ = fs::remove_dir_all(boundary_dir);
+
+        // 5. Valid .png, .wasm, and public-only .crt assets pass without false positives!
+        let ok_dir = temp_dir("k23-valid-bin");
+        fs::write(ok_dir.join("index.html"), "<h1>Assets</h1>").unwrap();
+        fs::write(
+            ok_dir.join("logo.png"),
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89",
+        )
+        .unwrap();
+        fs::write(
+            ok_dir.join("mod.wasm"),
+            b"\x00asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00",
+        )
+        .unwrap();
+        fs::write(
+            ok_dir.join("public-ca.crt"),
+            "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let ok_rep = run_release_preflight(&ok_dir);
+        assert!(
+            ok_rep.passed && ok_rep.error_count == 0,
+            "valid .png/.wasm/public .crt must pass without false positives: {ok_rep:?}"
+        );
+        let _ = fs::remove_dir_all(ok_dir);
+
+        // 6. Oversized non-UTF-8 binary (> 32 MiB) emits warning without OOM and does not fail preflight
+        let big_dir = temp_dir("k23-oversized");
+        fs::write(big_dir.join("index.html"), "<h1>Big Asset</h1>").unwrap();
+        let big_path = big_dir.join("video.bin");
+        {
+            let mut f = File::create(&big_path).unwrap();
+            f.write_all(&[0x89, 0x50, 0x4E, 0x47, 0xFF, 0x80, 0x00, 0x01])
+                .unwrap();
+            f.set_len(SECRET_SCAN_MAX_BYTES + 1024 * 1024).unwrap();
+        }
+        let big_rep = run_release_preflight(&big_dir);
+        assert!(big_rep.passed, "oversized binary without secrets should warn, not fail: {big_rep:?}");
+        assert!(
+            big_rep
+                .findings
+                .iter()
+                .any(|f| f.severity == "warning" && f.rule == "oversized_binary_partial_scan"),
+            "expected oversized_binary_partial_scan warning: {:?}",
+            big_rep.findings
+        );
+        let _ = fs::remove_dir_all(big_dir);
+    }
+
+    #[test]
+    fn n01_e01_variable_non_external_volumes_networks_and_container_name_are_auto_prefixed() {
+        let dir = temp_dir("n01-e01-var-ns");
+        fs::write(
+            dir.join("docker-compose.yml"),
+            concat!(
+                "services:\n",
+                "  web:\n",
+                "    image: nginx:1.27-alpine\n",
+                "    container_name: ${APP_CONTAINER:-web}\n",
+                "  already_ns:\n",
+                "    image: nginx:1.27-alpine\n",
+                "    container_name: shop-web-projdel-${CUSTOM_CTR:-api}\n",
+                "volumes:\n",
+                "  data:\n",
+                "    name: ${DATA_VOL:-pgdata}\n",
+                "  already_vol:\n",
+                "    name: shop-web-projdel-${DATA_VOL:-pgdata}\n",
+                "  shared_ext:\n",
+                "    external: true\n",
+                "    name: ${EXT_SHARED_VOL:-corp_vol}\n",
+                "networks:\n",
+                "  backend:\n",
+                "    name: ${APP_NET:-backend}\n",
+                "  ext_net:\n",
+                "    external: true\n",
+                "    name: ${EXT_NET:-corp_net}\n",
+            ),
+        )
+        .unwrap();
+
+        prepare_release_bundle(&dir, &sample_project(), "1.0.0").unwrap();
+        let prod_raw =
+            fs::read_to_string(dir.join("releases/v1.0.0/deploy/docker-compose.prod.yml")).unwrap();
+        let doc = parse_compose_yaml(&prod_raw).unwrap();
+
+        assert_eq!(
+            yaml_scalar_str(&doc, &["services", "web", "container_name"]),
+            Some("shop-web-projdel-${APP_CONTAINER:-web}")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc, &["services", "already_ns", "container_name"]),
+            Some("shop-web-projdel-${CUSTOM_CTR:-api}"),
+            "already-prefixed container_name must not be double-prefixed"
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc, &["volumes", "data", "name"]),
+            Some("shop-web-projdel-${DATA_VOL:-pgdata}")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc, &["volumes", "already_vol", "name"]),
+            Some("shop-web-projdel-${DATA_VOL:-pgdata}"),
+            "already-prefixed volume name must not be double-prefixed"
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc, &["volumes", "shared_ext", "name"]),
+            Some("${EXT_SHARED_VOL:-corp_vol}"),
+            "external: true volume variable name must stay untouched"
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc, &["networks", "backend", "name"]),
+            Some("shop-web-projdel-${APP_NET:-backend}")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc, &["networks", "ext_net", "name"]),
+            Some("${EXT_NET:-corp_net}"),
+            "external: true network variable name must stay untouched"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn f01_build_plus_image_rewrites_local_with_sibling_sync_and_preserves_registry_with_warning() {
+        // 1. Local `build + image` rewrites builder image AND syncs image-only siblings (both before and after!)
+        let local_dir = temp_dir("f01-local-sibling");
+        fs::write(
+            local_dir.join("docker-compose.yml"),
+            concat!(
+                "services:\n",
+                "  migrator:\n",
+                "    image: myapp:local\n",
+                "    command: [\"migrate\"]\n",
+                "  app:\n",
+                "    build: .\n",
+                "    image: myapp:local\n",
+                "  worker:\n",
+                "    image: myapp:local\n",
+                "    command: [\"worker\"]\n",
+                "  sub_api:\n",
+                "    build: ./sub\n",
+                "    image: org/subapi:dev\n",
+                "  sub_cron:\n",
+                "    image: org/subapi:dev\n",
+                "  db:\n",
+                "    image: postgres:16-alpine\n",
+            ),
+        )
+        .unwrap();
+
+        let bundle = prepare_release_bundle(&local_dir, &sample_project(), "2.1.0").unwrap();
+        let prod_raw =
+            fs::read_to_string(local_dir.join("releases/v2.1.0/deploy/docker-compose.prod.yml"))
+                .unwrap();
+        let doc = parse_compose_yaml(&prod_raw).unwrap();
+
+        assert_eq!(
+            yaml_scalar_str(&doc, &["services", "app", "image"]),
+            Some("shop-web-projdel-app:2.1.0")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc, &["services", "migrator", "image"]),
+            Some("shop-web-projdel-app:2.1.0"),
+            "sibling declared BEFORE builder must be synced"
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc, &["services", "worker", "image"]),
+            Some("shop-web-projdel-app:2.1.0"),
+            "sibling declared AFTER builder must be synced"
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc, &["services", "sub_api", "image"]),
+            Some("shop-web-projdel-sub_api:2.1.0")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc, &["services", "sub_cron", "image"]),
+            Some("shop-web-projdel-sub_api:2.1.0")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc, &["services", "db", "image"]),
+            Some("postgres:16-alpine"),
+            "unrelated third-party image must stay untouched"
+        );
+        assert!(
+            bundle["advisory_warnings"].as_array().unwrap().is_empty(),
+            "local build+image rewrite needs no registry warning: {:?}",
+            bundle["advisory_warnings"]
+        );
+        let _ = fs::remove_dir_all(local_dir);
+
+        // 2. Registry-qualified `build + image` preserves image and emits warning finding
+        let reg_dir = temp_dir("f01-registry");
+        fs::write(
+            reg_dir.join("docker-compose.yml"),
+            concat!(
+                "services:\n",
+                "  app:\n",
+                "    build: .\n",
+                "    image: registry.example.com/org/app:v1\n",
+                "  local_reg:\n",
+                "    build: ./local\n",
+                "    image: localhost:5000/org/svc:v1\n",
+                "  local_host_reg:\n",
+                "    build: ./lh\n",
+                "    image: localhost/svc:v1\n",
+            ),
+        )
+        .unwrap();
+
+        let preflight = run_release_preflight(&reg_dir);
+        assert!(preflight.passed);
+        let reg_findings: Vec<_> = preflight
+            .findings
+            .iter()
+            .filter(|f| f.severity == "warning" && f.rule == "COMPOSE_BUILD_REGISTRY_IMAGE_PRESERVED")
+            .collect();
+        assert_eq!(reg_findings.len(), 3, "expected 3 registry warnings: {preflight:?}");
+
+        let reg_bundle = prepare_release_bundle(&reg_dir, &sample_project(), "2.1.0").unwrap();
+        let reg_prod =
+            fs::read_to_string(reg_dir.join("releases/v2.1.0/deploy/docker-compose.prod.yml"))
+                .unwrap();
+        let reg_doc = parse_compose_yaml(&reg_prod).unwrap();
+        assert_eq!(
+            yaml_scalar_str(&reg_doc, &["services", "app", "image"]),
+            Some("registry.example.com/org/app:v1")
+        );
+        assert_eq!(
+            yaml_scalar_str(&reg_doc, &["services", "local_reg", "image"]),
+            Some("localhost:5000/org/svc:v1")
+        );
+        assert_eq!(
+            yaml_scalar_str(&reg_doc, &["services", "local_host_reg", "image"]),
+            Some("localhost/svc:v1")
+        );
+        let adv = reg_bundle["advisory_warnings"].as_array().unwrap();
+        assert_eq!(adv.len(), 3, "advisory_warnings={adv:?}");
+        let _ = fs::remove_dir_all(reg_dir);
+    }
+
+    #[test]
+    fn build_mapping_with_args_or_target_without_context_or_dockerfile_injects_context() {
+        // 1. Root compose
+        let root_dir = temp_dir("build-args-root");
+        fs::write(
+            root_dir.join("docker-compose.yml"),
+            concat!(
+                "services:\n",
+                "  web:\n",
+                "    build:\n",
+                "      args:\n",
+                "        NODE_ENV: production\n",
+                "      target: runtime\n",
+                "  cache_svc:\n",
+                "    build:\n",
+                "      cache_from:\n",
+                "        - type=local,src=/tmp/cache\n",
+            ),
+        )
+        .unwrap();
+        prepare_release_bundle(&root_dir, &sample_project(), "1.0.0").unwrap();
+        let prod_root =
+            fs::read_to_string(root_dir.join("releases/v1.0.0/deploy/docker-compose.prod.yml"))
+                .unwrap();
+        let doc_root = parse_compose_yaml(&prod_root).unwrap();
+        assert_eq!(
+            yaml_scalar_str(&doc_root, &["services", "web", "build", "context"]),
+            Some("../app")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc_root, &["services", "web", "build", "target"]),
+            Some("runtime")
+        );
+        assert_eq!(
+            yaml_scalar_str(&doc_root, &["services", "cache_svc", "build", "context"]),
+            Some("../app")
+        );
+        let _ = fs::remove_dir_all(root_dir);
+
+        // 2. deploy/docker-compose.yml -> context injected as ../app/deploy
+        let dep_dir = temp_dir("build-args-deploy");
+        fs::create_dir_all(dep_dir.join("deploy")).unwrap();
+        fs::write(
+            dep_dir.join("deploy/docker-compose.yml"),
+            "services:\n  api:\n    build:\n      args:\n        ENV: prod\n",
+        )
+        .unwrap();
+        prepare_release_bundle(&dep_dir, &sample_project(), "1.0.0").unwrap();
+        let prod_dep =
+            fs::read_to_string(dep_dir.join("releases/v1.0.0/deploy/docker-compose.prod.yml"))
+                .unwrap();
+        let doc_dep = parse_compose_yaml(&prod_dep).unwrap();
+        assert_eq!(
+            yaml_scalar_str(&doc_dep, &["services", "api", "build", "context"]),
+            Some("../app/deploy")
+        );
+        let _ = fs::remove_dir_all(dep_dir);
+    }
+
+    #[test]
+    fn a9_js_package_manager_detection_generates_matching_dockerfiles_for_pnpm_yarn_bun_npm() {
+        // 1. pnpm via lockfile
+        let pnpm_dir = temp_dir("a9-pnpm");
+        fs::write(
+            pnpm_dir.join("package.json"),
+            r#"{"name":"web","scripts":{"build":"vite build","start":"node dist/server.js"}}"#,
+        )
+        .unwrap();
+        fs::write(pnpm_dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        prepare_release_bundle(&pnpm_dir, &sample_project(), "1.0.0").unwrap();
+        let pnpm_df =
+            fs::read_to_string(pnpm_dir.join("releases/v1.0.0/deploy/Dockerfile")).unwrap();
+        assert!(pnpm_df.contains("COPY app/package.json app/pnpm-lock.yaml /app/"), "df={pnpm_df}");
+        assert!(
+            pnpm_df.contains("RUN corepack enable && pnpm install --frozen-lockfile"),
+            "df={pnpm_df}"
+        );
+        assert!(pnpm_df.contains("RUN pnpm run build"), "df={pnpm_df}");
+        assert!(pnpm_df.contains("CMD [\"pnpm\", \"run\", \"start\"]"), "df={pnpm_df}");
+        let _ = fs::remove_dir_all(pnpm_dir);
+
+        // 2. yarn via lockfile
+        let yarn_dir = temp_dir("a9-yarn");
+        fs::write(
+            yarn_dir.join("package.json"),
+            r#"{"name":"web","scripts":{"build":"tsc","start":"node dist/index.js"}}"#,
+        )
+        .unwrap();
+        fs::write(yarn_dir.join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+        prepare_release_bundle(&yarn_dir, &sample_project(), "1.0.0").unwrap();
+        let yarn_df =
+            fs::read_to_string(yarn_dir.join("releases/v1.0.0/deploy/Dockerfile")).unwrap();
+        assert!(yarn_df.contains("COPY app/package.json app/yarn.lock /app/"), "df={yarn_df}");
+        assert!(
+            yarn_df.contains("RUN corepack enable && yarn install --frozen-lockfile"),
+            "df={yarn_df}"
+        );
+        assert!(yarn_df.contains("RUN yarn build"), "df={yarn_df}");
+        assert!(yarn_df.contains("CMD [\"yarn\", \"start\"]"), "df={yarn_df}");
+        let _ = fs::remove_dir_all(yarn_dir);
+
+        // 3. bun via bun.lock
+        let bun_dir = temp_dir("a9-bun");
+        fs::write(
+            bun_dir.join("package.json"),
+            r#"{"name":"web","scripts":{"build":"bun build src/index.ts","start":"bun run src/index.ts"}}"#,
+        )
+        .unwrap();
+        fs::write(bun_dir.join("bun.lock"), "{}\n").unwrap();
+        prepare_release_bundle(&bun_dir, &sample_project(), "1.0.0").unwrap();
+        let bun_df = fs::read_to_string(bun_dir.join("releases/v1.0.0/deploy/Dockerfile")).unwrap();
+        assert!(bun_df.contains("FROM oven/bun:1-alpine"), "df={bun_df}");
+        assert!(bun_df.contains("COPY app/package.json app/bun.lock /app/"), "df={bun_df}");
+        assert!(bun_df.contains("RUN bun install --frozen-lockfile"), "df={bun_df}");
+        assert!(bun_df.contains("RUN bun run build"), "df={bun_df}");
+        assert!(bun_df.contains("USER bun"), "df={bun_df}");
+        let bun_compose =
+            fs::read_to_string(bun_dir.join("releases/v1.0.0/deploy/docker-compose.prod.yml"))
+                .unwrap();
+        assert!(bun_compose.contains("bun -e"), "bun healthcheck must use bun: {bun_compose}");
+        let _ = fs::remove_dir_all(bun_dir);
+
+        // 4. npm via package-lock.json
+        let npm_dir = temp_dir("a9-npm");
+        fs::write(
+            npm_dir.join("package.json"),
+            r#"{"name":"web","scripts":{"build":"vite build","start":"node server.js"}}"#,
+        )
+        .unwrap();
+        fs::write(npm_dir.join("package-lock.json"), "{}\n").unwrap();
+        prepare_release_bundle(&npm_dir, &sample_project(), "1.0.0").unwrap();
+        let npm_df = fs::read_to_string(npm_dir.join("releases/v1.0.0/deploy/Dockerfile")).unwrap();
+        assert!(
+            npm_df.contains("COPY app/package.json app/package-lock.json /app/"),
+            "df={npm_df}"
+        );
+        assert!(npm_df.contains("RUN npm ci\n"), "df={npm_df}");
+        assert!(npm_df.contains("RUN npm run build"), "df={npm_df}");
+        let _ = fs::remove_dir_all(npm_dir);
+
+        // 5. Priority: workspace.toml > package.json#packageManager > lockfile
+        let prio_dir = temp_dir("a9-priority");
+        fs::write(prio_dir.join("package-lock.json"), "{}\n").unwrap();
+        fs::write(
+            prio_dir.join("package.json"),
+            r#"{"name":"web","packageManager":"yarn@4.1.0","scripts":{"start":"node index.js"}}"#,
+        )
+        .unwrap();
+        let pkg_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(prio_dir.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            detect_js_package_manager(&prio_dir, &prio_dir, &pkg_val),
+            JsPackageManager::Yarn,
+            "packageManager must take precedence over package-lock.json"
+        );
+        fs::write(
+            prio_dir.join("workspace.toml"),
+            "schema_version = \"1.0\"\nprofile = \"web\"\n\n[[services]]\nid = \"web\"\nlabel = \"Web\"\nprovider = \"mise\"\n\n[services.runtimes]\nnode = \"20\"\npnpm = \"9\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_js_package_manager(&prio_dir, &prio_dir, &pkg_val),
+            JsPackageManager::Pnpm,
+            "workspace.toml declared pm/runtime must take precedence over packageManager"
+        );
+        let _ = fs::remove_dir_all(prio_dir);
+    }
+
+    #[test]
+    fn a11_build_release_export_manifest_counts_clean_tree_and_returns_top_10_largest() {
+        let dir = temp_dir("a11-export-manifest");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join("board")).unwrap();
+
+        // Excluded files/dirs that must NOT appear in manifest
+        fs::write(dir.join("node_modules/pkg/huge.js"), vec![b'x'; 50_000]).unwrap();
+        fs::write(dir.join(".git/pack.bin"), vec![b'y'; 40_000]).unwrap();
+        fs::write(dir.join("board/TASK-001.json"), vec![b'z'; 30_000]).unwrap();
+        fs::write(dir.join("wpmmcc.json"), vec![b'w'; 20_000]).unwrap();
+        fs::write(dir.join(".env"), "SECRET=123\n").unwrap();
+        fs::write(dir.join(".env.local"), "SECRET=456\n").unwrap();
+
+        // Included files: 12 regular files of sizes 100..=1200 + .env.prod.example (50 bytes)
+        let mut expected_bytes: u64 = 0;
+        for i in 1..=12u64 {
+            let sz = i * 100;
+            fs::write(dir.join(format!("src/file_{i:02}.txt")), vec![b'a'; sz as usize]).unwrap();
+            expected_bytes += sz;
+        }
+        fs::write(dir.join(".env.prod.example"), vec![b'e'; 50]).unwrap();
+        expected_bytes += 50;
+
+        let manifest = build_release_export_manifest(&dir).unwrap();
+        assert_eq!(manifest.total_files, 13);
+        assert_eq!(manifest.total_bytes, expected_bytes);
+        assert_eq!(manifest.largest_files.len(), 10);
+        assert_eq!(manifest.largest_files[0].path, "src/file_12.txt");
+        assert_eq!(manifest.largest_files[0].bytes, 1200);
+        assert_eq!(manifest.largest_files[9].path, "src/file_03.txt");
+        assert_eq!(manifest.largest_files[9].bytes, 300);
+        assert!(
+            !manifest
+                .largest_files
+                .iter()
+                .any(|e| e.path.contains("node_modules") || e.path.contains(".git") || e.path == "wpmmcc.json")
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a7_streaming_sha256_matches_exact_archive_digest_and_bytes() {
+        let dir = temp_dir("a7-streaming-sha256");
+        fs::write(dir.join("index.html"), "<h1>Streaming Hash</h1>").unwrap();
+        fs::write(dir.join("data.txt"), vec![b'A'; 200_000]).unwrap();
+        let exp = export_release_archive(&dir, &sample_project(), "1.0.0").unwrap();
+        let archive_path = PathBuf::from(exp["archive_path"].as_str().unwrap());
+        let raw = fs::read(&archive_path).unwrap();
+        assert_eq!(exp["archive_bytes"].as_u64().unwrap(), raw.len() as u64);
+        assert_eq!(exp["sha256"].as_str().unwrap(), sha256_hex(&raw));
+        let _ = fs::remove_dir_all(dir);
     }
 }

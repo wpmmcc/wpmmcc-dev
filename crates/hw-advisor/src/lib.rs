@@ -17,6 +17,7 @@ const HOST_TOOLS: &[&str] = &[
 
 const CMD_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const CMD_PROBE_POLL: Duration = Duration::from_millis(15);
+const WSL_INSTALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Collect a non-blocking snapshot of host CPU, RAM, GPUs, disks, proxies, WSL2, and installed engines.
 pub fn collect_hardware_report() -> HardwareReport {
@@ -307,13 +308,36 @@ pub fn assist_wsl2(execute: bool) -> WslAssistReport {
         };
     }
 
-    match Command::new("wsl").args(["--install", "--no-launch"]).output() {
+    match run_cmd_capture_with_timeout("wsl", &["--install", "--no-launch"], WSL_INSTALL_TIMEOUT) {
+        Ok(out) if out.timed_out => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let partial = format!("{}\n{}", stdout.trim(), stderr.trim()).trim().to_string();
+            let detail = if partial.is_empty() {
+                format!(
+                    "wsl --install --no-launch 执行超时 ({}s)，已终止等待；请在管理员终端检查 WSL2 安装进度。",
+                    WSL_INSTALL_TIMEOUT.as_secs()
+                )
+            } else {
+                format!(
+                    "wsl --install --no-launch 执行超时 ({}s)，已终止等待。已捕获输出：\n{partial}",
+                    WSL_INSTALL_TIMEOUT.as_secs()
+                )
+            };
+            WslAssistReport {
+                os,
+                wsl_status: "install_timed_out".to_string(),
+                command_to_run,
+                executed: true,
+                output_summary: detail,
+            }
+        }
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             WslAssistReport {
                 os,
-                wsl_status: if out.status.success() {
+                wsl_status: if out.success {
                     "install_initiated".to_string()
                 } else {
                     "install_failed".to_string()
@@ -433,6 +457,82 @@ fn classify_gpu_vendor(raw: &str) -> String {
     }
 }
 
+struct TimedCommandOutput {
+    timed_out: bool,
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn run_cmd_capture_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<TimedCommandOutput, std::io::Error> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (tx_out, rx_out) = std::sync::mpsc::channel();
+    let (tx_err, rx_err) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        let _ = tx_out.send(buf);
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        let _ = tx_err.send(buf);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(CMD_PROBE_POLL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+
+    let stdout = rx_out
+        .recv_timeout(Duration::from_millis(200))
+        .unwrap_or_default();
+    let stderr = rx_err
+        .recv_timeout(Duration::from_millis(200))
+        .unwrap_or_default();
+
+    Ok(TimedCommandOutput {
+        timed_out,
+        success,
+        stdout,
+        stderr,
+    })
+}
+
 fn run_bin_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
     let mut child = Command::new(bin)
         .args(args)
@@ -536,8 +636,12 @@ fn check_executable_in_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        use std::os::unix::fs::PermissionsExt;
         let candidate = dir.join(bin);
-        if candidate.is_file() {
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111 != 0)
+        {
             return Some(candidate);
         }
         None
@@ -622,6 +726,11 @@ mod tests {
         let stub_name = "pixi";
         let stub_path = dir.join(stub_name);
         std::fs::write(&stub_path, b"#!/bin/sh\necho pixi\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let report = collect_hardware_report_with_bins(std::slice::from_ref(&dir));
         let pixi = report
@@ -664,6 +773,66 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(1000),
             "lingering grandchild keeping stdout open must not block run_bin_with_timeout: took {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_executable_file_is_not_reported_as_installed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = env::temp_dir().join(format!(
+            "wpmmcc-hw-noexec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub_path = dir.join("pixi");
+        std::fs::write(&stub_path, b"#!/bin/sh\necho pixi\n").unwrap();
+        std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(
+            check_executable_in_dir(&dir, "pixi").is_none(),
+            "0o644 non-executable file MUST NOT be treated as an installed binary"
+        );
+        let report = collect_hardware_report_with_bins(std::slice::from_ref(&dir));
+        let pixi = report.tools.iter().find(|t| t.name == "pixi").unwrap();
+        assert_ne!(
+            pixi.resolved_path.as_deref(),
+            Some(stub_path.to_string_lossy().as_ref()),
+            "report must not resolve to non-executable 0o644 stub"
+        );
+
+        std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            check_executable_in_dir(&dir, "pixi"),
+            Some(stub_path.clone()),
+            "0o755 executable file must be detected"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cmd_capture_with_timeout_kills_hanging_command_and_captures_success() {
+        let ok = run_cmd_capture_with_timeout("/bin/sh", &["-c", "echo hello-wsl"], Duration::from_secs(2))
+            .unwrap();
+        assert!(!ok.timed_out);
+        assert!(ok.success);
+        assert!(String::from_utf8_lossy(&ok.stdout).contains("hello-wsl"));
+
+        let started = Instant::now();
+        let timed = run_cmd_capture_with_timeout("sleep", &["10"], Duration::from_millis(180))
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(timed.timed_out, "hanging command must report timed_out=true");
+        assert!(!timed.success);
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "hanging command must be killed promptly, took {elapsed:?}"
         );
     }
 }

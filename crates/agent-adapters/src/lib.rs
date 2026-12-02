@@ -1,16 +1,18 @@
 //! External Agent scanner and surgical 5-step MCP config installer/uninstaller (DOC-06).
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
 use serde::Deserialize;
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
-use wpmmcc_protocol::AgentAdapterStatus;
+use wpmmcc_protocol::{AdapterChangePreview, AgentAdapterStatus};
 
 const EMBEDDED_ADAPTERS_JSON: &str = include_str!("../../../registry/agent-adapters.json");
 const MAX_BACKUPS_PER_AGENT: usize = 5;
+const MAX_SYMLINK_DEPTH: usize = 16;
 const RULE_BRIDGE_BEGIN: &str = "<!-- wpmmcc-dev:begin -->";
 const RULE_BRIDGE_END: &str = "<!-- wpmmcc-dev:end -->";
 const CURSOR_MDC_FRONTMATTER: &str =
@@ -217,10 +219,11 @@ pub fn install_adapter_scoped(
             .ok_or_else(|| "项目级接入需要先打开或指定项目目录".to_string())?;
         let target_rel = entry.mcp.project_path.as_deref().unwrap_or(".mcp.json");
         let target_path = pdir.join(target_rel);
+        let safe_target = resolve_project_target(pdir, &target_path)?;
 
-        backup_if_exists(&target_path, backups_dir, agent_id)?;
+        backup_if_exists(&safe_target, backups_dir, agent_id)?;
 
-        let existing = fs::read_to_string(&target_path).unwrap_or_default();
+        let existing = fs::read_to_string(&safe_target).unwrap_or_default();
         let updated = match entry.mcp.format.as_str() {
             "toml" => upsert_toml_mcp(
                 &existing,
@@ -238,10 +241,14 @@ pub fn install_adapter_scoped(
                 entry.id == "opencode",
             )?,
         };
-        atomic_write(&target_path, &updated)?;
+        atomic_write_with_policy(&target_path, &updated, WritePolicy::Project { root: pdir })?;
 
         let project_skill_path = pdir.join(".agents/skills/wpmmcc-dev/SKILL.md");
-        atomic_write(&project_skill_path, render_wpmmcc_skill_md())?;
+        atomic_write_with_policy(
+            &project_skill_path,
+            render_wpmmcc_skill_md(),
+            WritePolicy::Project { root: pdir },
+        )?;
 
         sync_agent_rule_bridge_with_backup(pdir, &entry.id, rule_path_override, backups_dir)?;
 
@@ -250,6 +257,7 @@ pub fn install_adapter_scoped(
             let write_mcp = target_path != plugin_root.join("mcp_config.json");
             write_antigravity_plugin_bundle(
                 &plugin_root,
+                Some(pdir),
                 backups_dir,
                 mcp_bin_path,
                 extra_args,
@@ -287,10 +295,11 @@ pub fn install_adapter_scoped(
 
     let target_path = resolve_global_mcp_path(&entry, home_dir)
         .ok_or_else(|| format!("`{agent_id}` 未声明配置文件路径"))?;
+    let resolved_global = resolve_global_write_target(&target_path)?;
 
-    backup_if_exists(&target_path, backups_dir, agent_id)?;
+    backup_if_exists(&resolved_global, backups_dir, agent_id)?;
 
-    let existing = fs::read_to_string(&target_path).unwrap_or_default();
+    let existing = fs::read_to_string(&resolved_global).unwrap_or_default();
     let updated = match entry.mcp.format.as_str() {
         "toml" => upsert_toml_mcp(
             &existing,
@@ -309,7 +318,7 @@ pub fn install_adapter_scoped(
         )?,
     };
 
-    atomic_write(&target_path, &updated)?;
+    atomic_write_with_policy(&target_path, &updated, WritePolicy::GlobalConfig)?;
     sync_skill_file(&entry, home_dir)?;
     if let Some(pdir) = project_dir {
         sync_agent_rule_bridge_with_backup(pdir, &entry.id, rule_path_override, backups_dir)?;
@@ -320,6 +329,7 @@ pub fn install_adapter_scoped(
         let write_mcp = target_path != plugin_root.join("mcp_config.json");
         write_antigravity_plugin_bundle(
             &plugin_root,
+            None,
             backups_dir,
             mcp_bin_path,
             extra_args,
@@ -385,10 +395,11 @@ pub fn uninstall_adapter_scoped(
             .ok_or_else(|| "项目级卸载需要先打开或指定项目目录".to_string())?;
         let target_rel = entry.mcp.project_path.as_deref().unwrap_or(".mcp.json");
         let target_path = pdir.join(target_rel);
+        let safe_target = resolve_project_target(pdir, &target_path)?;
 
-        if target_path.is_file() {
-            backup_if_exists(&target_path, backups_dir, agent_id)?;
-            let existing = fs::read_to_string(&target_path).map_err(|e| e.to_string())?;
+        if safe_target.is_file() {
+            backup_if_exists(&safe_target, backups_dir, agent_id)?;
+            let existing = fs::read_to_string(&safe_target).map_err(|e| e.to_string())?;
             let updated = match entry.mcp.format.as_str() {
                 "toml" => remove_toml_mcp(&existing, &entry.mcp.root_key, server_key)?,
                 _ => remove_json_mcp(
@@ -398,14 +409,16 @@ pub fn uninstall_adapter_scoped(
                     entry.id == "opencode",
                 )?,
             };
-            atomic_write(&target_path, &updated)?;
+            atomic_write_with_policy(&target_path, &updated, WritePolicy::Project { root: pdir })?;
         }
 
         if !any_other_project_adapter_active(&registry, &entry.id, pdir) {
             let project_skill_path = pdir.join(".agents/skills/wpmmcc-dev/SKILL.md");
-            if project_skill_path.is_file() {
-                let _ = fs::remove_file(&project_skill_path);
-                if let Some(parent) = project_skill_path.parent() {
+            if let Ok(safe_skill) = resolve_project_target(pdir, &project_skill_path)
+                && safe_skill.is_file()
+            {
+                let _ = fs::remove_file(&safe_skill);
+                if let Some(parent) = safe_skill.parent() {
                     let _ = fs::remove_dir(parent);
                 }
             }
@@ -417,7 +430,7 @@ pub fn uninstall_adapter_scoped(
 
         if entry.id == "antigravity" {
             let plugin_root = pdir.join(".agents/plugins/wpmmcc-dev");
-            remove_antigravity_plugin_bundle(&plugin_root, backups_dir)?;
+            remove_antigravity_plugin_bundle(&plugin_root, Some(pdir), backups_dir)?;
         }
 
         return Ok(inspect_entry_scoped(
@@ -437,10 +450,11 @@ pub fn uninstall_adapter_scoped(
 
     let target_path = resolve_global_mcp_path(&entry, home_dir)
         .ok_or_else(|| format!("`{agent_id}` 未声明配置文件路径"))?;
+    let resolved_global = resolve_global_write_target(&target_path)?;
 
-    if target_path.is_file() {
-        backup_if_exists(&target_path, backups_dir, agent_id)?;
-        let existing = fs::read_to_string(&target_path).map_err(|e| e.to_string())?;
+    if resolved_global.is_file() {
+        backup_if_exists(&resolved_global, backups_dir, agent_id)?;
+        let existing = fs::read_to_string(&resolved_global).map_err(|e| e.to_string())?;
         let updated = match entry.mcp.format.as_str() {
             "toml" => remove_toml_mcp(&existing, &entry.mcp.root_key, server_key)?,
             _ => remove_json_mcp(
@@ -450,7 +464,7 @@ pub fn uninstall_adapter_scoped(
                 entry.id == "opencode",
             )?,
         };
-        atomic_write(&target_path, &updated)?;
+        atomic_write_with_policy(&target_path, &updated, WritePolicy::GlobalConfig)?;
     }
 
     if !any_other_global_adapter_shares_skill(&registry, &entry, home_dir) {
@@ -463,7 +477,7 @@ pub fn uninstall_adapter_scoped(
     }
     if entry.id == "antigravity" {
         let plugin_root = home_dir.join(".gemini/config/plugins/wpmmcc-dev");
-        remove_antigravity_plugin_bundle(&plugin_root, backups_dir)?;
+        remove_antigravity_plugin_bundle(&plugin_root, None, backups_dir)?;
     }
 
     Ok(inspect_entry_scoped(
@@ -472,6 +486,247 @@ pub fn uninstall_adapter_scoped(
         project_dir,
         Path::new("wpmmcc-dev-mcp"),
     ))
+}
+
+/// Declarative, read-only preview of installing/updating an external Agent MCP config (`A11`).
+/// Computes the exact target path, action (`"create"` / `"update"` / `"noop"`), and a readable
+/// unified diff preview without mutating any files or directories on disk.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_adapter_install(
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+    mcp_bin_path: &Path,
+    extra_args: &[String],
+    agent_id: &str,
+    scope: &str,
+    override_path: Option<&Path>,
+) -> Result<AdapterChangePreview, String> {
+    let registry = load_registry(override_path);
+    let entry = registry
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| format!("未知的 Agent 适配器 `{agent_id}`"))?;
+    let server_key = mcp_server_entry_key(&entry);
+
+    let is_project = scope.trim().eq_ignore_ascii_case("project");
+    let normalized_scope = if is_project { "project" } else { "global" };
+
+    let (target_path, resolved_target) = if is_project {
+        if entry.mcp.scope.as_deref() == Some("global_only") {
+            return Err(format!(
+                "适配器 `{}` 仅支持全局安装 (global_only)，不支持项目级 (project) 配置",
+                entry.id
+            ));
+        }
+        let pdir = project_dir
+            .ok_or_else(|| "项目级接入需要先打开或指定项目目录".to_string())?;
+        let target_rel = entry.mcp.project_path.as_deref().unwrap_or(".mcp.json");
+        let target = pdir.join(target_rel);
+        let safe = resolve_project_target(pdir, &target)?;
+        (target, safe)
+    } else {
+        if entry.mcp.scope.as_deref() == Some("project") {
+            return Err(format!(
+                "适配器 `{}` 仅支持项目级接入 (project)，请先打开项目目录并执行项目级安装",
+                entry.id
+            ));
+        }
+        if entry.mcp.install_mode == "guided_manual_global" {
+            let display_target = resolve_global_mcp_path(&entry, home_dir)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|| "manual".to_string());
+            return Ok(AdapterChangePreview {
+                agent_id: entry.id,
+                scope: normalized_scope.to_string(),
+                target_path: display_target,
+                action: "noop".to_string(),
+                diff_preview: format!(
+                    "# guided_manual_global: 请手动粘贴以下 MCP 片段\n{}",
+                    guided_json_snippet(mcp_bin_path)
+                ),
+            });
+        }
+        let target = resolve_global_mcp_path(&entry, home_dir)
+            .ok_or_else(|| format!("`{agent_id}` 未声明配置文件路径"))?;
+        let resolved = resolve_global_write_target(&target)?;
+        (target, resolved)
+    };
+
+    let existed = resolved_target.is_file();
+    let existing = if existed {
+        fs::read_to_string(&resolved_target).map_err(|e| e.to_string())?
+    } else {
+        String::new()
+    };
+
+    let updated = match entry.mcp.format.as_str() {
+        "toml" => upsert_toml_mcp(
+            &existing,
+            &entry.mcp.root_key,
+            server_key,
+            mcp_bin_path,
+            extra_args,
+        )?,
+        _ => upsert_json_mcp(
+            &existing,
+            &entry.mcp.root_key,
+            server_key,
+            mcp_bin_path,
+            extra_args,
+            entry.id == "opencode",
+        )?,
+    };
+
+    let action = if !existed {
+        "create"
+    } else if existing == updated {
+        "noop"
+    } else {
+        "update"
+    };
+    let display_path = target_path.to_string_lossy().to_string();
+    let diff_preview = build_diff_preview(&display_path, &existing, &updated);
+
+    Ok(AdapterChangePreview {
+        agent_id: entry.id,
+        scope: normalized_scope.to_string(),
+        target_path: display_path,
+        action: action.to_string(),
+        diff_preview,
+    })
+}
+
+/// Declarative, read-only preview of uninstalling an external Agent MCP config (`A11`).
+/// Computes the exact target path, action (`"remove"` / `"noop"`), and a readable diff preview
+/// without mutating disk.
+pub fn preview_adapter_uninstall(
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+    agent_id: &str,
+    scope: &str,
+    override_path: Option<&Path>,
+) -> Result<AdapterChangePreview, String> {
+    let registry = load_registry(override_path);
+    let entry = registry
+        .into_iter()
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| format!("未知的 Agent 适配器 `{agent_id}`"))?;
+    let server_key = mcp_server_entry_key(&entry);
+
+    let is_project = scope.trim().eq_ignore_ascii_case("project");
+    let normalized_scope = if is_project { "project" } else { "global" };
+
+    let (target_path, resolved_target) = if is_project {
+        if entry.mcp.scope.as_deref() == Some("global_only") {
+            return Err(format!(
+                "适配器 `{}` 仅支持全局卸载 (global_only)，不支持项目级 (project) 配置",
+                entry.id
+            ));
+        }
+        let pdir = project_dir
+            .ok_or_else(|| "项目级卸载需要先打开或指定项目目录".to_string())?;
+        let target_rel = entry.mcp.project_path.as_deref().unwrap_or(".mcp.json");
+        let target = pdir.join(target_rel);
+        let safe = resolve_project_target(pdir, &target)?;
+        (target, safe)
+    } else {
+        if entry.mcp.scope.as_deref() == Some("project") {
+            return Err(format!(
+                "适配器 `{}` 仅支持项目级接入 (project)，请先打开项目目录并执行项目级安装",
+                entry.id
+            ));
+        }
+        let target = resolve_global_mcp_path(&entry, home_dir)
+            .ok_or_else(|| format!("`{agent_id}` 未声明配置文件路径"))?;
+        let resolved = resolve_global_write_target(&target)?;
+        (target, resolved)
+    };
+
+    let display_path = target_path.to_string_lossy().to_string();
+    if !resolved_target.is_file() {
+        return Ok(AdapterChangePreview {
+            agent_id: entry.id,
+            scope: normalized_scope.to_string(),
+            target_path: display_path,
+            action: "noop".to_string(),
+            diff_preview: "(no changes: target config does not exist)".to_string(),
+        });
+    }
+
+    let existing = fs::read_to_string(&resolved_target).map_err(|e| e.to_string())?;
+    let updated = match entry.mcp.format.as_str() {
+        "toml" => remove_toml_mcp(&existing, &entry.mcp.root_key, server_key)?,
+        _ => remove_json_mcp(
+            &existing,
+            &entry.mcp.root_key,
+            server_key,
+            entry.id == "opencode",
+        )?,
+    };
+
+    let action = if existing == updated { "noop" } else { "remove" };
+    let diff_preview = build_diff_preview(&display_path, &existing, &updated);
+
+    Ok(AdapterChangePreview {
+        agent_id: entry.id,
+        scope: normalized_scope.to_string(),
+        target_path: display_path,
+        action: action.to_string(),
+        diff_preview,
+    })
+}
+
+fn build_diff_preview(path_label: &str, before: &str, after: &str) -> String {
+    if before == after {
+        return "(no changes)".to_string();
+    }
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+
+    // Trim matching prefix & suffix lines for compact, readable unified-style output.
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > prefix
+        && new_end > prefix
+        && old_lines[old_end - 1] == new_lines[new_end - 1]
+    {
+        old_end -= 1;
+        new_end -= 1;
+    }
+
+    let ctx_before_start = prefix.saturating_sub(2);
+    let ctx_after_old_end = (old_end + 2).min(old_lines.len());
+    let mut out = String::new();
+    out.push_str(&format!("--- {path_label} (before)\n"));
+    out.push_str(&format!("+++ {path_label} (after)\n"));
+    for line in &old_lines[ctx_before_start..prefix] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &old_lines[prefix..old_end] {
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &new_lines[prefix..new_end] {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    for line in &old_lines[old_end..ctx_after_old_end] {
+        out.push(' ');
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 fn any_other_project_adapter_active(
@@ -862,8 +1117,7 @@ fn upsert_json_mcp(
         })
     };
 
-    if opencode_style
-        && (existing.contains("//") || existing.contains("/*"))
+    if (existing.contains("//") || existing.contains("/*"))
         && let Some(spliced) =
             try_surgical_jsonc_upsert(existing, root_key, server_key, &entry_val)
     {
@@ -880,14 +1134,13 @@ fn remove_json_mcp(
     existing: &str,
     root_key: &str,
     server_key: &str,
-    opencode_style: bool,
+    _opencode_style: bool,
 ) -> Result<String, String> {
     let clean = strip_json_comments(existing);
     let mut root: serde_json::Value =
         serde_json::from_str(&clean).map_err(|e| format!("解析 JSON 配置失败: {e}"))?;
 
-    if opencode_style
-        && (existing.contains("//") || existing.contains("/*"))
+    if (existing.contains("//") || existing.contains("/*"))
         && let Some(spliced) = try_surgical_jsonc_remove(existing, root_key, server_key)
     {
         return Ok(spliced);
@@ -1286,7 +1539,9 @@ fn try_surgical_jsonc_upsert(
 fn try_surgical_jsonc_remove(existing: &str, root_key: &str, server_key: &str) -> Option<String> {
     let root_open = skip_ws_and_comments(existing, 0);
     let (_, root_entries) = find_object_entries(existing, root_open)?;
-    let mcp_prop = root_entries.iter().find(|e| e.key == root_key)?;
+    let Some(mcp_prop) = root_entries.iter().find(|e| e.key == root_key) else {
+        return Some(existing.to_string());
+    };
     if *existing.as_bytes().get(mcp_prop.value_start)? != b'{' {
         return None;
     }
@@ -1418,13 +1673,284 @@ fn backup_if_exists(target: &Path, backups_dir: &Path, agent_id: &str) -> Result
     Ok(())
 }
 
-fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+#[derive(Clone, Copy)]
+enum WritePolicy<'a> {
+    /// Global agent config file (e.g. `~/.cursor/mcp.json`): follows dotfile symlinks
+    /// up to `MAX_SYMLINK_DEPTH`, preserves existing mode, defaults new files to `0o600`.
+    GlobalConfig,
+    /// Global non-config aux file (e.g. `SKILL.md`): follows symlinks up to `MAX_SYMLINK_DEPTH`,
+    /// preserves existing mode, defaults new files to `0o644` (umask).
+    GlobalAux,
+    /// Project-scoped file inside `root`: rejects any symlink resolving outside `root`,
+    /// preserves existing mode, defaults new files to `0o644` (umask).
+    Project { root: &'a Path },
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
     }
-    let tmp = path.with_extension("wpmmcc.tmp");
-    fs::write(&tmp, content).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn normalize_path_allowing_missing(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => resolved.push(p.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+                resolved.pop();
+            }
+            Component::Normal(seg) => {
+                resolved.push(seg);
+                if let Ok(canon) = fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
+        }
+    }
+    resolved
+}
+
+fn resolve_global_write_target(path: &Path) -> Result<PathBuf, String> {
+    let mut cur = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_DEPTH {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&cur)
+                    .map_err(|e| format!("读取符号链接失败 ({}): {e}", cur.display()))?;
+                cur = if target.is_absolute() {
+                    target
+                } else {
+                    cur.parent().unwrap_or_else(|| Path::new(".")).join(target)
+                };
+            }
+            Ok(meta) => {
+                if meta.is_dir() {
+                    return Err(format!("目标路径是目录，无法覆盖写入: {}", cur.display()));
+                }
+                return Ok(cur);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(cur);
+            }
+            Err(e) => {
+                return Err(format!("检查目标路径状态失败 ({}): {e}", cur.display()));
+            }
+        }
+    }
+    Err(format!(
+        "符号链接层级超过最大深度限制 ({MAX_SYMLINK_DEPTH}): {}",
+        path.display()
+    ))
+}
+
+fn resolve_project_target(project_root: &Path, target_path: &Path) -> Result<PathBuf, String> {
+    let canonical_root = fs::canonicalize(project_root)
+        .map_err(|e| format!("无法解析项目根目录 ({}): {e}", project_root.display()))?;
+    let rel = target_path
+        .strip_prefix(project_root)
+        .or_else(|_| target_path.strip_prefix(&canonical_root))
+        .map_err(|_| {
+            format!(
+                "项目级配置路径 `{}` 越出项目目录 `{}`",
+                target_path.display(),
+                project_root.display()
+            )
+        })?;
+
+    let mut cur = canonical_root.clone();
+    let mut missing_prefix = false;
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "项目级配置路径包含非法或越界片段: {}",
+                    target_path.display()
+                ));
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if missing_prefix {
+                    continue;
+                }
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let mut link_cur = cur.clone();
+                        let mut resolved_non_link = None;
+                        for _ in 0..MAX_SYMLINK_DEPTH {
+                            let raw_target = fs::read_link(&link_cur).map_err(|e| {
+                                format!("读取项目内符号链接失败 ({}): {e}", link_cur.display())
+                            })?;
+                            let next = if raw_target.is_absolute() {
+                                raw_target
+                            } else {
+                                link_cur
+                                    .parent()
+                                    .unwrap_or(&canonical_root)
+                                    .join(raw_target)
+                            };
+                            let normalized = normalize_path_allowing_missing(&next);
+                            if !normalized.starts_with(&canonical_root) {
+                                return Err(format!(
+                                    "项目级配置路径 `{}` 包含越出项目沙箱的符号链接 (指向 `{}`)，已拒绝写入",
+                                    target_path.display(),
+                                    normalized.display()
+                                ));
+                            }
+                            match fs::symlink_metadata(&normalized) {
+                                Ok(m) if m.file_type().is_symlink() => {
+                                    link_cur = normalized;
+                                }
+                                Ok(_) => {
+                                    resolved_non_link = Some((normalized, false));
+                                    break;
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                    resolved_non_link = Some((normalized, true));
+                                    break;
+                                }
+                                Err(e) => {
+                                    return Err(format!(
+                                        "检查符号链接目标失败 ({}): {e}",
+                                        normalized.display()
+                                    ));
+                                }
+                            }
+                        }
+                        let Some((final_path, is_missing)) = resolved_non_link else {
+                            return Err(format!(
+                                "项目级配置路径符号链接层级超过上限 ({MAX_SYMLINK_DEPTH}): {}",
+                                target_path.display()
+                            ));
+                        };
+                        cur = final_path;
+                        missing_prefix = is_missing;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        missing_prefix = true;
+                    }
+                    Err(e) => {
+                        return Err(format!("检查项目路径状态失败 ({}): {e}", cur.display()));
+                    }
+                }
+            }
+        }
+    }
+
+    if !cur.starts_with(&canonical_root) {
+        return Err(format!(
+            "项目级配置路径 `{}` 越出项目沙箱",
+            target_path.display()
+        ));
+    }
+    if fs::metadata(&cur).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("目标路径是目录，无法覆盖写入: {}", cur.display()));
+    }
+    Ok(cur)
+}
+
+fn atomic_write_with_policy(
+    path: &Path,
+    content: &str,
+    policy: WritePolicy<'_>,
+) -> Result<(), String> {
+    let dest = match policy {
+        WritePolicy::GlobalConfig | WritePolicy::GlobalAux => resolve_global_write_target(path)?,
+        WritePolicy::Project { root } => resolve_project_target(root, path)?,
+    };
+
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("目标路径缺少父目录: {}", dest.display()))?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+
+    #[cfg(unix)]
+    let (target_mode, enforce_exact_mode) = match fs::metadata(&dest) {
+        Ok(meta) => {
+            use std::os::unix::fs::PermissionsExt;
+            (meta.permissions().mode() & 0o777, true)
+        }
+        Err(_) => match policy {
+            WritePolicy::GlobalConfig => (0o600, true),
+            WritePolicy::GlobalAux | WritePolicy::Project { .. } => (0o644, false),
+        },
+    };
+
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let tmp = parent.join(format!(".{fname}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut guard = TempFileGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
+
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(target_mode);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .map_err(|e| format!("创建临时配置文件失败 ({}): {e}", tmp.display()))?;
+        #[cfg(unix)]
+        if enforce_exact_mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(target_mode))
+                .map_err(|e| format!("设置配置文件权限失败: {e}"))?;
+        }
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("写入临时配置文件失败: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("刷盘临时配置文件失败: {e}"))?;
+    }
+
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..4 {
+            match fs::rename(&tmp, &dest) {
+                Ok(()) => {
+                    guard.armed = false;
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                    }
+                }
+            }
+        }
+        return Err(last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "原子替换目标文件失败".to_string()));
+    }
+
+    #[cfg(not(windows))]
+    {
+        fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+        guard.armed = false;
+        Ok(())
+    }
 }
 
 fn resolve_global_mcp_path(entry: &AdapterEntry, home_dir: &Path) -> Option<PathBuf> {
@@ -1578,10 +2104,11 @@ fn sync_agent_rule_bridge_impl(
         return Ok(None);
     };
     let target = project_dir.join(rel);
+    let safe_target = resolve_project_target(project_dir, &target)?;
     if let Some(bk_dir) = backups_dir {
-        backup_if_exists(&target, bk_dir, agent_id)?;
+        backup_if_exists(&safe_target, bk_dir, agent_id)?;
     }
-    let existing = fs::read_to_string(&target).unwrap_or_default();
+    let existing = fs::read_to_string(&safe_target).unwrap_or_default();
     let block = render_rule_bridge_block();
 
     let updated = if agent_id == "cursor" {
@@ -1599,7 +2126,7 @@ fn sync_agent_rule_bridge_impl(
         splice_marker_block(&existing, &block)
     };
 
-    atomic_write(&target, &updated)?;
+    atomic_write_with_policy(&target, &updated, WritePolicy::Project { root: project_dir })?;
     Ok(Some(target))
 }
 
@@ -1629,25 +2156,28 @@ fn remove_agent_rule_bridge_impl(
         return Ok(false);
     };
     let target = project_dir.join(rel);
-    if !target.is_file() {
+    let safe_target = resolve_project_target(project_dir, &target)?;
+    if !safe_target.is_file() {
         return Ok(false);
     }
-    let existing = fs::read_to_string(&target).map_err(|e| e.to_string())?;
+    let existing = fs::read_to_string(&safe_target).map_err(|e| e.to_string())?;
     let Some(remaining) = strip_marker_block(&existing) else {
         return Ok(false);
     };
     if let Some(bk_dir) = backups_dir {
-        backup_if_exists(&target, bk_dir, agent_id)?;
+        backup_if_exists(&safe_target, bk_dir, agent_id)?;
     }
 
     let only_managed_remains = remaining.trim().is_empty()
         || (agent_id == "cursor" && remaining.trim() == CURSOR_MDC_FRONTMATTER);
 
     if only_managed_remains {
-        let _ = fs::remove_file(&target);
-        let mut cur = target.parent();
+        let _ = fs::remove_file(&safe_target);
+        let mut cur = safe_target.parent();
+        let canonical_root =
+            fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
         while let Some(dir) = cur {
-            if dir == project_dir {
+            if dir == project_dir || dir == canonical_root {
                 break;
             }
             if fs::remove_dir(dir).is_err() {
@@ -1656,7 +2186,11 @@ fn remove_agent_rule_bridge_impl(
             cur = dir.parent();
         }
     } else {
-        atomic_write(&target, &remaining)?;
+        atomic_write_with_policy(
+            &target,
+            &remaining,
+            WritePolicy::Project { root: project_dir },
+        )?;
     }
     Ok(true)
 }
@@ -1750,11 +2284,21 @@ fn render_antigravity_rules_md() -> &'static str {
 
 fn write_antigravity_plugin_bundle(
     plugin_root: &Path,
+    project_root: Option<&Path>,
     backups_dir: &Path,
     mcp_bin_path: &Path,
     extra_args: &[String],
     write_mcp_config: bool,
 ) -> Result<(), String> {
+    let aux_policy = match project_root {
+        Some(root) => WritePolicy::Project { root },
+        None => WritePolicy::GlobalAux,
+    };
+    let cfg_policy = match project_root {
+        Some(root) => WritePolicy::Project { root },
+        None => WritePolicy::GlobalConfig,
+    };
+
     let manifest = serde_json::json!({
         "name": "wpmmcc-dev",
         "version": env!("CARGO_PKG_VERSION"),
@@ -1767,12 +2311,16 @@ fn write_antigravity_plugin_bundle(
     let manifest_str = serde_json::to_string_pretty(&manifest)
         .map(|s| format!("{s}\n"))
         .map_err(|e| e.to_string())?;
-    atomic_write(&plugin_root.join("plugin.json"), &manifest_str)?;
+    atomic_write_with_policy(&plugin_root.join("plugin.json"), &manifest_str, aux_policy)?;
 
     if write_mcp_config {
         let mcp_path = plugin_root.join("mcp_config.json");
-        backup_if_exists(&mcp_path, backups_dir, "antigravity")?;
-        let existing = fs::read_to_string(&mcp_path).unwrap_or_default();
+        let resolved_mcp = match project_root {
+            Some(root) => resolve_project_target(root, &mcp_path)?,
+            None => resolve_global_write_target(&mcp_path)?,
+        };
+        backup_if_exists(&resolved_mcp, backups_dir, "antigravity")?;
+        let existing = fs::read_to_string(&resolved_mcp).unwrap_or_default();
         let updated = upsert_json_mcp(
             &existing,
             "mcpServers",
@@ -1781,16 +2329,18 @@ fn write_antigravity_plugin_bundle(
             extra_args,
             false,
         )?;
-        atomic_write(&mcp_path, &updated)?;
+        atomic_write_with_policy(&mcp_path, &updated, cfg_policy)?;
     }
 
-    atomic_write(
+    atomic_write_with_policy(
         &plugin_root.join("rules/AGENTS.md"),
         render_antigravity_rules_md(),
+        aux_policy,
     )?;
-    atomic_write(
+    atomic_write_with_policy(
         &plugin_root.join("skills/wpmmcc-dev/SKILL.md"),
         render_wpmmcc_skill_md(),
+        aux_policy,
     )?;
     Ok(())
 }
@@ -1813,8 +2363,13 @@ fn mcp_config_has_other_user_entries(content: &str, root_key: &str) -> bool {
 
 fn remove_antigravity_plugin_bundle(
     plugin_root: &Path,
+    project_root: Option<&Path>,
     backups_dir: &Path,
 ) -> Result<(), String> {
+    let cfg_policy = match project_root {
+        Some(root) => WritePolicy::Project { root },
+        None => WritePolicy::GlobalConfig,
+    };
     let managed_files = [
         plugin_root.join("plugin.json"),
         plugin_root.join("rules/AGENTS.md"),
@@ -1829,16 +2384,20 @@ fn remove_antigravity_plugin_bundle(
     let mut keep_mcp_config = false;
     let mcp_path = plugin_root.join("mcp_config.json");
     if mcp_path.is_file() {
-        backup_if_exists(&mcp_path, backups_dir, "antigravity")?;
-        match fs::read_to_string(&mcp_path) {
+        let resolved_mcp = match project_root {
+            Some(root) => resolve_project_target(root, &mcp_path)?,
+            None => resolve_global_write_target(&mcp_path)?,
+        };
+        backup_if_exists(&resolved_mcp, backups_dir, "antigravity")?;
+        match fs::read_to_string(&resolved_mcp) {
             Ok(existing) => {
                 let cleaned = remove_json_mcp(&existing, "mcpServers", "wpmmcc-dev", false)
                     .unwrap_or(existing);
                 if mcp_config_has_other_user_entries(&cleaned, "mcpServers") {
-                    let _ = atomic_write(&mcp_path, &cleaned);
+                    let _ = atomic_write_with_policy(&mcp_path, &cleaned, cfg_policy);
                     keep_mcp_config = true;
                 } else {
-                    let _ = fs::remove_file(&mcp_path);
+                    let _ = fs::remove_file(&resolved_mcp);
                 }
             }
             Err(_) => {
@@ -1868,7 +2427,7 @@ fn sync_skill_file(entry: &AdapterEntry, home_dir: &Path) -> Result<(), String> 
     let Some(path) = resolve_skills_md_path(entry, home_dir) else {
         return Ok(());
     };
-    atomic_write(&path, render_wpmmcc_skill_md())
+    atomic_write_with_policy(&path, render_wpmmcc_skill_md(), WritePolicy::GlobalAux)
 }
 
 fn remove_skill_file(entry: &AdapterEntry, home_dir: &Path) {
@@ -1912,7 +2471,7 @@ fn binary_in_path(bin: &str) -> bool {
 }
 
 fn strip_json_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    let mut no_comments = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     let mut in_string = false;
@@ -1921,7 +2480,7 @@ fn strip_json_comments(input: &str) -> String {
     while i < chars.len() {
         let c = chars[i];
         if in_string {
-            out.push(c);
+            no_comments.push(c);
             if escape {
                 escape = false;
             } else if c == '\\' {
@@ -1934,7 +2493,7 @@ fn strip_json_comments(input: &str) -> String {
         }
         if c == '"' {
             in_string = true;
-            out.push(c);
+            no_comments.push(c);
             i += 1;
             continue;
         }
@@ -1952,8 +2511,48 @@ fn strip_json_comments(input: &str) -> String {
             i += 2;
             continue;
         }
-        out.push(c);
+        no_comments.push(c);
         i += 1;
+    }
+
+    // Pass 2: strip JSONC trailing commas immediately preceding `}` or `]` outside strings.
+    let nc: Vec<char> = no_comments.chars().collect();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    while j < nc.len() {
+        let c = nc[j];
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            j += 1;
+            continue;
+        }
+        if c == ',' {
+            let mut look = j + 1;
+            while look < nc.len() && matches!(nc[look], ' ' | '\t' | '\r' | '\n') {
+                look += 1;
+            }
+            if look < nc.len() && matches!(nc[look], '}' | ']') {
+                j += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        j += 1;
     }
     out
 }
@@ -3309,5 +3908,390 @@ mod tests {
         assert!(rules_lower.contains("release.export"));
         assert!(rules_lower.contains("l3 human-only"));
         assert!(rules_lower.contains("retired"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn k04_global_config_created_0600_and_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = temp_dir("k04-perms");
+        let backups = home.join("backups");
+        let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+        create_dummy_mcp_bin(&mcp_bin);
+
+        // 1. Newly created global config defaults to 0o600
+        install_adapter(&home, &backups, &mcp_bin, "cursor").unwrap();
+        let cursor_cfg = home.join(".cursor/mcp.json");
+        let mode_new = fs::metadata(&cursor_cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_new, 0o600, "new global config must be created 0o600, got {:o}", mode_new);
+
+        // 2. Existing global config with 0o600 preserves 0o600 across overwrite and uninstall
+        let claude_cfg = home.join(".claude.json");
+        fs::write(&claude_cfg, r#"{"mcpServers":{"other":{"command":"npx","args":[]}}}"#).unwrap();
+        fs::set_permissions(&claude_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+
+        install_adapter(&home, &backups, &mcp_bin, "claude-code").unwrap();
+        let mode_after_install = fs::metadata(&claude_cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after_install, 0o600, "0o600 must be preserved on global install overwrite");
+
+        uninstall_adapter(&home, &backups, "claude-code").unwrap();
+        let mode_after_uninstall = fs::metadata(&claude_cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after_uninstall, 0o600, "0o600 must be preserved on global uninstall overwrite");
+
+        // 3. Existing custom mode (e.g. 0o640) is preserved verbatim
+        fs::set_permissions(&claude_cfg, fs::Permissions::from_mode(0o640)).unwrap();
+        install_adapter(&home, &backups, &mcp_bin, "claude-code").unwrap();
+        let mode_custom = fs::metadata(&claude_cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_custom, 0o640, "existing 0o640 mode must be preserved");
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn k05_global_symlink_preserved_and_target_updated_including_dangling() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("k05-global-sym");
+        let home = root.join("home");
+        let dotfiles = root.join("dotfiles");
+        let backups = root.join("backups");
+        let mcp_bin = root.join("bin/wpmmcc-dev-mcp");
+        fs::create_dir_all(home.join(".cursor")).unwrap();
+        fs::create_dir_all(&dotfiles).unwrap();
+        create_dummy_mcp_bin(&mcp_bin);
+
+        // 1. Existing symlink target (with 0o600 mode)
+        let real_target = dotfiles.join("cursor-mcp.json");
+        fs::write(&real_target, r#"{"mcpServers":{"user":{"command":"npx","args":[]}}}"#).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link_path = home.join(".cursor/mcp.json");
+        std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
+
+        install_adapter(&home, &backups, &mcp_bin, "cursor").unwrap();
+        assert!(
+            fs::symlink_metadata(&link_path).unwrap().file_type().is_symlink(),
+            "global dotfile symlink MUST remain a symlink after install"
+        );
+        assert_eq!(fs::read_link(&link_path).unwrap(), real_target);
+        let target_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&real_target).unwrap()).unwrap();
+        assert!(target_json["mcpServers"]["user"].is_object());
+        assert!(target_json["mcpServers"]["wpmmcc-dev"].is_object());
+        assert_eq!(
+            fs::metadata(&real_target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // 2. Dangling symlink target: creates target atomically with 0o600 and preserves symlink!
+        let dangling_target = dotfiles.join("nested/claude.json");
+        let claude_link = home.join(".claude.json");
+        std::os::unix::fs::symlink(&dangling_target, &claude_link).unwrap();
+        assert!(!dangling_target.exists());
+
+        install_adapter(&home, &backups, &mcp_bin, "claude-code").unwrap();
+        assert!(
+            fs::symlink_metadata(&claude_link).unwrap().file_type().is_symlink(),
+            "dangling global symlink MUST remain a symlink"
+        );
+        assert!(dangling_target.is_file(), "dangling symlink target must be created");
+        assert_eq!(
+            fs::metadata(&dangling_target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let claude_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&dangling_target).unwrap()).unwrap();
+        assert!(claude_json["mcpServers"]["wpmmcc-dev"].is_object());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn k05_project_symlink_escaping_sandbox_is_rejected() {
+        let root = temp_dir("k05-proj-escape");
+        let home = root.join("home");
+        let project = root.join("project");
+        let outside = root.join("outside");
+        let backups = root.join("backups");
+        let mcp_bin = root.join("bin/wpmmcc-dev-mcp");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(project.join(".vscode")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        create_dummy_mcp_bin(&mcp_bin);
+
+        // 1. Direct file symlink escaping project_root
+        let outside_file = outside.join("victim.json");
+        fs::write(&outside_file, r#"{"sentinel":"untouched"}"#).unwrap();
+        std::os::unix::fs::symlink(&outside_file, project.join(".vscode/mcp.json")).unwrap();
+
+        let err1 = install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin,
+            &[],
+            "vscode",
+            "project",
+            None,
+        )
+        .unwrap_err();
+        assert!(err1.contains("符号链接") || err1.contains("沙箱"), "err1={err1}");
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            r#"{"sentinel":"untouched"}"#,
+            "outside file must remain untouched"
+        );
+
+        // 2. Parent directory symlink escaping project_root
+        let proj2 = root.join("project2");
+        fs::create_dir_all(&proj2).unwrap();
+        std::os::unix::fs::symlink(&outside, proj2.join(".cursor")).unwrap();
+        let err2 = install_adapter_scoped(
+            &home,
+            Some(&proj2),
+            &backups,
+            &mcp_bin,
+            &[],
+            "cursor",
+            "project",
+            None,
+        )
+        .unwrap_err();
+        assert!(err2.contains("符号链接") || err2.contains("沙箱"), "err2={err2}");
+        assert!(!outside.join("mcp.json").exists(), "must not create file through parent dir symlink");
+
+        // 3. Dangling relative symlink escaping project_root
+        let proj3 = root.join("project3");
+        fs::create_dir_all(proj3.join(".vscode")).unwrap();
+        std::os::unix::fs::symlink("../../outside/dangling.json", proj3.join(".vscode/mcp.json"))
+            .unwrap();
+        let err3 = install_adapter_scoped(
+            &home,
+            Some(&proj3),
+            &backups,
+            &mcp_bin,
+            &[],
+            "vscode",
+            "project",
+            None,
+        )
+        .unwrap_err();
+        assert!(err3.contains("符号链接") || err3.contains("沙箱"), "err3={err3}");
+        assert!(!outside.join("dangling.json").exists());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn k06_vscode_and_cursor_jsonc_comments_and_trailing_commas_preserved_on_upsert_and_remove() {
+        let home = temp_dir("k06-jsonc-home");
+        let project = temp_dir("k06-jsonc-proj");
+        let backups = home.join("backups");
+        let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+        create_dummy_mcp_bin(&mcp_bin);
+
+        // 1. VS Code `.vscode/mcp.json` with line comments, block comments, and trailing commas
+        let vscode_cfg = project.join(".vscode/mcp.json");
+        fs::create_dir_all(vscode_cfg.parent().unwrap()).unwrap();
+        let vscode_original = r#"// VS Code workspace MCP config
+{
+  /* keep user inputs block */
+  "servers": {
+    // existing user server
+    "github": {
+      "command": "npx",
+      "args": ["@modelcontextprotocol/server-github",],
+    },
+  },
+}
+"#;
+        fs::write(&vscode_cfg, vscode_original).unwrap();
+
+        let installed_vsc = install_adapter_scoped(
+            &home,
+            Some(&project),
+            &backups,
+            &mcp_bin,
+            &[],
+            "vscode",
+            "project",
+            None,
+        )
+        .unwrap();
+        assert_eq!(installed_vsc.status, "connected_healthy");
+
+        let vsc_after_install = fs::read_to_string(&vscode_cfg).unwrap();
+        assert!(vsc_after_install.contains("// VS Code workspace MCP config"));
+        assert!(vsc_after_install.contains("/* keep user inputs block */"));
+        assert!(vsc_after_install.contains("// existing user server"));
+        let vsc_parsed: serde_json::Value =
+            serde_json::from_str(&strip_json_comments(&vsc_after_install)).unwrap();
+        assert!(vsc_parsed["servers"]["github"].is_object());
+        assert!(vsc_parsed["servers"]["wpmmcc-dev"].is_object());
+
+        uninstall_adapter_scoped(&home, Some(&project), &backups, "vscode", "project", None)
+            .unwrap();
+        let vsc_after_rm = fs::read_to_string(&vscode_cfg).unwrap();
+        assert!(vsc_after_rm.contains("// VS Code workspace MCP config"));
+        assert!(vsc_after_rm.contains("/* keep user inputs block */"));
+        assert!(vsc_after_rm.contains("// existing user server"));
+        let vsc_parsed_rm: serde_json::Value =
+            serde_json::from_str(&strip_json_comments(&vsc_after_rm)).unwrap();
+        assert!(vsc_parsed_rm["servers"]["github"].is_object());
+        assert!(vsc_parsed_rm["servers"].get("wpmmcc-dev").is_none());
+
+        // 2. Cursor `~/.cursor/mcp.json` with JSONC comments + trailing commas
+        let cursor_cfg = home.join(".cursor/mcp.json");
+        fs::create_dir_all(cursor_cfg.parent().unwrap()).unwrap();
+        let cursor_original = r#"// Cursor global MCP config
+{
+  "mcpServers": {
+    /* my local postgres mcp */
+    "pg": {
+      "command": "uvx",
+      "args": ["mcp-postgres",],
+    },
+  },
+}
+"#;
+        fs::write(&cursor_cfg, cursor_original).unwrap();
+
+        install_adapter(&home, &backups, &mcp_bin, "cursor").unwrap();
+        let cur_after_install = fs::read_to_string(&cursor_cfg).unwrap();
+        assert!(cur_after_install.contains("// Cursor global MCP config"));
+        assert!(cur_after_install.contains("/* my local postgres mcp */"));
+        let cur_parsed: serde_json::Value =
+            serde_json::from_str(&strip_json_comments(&cur_after_install)).unwrap();
+        assert!(cur_parsed["mcpServers"]["pg"].is_object());
+        assert!(cur_parsed["mcpServers"]["wpmmcc-dev"].is_object());
+
+        uninstall_adapter(&home, &backups, "cursor").unwrap();
+        let cur_after_rm = fs::read_to_string(&cursor_cfg).unwrap();
+        assert!(cur_after_rm.contains("// Cursor global MCP config"));
+        assert!(cur_after_rm.contains("/* my local postgres mcp */"));
+        let cur_parsed_rm: serde_json::Value =
+            serde_json::from_str(&strip_json_comments(&cur_after_rm)).unwrap();
+        assert!(cur_parsed_rm["mcpServers"]["pg"].is_object());
+        assert!(cur_parsed_rm["mcpServers"].get("wpmmcc-dev").is_none());
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn k04_concurrent_atomic_writes_never_collide_on_temp_file() {
+        let dir = temp_dir("k04-concurrent");
+        let target = dir.join("mcp.json");
+
+        let mut handles = Vec::new();
+        for idx in 0..16 {
+            let t = target.clone();
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..10 {
+                    let body = format!("{{\"worker\":{idx},\"iter\":{iter}}}\n");
+                    atomic_write_with_policy(&t, &body, WritePolicy::GlobalConfig).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Final file must be valid JSON and ZERO leftover `.tmp` files in dir!
+        let final_body = fs::read_to_string(&target).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&final_body).unwrap();
+        assert!(parsed.get("worker").is_some());
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files found: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a11_preview_adapter_install_and_uninstall_are_read_only_and_accurate() {
+        let home = temp_dir("a11-preview-home");
+        let project = temp_dir("a11-preview-proj");
+        let backups = home.join("backups");
+        let mcp_bin = home.join("bin/wpmmcc-dev-mcp");
+        create_dummy_mcp_bin(&mcp_bin);
+
+        // 1. Preview install before file exists -> action == "create", disk untouched!
+        let create_prev = preview_adapter_install(
+            &home,
+            Some(&project),
+            &mcp_bin,
+            &[],
+            "vscode",
+            "project",
+            None,
+        )
+        .unwrap();
+        assert_eq!(create_prev.agent_id, "vscode");
+        assert_eq!(create_prev.scope, "project");
+        assert_eq!(create_prev.action, "create");
+        assert!(create_prev.target_path.ends_with(".vscode/mcp.json") || create_prev.target_path.ends_with(".vscode\\mcp.json"));
+        assert!(create_prev.diff_preview.contains("+\"wpmmcc-dev\"") || create_prev.diff_preview.contains("wpmmcc-dev"));
+        assert!(!project.join(".vscode").exists(), "preview MUST NOT mutate disk");
+
+        // 2. Preview uninstall when config does not exist -> action == "noop"
+        let noop_rm = preview_adapter_uninstall(&home, Some(&project), "vscode", "project", None)
+            .unwrap();
+        assert_eq!(noop_rm.action, "noop");
+
+        // 3. Actually install, then preview install again -> action == "noop"
+        install_adapter_scoped(&home, Some(&project), &backups, &mcp_bin, &[], "vscode", "project", None)
+            .unwrap();
+        let noop_install = preview_adapter_install(
+            &home,
+            Some(&project),
+            &mcp_bin,
+            &[],
+            "vscode",
+            "project",
+            None,
+        )
+        .unwrap();
+        assert_eq!(noop_install.action, "noop");
+
+        // 4. Preview install with new extra_args -> action == "update", disk untouched
+        let before_disk = fs::read_to_string(project.join(".vscode/mcp.json")).unwrap();
+        let update_prev = preview_adapter_install(
+            &home,
+            Some(&project),
+            &mcp_bin,
+            &["--profile".to_string(), "staging".to_string()],
+            "vscode",
+            "project",
+            None,
+        )
+        .unwrap();
+        assert_eq!(update_prev.action, "update");
+        assert!(update_prev.diff_preview.contains("staging"));
+        assert_eq!(
+            fs::read_to_string(project.join(".vscode/mcp.json")).unwrap(),
+            before_disk,
+            "preview update MUST NOT mutate disk"
+        );
+
+        // 5. Preview uninstall -> action == "remove", disk untouched
+        let rm_prev = preview_adapter_uninstall(&home, Some(&project), "vscode", "project", None)
+            .unwrap();
+        assert_eq!(rm_prev.action, "remove");
+        assert!(rm_prev.diff_preview.contains("-"));
+        assert_eq!(
+            fs::read_to_string(project.join(".vscode/mcp.json")).unwrap(),
+            before_disk,
+            "preview uninstall MUST NOT mutate disk"
+        );
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(project);
     }
 }
