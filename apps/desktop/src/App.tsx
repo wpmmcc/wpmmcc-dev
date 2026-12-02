@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   Cloud,
   FileDown,
   FolderGit2,
@@ -11,29 +12,42 @@ import {
   PackageCheck,
   RefreshCw,
   Search,
+  Server,
   ShieldAlert,
   ShieldCheck,
+  Square,
   Terminal,
   Trash2,
   Wrench,
   X,
 } from "lucide-react";
-import type { HardwareReport_Serialize, ProfileRuntimeInfo } from "./bindings";
+import type { HardwareReport_Serialize } from "./bindings";
 import { useI18n } from "./i18n";
 import {
   dispatch,
+  exportFallbackDiagnostics,
   extractErrorCode,
   formatBusEventDetail,
   getOwnerHandshake,
+  getOwnerStatus,
   getProfileInfo,
+  isOfficialCloudApiUrl,
   pickDirectory,
+  restartOwner,
   runHardwareDoctor,
   subscribeBusEvents,
+  subscribeCloudAuthCallback,
   subscribeDeeplinkAuth,
+  subscribeOwnerStatus,
+  unwatchProject,
   watchProject,
   type BusEvent,
+  type CloudSessionInfoDto,
   type DiagnosticBundleReportDto,
   type IndexedProjectDto,
+  type OwnerStatusDto,
+  type ProfileRuntimeInfo,
+  type RunningServiceSummaryDto,
   type SearchHitDto,
 } from "./services/bridge";
 import OverviewTab from "./components/OverviewTab";
@@ -43,6 +57,7 @@ import IssuesAgentsTab from "./components/IssuesAgentsTab";
 import DeliveryTab from "./components/DeliveryTab";
 import WorkspaceSafetyTab from "./components/WorkspaceSafetyTab";
 import CloudCollabTab from "./components/CloudCollabTab";
+import ConfirmL3Modal from "./components/ConfirmL3Modal";
 import { joinOsPath } from "./utils/paths";
 
 const PURE_READ_COMMAND_IDS = new Set([
@@ -55,7 +70,9 @@ const PURE_READ_COMMAND_IDS = new Set([
   "board.list",
   "issue.list",
   "vcs.checkpoint.status",
+  "vcs.checkpoint.restore_preview",
   "release.preflight",
+  "release.export.manifest",
   "deploy.history.list",
   "project.list",
   "project.search",
@@ -63,6 +80,7 @@ const PURE_READ_COMMAND_IDS = new Set([
   "secret.list_keys",
   "template.preview",
   "cloud.session.status",
+  "cloud.invitation.list",
   "p2p.identity",
   "p2p.sync.diff",
   "runtime.catalog.list",
@@ -75,7 +93,21 @@ const PURE_READ_COMMAND_IDS = new Set([
   "p2p.sync.inbox",
   "audit.log.list",
   "agent.run.list",
+  "env.services.running",
+  "agent.adapter.preview",
+  "schemas.export",
 ]);
+
+export interface PendingCloudAuthConfirm {
+  apiUrl: string;
+  code: string | null;
+  codeVerifier: string | null;
+  email: string;
+  token: string;
+  source: "loopback" | "deeplink_code" | "deeplink_legacy";
+  allowCustomApiUrl: boolean;
+  existingAccountEmail: string | null;
+}
 
 export function shouldRefreshOnBusEvent(evt: BusEvent): boolean {
   if (evt.resync_required || evt.event === "bus.resync_required") {
@@ -111,14 +143,20 @@ export function handleBusEvent(
     setLastBusEvent: (value: string) => void;
     loadProjects: () => void;
     bumpRefreshToken: () => void;
+    refreshProfileInfo?: () => void;
+    loadRunningServices?: () => void;
   }
 ): void {
   const detailText = formatBusEventDetail(evt.detail);
   actions.setLastBusEvent(detailText ? `${evt.event}: ${detailText}` : evt.event);
+  if (evt.event === "hw.storage_migrated") {
+    actions.refreshProfileInfo?.();
+  }
   if (!shouldRefreshOnBusEvent(evt)) {
     return;
   }
   actions.loadProjects();
+  actions.loadRunningServices?.();
   actions.bumpRefreshToken();
 }
 
@@ -184,6 +222,18 @@ export default function App() {
   const [searchHits, setSearchHits] = useState<SearchHitDto[] | null>(null);
   const [lastBusEvent, setLastBusEvent] = useState<string | null>(null);
   const [ownerError, setOwnerError] = useState<string | null>(null);
+  const [ownerStatus, setOwnerStatus] = useState<OwnerStatusDto | null>(null);
+  const [restartingOwner, setRestartingOwner] = useState(false);
+  const [exportingFallbackDiag, setExportingFallbackDiag] = useState(false);
+  const [runningServices, setRunningServices] = useState<RunningServiceSummaryDto[]>([]);
+  const [servicesPopoverOpen, setServicesPopoverOpen] = useState(false);
+  const [stoppingAllServices, setStoppingAllServices] = useState(false);
+  const [pendingAuthConfirm, setPendingAuthConfirm] = useState<PendingCloudAuthConfirm | null>(null);
+  const [authNonOfficialConfirmed, setAuthNonOfficialConfirmed] = useState(false);
+  const [authConfirmBusy, setAuthConfirmBusy] = useState(false);
+  const [authConfirmError, setAuthConfirmError] = useState<string | null>(null);
+  const [trustModalOpen, setTrustModalOpen] = useState(false);
+  const [trustBusy, setTrustBusy] = useState(false);
   const [diagMessage, setDiagMessage] = useState<string | null>(null);
   const [diagReport, setDiagReport] = useState<DiagnosticBundleReportDto | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
@@ -209,6 +259,15 @@ export default function App() {
     { id: "delivery", label: t("navDelivery"), icon: PackageCheck },
   ];
 
+  const refreshProfileInfo = async () => {
+    try {
+      const fresh = await getProfileInfo();
+      setProfileInfo(fresh);
+    } catch {
+      // ignore transient errors
+    }
+  };
+
   const loadProjects = async () => {
     const res = await dispatch(null, { command: "project_list" });
     if (res.ok && res.data && typeof res.data === "object" && "projects" in res.data) {
@@ -216,17 +275,55 @@ export default function App() {
     }
   };
 
+  const loadRunningServices = async () => {
+    const res = await dispatch(null, { command: "running_services_list" });
+    if (res.ok && res.data && typeof res.data === "object" && "services" in res.data) {
+      const list = (res.data as { services: RunningServiceSummaryDto[] }).services;
+      setRunningServices(Array.isArray(list) ? list : []);
+    }
+  };
+
+  const openCloudAuthConfirmation = async (
+    next: Omit<PendingCloudAuthConfirm, "existingAccountEmail">
+  ) => {
+    let existingEmail: string | null = null;
+    try {
+      const sesRes = await dispatch(null, { command: "cloud_session_status" });
+      if (sesRes.ok && sesRes.data && typeof sesRes.data === "object") {
+        const ses = sesRes.data as CloudSessionInfoDto;
+        if (ses.logged_in && ses.email) {
+          existingEmail = ses.email;
+        }
+      }
+    } catch {
+      // ignore when owner is unavailable
+    }
+    setAuthConfirmError(null);
+    setAuthNonOfficialConfirmed(
+      isOfficialCloudApiUrl(next.apiUrl) || (next.source === "loopback" && next.allowCustomApiUrl)
+    );
+    setPendingAuthConfirm({
+      ...next,
+      existingAccountEmail: existingEmail,
+    });
+  };
+
   const loadDiagnostics = async () => {
     setLoading(true);
     try {
-      const [pInfoRes, hwRes, handshakeRes] = await Promise.allSettled([
+      const [pInfoRes, ownerStatusRes, hwRes, handshakeRes] = await Promise.allSettled([
         getProfileInfo(),
+        getOwnerStatus(),
         runHardwareDoctor(),
         getOwnerHandshake(),
         loadProjects(),
+        loadRunningServices(),
       ]);
       if (pInfoRes.status === "fulfilled") {
         setProfileInfo(pInfoRes.value);
+      }
+      if (ownerStatusRes.status === "fulfilled") {
+        setOwnerStatus(ownerStatusRes.value);
       }
       if (hwRes.status === "fulfilled" && hwRes.value) {
         setHwReport(hwRes.value);
@@ -252,6 +349,8 @@ export default function App() {
     void loadDiagnostics();
     let unlistenBus: (() => void) | undefined;
     let unlistenDeep: (() => void) | undefined;
+    let unlistenCloudCb: (() => void) | undefined;
+    let unlistenOwner: (() => void) | undefined;
 
     void subscribeBusEvents((evt) => {
       handleBusEvent(evt, {
@@ -260,41 +359,209 @@ export default function App() {
           void loadProjects();
         },
         bumpRefreshToken: () => setRefreshToken((n) => n + 1),
+        refreshProfileInfo: () => {
+          void refreshProfileInfo();
+        },
+        loadRunningServices: () => {
+          void loadRunningServices();
+        },
       });
     }).then((fn) => {
       unlistenBus = fn;
     });
 
-    void subscribeDeeplinkAuth(async (payload) => {
-      const res = await dispatch(null, {
-        command: "cloud_login",
-        params: {
-          api_base_url: payload.api_url,
-          email: payload.email,
-          access_token: payload.token,
-        },
+    // K30 / B5: NEVER auto-login silently! Always open ConfirmL3Modal showing target api_url.
+    void subscribeCloudAuthCallback((payload) => {
+      void openCloudAuthConfirmation({
+        apiUrl: payload.api_url,
+        code: payload.code,
+        codeVerifier: payload.code_verifier,
+        email: "",
+        token: "",
+        source: "loopback",
+        allowCustomApiUrl: payload.allow_custom_api_url,
       });
-      if (res.ok) {
-        setDiagReport(null);
-        setDiagMessage(t("diagDeeplinkConnected", { email: payload.email }));
-        setRefreshToken((n) => n + 1);
-        setActiveView("collab");
-      }
+    }).then((fn) => {
+      unlistenCloudCb = fn;
+    });
+
+    void subscribeDeeplinkAuth((payload) => {
+      const hasCode = Boolean(payload.code && payload.code.trim());
+      void openCloudAuthConfirmation({
+        apiUrl: payload.api_url,
+        code: hasCode ? (payload.code ?? "").trim() : null,
+        codeVerifier: null,
+        email: payload.email ?? "",
+        token: hasCode ? "" : (payload.token ?? ""),
+        source: hasCode ? "deeplink_code" : "deeplink_legacy",
+        allowCustomApiUrl: false,
+      });
     }).then((fn) => {
       unlistenDeep = fn;
+    });
+
+    void subscribeOwnerStatus((status) => {
+      setOwnerStatus(status);
+      if (status.state === "ready") {
+        setOwnerError(null);
+      } else if (status.state === "error" && status.last_error) {
+        setOwnerError(`${t("ownerErrorBannerPrefix")}: ${status.last_error}`);
+      }
+    }).then((fn) => {
+      unlistenOwner = fn;
     });
 
     return () => {
       if (unlistenBus) unlistenBus();
       if (unlistenDeep) unlistenDeep();
+      if (unlistenCloudCb) unlistenCloudCb();
+      if (unlistenOwner) unlistenOwner();
     };
   }, []);
 
   useEffect(() => {
     if (projectDir.trim()) {
       void watchProject(projectDir);
+    } else {
+      void unwatchProject(null);
     }
   }, [projectDir]);
+
+  const handleRestartOwner = async (safeMode: boolean) => {
+    setRestartingOwner(true);
+    try {
+      const nextStatus = await restartOwner(safeMode);
+      setOwnerStatus(nextStatus);
+      setOwnerError(null);
+      setDiagReport(null);
+      setDiagMessage(t("ownerRestartSuccess", { safeMode: String(safeMode) }));
+      await loadDiagnostics();
+      setRefreshToken((n) => n + 1);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      setDiagReport(null);
+      setDiagMessage(t("ownerRestartFailed", { message: msg }));
+      try {
+        setOwnerStatus(await getOwnerStatus());
+      } catch {
+        // ignore
+      }
+    } finally {
+      setRestartingOwner(false);
+    }
+  };
+
+  const handleExportFallbackDiagnostics = async () => {
+    setExportingFallbackDiag(true);
+    try {
+      const outPath = await exportFallbackDiagnostics();
+      setDiagReport(null);
+      setDiagMessage(t("ownerFallbackDiagDone", { path: outPath }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      setDiagReport(null);
+      setDiagMessage(t("ownerFallbackDiagFailed", { message: msg }));
+    } finally {
+      setExportingFallbackDiag(false);
+    }
+  };
+
+  const handleStopAllRunningServices = async () => {
+    setStoppingAllServices(true);
+    try {
+      const res = await dispatch(null, { command: "running_services_stop_all" });
+      if (res.ok) {
+        setDiagReport(null);
+        setDiagMessage(t("runningServicesStoppedMsg"));
+        setServicesPopoverOpen(false);
+        await loadRunningServices();
+        setRefreshToken((n) => n + 1);
+      } else {
+        setDiagMessage(res.error?.message ?? t("ownerErrorBannerPrefix"));
+      }
+    } finally {
+      setStoppingAllServices(false);
+    }
+  };
+
+  const handleConfirmTrustProject = async () => {
+    if (!activeProject) return;
+    setTrustBusy(true);
+    try {
+      const res = await dispatch(projectDir.trim() || null, {
+        command: "project_set_exec_trusted",
+        params: {
+          project_id: activeProject.project_id,
+          trusted: true,
+        },
+      });
+      if (res.ok) {
+        setTrustModalOpen(false);
+        setDiagReport(null);
+        setDiagMessage(t("trustProjectDone", { name: activeProject.name }));
+        await loadProjects();
+        setRefreshToken((n) => n + 1);
+      } else {
+        setDiagMessage(t("trustProjectFailed", { message: res.error?.message ?? "" }));
+      }
+    } finally {
+      setTrustBusy(false);
+    }
+  };
+
+  const handleConfirmCloudAuth = async () => {
+    if (!pendingAuthConfirm) return;
+    const isNonOfficial = !isOfficialCloudApiUrl(pendingAuthConfirm.apiUrl);
+    if (isNonOfficial && !authNonOfficialConfirmed) {
+      return;
+    }
+    setAuthConfirmBusy(true);
+    setAuthConfirmError(null);
+    try {
+      const res = pendingAuthConfirm.code
+        ? await dispatch(null, {
+            command: "cloud_auth_exchange_code",
+            params: {
+              api_base_url: pendingAuthConfirm.apiUrl,
+              code: pendingAuthConfirm.code,
+              code_verifier: pendingAuthConfirm.codeVerifier,
+              device_name: "wpmmcc-desktop",
+              allow_custom_api_url: isNonOfficial,
+            },
+          })
+        : await dispatch(null, {
+            command: "cloud_login",
+            params: {
+              api_base_url: pendingAuthConfirm.apiUrl,
+              email: pendingAuthConfirm.email,
+              access_token: pendingAuthConfirm.token,
+            },
+          });
+      if (res.ok) {
+        const dataEmail =
+          res.data &&
+          typeof res.data === "object" &&
+          "email" in res.data &&
+          typeof (res.data as { email?: unknown }).email === "string"
+            ? (res.data as { email: string }).email
+            : "";
+        const resolvedEmail: string =
+          dataEmail || pendingAuthConfirm.email || pendingAuthConfirm.apiUrl;
+        setPendingAuthConfirm(null);
+        setAuthConfirmError(null);
+        setDiagReport(null);
+        setDiagMessage(t("cloudAuthExchangedOk", { email: resolvedEmail }));
+        setRefreshToken((n) => n + 1);
+        setActiveView("collab");
+      } else {
+        setAuthConfirmError(
+          t("cloudAuthExchangedFailed", { message: res.error?.message ?? "" })
+        );
+      }
+    } finally {
+      setAuthConfirmBusy(false);
+    }
+  };
 
   const handleBrowseProject = async () => {
     const picked = await pickDirectory();
@@ -572,6 +839,99 @@ export default function App() {
             </button>
           </div>
 
+          {/* B6: Active Local Services Header Badge & Popover */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              data-testid="running-services-badge"
+              onClick={() => {
+                setServicesPopoverOpen((prev) => !prev);
+                void loadRunningServices();
+              }}
+              className={`flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                runningServices.length > 0
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
+                  : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  runningServices.length > 0 ? "bg-emerald-500" : "bg-slate-300"
+                }`}
+              />
+              <Server className="h-3.5 w-3.5" />
+              {t("runningServicesBadge", { count: runningServices.length })}
+            </button>
+
+            {servicesPopoverOpen && (
+              <div
+                data-testid="running-services-popover"
+                className="absolute right-0 z-40 mt-2 w-80 rounded-xl border border-slate-200 bg-white p-3 text-xs shadow-xl"
+              >
+                <div className="mb-2 flex items-center justify-between border-b border-slate-100 pb-2">
+                  <span className="font-semibold text-slate-800">
+                    {t("runningServicesPopoverTitle", { count: runningServices.length })}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {runningServices.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="running-services-stop-all-btn"
+                        disabled={stoppingAllServices}
+                        onClick={() => void handleStopAllRunningServices()}
+                        className="flex items-center gap-1 rounded-md bg-rose-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                      >
+                        <Square className="h-3 w-3" />
+                        {stoppingAllServices
+                          ? t("runningServicesStopping")
+                          : t("runningServicesStopAllBtn")}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setServicesPopoverOpen(false)}
+                      className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                      aria-label={t("close")}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+                {runningServices.length === 0 ? (
+                  <p className="py-2 text-slate-500">{t("runningServicesEmpty")}</p>
+                ) : (
+                  <div className="max-h-56 space-y-1.5 overflow-y-auto">
+                    {runningServices.map((svc) => (
+                      <div
+                        key={`${svc.project_id}::${svc.service_id}`}
+                        className="rounded-lg border border-slate-100 bg-slate-50 px-2.5 py-1.5"
+                      >
+                        <div className="flex items-center justify-between font-medium text-slate-800">
+                          <span className="truncate">
+                            {svc.project_name} / <code>{svc.service_id}</code>
+                          </span>
+                          {svc.port && (
+                            <span className="font-mono text-[10px] text-emerald-700">
+                              :{svc.port}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap gap-2 font-mono text-[10px] text-slate-500">
+                          {svc.pid && <span>PID {svc.pid}</span>}
+                          {svc.preview_proxy_url && (
+                            <span className="truncate text-indigo-700">
+                              {svc.preview_proxy_url}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           <button
             onClick={() => void loadDiagnostics()}
             disabled={loading}
@@ -582,12 +942,104 @@ export default function App() {
           </button>
         </header>
 
-        {ownerError && (
+        {/* A5: Owner Supervisor Banner (error / recovering / safe_mode / ownerError) */}
+        {(ownerError ||
+          (ownerStatus &&
+            (ownerStatus.state === "error" ||
+              ownerStatus.state === "recovering" ||
+              ownerStatus.safe_mode))) && (
           <div
-            data-testid="owner-error-banner"
-            className="border-b border-rose-200 bg-rose-50 px-6 py-2 text-xs text-rose-800"
+            data-testid="owner-supervisor-banner"
+            className={`flex flex-wrap items-center justify-between gap-2 border-b px-6 py-2.5 text-xs ${
+              ownerStatus?.state === "error" || ownerError
+                ? "border-rose-200 bg-rose-50 text-rose-900"
+                : "border-amber-200 bg-amber-50 text-amber-950"
+            }`}
           >
-            {ownerError}
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2 font-semibold">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>
+                  {ownerStatus?.state === "error"
+                    ? t("ownerSupervisorErrorTitle")
+                    : ownerStatus?.state === "recovering"
+                      ? t("ownerSupervisorRecoveringTitle")
+                      : ownerStatus?.safe_mode
+                        ? t("ownerSupervisorSafeModeTitle")
+                        : ownerError}
+                </span>
+                {ownerStatus && (
+                  <span className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px]">
+                    {t("ownerSupervisorRestartsMeta", {
+                      count: ownerStatus.recent_restarts,
+                      max: ownerStatus.max_restarts_per_window,
+                    })}
+                  </span>
+                )}
+              </div>
+              {(ownerStatus?.last_error || ownerError) && (
+                <div data-testid="owner-error-banner" className="break-all text-[11px] opacity-90">
+                  {ownerStatus?.last_error ?? ownerError}
+                </div>
+              )}
+            </div>
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="owner-restart-btn"
+                disabled={restartingOwner}
+                onClick={() => void handleRestartOwner(false)}
+                className="rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {restartingOwner ? t("ownerRestartingEllipsis") : t("ownerRestartBtn")}
+              </button>
+              <button
+                type="button"
+                data-testid="owner-restart-safe-btn"
+                disabled={restartingOwner}
+                onClick={() => void handleRestartOwner(true)}
+                className="rounded-lg border border-amber-400 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+              >
+                {t("ownerRestartSafeBtn")}
+              </button>
+              <button
+                type="button"
+                data-testid="owner-fallback-diag-btn"
+                disabled={exportingFallbackDiag}
+                onClick={() => void handleExportFallbackDiagnostics()}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+              >
+                {t("ownerFallbackDiagBtn")}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* B3: Untrusted External-Origin Project Banner */}
+        {activeProject && activeProject.exec_trusted_by_human === false && (
+          <div
+            data-testid="untrusted-project-banner"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-300 bg-amber-50 px-6 py-2.5 text-xs text-amber-950"
+          >
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600" />
+                <span>{t("untrustedProjectBannerTitle")}</span>
+              </div>
+              <p className="text-[11px] text-amber-900">
+                {t("untrustedProjectBannerDesc", {
+                  origin: activeProject.origin ?? "external",
+                })}
+              </p>
+            </div>
+            <button
+              type="button"
+              data-testid="trust-project-btn"
+              onClick={() => setTrustModalOpen(true)}
+              className="shrink-0 rounded-lg bg-amber-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-700"
+            >
+              {t("trustProjectBtn")}
+            </button>
           </div>
         )}
 
@@ -635,6 +1087,7 @@ export default function App() {
               profileInfo={profileInfo}
               onSelectProjectDir={setProjectDir}
               onProjectsChanged={() => void loadProjects()}
+              onProfileChanged={() => void refreshProfileInfo()}
               onNavigate={setActiveView}
               hwReport={hwReport}
             />
@@ -753,6 +1206,111 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* K30 / B5: Cloud Auth Callback & DeepLink Human Confirmation Modal (Zero Silent Login) */}
+      <ConfirmL3Modal
+        open={pendingAuthConfirm !== null}
+        title={t("cloudAuthConfirmTitle")}
+        description={t("cloudAuthConfirmDesc")}
+        targetSummary={
+          pendingAuthConfirm
+            ? `${t("cloudAuthTargetApiLabel")}: ${pendingAuthConfirm.apiUrl}${
+                pendingAuthConfirm.email ? ` · ${pendingAuthConfirm.email}` : ""
+              }`
+            : undefined
+        }
+        confirmLabel={t("cloudAuthConfirmBtn")}
+        danger={
+          pendingAuthConfirm
+            ? !isOfficialCloudApiUrl(pendingAuthConfirm.apiUrl) ||
+              pendingAuthConfirm.source === "deeplink_legacy"
+            : false
+        }
+        busy={authConfirmBusy}
+        confirmDisabled={
+          pendingAuthConfirm
+            ? !isOfficialCloudApiUrl(pendingAuthConfirm.apiUrl) && !authNonOfficialConfirmed
+            : true
+        }
+        onCancel={() => {
+          setPendingAuthConfirm(null);
+          setAuthConfirmError(null);
+        }}
+        onConfirm={() => void handleConfirmCloudAuth()}
+      >
+        {pendingAuthConfirm && (
+          <div className="space-y-2 text-xs">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-700">
+              {pendingAuthConfirm.source === "loopback"
+                ? t("cloudAuthSourceLoopback")
+                : pendingAuthConfirm.source === "deeplink_code"
+                  ? t("cloudAuthSourceDeeplinkCode")
+                  : t("cloudAuthSourceDeeplinkLegacy")}
+            </div>
+
+            {!isOfficialCloudApiUrl(pendingAuthConfirm.apiUrl) && (
+              <div
+                data-testid="cloud-auth-nonofficial-warning"
+                className="space-y-2 rounded-xl border border-rose-300 bg-rose-50 p-2.5 text-[11px] text-rose-900"
+              >
+                <div className="flex items-start gap-1.5 font-semibold">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                  <span>{t("cloudAuthNonOfficialWarn")}</span>
+                </div>
+                <label className="flex cursor-pointer items-start gap-2 font-medium">
+                  <input
+                    type="checkbox"
+                    data-testid="cloud-auth-nonofficial-checkbox"
+                    checked={authNonOfficialConfirmed}
+                    onChange={(e) => setAuthNonOfficialConfirmed(e.target.checked)}
+                    className="mt-0.5 rounded border-rose-300 text-rose-600"
+                  />
+                  <span>{t("cloudAuthNonOfficialCheckbox")}</span>
+                </label>
+              </div>
+            )}
+
+            {pendingAuthConfirm.existingAccountEmail && (
+              <div
+                data-testid="cloud-auth-replace-warning"
+                className="rounded-xl border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] font-medium text-amber-950"
+              >
+                {t("cloudAuthReplaceAccountWarn", {
+                  email: pendingAuthConfirm.existingAccountEmail,
+                })}
+              </div>
+            )}
+
+            {pendingAuthConfirm.source === "deeplink_legacy" && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-900">
+                {t("cloudAuthLegacyTokenWarn")}
+              </div>
+            )}
+
+            {authConfirmError && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800">
+                {authConfirmError}
+              </div>
+            )}
+          </div>
+        )}
+      </ConfirmL3Modal>
+
+      {/* B3: Trust External Project Confirmation Modal */}
+      <ConfirmL3Modal
+        open={trustModalOpen && activeProject !== null}
+        title={t("trustProjectConfirmTitle")}
+        description={t("trustProjectConfirmDesc")}
+        targetSummary={
+          activeProject
+            ? `${activeProject.name} (${activeProject.origin ?? "external"}) · ${activeProject.root_path}`
+            : undefined
+        }
+        confirmLabel={t("trustProjectBtn")}
+        busy={trustBusy}
+        onCancel={() => setTrustModalOpen(false)}
+        onConfirm={() => void handleConfirmTrustProject()}
+      />
     </div>
   );
 }

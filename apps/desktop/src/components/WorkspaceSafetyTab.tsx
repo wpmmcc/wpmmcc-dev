@@ -380,6 +380,21 @@ export default function WorkspaceSafetyTab({
             </div>
           )}
 
+          {state.secretKeyringUnavailable && (
+            <div
+              data-testid="keyring-unavailable-guidance"
+              className="space-y-1 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950"
+            >
+              <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600" />
+                <span>{t("safetyKeyringUnavailableTitle")}</span>
+              </div>
+              <p className="text-[11px] leading-relaxed text-amber-900">
+                {t("safetyKeyringUnavailableDesc")}
+              </p>
+            </div>
+          )}
+
           <div className="max-h-52 space-y-1.5 overflow-y-auto text-xs">
             {state.secretKeys.length === 0 ? (
               <p className="text-slate-500">
@@ -389,9 +404,25 @@ export default function WorkspaceSafetyTab({
               state.secretKeys.map((k) => (
                 <div
                   key={`${k.env_profile}-${k.key}`}
-                  className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2"
                 >
-                  <span className="font-mono font-semibold text-slate-800">{k.key}</span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono font-semibold text-slate-800">{k.key}</span>
+                    {k.configured && k.storage_backend && (
+                      <span
+                        data-testid={`secret-backend-badge-${k.key}`}
+                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                          k.storage_backend === "os_keyring"
+                            ? "bg-emerald-100 text-emerald-800"
+                            : "bg-amber-100 text-amber-800"
+                        }`}
+                      >
+                        {k.storage_backend === "os_keyring"
+                          ? t("safetySecretBackendKeyring")
+                          : t("safetySecretBackendFile")}
+                      </span>
+                    )}
+                  </div>
                   <span className="text-[11px] text-emerald-700">
                     {k.configured
                       ? t("safetySecretsManaged", { rev: k.revision })

@@ -29,7 +29,10 @@ import {
   listWorkspaceServices,
   startServicePreviewProxy,
   stopServicePreviewProxy,
+  touchPreviewProxyLease,
 } from "../services/bridge";
+
+const PREVIEW_LEASE_HEARTBEAT_MS = 20_000;
 
 interface Props {
   projectDir: string;
@@ -83,6 +86,21 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
   const currentProxy = state.proxyMap[scopedKey] ?? DEFAULT_PROXY;
   const currentTelemetry = state.telemetryMap[scopedKey] ?? [];
   const activeTarget = state.targets.find((tg) => tg.id === state.selectedTarget);
+
+  // B6: Renew scoped preview-proxy lease every 20s while iframe preview is active.
+  useEffect(() => {
+    if (!currentProxy.running || !currentProxy.proxy_url) {
+      return;
+    }
+    const serviceId = state.activeServiceTab;
+    const normalizedDir = state.projectDir.trim() || null;
+    const timer = globalThis.setInterval(() => {
+      void touchPreviewProxyLease(serviceId, normalizedDir);
+    }, PREVIEW_LEASE_HEARTBEAT_MS);
+    return () => {
+      globalThis.clearInterval(timer);
+    };
+  }, [currentProxy.running, currentProxy.proxy_url, state.activeServiceTab, state.projectDir]);
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">

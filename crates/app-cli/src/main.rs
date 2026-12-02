@@ -171,17 +171,38 @@ enum Commands {
         #[command(subcommand)]
         action: AuditSub,
     },
+    /// Export canonical JSON Schemas for workspace manifest & governance models (`A11`).
+    Schemas {
+        #[command(subcommand)]
+        action: SchemasSub,
+    },
     /// Internal single runtime execution owner daemon (`A-01`).
     #[command(name = "__owner", hide = true)]
     Owner {
         #[arg(long)]
         ui_secret_stdin: bool,
+        /// Start owner in safe recovery mode (skip auto-watchers & orphan service sweeps) (`A5`).
+        #[arg(long, default_value_t = false)]
+        safe_mode: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum SchemasSub {
+    Export,
 }
 
 #[derive(Subcommand)]
 enum AgentSub {
     Scan,
+    Preview {
+        #[arg(long = "agent-id")]
+        agent_id: String,
+        #[arg(long, default_value = "global")]
+        scope: String,
+        #[arg(long, default_value_t = false)]
+        uninstall: bool,
+    },
     Install {
         #[arg(long = "agent-id")]
         agent_id: String,
@@ -475,6 +496,10 @@ enum CheckpointSub {
         #[arg(long)]
         note: String,
     },
+    RestorePreview {
+        #[arg(long)]
+        id: String,
+    },
     Restore {
         #[arg(long)]
         id: String,
@@ -509,6 +534,8 @@ enum EnvSub {
         #[arg(long)]
         service: Option<String>,
     },
+    Running,
+    StopAll,
 }
 
 #[derive(Subcommand)]
@@ -527,6 +554,7 @@ enum ReleaseSub {
         strict: bool,
     },
     History,
+    Manifest,
 }
 
 #[derive(Subcommand)]
@@ -543,6 +571,19 @@ enum ProjectsSub {
         project_id: String,
         #[arg(long, default_value_t = false)]
         purge_files: bool,
+    },
+    /// Explicitly trust or untrust project execution for external/imported projects (L3) (`B3`).
+    Trust {
+        #[arg(long = "project-id")]
+        project_id: String,
+        #[arg(
+            long,
+            default_value_t = true,
+            default_missing_value = "true",
+            num_args = 0..=1,
+            action = clap::ArgAction::Set
+        )]
+        trusted: bool,
     },
 }
 
@@ -727,12 +768,25 @@ enum WorktreeSub {
 enum CloudSub {
     Status,
     Login {
-        #[arg(long = "api-url", default_value = "http://127.0.0.1:8787")]
+        #[arg(long = "api-url", default_value = "https://api.wpmmcc.dev")]
         api_url: String,
         #[arg(long)]
         email: String,
         #[arg(long)]
         token: String,
+    },
+    /// Exchange a one-time desktop PKCE authorization code for a dedicated device session (L3) (`B5`/`K30`).
+    ExchangeCode {
+        #[arg(long = "api-url", default_value = "https://api.wpmmcc.dev")]
+        api_url: String,
+        #[arg(long)]
+        code: String,
+        #[arg(long = "code-verifier")]
+        code_verifier: Option<String>,
+        #[arg(long = "device-name")]
+        device_name: Option<String>,
+        #[arg(long = "allow-custom-api-url", default_value_t = false)]
+        allow_custom_api_url: bool,
     },
     Logout,
     Templates {
@@ -758,6 +812,27 @@ enum CloudSub {
         overwrite: bool,
     },
     SharedProjects,
+    Invitations,
+    InvitationRespond {
+        #[arg(long = "invitation-id")]
+        invitation_id: String,
+        #[arg(
+            long,
+            default_value_t = true,
+            default_missing_value = "true",
+            num_args = 0..=1,
+            action = clap::ArgAction::Set
+        )]
+        accept: bool,
+    },
+    Invite {
+        #[arg(long = "shared-project-id")]
+        shared_project_id: String,
+        #[arg(long)]
+        email: String,
+        #[arg(long)]
+        role: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -785,6 +860,12 @@ enum P2pSub {
         output: String,
         #[arg(long = "base-manifest")]
         base_manifest: Option<String>,
+        /// Automatically use & update `.wpmmcc-dev/sync-baseline.json` + tombstones (`F03`).
+        #[arg(long = "use-baseline", default_value_t = false)]
+        use_baseline: bool,
+        /// Force a full bundle while still propagating tombstones from `.wpmmcc-dev/sync-baseline.json`.
+        #[arg(long, default_value_t = false)]
+        full: bool,
     },
     Apply {
         #[arg(long)]
@@ -864,8 +945,12 @@ async fn main() {
 
     let profile_cfg = ProfileConfig::resolve(cli.profile.as_deref());
 
-    if let Commands::Owner { ui_secret_stdin } = cli.command {
-        let code = run_owner_server(profile_cfg, ui_secret_stdin, emit_json).await;
+    if let Commands::Owner {
+        ui_secret_stdin,
+        safe_mode,
+    } = cli.command
+    {
+        let code = run_owner_server(profile_cfg, ui_secret_stdin, safe_mode, emit_json).await;
         process::exit(code);
     }
 
@@ -906,8 +991,21 @@ async fn main() {
         }
     };
 
-    let envelope = match client.dispatch(&caller, Some(project_dir), req).await {
-        Ok(env) => env,
+    let idem_key = if req.permission_level() != wpmmcc_protocol::PermissionLevel::L0Read {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some(format!("cli_{}_{}", std::process::id(), nanos))
+    } else {
+        None
+    };
+
+    let envelope = match client
+        .dispatch_with_idempotency(&caller, Some(project_dir), req, idem_key.as_deref())
+        .await
+    {
+        Ok(resp) => resp.envelope,
         Err(err) => CommandEnvelope::<serde_json::Value>::failure(
             command_id,
             None,
@@ -953,6 +1051,15 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
         Commands::MirrorTest { preset } => CommandRequest::MirrorRace { preset },
         Commands::Agents { action } => match action {
             AgentSub::Scan => CommandRequest::AgentScan,
+            AgentSub::Preview {
+                agent_id,
+                scope,
+                uninstall,
+            } => CommandRequest::AdapterPreview {
+                agent_id,
+                scope,
+                uninstall,
+            },
             AgentSub::Install { agent_id, scope } => {
                 CommandRequest::AgentInstall { agent_id, scope }
             }
@@ -1145,6 +1252,9 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
         Commands::Checkpoint { action } => match action {
             CheckpointSub::Status => CommandRequest::VcsCheckpointStatus,
             CheckpointSub::Create { note } => CommandRequest::VcsCheckpointCreate { note },
+            CheckpointSub::RestorePreview { id } => {
+                CommandRequest::CheckpointRestorePreview { checkpoint_id: id }
+            }
             CheckpointSub::Restore { id } => {
                 CommandRequest::VcsCheckpointRestore { checkpoint_id: id }
             }
@@ -1180,6 +1290,8 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 action: EnvAction::Logs,
                 command: None,
             },
+            EnvSub::Running => CommandRequest::RunningServicesList,
+            EnvSub::StopAll => CommandRequest::RunningServicesStopAll,
         },
         Commands::Release { action } => match action {
             ReleaseSub::Preflight => CommandRequest::ReleasePreflight,
@@ -1190,6 +1302,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 CommandRequest::ReleaseExport { version, strict }
             }
             ReleaseSub::History => CommandRequest::DeployHistoryList,
+            ReleaseSub::Manifest => CommandRequest::ReleaseExportManifest,
         },
         Commands::Projects { action } => match action {
             ProjectsSub::List => CommandRequest::ProjectList,
@@ -1201,6 +1314,13 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             } => CommandRequest::ProjectDelete {
                 project_id,
                 purge_files,
+            },
+            ProjectsSub::Trust {
+                project_id,
+                trusted,
+            } => CommandRequest::ProjectSetExecTrusted {
+                project_id,
+                trusted,
             },
         },
         Commands::Change { action } => match action {
@@ -1368,6 +1488,19 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 email,
                 access_token: token,
             },
+            CloudSub::ExchangeCode {
+                api_url,
+                code,
+                code_verifier,
+                device_name,
+                allow_custom_api_url,
+            } => CommandRequest::CloudAuthExchangeCode {
+                api_base_url: api_url,
+                code,
+                code_verifier,
+                device_name,
+                allow_custom_api_url,
+            },
             CloudSub::Logout => CommandRequest::CloudLogout,
             CloudSub::Templates {
                 api_base_url,
@@ -1394,15 +1527,41 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 overwrite,
             },
             CloudSub::SharedProjects => CommandRequest::CloudSharedProjectsList,
+            CloudSub::Invitations => CommandRequest::CloudInvitationList,
+            CloudSub::InvitationRespond {
+                invitation_id,
+                accept,
+            } => CommandRequest::CloudInvitationRespond {
+                invitation_id,
+                accept,
+            },
+            CloudSub::Invite {
+                shared_project_id,
+                email,
+                role,
+            } => CommandRequest::CloudSharedProjectInvite {
+                shared_project_id,
+                email,
+                role,
+            },
         },
         Commands::P2p { action } => match action {
             P2pSub::Identity => CommandRequest::P2pIdentity,
             P2pSub::Pack {
                 output,
                 base_manifest,
+                use_baseline,
+                full,
             } => CommandRequest::P2pSyncPack {
                 output_path: output,
                 base_manifest_path: base_manifest,
+                use_baseline: if full {
+                    Some(false)
+                } else if use_baseline {
+                    Some(true)
+                } else {
+                    None
+                },
             },
             P2pSub::Apply { bundle } => CommandRequest::P2pSyncApply {
                 bundle_path: bundle,
@@ -1468,11 +1627,19 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
         Commands::Audit { action } => match action {
             AuditSub::List { limit } => CommandRequest::AuditLogList { limit },
         },
+        Commands::Schemas { action } => match action {
+            SchemasSub::Export => CommandRequest::SchemasExport,
+        },
     };
     Ok(req)
 }
 
-async fn run_owner_server(profile_cfg: ProfileConfig, ui_secret_stdin: bool, emit_json: bool) -> i32 {
+async fn run_owner_server(
+    profile_cfg: ProfileConfig,
+    ui_secret_stdin: bool,
+    safe_mode: bool,
+    emit_json: bool,
+) -> i32 {
     let ui_secret = if ui_secret_stdin {
         let mut raw = String::new();
         if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
@@ -1511,7 +1678,7 @@ async fn run_owner_server(profile_cfg: ProfileConfig, ui_secret_stdin: bool, emi
         None
     };
 
-    let mut handle = match OwnerServer::start(profile_cfg, ui_secret) {
+    let mut handle = match OwnerServer::start_with_options(profile_cfg, ui_secret, safe_mode) {
         Ok(h) => h,
         Err(err) => {
             let env = CommandEnvelope::<serde_json::Value>::failure(
@@ -2090,7 +2257,7 @@ mod tests {
             .collect();
         assert_eq!(
             release_sub_names,
-            vec!["preflight", "prepare", "export", "history"]
+            vec!["preflight", "prepare", "export", "history", "manifest"]
         );
         let release_help = release_cmd.render_long_help().to_string().to_lowercase();
 
@@ -2129,7 +2296,8 @@ mod tests {
         assert!(matches!(
             c1.command,
             Commands::Owner {
-                ui_secret_stdin: false
+                ui_secret_stdin: false,
+                safe_mode: false,
             }
         ));
 
@@ -2139,12 +2307,200 @@ mod tests {
             "p1",
             "__owner",
             "--ui-secret-stdin",
+            "--safe-mode",
         ])
         .unwrap();
         assert!(matches!(
             c2.command,
             Commands::Owner {
-                ui_secret_stdin: true
+                ui_secret_stdin: true,
+                safe_mode: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn wave2_cli_parses_all_new_subcommands_and_flags() {
+        // A11: schemas export
+        let s = Cli::try_parse_from(["wpmmcc-dev", "schemas", "export"]).unwrap();
+        assert!(matches!(
+            build_command_request(s.command).unwrap(),
+            CommandRequest::SchemasExport
+        ));
+
+        // B3: projects trust
+        let tr = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "projects",
+            "trust",
+            "--project-id",
+            "prj_1",
+            "--trusted",
+            "true",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(tr.command).unwrap(),
+            CommandRequest::ProjectSetExecTrusted {
+                ref project_id,
+                trusted: true
+            } if project_id == "prj_1"
+        ));
+
+        // B5 / K30: cloud exchange-code
+        let ex = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "cloud",
+            "exchange-code",
+            "--api-url",
+            "https://cloud.example.com",
+            "--code",
+            "dc_123",
+            "--code-verifier",
+            "ver_456",
+            "--device-name",
+            "MacBook",
+            "--allow-custom-api-url",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(ex.command).unwrap(),
+            CommandRequest::CloudAuthExchangeCode {
+                ref api_base_url,
+                ref code,
+                code_verifier: Some(_),
+                device_name: Some(_),
+                allow_custom_api_url: true,
+            } if api_base_url == "https://cloud.example.com" && code == "dc_123"
+        ));
+
+        // K29: invitations / invitation-respond / invite
+        let invs = Cli::try_parse_from(["wpmmcc-dev", "cloud", "invitations"]).unwrap();
+        assert!(matches!(
+            build_command_request(invs.command).unwrap(),
+            CommandRequest::CloudInvitationList
+        ));
+        let resp = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "cloud",
+            "invitation-respond",
+            "--invitation-id",
+            "inv_1",
+            "--accept",
+            "false",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(resp.command).unwrap(),
+            CommandRequest::CloudInvitationRespond {
+                ref invitation_id,
+                accept: false
+            } if invitation_id == "inv_1"
+        ));
+        let inv = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "cloud",
+            "invite",
+            "--shared-project-id",
+            "shr_1",
+            "--email",
+            "teammate@example.com",
+            "--role",
+            "editor",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(inv.command).unwrap(),
+            CommandRequest::CloudSharedProjectInvite {
+                ref shared_project_id,
+                ref email,
+                role: Some(ref r),
+            } if shared_project_id == "shr_1" && email == "teammate@example.com" && r == "editor"
+        ));
+
+        // A7: checkpoint restore-preview
+        let cp = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "checkpoint",
+            "restore-preview",
+            "--id",
+            "cp_1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(cp.command).unwrap(),
+            CommandRequest::CheckpointRestorePreview { ref checkpoint_id } if checkpoint_id == "cp_1"
+        ));
+
+        // B6: env running / stop-all
+        let er = Cli::try_parse_from(["wpmmcc-dev", "env", "running"]).unwrap();
+        assert!(matches!(
+            build_command_request(er.command).unwrap(),
+            CommandRequest::RunningServicesList
+        ));
+        let es = Cli::try_parse_from(["wpmmcc-dev", "env", "stop-all"]).unwrap();
+        assert!(matches!(
+            build_command_request(es.command).unwrap(),
+            CommandRequest::RunningServicesStopAll
+        ));
+
+        // A11: agents preview + release manifest
+        let ap = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "agents",
+            "preview",
+            "--agent-id",
+            "codex",
+            "--scope",
+            "project",
+            "--uninstall",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(ap.command).unwrap(),
+            CommandRequest::AdapterPreview {
+                ref agent_id,
+                ref scope,
+                uninstall: true,
+            } if agent_id == "codex" && scope == "project"
+        ));
+        let rm = Cli::try_parse_from(["wpmmcc-dev", "release", "manifest"]).unwrap();
+        assert!(matches!(
+            build_command_request(rm.command).unwrap(),
+            CommandRequest::ReleaseExportManifest
+        ));
+
+        // F03 扩展: p2p pack --use-baseline / --full
+        let p_inc = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "p2p",
+            "pack",
+            "--output",
+            "/tmp/inc.tar.zst",
+            "--use-baseline",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(p_inc.command).unwrap(),
+            CommandRequest::P2pSyncPack {
+                use_baseline: Some(true),
+                ..
+            }
+        ));
+        let p_full = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "p2p",
+            "pack",
+            "--output",
+            "/tmp/full.tar.zst",
+            "--full",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(p_full.command).unwrap(),
+            CommandRequest::P2pSyncPack {
+                use_baseline: Some(false),
+                ..
             }
         ));
     }

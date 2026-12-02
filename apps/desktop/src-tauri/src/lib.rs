@@ -5,8 +5,11 @@ pub mod shell_log;
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::sync::{
+    Arc, Mutex as StdMutex, RwLock as StdRwLock,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
@@ -17,7 +20,12 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD},
+};
+use ring::rand::{SecureRandom, SystemRandom};
+use sha2::{Digest, Sha256};
 use shell_log::DesktopShellLogger;
 use specta_typescript::{Number, Typescript, Unknown};
 use tauri::{Emitter, Manager, RunEvent};
@@ -30,7 +38,6 @@ use wpmmcc_core_bus::{
     CallerContext, L3PendingRequest, ProfileConfig, WorkspaceServiceSummary,
     owner::{OwnerClient, is_owner_lock_held},
 };
-use wpmmcc_pm_engine::watcher::{EchoSuppressor, ProjectWatcher};
 use wpmmcc_protocol::{
     AdvisoryWarning, AgentRunRecord, AgentRunStatus, BusEvent, CommandDescriptorDto,
     CommandEnvelope, CommandError, CommandRequest, CommandSurface, ErrorCode, EventsPollResponse,
@@ -38,6 +45,195 @@ use wpmmcc_protocol::{
     PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent, ProfileRuntimeInfo,
     ProtocolHandshake, ResponseMeta, RunTargetDef, WpmmccProject,
 };
+
+pub const OFFICIAL_CLOUD_API_BASE_URL: &str = "https://api.wpmmcc.dev";
+pub const OFFICIAL_WEB_PORTAL_URL: &str = "https://wpmmcc.dev";
+pub const OWNER_MAX_AUTO_RESTARTS_PER_WINDOW: usize = 2;
+pub const OWNER_RESTART_WINDOW: Duration = Duration::from_secs(60);
+pub const CLOUD_AUTH_CALLBACK_TTL_SECS: u32 = 300;
+
+/// Constant-time string comparison folding length and byte differences without early exit (zero `unsafe`).
+pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    let max_len = a_bytes.len().max(b_bytes.len());
+    let mut diff: usize = a_bytes.len() ^ b_bytes.len();
+    for i in 0..max_len {
+        let x = a_bytes.get(i).copied().unwrap_or(0);
+        let y = b_bytes.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerSupervisorPhase {
+    Starting,
+    Recovering,
+    Ready,
+    Error,
+    Stopped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct OwnerStatusDto {
+    pub state: OwnerSupervisorPhase,
+    pub safe_mode: bool,
+    pub recent_restarts: u32,
+    pub max_restarts_per_window: u32,
+    pub last_error: Option<String>,
+    pub instance_id: Option<String>,
+    pub epoch: Option<String>,
+}
+
+/// Explicit supervisor state machine for per-profile Owner lifecycle (`A5`).
+#[derive(Debug, Clone)]
+pub struct OwnerSupervisorState {
+    pub phase: OwnerSupervisorPhase,
+    pub safe_mode: bool,
+    pub recent_restart_timestamps: Vec<Instant>,
+    pub last_error: Option<String>,
+}
+
+impl Default for OwnerSupervisorState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OwnerSupervisorState {
+    pub fn new() -> Self {
+        Self {
+            phase: OwnerSupervisorPhase::Starting,
+            safe_mode: false,
+            recent_restart_timestamps: Vec::new(),
+            last_error: None,
+        }
+    }
+
+    pub fn prune_window(&mut self, now: Instant) {
+        self.recent_restart_timestamps
+            .retain(|ts| now.saturating_duration_since(*ts) < OWNER_RESTART_WINDOW);
+    }
+
+    pub fn mark_ready(&mut self) {
+        self.phase = OwnerSupervisorPhase::Ready;
+        self.last_error = None;
+    }
+
+    pub fn mark_error(&mut self, err_msg: String) {
+        self.phase = OwnerSupervisorPhase::Error;
+        self.last_error = Some(err_msg);
+    }
+
+    pub fn mark_stopped(&mut self) {
+        self.phase = OwnerSupervisorPhase::Stopped;
+    }
+
+    /// Record an owner failure and either return the backoff duration for the next automatic
+    /// restart (up to 2 restarts per 60s window: 500ms -> 2000ms) or transition to `Error` and
+    /// return `None` once the budget is exhausted.
+    pub fn record_failure_and_plan_restart(
+        &mut self,
+        now: Instant,
+        err_msg: String,
+    ) -> Option<Duration> {
+        self.prune_window(now);
+        self.last_error = Some(err_msg);
+        if self.recent_restart_timestamps.len() >= OWNER_MAX_AUTO_RESTARTS_PER_WINDOW {
+            self.phase = OwnerSupervisorPhase::Error;
+            return None;
+        }
+        self.recent_restart_timestamps.push(now);
+        self.phase = OwnerSupervisorPhase::Recovering;
+        let attempt = self.recent_restart_timestamps.len();
+        let backoff = match attempt {
+            1 => Duration::from_millis(500),
+            _ => Duration::from_millis(2000),
+        };
+        Some(backoff)
+    }
+
+    /// Reset automatic restart budget for an explicit human-initiated restart (`restart_owner`).
+    pub fn reset_for_manual_restart(&mut self, safe_mode: bool) {
+        self.recent_restart_timestamps.clear();
+        self.safe_mode = safe_mode;
+        self.phase = OwnerSupervisorPhase::Starting;
+        self.last_error = None;
+    }
+
+    pub fn snapshot(
+        &mut self,
+        now: Instant,
+        instance_id: Option<String>,
+        epoch: Option<String>,
+    ) -> OwnerStatusDto {
+        self.prune_window(now);
+        OwnerStatusDto {
+            state: self.phase,
+            safe_mode: self.safe_mode,
+            recent_restarts: self.recent_restart_timestamps.len() as u32,
+            max_restarts_per_window: OWNER_MAX_AUTO_RESTARTS_PER_WINDOW as u32,
+            last_error: self.last_error.clone(),
+            instance_id: instance_id.filter(|s| !s.is_empty()),
+            epoch: epoch.filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+fn reconstruct_envelope_from_operation(op: &OperationRecord) -> CommandEnvelope<serde_json::Value> {
+    if !op.state.is_terminal() {
+        return CommandEnvelope::failure(
+            &op.command_id,
+            op.project_id.clone(),
+            CommandError {
+                code: ErrorCode::ResourceBusy,
+                message: format!(
+                    "操作 `{}` 仍在后台执行中 (operation_id={}, state={})",
+                    op.command_id,
+                    op.operation_id,
+                    op.state.as_str()
+                ),
+                hint: "桌面端已重连并确认该操作仍在执行，请稍候或在操作状态中查看结果，切勿重复发起写操作。"
+                    .to_string(),
+                retryable: true,
+            },
+            ResponseMeta::default(),
+        );
+    }
+
+    if let Some(ref val) = op.result_json
+        && let Ok(env) = serde_json::from_value::<CommandEnvelope<serde_json::Value>>(val.clone())
+    {
+        return env;
+    }
+
+    if op.state == OperationState::Succeeded {
+        return CommandEnvelope::success(
+            &op.command_id,
+            op.project_id.clone(),
+            op.result_json
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({})),
+            vec![],
+            ResponseMeta::default(),
+        );
+    }
+
+    let err = op.error.clone().unwrap_or_else(|| CommandError {
+        code: ErrorCode::InternalError,
+        message: format!(
+            "操作 `{}` 已终止 (operation_id={}, state={})",
+            op.command_id,
+            op.operation_id,
+            op.state.as_str()
+        ),
+        hint: "请检查操作记录详情后再决定是否重试。".to_string(),
+        retryable: false,
+    });
+    CommandEnvelope::failure(&op.command_id, op.project_id.clone(), err, ResponseMeta::default())
+}
 
 fn generate_ui_secret() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
@@ -61,7 +257,7 @@ fn is_l0_pure_read_request(request: &CommandRequest) -> bool {
         && request.descriptor().idempotency_mode == IdempotencyMode::PureRead
 }
 
-/// Shared connection & lifecycle manager for the per-profile `OwnerServer` (`A-01` / `R-12`).
+/// Shared connection & lifecycle manager for the per-profile `OwnerServer` (`A-01` / `R-12` / `A5`).
 #[derive(Clone)]
 pub struct OwnerManager {
     pub profile_cfg: ProfileConfig,
@@ -71,12 +267,16 @@ pub struct OwnerManager {
     pub current_epoch: Arc<StdMutex<Option<String>>>,
     pub current_instance_id: Arc<StdMutex<Option<String>>>,
     pub resync_events: tokio::sync::broadcast::Sender<BusEvent>,
+    pub supervisor: Arc<StdMutex<OwnerSupervisorState>>,
+    pub status_events: tokio::sync::broadcast::Sender<OwnerStatusDto>,
+    pub watched_project_dir: Arc<StdMutex<Option<String>>>,
     pub cli_bin_override: Option<PathBuf>,
 }
 
 impl OwnerManager {
     pub fn new(profile_cfg: ProfileConfig, ui_secret: String) -> Self {
         let (resync_events, _) = tokio::sync::broadcast::channel(64);
+        let (status_events, _) = tokio::sync::broadcast::channel(32);
         Self {
             profile_cfg,
             ui_secret,
@@ -85,6 +285,9 @@ impl OwnerManager {
             current_epoch: Arc::new(StdMutex::new(None)),
             current_instance_id: Arc::new(StdMutex::new(None)),
             resync_events,
+            supervisor: Arc::new(StdMutex::new(OwnerSupervisorState::new())),
+            status_events,
+            watched_project_dir: Arc::new(StdMutex::new(None)),
             cli_bin_override: None,
         }
     }
@@ -98,6 +301,9 @@ impl OwnerManager {
         let epoch = client.daemon_info().epoch.clone();
         let instance_id = client.daemon_info().instance_id.clone();
         let (resync_events, _) = tokio::sync::broadcast::channel(64);
+        let (status_events, _) = tokio::sync::broadcast::channel(32);
+        let mut sup = OwnerSupervisorState::new();
+        sup.mark_ready();
         Self {
             profile_cfg,
             ui_secret,
@@ -106,12 +312,61 @@ impl OwnerManager {
             current_epoch: Arc::new(StdMutex::new(Some(epoch))),
             current_instance_id: Arc::new(StdMutex::new(Some(instance_id))),
             resync_events,
+            supervisor: Arc::new(StdMutex::new(sup)),
+            status_events,
+            watched_project_dir: Arc::new(StdMutex::new(None)),
             cli_bin_override: None,
         }
     }
 
     pub fn subscribe_resync_events(&self) -> tokio::sync::broadcast::Receiver<BusEvent> {
         self.resync_events.subscribe()
+    }
+
+    pub fn subscribe_status_events(&self) -> tokio::sync::broadcast::Receiver<OwnerStatusDto> {
+        self.status_events.subscribe()
+    }
+
+    pub fn get_status(&self) -> OwnerStatusDto {
+        let inst = self.current_instance_id();
+        let ep = self.current_epoch();
+        if let Ok(mut sup) = self.supervisor.lock() {
+            sup.snapshot(Instant::now(), Some(inst), Some(ep))
+        } else {
+            OwnerStatusDto {
+                state: OwnerSupervisorPhase::Error,
+                safe_mode: false,
+                recent_restarts: 0,
+                max_restarts_per_window: OWNER_MAX_AUTO_RESTARTS_PER_WINDOW as u32,
+                last_error: Some("supervisor lock poisoned".to_string()),
+                instance_id: None,
+                epoch: None,
+            }
+        }
+    }
+
+    fn publish_status(&self) -> OwnerStatusDto {
+        let dto = self.get_status();
+        let _ = self.status_events.send(dto.clone());
+        dto
+    }
+
+    fn is_circuit_open(&self) -> Option<String> {
+        self.supervisor.lock().ok().and_then(|sup| {
+            if matches!(sup.phase, OwnerSupervisorPhase::Error | OwnerSupervisorPhase::Stopped) {
+                Some(
+                    sup.last_error
+                        .clone()
+                        .unwrap_or_else(|| "runtime owner 处于停止或熔断错误状态".to_string()),
+                )
+            } else {
+                None
+            }
+        })
+    }
+
+    fn current_safe_mode(&self) -> bool {
+        self.supervisor.lock().map(|s| s.safe_mode).unwrap_or(false)
     }
 
     fn record_owner_identity(&self, instance_id: Option<&str>, epoch: &str) -> bool {
@@ -192,11 +447,23 @@ impl OwnerManager {
         }
     }
 
-    pub async fn connect_initial(&self) -> Result<OwnerClient, CommandError> {
-        match connect_or_spawn_desktop_owner(
+    async fn reattach_watched_project(&self, client: &OwnerClient) {
+        let watched = self
+            .watched_project_dir
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(root) = watched {
+            let _ = client.watch_project(&root).await;
+        }
+    }
+
+    pub async fn connect_with_options(&self, safe_mode: bool) -> Result<OwnerClient, CommandError> {
+        match connect_or_spawn_desktop_owner_with_options(
             &self.profile_cfg,
             &self.ui_secret,
             self.cli_bin_override.as_deref(),
+            safe_mode,
         )
         .await
         {
@@ -206,14 +473,68 @@ impl OwnerManager {
                 if let Ok(mut err_guard) = self.startup_error.lock() {
                     *err_guard = None;
                 }
-                let mut guard = self.client.write().await;
-                *guard = Some(c.clone());
+                {
+                    let mut guard = self.client.write().await;
+                    *guard = Some(c.clone());
+                }
+                if let Ok(mut sup) = self.supervisor.lock() {
+                    sup.safe_mode = safe_mode;
+                    sup.mark_ready();
+                }
+                self.publish_status();
+                self.reattach_watched_project(&c).await;
                 Ok(c)
             }
             Err(err) => {
                 if let Ok(mut err_guard) = self.startup_error.lock() {
                     *err_guard = Some(err.clone());
                 }
+                if let Ok(mut sup) = self.supervisor.lock() {
+                    sup.last_error = Some(err.message.clone());
+                }
+                self.publish_status();
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn connect_initial(&self) -> Result<OwnerClient, CommandError> {
+        let safe_mode = self.current_safe_mode();
+        self.connect_with_options(safe_mode).await
+    }
+
+    /// Explicit user-triggered restart resetting automatic restart budget and optionally enabling `--safe-mode` (`A5`).
+    pub async fn restart(&self, safe_mode: bool) -> Result<OwnerStatusDto, CommandError> {
+        if let Ok(mut sup) = self.supervisor.lock() {
+            sup.reset_for_manual_restart(safe_mode);
+        }
+        self.publish_status();
+
+        let prev_client = {
+            let mut guard = self.client.write().await;
+            guard.take()
+        };
+        if let Some(prev) = prev_client {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                if prev.shutdown_if_idle().await.is_ok() {
+                    for _ in 0..40 {
+                        if !is_owner_lock_held(&self.profile_cfg.owner_lock_file) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            })
+            .await;
+        }
+
+        match self.connect_with_options(safe_mode).await {
+            Ok(_) => Ok(self.get_status()),
+            Err(err) => {
+                if let Ok(mut sup) = self.supervisor.lock() {
+                    sup.mark_error(err.message.clone());
+                }
+                self.publish_status();
                 Err(err)
             }
         }
@@ -226,10 +547,15 @@ impl OwnerManager {
                 return Ok(c.clone());
             }
         }
+        if let Some(reason) = self.is_circuit_open() {
+            return Err(owner_unavailable_err(&format!(
+                "runtime owner 已进入保护/熔断状态，请点击「重启服务」或「安全模式重启」恢复：{reason}"
+            )));
+        }
         self.connect_initial().await
     }
 
-    /// Invalidate `stale` and reconnect via `OwnerClient::connect_or_spawn` (`R-12`).
+    /// Invalidate `stale` and reconnect via `OwnerClient::connect_or_spawn_with_options` (`R-12`).
     async fn reconnect_after_failure(&self, stale: &OwnerClient) -> Result<OwnerClient, CommandError> {
         self.invalidate_cached_client(stale).await;
         self.get_client().await
@@ -263,10 +589,12 @@ impl OwnerManager {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        match OwnerClient::connect_or_spawn(
+        let safe_mode = self.current_safe_mode();
+        match OwnerClient::connect_or_spawn_with_options(
             &self.profile_cfg,
             Some(&self.ui_secret),
             self.cli_bin_override.as_deref(),
+            safe_mode,
         )
         .await
         {
@@ -319,6 +647,34 @@ impl OwnerManager {
         }
     }
 
+    /// Single-attempt poll used by the A5 supervisor loop so crashes flow through the
+    /// sliding-window restart budget instead of silently respawning in a tight loop.
+    async fn poll_events_once_supervised(
+        &self,
+        since_seq: Option<u64>,
+        epoch: Option<&str>,
+    ) -> Result<EventsPollResponse, CommandError> {
+        let client_opt = {
+            let guard = self.client.read().await;
+            guard.clone()
+        };
+        let Some(client) = client_opt else {
+            return Err(owner_unavailable_err("runtime owner 尚未就绪"));
+        };
+        match client.poll_events(since_seq, epoch).await {
+            Ok(poll) => {
+                self.set_epoch(&poll.epoch);
+                Ok(poll)
+            }
+            Err(err) => {
+                if is_owner_unavailable_or_transport_err(&err) {
+                    self.invalidate_cached_client(&client).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub async fn dispatch_human_ui(
         &self,
         project_dir: Option<&Path>,
@@ -328,13 +684,12 @@ impl OwnerManager {
             .await
     }
 
-    /// Dispatch a HumanUi command with `R-12` owner crash/replacement recovery:
+    /// Dispatch a HumanUi command with `R-12` + `F-06` owner crash/replacement recovery:
     /// - On `OwnerUnavailable` / transport error: invalidate cached `OwnerClient` and reconnect.
     /// - `L0Read` + `PureRead` commands automatically retry ONCE on the freshly reconnected owner.
-    /// - Mutating `L1`/`L2`/`L3` commands NEVER blindly replay: if `idempotency_key` is supplied
-    ///   and already persisted as `Succeeded` in `control.sqlite`, reconciles safely via the
-    ///   deduplicated record; otherwise returns a structured `OwnerUnavailable` error after
-    ///   reconnecting so the UI can resync and let the user decide.
+    /// - Mutating `L1`/`L2`/`L3` commands NEVER blindly replay: if `idempotency_key` is supplied,
+    ///   reconciles directly via `GET /v1/operations/by-idempotency-key/{key}` (bypassing the 200-row
+    ///   list cap) and handles `Succeeded`, `Failed`/`Cancelled`, and `Running`/`Queued` (`wait_operation`)!
     pub async fn dispatch_human_ui_with_idempotency(
         &self,
         project_dir: Option<&Path>,
@@ -418,21 +773,26 @@ impl OwnerManager {
             return Ok(retry_resp.envelope);
         }
 
-        // Mutating L1/L2/L3 command: NEVER blindly replay!
-        // Reconcile ONLY if caller provided an explicit idempotency_key whose persisted operation
-        // already reached a terminal Succeeded state in `control.sqlite`.
+        // F-06: Mutating L1/L2/L3 command — NEVER blindly replay!
+        // Query `GET /v1/operations/by-idempotency-key/{key}` directly (no 200-row limit)
+        // and reconcile Succeeded, Failed/Cancelled, and Running/Queued (wait up to 45s).
         if let Some(key) = clean_idem
             && request.descriptor().idempotency_mode == IdempotencyMode::IdempotentWithKey
-            && let Ok(ops) = fresh.list_operations(None, false).await
-            && let Some(existing) = ops
-                .into_iter()
-                .find(|op| op.idempotency_key.as_deref() == Some(key) && op.command_id == request.command_id())
-            && existing.state == OperationState::Succeeded
+            && let Ok(Some(existing)) = fresh.get_operation_by_idempotency_key(key).await
+            && existing.command_id == request.command_id()
         {
-            let reconciled = fresh
-                .dispatch_with_idempotency(&CallerContext::HumanUi, project_dir, request, Some(key))
-                .await?;
-            return Ok(reconciled.envelope);
+            return match existing.state {
+                OperationState::Succeeded
+                | OperationState::Failed
+                | OperationState::Cancelled
+                | OperationState::Unknown => Ok(reconstruct_envelope_from_operation(&existing)),
+                OperationState::Running | OperationState::Queued => {
+                    match fresh.wait_operation(&existing.operation_id, 45_000).await {
+                        Ok(waited) => Ok(reconstruct_envelope_from_operation(&waited.operation)),
+                        Err(_) => Ok(reconstruct_envelope_from_operation(&existing)),
+                    }
+                }
+            };
         }
 
         Err(CommandError {
@@ -609,12 +969,58 @@ impl OwnerManager {
         }
     }
 
+    /// B6: Renew lease for an active `preview-proxy` instance (non-fatal if none active).
+    pub async fn preview_touch_lease(
+        &self,
+        service_id: &str,
+        project_dir: Option<&str>,
+    ) -> Result<bool, CommandError> {
+        let client = self.get_client().await?;
+        client.preview_touch_lease(service_id, project_dir).await
+    }
+
+    /// K22: Register a project directory with the single in-owner `ProjectWatcher`.
+    pub async fn watch_project(&self, project_dir: &str) -> Result<(), CommandError> {
+        let client = self.get_client().await?;
+        match client.watch_project(project_dir).await {
+            Ok(()) => Ok(()),
+            Err(err) if is_owner_unavailable_or_transport_err(&err) => {
+                let fresh = self.reconnect_after_failure(&client).await?;
+                fresh.watch_project(project_dir).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// K22: Unregister a project directory from the single in-owner `ProjectWatcher`.
+    pub async fn unwatch_project(&self, project_dir: &str) -> Result<bool, CommandError> {
+        let client_opt = {
+            let guard = self.client.read().await;
+            guard.clone()
+        };
+        let Some(client) = client_opt else {
+            return Ok(false);
+        };
+        client.unwatch_project(project_dir).await
+    }
+
     pub async fn shutdown_if_spawned_and_idle(&self) {
+        if let Ok(mut sup) = self.supervisor.lock() {
+            sup.mark_stopped();
+        }
+        let watched = self
+            .watched_project_dir
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
         let client_opt = {
             let guard = self.client.read().await;
             guard.clone()
         };
         if let Some(client) = client_opt {
+            if let Some(root) = watched {
+                let _ = client.unwatch_project(&root).await;
+            }
             shutdown_desktop_owner_if_idle(&client).await;
         }
     }
@@ -629,7 +1035,23 @@ pub async fn connect_or_spawn_desktop_owner(
     ui_secret: &str,
     cli_bin_override: Option<&Path>,
 ) -> Result<OwnerClient, CommandError> {
-    let client = OwnerClient::connect_or_spawn(profile_cfg, Some(ui_secret), cli_bin_override).await?;
+    connect_or_spawn_desktop_owner_with_options(profile_cfg, ui_secret, cli_bin_override, false)
+        .await
+}
+
+pub async fn connect_or_spawn_desktop_owner_with_options(
+    profile_cfg: &ProfileConfig,
+    ui_secret: &str,
+    cli_bin_override: Option<&Path>,
+    safe_mode: bool,
+) -> Result<OwnerClient, CommandError> {
+    let client = OwnerClient::connect_or_spawn_with_options(
+        profile_cfg,
+        Some(ui_secret),
+        cli_bin_override,
+        safe_mode,
+    )
+    .await?;
     if client.spawned_by_this_client() {
         return Ok(client);
     }
@@ -651,7 +1073,13 @@ pub async fn connect_or_spawn_desktop_owner(
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        return OwnerClient::connect_or_spawn(profile_cfg, Some(ui_secret), cli_bin_override).await;
+        return OwnerClient::connect_or_spawn_with_options(
+            profile_cfg,
+            Some(ui_secret),
+            cli_bin_override,
+            safe_mode,
+        )
+        .await;
     }
 
     Ok(client)
@@ -689,24 +1117,72 @@ fn resolve_project_id_for_operations(project_dir: Option<&str>) -> Option<String
     Some(raw.to_string())
 }
 
+/// K26: Refresh live `ProfileRuntimeInfo` from `ProfileConfig` + `storage-override.json`.
+pub fn refresh_profile_info(
+    profile_cfg: &ProfileConfig,
+    store: &StdRwLock<ProfileRuntimeInfo>,
+    migrated_runtimes_dir: Option<&str>,
+) -> ProfileRuntimeInfo {
+    if let Some(dir) = migrated_runtimes_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        profile_cfg.set_effective_runtimes_dir(PathBuf::from(dir));
+    } else if let Ok(raw) = std::fs::read_to_string(profile_cfg.data_dir.join("storage-override.json"))
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(dir) = parsed
+            .get("runtimes_dir")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        profile_cfg.set_effective_runtimes_dir(PathBuf::from(dir));
+    }
+    let fresh = profile_cfg.to_runtime_info();
+    if let Ok(mut guard) = store.write() {
+        *guard = fresh.clone();
+    }
+    fresh
+}
+
 pub struct AppState {
     pub owner: OwnerManager,
-    pub profile_info: ProfileRuntimeInfo,
+    pub profile_info: Arc<StdRwLock<ProfileRuntimeInfo>>,
     pub shell_logger: DesktopShellLogger,
-    pub echo_suppressor: EchoSuppressor,
-    pub watcher: StdMutex<Option<ProjectWatcher>>,
     pub event_pump_task: StdMutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    pub auth_callback_cancel: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
     pub ui_e2e_report_path: Option<PathBuf>,
     #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
     pub native_window_meta: StdMutex<Option<serde_json::Value>>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct DeeplinkAuthPayload {
     pub api_url: String,
     pub email: String,
     pub token: String,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+/// K30 / B5: Event emitted to React when the loopback HTTP PKCE callback completes.
+/// Never triggers silent login; React MUST display ConfirmL3Modal first.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct CloudAuthCallbackPayload {
+    pub code: String,
+    pub code_verifier: String,
+    pub api_url: String,
+    pub source: String,
+    pub allow_custom_api_url: bool,
+}
+
+/// K30 / B5: Returned by `start_desktop_cloud_auth` so UI opens web-portal with PKCE params.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct DesktopCloudAuthStartDto {
+    pub callback_url: String,
+    pub code_challenge: String,
+    pub state: String,
+    pub api_base_url: String,
+    pub authorize_url: String,
+    pub expires_in_secs: u32,
 }
 
 #[derive(Debug, Clone, serde::Serialize, specta::Type)]
@@ -819,7 +1295,145 @@ pub struct DynamicCommandResponse {
 #[tauri::command]
 #[specta::specta]
 fn get_profile_info(state: tauri::State<'_, AppState>) -> ProfileRuntimeInfo {
-    state.profile_info.clone()
+    refresh_profile_info(&state.owner.profile_cfg, &state.profile_info, None)
+}
+
+#[tauri::command]
+#[specta::specta]
+fn get_owner_status(state: tauri::State<'_, AppState>) -> OwnerStatusDto {
+    state.owner.get_status()
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn restart_owner(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    safe_mode: bool,
+) -> Result<OwnerStatusDto, String> {
+    state.shell_logger.log_line(
+        "INFO",
+        "supervisor",
+        &format!("manual restart_owner requested (safe_mode={safe_mode})"),
+    );
+    match state.owner.restart(safe_mode).await {
+        Ok(status) => {
+            let _ = app.emit("wpmmcc://owner-status", status.clone());
+            Ok(status)
+        }
+        Err(err) => {
+            let status = state.owner.get_status();
+            let _ = app.emit("wpmmcc://owner-status", status);
+            state.shell_logger.log_line(
+                "ERROR",
+                "supervisor",
+                &format!("manual restart_owner failed: {}", err.message),
+            );
+            Err(err.message)
+        }
+    }
+}
+
+fn read_redacted_log_tail(path: &Path, max_lines: usize, max_bytes: usize) -> Vec<String> {
+    let Ok(raw) = std::fs::read(path) else {
+        return vec![];
+    };
+    let slice = if raw.len() > max_bytes {
+        &raw[raw.len() - max_bytes..]
+    } else {
+        &raw[..]
+    };
+    let text = String::from_utf8_lossy(slice);
+    let redacted = wpmmcc_env_providers::redact_secrets(&text);
+    let mut lines: Vec<String> = redacted.lines().map(ToString::to_string).collect();
+    if lines.len() > max_lines {
+        let start = lines.len() - max_lines;
+        lines = lines.split_off(start);
+    }
+    lines
+}
+
+/// A10: Owner-down fallback diagnostics bundle writer usable even when Owner is dead or in `error` state.
+pub fn export_fallback_diagnostics_inner(
+    profile_cfg: &ProfileConfig,
+    profile_info: &ProfileRuntimeInfo,
+    owner_status: &OwnerStatusDto,
+    shell_logger: &DesktopShellLogger,
+) -> Result<String, String> {
+    std::fs::create_dir_all(&profile_cfg.logs_dir)
+        .map_err(|e| format!("无法创建日志目录 {}: {e}", profile_cfg.logs_dir.display()))?;
+
+    let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let unique = &Uuid::new_v4().simple().to_string()[..8];
+    let out_path = profile_cfg
+        .logs_dir
+        .join(format!("fallback-diagnostics-{ts}-{unique}.json"));
+
+    let shell_log_tail = read_redacted_log_tail(&shell_logger.active_log_path(), 200, 64 * 1024);
+    let owner_log_tail = read_redacted_log_tail(&profile_cfg.logs_dir.join("owner.log"), 150, 32 * 1024);
+    let redacted_last_error = owner_status
+        .last_error
+        .as_deref()
+        .map(wpmmcc_env_providers::redact_secrets);
+
+    let payload = serde_json::json!({
+        "mode": "fallback_shell_diagnostics",
+        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "profile_info": profile_info,
+        "owner_status": {
+            "state": owner_status.state,
+            "safe_mode": owner_status.safe_mode,
+            "recent_restarts": owner_status.recent_restarts,
+            "max_restarts_per_window": owner_status.max_restarts_per_window,
+            "last_error": redacted_last_error,
+            "instance_id": owner_status.instance_id,
+            "epoch": owner_status.epoch,
+        },
+        "daemon_file_exists": profile_cfg.daemon_file.is_file(),
+        "owner_lock_held": is_owner_lock_held(&profile_cfg.owner_lock_file),
+        "desktop_shell_log_tail": shell_log_tail,
+        "owner_log_tail": owner_log_tail,
+    });
+
+    let serialized = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("序列化降级诊断包失败: {e}"))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&out_path)
+        .map_err(|e| format!("创建降级诊断包失败 ({}): {e}", out_path.display()))?;
+    file.write_all(serialized.as_bytes())
+        .and_then(|_| file.flush())
+        .map_err(|e| format!("写入降级诊断包失败 ({}): {e}", out_path.display()))?;
+
+    let out_str = out_path.to_string_lossy().to_string();
+    shell_logger.log_line(
+        "INFO",
+        "diagnostics",
+        &format!("exported fallback diagnostics bundle to {out_str}"),
+    );
+    Ok(out_str)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn export_fallback_diagnostics(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let profile_info = refresh_profile_info(&state.owner.profile_cfg, &state.profile_info, None);
+    let owner_status = state.owner.get_status();
+    let profile_cfg = state.owner.profile_cfg.clone();
+    let shell_logger = state.shell_logger.clone();
+    tokio::task::spawn_blocking(move || {
+        export_fallback_diagnostics_inner(&profile_cfg, &profile_info, &owner_status, &shell_logger)
+    })
+    .await
+    .map_err(|e| format!("导出降级诊断包任务异常: {e}"))?
 }
 
 async fn run_hardware_doctor_inner(owner: &OwnerManager) -> HardwareDoctorResponse {
@@ -847,20 +1461,44 @@ async fn run_hardware_doctor_inner(owner: &OwnerManager) -> HardwareDoctorRespon
 
 async fn dispatch_command_inner(
     owner: &OwnerManager,
-    echo_suppressor: Option<&EchoSuppressor>,
+    profile_info_store: Option<&StdRwLock<ProfileRuntimeInfo>>,
     shell_logger: Option<&DesktopShellLogger>,
     project_dir: Option<String>,
     request: CommandRequest,
+    idempotency_key: Option<String>,
 ) -> DynamicCommandResponse {
     let path_opt = project_dir
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
-    if let (Some(sup), Some(p)) = (echo_suppressor, path_opt.as_deref()) {
-        sup.mark_self_write(p);
-    }
+    let is_hw_migrate = matches!(request, CommandRequest::HwMigrateStorage { .. });
     let command_id = request.command_id().to_string();
-    let raw = match owner.dispatch_human_ui(path_opt.as_deref(), request).await {
+
+    // F-06: Preserve caller-supplied user-intent idempotency key; generate a per-call key
+    // for idempotent mutating commands when omitted so reconnect reconciliation always works.
+    let effective_idem = idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            if !is_l0_pure_read_request(&request)
+                && request.descriptor().idempotency_mode == IdempotencyMode::IdempotentWithKey
+            {
+                Some(format!("ui_{}", Uuid::new_v4().simple()))
+            } else {
+                None
+            }
+        });
+
+    let raw = match owner
+        .dispatch_human_ui_with_idempotency(
+            path_opt.as_deref(),
+            request,
+            effective_idem.as_deref(),
+        )
+        .await
+    {
         Ok(env) => {
             if !env.ok
                 && let Some(ref err) = env.error
@@ -872,6 +1510,17 @@ async fn dispatch_command_inner(
                     "ipc",
                     &format!("command `{command_id}` failed [{:?}]: {}", err.code, err.message),
                 );
+            }
+            if is_hw_migrate
+                && env.ok
+                && let Some(store) = profile_info_store
+            {
+                let migrated_dir = env
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("new_runtimes_dir"))
+                    .and_then(|v| v.as_str());
+                let _ = refresh_profile_info(&owner.profile_cfg, store, migrated_dir);
             }
             env
         }
@@ -983,13 +1632,15 @@ async fn dispatch_command(
     state: tauri::State<'_, AppState>,
     project_dir: Option<String>,
     request: CommandRequest,
+    idempotency_key: Option<String>,
 ) -> Result<DynamicCommandResponse, String> {
     Ok(dispatch_command_inner(
         &state.owner,
-        Some(&state.echo_suppressor),
+        Some(&state.profile_info),
         Some(&state.shell_logger),
         project_dir,
         request,
+        idempotency_key,
     )
     .await)
 }
@@ -1030,16 +1681,13 @@ async fn pick_directory(app: tauri::AppHandle) -> Result<Option<String>, String>
 #[tauri::command]
 #[specta::specta]
 fn parse_deeplink_auth(url: String) -> Option<DeeplinkAuthPayload> {
-    let (api_url, email, token) = parse_deeplink_auth_url(&url)?;
-    Some(DeeplinkAuthPayload {
-        api_url,
-        email,
-        token,
-    })
+    parse_deeplink_auth_url(&url)
 }
 
 /// Pure-Rust parser supporting both `wpmmcc://auth/callback` and `wpmmcc-dev://auth/callback`.
-pub fn parse_deeplink_auth_url(raw: &str) -> Option<(String, String, String)> {
+/// K30: Defaults missing `api_url` to official `https://api.wpmmcc.dev` (NEVER plaintext `http://127.0.0.1:8787`),
+/// and supports both 60s single-use `code` and legacy `token` parameters for confirmation-modal review.
+pub fn parse_deeplink_auth_url(raw: &str) -> Option<DeeplinkAuthPayload> {
     let trimmed = raw.trim();
     let rest = trimmed
         .strip_prefix("wpmmcc://auth/callback")
@@ -1048,8 +1696,12 @@ pub fn parse_deeplink_auth_url(raw: &str) -> Option<(String, String, String)> {
     let mut api_url = None;
     let mut email = None;
     let mut token = None;
+    let mut code = None;
 
     for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
         let (k, v) = pair.split_once('=')?;
         let key = percent_decode(k.trim());
         let val = percent_decode(v.trim());
@@ -1060,15 +1712,27 @@ pub fn parse_deeplink_auth_url(raw: &str) -> Option<(String, String, String)> {
             "api_url" => api_url = Some(val),
             "email" => email = Some(val),
             "token" => token = Some(val),
+            "code" => code = Some(val),
             _ => {}
         }
     }
 
-    Some((
-        api_url.unwrap_or_else(|| "http://127.0.0.1:8787".to_string()),
-        email?,
-        token?,
-    ))
+    let resolved_api_url = api_url.unwrap_or_else(|| OFFICIAL_CLOUD_API_BASE_URL.to_string());
+    if let Some(exchange_code) = code {
+        return Some(DeeplinkAuthPayload {
+            api_url: resolved_api_url,
+            email: email.unwrap_or_default(),
+            token: String::new(),
+            code: Some(exchange_code),
+        });
+    }
+
+    Some(DeeplinkAuthPayload {
+        api_url: resolved_api_url,
+        email: email?,
+        token: token?,
+        code: None,
+    })
 }
 
 fn percent_decode(input: &str) -> String {
@@ -1101,6 +1765,390 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+fn url_encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn is_loopback_http_url(parsed: &tauri::Url) -> bool {
+    parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        )
+}
+
+/// K30 / B5: Validate cloud API URL against official HTTPS allowlist, optional custom HTTPS,
+/// or loopback in dev/test mode.
+pub fn validate_desktop_cloud_api_url(
+    raw: &str,
+    allow_custom_api_url: bool,
+    allow_loopback_dev: bool,
+) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("云端 API 地址不能为空".to_string());
+    }
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|e| format!("无效的云端 API 地址 `{trimmed}`: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("云端 API 地址禁止内嵌用户名或密码凭据".to_string());
+    }
+    if trimmed.eq_ignore_ascii_case(OFFICIAL_CLOUD_API_BASE_URL) {
+        return Ok(OFFICIAL_CLOUD_API_BASE_URL.to_string());
+    }
+    if is_loopback_http_url(&parsed) {
+        if allow_loopback_dev || allow_custom_api_url {
+            return Ok(trimmed.to_string());
+        }
+        return Err(format!(
+            "当前模式禁止连接本地回环云端 API `{trimmed}`，请使用官方地址 `{OFFICIAL_CLOUD_API_BASE_URL}` 或启用自定义服务器开关"
+        ));
+    }
+    if !allow_custom_api_url {
+        return Err(format!(
+            "默认仅放行官方 HTTPS 云端 API（{OFFICIAL_CLOUD_API_BASE_URL}），已拒绝非官方地址 `{trimmed}`"
+        ));
+    }
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "自定义云端 API 地址必须使用 HTTPS 协议，已拒绝 `{trimmed}`"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_web_portal_url(
+    raw: Option<&str>,
+    allow_custom_api_url: bool,
+    allow_loopback_dev: bool,
+) -> Result<String, String> {
+    let Some(trimmed) = raw.map(|s| s.trim().trim_end_matches('/')).filter(|s| !s.is_empty()) else {
+        return Ok(OFFICIAL_WEB_PORTAL_URL.to_string());
+    };
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|e| format!("无效的官网登录门户地址 `{trimmed}`: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("官网门户地址禁止内嵌凭据".to_string());
+    }
+    if trimmed.eq_ignore_ascii_case(OFFICIAL_WEB_PORTAL_URL) {
+        return Ok(OFFICIAL_WEB_PORTAL_URL.to_string());
+    }
+    if is_loopback_http_url(&parsed) && (allow_loopback_dev || allow_custom_api_url) {
+        return Ok(trimmed.to_string());
+    }
+    if parsed.scheme() == "https" && allow_custom_api_url {
+        return Ok(trimmed.to_string());
+    }
+    Err(format!(
+        "仅允许打开官方 HTTPS 登录门户（{OFFICIAL_WEB_PORTAL_URL}）或经显式允许的自定义 HTTPS/本地开发地址，已拒绝 `{trimmed}`"
+    ))
+}
+
+fn generate_pkce_verifier() -> Result<String, String> {
+    let rng = SystemRandom::new();
+    let mut buf = [0u8; 48];
+    rng.fill(&mut buf)
+        .map_err(|_| "生成 PKCE 随机数失败".to_string())?;
+    Ok(URL_SAFE_NO_PAD.encode(buf))
+}
+
+fn compute_pkce_s256_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+fn generate_random_state() -> Result<String, String> {
+    let rng = SystemRandom::new();
+    let mut buf = [0u8; 32];
+    rng.fill(&mut buf)
+        .map_err(|_| "生成登录 state 随机数失败".to_string())?;
+    Ok(URL_SAFE_NO_PAD.encode(buf))
+}
+
+fn generate_random_alphanumeric(len: usize) -> Result<String, String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let max_valid = (256usize / ALPHABET.len()) * ALPHABET.len();
+    let rng = SystemRandom::new();
+    let mut out = String::with_capacity(len);
+    let mut buf = [0u8; 64];
+    while out.len() < len {
+        rng.fill(&mut buf)
+            .map_err(|_| "生成回调 nonce 随机数失败".to_string())?;
+        for &b in &buf {
+            if (b as usize) < max_valid {
+                out.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
+                if out.len() == len {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct LoopbackAuthCallbackQuery {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    api_url: Option<String>,
+}
+
+struct LoopbackAuthCallbackState {
+    expected_nonce: String,
+    expected_state: String,
+    code_verifier: String,
+    expected_api_base_url: String,
+    allow_custom_api_url: bool,
+    allow_loopback_dev: bool,
+    consumed: AtomicBool,
+    on_callback: Arc<dyn Fn(CloudAuthCallbackPayload) + Send + Sync>,
+    shutdown_tx: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+fn auth_callback_html_response(status: StatusCode, title: &str, body_msg: &str) -> Response {
+    let html = format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\" /><title>{title}</title>\
+        <style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;}}\
+        .card{{max-width:440px;background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;box-shadow:0 8px 30px rgba(15,23,42,.06);}}\
+        h1{{font-size:18px;margin:0 0 10px 0;}}p{{font-size:14px;line-height:1.6;color:#475569;margin:0;}}</style></head>\
+        <body><div class=\"card\"><h1>{title}</h1><p>{body_msg}</p></div></body></html>"
+    );
+    let mut resp = (status, Html(html)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+async fn handle_loopback_auth_callback(
+    State(state): State<Arc<LoopbackAuthCallbackState>>,
+    AxumPath(nonce): AxumPath<String>,
+    Query(query): Query<LoopbackAuthCallbackQuery>,
+) -> Response {
+    if !constant_time_str_eq(nonce.trim(), &state.expected_nonce) {
+        return auth_callback_html_response(
+            StatusCode::NOT_FOUND,
+            "无效的授权回调路径",
+            "未匹配到当前有效的登录会话，请回到 wpmmcc-dev 桌面端重新发起授权登录。",
+        );
+    }
+    let received_state = query.state.as_deref().map(str::trim).unwrap_or("");
+    if received_state.is_empty() || !constant_time_str_eq(received_state, &state.expected_state) {
+        return auth_callback_html_response(
+            StatusCode::BAD_REQUEST,
+            "登录状态校验失败 (state mismatch)",
+            "安全校验未通过，请求已被拦截。请回到 wpmmcc-dev 桌面端重新发起授权登录。",
+        );
+    }
+    let code = query.code.as_deref().map(str::trim).unwrap_or("");
+    if code.is_empty() {
+        return auth_callback_html_response(
+            StatusCode::BAD_REQUEST,
+            "缺少一次性登录换取码",
+            "回调参数缺少 code，请回到 wpmmcc-dev 桌面端重新发起授权登录。",
+        );
+    }
+    let resolved_api_url = match query.api_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw_api) => match validate_desktop_cloud_api_url(
+            raw_api,
+            state.allow_custom_api_url,
+            state.allow_loopback_dev,
+        ) {
+            Ok(valid) => valid,
+            Err(_) => {
+                return auth_callback_html_response(
+                    StatusCode::BAD_REQUEST,
+                    "拒绝非允许的云端 API 地址",
+                    "回调中的云端 API 地址不符合当前安全策略，请求已被拦截。",
+                );
+            }
+        },
+        None => state.expected_api_base_url.clone(),
+    };
+
+    if state.consumed.swap(true, Ordering::SeqCst) {
+        return auth_callback_html_response(
+            StatusCode::GONE,
+            "授权回调已失效",
+            "该一次性回调链接已被使用，请勿重复提交。",
+        );
+    }
+
+    (state.on_callback)(CloudAuthCallbackPayload {
+        code: code.to_string(),
+        code_verifier: state.code_verifier.clone(),
+        api_url: resolved_api_url,
+        source: "loopback".to_string(),
+        allow_custom_api_url: state.allow_custom_api_url,
+    });
+
+    if let Ok(mut guard) = state.shutdown_tx.lock()
+        && let Some(tx) = guard.take()
+    {
+        let _ = tx.send(());
+    }
+
+    auth_callback_html_response(
+        StatusCode::OK,
+        "请返回 wpmmcc-dev 桌面端确认登录",
+        "桌面端已收到一次性 PKCE 授权码，正在等待你在应用内确认目标服务器与账号后完成绑定。你可以安全关闭此浏览器标签页。",
+    )
+}
+
+async fn spawn_loopback_pkce_callback_server<F>(
+    api_base_url: String,
+    allow_custom_api_url: bool,
+    web_portal_url: Option<String>,
+    allow_loopback_dev: bool,
+    ttl: Duration,
+    on_callback: F,
+) -> Result<(DesktopCloudAuthStartDto, tokio::sync::oneshot::Sender<()>), String>
+where
+    F: Fn(CloudAuthCallbackPayload) + Send + Sync + 'static,
+{
+    let validated_api =
+        validate_desktop_cloud_api_url(&api_base_url, allow_custom_api_url, allow_loopback_dev)?;
+    let validated_portal =
+        validate_web_portal_url(web_portal_url.as_deref(), allow_custom_api_url, allow_loopback_dev)?;
+    let code_verifier = generate_pkce_verifier()?;
+    let code_challenge = compute_pkce_s256_challenge(&code_verifier);
+    let state_token = generate_random_state()?;
+    let nonce = generate_random_alphanumeric(24)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("无法绑定本机回环登录回调端口: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("获取本机回环回调端口失败: {e}"))?;
+    let callback_url = format!("http://127.0.0.1:{}/auth/callback/{nonce}", addr.port());
+
+    let device_name = format!("wpmmcc-desktop-{}", std::env::consts::OS);
+    let authorize_url = format!(
+        "{validated_portal}/?desktop_callback={}&state={}&code_challenge={}&code_challenge_method=S256&device_name={}",
+        url_encode_query_component(&callback_url),
+        url_encode_query_component(&state_token),
+        url_encode_query_component(&code_challenge),
+        url_encode_query_component(&device_name),
+    );
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let cb_state = Arc::new(LoopbackAuthCallbackState {
+        expected_nonce: nonce,
+        expected_state: state_token.clone(),
+        code_verifier,
+        expected_api_base_url: validated_api.clone(),
+        allow_custom_api_url,
+        allow_loopback_dev,
+        consumed: AtomicBool::new(false),
+        on_callback: Arc::new(on_callback),
+        shutdown_tx: StdMutex::new(Some(done_tx)),
+    });
+
+    let router = Router::new()
+        .route("/auth/callback/{nonce}", get(handle_loopback_auth_callback))
+        .with_state(cb_state);
+
+    tokio::spawn(async move {
+        let shutdown = async move {
+            tokio::select! {
+                _ = done_rx => {
+                    // Brief grace window so HTTP 200 HTML flushes cleanly to browser before socket closes.
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                _ = cancel_rx => {}
+                _ = tokio::time::sleep(ttl) => {}
+            }
+        };
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown)
+            .await;
+    });
+
+    Ok((
+        DesktopCloudAuthStartDto {
+            callback_url,
+            code_challenge,
+            state: state_token,
+            api_base_url: validated_api,
+            authorize_url,
+            expires_in_secs: ttl.as_secs().min(u64::from(u32::MAX)) as u32,
+        },
+        cancel_tx,
+    ))
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn start_desktop_cloud_auth(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    api_base_url: String,
+    allow_custom_api_url: bool,
+    web_portal_url: Option<String>,
+) -> Result<DesktopCloudAuthStartDto, String> {
+    let allow_loopback_dev = cfg!(test)
+        || cfg!(debug_assertions)
+        || read_nonempty_env("WPMMCC_ALLOW_LOCAL_API_URL").as_deref() == Some("1");
+
+    // Cancel any previous pending loopback callback listener.
+    if let Ok(mut guard) = state.auth_callback_cancel.lock()
+        && let Some(prev_cancel) = guard.take()
+    {
+        let _ = prev_cancel.send(());
+    }
+
+    let app_for_cb = app.clone();
+    let logger_for_cb = state.shell_logger.clone();
+    let (dto, cancel_tx) = spawn_loopback_pkce_callback_server(
+        api_base_url,
+        allow_custom_api_url,
+        web_portal_url,
+        allow_loopback_dev,
+        Duration::from_secs(u64::from(CLOUD_AUTH_CALLBACK_TTL_SECS)),
+        move |payload| {
+            logger_for_cb.log_line(
+                "INFO",
+                "cloud-auth",
+                &format!(
+                    "received loopback PKCE callback for api_url={} (awaiting human confirmation)",
+                    payload.api_url
+                ),
+            );
+            let _ = app_for_cb.emit("wpmmcc://cloud-auth-callback", payload);
+            if let Some(window) = app_for_cb.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        },
+    )
+    .await?;
+
+    if let Ok(mut guard) = state.auth_callback_cancel.lock() {
+        *guard = Some(cancel_tx);
+    }
+
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -1216,6 +2264,26 @@ async fn get_service_preview_telemetry(
     .await)
 }
 
+/// B6: Renew scoped preview-proxy lease while an active preview iframe is open.
+#[tauri::command]
+#[specta::specta]
+async fn touch_preview_proxy_lease(
+    state: tauri::State<'_, AppState>,
+    service_id: String,
+    project_dir: Option<String>,
+) -> Result<bool, String> {
+    let svc = if service_id.trim().is_empty() {
+        "default"
+    } else {
+        service_id.trim()
+    };
+    Ok(state
+        .owner
+        .preview_touch_lease(svc, project_dir.as_deref())
+        .await
+        .unwrap_or(false))
+}
+
 #[cfg(test)]
 fn normalize_preview_key(project_dir: Option<&str>, raw: &str) -> String {
     let t = raw.trim();
@@ -1229,60 +2297,85 @@ fn normalize_preview_key(project_dir: Option<&str>, raw: &str) -> String {
     format!("{normalized_proj}::{svc}")
 }
 
+/// K22: Delegate file watching to the single in-owner `ProjectWatcher` (never duplicate in Desktop shell).
 #[tauri::command]
 #[specta::specta]
 async fn watch_project(
-    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     project_dir: String,
 ) -> Result<bool, String> {
-    let mut guard = state
-        .watcher
+    let previous = state
+        .owner
+        .watched_project_dir
         .lock()
-        .map_err(|_| "文件监听锁状态异常".to_string())?;
+        .ok()
+        .and_then(|g| g.clone());
+
     let Some(root) = validate_registered_or_valid_project_dir(&project_dir) else {
-        *guard = None;
+        if let Some(prev) = previous {
+            let _ = state.owner.unwatch_project(&prev).await;
+            if let Ok(mut g) = state.owner.watched_project_dir.lock() {
+                *g = None;
+            }
+        }
         return Ok(false);
     };
 
-    let suppressor = state.echo_suppressor.clone();
-    let epoch_ref = state.owner.current_epoch.clone();
-    let app_for_cb = app.clone();
-    match ProjectWatcher::start(&root, suppressor, move |rel_path| {
-        let epoch = epoch_ref
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .unwrap_or_default();
-        let _ = app_for_cb.emit(
-            "wpmmcc://bus-event",
-            BusEvent {
-                event_id: format!("ev_{}", Uuid::new_v4().simple()),
-                epoch,
-                seq: 0,
-                event: "fs.changed".to_string(),
-                project_id: None,
-                env_id: None,
-                execution_id: None,
-                detail: serde_json::Value::String(rel_path),
-                resync_required: false,
-            },
-        );
-    }) {
-        Ok(w) => {
-            *guard = Some(w);
+    let root_str = root.to_string_lossy().to_string();
+    if let Some(prev) = previous
+        && prev != root_str
+    {
+        let _ = state.owner.unwatch_project(&prev).await;
+    }
+
+    match state.owner.watch_project(&root_str).await {
+        Ok(()) => {
+            if let Ok(mut g) = state.owner.watched_project_dir.lock() {
+                *g = Some(root_str);
+            }
             Ok(true)
         }
         Err(err) => {
             state.shell_logger.log_line(
                 "WARN",
                 "fs-watcher",
-                &format!("watch_project failed for `{project_dir}`: {err}"),
+                &format!("in-owner watch_project failed for `{project_dir}`: {}", err.message),
             );
-            *guard = None;
             Ok(false)
         }
     }
+}
+
+/// K22: Unregister a watched project directory from the single in-owner `ProjectWatcher`.
+#[tauri::command]
+#[specta::specta]
+async fn unwatch_project(
+    state: tauri::State<'_, AppState>,
+    project_dir: Option<String>,
+) -> Result<bool, String> {
+    let target = project_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            state
+                .owner
+                .watched_project_dir
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+        });
+    let Some(dir) = target else {
+        return Ok(false);
+    };
+    let removed = state.owner.unwatch_project(&dir).await.unwrap_or(false);
+    if let Ok(mut g) = state.owner.watched_project_dir.lock()
+        && g.as_deref() == Some(dir.as_str())
+    {
+        *g = None;
+    }
+    Ok(removed)
 }
 
 #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
@@ -1394,11 +2487,10 @@ async fn emit_e2e_native_probes(
             api_url: "http://127.0.0.1:18999".to_string(),
             email: "native-e2e@example.com".to_string(),
             token: "wpt_native_e2e_tok".to_string(),
+            code: None,
         },
     );
-    // Let the frontend's `cloud_login` dispatch (and its `cloud.login.completed` bus event)
-    // finish BEFORE emitting `e2e.native.ping` so `lastBusEvent` is not overwritten.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let _ = app.emit(
         "wpmmcc://bus-event",
         BusEvent {
@@ -1421,6 +2513,9 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
             get_profile_info,
+            get_owner_status,
+            restart_owner,
+            export_fallback_diagnostics,
             get_owner_handshake,
             list_operations,
             cancel_operation,
@@ -1430,13 +2525,16 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
             list_workspace_services,
             pick_directory,
             parse_deeplink_auth,
+            start_desktop_cloud_auth,
             start_preview_proxy,
             stop_preview_proxy,
             get_preview_telemetry,
             start_service_preview_proxy,
             stop_service_preview_proxy,
             get_service_preview_telemetry,
+            touch_preview_proxy_lease,
             watch_project,
+            unwatch_project,
             check_desktop_update,
             install_desktop_update,
             finish_ui_e2e,
@@ -1455,6 +2553,10 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         .typ::<IdempotencyMode>()
         .typ::<AgentRunRecord>()
         .typ::<AgentRunStatus>()
+        .typ::<OwnerSupervisorPhase>()
+        .typ::<OwnerStatusDto>()
+        .typ::<CloudAuthCallbackPayload>()
+        .typ::<DesktopCloudAuthStartDto>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
                 |_| specta_typescript::define("unknown").into(),
@@ -1469,6 +2571,9 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
     Builder::<tauri::Wry>::new()
         .commands(collect_commands![
             get_profile_info,
+            get_owner_status,
+            restart_owner,
+            export_fallback_diagnostics,
             get_owner_handshake,
             list_operations,
             cancel_operation,
@@ -1478,13 +2583,16 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
             list_workspace_services,
             pick_directory,
             parse_deeplink_auth,
+            start_desktop_cloud_auth,
             start_preview_proxy,
             stop_preview_proxy,
             get_preview_telemetry,
             start_service_preview_proxy,
             stop_service_preview_proxy,
             get_service_preview_telemetry,
+            touch_preview_proxy_lease,
             watch_project,
+            unwatch_project,
             check_desktop_update,
             install_desktop_update,
             list_pending_l3_cli_requests,
@@ -1501,6 +2609,10 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         .typ::<IdempotencyMode>()
         .typ::<AgentRunRecord>()
         .typ::<AgentRunStatus>()
+        .typ::<OwnerSupervisorPhase>()
+        .typ::<OwnerStatusDto>()
+        .typ::<CloudAuthCallbackPayload>()
+        .typ::<DesktopCloudAuthStartDto>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
                 |_| specta_typescript::define("unknown").into(),
@@ -1783,7 +2895,7 @@ async fn forward_bus_events<F>(
 
 struct UiBridgeState {
     owner: OwnerManager,
-    profile_info: ProfileRuntimeInfo,
+    profile_info: Arc<StdRwLock<ProfileRuntimeInfo>>,
     shell_logger: DesktopShellLogger,
     daemon_addr: Option<String>,
     session_token: String,
@@ -1795,6 +2907,14 @@ struct UiDispatchBody {
     #[serde(default)]
     project_dir: Option<String>,
     request: CommandRequest,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct UiRestartOwnerBody {
+    #[serde(default)]
+    safe_mode: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1976,13 +3096,16 @@ fn serve_dist_file(dist_dir: Option<&Path>, rel_path: &str) -> Response {
 }
 
 fn verify_ui_token(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
+    if expected.is_empty() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let Some(actual) = headers
         .get("X-Wpmmcc-Ui-Token")
         .and_then(|v| v.to_str().ok())
     else {
         return Err(StatusCode::UNAUTHORIZED);
     };
-    if actual == expected {
+    if constant_time_str_eq(actual, expected) {
         Ok(())
     } else {
         Err(StatusCode::UNAUTHORIZED)
@@ -2032,10 +3155,15 @@ async fn ui_bridge_root_file(
 }
 
 async fn ui_bridge_health(State(state): State<Arc<UiBridgeState>>) -> Json<serde_json::Value> {
+    let profile_name = state
+        .profile_info
+        .read()
+        .map(|p| p.profile_name.clone())
+        .unwrap_or_else(|_| state.owner.profile_cfg.profile_name.clone());
     Json(serde_json::json!({
         "ok": true,
         "service": "wpmmcc-desktop-ui-bridge",
-        "profile": state.profile_info.profile_name,
+        "profile": profile_name,
         "daemon_addr": state.daemon_addr
     }))
 }
@@ -2043,7 +3171,60 @@ async fn ui_bridge_health(State(state): State<Arc<UiBridgeState>>) -> Json<serde
 async fn ui_bridge_profile_info(
     State(state): State<Arc<UiBridgeState>>,
 ) -> Json<ProfileRuntimeInfo> {
-    Json(state.profile_info.clone())
+    Json(refresh_profile_info(
+        &state.owner.profile_cfg,
+        &state.profile_info,
+        None,
+    ))
+}
+
+async fn ui_bridge_owner_status(State(state): State<Arc<UiBridgeState>>) -> Json<OwnerStatusDto> {
+    Json(state.owner.get_status())
+}
+
+async fn ui_bridge_owner_restart(
+    State(state): State<Arc<UiBridgeState>>,
+    Json(body): Json<UiRestartOwnerBody>,
+) -> Response {
+    match state.owner.restart(body.safe_mode).await {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": err
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn ui_bridge_fallback_diagnostics(State(state): State<Arc<UiBridgeState>>) -> Response {
+    let profile_info = refresh_profile_info(&state.owner.profile_cfg, &state.profile_info, None);
+    let owner_status = state.owner.get_status();
+    let profile_cfg = state.owner.profile_cfg.clone();
+    let shell_logger = state.shell_logger.clone();
+    match tokio::task::spawn_blocking(move || {
+        export_fallback_diagnostics_inner(&profile_cfg, &profile_info, &owner_status, &shell_logger)
+    })
+    .await
+    {
+        Ok(Ok(path)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "path": path })),
+        )
+            .into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn ui_bridge_handshake(State(state): State<Arc<UiBridgeState>>) -> Response {
@@ -2132,10 +3313,11 @@ async fn ui_bridge_dispatch(
     Json(
         dispatch_command_inner(
             &state.owner,
-            None,
+            Some(&state.profile_info),
             Some(&state.shell_logger),
             body.project_dir,
             body.request,
+            body.idempotency_key,
         )
         .await,
     )
@@ -2205,6 +3387,24 @@ async fn ui_bridge_preview_telemetry(
         )
         .await,
     ))
+}
+
+async fn ui_bridge_preview_lease(
+    State(state): State<Arc<UiBridgeState>>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let parsed = if body.is_empty() {
+        UiPreviewServiceBody::default()
+    } else {
+        serde_json::from_slice::<UiPreviewServiceBody>(&body).map_err(|_| StatusCode::BAD_REQUEST)?
+    };
+    let service_id = parsed.service_id.as_deref().unwrap_or("default");
+    let renewed = state
+        .owner
+        .preview_touch_lease(service_id, parsed.project_dir.as_deref())
+        .await
+        .unwrap_or(false);
+    Ok(Json(serde_json::json!({ "ok": true, "renewed": renewed })))
 }
 
 async fn ui_bridge_events(
@@ -2367,6 +3567,12 @@ async fn ui_bridge_issue_l3_ticket(
 fn build_ui_bridge_router(state: Arc<UiBridgeState>) -> Router {
     let authed_api = Router::new()
         .route("/api/ui/profile-info", get(ui_bridge_profile_info))
+        .route("/api/ui/owner/status", get(ui_bridge_owner_status))
+        .route("/api/ui/owner/restart", post(ui_bridge_owner_restart))
+        .route(
+            "/api/ui/fallback-diagnostics",
+            post(ui_bridge_fallback_diagnostics),
+        )
         .route("/api/ui/handshake", get(ui_bridge_handshake))
         .route("/api/ui/operations", get(ui_bridge_operations))
         .route(
@@ -2386,6 +3592,7 @@ fn build_ui_bridge_router(state: Arc<UiBridgeState>) -> Router {
             "/api/ui/preview/telemetry",
             post(ui_bridge_preview_telemetry),
         )
+        .route("/api/ui/preview/lease", post(ui_bridge_preview_lease))
         .route("/api/ui/events", get(ui_bridge_events))
         .route("/api/ui/l3-pending", get(ui_bridge_l3_pending))
         .route(
@@ -2507,7 +3714,7 @@ pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
 
         let state = Arc::new(UiBridgeState {
             owner: owner.clone(),
-            profile_info: profile_info.clone(),
+            profile_info: Arc::new(StdRwLock::new(profile_info.clone())),
             shell_logger: shell_logger.clone(),
             daemon_addr: daemon_addr.clone(),
             session_token,
@@ -2749,40 +3956,38 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     const updateCheck = await invoke("check_desktop_update");
     report.updater_check = updateCheck ?? null;
 
-    // 3. Emit & verify wpmmcc://deeplink-auth & wpmmcc://bus-event AFTER React mount so headless CI VMs never miss them
+    // 3. Emit & verify wpmmcc://deeplink-auth (K30 confirmation modal gate!) & wpmmcc://bus-event AFTER React mount
     await sleep(350);
     await invoke("emit_e2e_native_probes");
-    let probesReady = await waitUntil(() => {
-      const asideText = document.querySelector("aside")?.innerText || "";
-      const hasDeep = asideText.includes("DeepLink native-e2e@example.com");
-      const hasBus =
-        asideText.includes("e2e.native.ping") || asideText.includes("native-window-ok");
-      return hasDeep && hasBus;
-    }, 3000, 120);
-    if (!probesReady) {
+    let authDlg = await waitUntil(() => {
+      const dlg = document.querySelector('[role="dialog"]');
+      return dlg && (dlg.innerText || "").includes("127.0.0.1:18999") ? dlg : null;
+    }, 3000, 100);
+    if (!authDlg) {
       await invoke("emit_e2e_native_probes");
-      await waitUntil(() => {
-        const asideText = document.querySelector("aside")?.innerText || "";
-        const hasDeep = asideText.includes("DeepLink native-e2e@example.com");
-        const hasBus =
-          asideText.includes("e2e.native.ping") || asideText.includes("native-window-ok");
-        return hasDeep && hasBus;
-      }, 4000, 120);
+      authDlg = await waitUntil(() => {
+        const dlg = document.querySelector('[role="dialog"]');
+        return dlg && (dlg.innerText || "").includes("127.0.0.1:18999") ? dlg : null;
+      }, 4000, 100);
     }
+    const deeplinkModalOpened = Boolean(authDlg);
+    if (authDlg) {
+      const cancelAuthBtn = Array.from(authDlg.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "取消"
+      );
+      if (cancelAuthBtn) {
+        cancelAuthBtn.click();
+        await waitUntil(() => !document.querySelector('[role="dialog"]'), 2000, 80);
+      }
+    }
+    await waitUntil(() => {
+      const asideText = document.querySelector("aside")?.innerText || "";
+      return asideText.includes("e2e.native.ping") || asideText.includes("native-window-ok");
+    }, 3000, 100);
     const asideSnapshot = document.querySelector("aside")?.innerText || "";
     report.bus_event_received =
       asideSnapshot.includes("e2e.native.ping") || asideSnapshot.includes("native-window-ok");
-    let deeplinkOk = asideSnapshot.includes("DeepLink native-e2e@example.com");
-    if (!deeplinkOk) {
-      const sesRes = await invoke("dispatch_command", {
-        projectDir: null,
-        request: { command: "cloud_session_status" },
-      });
-      deeplinkOk = Boolean(
-        sesRes && sesRes.ok && sesRes.data && sesRes.data.email === "native-e2e@example.com"
-      );
-    }
-    report.deeplink_received = deeplinkOk;
+    report.deeplink_received = deeplinkModalOpened;
 
     // 4. Test real DOM language toggle (ensure ZH -> EN -> ZH)
     const langBtn = document.querySelector('button[title="Switch ZH / EN"]');
@@ -3321,55 +4526,167 @@ fn capture_native_window_meta(window: &tauri::WebviewWindow) -> serde_json::Valu
     })
 }
 
-async fn poll_owner_events_loop(owner: OwnerManager, app_handle: tauri::AppHandle) {
+async fn poll_owner_events_loop(
+    owner: OwnerManager,
+    profile_info: Arc<StdRwLock<ProfileRuntimeInfo>>,
+    shell_logger: DesktopShellLogger,
+    app_handle: tauri::AppHandle,
+) {
     let mut last_seq: Option<u64> = None;
     let mut last_epoch: Option<String> = None;
     let mut resync_rx = owner.subscribe_resync_events();
+    let mut status_rx = owner.subscribe_status_events();
+
+    let _ = app_handle.emit("wpmmcc://owner-status", owner.get_status());
 
     loop {
+        while let Ok(status_dto) = status_rx.try_recv() {
+            let _ = app_handle.emit("wpmmcc://owner-status", status_dto);
+        }
         while let Ok(resync_evt) = resync_rx.try_recv() {
             last_epoch = Some(resync_evt.epoch.clone());
             last_seq = Some(resync_evt.seq);
             let _ = app_handle.emit("wpmmcc://bus-event", resync_evt);
         }
 
-        if let Ok(poll) = owner.poll_events(last_seq, last_epoch.as_deref()).await {
-            if last_seq.is_none() {
-                last_epoch = Some(poll.epoch);
-                last_seq = Some(poll.current_seq);
-            } else if poll.resync_required {
-                let resync_evt = BusEvent {
-                    event_id: format!("ev_{}", Uuid::new_v4().simple()),
-                    epoch: poll.epoch.clone(),
-                    seq: poll.current_seq,
-                    event: "bus.resync_required".to_string(),
-                    project_id: None,
-                    env_id: None,
-                    execution_id: None,
-                    detail: serde_json::json!({
-                        "reason": "cursor_gap_or_epoch_change",
-                        "oldest_seq": poll.oldest_seq,
-                        "current_seq": poll.current_seq
-                    }),
-                    resync_required: true,
-                };
-                let _ = app_handle.emit("wpmmcc://bus-event", resync_evt);
-                last_epoch = Some(poll.epoch);
-                last_seq = Some(poll.current_seq);
-            } else {
-                last_epoch = Some(poll.epoch);
-                for evt in poll.events {
-                    if evt.seq > last_seq.unwrap_or(0) {
-                        last_seq = Some(evt.seq);
-                    }
-                    let _ = app_handle.emit("wpmmcc://bus-event", evt);
+        // A5: When supervisor is in Error or Stopped state, STOP hammering connect_or_spawn
+        // and wait passively until human triggers `restart_owner`.
+        let current_phase = owner
+            .supervisor
+            .lock()
+            .map(|s| s.phase)
+            .unwrap_or(OwnerSupervisorPhase::Error);
+        if matches!(
+            current_phase,
+            OwnerSupervisorPhase::Error | OwnerSupervisorPhase::Stopped
+        ) {
+            tokio::select! {
+                Ok(status_dto) = status_rx.recv() => {
+                    let _ = app_handle.emit("wpmmcc://owner-status", status_dto);
                 }
-                if poll.current_seq > last_seq.unwrap_or(0) {
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            continue;
+        }
+
+        match owner
+            .poll_events_once_supervised(last_seq, last_epoch.as_deref())
+            .await
+        {
+            Ok(poll) => {
+                let transitioned_ready = owner
+                    .supervisor
+                    .lock()
+                    .map(|mut sup| {
+                        let was_ready = sup.phase == OwnerSupervisorPhase::Ready;
+                        if !was_ready {
+                            sup.mark_ready();
+                        }
+                        !was_ready
+                    })
+                    .unwrap_or(false);
+                if transitioned_ready {
+                    let _ = app_handle.emit("wpmmcc://owner-status", owner.get_status());
+                }
+
+                if last_seq.is_none() {
+                    last_epoch = Some(poll.epoch);
                     last_seq = Some(poll.current_seq);
+                } else if poll.resync_required {
+                    let resync_evt = BusEvent {
+                        event_id: format!("ev_{}", Uuid::new_v4().simple()),
+                        epoch: poll.epoch.clone(),
+                        seq: poll.current_seq,
+                        event: "bus.resync_required".to_string(),
+                        project_id: None,
+                        env_id: None,
+                        execution_id: None,
+                        detail: serde_json::json!({
+                            "reason": "cursor_gap_or_epoch_change",
+                            "oldest_seq": poll.oldest_seq,
+                            "current_seq": poll.current_seq
+                        }),
+                        resync_required: true,
+                    };
+                    let _ = app_handle.emit("wpmmcc://bus-event", resync_evt);
+                    last_epoch = Some(poll.epoch);
+                    last_seq = Some(poll.current_seq);
+                } else {
+                    last_epoch = Some(poll.epoch);
+                    for evt in poll.events {
+                        if evt.seq > last_seq.unwrap_or(0) {
+                            last_seq = Some(evt.seq);
+                        }
+                        if evt.event == "hw.storage_migrated" {
+                            let _ = refresh_profile_info(
+                                &owner.profile_cfg,
+                                &profile_info,
+                                evt.detail.as_str(),
+                            );
+                        }
+                        let _ = app_handle.emit("wpmmcc://bus-event", evt);
+                    }
+                    if poll.current_seq > last_seq.unwrap_or(0) {
+                        last_seq = Some(poll.current_seq);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Err(err) => {
+                let backoff_plan = owner
+                    .supervisor
+                    .lock()
+                    .ok()
+                    .and_then(|mut sup| {
+                        sup.record_failure_and_plan_restart(Instant::now(), err.message.clone())
+                    });
+                let status_now = owner.get_status();
+                let _ = app_handle.emit("wpmmcc://owner-status", status_now.clone());
+
+                match backoff_plan {
+                    Some(backoff) => {
+                        shell_logger.log_line(
+                            "WARN",
+                            "supervisor",
+                            &format!(
+                                "owner poll failed ({}); scheduling auto-restart {}/{} after {}ms",
+                                err.message,
+                                status_now.recent_restarts,
+                                status_now.max_restarts_per_window,
+                                backoff.as_millis()
+                            ),
+                        );
+                        tokio::select! {
+                            Ok(status_dto) = status_rx.recv() => {
+                                let _ = app_handle.emit("wpmmcc://owner-status", status_dto);
+                                continue;
+                            }
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        let still_recovering = owner
+                            .supervisor
+                            .lock()
+                            .map(|s| (s.phase == OwnerSupervisorPhase::Recovering, s.safe_mode))
+                            .unwrap_or((false, false));
+                        if still_recovering.0 {
+                            let _ = owner.connect_with_options(still_recovering.1).await;
+                        }
+                    }
+                    None => {
+                        shell_logger.log_line(
+                            "ERROR",
+                            "supervisor",
+                            &format!(
+                                "owner restart budget exhausted ({}/{} within 60s); entering error state: {}",
+                                status_now.recent_restarts,
+                                status_now.max_restarts_per_window,
+                                err.message
+                            ),
+                        );
+                    }
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 }
 
@@ -3431,15 +4748,8 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
     if enable_single_instance {
         tauri_builder = tauri_builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             for arg in args {
-                if let Some((api_url, email, token)) = parse_deeplink_auth_url(&arg) {
-                    let _ = app.emit(
-                        "wpmmcc://deeplink-auth",
-                        DeeplinkAuthPayload {
-                            api_url,
-                            email,
-                            token,
-                        },
-                    );
+                if let Some(payload) = parse_deeplink_auth_url(&arg) {
+                    let _ = app.emit("wpmmcc://deeplink-auth", payload);
                 }
             }
             if let Some(window) = app.get_webview_window("main") {
@@ -3455,11 +4765,10 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
     let app = tauri_builder
         .manage(AppState {
             owner,
-            profile_info,
+            profile_info: Arc::new(StdRwLock::new(profile_info)),
             shell_logger,
-            echo_suppressor: EchoSuppressor::new(),
-            watcher: StdMutex::new(None),
             event_pump_task: StdMutex::new(None),
+            auth_callback_cancel: StdMutex::new(None),
             #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
             ui_e2e_report_path: ui_e2e_path,
             #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
@@ -3470,6 +4779,8 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
             builder.mount_events(app);
             let app_handle = app.handle().clone();
             let owner_for_task = app_handle.state::<AppState>().owner.clone();
+            let profile_info_for_task = app_handle.state::<AppState>().profile_info.clone();
+            let logger_for_task = app_handle.state::<AppState>().shell_logger.clone();
             if let Some(err_msg) = staging_error {
                 let _ = app_handle.emit(
                     "wpmmcc://bus-event",
@@ -3488,7 +4799,13 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
             }
             let handle_for_events = app_handle.clone();
             let pump_task = tauri::async_runtime::spawn(async move {
-                poll_owner_events_loop(owner_for_task, handle_for_events).await;
+                poll_owner_events_loop(
+                    owner_for_task,
+                    profile_info_for_task,
+                    logger_for_task,
+                    handle_for_events,
+                )
+                .await;
             });
             if let Ok(mut guard) = app_handle.state::<AppState>().event_pump_task.lock() {
                 *guard = Some(pump_task);
@@ -3582,21 +4899,16 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let RunEvent::Opened { urls } = &event {
             for url in urls {
-                if let Some((api_url, email, token)) = parse_deeplink_auth_url(url.as_str()) {
-                    let _ = app_handle.emit(
-                        "wpmmcc://deeplink-auth",
-                        DeeplinkAuthPayload {
-                            api_url,
-                            email,
-                            token,
-                        },
-                    );
+                if let Some(payload) = parse_deeplink_auth_url(url.as_str()) {
+                    let _ = app_handle.emit("wpmmcc://deeplink-auth", payload);
                 }
             }
         }
         if let RunEvent::Exit = event {
-            if let Ok(mut guard) = app_handle.state::<AppState>().watcher.lock() {
-                *guard = None;
+            if let Ok(mut guard) = app_handle.state::<AppState>().auth_callback_cancel.lock()
+                && let Some(cancel) = guard.take()
+            {
+                let _ = cancel.send(());
             }
             if let Ok(mut guard) = app_handle.state::<AppState>().event_pump_task.lock()
                 && let Some(task) = guard.take()
@@ -3623,16 +4935,27 @@ mod tests {
     #[test]
     fn parses_valid_deeplink_auth_urls_and_rejects_malformed() {
         let valid = "wpmmcc://auth/callback?api_url=http%3A%2F%2F127.0.0.1%3A8787&email=dev%2B1%40example.com&token=wpt_abc123";
-        let (api, mail, tok) = parse_deeplink_auth_url(valid).unwrap();
-        assert_eq!(api, "http://127.0.0.1:8787");
-        assert_eq!(mail, "dev+1@example.com");
-        assert_eq!(tok, "wpt_abc123");
+        let parsed = parse_deeplink_auth_url(valid).unwrap();
+        assert_eq!(parsed.api_url, "http://127.0.0.1:8787");
+        assert_eq!(parsed.email, "dev+1@example.com");
+        assert_eq!(parsed.token, "wpt_abc123");
+        assert_eq!(parsed.code, None);
 
+        // K30 critical fix: missing api_url MUST default to official HTTPS, NEVER plaintext http://127.0.0.1:8787!
         let dev_scheme = "wpmmcc-dev://auth/callback?email=dev%40example.com&token=wpt_xyz";
-        let (api2, mail2, tok2) = parse_deeplink_auth_url(dev_scheme).unwrap();
-        assert_eq!(api2, "http://127.0.0.1:8787");
-        assert_eq!(mail2, "dev@example.com");
-        assert_eq!(tok2, "wpt_xyz");
+        let parsed2 = parse_deeplink_auth_url(dev_scheme).unwrap();
+        assert_eq!(parsed2.api_url, OFFICIAL_CLOUD_API_BASE_URL);
+        assert_eq!(parsed2.email, "dev@example.com");
+        assert_eq!(parsed2.token, "wpt_xyz");
+        assert_eq!(parsed2.code, None);
+
+        // K30 / B5: 60s single-use exchange `code` param supported without legacy token
+        let code_link = "wpmmcc://auth/callback?code=wpc_onetime_999&email=alice%40example.com";
+        let parsed_code = parse_deeplink_auth_url(code_link).unwrap();
+        assert_eq!(parsed_code.api_url, OFFICIAL_CLOUD_API_BASE_URL);
+        assert_eq!(parsed_code.email, "alice@example.com");
+        assert_eq!(parsed_code.token, "");
+        assert_eq!(parsed_code.code.as_deref(), Some("wpc_onetime_999"));
 
         assert!(parse_deeplink_auth_url("https://example.com/auth").is_none());
         assert!(parse_deeplink_auth_url("wpmmcc://auth/callback?email=a@b.com").is_none());
@@ -3812,7 +5135,7 @@ mod tests {
         let token = Uuid::new_v4().simple().to_string();
         let state = Arc::new(UiBridgeState {
             owner: owner.clone(),
-            profile_info: profile_info.clone(),
+            profile_info: Arc::new(StdRwLock::new(profile_info.clone())),
             shell_logger: DesktopShellLogger::new(profile_cfg.logs_dir.clone()),
             daemon_addr: Some(daemon_addr.clone()),
             session_token: token.clone(),
@@ -4031,7 +5354,7 @@ mod tests {
         let token = Uuid::new_v4().simple().to_string();
         let state = Arc::new(UiBridgeState {
             owner: owner.clone(),
-            profile_info,
+            profile_info: Arc::new(StdRwLock::new(profile_info)),
             shell_logger: DesktopShellLogger::new(profile_cfg.logs_dir.clone()),
             daemon_addr: Some(owner_handle.info().listen_addr.clone()),
             session_token: token.clone(),
@@ -4580,6 +5903,8 @@ mod tests {
                 error: None,
                 created_at_ms: 1000,
                 updated_at_ms: 1000,
+                project_scope: None,
+                request_fingerprint: None,
             })
             .unwrap();
 
@@ -5003,6 +6328,356 @@ mod tests {
         assert_eq!(hs.owner_instance_id, inst5);
 
         owner5.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a10_verify_ui_token_uses_constant_time_compare_and_rejects_mismatches() {
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert("X-Wpmmcc-Ui-Token", HeaderValue::from_static("tok_secret_123456"));
+        assert!(verify_ui_token(&ok_headers, "tok_secret_123456").is_ok());
+
+        // Same length mismatch
+        assert_eq!(
+            verify_ui_token(&ok_headers, "tok_secret_123457"),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        // Different length mismatch
+        assert_eq!(
+            verify_ui_token(&ok_headers, "tok_secret_12345"),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        // Empty expected rejected fail-closed
+        let mut empty_headers = HeaderMap::new();
+        empty_headers.insert("X-Wpmmcc-Ui-Token", HeaderValue::from_static(""));
+        assert_eq!(verify_ui_token(&empty_headers, ""), Err(StatusCode::UNAUTHORIZED));
+        // Missing header rejected
+        assert_eq!(
+            verify_ui_token(&HeaderMap::new(), "tok_secret_123456"),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+    }
+
+    #[test]
+    fn a5_owner_supervisor_enforces_two_restarts_per_60s_cap_backoff_and_manual_reset() {
+        let mut sup = OwnerSupervisorState::new();
+        assert_eq!(sup.phase, OwnerSupervisorPhase::Starting);
+        assert!(!sup.safe_mode);
+
+        let t0 = Instant::now();
+        // 1st automatic restart -> 500ms backoff
+        let b1 = sup.record_failure_and_plan_restart(t0, "crash 1".into());
+        assert_eq!(b1, Some(Duration::from_millis(500)));
+        assert_eq!(sup.phase, OwnerSupervisorPhase::Recovering);
+        assert_eq!(sup.recent_restart_timestamps.len(), 1);
+
+        // 2nd automatic restart within 60s -> 2000ms backoff
+        let b2 = sup.record_failure_and_plan_restart(t0 + Duration::from_secs(10), "crash 2".into());
+        assert_eq!(b2, Some(Duration::from_millis(2000)));
+        assert_eq!(sup.phase, OwnerSupervisorPhase::Recovering);
+        assert_eq!(sup.recent_restart_timestamps.len(), 2);
+
+        // 3rd failure within 60s -> budget exhausted -> Error state, returns None (stop hammering!)
+        let b3 = sup.record_failure_and_plan_restart(t0 + Duration::from_secs(20), "crash 3".into());
+        assert_eq!(b3, None);
+        assert_eq!(sup.phase, OwnerSupervisorPhase::Error);
+        assert_eq!(sup.last_error.as_deref(), Some("crash 3"));
+
+        // Sliding window expires after >60s -> allows fresh restart again
+        let b_after = sup.record_failure_and_plan_restart(
+            t0 + Duration::from_secs(75),
+            "later crash".into(),
+        );
+        assert_eq!(b_after, Some(Duration::from_millis(500)));
+        assert_eq!(sup.recent_restart_timestamps.len(), 1);
+
+        // Manual restart with safe_mode resets budget cleanly
+        sup.reset_for_manual_restart(true);
+        assert_eq!(sup.phase, OwnerSupervisorPhase::Starting);
+        assert!(sup.safe_mode);
+        assert!(sup.recent_restart_timestamps.is_empty());
+        assert_eq!(sup.last_error, None);
+    }
+
+    #[test]
+    fn a10_fallback_diagnostics_writes_redacted_bundle_even_when_owner_is_dead() {
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-fallback-diag-{}",
+            Uuid::new_v4().simple()
+        ));
+        let cfg = ProfileConfig::resolve_with_home(&base, Some("diag-dead"));
+        cfg.ensure_dirs().unwrap();
+        let logger = DesktopShellLogger::new(cfg.logs_dir.clone());
+        logger.log_line("ERROR", "supervisor", "failed with Authorization: Bearer super_secret_999");
+
+        let info = cfg.to_runtime_info();
+        let status = OwnerStatusDto {
+            state: OwnerSupervisorPhase::Error,
+            safe_mode: false,
+            recent_restarts: 2,
+            max_restarts_per_window: 2,
+            last_error: Some("owner crash token=sk-live-abcdef0123456789abcdef".to_string()),
+            instance_id: None,
+            epoch: None,
+        };
+
+        let out_path = export_fallback_diagnostics_inner(&cfg, &info, &status, &logger)
+            .expect("fallback diagnostics must succeed while owner is dead");
+        assert!(Path::new(&out_path).is_file());
+        let text = std::fs::read_to_string(&out_path).unwrap();
+        assert!(!text.contains("super_secret_999"), "shell log secret leaked: {text}");
+        assert!(!text.contains("sk-live-abcdef"), "last_error secret leaked: {text}");
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["mode"], "fallback_shell_diagnostics");
+        assert_eq!(parsed["owner_status"]["state"], "error");
+        assert_eq!(parsed["profile_info"]["profile_name"], "diag-dead");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn k26_refresh_profile_info_reads_storage_override_live() {
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-k26-profile-{}",
+            Uuid::new_v4().simple()
+        ));
+        let cfg = ProfileConfig::resolve_with_home(&base, Some("k26-live"));
+        cfg.ensure_dirs().unwrap();
+        let store = StdRwLock::new(cfg.to_runtime_info());
+        let migrated_dir = base.join("custom-runtimes-disk");
+        std::fs::write(
+            cfg.data_dir.join("storage-override.json"),
+            serde_json::json!({
+                "runtimes_dir": migrated_dir.to_string_lossy(),
+                "models_cache_dir": migrated_dir.join("models").to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let refreshed = refresh_profile_info(&cfg, &store, None);
+        assert_eq!(refreshed.runtimes_dir, migrated_dir.to_string_lossy());
+        assert_eq!(store.read().unwrap().runtimes_dir, migrated_dir.to_string_lossy());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn k30_b5_loopback_pkce_callback_server_validates_state_nonce_and_is_single_use() {
+        // API URL policy checks
+        assert_eq!(
+            validate_desktop_cloud_api_url("https://api.wpmmcc.dev/", false, false).unwrap(),
+            OFFICIAL_CLOUD_API_BASE_URL
+        );
+        assert!(validate_desktop_cloud_api_url("https://custom.example.com", false, false).is_err());
+        assert_eq!(
+            validate_desktop_cloud_api_url("https://custom.example.com/", true, false).unwrap(),
+            "https://custom.example.com"
+        );
+        assert!(validate_desktop_cloud_api_url("http://evil.example.com", true, false).is_err());
+        assert!(validate_desktop_cloud_api_url("http://127.0.0.1:8787", false, false).is_err());
+        assert_eq!(
+            validate_desktop_cloud_api_url("http://127.0.0.1:8787", false, true).unwrap(),
+            "http://127.0.0.1:8787"
+        );
+
+        let captured = Arc::new(StdMutex::new(Vec::<CloudAuthCallbackPayload>::new()));
+        let captured_cb = captured.clone();
+
+        let (dto, _cancel) = spawn_loopback_pkce_callback_server(
+            OFFICIAL_CLOUD_API_BASE_URL.to_string(),
+            false,
+            None,
+            true,
+            Duration::from_secs(30),
+            move |payload| {
+                captured_cb.lock().unwrap().push(payload);
+            },
+        )
+        .await
+        .expect("spawn loopback callback server");
+
+        assert_eq!(dto.api_base_url, OFFICIAL_CLOUD_API_BASE_URL);
+        assert_eq!(dto.code_challenge.len(), 43);
+        assert_eq!(dto.expires_in_secs, 30);
+        assert!(dto.callback_url.starts_with("http://127.0.0.1:"));
+        assert!(dto.authorize_url.contains("code_challenge_method=S256"));
+        assert!(dto.authorize_url.contains("desktop_callback="));
+
+        let parsed_cb = tauri::Url::parse(&dto.callback_url).unwrap();
+        let addr: std::net::SocketAddr = format!(
+            "127.0.0.1:{}",
+            parsed_cb.port().expect("ephemeral port")
+        )
+        .parse()
+        .unwrap();
+        let nonce_path = parsed_cb.path().to_string();
+
+        // 1. Wrong nonce -> 404, nothing emitted
+        let (st, _, _) = raw_http_request(
+            addr,
+            "GET",
+            &format!("/auth/callback/wrongnonce00000000000000?code=c1&state={}", dto.state),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 404);
+        assert!(captured.lock().unwrap().is_empty());
+
+        // 2. Wrong state -> 400, nothing emitted
+        let (st, _, _) = raw_http_request(
+            addr,
+            "GET",
+            &format!("{nonce_path}?code=c1&state=bad_state"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 400);
+        assert!(captured.lock().unwrap().is_empty());
+
+        // 3. Disallowed custom api_url in callback query -> 400, nothing emitted
+        let (st, _, _) = raw_http_request(
+            addr,
+            "GET",
+            &format!(
+                "{nonce_path}?code=c1&state={}&api_url=https%3A%2F%2Fevil.example.com",
+                dto.state
+            ),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 400);
+        assert!(captured.lock().unwrap().is_empty());
+
+        // 4. Valid nonce + state + code -> 200 HTML confirmation page + emits payload with matching PKCE verifier!
+        let (st, _, body) = raw_http_request(
+            addr,
+            "GET",
+            &format!(
+                "{nonce_path}?code=wpc_valid_code_42&state={}&api_url=https%3A%2F%2Fapi.wpmmcc.dev",
+                dto.state
+            ),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(body.contains("请返回 wpmmcc-dev 桌面端确认登录"));
+
+        let events = captured.lock().unwrap().clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].code, "wpc_valid_code_42");
+        assert_eq!(events[0].api_url, OFFICIAL_CLOUD_API_BASE_URL);
+        assert_eq!(events[0].source, "loopback");
+        assert_eq!(events[0].code_verifier.len(), 64);
+        assert_eq!(
+            compute_pkce_s256_challenge(&events[0].code_verifier),
+            dto.code_challenge,
+            "PKCE S256 challenge must match emitted code_verifier"
+        );
+
+        // 5. Wait past shutdown grace window: listener MUST be closed (single-use!)
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_err(),
+            "ephemeral loopback listener must shut down after single callback"
+        );
+    }
+
+    #[tokio::test]
+    async fn f06_reconnect_reconciliation_handles_failed_and_succeeded_via_direct_key_lookup() {
+        use wpmmcc_core_bus::owner::OwnerServer;
+
+        let base = std::env::temp_dir().join(format!(
+            "wpmmcc-f06-reconcile-{}",
+            Uuid::new_v4().simple()
+        ));
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let profile_cfg = ProfileConfig::resolve_with_home(&base, Some("f06-rec"));
+        profile_cfg.ensure_dirs().unwrap();
+        let ui_secret = generate_ui_secret();
+
+        let mut owner1 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+        let manager = OwnerManager::new(profile_cfg.clone(), ui_secret.clone());
+        manager.connect_initial().await.unwrap();
+
+        let init = manager
+            .dispatch_human_ui(
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "F06 Reconcile".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(init.ok);
+
+        // Persist a terminal Failed operation with a known idempotency_key in control.sqlite
+        owner1
+            .bus()
+            .index()
+            .insert_operation(&OperationRecord {
+                operation_id: "op_f06_failed_1".into(),
+                idempotency_key: Some("f06-key-failed".into()),
+                owner_instance_id: owner1.info().instance_id.clone(),
+                caller_kind: "human_ui".into(),
+                caller_id: "desktop".into(),
+                command_id: "board.upsert".into(),
+                project_id: None,
+                env_project_id: None,
+                resource_scope: "board".into(),
+                state: OperationState::Failed,
+                result_json: None,
+                error: Some(CommandError {
+                    code: ErrorCode::VersionConflict,
+                    message: "persisted terminal failure".into(),
+                    hint: "refresh".into(),
+                    retryable: false,
+                }),
+                created_at_ms: 1000,
+                updated_at_ms: 1001,
+                project_scope: None,
+                request_fingerprint: None,
+            })
+            .unwrap();
+
+        // Owner #1 stops and Owner #2 starts -> stale client triggers reconnect + direct key reconciliation
+        owner1.shutdown().await;
+        let mut owner2 = OwnerServer::start(profile_cfg.clone(), Some(ui_secret.clone())).unwrap();
+
+        let failed_reconciled = manager
+            .dispatch_human_ui_with_idempotency(
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("C-F06".into()),
+                    title: "Should reconcile failed".into(),
+                    column: wpmmcc_protocol::BoardColumn::Todo,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+                Some("f06-key-failed"),
+            )
+            .await
+            .expect("terminal Failed operation must reconcile instead of returning OwnerUnavailable");
+        assert!(!failed_reconciled.ok);
+        assert_eq!(
+            failed_reconciled.error.as_ref().unwrap().code,
+            ErrorCode::VersionConflict
+        );
+        assert_eq!(
+            failed_reconciled.error.as_ref().unwrap().message,
+            "persisted terminal failure"
+        );
+
+        owner2.shutdown().await;
         let _ = std::fs::remove_dir_all(&base);
     }
 }

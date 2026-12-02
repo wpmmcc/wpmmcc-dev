@@ -1,5 +1,5 @@
 //! Thin `rmcp` MCP Server (`wpmmcc-dev-mcp`) locked to the startup project via `cwd`.
-//! Exposes strictly the 10 L0-L2 tools defined in DOC-05 (zero L3 high-risk tools).
+//! Exposes strictly the 11 L0-L2 tools defined in DOC-05 / MCP contract 2.1 (zero L3 high-risk tools).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,12 +16,14 @@ use rmcp::{
 };
 use serde::Deserialize;
 use wpmmcc_core_bus::{
-    CallerContext, CommandBus, ProfileConfig, owner::OwnerClient, sandbox,
+    CallerContext, CommandBus, ProfileConfig,
+    owner::{OwnerClient, OwnerDispatchOutcome},
+    sandbox,
 };
 use wpmmcc_protocol::{
     AssetType, BoardCard, BoardColumn, ChecklistItem, CommandEnvelope, CommandError,
     CommandRequest, DecisionOption, EnvAction, ErrorCode, IdempotencyMode, IssueStatus,
-    PermissionLevel, ResponseMeta, WpmmccProject,
+    MCP_CONTRACT_VERSION, PermissionLevel, ResponseMeta, WpmmccProject,
 };
 
 #[derive(Parser)]
@@ -140,6 +142,30 @@ pub struct PrepareReleaseParams {
     pub strict: bool,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ManageOperationParams {
+    /// Allowed actions: "get", "wait" (clamped <= 45000ms), or "cancel".
+    pub action: String,
+    pub operation_id: String,
+    #[serde(default)]
+    pub wait_ms: Option<u32>,
+}
+
+/// Default bounded wait window (ms) for long-running MCP tools (`A6` / `B2`) so external Agent
+/// clients with ~60s tool timeouts receive a clean `pending: true` + `operation_id` instead of hanging.
+const MCP_BOUNDED_WAIT_MS: u32 = 45_000;
+
+fn is_long_running_mcp_request(req: &CommandRequest) -> bool {
+    matches!(
+        req,
+        CommandRequest::EnvControl {
+            action: EnvAction::Prepare | EnvAction::Up | EnvAction::Exec,
+            ..
+        } | CommandRequest::ReleasePrepare { .. }
+            | CommandRequest::TestSubmit { .. }
+    )
+}
+
 #[derive(Clone)]
 pub enum BusExecutor {
     /// In-process bus retained strictly for unit tests (`WpmmccMcpServer::new`).
@@ -206,6 +232,10 @@ impl WpmmccMcpServer {
     }
 
     async fn dispatch_json(&self, req: CommandRequest) -> String {
+        self.dispatch_json_with_wait_ms(req, MCP_BOUNDED_WAIT_MS).await
+    }
+
+    async fn dispatch_json_with_wait_ms(&self, req: CommandRequest, bounded_wait_ms: u32) -> String {
         let command_id = req.command_id().to_string();
         let env = match &self.executor {
             BusExecutor::InProcess(bus) => {
@@ -216,14 +246,49 @@ impl WpmmccMcpServer {
             BusExecutor::Remote(client_lock) => {
                 let is_pure_read = req.permission_level() == PermissionLevel::L0Read
                     && req.descriptor().idempotency_mode == IdempotencyMode::PureRead;
+                let use_bounded_wait = is_long_running_mcp_request(&req);
                 let (client_snapshot, prev_instance_id) = {
                     let guard = client_lock.read().await;
                     (guard.clone(), guard.daemon_info().instance_id.clone())
                 };
-                match client_snapshot
-                    .dispatch(&self.caller, Some(&self.project_dir), req.clone())
-                    .await
-                {
+                let dispatch_res: Result<CommandEnvelope<serde_json::Value>, CommandError> =
+                    if use_bounded_wait {
+                        let idem_key = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+                        match client_snapshot
+                            .dispatch_with_wait(
+                                &self.caller,
+                                Some(&self.project_dir),
+                                req.clone(),
+                                Some(&idem_key),
+                                bounded_wait_ms,
+                            )
+                            .await
+                        {
+                            Ok(OwnerDispatchOutcome::Completed(resp)) => Ok(resp.envelope),
+                            Ok(OwnerDispatchOutcome::Pending(pending)) => {
+                                Ok(CommandEnvelope::success(
+                                    command_id.clone(),
+                                    self.session_project_id(),
+                                    serde_json::json!({
+                                        "pending": true,
+                                        "operation_id": pending.operation_id,
+                                        "state": pending.state,
+                                        "idempotency_key": pending.idempotency_key,
+                                        "command_id": pending.command_id,
+                                        "hint": "该长耗时操作仍在后台执行。请调用 manage_operation(action=\"wait\", operation_id=\"...\") 继续等待（单次最多 45 秒），或调用 action=\"get\" 查询进度 / action=\"cancel\" 取消，切勿盲目重复重发。"
+                                    }),
+                                    vec![],
+                                    ResponseMeta::default(),
+                                ))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        client_snapshot
+                            .dispatch(&self.caller, Some(&self.project_dir), req.clone())
+                            .await
+                    };
+                match dispatch_res {
                     Ok(env) => env,
                     Err(err) if err.code == ErrorCode::OwnerUnavailable => {
                         let refreshed = {
@@ -532,15 +597,41 @@ impl WpmmccMcpServer {
         })
         .await
     }
+
+    #[tool(description = "11. Inspect, wait (<= 45s), or cancel an in-flight long-running operation returned with pending=true (`get`, `wait`, or `cancel`).")]
+    async fn manage_operation(&self, Parameters(p): Parameters<ManageOperationParams>) -> String {
+        match p.action.trim() {
+            "get" | "wait" | "cancel" => {
+                self.dispatch_json(CommandRequest::ManageOperation {
+                    action: p.action.trim().to_string(),
+                    operation_id: p.operation_id,
+                    wait_ms: p.wait_ms.map(|ms| ms.min(MCP_BOUNDED_WAIT_MS)),
+                })
+                .await
+            }
+            other => self.invalid_action_envelope(
+                "manage_operation",
+                ErrorCode::InvalidParams,
+                format!(
+                    "Unsupported manage_operation action '{other}'. Allowed: get, wait, cancel."
+                ),
+                "请传入合法的 action：get、wait（最多 45000ms）或 cancel。",
+            ),
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for WpmmccMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions(
-                "wpmmcc-dev MCP Server: call get_project_brief first. High-risk L3 actions remain human-only.",
-            )
+            .with_instructions(format!(
+                "wpmmcc-dev MCP Server (contract v{MCP_CONTRACT_VERSION}): call get_project_brief first. \
+                 Inspect preview_telemetry in get_project_brief or env_control(status) for browser console/error/fetch telemetry; \
+                 use your external browser MCP (Playwright / Chrome DevTools) for interactive DOM verification (wpmmcc-dev has no built-in CDP). \
+                 If a long-running tool returns pending=true with operation_id, call manage_operation(action=\"wait\"|\"get\"|\"cancel\", operation_id=...). \
+                 High-risk L3 actions remain human-only."
+            ))
     }
 }
 
@@ -570,7 +661,8 @@ async fn main() -> anyhow::Result<()> {
         println!(
             "{}",
             serde_json::json!({
-                "ok": tools.len() == 10 && !l3_exposed,
+                "ok": tools.len() == 11 && !l3_exposed,
+                "mcp_contract_version": MCP_CONTRACT_VERSION,
                 "profile": profile_cfg.profile_name,
                 "tool_count": tools.len(),
                 "tools": tools,
@@ -616,7 +708,7 @@ mod tests {
     use wpmmcc_protocol::{ALL_COMMAND_DESCRIPTORS, PermissionLevel};
 
     #[test]
-    fn mcp_registers_exactly_ten_tools_and_zero_l3_tools() {
+    fn mcp_registers_exactly_eleven_tools_and_zero_l3_tools() {
         let profile = ProfileConfig::resolve_with_home(&std::env::temp_dir(), Some("mcp-audit"));
         let server = WpmmccMcpServer::new(CommandBus::new(profile), std::env::temp_dir());
 
@@ -638,11 +730,13 @@ mod tests {
             "sync_project_assets",
             "vcs_checkpoint",
             "prepare_release_artifacts",
+            "manage_operation",
         ]
         .into_iter()
         .map(ToString::to_string)
         .collect();
 
+        assert_eq!(registered.len(), 11);
         assert_eq!(registered, expected);
 
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -1113,7 +1207,7 @@ mod tests {
         }
 
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         let mut saw_prepare_release = false;
         for tool in tools {
             let desc = tool.description.as_deref().unwrap_or("").to_lowercase();
@@ -1327,6 +1421,305 @@ mod tests {
         assert_eq!(locked_val["error"]["code"], "OWNER_UNAVAILABLE");
 
         drop(guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn wave2_mcp_manage_operation_get_wait_cancel_and_cross_project_jail() {
+        use wpmmcc_core_bus::owner::OwnerServer;
+
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-mcp-op-jail-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        fs::create_dir_all(&root).unwrap();
+
+        let profile = ProfileConfig::resolve_with_home(&root, Some("mcp-op-jail"));
+        profile.ensure_dirs().unwrap();
+        let mut owner = OwnerServer::start(profile.clone(), Some("ui-op".into())).unwrap();
+        let client = OwnerClient::connect_existing(&profile, Some("ui-op"))
+            .await
+            .unwrap();
+
+        for (dir, name) in [(&proj_a, "OpProjA"), (&proj_b, "OpProjB")] {
+            let init = client
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::ProjectInit {
+                        dir: dir.to_string_lossy().to_string(),
+                        name: name.into(),
+                        profile: wpmmcc_protocol::ProjectProfile::Script,
+                        overwrite: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(init.ok, "init failed: {:?}", init.error);
+        }
+
+        // Create one operation on proj_a and one on proj_b via OwnerServer
+        let idem_a = format!("op_a_{}", uuid::Uuid::new_v4().simple());
+        let idem_b = format!("op_b_{}", uuid::Uuid::new_v4().simple());
+        assert!(
+            client
+                .dispatch_with_idempotency(
+                    &CallerContext::HumanUi,
+                    Some(&proj_a),
+                    CommandRequest::BoardUpsert {
+                        card_id: Some("TASK-A".into()),
+                        title: "Card A".into(),
+                        column: BoardColumn::Todo,
+                        note: None,
+                        expected_revision: None,
+                        claimed_by: None,
+                    },
+                    Some(&idem_a),
+                )
+                .await
+                .unwrap()
+                .envelope
+                .ok
+        );
+        assert!(
+            client
+                .dispatch_with_idempotency(
+                    &CallerContext::HumanUi,
+                    Some(&proj_b),
+                    CommandRequest::BoardUpsert {
+                        card_id: Some("TASK-B".into()),
+                        title: "Card B".into(),
+                        column: BoardColumn::Todo,
+                        note: None,
+                        expected_revision: None,
+                        claimed_by: None,
+                    },
+                    Some(&idem_b),
+                )
+                .await
+                .unwrap()
+                .envelope
+                .ok
+        );
+
+        let op_a = client
+            .get_operation_by_idempotency_key(&idem_a)
+            .await
+            .unwrap()
+            .expect("op_a must exist");
+        let op_b = client
+            .get_operation_by_idempotency_key(&idem_b)
+            .await
+            .unwrap()
+            .expect("op_b must exist");
+
+        let mcp_client = OwnerClient::connect_existing(&profile, None).await.unwrap();
+        let srv_a = WpmmccMcpServer::with_executor(
+            BusExecutor::Remote(Arc::new(tokio::sync::RwLock::new(mcp_client))),
+            proj_a.clone(),
+        );
+
+        // Same-project get & wait succeed
+        let get_a_raw = srv_a
+            .manage_operation(Parameters(ManageOperationParams {
+                action: "get".into(),
+                operation_id: op_a.operation_id.clone(),
+                wait_ms: None,
+            }))
+            .await;
+        let get_a: serde_json::Value = serde_json::from_str(&get_a_raw).unwrap();
+        assert_eq!(get_a["ok"], true, "get_a failed: {get_a}");
+        assert_eq!(get_a["data"]["operation"]["operation_id"], op_a.operation_id);
+
+        let wait_a_raw = srv_a
+            .manage_operation(Parameters(ManageOperationParams {
+                action: "wait".into(),
+                operation_id: op_a.operation_id.clone(),
+                wait_ms: Some(1_000),
+            }))
+            .await;
+        let wait_a: serde_json::Value = serde_json::from_str(&wait_a_raw).unwrap();
+        assert_eq!(wait_a["ok"], true, "wait_a failed: {wait_a}");
+        assert_eq!(wait_a["data"]["completed"], true);
+
+        // Cross-project operation MUST be rejected by MCP cwd jail!
+        let cross_raw = srv_a
+            .manage_operation(Parameters(ManageOperationParams {
+                action: "get".into(),
+                operation_id: op_b.operation_id.clone(),
+                wait_ms: None,
+            }))
+            .await;
+        let cross: serde_json::Value = serde_json::from_str(&cross_raw).unwrap();
+        assert_eq!(cross["ok"], false);
+        assert_eq!(cross["error"]["code"], "AUTH_SCOPE_VIOLATION");
+
+        // Invalid action returns canonical CommandEnvelope
+        let bad_raw = srv_a
+            .manage_operation(Parameters(ManageOperationParams {
+                action: "destroy".into(),
+                operation_id: op_a.operation_id,
+                wait_ms: None,
+            }))
+            .await;
+        let bad: serde_json::Value = serde_json::from_str(&bad_raw).unwrap();
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["error"]["code"], "INVALID_PARAMS");
+
+        owner.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn wave2_mcp_b3_untrusted_project_blocks_env_control_and_allows_after_trust() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-mcp-b3-trust-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = root.join("home");
+        let proj = root.join("proj");
+        fs::create_dir_all(&home).unwrap();
+        let profile = ProfileConfig::resolve_with_home(&home, Some("mcp-b3"));
+        let bus = CommandBus::new(profile);
+
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Untrusted MCP".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.unwrap();
+
+        // Mark project untrusted (simulating external opened_existing / template_import / p2p_sync)
+        let untrust = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectSetExecTrusted {
+                    project_id: pid.clone(),
+                    trusted: false,
+                },
+            )
+            .await;
+        assert!(untrust.ok);
+
+        let srv = WpmmccMcpServer::new(bus.clone(), proj.clone());
+        let blocked_raw = srv
+            .env_control(Parameters(EnvControlParams {
+                target_service: None,
+                action: EnvAction::Up,
+                command: None,
+            }))
+            .await;
+        let blocked: serde_json::Value = serde_json::from_str(&blocked_raw).unwrap();
+        assert_eq!(blocked["ok"], false);
+        assert_eq!(blocked["error"]["code"], "UNTRUSTED_PROJECT");
+
+        // After human marks trusted, env_control(status) works and Up is no longer blocked by trust gate
+        let trust = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectSetExecTrusted {
+                    project_id: pid,
+                    trusted: true,
+                },
+            )
+            .await;
+        assert!(trust.ok);
+
+        let status_raw = srv
+            .env_control(Parameters(EnvControlParams {
+                target_service: None,
+                action: EnvAction::Status,
+                command: None,
+            }))
+            .await;
+        let status: serde_json::Value = serde_json::from_str(&status_raw).unwrap();
+        assert_eq!(status["ok"], true, "status after trust failed: {status}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn wave2_mcp_a6_bounded_wait_returns_pending_and_completes_via_manage_operation() {
+        use wpmmcc_core_bus::owner::OwnerServer;
+
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-mcp-a6-wait-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proj = root.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        let profile = ProfileConfig::resolve_with_home(&root, Some("mcp-a6"));
+        profile.ensure_dirs().unwrap();
+        let mut owner = OwnerServer::start(profile.clone(), Some("ui-a6".into())).unwrap();
+        let ui_client = OwnerClient::connect_existing(&profile, Some("ui-a6"))
+            .await
+            .unwrap();
+
+        let init = ui_client
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "SlowExec".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(init.ok);
+
+        let mcp_client = OwnerClient::connect_existing(&profile, None).await.unwrap();
+        let srv = WpmmccMcpServer::with_executor(
+            BusExecutor::Remote(Arc::new(tokio::sync::RwLock::new(mcp_client))),
+            proj.clone(),
+        );
+
+        // Execute a ~700ms allowlisted python3 command with a tiny 120ms bounded wait window
+        let slow_raw = srv
+            .dispatch_json_with_wait_ms(
+                CommandRequest::EnvControl {
+                    target_service: None,
+                    action: EnvAction::Exec,
+                    command: Some("python3 -c 'import time; time.sleep(0.7); print(\"ok\")'".into()),
+                },
+                120,
+            )
+            .await;
+        let slow: serde_json::Value = serde_json::from_str(&slow_raw).unwrap();
+        assert_eq!(slow["ok"], true, "bounded wait must return ok envelope: {slow}");
+        if slow["data"]["pending"] == true {
+            let op_id = slow["data"]["operation_id"]
+                .as_str()
+                .expect("pending response must include operation_id")
+                .to_string();
+            let wait_raw = srv
+                .manage_operation(Parameters(ManageOperationParams {
+                    action: "wait".into(),
+                    operation_id: op_id,
+                    wait_ms: Some(10_000),
+                }))
+                .await;
+            let wait_val: serde_json::Value = serde_json::from_str(&wait_raw).unwrap();
+            assert_eq!(wait_val["ok"], true, "manage_operation wait failed: {wait_val}");
+            assert_eq!(wait_val["data"]["completed"], true);
+            assert_eq!(wait_val["data"]["operation"]["state"], "succeeded");
+        }
+
+        owner.shutdown().await;
         let _ = fs::remove_dir_all(&root);
     }
 }

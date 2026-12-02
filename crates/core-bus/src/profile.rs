@@ -1,9 +1,11 @@
 //! Profile path & instance isolation (`--profile <name>`) enabling safe dogfooding and E2E runs.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
+use wpmmcc_pm_engine::fs_atomic::{AtomicWriteOptions, SymlinkPolicy, atomic_write_json_with_options};
 use wpmmcc_protocol::{ProfileRuntimeInfo, StorageMigrationReport};
 
 const STORAGE_OVERRIDE_FILE: &str = "storage-override.json";
@@ -62,6 +64,7 @@ pub struct ProfileConfig {
     pub control_db_file: PathBuf,
     pub owner_lock_file: PathBuf,
     pub projects_dir: PathBuf,
+    live_runtimes_dir: Arc<RwLock<PathBuf>>,
 }
 
 impl ProfileConfig {
@@ -101,6 +104,8 @@ impl ProfileConfig {
         let owner_lock_file = data_dir.join("owner.lock");
         let projects_dir = home.join(projects_folder);
 
+        let live_runtimes_dir = Arc::new(RwLock::new(runtimes_dir.clone()));
+
         Self {
             profile_name,
             instance_id,
@@ -114,7 +119,25 @@ impl ProfileConfig {
             control_db_file,
             owner_lock_file,
             projects_dir,
+            live_runtimes_dir,
         }
+    }
+
+    /// Return the live effective runtimes directory, reflecting in-process storage migrations (`K26`).
+    pub fn effective_runtimes_dir(&self) -> PathBuf {
+        self.live_runtimes_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Update the live effective runtimes directory shared across all cloned handles of this profile (`K26`).
+    pub fn set_effective_runtimes_dir(&self, new_dir: PathBuf) {
+        let mut guard = self
+            .live_runtimes_dir
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = new_dir;
     }
 
     /// Cross-OS path to the managed `wpmmcc-dev-mcp` executable inside `bin_dir`.
@@ -428,10 +451,11 @@ impl ProfileConfig {
 
     /// Ensure runtime directories exist on disk when needed.
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
+        let runtimes_dir = self.effective_runtimes_dir();
         for dir in [
             &self.data_dir,
             &self.bin_dir,
-            &self.runtimes_dir,
+            &runtimes_dir,
             &self.logs_dir,
             &self.backups_dir,
         ] {
@@ -442,6 +466,16 @@ impl ProfileConfig {
 
     /// Persist a migrated runtimes storage directory outside the default home path (e.g. off Windows C:).
     pub fn migrate_storage_dir(&self, target_root: &Path) -> Result<StorageMigrationReport, String> {
+        self.migrate_storage_dir_with_running_services(target_root, false)
+    }
+
+    /// Persist a migrated runtimes storage directory, preserving in-tree relative symlinks,
+    /// atomically updating `storage-override.json` and the live in-process `effective_runtimes_dir()` (`K26`).
+    pub fn migrate_storage_dir_with_running_services(
+        &self,
+        target_root: &Path,
+        has_running_services: bool,
+    ) -> Result<StorageMigrationReport, String> {
         if !target_root.is_absolute() {
             return Err("目标迁移路径必须是绝对路径".to_string());
         }
@@ -451,8 +485,9 @@ impl ProfileConfig {
         let new_runtimes = canon_target.join("runtimes");
         let new_models = canon_target.join("models");
 
-        if self.runtimes_dir.exists() {
-            let canon_prev = fs::canonicalize(&self.runtimes_dir)
+        let current_runtimes = self.effective_runtimes_dir();
+        let canon_prev_opt = if current_runtimes.exists() {
+            let canon_prev = fs::canonicalize(&current_runtimes)
                 .map_err(|e| format!("解析原存储目录失败: {e}"))?;
             if canon_prev == canon_target
                 || canon_prev == new_runtimes
@@ -461,34 +496,58 @@ impl ProfileConfig {
             {
                 return Err("目标迁移路径不能与当前 runtimes 目录重叠或嵌套".to_string());
             }
-        }
+            Some(canon_prev)
+        } else {
+            None
+        };
 
-        let prev_str = self.runtimes_dir.to_string_lossy().to_string();
+        let prev_str = current_runtimes.to_string_lossy().to_string();
         let mut migrated_files = 0u32;
         let mut migrated_bytes = 0u64;
+        let mut skipped_symlinks = 0u32;
 
         fs::create_dir_all(&new_runtimes).map_err(|e| format!("创建目标 runtimes 失败: {e}"))?;
         fs::create_dir_all(&new_models).map_err(|e| format!("创建目标 models 失败: {e}"))?;
 
-        if self.runtimes_dir.is_dir() {
+        if let Some(ref canon_prev) = canon_prev_opt
+            && current_runtimes.is_dir()
+        {
             copy_dir_recursive(
-                &self.runtimes_dir,
+                canon_prev,
+                canon_prev,
                 &new_runtimes,
                 &mut migrated_files,
                 &mut migrated_bytes,
+                &mut skipped_symlinks,
             )?;
         }
 
         fs::create_dir_all(&self.data_dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
         let override_path = self.data_dir.join(STORAGE_OVERRIDE_FILE);
-        let tmp_path = self.data_dir.join(format!("{STORAGE_OVERRIDE_FILE}.tmp"));
         let payload = StorageOverride {
             runtimes_dir: new_runtimes.to_string_lossy().to_string(),
             models_cache_dir: new_models.to_string_lossy().to_string(),
         };
-        let json = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-        fs::write(&tmp_path, json).map_err(|e| format!("写入存储重定向配置失败: {e}"))?;
-        fs::rename(&tmp_path, &override_path).map_err(|e| format!("提交存储重定向配置失败: {e}"))?;
+        let atomic_opts = AtomicWriteOptions {
+            mode: Some(0o600),
+            inherit_existing_mode: false,
+            symlink_policy: SymlinkPolicy::RejectSymlink,
+            sync_all: true,
+        };
+        atomic_write_json_with_options(&override_path, &payload, &atomic_opts)
+            .map_err(|e| format!("原子写入存储重定向配置失败: {e}"))?;
+
+        self.set_effective_runtimes_dir(new_runtimes);
+
+        let cleanup_hint = if skipped_symlinks > 0 {
+            Some(format!(
+                "旧运行时目录保留在 `{prev_str}`（已安全复制未删除，跳过 {skipped_symlinks} 个指向目录树外的符号链接）；确认新目录运行正常后可手动清理旧目录以释放磁盘空间。"
+            ))
+        } else {
+            Some(format!(
+                "旧运行时目录保留在 `{prev_str}`（已安全复制未删除）；确认新目录运行正常后可手动清理旧目录以释放磁盘空间。"
+            ))
+        };
 
         Ok(StorageMigrationReport {
             previous_dir: prev_str,
@@ -496,17 +555,21 @@ impl ProfileConfig {
             migrated_files,
             migrated_kb: migrated_bytes.div_ceil(1024).min(u32::MAX as u64) as u32,
             config_path: override_path.to_string_lossy().to_string(),
+            cleanup_hint,
+            restart_recommended: has_running_services,
+            skipped_symlinks,
         })
     }
 
     /// Convert to serializable runtime descriptor exposed to the UI and CLI.
     pub fn to_runtime_info(&self) -> ProfileRuntimeInfo {
+        let runtimes_dir = self.effective_runtimes_dir();
         ProfileRuntimeInfo {
             profile_name: self.profile_name.clone(),
             instance_id: self.instance_id.clone(),
             data_dir: self.data_dir.to_string_lossy().to_string(),
             bin_dir: self.bin_dir.to_string_lossy().to_string(),
-            runtimes_dir: self.runtimes_dir.to_string_lossy().to_string(),
+            runtimes_dir: runtimes_dir.to_string_lossy().to_string(),
             logs_dir: self.logs_dir.to_string_lossy().to_string(),
             daemon_file: self.daemon_file.to_string_lossy().to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -526,11 +589,54 @@ fn read_storage_override(data_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+fn is_in_tree_relative_symlink(
+    src_root_canon: &Path,
+    link_path: &Path,
+    link_target: &Path,
+) -> bool {
+    if link_target.is_absolute() {
+        return false;
+    }
+    let Some(link_parent) = link_path.parent() else {
+        return false;
+    };
+    let Ok(parent_rel) = link_parent.strip_prefix(src_root_canon) else {
+        return false;
+    };
+    let mut depth: Vec<std::ffi::OsString> = Vec::new();
+    for comp in parent_rel.components() {
+        if let Component::Normal(seg) = comp {
+            depth.push(seg.to_os_string());
+        }
+    }
+    for comp in link_target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => depth.push(seg.to_os_string()),
+            Component::ParentDir => {
+                if depth.pop().is_none() {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    let joined = link_parent.join(link_target);
+    if let Ok(canon_resolved) = fs::canonicalize(&joined)
+        && !canon_resolved.starts_with(src_root_canon)
+    {
+        return false;
+    }
+    true
+}
+
 fn copy_dir_recursive(
+    src_root_canon: &Path,
     src: &Path,
     dst: &Path,
     files: &mut u32,
     bytes: &mut u64,
+    skipped_symlinks: &mut u32,
 ) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("创建目录 {} 失败: {e}", dst.display()))?;
     for entry in fs::read_dir(src).map_err(|e| format!("读取目录 {} 失败: {e}", src.display()))? {
@@ -539,10 +645,44 @@ fn copy_dir_recursive(
         let target = dst.join(entry.file_name());
         let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
         if meta.file_type().is_symlink() {
+            let link_target = fs::read_link(&path)
+                .map_err(|e| format!("读取符号链接 {} 失败: {e}", path.display()))?;
+            if is_in_tree_relative_symlink(src_root_canon, &path, &link_target) {
+                if target.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(&target);
+                }
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&link_target, &target).map_err(|e| {
+                        format!(
+                            "保留内部符号链接 {} -> {} 失败: {e}",
+                            target.display(),
+                            link_target.display()
+                        )
+                    })?;
+                    *files = files.saturating_add(1);
+                }
+                #[cfg(windows)]
+                {
+                    let is_dir_link = fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
+                    let res = if is_dir_link {
+                        std::os::windows::fs::symlink_dir(&link_target, &target)
+                    } else {
+                        std::os::windows::fs::symlink_file(&link_target, &target)
+                    };
+                    if res.is_ok() {
+                        *files = files.saturating_add(1);
+                    } else {
+                        *skipped_symlinks = skipped_symlinks.saturating_add(1);
+                    }
+                }
+            } else {
+                *skipped_symlinks = skipped_symlinks.saturating_add(1);
+            }
             continue;
         }
         if meta.is_dir() {
-            copy_dir_recursive(&path, &target, files, bytes)?;
+            copy_dir_recursive(src_root_canon, &path, &target, files, bytes, skipped_symlinks)?;
         } else if meta.is_file() {
             fs::copy(&path, &target).map_err(|e| format!("复制 {} 失败: {e}", path.display()))?;
             *files = files.saturating_add(1);
@@ -624,6 +764,59 @@ mod tests {
             reloaded.runtimes_dir,
             PathBuf::from(&report.new_runtimes_dir)
         );
+        // K26: live effective_runtimes_dir updates immediately on existing ProfileConfig clones!
+        assert_eq!(
+            cfg.effective_runtimes_dir(),
+            PathBuf::from(&report.new_runtimes_dir)
+        );
+        assert_eq!(
+            cfg.to_runtime_info().runtimes_dir,
+            report.new_runtimes_dir
+        );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn k26_migrate_storage_preserves_in_tree_relative_symlinks_and_counts_out_of_tree_skipped() {
+        let home = std::env::temp_dir().join(format!(
+            "wpmmcc-prof-k26-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let prof_home = home.join("home");
+        let target = home.join("ext");
+        let outside_file = home.join("outside.txt");
+        fs::create_dir_all(&prof_home).unwrap();
+        fs::write(&outside_file, b"outside").unwrap();
+
+        let cfg = ProfileConfig::resolve_with_home(&prof_home, Some("k26sym"));
+        let cloned = cfg.clone();
+        cfg.ensure_dirs().unwrap();
+
+        let bin_dir = cfg.effective_runtimes_dir().join("node/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("node-real"), b"node-bin").unwrap();
+        std::os::unix::fs::symlink("node-real", bin_dir.join("node")).unwrap();
+        std::os::unix::fs::symlink(&outside_file, bin_dir.join("escape-abs")).unwrap();
+        std::os::unix::fs::symlink("../../../../../outside.txt", bin_dir.join("escape-rel")).unwrap();
+
+        let report = cfg
+            .migrate_storage_dir_with_running_services(&target, true)
+            .unwrap();
+        assert_eq!(report.skipped_symlinks, 2);
+        assert!(report.restart_recommended);
+        assert!(report.cleanup_hint.as_deref().unwrap_or("").contains("跳过 2"));
+
+        let new_rt = PathBuf::from(&report.new_runtimes_dir);
+        assert_eq!(cloned.effective_runtimes_dir(), new_rt);
+        assert_eq!(cloned.to_runtime_info().runtimes_dir, report.new_runtimes_dir);
+
+        let migrated_link = new_rt.join("node/bin/node");
+        assert!(fs::symlink_metadata(&migrated_link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&migrated_link).unwrap(), PathBuf::from("node-real"));
+        assert!(!new_rt.join("node/bin/escape-abs").exists());
+        assert!(!new_rt.join("node/bin/escape-rel").exists());
 
         let _ = fs::remove_dir_all(&home);
     }

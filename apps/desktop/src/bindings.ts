@@ -6,22 +6,31 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 /** Commands */
 export const commands = {
 	getProfileInfo: (options?: InvokeOptions) => __TAURI_INVOKE<ProfileRuntimeInfo_Serialize>("get_profile_info", undefined, options),
-	getOwnerHandshake: (options?: InvokeOptions) => __TAURI_INVOKE<ProtocolHandshake>("get_owner_handshake", undefined, options),
+	getOwnerStatus: (options?: InvokeOptions) => __TAURI_INVOKE<OwnerStatusDto_Serialize>("get_owner_status", undefined, options),
+	restartOwner: (safeMode: boolean, options?: InvokeOptions) => __TAURI_INVOKE<OwnerStatusDto_Serialize>("restart_owner", { safeMode }, options),
+	exportFallbackDiagnostics: (options?: InvokeOptions) => __TAURI_INVOKE<string>("export_fallback_diagnostics", undefined, options),
+	getOwnerHandshake: (options?: InvokeOptions) => __TAURI_INVOKE<ProtocolHandshake_Serialize>("get_owner_handshake", undefined, options),
 	listOperations: (projectDir: string | null, activeOnly: boolean, options?: InvokeOptions) => __TAURI_INVOKE<OperationRecord_Serialize[]>("list_operations", { projectDir, activeOnly }, options),
 	cancelOperation: (operationId: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationRecord_Serialize>("cancel_operation", { operationId }, options),
 	runHardwareDoctor: (options?: InvokeOptions) => __TAURI_INVOKE<HardwareDoctorResponse_Serialize>("run_hardware_doctor", undefined, options),
-	dispatchCommand: (projectDir: string | null, request: CommandRequest_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<DynamicCommandResponse_Serialize>("dispatch_command", { projectDir, request }, options),
+	dispatchCommand: (projectDir: string | null, request: CommandRequest_Deserialize, idempotencyKey: string | null, options?: InvokeOptions) => __TAURI_INVOKE<DynamicCommandResponse_Serialize>("dispatch_command", { projectDir, request, idempotencyKey }, options),
 	listRunTargets: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<RunTargetDef_Serialize[]>("list_run_targets", { projectDir }, options),
 	listWorkspaceServices: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceServiceBrief_Serialize[]>("list_workspace_services", { projectDir }, options),
 	pickDirectory: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_directory", undefined, options),
-	parseDeeplinkAuth: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<DeeplinkAuthPayload | null>("parse_deeplink_auth", { url }, options),
+	parseDeeplinkAuth: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<DeeplinkAuthPayload_Serialize | null>("parse_deeplink_auth", { url }, options),
+	startDesktopCloudAuth: (apiBaseUrl: string, allowCustomApiUrl: boolean, webPortalUrl: string | null, options?: InvokeOptions) => __TAURI_INVOKE<DesktopCloudAuthStartDto>("start_desktop_cloud_auth", { apiBaseUrl, allowCustomApiUrl, webPortalUrl }, options),
 	startPreviewProxy: (upstreamUrl: string, options?: InvokeOptions) => __TAURI_INVOKE<PreviewProxyInfo_Serialize>("start_preview_proxy", { upstreamUrl }, options),
 	stopPreviewProxy: (options?: InvokeOptions) => __TAURI_INVOKE<PreviewProxyInfo_Serialize>("stop_preview_proxy", undefined, options),
 	getPreviewTelemetry: (options?: InvokeOptions) => __TAURI_INVOKE<PreviewTelemetryEvent_Serialize[]>("get_preview_telemetry", undefined, options),
 	startServicePreviewProxy: (serviceId: string, upstreamUrl: string, projectDir: string | null, options?: InvokeOptions) => __TAURI_INVOKE<PreviewProxyInfo_Serialize>("start_service_preview_proxy", { serviceId, upstreamUrl, projectDir }, options),
 	stopServicePreviewProxy: (serviceId: string, projectDir: string | null, options?: InvokeOptions) => __TAURI_INVOKE<PreviewProxyInfo_Serialize>("stop_service_preview_proxy", { serviceId, projectDir }, options),
 	getServicePreviewTelemetry: (serviceId: string, projectDir: string | null, options?: InvokeOptions) => __TAURI_INVOKE<PreviewTelemetryEvent_Serialize[]>("get_service_preview_telemetry", { serviceId, projectDir }, options),
+	/**  B6: Renew scoped preview-proxy lease while an active preview iframe is open. */
+	touchPreviewProxyLease: (serviceId: string, projectDir: string | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("touch_preview_proxy_lease", { serviceId, projectDir }, options),
+	/**  K22: Delegate file watching to the single in-owner `ProjectWatcher` (never duplicate in Desktop shell). */
 	watchProject: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("watch_project", { projectDir }, options),
+	/**  K22: Unregister a watched project directory from the single in-owner `ProjectWatcher`. */
+	unwatchProject: (projectDir: string | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("unwatch_project", { projectDir }, options),
 	checkDesktopUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckDto_Serialize>("check_desktop_update", undefined, options),
 	installDesktopUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateInstallDto_Serialize>("install_desktop_update", undefined, options),
 	finishUiE2e: (report: JsonPayload, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("finish_ui_e2e", { report }, options),
@@ -119,6 +128,18 @@ export type ChecklistItem = {
 	action: string,
 	expected: string,
 	passed: boolean,
+};
+
+/**
+ *  K30 / B5: Event emitted to React when the loopback HTTP PKCE callback completes.
+ *  Never triggers silent login; React MUST display ConfirmL3Modal first.
+ */
+export type CloudAuthCallbackPayload = {
+	code: string,
+	code_verifier: string,
+	api_url: string,
+	source: string,
+	allow_custom_api_url: boolean,
 };
 
 /**  Serializable / `tauri-specta` TypeScript DTO view of `CommandDescriptor`. */
@@ -297,6 +318,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "cloud_logout" } | { command: "p2p_identity" } | { command: "p2p_sync_pack"; params: {
 	output_path: string,
 	base_manifest_path?: string | null,
+	use_baseline?: boolean | null,
 } } | { command: "p2p_sync_apply"; params: {
 	bundle_path: string,
 } } | { command: "p2p_sync_diff"; params: {
@@ -388,7 +410,33 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "agent_run_list"; params: {
 	limit?: number | null,
 	status?: AgentRunStatus | null,
-} };
+} } | { command: "manage_operation"; params: {
+	action: string,
+	operation_id: string,
+	wait_ms?: number | null,
+} } | { command: "cloud_auth_exchange_code"; params: {
+	api_base_url: string,
+	code: string,
+	code_verifier?: string | null,
+	device_name?: string | null,
+	allow_custom_api_url?: boolean,
+} } | { command: "cloud_invitation_list" } | { command: "cloud_invitation_respond"; params: {
+	invitation_id: string,
+	accept: boolean,
+} } | { command: "cloud_shared_project_invite"; params: {
+	shared_project_id: string,
+	email: string,
+	role?: string | null,
+} } | { command: "project_set_exec_trusted"; params: {
+	project_id: string,
+	trusted: boolean,
+} } | { command: "checkpoint_restore_preview"; params: {
+	checkpoint_id: string,
+} } | { command: "running_services_list" } | { command: "running_services_stop_all" } | { command: "adapter_preview"; params: {
+	agent_id: string,
+	scope: string,
+	uninstall?: boolean,
+} } | { command: "release_export_manifest" } | { command: "schemas_export" };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
 export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mirror_race"; params: {
@@ -528,6 +576,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "cloud_logout" } | { command: "p2p_identity" } | { command: "p2p_sync_pack"; params: {
 	output_path: string,
 	base_manifest_path: string | null,
+	use_baseline: boolean | null,
 } } | { command: "p2p_sync_apply"; params: {
 	bundle_path: string,
 } } | { command: "p2p_sync_diff"; params: {
@@ -619,7 +668,33 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "agent_run_list"; params: {
 	limit: number | null,
 	status: AgentRunStatus | null,
-} };
+} } | { command: "manage_operation"; params: {
+	action: string,
+	operation_id: string,
+	wait_ms: number | null,
+} } | { command: "cloud_auth_exchange_code"; params: {
+	api_base_url: string,
+	code: string,
+	code_verifier: string | null,
+	device_name: string | null,
+	allow_custom_api_url: boolean,
+} } | { command: "cloud_invitation_list" } | { command: "cloud_invitation_respond"; params: {
+	invitation_id: string,
+	accept: boolean,
+} } | { command: "cloud_shared_project_invite"; params: {
+	shared_project_id: string,
+	email: string,
+	role: string | null,
+} } | { command: "project_set_exec_trusted"; params: {
+	project_id: string,
+	trusted: boolean,
+} } | { command: "checkpoint_restore_preview"; params: {
+	checkpoint_id: string,
+} } | { command: "running_services_list" } | { command: "running_services_stop_all" } | { command: "adapter_preview"; params: {
+	agent_id: string,
+	scope: string,
+	uninstall: boolean,
+} } | { command: "release_export_manifest" } | { command: "schemas_export" };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */
 export type CommandSurface = "ui" | "cli" | "mcp";
@@ -641,10 +716,30 @@ export type DecisionOption_Serialize = {
 	tradeoff: string | null,
 };
 
-export type DeeplinkAuthPayload = {
+export type DeeplinkAuthPayload = DeeplinkAuthPayload_Serialize | DeeplinkAuthPayload_Deserialize;
+
+export type DeeplinkAuthPayload_Deserialize = {
 	api_url: string,
 	email: string,
 	token: string,
+	code?: string | null,
+};
+
+export type DeeplinkAuthPayload_Serialize = {
+	api_url: string,
+	email: string,
+	token: string,
+	code: string | null,
+};
+
+/**  K30 / B5: Returned by `start_desktop_cloud_auth` so UI opens web-portal with PKCE params. */
+export type DesktopCloudAuthStartDto = {
+	callback_url: string,
+	code_challenge: string,
+	state: string,
+	api_base_url: string,
+	authorize_url: string,
+	expires_in_secs: number,
 };
 
 /**  Per-disk capacity summary collected by `hw-advisor`. */
@@ -687,7 +782,7 @@ export type DynamicCommandResponse_Serialize = {
 export type EnvAction = "status" | "prepare" | "up" | "down" | "exec" | "logs";
 
 /**  Standardized machine-readable error codes for frontend i18n and Agent self-healing. */
-export type ErrorCode = "AUTH_SCOPE_VIOLATION" | "AUTH_HUMAN_APPROVAL_REQUIRED" | "GUARDRAIL_PATH_OUT_OF_SANDBOX" | "GUARDRAIL_READ_ONLY_ASSET" | "GUARDRAIL_SECRET_DETECTED" | "PROJECT_NOT_FOUND" | "INVALID_PARAMS" | "ENV_UNAVAILABLE" | "INTERNAL_ERROR" | "VERSION_CONFLICT" | "LEASE_CONFLICT" | "RESOURCE_BUSY" | "OWNER_UNAVAILABLE" | "UNSUPPORTED_PROTOCOL_VERSION" | "CORRUPT_TRUST_STORE" | "VALIDATION_FAILED";
+export type ErrorCode = "AUTH_SCOPE_VIOLATION" | "AUTH_HUMAN_APPROVAL_REQUIRED" | "GUARDRAIL_PATH_OUT_OF_SANDBOX" | "GUARDRAIL_READ_ONLY_ASSET" | "GUARDRAIL_SECRET_DETECTED" | "PROJECT_NOT_FOUND" | "INVALID_PARAMS" | "ENV_UNAVAILABLE" | "INTERNAL_ERROR" | "VERSION_CONFLICT" | "LEASE_CONFLICT" | "RESOURCE_BUSY" | "OWNER_UNAVAILABLE" | "UNSUPPORTED_PROTOCOL_VERSION" | "CORRUPT_TRUST_STORE" | "VALIDATION_FAILED" | "UNTRUSTED_PROJECT" | "RECOVERY_REQUIRED" | "KEYRING_UNAVAILABLE";
 
 /**  Cursor-based event polling response returned by `GET /v1/events` and `/api/ui/events`. */
 export type EventsPollResponse = EventsPollResponse_Serialize | EventsPollResponse_Deserialize;
@@ -886,6 +981,8 @@ export type OperationRecord_Deserialize = {
 	error?: CommandError | null,
 	created_at_ms: number | null,
 	updated_at_ms: number | null,
+	project_scope?: string | null,
+	request_fingerprint?: string | null,
 };
 
 /**  Persistent operation tracking record stored in `control.sqlite` (`A-01`). */
@@ -904,10 +1001,36 @@ export type OperationRecord_Serialize = {
 	error: CommandError | null,
 	created_at_ms: number | null,
 	updated_at_ms: number | null,
+	project_scope: string | null,
+	request_fingerprint: string | null,
 };
 
 /**  Lifecycle state of a tracked runtime operation or child execution. */
 export type OperationState = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "unknown";
+
+export type OwnerStatusDto = OwnerStatusDto_Serialize | OwnerStatusDto_Deserialize;
+
+export type OwnerStatusDto_Deserialize = {
+	state: OwnerSupervisorPhase,
+	safe_mode: boolean,
+	recent_restarts: number,
+	max_restarts_per_window: number,
+	last_error?: string | null,
+	instance_id?: string | null,
+	epoch?: string | null,
+};
+
+export type OwnerStatusDto_Serialize = {
+	state: OwnerSupervisorPhase,
+	safe_mode: boolean,
+	recent_restarts: number,
+	max_restarts_per_window: number,
+	last_error: string | null,
+	instance_id: string | null,
+	epoch: string | null,
+};
+
+export type OwnerSupervisorPhase = "starting" | "recovering" | "ready" | "error" | "stopped";
 
 /**  L0-L3 access control tier enforced uniformly by `CommandBus`. */
 export type PermissionLevel = 
@@ -993,7 +1116,10 @@ export type ProfileRuntimeInfo_Serialize = {
 export type ProjectProfile = "web" | "script" | "ai-llm" | "app" | "hardware" | "monorepo";
 
 /**  Handshake payload advertised by the runtime execution owner on `/health` and `/v1/handshake`. */
-export type ProtocolHandshake = {
+export type ProtocolHandshake = ProtocolHandshake_Serialize | ProtocolHandshake_Deserialize;
+
+/**  Handshake payload advertised by the runtime execution owner on `/health` and `/v1/handshake`. */
+export type ProtocolHandshake_Deserialize = {
 	protocol_version: string,
 	min_supported_version: string,
 	capabilities: string[],
@@ -1002,6 +1128,20 @@ export type ProtocolHandshake = {
 	pid: number,
 	profile: string,
 	active_operations: number,
+	safe_mode?: boolean,
+};
+
+/**  Handshake payload advertised by the runtime execution owner on `/health` and `/v1/handshake`. */
+export type ProtocolHandshake_Serialize = {
+	protocol_version: string,
+	min_supported_version: string,
+	capabilities: string[],
+	owner_instance_id: string,
+	epoch: string,
+	pid: number,
+	profile: string,
+	active_operations: number,
+	safe_mode: boolean,
 };
 
 /**  Active proxy environment variables detected on the host. */

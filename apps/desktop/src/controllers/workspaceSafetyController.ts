@@ -80,6 +80,7 @@ export interface WorkspaceSafetyState {
   secretValueInput: string;
   secretFeedback: string | null;
   secretLoadError: string | null;
+  secretKeyringUnavailable: boolean;
   packOutput: string;
   packId: string;
   packName: string;
@@ -193,6 +194,7 @@ export function createWorkspaceSafetyController(
     secretValueInput: "",
     secretFeedback: null,
     secretLoadError: null,
+    secretKeyringUnavailable: false,
     packOutput: joinOsPath(defaultBaseDir(initialProfile), "my-starter.tplpkg"),
     packId: "my-starter",
     packName: tr("safetyCtrlDefaultPackName"),
@@ -275,6 +277,7 @@ export function createWorkspaceSafetyController(
           secretKeys: [],
           cpLoadError: null,
           secretLoadError: null,
+          secretKeyringUnavailable: false,
         });
       }
       return;
@@ -309,10 +312,14 @@ export function createWorkspaceSafetyController(
 
       let nextSecretKeys: SecretKeyStatusDto[] = [];
       let nextSecretLoadError: string | null = null;
+      let nextKeyringUnavailable = false;
       if (secRes.ok && secRes.data && typeof secRes.data === "object" && "keys" in secRes.data) {
         nextSecretKeys = (secRes.data as { keys: SecretKeyStatusDto[] }).keys;
       } else {
         nextSecretLoadError = secRes.error?.message ?? tr("safetyCtrlSecLoadFail");
+        nextKeyringUnavailable =
+          secRes.error?.code === "KEYRING_UNAVAILABLE" ||
+          (secRes.error?.message ?? "").includes("KEYRING_UNAVAILABLE");
       }
 
       updateState({
@@ -320,6 +327,7 @@ export function createWorkspaceSafetyController(
         cpLoadError: nextCpLoadError,
         secretKeys: nextSecretKeys,
         secretLoadError: nextSecretLoadError,
+        secretKeyringUnavailable: nextKeyringUnavailable,
       });
     } catch (err) {
       if (
@@ -417,6 +425,7 @@ export function createWorkspaceSafetyController(
         cpLoadError: null,
         secretFeedback: null,
         secretLoadError: null,
+        secretKeyringUnavailable: false,
         secretValueInput: "",
         tplUpgrade: null,
         selectedAcceptConflicts: [],
@@ -442,6 +451,7 @@ export function createWorkspaceSafetyController(
       secretKeys: [],
       secretFeedback: null,
       secretLoadError: null,
+      secretKeyringUnavailable: false,
     });
     void loadSafetyData();
   };
@@ -743,6 +753,7 @@ export function createWorkspaceSafetyController(
       if (res.ok) {
         const nextPatch: Partial<WorkspaceSafetyState> = {
           secretFeedback: tr("safetyCtrlSecretSaved", { key: keyUpper }),
+          secretKeyringUnavailable: false,
         };
         if (secretInputEpoch === capturedInputEpoch) {
           nextPatch.secretValueInput = "";
@@ -750,10 +761,14 @@ export function createWorkspaceSafetyController(
         updateState(nextPatch);
         await loadSafetyData();
       } else {
+        const isKeyringErr =
+          res.error?.code === "KEYRING_UNAVAILABLE" ||
+          (res.error?.message ?? "").includes("KEYRING_UNAVAILABLE");
         updateState({
           secretFeedback: tr("safetyCtrlSecretSaveFail", {
             message: res.error?.message ?? "",
           }),
+          secretKeyringUnavailable: isKeyringErr,
         });
       }
     } catch (err) {

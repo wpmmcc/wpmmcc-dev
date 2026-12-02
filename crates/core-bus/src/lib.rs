@@ -43,10 +43,10 @@ use wpmmcc_p2p_sync::{
     },
     identity::{DeviceIdentity, derive_node_id},
     sync_bundle::{
-        SyncApplyOptions, SyncBoundsConfig, SyncManifest, advance_sync_baseline_selective,
-        apply_sync_bundle_with_options, compute_manifest_blake3, extract_sync_manifest_from_bytes,
-        extract_sync_manifest_from_path, pack_incremental_sync_bundle,
-        pack_incremental_sync_bundle_with_manifest,
+        SyncApplyOptions, SyncBoundsConfig, SyncManifest, SyncPackOptions,
+        advance_sync_baseline_selective, apply_sync_bundle_with_options, compute_manifest_blake3,
+        extract_sync_manifest_from_bytes, load_tombstone_log, pack_sync_bundle_with_options,
+        save_tombstone_log, update_tombstone_log,
     },
     transport::{
         DirectPullMemberVerifier, DirectPullVerifyError, DirectSyncListener, ProjectKeyResolver,
@@ -57,7 +57,10 @@ use wpmmcc_p2p_sync::{
 };
 use wpmmcc_pm_engine::{
     PmError,
-    checkpoint::{create_checkpoint, list_checkpoints, restore_checkpoint},
+    checkpoint::{
+        self, clear_workspace_needs_recovery, create_checkpoint, is_workspace_needs_recovery,
+    },
+    checkpoint_cas,
     index::{EnvironmentInstanceRecord, LocalIndex},
     lock::ProjectWriteLock,
     official_templates::{instantiate_official_template_with_options, list_official_templates},
@@ -72,13 +75,13 @@ use wpmmcc_pm_engine::{
 use wpmmcc_preview_proxy::PreviewProxyServer;
 use wpmmcc_protocol::{
     AdvisoryWarning, AgentAdapterStatus, AgentRunStatus, AssetType, BoardCard, BoardColumn,
-    ChangeDeltaCard, ChecklistItem, CloudP2pSyncReport, CloudSessionInfo, CloudSharedProjectItem,
-    CloudTemplateItem, CommandEnvelope, CommandError, CommandRequest, DecisionCard, DecisionOption,
-    DiagnosticBundleReport, EnvAction, ErrorCode, EventsPollResponse, ExecutionRecord, IssueRecord,
-    IssueStatus, OperationState, P2pInboxItem, PermissionLevel, PreviewProxyInfo,
-    PreviewTelemetryEvent, ProjectBriefData, ProjectMode, ProjectProfile, ResponseMeta,
-    RunTargetDef, SpecDocument, TemplateImportReport, TemplateMigrationManifest,
-    TemplateTrustResetReport, WpmmccProject,
+    ChangeDeltaCard, ChecklistItem, CloudInvitationItem, CloudP2pSyncReport, CloudSessionInfo,
+    CloudSharedProjectItem, CloudTemplateItem, CommandEnvelope, CommandError, CommandRequest,
+    DecisionCard, DecisionOption, DiagnosticBundleReport, EnvAction, ErrorCode, EventsPollResponse,
+    ExecutionRecord, IssueRecord, IssueStatus, OperationState, P2pInboxItem, PermissionLevel,
+    PreviewProxyInfo, PreviewTelemetryEvent, PreviewTelemetrySummary, ProjectBriefData,
+    ProjectMode, ProjectProfile, ResponseMeta, RunTargetDef, RunningServiceSummary, SpecDocument,
+    TemplateImportReport, TemplateMigrationManifest, TemplateTrustResetReport, WpmmccProject,
 };
 
 pub use profile::{ProfileConfig, StagingError, StagingFailure, StagingOutcome};
@@ -131,7 +134,10 @@ pub struct CommandBus {
     direct_listener: Arc<tokio::sync::Mutex<Option<Arc<DirectSyncListener>>>>,
     preview_proxies: Arc<tokio::sync::Mutex<BTreeMap<String, PreviewProxyServer>>>,
     active_cancellations: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+    operation_notifiers: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     resource_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    project_drain_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>>,
+    storage_runtime_lock: Arc<tokio::sync::Mutex<()>>,
     hw_cache: Arc<std::sync::Mutex<Option<(Instant, wpmmcc_protocol::HardwareReport)>>>,
     storage_init_error: Option<String>,
     staging_error: Option<String>,
@@ -142,6 +148,8 @@ struct CloudSessionMeta {
     api_base_url: String,
     email: String,
     updated_at: String,
+    #[serde(default)]
+    device_id: Option<String>,
 }
 
 impl CommandBus {
@@ -208,7 +216,10 @@ impl CommandBus {
             direct_listener: Arc::new(tokio::sync::Mutex::new(None)),
             preview_proxies: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
             active_cancellations: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            operation_notifiers: Arc::new(std::sync::Mutex::new(HashMap::new())),
             resource_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            project_drain_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            storage_runtime_lock: Arc::new(tokio::sync::Mutex::new(())),
             hw_cache: Arc::new(std::sync::Mutex::new(None)),
             storage_init_error,
             staging_error,
@@ -629,7 +640,42 @@ impl CommandBus {
                     | CommandRequest::HardwareSerialRead { .. }
                     | CommandRequest::AuditLogList { .. }
                     | CommandRequest::AgentRunList { .. }
+                    | CommandRequest::ManageOperation { .. }
+                    | CommandRequest::CloudAuthExchangeCode { .. }
+                    | CommandRequest::CloudInvitationList
+                    | CommandRequest::CloudInvitationRespond { .. }
+                    | CommandRequest::CloudSharedProjectInvite { .. }
+                    | CommandRequest::ProjectSetExecTrusted { .. }
+                    | CommandRequest::RunningServicesList
+                    | CommandRequest::RunningServicesStopAll
+                    | CommandRequest::AdapterPreview { .. }
+                    | CommandRequest::SchemasExport
             );
+            if let CommandRequest::ManageOperation { operation_id, .. } = req {
+                let bound_pid = session_project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| CommandError {
+                        code: ErrorCode::AuthScopeViolation,
+                        message: "MCP 会话未绑定有效项目 (session_project_id=None)，已拒绝操作管理调用"
+                            .to_string(),
+                        hint: "请在包含有效 wpmmcc.json 的项目目录中启动 wpmmcc-dev-mcp。"
+                            .to_string(),
+                        retryable: false,
+                    })?;
+                if let Ok(Some(op)) = self.index.get_operation(operation_id.trim())
+                    && op.project_id.as_deref() != Some(bound_pid)
+                {
+                    return Err(CommandError {
+                        code: ErrorCode::AuthScopeViolation,
+                        message: "跨项目越权访问被拦截：目标 operation 不属于当前 MCP 会话绑定的项目"
+                            .to_string(),
+                        hint: "仅允许查询、等待或取消当前项目作用域内的操作。".to_string(),
+                        retryable: false,
+                    });
+                }
+            }
             if !is_global
                 && let Some(project_root) = project_dir.and_then(sandbox::find_project_root)
                 && let Ok(project) = load_project(&project_root)
@@ -1111,6 +1157,70 @@ impl CommandBus {
         }
     }
 
+    /// B6: Renew the scoped lease of an active `PreviewProxyServer`.
+    pub async fn touch_service_preview_lease(
+        &self,
+        service_id: &str,
+        project_dir: Option<&str>,
+    ) -> bool {
+        let key = normalize_preview_key(project_dir, service_id);
+        let guard = self.preview_proxies.lock().await;
+        if let Some(srv) = guard.get(&key) {
+            srv.touch_lease();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// B6: Sweep and stop expired `PreviewProxyServer` handles (`is_lease_expired(ttl)`),
+    /// without ever terminating managed `env up` services.
+    pub async fn sweep_expired_preview_proxies(&self, ttl: Duration) -> usize {
+        let mut guard = self.preview_proxies.lock().await;
+        let expired_keys: Vec<String> = guard
+            .iter()
+            .filter_map(|(k, srv)| srv.is_lease_expired(ttl).then_some(k.clone()))
+            .collect();
+        let count = expired_keys.len();
+        for key in expired_keys {
+            if let Some(srv) = guard.remove(&key) {
+                srv.shutdown();
+            }
+        }
+        count
+    }
+
+    /// B1: Build an aggregated `PreviewTelemetrySummary` for any active preview proxy bound to `project_root`.
+    pub async fn get_project_preview_telemetry_summary(
+        &self,
+        project_root: &Path,
+        max_events: usize,
+    ) -> Option<PreviewTelemetrySummary> {
+        let canon = fs::canonicalize(project_root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| project_root.to_string_lossy().into_owned());
+        let prefix = format!("{canon}::");
+        let guard = self.preview_proxies.lock().await;
+        let mut summaries: Vec<PreviewTelemetrySummary> = guard
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, srv)| srv.telemetry_summary(max_events))
+            .collect();
+        if summaries.is_empty() {
+            return None;
+        }
+        let mut primary = summaries.remove(0);
+        for extra in summaries {
+            primary.error_count = primary.error_count.saturating_add(extra.error_count);
+            primary.recent_events.extend(extra.recent_events);
+        }
+        if primary.recent_events.len() > max_events {
+            let keep_from = primary.recent_events.len() - max_events;
+            primary.recent_events = primary.recent_events.split_off(keep_from);
+        }
+        Some(primary)
+    }
+
     /// Compute `(project_id, env_project_id, resource_scope)` for operation serialization and tracking.
     pub fn resolve_operation_scope(
         &self,
@@ -1136,6 +1246,9 @@ impl CommandBus {
             "read".to_string()
         } else {
             match req {
+                CommandRequest::ManageOperation { operation_id, .. } => {
+                    format!("op_ctrl:{}", operation_id.trim())
+                }
                 CommandRequest::EnvControl { .. }
                 | CommandRequest::TestRun { .. }
                 | CommandRequest::WorktreeCreate { .. }
@@ -1175,6 +1288,40 @@ impl CommandBus {
             .entry(key.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    pub(crate) async fn acquire_project_drain_lock(
+        &self,
+        project_key: &str,
+    ) -> Arc<tokio::sync::RwLock<()>> {
+        let mut guard = self.project_drain_locks.lock().await;
+        guard
+            .entry(project_key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
+            .clone()
+    }
+
+    pub(crate) fn register_operation_notifier(&self, operation_id: &str) -> Arc<tokio::sync::Notify> {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        if let Ok(mut guard) = self.operation_notifiers.lock() {
+            guard.insert(operation_id.to_string(), notify.clone());
+        }
+        notify
+    }
+
+    pub(crate) fn get_operation_notifier(&self, operation_id: &str) -> Option<Arc<tokio::sync::Notify>> {
+        self.operation_notifiers
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(operation_id).cloned())
+    }
+
+    pub(crate) fn finish_operation_notifier(&self, operation_id: &str) {
+        if let Ok(mut guard) = self.operation_notifiers.lock()
+            && let Some(notify) = guard.remove(operation_id)
+        {
+            notify.notify_waiters();
+        }
     }
 
     pub(crate) fn register_cancellation(
@@ -1508,8 +1655,15 @@ impl CommandBus {
                 ) {
                     Ok(rep) => {
                         let dest = PathBuf::from(&rep.project_dir);
+                        let _ = ensure_wpmmcc_dev_gitignore(&dest);
                         self.echo_suppressor.mark_self_write(&dest);
                         let _ = self.index.reindex_project_from_fs(&dest);
+                        // B3: Third-party .tplpkg imports start untrusted until human runs/trusts them.
+                        let _ = self.index.set_project_origin_and_trust(
+                            &rep.project.project_id,
+                            "template_import",
+                            false,
+                        );
                         self.emit(
                             "project.imported",
                             Some(&rep.project.project_id),
@@ -1561,8 +1715,132 @@ impl CommandBus {
                 };
             }
             CommandRequest::CloudLogout => {
-                return match self.handle_cloud_logout() {
+                return match self.handle_cloud_logout().await {
+                    Ok((info, warnings)) => ok_json(command_id, None, &info, warnings, started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudAuthExchangeCode {
+                api_base_url,
+                code,
+                code_verifier,
+                device_name,
+                allow_custom_api_url,
+            } => {
+                return match self
+                    .handle_cloud_auth_exchange_code(
+                        api_base_url,
+                        code,
+                        code_verifier.as_deref(),
+                        device_name.as_deref(),
+                        *allow_custom_api_url,
+                    )
+                    .await
+                {
                     Ok(info) => ok_json(command_id, None, &info, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudInvitationList => {
+                return match self.handle_cloud_invitation_list().await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudInvitationRespond {
+                invitation_id,
+                accept,
+            } => {
+                return match self
+                    .handle_cloud_invitation_respond(invitation_id, *accept)
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudSharedProjectInvite {
+                shared_project_id,
+                email,
+                role,
+            } => {
+                return match self
+                    .handle_cloud_shared_project_invite(shared_project_id, email, role.as_deref())
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::ProjectSetExecTrusted {
+                project_id,
+                trusted,
+            } => {
+                return match self.handle_project_set_exec_trusted(project_id, *trusted) {
+                    Ok(proj) => {
+                        self.emit(
+                            "project.trust.updated",
+                            Some(&proj.project_id),
+                            if proj.exec_trusted_by_human {
+                                "trusted"
+                            } else {
+                                "untrusted"
+                            },
+                        );
+                        ok_json(
+                            command_id,
+                            Some(proj.project_id.clone()),
+                            &proj,
+                            vec![],
+                            started,
+                        )
+                    }
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::RunningServicesList => {
+                let services = self.collect_running_services().await;
+                return ok_json(
+                    command_id,
+                    None,
+                    &serde_json::json!({ "services": services }),
+                    vec![],
+                    started,
+                );
+            }
+            CommandRequest::RunningServicesStopAll => {
+                let res = self.handle_running_services_stop_all().await;
+                return ok_json(command_id, None, &res, vec![], started);
+            }
+            CommandRequest::AdapterPreview {
+                agent_id,
+                scope,
+                uninstall,
+            } => {
+                return match self.handle_adapter_preview(project_dir, agent_id, scope, *uninstall) {
+                    Ok(preview) => ok_json(command_id, None, &preview, vec![], started),
+                    Err(msg) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        invalid_params(&msg),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::SchemasExport => {
+                let schemas = wpmmcc_protocol::export_workspace_json_schemas();
+                return ok_json(command_id, None, &schemas, vec![], started);
+            }
+            CommandRequest::ManageOperation {
+                action,
+                operation_id: target_op_id,
+                wait_ms,
+            } => {
+                return match self
+                    .handle_manage_operation(caller, action, target_op_id, *wait_ms)
+                    .await
+                {
+                    Ok((data, op_pid)) => ok_json(command_id, op_pid, &data, vec![], started),
                     Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
                 };
             }
@@ -1619,8 +1897,14 @@ impl CommandBus {
                 };
             }
             CommandRequest::HwMigrateStorage { target_dir } => {
-                return match self.profile.migrate_storage_dir(Path::new(target_dir)) {
+                let _storage_guard = self.storage_runtime_lock.lock().await;
+                let has_running = !self.collect_running_services().await.is_empty();
+                return match self
+                    .profile
+                    .migrate_storage_dir_with_running_services(Path::new(target_dir), has_running)
+                {
                     Ok(rep) => {
+                        self.invalidate_hw_cache();
                         self.emit("hw.storage_migrated", None, &rep.new_runtimes_dir);
                         ok_json(command_id, None, &rep, vec![], started)
                     }
@@ -1633,13 +1917,48 @@ impl CommandBus {
                 };
             }
             CommandRequest::HwWslAssist { execute } => {
-                let rep = wpmmcc_hw_advisor::assist_wsl2(*execute);
+                let exec_flag = *execute;
+                let rep = if exec_flag {
+                    match tokio::time::timeout(
+                        Duration::from_secs(120),
+                        tokio::task::spawn_blocking(move || wpmmcc_hw_advisor::assist_wsl2(true)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                None,
+                                internal_err(&format!("执行 WSL2 引导任务失败: {e}")),
+                                meta_elapsed(started),
+                            );
+                        }
+                        Err(_) => {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                None,
+                                CommandError {
+                                    code: ErrorCode::EnvUnavailable,
+                                    message: "执行 WSL2 自动配置超时 (120s)".to_string(),
+                                    hint: "请在管理员 PowerShell 中手动执行 `wsl --install` 后重试。"
+                                        .to_string(),
+                                    retryable: true,
+                                },
+                                meta_elapsed(started),
+                            );
+                        }
+                    }
+                } else {
+                    wpmmcc_hw_advisor::assist_wsl2(false)
+                };
                 return ok_json(command_id, None, &rep, vec![], started);
             }
             CommandRequest::RuntimeCatalogList => {
                 let mirrors_override = self.profile.data_dir.join("registry/mirrors.json");
+                let runtimes_dir = self.profile.effective_runtimes_dir();
                 let catalog = wpmmcc_runtime_mgr::list_runtime_catalog(
-                    &self.profile.runtimes_dir,
+                    &runtimes_dir,
                     &self.profile.bin_dir,
                     Some(&mirrors_override),
                 );
@@ -1658,10 +1977,12 @@ impl CommandBus {
                 expected_sha256,
                 offline_archive,
             } => {
+                let _storage_guard = self.storage_runtime_lock.lock().await;
                 let mirrors_override = self.profile.data_dir.join("registry/mirrors.json");
+                let runtimes_dir = self.profile.effective_runtimes_dir();
                 return match wpmmcc_runtime_mgr::install_managed_runtime(
                     tool_id,
-                    &self.profile.runtimes_dir,
+                    &runtimes_dir,
                     &self.profile.bin_dir,
                     preset,
                     source_url.as_deref(),
@@ -1713,6 +2034,7 @@ impl CommandBus {
                 ) {
                     Ok(rep) => {
                         let dest = PathBuf::from(&rep.project_dir);
+                        let _ = ensure_wpmmcc_dev_gitignore(&dest);
                         self.echo_suppressor.mark_self_write(&dest);
                         if let Ok(recipe) = load_workspace_recipe(&dest) {
                             for svc in &recipe.services {
@@ -1724,6 +2046,12 @@ impl CommandBus {
                             }
                         }
                         let _ = self.index.reindex_project_from_fs(&dest);
+                        // B3: Built-in official templates are trusted by default.
+                        let _ = self.index.set_project_origin_and_trust(
+                            &rep.project.project_id,
+                            "official_template",
+                            true,
+                        );
                         self.emit(
                             "project.imported",
                             Some(&rep.project.project_id),
@@ -1857,26 +2185,238 @@ impl CommandBus {
             );
         };
 
-        let Some(project_root) = sandbox::find_project_root(start_dir) else {
-            return CommandEnvelope::failure(
-                command_id,
-                None,
-                CommandError {
-                    code: ErrorCode::ProjectNotFound,
-                    message: format!("在 {} 及上级目录未找到 wpmmcc.json", start_dir.display()),
-                    hint: "请运行 `wpmmcc-dev init` 创建项目或在桌面端导入模板。".to_string(),
-                    retryable: false,
-                },
-                meta_elapsed(started),
-            );
+        let project_root = match sandbox::find_project_root_with_data_dir(
+            start_dir,
+            Some(&self.profile.data_dir),
+        ) {
+            sandbox::ProjectRootResolution::Found(root) => root,
+            sandbox::ProjectRootResolution::DamagedProject(damaged_root) => {
+                // J02: Allow checkpoint status / restore preview / restore directly on a damaged project
+                // BEFORE `load_project` (which requires an intact `wpmmcc.json`).
+                let fallback_pid = self.lookup_project_id_for_root(&damaged_root);
+                match req {
+                    CommandRequest::VcsCheckpointStatus => {
+                        return match self.handle_checkpoint_status_for_id(
+                            &damaged_root,
+                            fallback_pid.as_deref(),
+                        ) {
+                            Ok((data, warnings)) => {
+                                CommandEnvelope::success(
+                                    command_id,
+                                    fallback_pid,
+                                    data,
+                                    warnings,
+                                    meta_elapsed(started),
+                                )
+                            }
+                            Err(err) => CommandEnvelope::failure(
+                                command_id,
+                                fallback_pid,
+                                err,
+                                meta_elapsed(started),
+                            ),
+                        };
+                    }
+                    CommandRequest::CheckpointRestorePreview { checkpoint_id } => {
+                        return match self.handle_checkpoint_restore_preview(
+                            &damaged_root,
+                            fallback_pid.as_deref(),
+                            &checkpoint_id,
+                        ) {
+                            Ok((data, warnings)) => {
+                                CommandEnvelope::success(
+                                    command_id,
+                                    fallback_pid,
+                                    data,
+                                    warnings,
+                                    meta_elapsed(started),
+                                )
+                            }
+                            Err(err) => CommandEnvelope::failure(
+                                command_id,
+                                fallback_pid,
+                                err,
+                                meta_elapsed(started),
+                            ),
+                        };
+                    }
+                    CommandRequest::VcsCheckpointRestore { checkpoint_id } => {
+                        return match self
+                            .handle_checkpoint_restore_for_root(
+                                &damaged_root,
+                                fallback_pid.as_deref(),
+                                &checkpoint_id,
+                            )
+                            .await
+                        {
+                            Ok((data, warnings)) => {
+                                let restored_pid = load_project(&damaged_root)
+                                    .ok()
+                                    .map(|p| p.project_id)
+                                    .or(fallback_pid);
+                                CommandEnvelope::success(
+                                    command_id,
+                                    restored_pid,
+                                    data,
+                                    warnings,
+                                    meta_elapsed(started),
+                                )
+                            }
+                            Err(err) => CommandEnvelope::failure(
+                                command_id,
+                                fallback_pid,
+                                err,
+                                meta_elapsed(started),
+                            ),
+                        };
+                    }
+                    _ => {
+                        return CommandEnvelope::failure(
+                            command_id,
+                            fallback_pid,
+                            CommandError {
+                                code: ErrorCode::RecoveryRequired,
+                                message: format!(
+                                    "检测到损坏的项目目录 `{}`（缺少 wpmmcc.json，但存在项目检查点或恢复标记），已阻断普通命令以防越界操作父项目",
+                                    damaged_root.display()
+                                ),
+                                hint: "请使用 `checkpoint status` 查看可用检查点并执行 `checkpoint restore --id <checkpoint_id>` 恢复项目。".to_string(),
+                                retryable: false,
+                            },
+                            meta_elapsed(started),
+                        );
+                    }
+                }
+            }
+            sandbox::ProjectRootResolution::NotFound => {
+                return CommandEnvelope::failure(
+                    command_id,
+                    None,
+                    CommandError {
+                        code: ErrorCode::ProjectNotFound,
+                        message: format!("在 {} 及上级目录未找到 wpmmcc.json", start_dir.display()),
+                        hint: "请运行 `wpmmcc-dev init` 创建项目或在桌面端导入模板。".to_string(),
+                        retryable: false,
+                    },
+                    meta_elapsed(started),
+                );
+            }
         };
 
         let project = match load_project(&project_root) {
             Ok(p) => p,
             Err(err) => {
-                return CommandEnvelope::failure(command_id, None, err, meta_elapsed(started));
+                // J02: Even if wpmmcc.json exists on disk but is corrupted/unparseable, still allow
+                // checkpoint inspection/restore to recover the workspace!
+                let fallback_pid = self.lookup_project_id_for_root(&project_root);
+                match req {
+                    CommandRequest::VcsCheckpointStatus => {
+                        return match self.handle_checkpoint_status_for_id(
+                            &project_root,
+                            fallback_pid.as_deref(),
+                        ) {
+                            Ok((data, warnings)) => CommandEnvelope::success(
+                                command_id,
+                                fallback_pid,
+                                data,
+                                warnings,
+                                meta_elapsed(started),
+                            ),
+                            Err(e) => CommandEnvelope::failure(
+                                command_id,
+                                fallback_pid,
+                                e,
+                                meta_elapsed(started),
+                            ),
+                        };
+                    }
+                    CommandRequest::CheckpointRestorePreview { checkpoint_id } => {
+                        return match self.handle_checkpoint_restore_preview(
+                            &project_root,
+                            fallback_pid.as_deref(),
+                            &checkpoint_id,
+                        ) {
+                            Ok((data, warnings)) => CommandEnvelope::success(
+                                command_id,
+                                fallback_pid,
+                                data,
+                                warnings,
+                                meta_elapsed(started),
+                            ),
+                            Err(e) => CommandEnvelope::failure(
+                                command_id,
+                                fallback_pid,
+                                e,
+                                meta_elapsed(started),
+                            ),
+                        };
+                    }
+                    CommandRequest::VcsCheckpointRestore { checkpoint_id } => {
+                        return match self
+                            .handle_checkpoint_restore_for_root(
+                                &project_root,
+                                fallback_pid.as_deref(),
+                                &checkpoint_id,
+                            )
+                            .await
+                        {
+                            Ok((data, warnings)) => {
+                                let restored_pid = load_project(&project_root)
+                                    .ok()
+                                    .map(|p| p.project_id)
+                                    .or(fallback_pid);
+                                CommandEnvelope::success(
+                                    command_id,
+                                    restored_pid,
+                                    data,
+                                    warnings,
+                                    meta_elapsed(started),
+                                )
+                            }
+                            Err(e) => CommandEnvelope::failure(
+                                command_id,
+                                fallback_pid,
+                                e,
+                                meta_elapsed(started),
+                            ),
+                        };
+                    }
+                    _ => {
+                        return CommandEnvelope::failure(
+                            command_id,
+                            fallback_pid,
+                            err,
+                            meta_elapsed(started),
+                        );
+                    }
+                }
             }
         };
+
+        // A7: Block mutating project commands when workspace is flagged as `needs_recovery`
+        // until human restores a checkpoint (still permitting checkpoint status/restore/preview).
+        let is_recovery_exempt = matches!(
+            req,
+            CommandRequest::VcsCheckpointStatus
+                | CommandRequest::VcsCheckpointRestore { .. }
+                | CommandRequest::CheckpointRestorePreview { .. }
+        );
+        if !is_recovery_exempt
+            && req.permission_level() != PermissionLevel::L0Read
+            && let Some(reason) = is_workspace_needs_recovery(&project_root)
+        {
+            return CommandEnvelope::failure(
+                command_id,
+                Some(project.project_id),
+                CommandError {
+                    code: ErrorCode::RecoveryRequired,
+                    message: format!("工作区处于待恢复锁定状态，已阻断写入操作：{reason}"),
+                    hint: "请先通过检查点恢复 (`vcs.checkpoint.restore`) 将工作区恢复至安全快照后再继续操作。".to_string(),
+                    retryable: false,
+                },
+                meta_elapsed(started),
+            );
+        }
 
         // Scope Jail: MCP sessions are locked to their startup project_id.
         if let CallerContext::AgentMcp {
@@ -1938,11 +2478,25 @@ impl CommandBus {
 
         let project_id_str = project.project_id.clone();
         let pid = Some(project_id_str.clone());
+        // K22: Hold a reference-counted echo-suppression guard for all mutating project commands.
+        let _echo_guard = if req.permission_level() != PermissionLevel::L0Read {
+            Some(self.echo_suppressor.begin_self_write(&project_root))
+        } else {
+            None
+        };
         let res = match req {
             CommandRequest::BriefGet {
                 include_standards,
                 include_open_issues,
-            } => self.handle_brief_get(&project_root, &project, include_standards, include_open_issues),
+            } => {
+                self.handle_brief_get(
+                    &project_root,
+                    &project,
+                    include_standards,
+                    include_open_issues,
+                )
+                .await
+            }
             CommandRequest::SpecGet => self.handle_spec_get(&project_root),
             CommandRequest::SpecPropose {
                 title,
@@ -2162,6 +2716,7 @@ impl CommandBus {
                 self.handle_test_run_with_cancel(
                     &project_root,
                     &project,
+                    caller,
                     &target_id,
                     &inputs,
                     operation_id,
@@ -2216,8 +2771,24 @@ impl CommandBus {
                 content,
             } => self.handle_asset_upsert(&project_root, &project, asset_type, &id, &title, &content),
             CommandRequest::ProjectReindex => {
+                let existed_before = self
+                    .index
+                    .get_project(&project.project_id)
+                    .ok()
+                    .flatten()
+                    .is_some();
                 match self.index.reindex_project_from_fs(&project_root) {
-                    Ok(idx) => {
+                    Ok(mut idx) => {
+                        // B3: Opening / indexing an existing external project defaults to untrusted until human confirms.
+                        if !existed_before {
+                            let _ = self.index.set_project_origin_and_trust(
+                                &project.project_id,
+                                "opened_existing",
+                                false,
+                            );
+                            idx.origin = "opened_existing".to_string();
+                            idx.exec_trusted_by_human = false;
+                        }
                         self.emit("project.reindexed", Some(&project.project_id), &project.name);
                         Ok((serde_json::to_value(idx).unwrap(), vec![]))
                     }
@@ -2272,12 +2843,26 @@ impl CommandBus {
                     },
                 }
             }
-            CommandRequest::VcsCheckpointStatus => self.handle_checkpoint_status(&project_root),
+            CommandRequest::VcsCheckpointStatus => {
+                self.handle_checkpoint_status_for_id(&project_root, Some(&project.project_id))
+            }
             CommandRequest::VcsCheckpointCreate { note } => {
                 self.handle_checkpoint_create(&project_root, &project, note)
             }
             CommandRequest::VcsCheckpointRestore { checkpoint_id } => {
-                self.handle_checkpoint_restore(&project_root, &project, &checkpoint_id)
+                self.handle_checkpoint_restore_for_root(
+                    &project_root,
+                    Some(&project.project_id),
+                    &checkpoint_id,
+                )
+                .await
+            }
+            CommandRequest::CheckpointRestorePreview { checkpoint_id } => {
+                self.handle_checkpoint_restore_preview(
+                    &project_root,
+                    Some(&project.project_id),
+                    &checkpoint_id,
+                )
             }
             CommandRequest::TemplatePack {
                 output_path,
@@ -2457,76 +3042,25 @@ impl CommandBus {
                     }
                 }
             }
+            CommandRequest::ReleaseExportManifest => {
+                match wpmmcc_delivery::build_release_export_manifest(&project_root) {
+                    Ok(manifest) => Ok((serde_json::to_value(manifest).unwrap(), vec![])),
+                    Err(msg) => Err(invalid_params(&msg)),
+                }
+            }
             CommandRequest::DeployHistoryList => self.handle_deploy_history_list(&project_root),
             CommandRequest::P2pSyncPack {
                 output_path,
                 base_manifest_path,
-            } => {
-                let base_manifest: Option<SyncManifest> = base_manifest_path
-                    .as_deref()
-                    .and_then(|p| fs::read_to_string(p).ok())
-                    .and_then(|s| serde_json::from_str(&s).ok());
-                match pack_incremental_sync_bundle(
-                    &project_root,
-                    Path::new(&output_path),
-                    base_manifest.as_ref(),
-                ) {
-                    Ok(rep) => Ok((serde_json::to_value(rep).unwrap(), vec![])),
-                    Err(e) => Err(p2p_err_to_cmd_err(e)),
-                }
-            }
+                use_baseline,
+            } => self.handle_p2p_sync_pack(
+                &project_root,
+                &output_path,
+                base_manifest_path.as_deref(),
+                use_baseline,
+            ),
             CommandRequest::P2pSyncApply { bundle_path } => {
-                match ProjectWriteLock::acquire(&project_root) {
-                    Err(e) => Err(pm_err_to_cmd_err(e)),
-                    Ok(_lock) => {
-                        let baseline_path = local_sync_baseline_path(&project_root);
-                        let local_base_manifest =
-                            read_json_optional::<SyncManifest>(&baseline_path);
-                        let sync_opts = SyncApplyOptions {
-                            local_base_manifest,
-                            conflict_node_id: Some("peer".to_string()),
-                            preserve_unbased_conflicts: true,
-                            bounds: SyncBoundsConfig::from_env(),
-                        };
-                        let bundle_p = Path::new(&bundle_path);
-                        match apply_sync_bundle_with_options(&project_root, bundle_p, &sync_opts) {
-                            Ok(rep) => {
-                                let mut warnings = Vec::new();
-                                if !rep.conflict_copies.is_empty() {
-                                    warnings.push(AdvisoryWarning {
-                                        code: "P2P_SYNC_CONFLICTS_PRESERVED".to_string(),
-                                        message: format!(
-                                            "检测到 {} 个同步分歧文件，已保留本地版本并生成冲突副本：{}",
-                                            rep.conflict_copies.len(),
-                                            rep.conflict_files.join(", ")
-                                        ),
-                                    });
-                                }
-                                if let Ok(incoming_manifest) =
-                                    extract_sync_manifest_from_path(bundle_p)
-                                {
-                                    let next_baseline = advance_sync_baseline_selective(
-                                        sync_opts.local_base_manifest.as_ref(),
-                                        &incoming_manifest,
-                                        &rep,
-                                    );
-                                    let _ = sandbox::atomic_write_json(
-                                        &baseline_path,
-                                        &next_baseline,
-                                    );
-                                }
-                                self.record_project_write(
-                                    &project_root,
-                                    &project.project_id,
-                                    "p2p.sync.applied",
-                                    &rep.safety_checkpoint_id,
-                                );
-                                Ok((serde_json::to_value(rep).unwrap(), warnings))
-                            }
-                            Err(e) => Err(p2p_err_to_cmd_err(e)),
-                        }
-                    }
-                }
+                self.handle_p2p_sync_apply(&project_root, &project, &bundle_path)
             }
             CommandRequest::P2pSyncDiff { bundle_path } => {
                 let baseline_path = local_sync_baseline_path(&project_root);
@@ -2590,7 +3124,7 @@ impl CommandBus {
                     force_full,
                 )
                 .await
-                .map(|rep| (serde_json::to_value(rep).unwrap(), vec![])),
+                .map(|(rep, warnings)| (serde_json::to_value(rep).unwrap(), warnings)),
             CommandRequest::P2pNetPull {
                 shared_project_id,
                 relay_url,
@@ -2646,7 +3180,17 @@ impl CommandBus {
             | CommandRequest::HardwareSerialList
             | CommandRequest::HardwareSerialRead { .. }
             | CommandRequest::AuditLogList { .. }
-            | CommandRequest::AgentRunList { .. } => unreachable!(),
+            | CommandRequest::AgentRunList { .. }
+            | CommandRequest::ManageOperation { .. }
+            | CommandRequest::CloudAuthExchangeCode { .. }
+            | CommandRequest::CloudInvitationList
+            | CommandRequest::CloudInvitationRespond { .. }
+            | CommandRequest::CloudSharedProjectInvite { .. }
+            | CommandRequest::ProjectSetExecTrusted { .. }
+            | CommandRequest::RunningServicesList
+            | CommandRequest::RunningServicesStopAll
+            | CommandRequest::AdapterPreview { .. }
+            | CommandRequest::SchemasExport => unreachable!(),
         };
 
         if let Some(ref obs) = agent_obs
@@ -2812,8 +3356,8 @@ impl CommandBus {
         let run_json = render_default_run_json(profile);
         let constitution_md = render_constitution_md(profile, trimmed_name);
         let charter_md = wpmmcc_pm_engine::render_charter_md(trimmed_name, profile, None);
-        let agents_md = wpmmcc_pm_engine::render_agents_md(trimmed_name, profile, None);
-        let skill_md = wpmmcc_pm_engine::render_default_skill_md();
+        let agents_md = render_project_agents_md(trimmed_name, profile);
+        let skill_md = render_project_skill_md();
 
         let writes: Vec<(&str, String)> = vec![
             ("workspace.toml", workspace_toml),
@@ -2822,7 +3366,7 @@ impl CommandBus {
             ("standards/constitution.md", constitution_md),
             ("specs/charter.md", charter_md),
             ("AGENTS.md", agents_md),
-            (".agents/skills/wpmmcc-workflow/SKILL.md", skill_md.to_string()),
+            (".agents/skills/wpmmcc-workflow/SKILL.md", skill_md),
         ];
 
         if let Err(e) = sandbox::atomic_write_json(&target.join("wpmmcc.json"), &project) {
@@ -2849,6 +3393,14 @@ impl CommandBus {
                 );
             }
         }
+        if let Err(e) = ensure_wpmmcc_dev_gitignore(&target) {
+            return CommandEnvelope::failure(
+                "project.init",
+                Some(project_id),
+                internal_err(&format!("写入 .wpmmcc-dev/.gitignore 失败: {e}")),
+                meta_elapsed(started),
+            );
+        }
 
         self.echo_suppressor.mark_self_write(&target);
         if let Ok(recipe) = load_workspace_recipe(&target) {
@@ -2859,6 +3411,10 @@ impl CommandBus {
             }
         }
         let _ = self.index.reindex_project_from_fs(&target);
+        // B3: Projects created locally via `project.init` are trusted by default.
+        let _ = self
+            .index
+            .set_project_origin_and_trust(&project_id, "created", true);
         self.emit("project.created", Some(&project_id), target.to_string_lossy());
         ok_json(
             "project.init",
@@ -2905,55 +3461,19 @@ impl CommandBus {
 
         let target_root = indexed_root.or(fallback_root);
 
-        // Best-effort cleanup of any active managed background services in this project.
-        if let Some(ref root) = target_root
-            && root.join(".wpmmcc-dev/pids").is_dir()
-            && let Ok(recipe) = load_workspace_recipe(root)
-        {
-            let ctx = EnvContext {
-                project_id: clean_id.to_string(),
-                project_root: root.clone(),
-                scoped_env: BTreeMap::new(),
-                allocated_ports: BTreeMap::new(),
-                explicit_env_keys: BTreeSet::new(),
-            };
-            for svc in &recipe.services {
-                if root
-                    .join(".wpmmcc-dev/pids")
-                    .join(format!("{}.json", svc.id))
-                    .is_file()
-                    && let Ok(prov) = self.orchestrator.try_resolve(&svc.provider)
-                {
-                    let _ = prov.down(&ctx, svc).await;
-                }
-            }
-        }
-
-        if let Some(ref root) = target_root {
-            self.stop_project_preview_proxies(root).await;
-            if let Ok(wts) = wpmmcc_pm_engine::worktree::list_card_worktrees(root) {
-                for wt in wts {
-                    let wt_ns = format!("{clean_id}::wt::{}", wt.card_id);
-                    let _ = self.index.release_port_leases(&wt_ns);
-                    let wt_env_id = derive_env_project_id(clean_id, Some(&wt.card_id));
-                    let _ = self.index.remove_environment_instance(&wt_env_id);
-                }
-            }
-        }
-        let _ = self.index.remove_environment_instance(clean_id);
-        let _ = self.index.release_port_leases(clean_id);
-        let _ = self.index.remove_project(clean_id);
-
-        if purge_files {
-            let Some(root) = target_root else {
+        // K15: Validate ALL `purge_files` path & safety guardrails BEFORE stopping services or touching SQLite!
+        let validated_purge_canon = if purge_files {
+            let Some(ref root) = target_root else {
                 return CommandEnvelope::failure(
                     "project.delete",
                     Some(clean_id.to_string()),
-                    invalid_params("无法定位项目本地目录以执行物理清理（项目未在索引中或目录不存在）"),
+                    invalid_params(
+                        "无法定位项目本地目录以执行物理清理（项目未在索引中或目录不存在）",
+                    ),
                     meta_elapsed(started),
                 );
             };
-            let canon_root = match fs::canonicalize(&root) {
+            let canon_root = match fs::canonicalize(root) {
                 Ok(p) => p,
                 Err(err) => {
                     return CommandEnvelope::failure(
@@ -2966,9 +3486,9 @@ impl CommandBus {
             };
 
             let home_canon = dirs::home_dir().and_then(|h| fs::canonicalize(h).ok());
-            let is_unsafe_home = home_canon.as_ref().is_some_and(|h| {
-                &canon_root == h || h.starts_with(&canon_root)
-            });
+            let is_unsafe_home = home_canon
+                .as_ref()
+                .is_some_and(|h| &canon_root == h || h.starts_with(&canon_root));
             let component_count = canon_root.components().count();
             if !canon_root.join("wpmmcc.json").is_file() || component_count < 4 || is_unsafe_home {
                 return CommandEnvelope::failure(
@@ -2980,24 +3500,58 @@ impl CommandBus {
                             "安全红线拦截：拒绝物理删除非标准项目目录或高危路径 ({})",
                             canon_root.display()
                         ),
-                        hint: "仅允许物理删除包含 wpmmcc.json 且非根目录/用户主目录的独立项目目录。".to_string(),
+                        hint: "仅允许物理删除包含 wpmmcc.json 且非根目录/用户主目录的独立项目目录。"
+                            .to_string(),
                         retryable: false,
                     },
                     meta_elapsed(started),
                 );
             }
+            Some(canon_root)
+        } else {
+            None
+        };
 
-            if let Err(err) = fs::remove_dir_all(&canon_root) {
-                return CommandEnvelope::failure(
-                    "project.delete",
-                    Some(clean_id.to_string()),
-                    internal_err(&format!("物理删除项目目录失败: {err}")),
-                    meta_elapsed(started),
-                );
-            }
+        // Snapshot worktree list BEFORE physical deletion so we can release leases cleanly afterward.
+        let worktree_card_ids: Vec<String> = target_root
+            .as_deref()
+            .and_then(|root| wpmmcc_pm_engine::worktree::list_card_worktrees(root).ok())
+            .map(|wts| wts.into_iter().map(|wt| wt.card_id).collect())
+            .unwrap_or_default();
 
-            self.emit("project.deleted", Some(clean_id), clean_id);
-            return ok_json(
+        // Step 2: Stop managed services & preview proxies before removing disk files.
+        if let Some(ref root) = target_root {
+            self.stop_project_managed_services(root, clean_id).await;
+            self.stop_project_preview_proxies(root).await;
+        }
+
+        // Step 3: If `purge_files`, remove directory on disk FIRST; if it fails, leave SQLite intact!
+        if let Some(ref canon_root) = validated_purge_canon
+            && let Err(err) = fs::remove_dir_all(canon_root)
+        {
+            return CommandEnvelope::failure(
+                "project.delete",
+                Some(clean_id.to_string()),
+                internal_err(&format!("物理删除项目目录失败（索引记录已保留以便重试）: {err}")),
+                meta_elapsed(started),
+            );
+        }
+
+        // Step 4: ONLY AFTER physical deletion succeeds (or when keeping files), clean SQLite index,
+        // environment instances, and port leases!
+        for card_id in worktree_card_ids {
+            let wt_ns = format!("{clean_id}::wt::{card_id}");
+            let _ = self.index.release_port_leases(&wt_ns);
+            let wt_env_id = derive_env_project_id(clean_id, Some(&card_id));
+            let _ = self.index.remove_environment_instance(&wt_env_id);
+        }
+        let _ = self.index.remove_environment_instance(clean_id);
+        let _ = self.index.release_port_leases(clean_id);
+        let _ = self.index.remove_project(clean_id);
+
+        self.emit("project.deleted", Some(clean_id), clean_id);
+        if let Some(canon_root) = validated_purge_canon {
+            ok_json(
                 "project.delete",
                 Some(clean_id.to_string()),
                 &serde_json::json!({
@@ -3008,21 +3562,20 @@ impl CommandBus {
                 }),
                 vec![],
                 started,
-            );
+            )
+        } else {
+            ok_json(
+                "project.delete",
+                Some(clean_id.to_string()),
+                &serde_json::json!({
+                    "deleted_project_id": clean_id,
+                    "files_purged": false,
+                    "status": "unindexed_keep_files"
+                }),
+                vec![],
+                started,
+            )
         }
-
-        self.emit("project.deleted", Some(clean_id), clean_id);
-        ok_json(
-            "project.delete",
-            Some(clean_id.to_string()),
-            &serde_json::json!({
-                "deleted_project_id": clean_id,
-                "files_purged": false,
-                "status": "unindexed_keep_files"
-            }),
-            vec![],
-            started,
-        )
     }
 
     async fn handle_agent_scan(&self, project_dir: Option<&Path>) -> Vec<AgentAdapterStatus> {
@@ -3099,7 +3652,7 @@ impl CommandBus {
         self.emit(event, Some(project_id), detail);
     }
 
-    fn handle_brief_get(
+    async fn handle_brief_get(
         &self,
         root: &Path,
         project: &WpmmccProject,
@@ -3159,6 +3712,8 @@ impl CommandBus {
             (None, None)
         };
 
+        let preview_telemetry = self.get_project_preview_telemetry_summary(root, 20).await;
+
         let brief = ProjectBriefData {
             project: project.clone(),
             spec,
@@ -3172,6 +3727,7 @@ impl CommandBus {
             active_changes_count,
             constitution_markdown,
             charter_markdown,
+            preview_telemetry,
         };
 
         Ok((serde_json::to_value(brief).unwrap(), vec![]))
@@ -3342,8 +3898,9 @@ impl CommandBus {
         recipe: Option<&WorkspaceRecipe>,
         target_service: Option<&str>,
     ) -> EnvContext {
+        let runtimes_dir = self.profile.effective_runtimes_dir();
         let mut scoped_env = wpmmcc_runtime_mgr::build_scoped_env(
-            &self.profile.runtimes_dir,
+            &runtimes_dir,
             &self.profile.bin_dir,
             "auto",
         );
@@ -3489,6 +4046,11 @@ impl CommandBus {
             return;
         };
 
+        // K16: Hold ProjectWriteLock while updating `.wpmmcc-dev/env-schema.json` during auto-provisioning.
+        let _write_lock = match ProjectWriteLock::acquire(root) {
+            Ok(g) => g,
+            Err(_) => return,
+        };
         let mut auto_keys = Vec::new();
         for var in wpmmcc_env_providers::extract_required_compose_vars(&raw) {
             if ctx.scoped_env.contains_key(&var) {
@@ -3612,6 +4174,11 @@ impl CommandBus {
             EnvAction::Status => {}
         }
 
+        // B3: Hybrid untrusted external project execution gate.
+        if matches!(action, EnvAction::Prepare | EnvAction::Up | EnvAction::Exec) {
+            self.enforce_exec_trust_gate(root, project, caller, matches!(action, EnvAction::Prepare | EnvAction::Up))?;
+        }
+
         let mut ctx = self.build_env_context(
             root,
             project,
@@ -3622,6 +4189,7 @@ impl CommandBus {
         match action {
             EnvAction::Status => {
                 let services = self.orchestrator.status(&ctx, &recipe).await;
+                let preview_telemetry = self.get_project_preview_telemetry_summary(root, 20).await;
                 Ok((
                     serde_json::json!({
                         "project_id": project.project_id,
@@ -3629,7 +4197,8 @@ impl CommandBus {
                         "compose_project_name": format!("wpmmcc-{}", ctx.project_id),
                         "profile": project.profile.as_str(),
                         "services": services,
-                        "allocated_ports": ctx.allocated_ports
+                        "allocated_ports": ctx.allocated_ports,
+                        "preview_telemetry": preview_telemetry
                     }),
                     vec![],
                 ))
@@ -4680,10 +5249,12 @@ impl CommandBus {
         Ok((val, warnings))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_test_run_with_cancel(
         &self,
         root: &Path,
         project: &WpmmccProject,
+        caller: &CallerContext,
         target_id: &str,
         inputs: &BTreeMap<String, String>,
         operation_id: Option<&str>,
@@ -4692,6 +5263,8 @@ impl CommandBus {
         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             return Err(cancelled_cmd_err("测试运行已取消"));
         }
+        // B3: Enforce execution trust gate for external untrusted projects on test.run.
+        self.enforce_exec_trust_gate(root, project, caller, false)?;
         let targets = if root.join("run.json").is_file() {
             wpmmcc_preview_proxy::load_run_targets(root).map_err(|e| CommandError {
                 code: ErrorCode::ValidationFailed,
@@ -4967,14 +5540,31 @@ impl CommandBus {
         rec.status = IssueStatus::ReadyForRetest;
         rec.fix_summary_plain = Some(fix_summary_plain);
         rec.updated_at = now_str;
-        sandbox::atomic_write_json(&path, &rec)
-            .map_err(|e| internal_err(&format!("更新 Issue 失败: {e}")))?;
 
-        if let Some(note) = knowledge_note {
+        // K20: Validate & write `knowledge/{issue_id}.md` FIRST (with rollback if `issues/{issue_id}.json` fails).
+        let kb_rollback: Option<(PathBuf, Option<Vec<u8>>)> = if let Some(note) = knowledge_note {
             let kb_path = sandbox::safe_join_in_sandbox(root, &format!("knowledge/{issue_id}.md"))?;
+            let prev_bytes = fs::read(&kb_path).ok();
             let kb = format!("# {issue_id} 避坑沉淀\n\n{note}\n");
             sandbox::atomic_write_str(&kb_path, &kb)
                 .map_err(|e| internal_err(&format!("沉淀避坑知识失败: {e}")))?;
+            Some((kb_path, prev_bytes))
+        } else {
+            None
+        };
+
+        if let Err(e) = sandbox::atomic_write_json(&path, &rec) {
+            if let Some((kb_path, prev_bytes)) = kb_rollback {
+                match prev_bytes {
+                    Some(old) => {
+                        let _ = wpmmcc_pm_engine::atomic_write_bytes(&kb_path, &old);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&kb_path);
+                    }
+                }
+            }
+            return Err(internal_err(&format!("更新 Issue 失败: {e}")));
         }
 
         self.record_project_write(root, &project.project_id, "issue.resolved", issue_id);
@@ -5098,11 +5688,9 @@ impl CommandBus {
             status: "proposed".to_string(),
             created_at: Utc::now().to_rfc3339(),
         };
-        let json_path = sandbox::safe_join_in_sandbox(root, &format!("changes/{id}/delta.json"))?;
-        sandbox::atomic_write_json(&json_path, &card)
-            .map_err(|e| internal_err(&format!("写入变更提案失败: {e}")))?;
-
+        // K20: Write `changes/{id}/delta.md` FIRST, then atomically commit `changes/{id}/delta.json` (rollback on failure).
         let md_path = sandbox::safe_join_in_sandbox(root, &format!("changes/{id}/delta.md"))?;
+        let json_path = sandbox::safe_join_in_sandbox(root, &format!("changes/{id}/delta.json"))?;
         let md = format!(
             "# 变更提案 {id}：{}\n\n{}\n\n## 涉及规格文件\n{}\n",
             card.title,
@@ -5116,16 +5704,142 @@ impl CommandBus {
         sandbox::atomic_write_str(&md_path, &md)
             .map_err(|e| internal_err(&format!("写入 delta.md 失败: {e}")))?;
 
+        if let Err(e) = sandbox::atomic_write_json(&json_path, &card) {
+            let _ = fs::remove_file(&md_path);
+            if let Some(dir) = md_path.parent() {
+                let _ = fs::remove_dir(dir);
+            }
+            return Err(internal_err(&format!("写入变更提案失败: {e}")));
+        }
+
         self.record_project_write(root, &project.project_id, "change.created", &id);
         Ok((serde_json::to_value(&card).unwrap(), vec![]))
     }
 
-    fn handle_checkpoint_status(
+    fn lookup_project_id_for_root(&self, root: &Path) -> Option<String> {
+        let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let canon_str = canon.to_string_lossy().to_string();
+        let raw_str = root.to_string_lossy().to_string();
+        self.index
+            .list_projects()
+            .ok()?
+            .into_iter()
+            .find(|p| {
+                p.root_path == canon_str
+                    || p.root_path == raw_str
+                    || fs::canonicalize(&p.root_path)
+                        .map(|cp| cp == canon)
+                        .unwrap_or(false)
+            })
+            .map(|p| p.project_id)
+    }
+
+    fn enforce_exec_trust_gate(
         &self,
         root: &Path,
+        project: &WpmmccProject,
+        caller: &CallerContext,
+        human_may_trust_on_run: bool,
+    ) -> Result<(), CommandError> {
+        let indexed = self
+            .index
+            .get_project(&project.project_id)
+            .ok()
+            .flatten();
+        match caller {
+            CallerContext::AgentMcp { .. } => {
+                let is_trusted = match indexed {
+                    Some(p) => p.exec_trusted_by_human,
+                    None => {
+                        // First time seeing an unindexed external workspace -> register as untrusted `opened_existing`.
+                        if self.storage_init_error.is_none() {
+                            let _ = self.index.reindex_project_from_fs(root);
+                            let _ = self.index.set_project_origin_and_trust(
+                                &project.project_id,
+                                "opened_existing",
+                                false,
+                            );
+                        }
+                        false
+                    }
+                };
+                if !is_trusted {
+                    return Err(CommandError {
+                        code: ErrorCode::UntrustedProject,
+                        message: format!(
+                            "项目 `{}` ({}) 为外部来源项目，尚未获得人类执行信任，已拦截 Agent 自动执行",
+                            project.name, project.project_id
+                        ),
+                        hint: "外部来源项目尚未经人类确认信任，请先在桌面端运行或确认信任该项目后再允许 Agent 自动执行命令。".to_string(),
+                        retryable: false,
+                    });
+                }
+            }
+            CallerContext::HumanUi
+            | CallerContext::LocalCli {
+                interactive_tty: true,
+                ..
+            } => {
+                if human_may_trust_on_run && self.storage_init_error.is_none() {
+                    if indexed.is_none() {
+                        let _ = self.index.reindex_project_from_fs(root);
+                    }
+                    let _ = self
+                        .index
+                        .set_project_exec_trusted(&project.project_id, true);
+                }
+            }
+            CallerContext::LocalCli {
+                interactive_tty: false,
+                ..
+            } => {}
+        }
+        Ok(())
+    }
+
+    async fn stop_project_managed_services(&self, root: &Path, project_id: &str) {
+        if root.join(".wpmmcc-dev/pids").is_dir()
+            && let Ok(recipe) = load_workspace_recipe(root)
+        {
+            let ctx = EnvContext {
+                project_id: project_id.to_string(),
+                project_root: root.to_path_buf(),
+                scoped_env: BTreeMap::new(),
+                allocated_ports: BTreeMap::new(),
+                explicit_env_keys: BTreeSet::new(),
+            };
+            for svc in &recipe.services {
+                if root
+                    .join(".wpmmcc-dev/pids")
+                    .join(format!("{}.json", svc.id))
+                    .is_file()
+                    && let Ok(prov) = self.orchestrator.try_resolve(&svc.provider)
+                {
+                    let _ = prov.down(&ctx, svc).await;
+                }
+            }
+        }
+        let _ = wpmmcc_env_providers::process_mgr::cleanup_orphan_services_for_project(root);
+    }
+
+    fn handle_checkpoint_status_for_id(
+        &self,
+        root: &Path,
+        project_id: Option<&str>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
-        let checkpoints = list_checkpoints(root);
-        Ok((serde_json::json!({ "checkpoints": checkpoints }), vec![]))
+        let checkpoints = if let Some(pid) = project_id {
+            checkpoint_cas::list_checkpoints_merged(root, &self.profile.data_dir, pid)
+        } else {
+            checkpoint::list_checkpoints(root)
+        };
+        let needs_recovery = is_workspace_needs_recovery(root);
+        Ok((
+            serde_json::json!({
+                "checkpoints": checkpoints,
+                "needs_recovery": needs_recovery,
+            }),
+            vec![],
+        ))
     }
 
     fn handle_checkpoint_create(
@@ -5135,27 +5849,485 @@ impl CommandBus {
         note: String,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
-        let rec = create_checkpoint(root, &note).map_err(pm_err_to_cmd_err)?;
+        let rec = checkpoint_cas::create_cas_checkpoint(
+            root,
+            &self.profile.data_dir,
+            &project.project_id,
+            &note,
+        )
+        .map_err(pm_err_to_cmd_err)?;
+        let _ = checkpoint_cas::gc_cas_objects(
+            &self.profile.data_dir,
+            &project.project_id,
+            checkpoint_cas::DEFAULT_CAS_GC_PROTECT_SECS,
+        );
         self.echo_suppressor.mark_self_write(root);
-        self.emit("checkpoint.created", Some(&project.project_id), &rec.checkpoint_id);
+        self.emit(
+            "checkpoint.created",
+            Some(&project.project_id),
+            &rec.checkpoint_id,
+        );
         Ok((serde_json::to_value(&rec).unwrap(), vec![]))
     }
 
-    fn handle_checkpoint_restore(
+    fn handle_checkpoint_restore_preview(
         &self,
         root: &Path,
-        project: &WpmmccProject,
+        project_id: Option<&str>,
         checkpoint_id: &str,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let conflicts = if let Some(pid) = project_id {
+            checkpoint_cas::preview_restore_conflicts_merged(
+                root,
+                &self.profile.data_dir,
+                pid,
+                checkpoint_id,
+            )
+            .map_err(pm_err_to_cmd_err)?
+        } else {
+            checkpoint::preview_restore_conflicts(root, checkpoint_id)
+                .map_err(pm_err_to_cmd_err)?
+        };
+        Ok((
+            serde_json::json!({
+                "checkpoint_id": checkpoint_id,
+                "conflict_count": conflicts.len(),
+                "conflicts": conflicts,
+            }),
+            vec![],
+        ))
+    }
+
+    async fn handle_checkpoint_restore_for_root(
+        &self,
+        root: &Path,
+        project_id: Option<&str>,
+        checkpoint_id: &str,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        // A7: Stop running managed services & preview proxies before overwriting project files.
+        let pid_label = project_id.unwrap_or("damaged");
+        self.stop_project_managed_services(root, pid_label).await;
+        self.stop_project_preview_proxies(root).await;
+
+        let _echo_guard = self.echo_suppressor.begin_self_write(root);
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
-        let report = restore_checkpoint(root, checkpoint_id).map_err(pm_err_to_cmd_err)?;
-        self.record_project_write(
-            root,
-            &project.project_id,
-            "checkpoint.restored",
-            &report.restored_checkpoint_id,
-        );
+
+        let report = if let Some(pid) = project_id {
+            checkpoint_cas::restore_checkpoint_merged(
+                root,
+                &self.profile.data_dir,
+                pid,
+                checkpoint_id,
+            )
+            .map_err(pm_err_to_cmd_err)?
+        } else {
+            checkpoint::restore_checkpoint(root, checkpoint_id).map_err(pm_err_to_cmd_err)?
+        };
+
+        clear_workspace_needs_recovery(root);
+
+        // I01: Invalidate stale local & shared sync baselines so restored workspace never looks newer than peers.
+        let invalidated_shared_ids = invalidate_sync_baselines_after_restore(root);
+
+        let effective_pid = load_project(root)
+            .ok()
+            .map(|p| p.project_id)
+            .or_else(|| project_id.map(ToString::to_string));
+        if let Some(ref pid) = effective_pid {
+            self.record_project_write(
+                root,
+                pid,
+                "checkpoint.restored",
+                &report.restored_checkpoint_id,
+            );
+        } else {
+            self.echo_suppressor.mark_self_write(root);
+            self.emit("checkpoint.restored", None, &report.restored_checkpoint_id);
+        }
+
+        // Best-effort cloud rendezvous digest re-report after rollback if logged in & shared projects existed.
+        if !invalidated_shared_ids.is_empty()
+            && let Ok((api_base, token)) = self.require_cloud_session()
+            && let Ok((manifest, _)) = wpmmcc_p2p_sync::sync_bundle::build_sync_manifest(root)
+        {
+            let digest = compute_manifest_blake3(&manifest);
+            let my_addrs = self.active_direct_addrs_if_bound().await;
+            for sid in invalidated_shared_ids {
+                self.best_effort_report_rendezvous(
+                    &api_base,
+                    &token,
+                    &sid,
+                    &my_addrs,
+                    Some(&digest),
+                )
+                .await;
+            }
+        }
+
         Ok((serde_json::to_value(&report).unwrap(), vec![]))
+    }
+
+    fn handle_project_set_exec_trusted(
+        &self,
+        project_id: &str,
+        trusted: bool,
+    ) -> Result<wpmmcc_protocol::IndexedProject, CommandError> {
+        let clean_id = project_id.trim();
+        if clean_id.is_empty() {
+            return Err(invalid_params("project_id 不能为空"));
+        }
+        let existing = self
+            .index
+            .get_project(clean_id)
+            .map_err(pm_err_to_cmd_err)?
+            .ok_or_else(|| CommandError {
+                code: ErrorCode::ProjectNotFound,
+                message: format!("未找到索引项目 `{clean_id}`"),
+                hint: "请先打开或初始化该项目后再设置执行信任状态。".to_string(),
+                retryable: false,
+            })?;
+        self.index
+            .set_project_exec_trusted(&existing.project_id, trusted)
+            .map_err(pm_err_to_cmd_err)?;
+        self.index
+            .get_project(&existing.project_id)
+            .map_err(pm_err_to_cmd_err)?
+            .ok_or_else(|| internal_err("更新项目执行信任状态后未能重新读取项目记录"))
+    }
+
+    async fn collect_running_services(&self) -> Vec<RunningServiceSummary> {
+        let projects = self.index.list_projects().unwrap_or_default();
+        let proxies_snapshot: BTreeMap<String, Option<String>> = {
+            let guard = self.preview_proxies.lock().await;
+            guard
+                .iter()
+                .map(|(k, srv)| (k.clone(), srv.info().proxy_url))
+                .collect()
+        };
+
+        let mut running = Vec::new();
+        for proj in projects {
+            let root = PathBuf::from(&proj.root_path);
+            let pids_dir = root.join(".wpmmcc-dev/pids");
+            if !pids_dir.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&pids_dir) else {
+                continue;
+            };
+            let root_str = root.to_string_lossy().to_string();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(service_id) = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(ToString::to_string)
+                else {
+                    continue;
+                };
+                if let Some(rec) =
+                    wpmmcc_env_providers::process_mgr::read_pid_record(&root, &service_id)
+                    && wpmmcc_env_providers::process_mgr::verify_pid_matches_record(&rec)
+                {
+                    let key = normalize_preview_key(Some(&root_str), &service_id);
+                    let preview_proxy_url = proxies_snapshot.get(&key).cloned().flatten();
+                    running.push(RunningServiceSummary {
+                        project_id: proj.project_id.clone(),
+                        project_name: proj.name.clone(),
+                        service_id,
+                        pid: Some(rec.pid),
+                        port: rec.port,
+                        preview_proxy_url,
+                    });
+                }
+            }
+        }
+        running
+    }
+
+    async fn handle_running_services_stop_all(&self) -> serde_json::Value {
+        let before = self.collect_running_services().await;
+        let projects = self.index.list_projects().unwrap_or_default();
+        for proj in &projects {
+            let root = Path::new(&proj.root_path);
+            if root.is_dir() {
+                self.stop_project_managed_services(root, &proj.project_id)
+                    .await;
+            }
+        }
+        self.orchestrator.stop_all().await;
+        self.stop_all_preview_proxies().await;
+        self.emit(
+            "env.services.stopped_all",
+            None,
+            format!("stopped={}", before.len()),
+        );
+        serde_json::json!({
+            "stopped_count": before.len(),
+            "stopped_services": before,
+        })
+    }
+
+    fn handle_adapter_preview(
+        &self,
+        project_dir: Option<&Path>,
+        agent_id: &str,
+        scope: &str,
+        uninstall: bool,
+    ) -> Result<wpmmcc_protocol::AdapterChangePreview, String> {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
+        let resolved_proj = project_dir.and_then(sandbox::find_project_root);
+        let proj_arg = resolved_proj.as_deref().or(project_dir);
+        if uninstall {
+            wpmmcc_agent_adapters::preview_adapter_uninstall(
+                &home,
+                proj_arg,
+                agent_id,
+                scope,
+                Some(&adapters_override),
+            )
+        } else {
+            let mcp_bin = self.resolve_effective_mcp_bin();
+            let extra_args = self.mcp_extra_args();
+            wpmmcc_agent_adapters::preview_adapter_install(
+                &home,
+                proj_arg,
+                &mcp_bin,
+                &extra_args,
+                agent_id,
+                scope,
+                Some(&adapters_override),
+            )
+        }
+    }
+
+    async fn handle_manage_operation(
+        &self,
+        caller: &CallerContext,
+        action: &str,
+        operation_id: &str,
+        wait_ms: Option<u32>,
+    ) -> Result<(serde_json::Value, Option<String>), CommandError> {
+        let clean_op_id = operation_id.trim();
+        if clean_op_id.is_empty() {
+            return Err(invalid_params("operation_id 不能为空"));
+        }
+        let clean_action = action.trim().to_ascii_lowercase();
+        if !matches!(clean_action.as_str(), "get" | "wait" | "cancel") {
+            return Err(invalid_params(&format!(
+                "不支持的 manage_operation action `{action}`（允许：get、wait、cancel）"
+            )));
+        }
+
+        let op = self
+            .index
+            .get_operation(clean_op_id)
+            .map_err(pm_err_to_cmd_err)?
+            .ok_or_else(|| CommandError {
+                code: ErrorCode::ProjectNotFound,
+                message: format!("操作 `{clean_op_id}` 不存在"),
+                hint: "请确认 operation_id 是否正确。".to_string(),
+                retryable: false,
+            })?;
+
+        // Enforce single-project `cwd` jail for MCP callers.
+        if let CallerContext::AgentMcp {
+            session_project_id, ..
+        } = caller
+        {
+            let bound = session_project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CommandError {
+                    code: ErrorCode::AuthScopeViolation,
+                    message: "MCP 会话未绑定有效项目 (session_project_id=None)".to_string(),
+                    hint: "请在项目目录内启动 wpmmcc-dev-mcp。".to_string(),
+                    retryable: false,
+                })?;
+            if op.project_id.as_deref() != Some(bound) {
+                return Err(CommandError {
+                    code: ErrorCode::AuthScopeViolation,
+                    message: "跨项目越权访问被拦截：目标 operation 不属于当前 MCP 会话绑定项目"
+                        .to_string(),
+                    hint: "仅允许管理当前项目作用域内的操作。".to_string(),
+                    retryable: false,
+                });
+            }
+        }
+
+        let op_pid = op.project_id.clone();
+        match clean_action.as_str() {
+            "get" => Ok((
+                serde_json::json!({
+                    "operation": op,
+                    "completed": op.state.is_terminal(),
+                }),
+                op_pid,
+            )),
+            "wait" => {
+                let clamped = wait_ms.unwrap_or(30_000).clamp(1, owner::MAX_BOUNDED_WAIT_MS);
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped as u64);
+                let mut current = op;
+                while !current.state.is_terminal() {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let step = deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(100));
+                    if let Some(notify) = self.get_operation_notifier(clean_op_id) {
+                        let _ = tokio::time::timeout(step, notify.notified()).await;
+                    } else {
+                        tokio::time::sleep(step).await;
+                    }
+                    if let Ok(Some(latest)) = self.index.get_operation(clean_op_id) {
+                        current = latest;
+                    } else {
+                        break;
+                    }
+                }
+                Ok((
+                    serde_json::json!({
+                        "operation": current,
+                        "completed": current.state.is_terminal(),
+                    }),
+                    op_pid,
+                ))
+            }
+            "cancel" => {
+                if !op.state.is_terminal() {
+                    let _ = self.trigger_cancellation(clean_op_id);
+                    let now_ms = Utc::now().timestamp_millis();
+                    let execs = self
+                        .index
+                        .list_executions_for_operation(clean_op_id)
+                        .unwrap_or_default();
+                    for exec in execs {
+                        if !exec.state.is_terminal() {
+                            if let Some(pid) = exec.pid {
+                                let _ =
+                                    wpmmcc_env_providers::process_mgr::kill_process_group_force(pid)
+                                        .await;
+                            }
+                            let _ = self.index.update_execution(
+                                &exec.execution_id,
+                                OperationState::Cancelled,
+                                None,
+                                None,
+                                None,
+                                Some(now_ms),
+                            );
+                        }
+                    }
+                    let cancel_err = CommandError {
+                        code: ErrorCode::InternalError,
+                        message: "操作已被取消".to_string(),
+                        hint: "操作已收到取消请求并终止关联进程组。".to_string(),
+                        retryable: false,
+                    };
+                    let _ = self.index.update_operation_state(
+                        clean_op_id,
+                        OperationState::Cancelled,
+                        op.result_json.as_ref(),
+                        Some(&cancel_err),
+                        now_ms,
+                    );
+                    let _ = self.emit_scoped(
+                        "operation.cancelled",
+                        op.project_id.as_deref(),
+                        op.env_project_id.as_deref(),
+                        Some(clean_op_id),
+                        serde_json::json!({ "command_id": op.command_id }),
+                    );
+                    self.finish_operation_notifier(clean_op_id);
+                }
+                let updated = self
+                    .index
+                    .get_operation(clean_op_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(op);
+                Ok((
+                    serde_json::json!({
+                        "operation": updated,
+                        "completed": updated.state.is_terminal(),
+                    }),
+                    op_pid,
+                ))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn build_cloud_session_info_from_me(
+        &self,
+        api_base_url: String,
+        fallback_email: Option<String>,
+        device_id: Option<String>,
+        val: &serde_json::Value,
+    ) -> CloudSessionInfo {
+        let rem_bytes = val["relay_remaining_bytes"].as_i64().unwrap_or(0);
+        CloudSessionInfo {
+            logged_in: true,
+            api_base_url: Some(api_base_url),
+            user_id: val["user_id"].as_str().map(ToString::to_string),
+            email: val["email"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or(fallback_email),
+            is_paid_member: val["is_paid_member"].as_bool().unwrap_or(false),
+            membership_expires_at: val["membership_expires_at"]
+                .as_str()
+                .map(ToString::to_string),
+            published_templates_count: val["published_templates_count"].as_u64().unwrap_or(0) as u32,
+            published_templates_limit: val["published_templates_limit"].as_u64().unwrap_or(100)
+                as u32,
+            shared_projects_count: val["shared_projects_count"].as_u64().unwrap_or(0) as u32,
+            shared_projects_limit: val["shared_projects_limit"].as_u64().unwrap_or(100) as u32,
+            max_members_per_project: val["max_members_per_project"].as_u64().unwrap_or(5) as u32,
+            relay_included_gb: val["relay_included_gb"].as_f64().unwrap_or(0.0),
+            relay_topup_gb: val["relay_topup_gb"].as_f64().unwrap_or(0.0),
+            relay_remaining_gb: val["relay_remaining_gb"].as_f64().unwrap_or(0.0),
+            relay_remaining_bytes: rem_bytes.to_string(),
+            relay_max_mbps: val["relay_max_mbps"].as_u64().unwrap_or(10) as u32,
+            node_id: self.identity.node_id.clone(),
+            device_id: device_id.or_else(|| val["device_id"].as_str().map(ToString::to_string)),
+        }
+    }
+
+    async fn fetch_and_verify_cloud_me(
+        &self,
+        base: &str,
+        token: &str,
+    ) -> Result<serde_json::Value, CommandError> {
+        let client = build_http_client(10)?;
+        let url = format!("{}/v1/me", base.trim_end_matches('/'));
+        let resp = client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| cloud_transport_err("验证云端账号会话 (/v1/me)", &e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_cloud_http_error(
+                status,
+                &body,
+                "云端账号会话验证失败，未保存凭据",
+            ));
+        }
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| internal_err(&format!("解析云端 /v1/me 响应失败: {e}")))
     }
 
     async fn handle_cloud_session_status(&self) -> CloudSessionInfo {
@@ -5165,7 +6337,9 @@ impl CommandBus {
             .secrets
             .get_account_secret("access_token")
             .ok()
-            .flatten();
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let (Some(session_meta), Some(tok)) = (meta, token) else {
             return offline_free_session(self.identity.node_id.clone(), None, None, false);
@@ -5176,22 +6350,26 @@ impl CommandBus {
             .no_proxy()
             .build()
         else {
-            return offline_free_session(
+            let mut info = offline_free_session(
                 self.identity.node_id.clone(),
                 Some(session_meta.api_base_url),
                 Some(session_meta.email),
                 true,
             );
+            info.device_id = session_meta.device_id;
+            return info;
         };
 
         let url = format!("{}/v1/me", session_meta.api_base_url.trim_end_matches('/'));
         let Ok(resp) = client.get(url).bearer_auth(&tok).send().await else {
-            return offline_free_session(
+            let mut info = offline_free_session(
                 self.identity.node_id.clone(),
                 Some(session_meta.api_base_url),
                 Some(session_meta.email),
                 true,
             );
+            info.device_id = session_meta.device_id;
+            return info;
         };
         if !resp.status().is_success() {
             return offline_free_session(
@@ -5202,39 +6380,22 @@ impl CommandBus {
             );
         }
         let Ok(val) = resp.json::<serde_json::Value>().await else {
-            return offline_free_session(
+            let mut info = offline_free_session(
                 self.identity.node_id.clone(),
                 Some(session_meta.api_base_url),
                 Some(session_meta.email),
                 true,
             );
+            info.device_id = session_meta.device_id;
+            return info;
         };
 
-        let rem_bytes = val["relay_remaining_bytes"].as_i64().unwrap_or(0);
-        CloudSessionInfo {
-            logged_in: true,
-            api_base_url: Some(session_meta.api_base_url),
-            user_id: val["user_id"].as_str().map(ToString::to_string),
-            email: val["email"]
-                .as_str()
-                .map(ToString::to_string)
-                .or(Some(session_meta.email)),
-            is_paid_member: val["is_paid_member"].as_bool().unwrap_or(false),
-            membership_expires_at: val["membership_expires_at"]
-                .as_str()
-                .map(ToString::to_string),
-            published_templates_count: val["published_templates_count"].as_u64().unwrap_or(0) as u32,
-            published_templates_limit: val["published_templates_limit"].as_u64().unwrap_or(100) as u32,
-            shared_projects_count: val["shared_projects_count"].as_u64().unwrap_or(0) as u32,
-            shared_projects_limit: val["shared_projects_limit"].as_u64().unwrap_or(100) as u32,
-            max_members_per_project: val["max_members_per_project"].as_u64().unwrap_or(5) as u32,
-            relay_included_gb: val["relay_included_gb"].as_f64().unwrap_or(0.0),
-            relay_topup_gb: val["relay_topup_gb"].as_f64().unwrap_or(0.0),
-            relay_remaining_gb: val["relay_remaining_gb"].as_f64().unwrap_or(0.0),
-            relay_remaining_bytes: rem_bytes.to_string(),
-            relay_max_mbps: val["relay_max_mbps"].as_u64().unwrap_or(10) as u32,
-            node_id: self.identity.node_id.clone(),
-        }
+        self.build_cloud_session_info_from_me(
+            session_meta.api_base_url,
+            Some(session_meta.email),
+            session_meta.device_id,
+            &val,
+        )
     }
 
     async fn handle_cloud_login(
@@ -5243,26 +6404,144 @@ impl CommandBus {
         email: &str,
         access_token: &str,
     ) -> Result<CloudSessionInfo, CommandError> {
-        let base = api_base_url.trim().trim_end_matches('/').to_string();
+        let base_raw = api_base_url.trim().trim_end_matches('/');
         let mail = email.trim().to_string();
         let tok = access_token.trim().to_string();
-        if base.is_empty() || mail.is_empty() || tok.is_empty() {
+        if base_raw.is_empty() || mail.is_empty() || tok.is_empty() {
             return Err(invalid_params("官网地址、邮箱与 Access Token 均不能为空"));
         }
 
+        // K30: Enforce cloud API URL allowlist & verify `/v1/me` BEFORE persisting credentials.
+        let base = validate_cloud_api_url(base_raw, false)?;
+        let me = self.fetch_and_verify_cloud_me(&base, &tok).await?;
+        let authoritative_email = me["email"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or(mail);
+        let device_id = me["device_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
         let meta = CloudSessionMeta {
-            api_base_url: base,
-            email: mail,
+            api_base_url: base.clone(),
+            email: authoritative_email.clone(),
             updated_at: Utc::now().to_rfc3339(),
+            device_id: device_id.clone(),
         };
-        sandbox::atomic_write_json(&self.profile.data_dir.join("cloud-session.json"), &meta)
-            .map_err(|e| internal_err(&format!("保存云端会话配置失败: {e}")))?;
+        // Persist keyring secret first so a keyring error does not leave orphaned cloud-session.json.
         self.secrets
             .set_account_secret("access_token", &tok)
             .map_err(pm_err_to_cmd_err)?;
+        sandbox::atomic_write_json(&self.profile.data_dir.join("cloud-session.json"), &meta)
+            .map_err(|e| internal_err(&format!("保存云端会话配置失败: {e}")))?;
 
         self.emit("cloud.logged_in", None, &meta.email);
-        Ok(self.handle_cloud_session_status().await)
+        Ok(self.build_cloud_session_info_from_me(base, Some(authoritative_email), device_id, &me))
+    }
+
+    async fn handle_cloud_auth_exchange_code(
+        &self,
+        api_base_url: &str,
+        code: &str,
+        code_verifier: Option<&str>,
+        device_name: Option<&str>,
+        allow_custom_api_url: bool,
+    ) -> Result<CloudSessionInfo, CommandError> {
+        let clean_code = code.trim();
+        if clean_code.is_empty() {
+            return Err(invalid_params("桌面一次性换取码 code 不能为空"));
+        }
+        let base = validate_cloud_api_url(api_base_url, allow_custom_api_url)?;
+        let client = build_http_client(15)?;
+        let exchange_url = format!("{base}/v1/auth/desktop-exchange");
+        let mut body = serde_json::json!({ "code": clean_code });
+        if let Some(verifier) = code_verifier.map(str::trim).filter(|s| !s.is_empty()) {
+            body["code_verifier"] = serde_json::Value::String(verifier.to_string());
+        }
+        if let Some(dname) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
+            body["device_name"] = serde_json::Value::String(dname.to_string());
+        }
+
+        let resp = client
+            .post(&exchange_url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| cloud_transport_err("核销桌面一次性换取码 (/v1/auth/desktop-exchange)", &e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(map_cloud_http_error(
+                status,
+                &err_body,
+                "核销桌面一次性换取码失败",
+            ));
+        }
+        let exchanged: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| internal_err(&format!("解析桌面换取码响应失败: {e}")))?;
+        let access_token = exchanged["access_token"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| internal_err("云端换取响应缺少 access_token"))?
+            .to_string();
+        let exchange_device_id = exchanged["device_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let exchange_email = exchanged["email"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        // K30 / B5: Verify issued desktop token via `/v1/me` BEFORE persisting credentials.
+        let me = self.fetch_and_verify_cloud_me(&base, &access_token).await?;
+        let authoritative_email = me["email"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(exchange_email)
+            .unwrap_or_default();
+        let device_id = exchange_device_id.or_else(|| {
+            me["device_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
+
+        let meta = CloudSessionMeta {
+            api_base_url: base.clone(),
+            email: authoritative_email.clone(),
+            updated_at: Utc::now().to_rfc3339(),
+            device_id: device_id.clone(),
+        };
+        self.secrets
+            .set_account_secret("access_token", &access_token)
+            .map_err(pm_err_to_cmd_err)?;
+        sandbox::atomic_write_json(&self.profile.data_dir.join("cloud-session.json"), &meta)
+            .map_err(|e| internal_err(&format!("保存云端会话配置失败: {e}")))?;
+
+        self.emit("cloud.logged_in", None, &meta.email);
+        Ok(self.build_cloud_session_info_from_me(
+            base,
+            if authoritative_email.is_empty() {
+                None
+            } else {
+                Some(authoritative_email)
+            },
+            device_id,
+            &me,
+        ))
     }
 
     fn handle_diagnostics_export(
@@ -5279,8 +6558,9 @@ impl CommandBus {
         let mcp_bin = self.resolve_effective_mcp_bin();
         let hw = self.get_cached_hardware_report();
         let prof = self.profile.to_runtime_info();
+        let runtimes_dir = self.profile.effective_runtimes_dir();
         let catalog = wpmmcc_runtime_mgr::list_runtime_catalog(
-            &self.profile.runtimes_dir,
+            &runtimes_dir,
             &self.profile.bin_dir,
             None,
         );
@@ -5381,18 +6661,78 @@ impl CommandBus {
         })
     }
 
-    fn handle_cloud_logout(&self) -> Result<CloudSessionInfo, CommandError> {
+    async fn handle_cloud_logout(&self) -> Result<(CloudSessionInfo, Vec<AdvisoryWarning>), CommandError> {
+        let mut warnings = Vec::new();
         let meta_path = self.profile.data_dir.join("cloud-session.json");
-        if meta_path.is_file() {
-            let _ = fs::remove_file(meta_path);
+        let existing_meta: Option<CloudSessionMeta> = read_json_optional(&meta_path);
+        let existing_token = self
+            .secrets
+            .get_account_secret("access_token")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // K28: Revoke ONLY the current desktop Bearer session on the server before wiping local credentials.
+        if let (Some(meta), Some(tok)) = (existing_meta, existing_token)
+            && !meta.api_base_url.trim().is_empty()
+        {
+            let logout_url = format!("{}/v1/auth/logout", meta.api_base_url.trim_end_matches('/'));
+            match build_http_client(8) {
+                Ok(client) => match client.post(&logout_url).bearer_auth(&tok).send().await {
+                    Ok(resp) if resp.status().is_success() => {}
+                    Ok(resp)
+                        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                            || resp.status() == reqwest::StatusCode::FORBIDDEN => {}
+                    Ok(resp) => {
+                        warnings.push(AdvisoryWarning {
+                            code: "CLOUD_LOGOUT_SERVER_UNREACHABLE".to_string(),
+                            message: format!(
+                                "服务端吊销当前会话返回异常状态 {}，已继续清除本地登录凭据。",
+                                resp.status()
+                            ),
+                        });
+                    }
+                    Err(e) => {
+                        warnings.push(AdvisoryWarning {
+                            code: "CLOUD_LOGOUT_SERVER_UNREACHABLE".to_string(),
+                            message: format!(
+                                "离线或服务端不可达导致远端会话未能及时吊销 ({e})，已清除本地登录凭据。"
+                            ),
+                        });
+                    }
+                },
+                Err(e) => {
+                    warnings.push(AdvisoryWarning {
+                        code: "CLOUD_LOGOUT_SERVER_UNREACHABLE".to_string(),
+                        message: format!(
+                            "构建登出 HTTP 客户端失败 ({})，已继续清除本地登录凭据。",
+                            e.message
+                        ),
+                    });
+                }
+            }
         }
-        let _ = self.secrets.set_account_secret("access_token", "");
+
+        // K28: Propagate local credential cleanup errors (never swallow with `let _ =`!).
+        match fs::remove_file(&meta_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(internal_err(&format!(
+                    "删除本地云端会话文件 `{}` 失败: {e}",
+                    meta_path.display()
+                )));
+            }
+        }
+        self.secrets
+            .delete_account_secret("access_token")
+            .map_err(pm_err_to_cmd_err)?;
+
         self.emit("cloud.logged_out", None, "logout");
-        Ok(offline_free_session(
-            self.identity.node_id.clone(),
-            None,
-            None,
-            false,
+        Ok((
+            offline_free_session(self.identity.node_id.clone(), None, None, false),
+            warnings,
         ))
     }
 
@@ -5407,10 +6747,19 @@ impl CommandBus {
         {
             return m.api_base_url.trim().trim_end_matches('/').to_string();
         }
-        "https://api.wpmmcc.dev".to_string()
+        OFFICIAL_CLOUD_API_BASE_URL.to_string()
     }
 
-    fn optional_cloud_token(&self) -> Option<String> {
+    /// K28: Only return the stored Bearer token when `cloud-session.json` exists AND its
+    /// normalized `api_base_url` matches `target_api_base` (preventing cross-host token leakage).
+    fn optional_cloud_token(&self, target_api_base: &str) -> Option<String> {
+        let meta: CloudSessionMeta =
+            read_json_optional(&self.profile.data_dir.join("cloud-session.json"))?;
+        let saved_base = meta.api_base_url.trim().trim_end_matches('/');
+        let target_base = target_api_base.trim().trim_end_matches('/');
+        if saved_base.is_empty() || !saved_base.eq_ignore_ascii_case(target_base) {
+            return None;
+        }
         self.secrets
             .get_account_secret("access_token")
             .ok()
@@ -5448,7 +6797,7 @@ impl CommandBus {
         if !query_params.is_empty() {
             req = req.query(&query_params);
         }
-        if let Some(tok) = self.optional_cloud_token() {
+        if let Some(tok) = self.optional_cloud_token(&base) {
             req = req.bearer_auth(tok);
         }
         let resp = req
@@ -5496,7 +6845,7 @@ impl CommandBus {
         let client = build_http_client(60)?;
 
         let mut acquire_req = client.post(&acquire_url);
-        if let Some(tok) = self.optional_cloud_token() {
+        if let Some(tok) = self.optional_cloud_token(&base) {
             acquire_req = acquire_req.bearer_auth(tok);
         }
         let acquire_resp = acquire_req
@@ -5524,6 +6873,8 @@ impl CommandBus {
             package_signature_b64: Option<String>,
             #[serde(default)]
             registry_public_key_b64: Option<String>,
+            #[serde(default)]
+            is_official: bool,
         }
         let acquired: AcquireApiResp = acquire_resp
             .json()
@@ -5688,8 +7039,19 @@ impl CommandBus {
         drop(guard);
 
         let dest = PathBuf::from(&rep.project_dir);
+        let _ = ensure_wpmmcc_dev_gitignore(&dest);
         self.echo_suppressor.mark_self_write(&dest);
         let _ = self.index.reindex_project_from_fs(&dest);
+        let is_official_trusted = is_official_cloud_api_base(&base) && acquired.is_official;
+        let _ = self.index.set_project_origin_and_trust(
+            &rep.project.project_id,
+            if is_official_trusted {
+                "official_template"
+            } else {
+                "template_import"
+            },
+            is_official_trusted,
+        );
         self.emit(
             "project.imported",
             Some(&rep.project.project_id),
@@ -5932,15 +7294,39 @@ impl CommandBus {
             return Ok((trimmed.to_string(), false));
         }
 
+        let norm_base = api_base.trim().trim_end_matches('/');
+
+        // A8 / K30: Official template registry MUST match the compiled-in Ed25519 root public key
+        // (never silent TOFU).
+        if is_official_cloud_api_base(norm_base) {
+            let official_root = std::env::var("WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_B64")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| OFFICIAL_TEMPLATE_REGISTRY_ROOT_PUBKEY_B64.to_string());
+            if advertised_pubkey_b64 != official_root {
+                return Err(CommandError {
+                    code: ErrorCode::AuthScopeViolation,
+                    message: format!(
+                        "官方模板注册表 `{norm_base}` 返回的 Ed25519 公钥与客户端内置根公钥不一致，已阻断安装"
+                    ),
+                    hint: "检测到官方模板注册表公钥异常，请升级客户端或核对 WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_B64 / WPMMCC_TEMPLATE_REGISTRY_PUBKEY。".to_string(),
+                    retryable: false,
+                });
+            }
+            return Ok((official_root, false));
+        }
+
+        // Non-official registries: still validate local pin store fail-closed (M-04) and DISABLE silent TOFU (A8 / K30).
         let pins = self.load_trusted_template_registries()?;
-        if let Some(existing) = pins.get(api_base) {
+        if let Some(existing) = pins.get(norm_base) {
             if existing != advertised_pubkey_b64 {
                 return Err(CommandError {
                     code: ErrorCode::AuthScopeViolation,
                     message: format!(
-                        "模板注册表 `{api_base}` 的 Ed25519 公钥发生未授权变更（TOFU 校验失败），已阻断安装"
+                        "模板注册表 `{norm_base}` 的 Ed25519 公钥发生未授权变更，已阻断安装"
                     ),
-                    hint: "如确认官网轮换了签名公钥，请人工核验后执行 `wpmmcc-dev template trust-reset`（或在桌面端重置信任钉扎）或设置 WPMMCC_TEMPLATE_REGISTRY_PUBKEY。"
+                    hint: "如确认该仓库轮换了签名公钥，请人工核验后执行 `wpmmcc-dev template trust-reset`（或在桌面端重置信任钉扎）或设置 WPMMCC_TEMPLATE_REGISTRY_PUBKEY。"
                         .to_string(),
                     retryable: false,
                 });
@@ -5948,7 +7334,15 @@ impl CommandBus {
             return Ok((existing.clone(), false));
         }
 
-        Ok((advertised_pubkey_b64.to_string(), true))
+        Err(CommandError {
+            code: ErrorCode::AuthScopeViolation,
+            message: format!(
+                "非官方模板注册表 `{norm_base}` 尚未显式信任（已禁用静默 TOFU），已阻断安装；对端声明公钥: {advertised_pubkey_b64}"
+            ),
+            hint: "请人工核验该非官方仓库的 Ed25519 公钥后，通过环境变量 WPMMCC_TEMPLATE_REGISTRY_PUBKEY 显式固定公钥或先完成人工信任钉扎后再安装。"
+                .to_string(),
+            retryable: false,
+        })
     }
 
     fn pin_template_registry_pubkey(
@@ -5958,9 +7352,12 @@ impl CommandBus {
     ) -> Result<(), CommandError> {
         let path = self.trusted_template_registries_path();
         let mut pins = self.load_trusted_template_registries()?;
-        pins.insert(api_base.to_string(), pubkey_b64.to_string());
+        pins.insert(
+            api_base.trim().trim_end_matches('/').to_string(),
+            pubkey_b64.to_string(),
+        );
         sandbox::atomic_write_json(&path, &pins)
-            .map_err(|e| internal_err(&format!("保存模板注册表 TOFU 公钥缓存失败: {e}")))?;
+            .map_err(|e| internal_err(&format!("保存模板注册表公钥缓存失败: {e}")))?;
         Ok(())
     }
 
@@ -5994,6 +7391,151 @@ impl CommandBus {
         }))
     }
 
+    async fn handle_cloud_invitation_list(&self) -> Result<serde_json::Value, CommandError> {
+        let (base, token) = self.require_cloud_session()?;
+        let url = format!("{base}/v1/shared-projects/invitations");
+        let client = build_http_client(15)?;
+        let resp = client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| cloud_transport_err("获取协作邀请列表", &e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_cloud_http_error(status, &body, "获取协作邀请列表失败"));
+        }
+
+        #[derive(Deserialize)]
+        struct RawInvitationItem {
+            invitation_id: String,
+            shared_project_id: String,
+            #[serde(default)]
+            project_name: String,
+            #[serde(default)]
+            inviter_user_id: String,
+            #[serde(default)]
+            inviter_email: String,
+            #[serde(default)]
+            role: Option<String>,
+            status: String,
+            created_at: String,
+            #[serde(default)]
+            expires_at: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct InvitationsApiResp {
+            #[serde(default)]
+            invitations: Vec<RawInvitationItem>,
+        }
+        let parsed: InvitationsApiResp = resp
+            .json()
+            .await
+            .map_err(|e| internal_err(&format!("解析协作邀请列表响应失败: {e}")))?;
+        let items: Vec<CloudInvitationItem> = parsed
+            .invitations
+            .into_iter()
+            .map(|r| CloudInvitationItem {
+                invitation_id: r.invitation_id,
+                shared_project_id: r.shared_project_id,
+                project_name: r.project_name,
+                inviter_user_id: r.inviter_user_id,
+                inviter_email: r.inviter_email,
+                role: r
+                    .role
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "collaborator".to_string()),
+                status: r.status,
+                created_at: r.created_at,
+                expires_at: r.expires_at,
+            })
+            .collect();
+
+        Ok(serde_json::json!({ "invitations": items }))
+    }
+
+    async fn handle_cloud_invitation_respond(
+        &self,
+        invitation_id: &str,
+        accept: bool,
+    ) -> Result<serde_json::Value, CommandError> {
+        let clean_id = validate_safe_remote_id(invitation_id, "invitation_id")?;
+        let (base, token) = self.require_cloud_session()?;
+        let action = if accept { "accept" } else { "decline" };
+        let url = format!("{base}/v1/shared-projects/invitations/{clean_id}/{action}");
+        let client = build_http_client(15)?;
+        let resp = client
+            .post(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| cloud_transport_err("响应协作邀请", &e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_cloud_http_error(status, &body, "响应协作邀请失败"));
+        }
+        let body: serde_json::Value = resp.json().await.unwrap_or_else(|_| {
+            serde_json::json!({
+                "ok": true,
+                "invitation_id": clean_id,
+                "accepted": accept,
+            })
+        });
+        self.emit(
+            "cloud.invitation.responded",
+            None,
+            format!("{clean_id}:{action}"),
+        );
+        Ok(body)
+    }
+
+    async fn handle_cloud_shared_project_invite(
+        &self,
+        shared_project_id: &str,
+        email: &str,
+        role: Option<&str>,
+    ) -> Result<serde_json::Value, CommandError> {
+        let clean_proj_id = validate_safe_remote_id(shared_project_id, "shared_project_id")?;
+        let clean_email = email.trim();
+        if clean_email.is_empty() {
+            return Err(invalid_params("受邀协作者邮箱或用户 ID 不能为空"));
+        }
+        let (base, token) = self.require_cloud_session()?;
+        let url = format!("{base}/v1/shared-projects/{clean_proj_id}/invitations");
+        let client = build_http_client(15)?;
+        let mut req_body = serde_json::json!({ "email_or_id": clean_email });
+        if let Some(r) = role.map(str::trim).filter(|s| !s.is_empty()) {
+            req_body["role"] = serde_json::Value::String(r.to_string());
+        }
+        let resp = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&req_body)
+            .send()
+            .await
+            .map_err(|e| cloud_transport_err("发送共享项目协作邀请", &e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_cloud_http_error(
+                status,
+                &body,
+                "发送共享项目协作邀请失败",
+            ));
+        }
+        let body: serde_json::Value = resp.json().await.unwrap_or_else(|_| {
+            serde_json::json!({
+                "ok": true,
+                "shared_project_id": clean_proj_id,
+                "email_or_id": clean_email,
+            })
+        });
+        self.emit("cloud.invitation.created", None, &clean_proj_id);
+        Ok(body)
+    }
+
     async fn request_cloud_relay_ticket(
         &self,
         client: &reqwest::Client,
@@ -6001,8 +7543,12 @@ impl CommandBus {
         token: &str,
         shared_project_id: &str,
         relay_url: Option<&str>,
+        requested_bytes: Option<u64>,
     ) -> Result<RelayTicket, CommandError> {
         let mut req_body = serde_json::json!({ "node_id": self.identity.node_id });
+        if let Some(bytes) = requested_bytes.filter(|&b| b > 0) {
+            req_body["requested_bytes"] = serde_json::json!(bytes);
+        }
         if let Some(r_url) = relay_url.map(str::trim).filter(|s| !s.is_empty()) {
             let health_url = format!("{}/health", r_url.trim_end_matches('/'));
             if let Ok(resp) = tokio::time::timeout(
@@ -6048,6 +7594,28 @@ impl CommandBus {
             .await
             .map_err(|e| internal_err(&format!("解析 RelayTicket 响应失败: {e}")))?;
         Ok(parsed.ticket)
+    }
+
+    /// F-05: Best-effort release of an exhausted relay reservation so unused bytes return to quota
+    /// before requesting a rollover ticket.
+    async fn release_cloud_relay_reservation(
+        &self,
+        client: &reqwest::Client,
+        relay_url: &str,
+        ticket: &RelayTicket,
+    ) {
+        let Ok(hdr) = ticket.to_header_b64() else {
+            return;
+        };
+        let url = format!(
+            "{}/v1/relay/reservations/release",
+            relay_url.trim_end_matches('/')
+        );
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.post(&url).header("X-Relay-Ticket", hdr).send(),
+        )
+        .await;
     }
 
     fn project_e2ee_key_path(&self, shared_project_id: &str) -> PathBuf {
@@ -6176,6 +7744,7 @@ impl CommandBus {
                             token,
                             &clean_proj_id,
                             Some(relay_trimmed),
+                            None,
                         )
                         .await
                     {
@@ -6397,6 +7966,217 @@ impl CommandBus {
         Ok(warnings)
     }
 
+    fn p2p_pull_cache_dir(&self) -> PathBuf {
+        self.profile.data_dir.join("p2p-pull-cache")
+    }
+
+    fn p2p_pull_cache_path(
+        &self,
+        clean_proj_id: &str,
+        clean_tid: &str,
+        blake3_hex: &str,
+    ) -> Option<PathBuf> {
+        let hex = blake3_hex.trim().to_ascii_lowercase();
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(
+            self.p2p_pull_cache_dir()
+                .join(format!("{clean_proj_id}_{clean_tid}_{hex}.bin")),
+        )
+    }
+
+    /// F03 扩展 + F-03: Local P2P sync bundle packing with optional automatic `.wpmmcc-dev/sync-baseline.json`
+    /// & tombstone log management.
+    fn handle_p2p_sync_pack(
+        &self,
+        project_root: &Path,
+        output_path: &str,
+        base_manifest_path: Option<&str>,
+        use_baseline: Option<bool>,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let out_trim = output_path.trim();
+        if out_trim.is_empty() {
+            return Err(invalid_params("同步包输出路径 output_path 不能为空"));
+        }
+        let mut warnings = Vec::new();
+        let local_base_path = local_sync_baseline_path(project_root);
+        let local_tomb_path = local_sync_tombstones_path(project_root);
+
+        match use_baseline {
+            Some(incremental_mode) => {
+                let prev_base = read_json_optional::<SyncManifest>(&local_base_path);
+                let existing_tombstones = load_tombstone_log(&local_tomb_path);
+                let pack_opts = SyncPackOptions {
+                    include_all_files: !incremental_mode,
+                    tombstone_base: prev_base.as_ref(),
+                    tombstones: &existing_tombstones,
+                    bounds: SyncBoundsConfig::from_env(),
+                };
+                let (rep, new_manifest) =
+                    pack_sync_bundle_with_options(project_root, Path::new(out_trim), &pack_opts)
+                        .map_err(p2p_err_to_cmd_err)?;
+
+                let present: BTreeSet<String> = new_manifest.files.keys().cloned().collect();
+                let next_tombstones = if let Some(ref base) = prev_base {
+                    let newly_deleted: Vec<String> = base
+                        .files
+                        .keys()
+                        .filter(|k| !present.contains(*k))
+                        .cloned()
+                        .collect();
+                    update_tombstone_log(&existing_tombstones, base, &newly_deleted, &present)
+                } else {
+                    existing_tombstones
+                        .into_iter()
+                        .filter(|t| !present.contains(&t.path))
+                        .collect()
+                };
+                if let Err(e) = save_tombstone_log(&local_tomb_path, &next_tombstones) {
+                    warnings.push(AdvisoryWarning {
+                        code: "P2P_TOMBSTONE_PERSIST_FAILED".to_string(),
+                        message: format!(
+                            "同步包已打包但写入本地删除墓碑日志 `{}` 失败: {e}",
+                            local_tomb_path.display()
+                        ),
+                    });
+                }
+                if let Err(e) = sandbox::atomic_write_json(&local_base_path, &new_manifest) {
+                    warnings.push(AdvisoryWarning {
+                        code: "P2P_BASELINE_PERSIST_FAILED".to_string(),
+                        message: format!(
+                            "同步包已打包但更新本地同步基线 `{}` 失败: {e}",
+                            local_base_path.display()
+                        ),
+                    });
+                }
+                Ok((serde_json::to_value(rep).unwrap(), warnings))
+            }
+            None => {
+                let base_manifest = match base_manifest_path
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(p) => {
+                        let raw = fs::read_to_string(p).map_err(|e| {
+                            invalid_params(&format!("读取 base_manifest_path `{p}` 失败: {e}"))
+                        })?;
+                        let parsed: SyncManifest = serde_json::from_str(&raw).map_err(|e| {
+                            invalid_params(&format!("解析 base_manifest_path `{p}` 失败: {e}"))
+                        })?;
+                        Some(parsed)
+                    }
+                    None => None,
+                };
+                let pack_opts = SyncPackOptions {
+                    include_all_files: base_manifest.is_none(),
+                    tombstone_base: base_manifest.as_ref(),
+                    tombstones: &[],
+                    bounds: SyncBoundsConfig::from_env(),
+                };
+                let (rep, _manifest) =
+                    pack_sync_bundle_with_options(project_root, Path::new(out_trim), &pack_opts)
+                        .map_err(p2p_err_to_cmd_err)?;
+                Ok((serde_json::to_value(rep).unwrap(), warnings))
+            }
+        }
+    }
+
+    /// I01 + F-04 + K21 + B3: Local P2P sync bundle application with strict baseline persistence warnings.
+    fn handle_p2p_sync_apply(
+        &self,
+        project_root: &Path,
+        project: &WpmmccProject,
+        bundle_path: &str,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let _lock = ProjectWriteLock::acquire(project_root).map_err(pm_err_to_cmd_err)?;
+        let baseline_path = local_sync_baseline_path(project_root);
+        let local_base_manifest = read_json_optional::<SyncManifest>(&baseline_path);
+        let had_baseline = local_base_manifest.is_some();
+        let sync_opts = SyncApplyOptions {
+            local_base_manifest,
+            conflict_node_id: Some("peer".to_string()),
+            preserve_unbased_conflicts: true,
+            bounds: SyncBoundsConfig::from_env(),
+        };
+        let rep = apply_sync_bundle_with_options(project_root, Path::new(bundle_path), &sync_opts)
+            .map_err(p2p_err_to_cmd_err)?;
+
+        let mut warnings = Vec::new();
+        if !rep.conflict_copies.is_empty() {
+            warnings.push(AdvisoryWarning {
+                code: "P2P_SYNC_CONFLICTS_PRESERVED".to_string(),
+                message: format!(
+                    "检测到 {} 个同步分歧文件，已保留本地版本并生成冲突副本：{}",
+                    rep.conflict_copies.len(),
+                    rep.conflict_files.join(", ")
+                ),
+            });
+        }
+
+        // F-04 / K21: Never swallow baseline write errors after applying bundle!
+        match fs::read(bundle_path)
+            .map_err(|e| format!("读取同步包失败: {e}"))
+            .and_then(|bytes| {
+                extract_sync_manifest_from_bytes(&bytes).map_err(|e| e.to_string())
+            }) {
+            Ok(incoming_manifest) => {
+                let next_baseline = advance_sync_baseline_selective(
+                    sync_opts.local_base_manifest.as_ref(),
+                    &incoming_manifest,
+                    &rep,
+                );
+                if let Err(e) = sandbox::atomic_write_json(&baseline_path, &next_baseline) {
+                    warnings.push(AdvisoryWarning {
+                        code: "P2P_BASELINE_PERSIST_FAILED".to_string(),
+                        message: format!(
+                            "同步包已应用但写入本地同步基线 `{}` 失败 ({e})；安全检查点 ID: {}",
+                            baseline_path.display(),
+                            rep.safety_checkpoint_id
+                        ),
+                    });
+                }
+            }
+            Err(e) => {
+                warnings.push(AdvisoryWarning {
+                    code: "P2P_BASELINE_PERSIST_FAILED".to_string(),
+                    message: format!(
+                        "同步包已应用但提取同步清单更新基线失败 ({e})；安全检查点 ID: {}",
+                        rep.safety_checkpoint_id
+                    ),
+                });
+            }
+        }
+
+        // B3: Initial P2P apply into an opened/unindexed external project marks it untrusted until human approves.
+        if !had_baseline {
+            let existing_origin = self
+                .index
+                .get_project(&project.project_id)
+                .ok()
+                .flatten()
+                .map(|r| r.origin);
+            if matches!(
+                existing_origin.as_deref(),
+                None | Some("opened_existing") | Some("p2p_sync")
+            ) {
+                let _ = self.index.set_project_origin_and_trust(
+                    &project.project_id,
+                    "p2p_sync",
+                    false,
+                );
+            }
+        }
+
+        self.record_project_write(
+            project_root,
+            &project.project_id,
+            "p2p.synced",
+            &rep.safety_checkpoint_id,
+        );
+        Ok((serde_json::to_value(rep).unwrap(), warnings))
+    }
+
     async fn handle_p2p_net_push(
         &self,
         project_root: &Path,
@@ -6405,7 +8185,7 @@ impl CommandBus {
         transfer_id: Option<&str>,
         e2ee_key: Option<&str>,
         force_full: bool,
-    ) -> Result<CloudP2pSyncReport, CommandError> {
+    ) -> Result<(CloudP2pSyncReport, Vec<AdvisoryWarning>), CommandError> {
         let clean_proj_id = validate_safe_remote_id(shared_project_id, "shared_project_id")?;
         let raw_trimmed = relay_url.trim();
         let is_direct_only_url = raw_trimmed.eq_ignore_ascii_case("direct")
@@ -6457,10 +8237,12 @@ impl CommandBus {
             }
         }
 
-        // Load local incremental sync baseline & compute deterministic digest BEFORE rendezvous.
+        // Load local incremental sync baseline & tombstone log BEFORE rendezvous (F-03).
         let baseline_path = sync_baseline_path(project_root, &clean_proj_id);
+        let tombstones_path = sync_tombstones_path(project_root, &clean_proj_id);
         let prev_baseline: Option<SyncManifest> = read_json_optional(&baseline_path);
         let prev_baseline_blake3 = prev_baseline.as_ref().map(compute_manifest_blake3);
+        let existing_tombstones = load_tombstone_log(&tombstones_path);
 
         // R-02 + R-03: Bind DirectSyncListener & call cloud rendezvous FIRST (before packing!)
         // so we can inspect ALL remote peers' workspace_manifest_blake3 before deciding full vs incremental.
@@ -6525,6 +8307,8 @@ impl CommandBus {
             });
 
         // Pack & seal ONLY if not resuming an existing incomplete staged transfer (R-05).
+        // F-03: Decouple `include_all_files` from `tombstone_base` + `tombstones` so full fallback
+        // pushes STILL propagate deletions to lagging peers!
         let (wire_bytes, wire_blake3, files_packed, incremental, new_manifest_opt) =
             if let Some((cached_wire, meta)) = resumed_staging {
                 (
@@ -6535,24 +8319,22 @@ impl CommandBus {
                     meta.manifest,
                 )
             } else {
-                let effective_base = if use_incremental {
-                    prev_baseline.as_ref()
-                } else {
-                    None
-                };
                 let tmp_bundle = std::env::temp_dir().join(format!(
                     "wpmmcc-p2p-push-{}.tar.zst",
                     Uuid::new_v4().simple()
                 ));
                 let guard = TempFileGuard::with_synctmp(tmp_bundle.clone());
-                let (pack_rep, new_manifest) = pack_incremental_sync_bundle_with_manifest(
-                    project_root,
-                    &tmp_bundle,
-                    effective_base,
-                )
-                .map_err(p2p_err_to_cmd_err)?;
+                let pack_opts = SyncPackOptions {
+                    include_all_files: !use_incremental,
+                    tombstone_base: prev_baseline.as_ref(),
+                    tombstones: &existing_tombstones,
+                    bounds: SyncBoundsConfig::from_env(),
+                };
+                let (pack_rep, new_manifest) =
+                    pack_sync_bundle_with_options(project_root, &tmp_bundle, &pack_opts)
+                        .map_err(p2p_err_to_cmd_err)?;
                 let plain_bytes = fs::read(&tmp_bundle)
-                    .map_err(|e| internal_err(&format!("读取临时增量同步包失败: {e}")))?;
+                    .map_err(|e| internal_err(&format!("读取临时同步包失败: {e}")))?;
                 drop(guard);
 
                 // Encrypt & Ed25519-sign the entire `.tar.zst` BEFORE chunking or network transmission.
@@ -6642,6 +8424,8 @@ impl CommandBus {
             }
         }
 
+        let mut advisory_warnings = Vec::new();
+
         if !remote_peers.is_empty() && direct_delivered == remote_peers.len() {
             // Mark staging completed and remove `.wire` to save disk space.
             let done_meta = P2pStagingMeta {
@@ -6652,41 +8436,90 @@ impl CommandBus {
                 incremental,
                 manifest: None,
             };
-            let _ = sandbox::atomic_write_json(&staging_meta_path, &done_meta);
+            if let Err(e) = sandbox::atomic_write_json(&staging_meta_path, &done_meta) {
+                advisory_warnings.push(AdvisoryWarning {
+                    code: "P2P_STAGING_META_PERSIST_FAILED".to_string(),
+                    message: format!(
+                        "同步包已直连送达，但写入续传完成状态 `{}` 失败: {e}",
+                        staging_meta_path.display()
+                    ),
+                });
+            }
             let _ = fs::remove_file(&staging_wire_path);
 
             if let Some(ref nm) = new_manifest_opt {
-                let _ = sandbox::atomic_write_json(&baseline_path, nm);
-                let new_b3 = compute_manifest_blake3(nm);
-                self.best_effort_report_rendezvous(
-                    &api_base,
-                    &token,
-                    &clean_proj_id,
-                    &my_direct_addrs,
-                    Some(&new_b3),
-                )
-                .await;
+                let present: BTreeSet<String> = nm.files.keys().cloned().collect();
+                let next_tombstones = if let Some(ref base) = prev_baseline {
+                    let newly_deleted: Vec<String> = base
+                        .files
+                        .keys()
+                        .filter(|k| !present.contains(*k))
+                        .cloned()
+                        .collect();
+                    update_tombstone_log(&existing_tombstones, base, &newly_deleted, &present)
+                } else {
+                    existing_tombstones
+                        .iter()
+                        .filter(|t| !present.contains(&t.path))
+                        .cloned()
+                        .collect()
+                };
+                if let Err(e) = save_tombstone_log(&tombstones_path, &next_tombstones) {
+                    advisory_warnings.push(AdvisoryWarning {
+                        code: "P2P_TOMBSTONE_PERSIST_FAILED".to_string(),
+                        message: format!(
+                            "同步包已直连送达，但持久化墓碑日志 `{}` 失败: {e}",
+                            tombstones_path.display()
+                        ),
+                    });
+                }
+                // K21: Only publish new digest to cloud rendezvous if baseline persisted cleanly!
+                match sandbox::atomic_write_json(&baseline_path, nm) {
+                    Ok(()) => {
+                        let new_b3 = compute_manifest_blake3(nm);
+                        self.best_effort_report_rendezvous(
+                            &api_base,
+                            &token,
+                            &clean_proj_id,
+                            &my_direct_addrs,
+                            Some(&new_b3),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        advisory_warnings.push(AdvisoryWarning {
+                            code: "P2P_BASELINE_PERSIST_FAILED".to_string(),
+                            message: format!(
+                                "同步包已直连送达，但写入本地同步基线 `{}` 失败 ({e})；已跳过云端基线摘要上报以避免后续增量失真。",
+                                baseline_path.display()
+                            ),
+                        });
+                    }
+                }
             }
-            return Ok(CloudP2pSyncReport {
-                direction: "push".to_string(),
-                shared_project_id: clean_proj_id,
-                relay_url: clean_relay,
-                transfer_id: tid,
-                chunk_count: 1,
-                bundle_blake3: wire_blake3,
-                peer_count,
-                applied: false,
-                diff: None,
-                apply_report: None,
-                transport: "direct_p2p".to_string(),
-                e2ee_encrypted: true,
-                signature_verified: true,
-                sender_node_id: Some(self.identity.node_id.clone()),
-                e2ee_key_fingerprint: Some(key_fp),
-                files_packed,
-                incremental,
-                direct_addr: first_direct_addr.or_else(|| my_direct_addrs.first().cloned()),
-            });
+            return Ok((
+                CloudP2pSyncReport {
+                    direction: "push".to_string(),
+                    shared_project_id: clean_proj_id,
+                    relay_url: clean_relay,
+                    transfer_id: tid,
+                    chunk_count: 1,
+                    bundle_blake3: wire_blake3,
+                    peer_count,
+                    applied: false,
+                    diff: None,
+                    apply_report: None,
+                    transport: "direct_p2p".to_string(),
+                    e2ee_encrypted: true,
+                    signature_verified: true,
+                    sender_node_id: Some(self.identity.node_id.clone()),
+                    e2ee_key_fingerprint: Some(key_fp),
+                    files_packed,
+                    incremental,
+                    direct_addr: first_direct_addr.or_else(|| my_direct_addrs.first().cloned()),
+                },
+                advisory_warnings,
+            ));
         }
 
         if is_direct_only_url {
@@ -6699,21 +8532,51 @@ impl CommandBus {
             });
         }
 
-        // Fallback to metered official Relay using encrypted wire bytes.
-        let ticket = self
+        // F-05: Fallback to metered official Relay with requested_bytes + automatic 402 reservation release & ticket rollover.
+        let requested_bytes = Some(wire_bytes.len() as u64);
+        let mut ticket = self
             .request_cloud_relay_ticket(
                 &client,
                 &api_base,
                 &token,
                 &clean_proj_id,
                 Some(&clean_relay),
+                requested_bytes,
             )
             .await?;
 
-        let (chunk_count, bundle_blake3) =
-            send_chunked_via_relay(&clean_relay, &ticket, &tid, &wire_bytes, DEFAULT_CHUNK_BYTES)
+        let (chunk_count, bundle_blake3) = {
+            let mut rollovers = 0u32;
+            loop {
+                match send_chunked_via_relay(
+                    &clean_relay,
+                    &ticket,
+                    &tid,
+                    &wire_bytes,
+                    DEFAULT_CHUNK_BYTES,
+                )
                 .await
-                .map_err(p2p_err_to_cmd_err)?;
+                {
+                    Ok(res) => break res,
+                    Err(P2pError::QuotaExhausted(_)) if rollovers < 8 => {
+                        rollovers += 1;
+                        self.release_cloud_relay_reservation(&client, &clean_relay, &ticket)
+                            .await;
+                        ticket = self
+                            .request_cloud_relay_ticket(
+                                &client,
+                                &api_base,
+                                &token,
+                                &clean_proj_id,
+                                Some(&clean_relay),
+                                requested_bytes,
+                            )
+                            .await?;
+                    }
+                    Err(e) => return Err(p2p_err_to_cmd_err(e)),
+                }
+            }
+        };
 
         // Best-effort post lightweight E2EE sync notifications into remote peers' Relay mailboxes
         // so peers discover incoming pushes via `p2p.sync.inbox` without copy-pasting metadata.
@@ -6760,42 +8623,91 @@ impl CommandBus {
             incremental,
             manifest: None,
         };
-        let _ = sandbox::atomic_write_json(&staging_meta_path, &done_meta);
+        if let Err(e) = sandbox::atomic_write_json(&staging_meta_path, &done_meta) {
+            advisory_warnings.push(AdvisoryWarning {
+                code: "P2P_STAGING_META_PERSIST_FAILED".to_string(),
+                message: format!(
+                    "同步包已上传至中转，但写入续传完成状态 `{}` 失败: {e}",
+                    staging_meta_path.display()
+                ),
+            });
+        }
         let _ = fs::remove_file(&staging_wire_path);
 
         if let Some(ref nm) = new_manifest_opt {
-            let _ = sandbox::atomic_write_json(&baseline_path, nm);
-            let new_b3 = compute_manifest_blake3(nm);
-            self.best_effort_report_rendezvous(
-                &api_base,
-                &token,
-                &clean_proj_id,
-                &my_direct_addrs,
-                Some(&new_b3),
-            )
-            .await;
+            let present: BTreeSet<String> = nm.files.keys().cloned().collect();
+            let next_tombstones = if let Some(ref base) = prev_baseline {
+                let newly_deleted: Vec<String> = base
+                    .files
+                    .keys()
+                    .filter(|k| !present.contains(*k))
+                    .cloned()
+                    .collect();
+                update_tombstone_log(&existing_tombstones, base, &newly_deleted, &present)
+            } else {
+                existing_tombstones
+                    .iter()
+                    .filter(|t| !present.contains(&t.path))
+                    .cloned()
+                    .collect()
+            };
+            if let Err(e) = save_tombstone_log(&tombstones_path, &next_tombstones) {
+                advisory_warnings.push(AdvisoryWarning {
+                    code: "P2P_TOMBSTONE_PERSIST_FAILED".to_string(),
+                    message: format!(
+                        "同步包已上传至中转，但持久化墓碑日志 `{}` 失败: {e}",
+                        tombstones_path.display()
+                    ),
+                });
+            }
+            // K21: Only publish new digest to cloud rendezvous if baseline persisted cleanly!
+            match sandbox::atomic_write_json(&baseline_path, nm) {
+                Ok(()) => {
+                    let new_b3 = compute_manifest_blake3(nm);
+                    self.best_effort_report_rendezvous(
+                        &api_base,
+                        &token,
+                        &clean_proj_id,
+                        &my_direct_addrs,
+                        Some(&new_b3),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    advisory_warnings.push(AdvisoryWarning {
+                        code: "P2P_BASELINE_PERSIST_FAILED".to_string(),
+                        message: format!(
+                            "同步包已上传至中转，但写入本地同步基线 `{}` 失败 ({e})；已跳过云端基线摘要上报以避免后续增量失真。",
+                            baseline_path.display()
+                        ),
+                    });
+                }
+            }
         }
 
-        Ok(CloudP2pSyncReport {
-            direction: "push".to_string(),
-            shared_project_id: clean_proj_id,
-            relay_url: clean_relay,
-            transfer_id: tid,
-            chunk_count,
-            bundle_blake3,
-            peer_count,
-            applied: false,
-            diff: None,
-            apply_report: None,
-            transport: "relay".to_string(),
-            e2ee_encrypted: true,
-            signature_verified: true,
-            sender_node_id: Some(self.identity.node_id.clone()),
-            e2ee_key_fingerprint: Some(key_fp),
-            files_packed,
-            incremental,
-            direct_addr: my_direct_addrs.first().cloned(),
-        })
+        Ok((
+            CloudP2pSyncReport {
+                direction: "push".to_string(),
+                shared_project_id: clean_proj_id,
+                relay_url: clean_relay,
+                transfer_id: tid,
+                chunk_count,
+                bundle_blake3,
+                peer_count,
+                applied: false,
+                diff: None,
+                apply_report: None,
+                transport: "relay".to_string(),
+                e2ee_encrypted: true,
+                signature_verified: true,
+                sender_node_id: Some(self.identity.node_id.clone()),
+                e2ee_key_fingerprint: Some(key_fp),
+                files_packed,
+                incremental,
+                direct_addr: my_direct_addrs.first().cloned(),
+            },
+            advisory_warnings,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6844,12 +8756,46 @@ impl CommandBus {
                     .filter(|s| !s.is_empty())
             });
 
+        // G04: Check verified local ciphertext pull cache before hitting Relay/Direct again
+        // (avoids double-billing Relay quota across preview -> apply_now!).
+        let mut from_disk_cache = false;
+        let cached_disk_wire = if cached_direct.is_none()
+            && let Some(cache_path) =
+                self.p2p_pull_cache_path(&clean_proj_id, &clean_tid, &clean_blake3)
+            && cache_path.is_file()
+            && let Ok(bytes) = fs::read(&cache_path)
+            && blake3::hash(&bytes)
+                .to_hex()
+                .to_string()
+                .eq_ignore_ascii_case(&clean_blake3)
+        {
+            from_disk_cache = true;
+            Some(bytes)
+        } else {
+            None
+        };
+
         let (wire_bytes, transport, effective_chunks, used_relay_url, used_direct_addr) =
             if let Some(cached) = cached_direct {
                 (
                     cached.wire_bytes,
                     "direct_p2p".to_string(),
                     1u32,
+                    relay_trimmed.to_string(),
+                    explicit_direct,
+                )
+            } else if let Some(bytes) = cached_disk_wire {
+                let is_direct = explicit_direct.is_some()
+                    || relay_trimmed.eq_ignore_ascii_case("direct")
+                    || relay_trimmed.eq_ignore_ascii_case("direct:");
+                (
+                    bytes,
+                    if is_direct {
+                        "direct_p2p".to_string()
+                    } else {
+                        "relay".to_string()
+                    },
+                    total_chunks.max(1),
                     relay_trimmed.to_string(),
                     explicit_direct,
                 )
@@ -6890,24 +8836,50 @@ impl CommandBus {
                 }
                 let (api_base, token) = self.require_cloud_session()?;
                 let client = build_http_client(30)?;
-                let ticket = self
+                let est_bytes = Some((total_chunks as u64).saturating_mul(DEFAULT_CHUNK_BYTES as u64));
+                let mut ticket = self
                     .request_cloud_relay_ticket(
                         &client,
                         &api_base,
                         &token,
                         &clean_proj_id,
                         Some(&clean_relay),
+                        est_bytes,
                     )
                     .await?;
-                let bytes = download_chunked_via_relay(
-                    &clean_relay,
-                    &ticket,
-                    &clean_tid,
-                    total_chunks,
-                    &clean_blake3,
-                )
-                .await
-                .map_err(p2p_err_to_cmd_err)?;
+                // F-05: Rollover relay ticket on 402 QuotaExhausted after releasing exhausted reservation.
+                let bytes = {
+                    let mut rollovers = 0u32;
+                    loop {
+                        match download_chunked_via_relay(
+                            &clean_relay,
+                            &ticket,
+                            &clean_tid,
+                            total_chunks,
+                            &clean_blake3,
+                        )
+                        .await
+                        {
+                            Ok(b) => break b,
+                            Err(P2pError::QuotaExhausted(_)) if rollovers < 8 => {
+                                rollovers += 1;
+                                self.release_cloud_relay_reservation(&client, &clean_relay, &ticket)
+                                    .await;
+                                ticket = self
+                                    .request_cloud_relay_ticket(
+                                        &client,
+                                        &api_base,
+                                        &token,
+                                        &clean_proj_id,
+                                        Some(&clean_relay),
+                                        est_bytes,
+                                    )
+                                    .await?;
+                            }
+                            Err(e) => return Err(p2p_err_to_cmd_err(e)),
+                        }
+                    }
+                };
                 (bytes, "relay".to_string(), total_chunks, clean_relay, None)
             };
 
@@ -6916,6 +8888,17 @@ impl CommandBus {
             return Err(invalid_params(&format!(
                 "拉取同步包 BLAKE3 校验失败: expected {clean_blake3}, got {actual_wire_blake3}"
             )));
+        }
+
+        // G04: Persist verified ciphertext in 0600 local cache on preview (`!apply_now`) so subsequent
+        // `apply_now: true` skips redundant Relay download while still re-verifying AEAD/Ed25519/members!
+        let pull_cache_path =
+            self.p2p_pull_cache_path(&clean_proj_id, &clean_tid, &actual_wire_blake3);
+        if !apply_now && !from_disk_cache
+            && let Some(ref cache_p) = pull_cache_path
+        {
+            let _ = write_secret_file_0600(cache_p, &wire_bytes);
+            prune_p2p_pull_cache(&self.p2p_pull_cache_dir(), 3600, 500 * 1024 * 1024);
         }
 
         // Authenticate Ed25519 signature & decrypt ChaCha20-Poly1305 E2EE envelope BEFORE diff/apply.
@@ -6928,6 +8911,7 @@ impl CommandBus {
         let local_baseline_path = local_sync_baseline_path(project_root);
         let local_base_manifest = read_json_optional::<SyncManifest>(&baseline_path)
             .or_else(|| read_json_optional::<SyncManifest>(&local_baseline_path));
+        let had_baseline = local_base_manifest.is_some();
         let current_baseline_b3 = local_base_manifest
             .as_ref()
             .map(compute_manifest_blake3);
@@ -7000,43 +8984,107 @@ impl CommandBus {
             });
         }
 
-        // R-02 + R-14: Advance baseline ONLY for accepted/non-conflicted files so unresolved
-        // conflicts remain detected across consecutive sync rounds, and publish the accepted
-        // baseline digest to cloud rendezvous.
-        if let Ok(incoming_manifest) = extract_sync_manifest_from_bytes(&opened.plaintext) {
-            let next_baseline = advance_sync_baseline_selective(
-                sync_opts.local_base_manifest.as_ref(),
-                &incoming_manifest,
-                &apply_report,
-            );
-            let _ = sandbox::atomic_write_json(&baseline_path, &next_baseline);
-            let _ = sandbox::atomic_write_json(&local_baseline_path, &next_baseline);
-            let applied_b3 = compute_manifest_blake3(&next_baseline);
-            if let Ok((api_base, token)) = self.require_cloud_session() {
-                let my_addrs = self.active_direct_addrs_if_bound().await;
-                self.best_effort_report_rendezvous(
-                    &api_base,
-                    &token,
-                    &clean_proj_id,
-                    &my_addrs,
-                    Some(&applied_b3),
-                )
-                .await;
+        // R-02 + R-14 + F-04 + K21: Advance baseline ONLY for accepted/non-conflicted files,
+        // NEVER swallow baseline write errors, and ONLY report rendezvous / clear inbox if persisted cleanly!
+        let mut baseline_persisted_ok = true;
+        match extract_sync_manifest_from_bytes(&opened.plaintext) {
+            Ok(incoming_manifest) => {
+                let next_baseline = advance_sync_baseline_selective(
+                    sync_opts.local_base_manifest.as_ref(),
+                    &incoming_manifest,
+                    &apply_report,
+                );
+                if let Err(e) = sandbox::atomic_write_json(&baseline_path, &next_baseline) {
+                    baseline_persisted_ok = false;
+                    advisory_warnings.push(AdvisoryWarning {
+                        code: "P2P_BASELINE_PERSIST_FAILED".to_string(),
+                        message: format!(
+                            "同步包已应用但写入共享项目基线 `{}` 失败 ({e})；安全检查点 ID: {}。已保留收件箱条目且未向云端广播新摘要。",
+                            baseline_path.display(),
+                            apply_report.safety_checkpoint_id
+                        ),
+                    });
+                }
+                if let Err(e) = sandbox::atomic_write_json(&local_baseline_path, &next_baseline) {
+                    baseline_persisted_ok = false;
+                    advisory_warnings.push(AdvisoryWarning {
+                        code: "P2P_BASELINE_PERSIST_FAILED".to_string(),
+                        message: format!(
+                            "同步包已应用但写入本地同步基线 `{}` 失败 ({e})；安全检查点 ID: {}。已保留收件箱条目且未向云端广播新摘要。",
+                            local_baseline_path.display(),
+                            apply_report.safety_checkpoint_id
+                        ),
+                    });
+                }
+                if baseline_persisted_ok {
+                    let applied_b3 = compute_manifest_blake3(&next_baseline);
+                    if let Ok((api_base, token)) = self.require_cloud_session() {
+                        let my_addrs = self.active_direct_addrs_if_bound().await;
+                        self.best_effort_report_rendezvous(
+                            &api_base,
+                            &token,
+                            &clean_proj_id,
+                            &my_addrs,
+                            Some(&applied_b3),
+                        )
+                        .await;
+                    }
+                }
+            }
+            Err(e) => {
+                baseline_persisted_ok = false;
+                advisory_warnings.push(AdvisoryWarning {
+                    code: "P2P_BASELINE_PERSIST_FAILED".to_string(),
+                    message: format!(
+                        "同步包已应用但提取同步清单更新基线失败 ({e})；安全检查点 ID: {}。已保留收件箱条目且未向云端广播新摘要。",
+                        apply_report.safety_checkpoint_id
+                    ),
+                });
             }
         }
 
-        // Clear applied transfer from local direct & persisted inbox caches.
-        {
-            let guard = self.direct_listener.lock().await;
-            if let Some(listener) = guard.as_ref() {
-                listener.remove_inbox_item(&clean_proj_id, &clean_tid).await;
+        // B3: Mark initial P2P pulled external/unindexed project untrusted until human approves.
+        if !had_baseline {
+            let existing_origin = self
+                .index
+                .get_project(&project.project_id)
+                .ok()
+                .flatten()
+                .map(|r| r.origin);
+            if matches!(
+                existing_origin.as_deref(),
+                None | Some("opened_existing") | Some("p2p_sync")
+            ) {
+                let _ = self.index.set_project_origin_and_trust(
+                    &project.project_id,
+                    "p2p_sync",
+                    false,
+                );
             }
         }
-        let mut persisted = self.load_persisted_inbox(&clean_proj_id);
-        let prev_len = persisted.len();
-        persisted.retain(|i| i.transfer_id != clean_tid);
-        if persisted.len() != prev_len {
-            let _ = self.save_persisted_inbox(&clean_proj_id, &persisted);
+
+        // Clear applied transfer from local caches & persisted inbox ONLY if baseline persisted cleanly (F-04 / K21).
+        if baseline_persisted_ok {
+            if let Some(ref cache_p) = pull_cache_path {
+                let _ = fs::remove_file(cache_p);
+            }
+            {
+                let guard = self.direct_listener.lock().await;
+                if let Some(listener) = guard.as_ref() {
+                    listener.remove_inbox_item(&clean_proj_id, &clean_tid).await;
+                }
+            }
+            let mut persisted = self.load_persisted_inbox(&clean_proj_id);
+            let prev_len = persisted.len();
+            persisted.retain(|i| i.transfer_id != clean_tid);
+            if persisted.len() != prev_len
+                && let Err(e) = self.save_persisted_inbox(&clean_proj_id, &persisted)
+            {
+                advisory_warnings.push(AdvisoryWarning {
+                    code: "P2P_INBOX_PERSIST_FAILED".to_string(),
+                    message: format!("同步包已应用但更新本地收件箱缓存失败: {}", e.message),
+                });
+            }
         }
 
         self.record_project_write(
@@ -7219,7 +9267,9 @@ impl CommandBus {
 
         let mut worktree_path: Option<String> = None;
         if let Some((wt_card_id, _)) = detect_card_worktree_context(project_root) {
-            if card_id.is_none() {
+            // K19: Never attach worktree `card_id` onto issue-scoped actions (`IssueClaim`/`IssueResolve`)
+            // so resolving an issue inside a card worktree does not accidentally close the card's active run.
+            if card_id.is_none() && issue_id.is_none() {
                 card_id = Some(wt_card_id);
             }
             worktree_path = Some(project_root.to_string_lossy().to_string());
@@ -7566,6 +9616,16 @@ fn redact_request_json_for_queue(req: &CommandRequest) -> String {
         }
         CommandRequest::CloudLogin { access_token, .. } => {
             *access_token = "***REDACTED***".to_string();
+        }
+        CommandRequest::CloudAuthExchangeCode {
+            code,
+            code_verifier,
+            ..
+        } => {
+            *code = "***REDACTED***".to_string();
+            if let Some(v) = code_verifier {
+                *v = "***REDACTED***".to_string();
+            }
         }
         CommandRequest::BoardSyncExternal { token, .. } => {
             *token = "***REDACTED***".to_string();
@@ -7965,12 +10025,77 @@ fn resolve_download_url(api_base: &str, download_url: &str) -> Result<String, Co
     }
 }
 
+/// A10: Structured network error classifier returning `(category, actionable_chinese_hint)`.
+pub fn classify_reqwest_error(err: &reqwest::Error) -> (&'static str, &'static str) {
+    let lower = err.to_string().to_ascii_lowercase();
+    if err.is_timeout() || lower.contains("timed out") || lower.contains("timeout") {
+        (
+            "TIMEOUT",
+            "网络请求超时：请检查网络连接、代理设置或稍后重试。",
+        )
+    } else if lower.contains("dns")
+        || lower.contains("failed to lookup address")
+        || lower.contains("nodename nor servname")
+        || lower.contains("no such host")
+        || lower.contains("resolve")
+    {
+        (
+            "DNS",
+            "域名解析失败 (DNS)：请检查本机 DNS 配置、域名拼写或网络连通性。",
+        )
+    } else if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+    {
+        (
+            "TLS",
+            "TLS/证书握手失败：请检查系统时间、HTTPS 证书链或公司代理根证书配置。",
+        )
+    } else if err.is_connect()
+        || lower.contains("connection refused")
+        || lower.contains("actively refused")
+        || lower.contains("tcp connect error")
+    {
+        (
+            "CONNECTION_REFUSED",
+            "目标服务拒绝连接：请确认官网 API 或中转服务地址正确且服务已启动。",
+        )
+    } else if let Some(status) = err.status() {
+        match status.as_u16() {
+            401 | 403 => (
+                "AUTH",
+                "认证或权限校验失败：请检查登录状态、令牌有效性或成员权限。",
+            ),
+            402 | 429 => (
+                "QUOTA",
+                "流量配额不足或触发频率限制：请检查中转流量余量或稍后重试。",
+            ),
+            _ => (
+                "HTTP_ERROR",
+                "服务端返回异常 HTTP 状态：请检查服务健康状态或稍后重试。",
+            ),
+        }
+    } else if lower.contains("cancel") || lower.contains("abort") || lower.contains("closed") {
+        (
+            "ABORTED",
+            "连接已中断或被主动取消：如需继续请重新发起请求。",
+        )
+    } else {
+        (
+            "NETWORK",
+            "网络请求失败：请检查网络连接、代理配置及服务地址是否可达。",
+        )
+    }
+}
+
 fn cloud_transport_err(action: &str, err: &reqwest::Error) -> CommandError {
+    let (category, hint) = classify_reqwest_error(err);
     CommandError {
         code: ErrorCode::EnvUnavailable,
-        message: format!("{action}网络请求失败: {err}"),
-        hint: "请检查官网 API 或官方中转节点连接是否可用。".to_string(),
-        retryable: true,
+        message: format!("{action}网络请求失败 [{category}]: {err}"),
+        hint: hint.to_string(),
+        retryable: !matches!(category, "AUTH" | "TLS"),
     }
 }
 
@@ -8029,7 +10154,234 @@ fn offline_free_session(
         relay_remaining_bytes: "0".to_string(),
         relay_max_mbps: 10,
         node_id,
+        device_id: None,
     }
+}
+
+pub const OFFICIAL_CLOUD_API_BASE_URL: &str = "https://api.wpmmcc.dev";
+
+/// A8 / K30: Built-in Ed25519 root public key (32 bytes, base64) for the official template registry.
+/// Overridable via `WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_B64` (rotation/testing) or
+/// `WPMMCC_TEMPLATE_REGISTRY_PUBKEY` (explicit global pin).
+pub const OFFICIAL_TEMPLATE_REGISTRY_ROOT_PUBKEY_B64: &str =
+    "s+NphjIObXN5dPHCMUktNueoqfPPDt86duc+gO3NOEY=";
+
+fn is_official_cloud_api_base(url: &str) -> bool {
+    url.trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(OFFICIAL_CLOUD_API_BASE_URL)
+}
+
+fn is_loopback_http_api_url(parsed: &reqwest::Url) -> bool {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    matches!(
+        parsed.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
+}
+
+/// K30 / B5: Validate cloud API base URL under strict default-official-HTTPS allowlist.
+pub fn validate_cloud_api_url_with_policy(
+    raw: &str,
+    allow_custom_api_url: bool,
+    allow_loopback_dev: bool,
+) -> Result<String, CommandError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(invalid_params("云端 API 地址不能为空"));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| invalid_params(&format!("无效的云端 API 地址 `{trimmed}`: {e}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CommandError {
+            code: ErrorCode::AuthScopeViolation,
+            message: "云端 API 地址禁止内嵌用户名或密码凭据".to_string(),
+            hint: "请提供不带内嵌凭据的纯净官方 HTTPS 地址。".to_string(),
+            retryable: false,
+        });
+    }
+    if is_official_cloud_api_base(trimmed) {
+        return Ok(OFFICIAL_CLOUD_API_BASE_URL.to_string());
+    }
+    if is_loopback_http_api_url(&parsed) {
+        if allow_loopback_dev || allow_custom_api_url {
+            return Ok(trimmed.to_string());
+        }
+        return Err(CommandError {
+            code: ErrorCode::AuthScopeViolation,
+            message: format!("当前模式禁止连接本地回环云端 API `{trimmed}`"),
+            hint: "请使用官方 HTTPS 地址 `https://api.wpmmcc.dev`，或在开发者模式下显式启用自定义 API 开关。".to_string(),
+            retryable: false,
+        });
+    }
+    if !allow_custom_api_url {
+        return Err(CommandError {
+            code: ErrorCode::AuthScopeViolation,
+            message: format!(
+                "默认仅放行官方 HTTPS 云端 API（{OFFICIAL_CLOUD_API_BASE_URL}），已拒绝非官方地址 `{trimmed}`"
+            ),
+            hint: "如需连接自建或自定义 HTTPS 实例，请显式启用 allow_custom_api_url 并确认目标地址。"
+                .to_string(),
+            retryable: false,
+        });
+    }
+    if parsed.scheme() != "https" {
+        return Err(CommandError {
+            code: ErrorCode::AuthScopeViolation,
+            message: format!(
+                "自定义云端 API 地址 `{trimmed}` 必须使用 HTTPS 协议，拒绝明文 HTTP 登录"
+            ),
+            hint: "请将自定义云端 API 切换为有效的 HTTPS 端点。".to_string(),
+            retryable: false,
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_cloud_api_url(raw: &str, allow_custom_api_url: bool) -> Result<String, CommandError> {
+    let allow_loopback_dev = cfg!(test)
+        || cfg!(debug_assertions)
+        || std::env::var("WPMMCC_ALLOW_LOCAL_API_URL").ok().as_deref() == Some("1");
+    validate_cloud_api_url_with_policy(raw, allow_custom_api_url, allow_loopback_dev)
+}
+
+fn local_sync_tombstones_path(project_root: &Path) -> PathBuf {
+    project_root.join(".wpmmcc-dev/sync-tombstones.json")
+}
+
+fn sync_tombstones_path(project_root: &Path, clean_proj_id: &str) -> PathBuf {
+    project_root
+        .join(".wpmmcc-dev")
+        .join(format!("sync-tombstones-{clean_proj_id}.json"))
+}
+
+fn prune_p2p_pull_cache(cache_dir: &Path, max_age_secs: u64, max_total_bytes: u64) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut kept: Vec<(PathBuf, std::time::SystemTime, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta.modified().unwrap_or(now);
+        let expired = now
+            .duration_since(modified)
+            .map(|d| d.as_secs() > max_age_secs)
+            .unwrap_or(false);
+        if expired {
+            let _ = fs::remove_file(&p);
+        } else {
+            kept.push((p, modified, meta.len()));
+        }
+    }
+    let mut total: u64 = kept.iter().map(|(_, _, sz)| *sz).sum();
+    if total > max_total_bytes {
+        kept.sort_by_key(|(_, m, _)| *m);
+        for (p, _, sz) in kept {
+            if total <= max_total_bytes {
+                break;
+            }
+            if fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(sz);
+            }
+        }
+    }
+}
+
+/// A11: Ensure `.wpmmcc-dev/.gitignore` excludes local-only transient/recovery/sync state files.
+fn ensure_wpmmcc_dev_gitignore(project_root: &Path) -> std::io::Result<()> {
+    let dot_dir = project_root.join(".wpmmcc-dev");
+    fs::create_dir_all(&dot_dir)?;
+    let gi_path = dot_dir.join(".gitignore");
+    let content = "\
+# Managed by wpmmcc-dev (local-only runtime, recovery, and sync metadata)
+checkpoints/
+write.lock
+restore-in-progress.json
+needs-recovery.json
+sync-baseline*.json
+sync-tombstones*.json
+prepare-pending.json
+prepare-fingerprint.json
+worktrees/
+pids/
+logs/
+artifacts/
+";
+    sandbox::atomic_write_str(&gi_path, content)
+}
+
+/// B1 / B2: Render project `AGENTS.md` with preview telemetry, external browser MCP, and `manage_operation` guidance.
+fn render_project_agents_md(project_name: &str, profile: ProjectProfile) -> String {
+    let base = wpmmcc_pm_engine::render_agents_md(project_name, profile, None);
+    format!(
+        "{base}\n\
+         ## 运行遥测、浏览器验证与长耗时操作规范\n\
+         - `get_project_brief` 与 `env_control(action=\"status\")` 会返回 `preview_telemetry`（本地 `preview-proxy` 捕获的浏览器 `console_error` / `window_error` / `unhandled_rejection` / 失败 `fetch` 遥测摘要）。\n\
+         - **wpmmcc-dev 不内置浏览器自动化引擎**：如需交互点击、截图或端到端 DOM 验证，请使用外部 Agent 自带的浏览器 MCP（如 Playwright / Chrome DevTools MCP）访问本地预览地址，切勿尝试在控制面中启动无头浏览器。\n\
+         - 遇到长耗时操作（如 `env_control(prepare|up)`、`prepare_release_artifacts`）返回 `pending: true` 与 `operation_id` 时，请调用 `manage_operation(action=\"wait\", operation_id=\"...\")`（单次最多等待 45 秒）或 `action=\"get\"` / `action=\"cancel\"` 继续跟进，切勿重复盲目重发。\n"
+    )
+}
+
+/// B1 / B2: Render project `.agents/skills/wpmmcc-workflow/SKILL.md` with preview telemetry & `manage_operation` steps.
+fn render_project_skill_md() -> String {
+    let base = wpmmcc_pm_engine::render_default_skill_md();
+    format!(
+        "{base}\
+         6. 排查前端/预览异常时先读取 `get_project_brief` 或 `env_control(status)` 中的 `preview_telemetry`；若需页面交互验证请使用自身外部浏览器 MCP（wpmmcc-dev 不内置 CDP）。\n\
+         7. 若长耗时工具返回 `pending: true` + `operation_id`，请调用 `manage_operation(action=\"wait\"|\"get\"|\"cancel\", operation_id=...)` 轮询或取消。\n"
+    )
+}
+
+/// I01: Invalidate all local and per-shared-project P2P sync baselines & tombstone logs after a checkpoint restore.
+/// Returns the list of shared project IDs whose baselines were cleared (for best-effort rendezvous re-report).
+fn invalidate_sync_baselines_after_restore(project_root: &Path) -> Vec<String> {
+    let mut cleared_shared_ids = Vec::new();
+    let local_base = local_sync_baseline_path(project_root);
+    if local_base.exists() {
+        let _ = fs::remove_file(&local_base);
+    }
+    let local_tomb = project_root.join(".wpmmcc-dev/sync-tombstones.json");
+    if local_tomb.exists() {
+        let _ = fs::remove_file(&local_tomb);
+    }
+    let baselines_dir = project_root.join(".wpmmcc-dev/sync-baselines");
+    if baselines_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(&baselines_dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                    && !stem.is_empty()
+                {
+                    cleared_shared_ids.push(stem.to_string());
+                }
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    let dot_dir = project_root.join(".wpmmcc-dev");
+    if let Ok(entries) = fs::read_dir(&dot_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str())
+                && fname.starts_with("sync-tombstones-")
+                && fname.ends_with(".json")
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    cleared_shared_ids
 }
 
 fn load_project(root: &Path) -> Result<WpmmccProject, CommandError> {
@@ -8895,11 +11247,21 @@ async fn verify_mcp_binary_handshake_with_neg_ttl(
     {
         Ok(child) => match tokio::time::timeout(Duration::from_secs(15), child.wait_with_output()).await
         {
-            Ok(Ok(out)) if out.status.success() => serde_json::from_slice::<serde_json::Value>(&out.stdout)
-                .ok()
-                .is_some_and(|val| {
-                    val["ok"].as_bool() == Some(true) && val["tool_count"].as_u64() == Some(10)
-                }),
+            Ok(Ok(out)) if out.status.success() => {
+                let expected_mcp_tools: u64 = wpmmcc_protocol::ALL_COMMAND_DESCRIPTORS
+                    .iter()
+                    .filter(|d| d.permission != PermissionLevel::L3HumanOnly)
+                    .filter_map(|d| d.mcp_tool_name)
+                    .collect::<BTreeSet<_>>()
+                    .len() as u64;
+                serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                    .ok()
+                    .is_some_and(|val| {
+                        val["ok"].as_bool() == Some(true)
+                            && val["l3_exposed"].as_bool() != Some(true)
+                            && val["tool_count"].as_u64() == Some(expected_mcp_tools)
+                    })
+            }
             _ => false,
         },
         Err(_) => false,
@@ -9151,7 +11513,9 @@ fn is_priority_log_name(rel_name: &str) -> bool {
 }
 
 /// Read file content safely (bounding huge files to 64 KiB head + 64 KiB tail so we never OOM).
-/// Returns `(redacted_text, original_bytes, was_redacted, was_pre_windowed)`.
+/// A10: Reads wider overlap windows (+4 KiB margin) and redacts secrets BEFORE trimming to the
+/// 64 KiB boundary so secrets straddling the cut boundary are never bisected unredacted!
+/// Returns `(redacted_text, was_redacted, was_pre_windowed)`.
 fn read_and_redact_log_bounded(path: &Path, original_bytes: u64) -> Option<(String, bool, bool)> {
     if original_bytes <= DIAGNOSTICS_LOG_FULL_READ_LIMIT {
         let raw_bytes = fs::read(path).ok()?;
@@ -9162,22 +11526,57 @@ fn read_and_redact_log_bounded(path: &Path, original_bytes: u64) -> Option<(Stri
     }
 
     let mut f = fs::File::open(path).ok()?;
-    let window = 64 * 1024usize;
-    let mut head_buf = vec![0u8; window];
+    let target_window = 64 * 1024usize;
+    let overlap_margin = 4 * 1024usize;
+    let read_window = target_window + overlap_margin;
+
+    let mut head_buf = vec![0u8; read_window];
     let n_head = f.read(&mut head_buf).ok()?;
     head_buf.truncate(n_head);
 
-    let tail_offset = original_bytes.saturating_sub(window as u64);
+    let tail_offset = original_bytes.saturating_sub(read_window as u64);
     f.seek(SeekFrom::Start(tail_offset)).ok()?;
     let mut tail_buf = Vec::new();
     f.read_to_end(&mut tail_buf).ok()?;
 
     let head_raw = String::from_utf8_lossy(&head_buf).into_owned();
     let tail_raw = String::from_utf8_lossy(&tail_buf).into_owned();
-    let head_clean = redact_secrets(&head_raw);
-    let tail_clean = redact_secrets(&tail_raw);
-    let was_redacted = head_clean != head_raw || tail_clean != tail_raw;
-    let combined = format!("{head_clean}\n{tail_clean}");
+    // Redact the full wider overlap windows FIRST before trimming!
+    let head_clean_full = redact_secrets(&head_raw);
+    let tail_clean_full = redact_secrets(&tail_raw);
+    let was_redacted = head_clean_full != head_raw || tail_clean_full != tail_raw;
+
+    let head_trimmed = if head_clean_full.len() > target_window {
+        let mut end = target_window.min(head_clean_full.len());
+        while end > 0 && !head_clean_full.is_char_boundary(end) {
+            end -= 1;
+        }
+        // Prefer cutting on a newline inside the last 4 KiB to avoid splitting a redacted token.
+        let cut = head_clean_full[..end]
+            .rfind('\n')
+            .filter(|&nl| end.saturating_sub(nl) <= overlap_margin)
+            .unwrap_or(end);
+        &head_clean_full[..cut]
+    } else {
+        head_clean_full.as_str()
+    };
+
+    let tail_trimmed = if tail_clean_full.len() > target_window {
+        let mut start = tail_clean_full.len().saturating_sub(target_window);
+        while start < tail_clean_full.len() && !tail_clean_full.is_char_boundary(start) {
+            start += 1;
+        }
+        let cut = tail_clean_full[start..]
+            .find('\n')
+            .filter(|&off| off <= overlap_margin)
+            .map(|off| start + off + 1)
+            .unwrap_or(start);
+        &tail_clean_full[cut..]
+    } else {
+        tail_clean_full.as_str()
+    };
+
+    let combined = format!("{head_trimmed}\n{tail_trimmed}");
     Some((combined, was_redacted, true))
 }
 
@@ -9389,6 +11788,13 @@ fn p2p_err_to_cmd_err(err: P2pError) -> CommandError {
             hint: "远程协助与同步包严格禁止路径越界或触碰 .env/钥匙串明文。".to_string(),
             retryable: false,
         },
+        P2pError::QuotaExhausted(msg) => CommandError {
+            code: ErrorCode::EnvUnavailable,
+            message: msg,
+            hint: "中转流量配额不足或单次预留已耗尽，请在官网查看/加购流量包或改用直连模式。"
+                .to_string(),
+            retryable: true,
+        },
         P2pError::InvalidParam(msg) | P2pError::SyncBundle(msg) => invalid_params(&msg),
         P2pError::Pm(e) => pm_err_to_cmd_err(e),
         other => internal_err(&other.to_string()),
@@ -9407,6 +11813,40 @@ fn pm_err_to_cmd_err(err: PmError) -> CommandError {
             code: ErrorCode::GuardrailSecretDetected,
             message: msg,
             hint: "请移除代码中的硬编码密钥后再执行打包操作。".to_string(),
+            retryable: false,
+        },
+        PmError::KeyringUnavailable(msg) => CommandError {
+            code: ErrorCode::KeyringUnavailable,
+            message: msg,
+            hint: "请先解锁系统钥匙串；若在无桌面/CI 环境中明确接受本地文件回退，请显式设置 WPMMCC_SECRET_BACKEND=file。"
+                .to_string(),
+            retryable: false,
+        },
+        PmError::RecoveryRequired(msg) => CommandError {
+            code: ErrorCode::RecoveryRequired,
+            message: msg,
+            hint: "工作区处于待恢复状态，请先执行检查点恢复 (`vcs.checkpoint.restore`) 解除锁定。"
+                .to_string(),
+            retryable: false,
+        },
+        PmError::ExternalSync(msg) => CommandError {
+            code: ErrorCode::EnvUnavailable,
+            message: format!("外部看板同步失败: {msg}"),
+            hint: "请检查外部平台 API 地址、仓库名称、访问令牌权限及网络连通性后重试。"
+                .to_string(),
+            retryable: true,
+        },
+        PmError::CommandFailed(msg) => CommandError {
+            code: ErrorCode::EnvUnavailable,
+            message: format!("外部工具命令执行失败: {msg}"),
+            hint: "请检查本地 Git / 工具链安装状态与工作区状态后重试。".to_string(),
+            retryable: false,
+        },
+        PmError::Storage(msg) => CommandError {
+            code: ErrorCode::InternalError,
+            message: format!("本地存储读写或格式校验失败: {msg}"),
+            hint: "请检查本地配置文件完整性、目录权限与磁盘空间（损坏配置已保护未覆盖）。"
+                .to_string(),
             retryable: false,
         },
         PmError::InvalidParam(msg) | PmError::NotFound(msg) => invalid_params(&msg),
@@ -10374,6 +12814,9 @@ fn error_code_str(code: ErrorCode) -> &'static str {
         ErrorCode::UnsupportedProtocolVersion => "UNSUPPORTED_PROTOCOL_VERSION",
         ErrorCode::CorruptTrustStore => "CORRUPT_TRUST_STORE",
         ErrorCode::ValidationFailed => "VALIDATION_FAILED",
+        ErrorCode::UntrustedProject => "UNTRUSTED_PROJECT",
+        ErrorCode::RecoveryRequired => "RECOVERY_REQUIRED",
+        ErrorCode::KeyringUnavailable => "KEYRING_UNAVAILABLE",
     }
 }
 
@@ -10449,6 +12892,10 @@ fn internal_err(msg: &str) -> CommandError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wpmmcc_p2p_sync::sync_bundle::{
+        pack_incremental_sync_bundle, pack_incremental_sync_bundle_with_manifest,
+    };
+    use wpmmcc_pm_engine::checkpoint::list_checkpoints;
     use wpmmcc_pm_engine::template::pack_template;
     use wpmmcc_protocol::{ALL_COMMAND_DESCRIPTORS, DeployHistoryRecord, DeployHistoryReport};
 
@@ -10459,6 +12906,27 @@ mod tests {
         ));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// Seed a persisted local cloud session directly when testing offline/unreachable-server recovery
+    /// (since K30 `CloudLogin` now rejects unreachable `/v1/me` endpoints before persisting).
+    fn seed_offline_cloud_session_for_test(
+        bus: &CommandBus,
+        api_base: &str,
+        email: &str,
+        token: &str,
+    ) {
+        let meta = CloudSessionMeta {
+            api_base_url: api_base.trim().trim_end_matches('/').to_string(),
+            email: email.to_string(),
+            updated_at: Utc::now().to_rfc3339(),
+            device_id: Some("dev_test_offline".to_string()),
+        };
+        sandbox::atomic_write_json(&bus.profile.data_dir.join("cloud-session.json"), &meta)
+            .unwrap();
+        bus.secrets
+            .set_account_secret("access_token", token)
+            .unwrap();
     }
 
     #[test]
@@ -10627,6 +13095,26 @@ mod tests {
                 wizard_answers: BTreeMap::new(),
             },
             CommandRequest::TemplateTrustReset { registry_url: None },
+            CommandRequest::CloudAuthExchangeCode {
+                api_base_url: "https://api.wpmmcc.dev".into(),
+                code: "dc_test".into(),
+                code_verifier: Some("ver".into()),
+                device_name: Some("Test".into()),
+                allow_custom_api_url: false,
+            },
+            CommandRequest::CloudInvitationRespond {
+                invitation_id: "inv_1".into(),
+                accept: true,
+            },
+            CommandRequest::CloudSharedProjectInvite {
+                shared_project_id: "shr_1".into(),
+                email: "peer@example.com".into(),
+                role: None,
+            },
+            CommandRequest::ProjectSetExecTrusted {
+                project_id: "prj_1".into(),
+                trusted: true,
+            },
         ];
 
         let l3_count = ALL_COMMAND_DESCRIPTORS
@@ -11588,7 +14076,9 @@ mod tests {
         assert_eq!(anon_data["templates"][0]["category"], "cms");
         assert_eq!(anon_data["templates"][0]["license"], "MIT");
 
-        // 3) Install via relative `/v1/cdn/...` URL
+        // 3) Install via relative `/v1/cdn/...` URL (A8/K30: non-official registry requires explicit trust pin first!)
+        bus.pin_template_registry_pubkey(&api_url, &state_ref.registry_signer.public_key_b64)
+            .unwrap();
         let dest_rel = home.join("installed-rel");
         let inst_rel = bus
             .dispatch(
@@ -12536,7 +15026,7 @@ mod tests {
                 use std::os::unix::fs::PermissionsExt;
                 fs::write(
                     &mcp_bin,
-                    "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":10,\"l3_exposed\":false}'\n",
+                    "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":11,\"l3_exposed\":false}'\n",
                 )
                 .unwrap();
                 fs::set_permissions(&mcp_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -12546,7 +15036,7 @@ mod tests {
                 let stub_rs = home.join("mcp_self_check_stub.rs");
                 fs::write(
                     &stub_rs,
-                    "fn main() { println!(\"{\\\"ok\\\":true,\\\"tool_count\\\":10,\\\"l3_exposed\\\":false}\"); }\n",
+                    "fn main() { println!(\"{\\\"ok\\\":true,\\\"tool_count\\\":11,\\\"l3_exposed\\\":false}\"); }\n",
                 )
                 .unwrap();
                 let st = std::process::Command::new("rustc")
@@ -14945,6 +17435,7 @@ mod tests {
             mode: Arc::new(AtomicU8::new(0)),
         };
         let mode_ref = st.mode.clone();
+        let signer_a_pub = st.signer_a.public_key_b64.clone();
 
         let app = Router::new()
             .route(
@@ -15053,8 +17544,29 @@ mod tests {
         assert!(!res_tampered.ok);
         assert_eq!(res_tampered.error.unwrap().code, ErrorCode::AuthScopeViolation);
 
-        // 3) Valid signed download -> succeeds and TOFU-pins signer_a!
+        // 3) A8/K30: Unpinned non-official registry MUST fail closed (silent TOFU disabled),
+        //    and succeeds once explicitly pinned to signer_a!
         mode_ref.store(0, Ordering::SeqCst);
+        let res_unpinned = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudTemplateInstall {
+                    api_base_url: Some(api_url.clone()),
+                    template_id: "tpl_sec".into(),
+                    dest_dir: home.join("dest-unpinned").to_string_lossy().to_string(),
+                    project_name: "Unpinned".into(),
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(!res_unpinned.ok);
+        assert_eq!(
+            res_unpinned.error.unwrap().code,
+            ErrorCode::AuthScopeViolation
+        );
+        bus.pin_template_registry_pubkey(&api_url, &signer_a_pub)
+            .unwrap();
         let res_ok = bus
             .dispatch(
                 &CallerContext::HumanUi,
@@ -15064,7 +17576,7 @@ mod tests {
                     template_id: "tpl_sec".into(),
                     dest_dir: home.join("dest-ok").to_string_lossy().to_string(),
                     project_name: "Valid Signed".into(),
-                overwrite: false,
+                    overwrite: false,
                 },
             )
             .await;
@@ -15191,20 +17703,7 @@ mod tests {
         assert_eq!(pull_unlogged.error.unwrap().code, ErrorCode::AuthScopeViolation);
 
         // 2) Logged into unreachable cloud API with NO cache -> fails closed with EnvUnavailable!
-        assert!(
-            bus_b
-                .dispatch(
-                    &CallerContext::HumanUi,
-                    None,
-                    CommandRequest::CloudLogin {
-                        api_base_url: "http://127.0.0.1:1".into(),
-                        email: "b@wpmmcc.dev".into(),
-                        access_token: "tok_fc".into(),
-                    },
-                )
-                .await
-                .ok
-        );
+        seed_offline_cloud_session_for_test(&bus_b, "http://127.0.0.1:1", "b@wpmmcc.dev", "tok_fc");
         let pull_offline_nocache = bus_b
             .dispatch(
                 &CallerContext::HumanUi,
@@ -15305,20 +17804,7 @@ mod tests {
 
         // 4) Shut down cloud API -> cached member succeeds WITH P2P_MEMBER_CHECK_CACHED warning, rogue is rejected!
         srv_task.abort();
-        assert!(
-            bus_b
-                .dispatch(
-                    &CallerContext::HumanUi,
-                    None,
-                    CommandRequest::CloudLogin {
-                        api_base_url: "http://127.0.0.1:1".into(),
-                        email: "b@wpmmcc.dev".into(),
-                        access_token: "tok_fc".into(),
-                    },
-                )
-                .await
-                .ok
-        );
+        seed_offline_cloud_session_for_test(&bus_b, "http://127.0.0.1:1", "b@wpmmcc.dev", "tok_fc");
         let pull_cached = bus_b
             .dispatch(
                 &CallerContext::HumanUi,
@@ -16273,20 +18759,7 @@ mod tests {
                 .ok
             );
         }
-        assert!(
-            bus_b
-                .dispatch(
-                    &CallerContext::HumanUi,
-                    None,
-                    CommandRequest::CloudLogin {
-                        api_base_url: "http://127.0.0.1:1".into(),
-                        email: "b@wpmmcc.dev".into(),
-                        access_token: "tok_ttl".into(),
-                    },
-                )
-                .await
-                .ok
-        );
+        seed_offline_cloud_session_for_test(&bus_b, "http://127.0.0.1:1", "b@wpmmcc.dev", "tok_ttl");
 
         let cache_path = bus_b.p2p_member_cache_path("shr_ttl");
         let expired_cache = CachedP2pMembers {
@@ -17155,8 +19628,19 @@ mod tests {
 
         // Mock online /v1/shared-projects/shr_epoch/members returning key_epoch = 2 (without key_rotation_required flag)
         let pk_for_srv = sender_pk.clone();
-        let app = axum::Router::new().route(
-            "/v1/shared-projects/shr_epoch/members",
+        let app = axum::Router::new()
+            .route(
+                "/v1/me",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({
+                        "user_id": "usr_s1",
+                        "email": "s1@wpmmcc.dev",
+                        "is_paid_member": true
+                    }))
+                }),
+            )
+            .route(
+                "/v1/shared-projects/shr_epoch/members",
             axum::routing::get(move || {
                 let pk = pk_for_srv.clone();
                 async move {
@@ -17527,7 +20011,7 @@ mod tests {
         // 2. Replace with healthy --self-check binary (different mtime) -> cache invalidates & reports connected_healthy!
         fs::write(
             &mcp_bin,
-            "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":10,\"l3_exposed\":false}'\n",
+            "#!/bin/sh\necho '{\"ok\":true,\"tool_count\":11,\"l3_exposed\":false}'\n",
         )
         .unwrap();
         fs::set_permissions(&mcp_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -18507,7 +20991,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\n\
              if [ \"$1\" = \"--profile\" ] && [ \"$2\" = \"good\" ]; then\n\
-               echo '{{\"ok\":true,\"tool_count\":10}}'\n\
+               echo '{{\"ok\":true,\"tool_count\":11}}'\n\
                exit 0\n\
              fi\n\
              if [ ! -f \"{}\" ]; then\n\
@@ -18515,7 +20999,7 @@ mod tests {
                echo '{{\"ok\":false,\"tool_count\":0}}'\n\
                exit 0\n\
              fi\n\
-             echo '{{\"ok\":true,\"tool_count\":10}}'\n",
+             echo '{{\"ok\":true,\"tool_count\":11}}'\n",
             counter_file.display(),
             counter_file.display()
         );
@@ -18868,20 +21352,7 @@ mod tests {
                 .ok
             );
         }
-        assert!(
-            bus_b
-                .dispatch(
-                    &CallerContext::HumanUi,
-                    None,
-                    CommandRequest::CloudLogin {
-                        api_base_url: "http://127.0.0.1:1".into(),
-                        email: "m02b@wpmmcc.dev".into(),
-                        access_token: "tok_m02".into(),
-                    },
-                )
-                .await
-                .ok
-        );
+        seed_offline_cloud_session_for_test(&bus_b, "http://127.0.0.1:1", "m02b@wpmmcc.dev", "tok_m02");
 
         let cache_path = bus_b.p2p_member_cache_path("shr_m02_future");
         let future_cache = CachedP2pMembers {
@@ -19002,17 +21473,18 @@ mod tests {
         );
         assert!(!trust_path.exists());
 
-        // Now clean TOFU works and persists!
-        let (k, should_pin) = bus
+        // A8 / K30: Non-official registry without explicit pin MUST fail closed (silent TOFU disabled),
+        // and succeeds once explicitly pinned!
+        let unpinned_err = bus
             .resolve_trusted_template_registry_pubkey_with_env(
                 "https://api.example.test",
                 "CLEAN_KEY_1",
                 None,
             )
-            .unwrap();
-        assert_eq!(k, "CLEAN_KEY_1");
-        assert!(should_pin);
-        bus.pin_template_registry_pubkey("https://api.example.test", &k)
+            .unwrap_err();
+        assert_eq!(unpinned_err.code, ErrorCode::AuthScopeViolation);
+        assert!(unpinned_err.message.contains("CLEAN_KEY_1"));
+        bus.pin_template_registry_pubkey("https://api.example.test", "CLEAN_KEY_1")
             .unwrap();
         assert_eq!(
             bus.resolve_trusted_template_registry_pubkey_with_env(
@@ -19108,8 +21580,19 @@ mod tests {
         let b_pk = bus_b.identity.public_key_b64.clone();
         let b_nid = bus_b.identity.node_id.clone();
 
-        let app = Router::new().route(
-            "/v1/shared-projects/shr_m03_bus/members",
+        let app = Router::new()
+            .route(
+                "/v1/me",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "user_id": "usr_m03",
+                        "email": "u@wpmmcc.dev",
+                        "is_paid_member": true
+                    }))
+                }),
+            )
+            .route(
+                "/v1/shared-projects/shr_m03_bus/members",
             get(move |headers: HeaderMap| {
                 let rev = rev_ref.load(Ordering::SeqCst);
                 let ep = ep_ref.load(Ordering::SeqCst);
@@ -20438,6 +22921,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                 CommandRequest::P2pSyncPack {
                     output_path: b1.to_string_lossy().to_string(),
                     base_manifest_path: None,
+                    use_baseline: Some(true),
                 },
             )
             .await
@@ -20482,7 +22966,9 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
         assert!(base1.files.contains_key("src/clean.txt"));
         assert!(!base1.files.contains_key("src/notes.txt"));
 
-        // Round 2: peer_a updates BOTH files; peer_b still hasn't resolved `src/notes.txt`.
+        // Round 2: peer_a updates BOTH files and packs against peer_b's selective Round 1 baseline
+        // so I01 causal lineage matches `base1` (`src/clean.txt` fast-forwards while unresolved `src/notes.txt`
+        // — absent from `base1` — STILL conflicts and writes `.sync-conflict-peer-2`)!
         fs::write(peer_a.join("src/notes.txt"), "remote-a-round2\n").unwrap();
         fs::write(peer_a.join("src/clean.txt"), "clean-round2\n").unwrap();
         let b2 = home.join("bundle-r2.tar.zst");
@@ -20492,7 +22978,12 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                 Some(&peer_a),
                 CommandRequest::P2pSyncPack {
                     output_path: b2.to_string_lossy().to_string(),
-                    base_manifest_path: None,
+                    base_manifest_path: Some(
+                        local_sync_baseline_path(&peer_b)
+                            .to_string_lossy()
+                            .to_string(),
+                    ),
+                    use_baseline: None,
                 },
             )
             .await
@@ -20764,6 +23255,936 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                 .any(|r| r.contains("permission denied")),
             "expected staging error in recommendations: {:?}",
             hw.recommendations
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn wave2_j02_a7_b4_a11_damaged_project_recovery_cas_checkpoint_and_needs_recovery_gate() {
+        let home = temp_dir("wave2-j02-a7-b4");
+        let proj = home.join("proj");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("w2j02"));
+        let bus = CommandBus::new(profile);
+
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "RecoveryDemo".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok, "init failed: {:?}", init.error);
+
+        // A11 + B1/B2: `.wpmmcc-dev/.gitignore`, `AGENTS.md`, and `SKILL.md` contain Wave 2 guidance
+        let gi = fs::read_to_string(proj.join(".wpmmcc-dev/.gitignore")).unwrap();
+        assert!(gi.contains("needs-recovery.json"));
+        assert!(gi.contains("sync-tombstones*.json"));
+        let agents_md = fs::read_to_string(proj.join("AGENTS.md")).unwrap();
+        assert!(agents_md.contains("preview_telemetry"));
+        assert!(agents_md.contains("manage_operation"));
+        let skill_md =
+            fs::read_to_string(proj.join(".agents/skills/wpmmcc-workflow/SKILL.md")).unwrap();
+        assert!(skill_md.contains("preview_telemetry"));
+        assert!(skill_md.contains("manage_operation"));
+
+        // B4: Create CAS checkpoint & verify CheckpointRestorePreview (`A7`)
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::write(proj.join("src/main.py"), "print('v1')\n").unwrap();
+        let cp = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::VcsCheckpointCreate {
+                    note: "cas-v1".into(),
+                },
+            )
+            .await;
+        assert!(cp.ok, "cp create failed: {:?}", cp.error);
+        let cp_id = cp.data.unwrap()["checkpoint_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        fs::write(proj.join("src/main.py"), "print('v2')\n").unwrap();
+        let preview = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::CheckpointRestorePreview {
+                    checkpoint_id: cp_id.clone(),
+                },
+            )
+            .await;
+        assert!(preview.ok, "restore preview failed: {:?}", preview.error);
+
+        // Seed a sync baseline so we can verify I01 invalidation after restore
+        let base_path = local_sync_baseline_path(&proj);
+        fs::create_dir_all(base_path.parent().unwrap()).unwrap();
+        fs::write(&base_path, "{}").unwrap();
+        assert!(base_path.exists());
+
+        // A7: `needs-recovery.json` blocks mutating commands with RecoveryRequired
+        let needs_rec = proj.join(".wpmmcc-dev/needs-recovery.json");
+        fs::write(&needs_rec, r#"{"reason":"interrupted_restore"}"#).unwrap();
+        let blocked = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-REC".into()),
+                    title: "Blocked".into(),
+                    column: BoardColumn::Todo,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+            )
+            .await;
+        assert!(!blocked.ok);
+        assert_eq!(blocked.error.unwrap().code, ErrorCode::RecoveryRequired);
+
+        // J02: Corrupt `wpmmcc.json` completely -> VcsCheckpointStatus & VcsCheckpointRestore STILL succeed!
+        fs::write(proj.join("wpmmcc.json"), "{corrupted-json").unwrap();
+        let status_damaged = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::VcsCheckpointStatus,
+            )
+            .await;
+        assert!(
+            status_damaged.ok,
+            "checkpoint status on damaged project failed: {:?}",
+            status_damaged.error
+        );
+
+        let restore_damaged = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::VcsCheckpointRestore {
+                    checkpoint_id: cp_id,
+                },
+            )
+            .await;
+        assert!(
+            restore_damaged.ok,
+            "checkpoint restore on damaged project failed: {:?}",
+            restore_damaged.error
+        );
+        // Verify restored `wpmmcc.json`, `src/main.py`, cleared `needs-recovery.json`, and invalidated sync baseline!
+        assert!(load_project(&proj).is_ok());
+        assert_eq!(
+            fs::read_to_string(proj.join("src/main.py")).unwrap(),
+            "print('v1')\n"
+        );
+        assert!(!needs_rec.exists());
+        assert!(!base_path.exists());
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn wave2_k30_b5_k28_k29_a8_cloud_auth_allowlist_exchange_logout_invitations_and_root_pubkey() {
+        use axum::{
+            Json, Router,
+            extract::Path as AxumPath,
+            http::{HeaderMap, StatusCode},
+            routing::{get, post},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        // 1. K30: URL allowlist policy checks
+        assert_eq!(
+            validate_cloud_api_url_with_policy("https://api.wpmmcc.dev/", false, false).unwrap(),
+            OFFICIAL_CLOUD_API_BASE_URL
+        );
+        assert_eq!(
+            validate_cloud_api_url_with_policy("https://evil.example.com", false, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthScopeViolation
+        );
+        assert_eq!(
+            validate_cloud_api_url_with_policy("http://selfhost.example.com", true, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthScopeViolation
+        );
+        assert_eq!(
+            validate_cloud_api_url_with_policy("https://selfhost.example.com/", true, false)
+                .unwrap(),
+            "https://selfhost.example.com"
+        );
+        assert_eq!(
+            validate_cloud_api_url_with_policy("http://127.0.0.1:8787", false, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::AuthScopeViolation
+        );
+
+        let home = temp_dir("wave2-cloud-auth");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("w2cloud"));
+        let bus = CommandBus::new(profile);
+
+        // 2. A8: Official template registry enforces compiled-in root pubkey (never silent TOFU)
+        assert_eq!(
+            bus.resolve_trusted_template_registry_pubkey_with_env(
+                OFFICIAL_CLOUD_API_BASE_URL,
+                OFFICIAL_TEMPLATE_REGISTRY_ROOT_PUBKEY_B64,
+                None,
+            )
+            .unwrap(),
+            (OFFICIAL_TEMPLATE_REGISTRY_ROOT_PUBKEY_B64.to_string(), false)
+        );
+        let bad_official = bus
+            .resolve_trusted_template_registry_pubkey_with_env(
+                OFFICIAL_CLOUD_API_BASE_URL,
+                "ATTACKER_KEY_B64",
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(bad_official.code, ErrorCode::AuthScopeViolation);
+
+        // 3. Spin up mock cloud server covering /v1/me, /v1/auth/desktop-exchange, /v1/auth/logout, and K29 invitations
+        let logout_calls = Arc::new(AtomicUsize::new(0));
+        let logout_calls_ref = logout_calls.clone();
+        let app = Router::new()
+            .route(
+                "/v1/me",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer tok_exchanged_1" {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "user_id": "usr_real",
+                                "email": "real@wpmmcc.dev",
+                                "is_paid_member": true,
+                                "device_id": "dev_mac_1",
+                                "relay_remaining_bytes": 1024
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({ "error": "invalid token" })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/auth/desktop-exchange",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    if body["code"].as_str() == Some("code_valid_pkce")
+                        && body["code_verifier"].as_str() == Some("verifier_abc")
+                    {
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "access_token": "tok_exchanged_1",
+                                "device_id": "dev_mac_1",
+                                "user_id": "usr_real",
+                                "email": "real@wpmmcc.dev"
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({ "error": "bad code" })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/auth/logout",
+                post(move || {
+                    let calls = logout_calls_ref.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({ "ok": true, "logged_out": true }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/shared-projects/invitations",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "invitations": [{
+                            "invitation_id": "inv_1",
+                            "shared_project_id": "shr_1",
+                            "project_name": "Shared App",
+                            "inviter_user_id": "usr_owner",
+                            "inviter_email": "owner@wpmmcc.dev",
+                            "status": "pending",
+                            "created_at": "2026-12-01T00:00:00Z",
+                            "expires_at": "2026-12-08T00:00:00Z"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/shared-projects/invitations/{id}/{action}",
+                post(
+                    |AxumPath((id, action)): AxumPath<(String, String)>| async move {
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "invitation_id": id,
+                            "action": action
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/v1/shared-projects/{id}/invitations",
+                post(
+                    |AxumPath(id): AxumPath<String>, Json(body): Json<serde_json::Value>| async move {
+                        assert_eq!(body["email_or_id"].as_str(), Some("friend@wpmmcc.dev"));
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "shared_project_id": id,
+                            "invited": body["email_or_id"]
+                        }))
+                    },
+                ),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // K30: Bad token on CloudLogin fails BEFORE persisting anything!
+        let bad_login = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudLogin {
+                    api_base_url: api_url.clone(),
+                    email: "spoof@wpmmcc.dev".into(),
+                    access_token: "bad_tok".into(),
+                },
+            )
+            .await;
+        assert!(!bad_login.ok);
+        assert_eq!(bad_login.error.unwrap().code, ErrorCode::AuthScopeViolation);
+        assert!(!bus.profile.data_dir.join("cloud-session.json").exists());
+
+        // B5 / K30: Exchange one-time PKCE code -> verifies /v1/me, persists session + device_id
+        let ex = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudAuthExchangeCode {
+                    api_base_url: api_url.clone(),
+                    code: "code_valid_pkce".into(),
+                    code_verifier: Some("verifier_abc".into()),
+                    device_name: Some("DevMac".into()),
+                    allow_custom_api_url: false,
+                },
+            )
+            .await;
+        assert!(ex.ok, "exchange failed: {:?}", ex.error);
+        let info: CloudSessionInfo = serde_json::from_value(ex.data.unwrap()).unwrap();
+        assert!(info.logged_in);
+        assert_eq!(info.email.as_deref(), Some("real@wpmmcc.dev"));
+        assert_eq!(info.device_id.as_deref(), Some("dev_mac_1"));
+
+        // K28: optional_cloud_token returns Some ONLY for matching api_base_url
+        assert_eq!(
+            bus.optional_cloud_token(&api_url).as_deref(),
+            Some("tok_exchanged_1")
+        );
+        assert!(bus.optional_cloud_token("https://other.example.com").is_none());
+
+        // K29: Invitations list / invite / respond
+        let inv_list = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudInvitationList,
+            )
+            .await;
+        assert!(inv_list.ok, "inv_list failed: {:?}", inv_list.error);
+        assert_eq!(
+            inv_list.data.unwrap()["invitations"][0]["invitation_id"],
+            "inv_1"
+        );
+
+        let inv_create = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudSharedProjectInvite {
+                    shared_project_id: "shr_1".into(),
+                    email: "friend@wpmmcc.dev".into(),
+                    role: Some("collaborator".into()),
+                },
+            )
+            .await;
+        assert!(inv_create.ok, "inv_create failed: {:?}", inv_create.error);
+
+        let inv_resp = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudInvitationRespond {
+                    invitation_id: "inv_1".into(),
+                    accept: false,
+                },
+            )
+            .await;
+        assert!(inv_resp.ok, "inv_resp failed: {:?}", inv_resp.error);
+        assert_eq!(inv_resp.data.unwrap()["action"], "decline");
+
+        // K28: Online logout calls POST /v1/auth/logout AND removes local session + secret!
+        let lo = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::CloudLogout)
+            .await;
+        assert!(lo.ok, "logout failed: {:?}", lo.error);
+        assert_eq!(logout_calls.load(Ordering::SeqCst), 1);
+        assert!(!bus.profile.data_dir.join("cloud-session.json").exists());
+        assert!(bus.optional_cloud_token(&api_url).is_none());
+
+        // K28: Offline logout clears local credentials AND emits CLOUD_LOGOUT_SERVER_UNREACHABLE warning!
+        srv.abort();
+        seed_offline_cloud_session_for_test(&bus, "http://127.0.0.1:1", "real@wpmmcc.dev", "tok_off");
+        let lo_off = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::CloudLogout)
+            .await;
+        assert!(lo_off.ok, "offline logout failed: {:?}", lo_off.error);
+        assert!(
+            lo_off
+                .advisory_warnings
+                .iter()
+                .any(|w| w.code == "CLOUD_LOGOUT_SERVER_UNREACHABLE")
+        );
+        assert!(!bus.profile.data_dir.join("cloud-session.json").exists());
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn wave2_i01_f03_g04_f05_p2p_lineage_tombstones_pull_cache_and_402_rollover() {
+        use axum::{
+            Json, Router,
+            body::Bytes,
+            extract::{Path as AxumPath, State},
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let home = temp_dir("wave2-p2p-suite");
+        let peer_a = home.join("peer-a");
+        let peer_b = home.join("peer-b");
+        let bus_a = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("w2p2p-a")));
+        let bus_b = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("w2p2p-b")));
+
+        for (bus, dir, name) in [(&bus_a, &peer_a, "P2PA"), (&bus_b, &peer_b, "P2PB")] {
+            assert!(
+                bus.dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::ProjectInit {
+                        dir: dir.to_string_lossy().to_string(),
+                        name: name.into(),
+                        profile: ProjectProfile::Script,
+                        overwrite: false,
+                    },
+                )
+                .await
+                .ok
+            );
+        }
+
+        // 1. I01 + F03 扩展 + F-03: Unbased rollback bundle never overwrites v1, and full pack (`use_baseline: Some(false)`) preserves tombstones!
+        fs::create_dir_all(peer_a.join("src")).unwrap();
+        fs::write(peer_a.join("src/app.txt"), "v1\n").unwrap();
+        fs::write(peer_a.join("src/obsolete.txt"), "delete-me\n").unwrap();
+
+        let b_init = home.join("b-init.tar.zst");
+        assert!(
+            bus_a
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    Some(&peer_a),
+                    CommandRequest::P2pSyncPack {
+                        output_path: b_init.to_string_lossy().to_string(),
+                        base_manifest_path: None,
+                        use_baseline: Some(true),
+                    },
+                )
+                .await
+                .ok
+        );
+        assert!(local_sync_baseline_path(&peer_a).is_file());
+        assert!(
+            bus_b
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    Some(&peer_b),
+                    CommandRequest::P2pSyncApply {
+                        bundle_path: b_init.to_string_lossy().to_string(),
+                    },
+                )
+                .await
+                .ok
+        );
+        assert_eq!(fs::read_to_string(peer_b.join("src/app.txt")).unwrap(), "v1\n");
+
+        // Unbased rollback bundle packed with `use_baseline: None` MUST NOT overwrite peer_b's `src/app.txt` (I01)
+        fs::write(peer_a.join("src/app.txt"), "stale-rollback\n").unwrap();
+        let b_unbased = home.join("b-unbased.tar.zst");
+        assert!(
+            bus_a
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    Some(&peer_a),
+                    CommandRequest::P2pSyncPack {
+                        output_path: b_unbased.to_string_lossy().to_string(),
+                        base_manifest_path: None,
+                        use_baseline: None,
+                    },
+                )
+                .await
+                .ok
+        );
+        let rollback_apply = bus_b
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&peer_b),
+                CommandRequest::P2pSyncApply {
+                    bundle_path: b_unbased.to_string_lossy().to_string(),
+                },
+            )
+            .await;
+        assert!(rollback_apply.ok);
+        assert_eq!(
+            fs::read_to_string(peer_b.join("src/app.txt")).unwrap(),
+            "v1\n",
+            "I01 breach: unbased bundle overwrote peer_b v1!"
+        );
+        assert!(peer_b.join("src/app.txt.sync-conflict-peer").is_file());
+
+        // F-03 + F03 扩展: Delete `src/obsolete.txt` on peer_a and pack FULL (`use_baseline: Some(false)`) -> tombstones preserved!
+        fs::write(peer_a.join("src/app.txt"), "v1\n").unwrap();
+        fs::remove_file(peer_a.join("src/obsolete.txt")).unwrap();
+        let b_full_tomb = home.join("b-full-tomb.tar.zst");
+        let pack_full = bus_a
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&peer_a),
+                CommandRequest::P2pSyncPack {
+                    output_path: b_full_tomb.to_string_lossy().to_string(),
+                    base_manifest_path: None,
+                    use_baseline: Some(false),
+                },
+            )
+            .await;
+        assert!(pack_full.ok, "full pack with tombstones failed: {:?}", pack_full.error);
+        let tomb_log = load_tombstone_log(&local_sync_tombstones_path(&peer_a));
+        assert!(
+            tomb_log.iter().any(|t| t.path == "src/obsolete.txt"),
+            "tombstone log must record src/obsolete.txt: {tomb_log:?}"
+        );
+
+        // 2. F-05 (402 reservation release + ticket rollover) + G04 (pull cache avoids second relay download!)
+        type MockChunkStore = Arc<tokio::sync::Mutex<BTreeMap<(String, u32), Vec<u8>>>>;
+        #[derive(Clone, Default)]
+        struct MockRelayCloudState {
+            ticket_reqs: Arc<AtomicUsize>,
+            release_calls: Arc<AtomicUsize>,
+            chunk_puts: Arc<AtomicUsize>,
+            chunk_gets: Arc<AtomicUsize>,
+            last_requested_bytes: Arc<tokio::sync::Mutex<Option<u64>>>,
+            chunks: MockChunkStore,
+            pk_a: String,
+            pk_b: String,
+            nid_a: String,
+            nid_b: String,
+        }
+        let st = MockRelayCloudState {
+            pk_a: bus_a.identity.public_key_b64.clone(),
+            pk_b: bus_b.identity.public_key_b64.clone(),
+            nid_a: bus_a.identity.node_id.clone(),
+            nid_b: bus_b.identity.node_id.clone(),
+            ..Default::default()
+        };
+        let st_ref = st.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/me",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "user_id": "usr_f05",
+                        "email": "f05@wpmmcc.dev",
+                        "is_paid_member": true,
+                        "relay_remaining_bytes": 100_000_000
+                    }))
+                }),
+            )
+            .route(
+                "/v1/shared-projects/{id}/rendezvous",
+                post(|State(s): State<MockRelayCloudState>| async move {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "peers": [
+                            { "node_id": s.nid_a, "direct_addrs": [] },
+                            { "node_id": s.nid_b, "direct_addrs": [] }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/shared-projects/{id}/members",
+                get(|State(s): State<MockRelayCloudState>| async move {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "key_epoch": 1,
+                        "members": [
+                            { "node_id": s.nid_a, "public_key_b64": s.pk_a, "status": "active" },
+                            { "node_id": s.nid_b, "public_key_b64": s.pk_b, "status": "active" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/shared-projects/{id}/relay-ticket",
+                post(
+                    |State(s): State<MockRelayCloudState>, Json(body): Json<serde_json::Value>| async move {
+                        let n = s.ticket_reqs.fetch_add(1, Ordering::SeqCst) + 1;
+                        *s.last_requested_bytes.lock().await = body["requested_bytes"].as_u64();
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "ticket": {
+                                "ticket_id": format!("tkt_{n}"),
+                                "user_id": "usr_f05",
+                                "shared_project_id": "shr_f05",
+                                "node_id": body["node_id"].as_str().unwrap_or("n"),
+                                "relay_id": "relay_test",
+                                "reservation_id": format!("rsv_{n}"),
+                                "reserved_bytes": 10_000_000u64,
+                                "issued_used_bytes": 0u64,
+                                "remaining_bytes": 100_000_000u64,
+                                "max_bps": 10_000_000u64,
+                                "expires_at": Utc::now().timestamp() + 3600,
+                                "signature_b64": "sig"
+                            }
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/health",
+                get(|| async { Json(serde_json::json!({ "ok": true, "relay_id": "relay_test" })) }),
+            )
+            .route(
+                "/v1/relay/reservations/release",
+                post(|State(s): State<MockRelayCloudState>| async move {
+                    s.release_calls.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({ "ok": true, "finalized": true }))
+                }),
+            )
+            .route(
+                "/v1/relay/chunks/{tid}/status",
+                get(|| async {
+                    Json(serde_json::json!({ "received_chunks": [], "chunk_digests": {} }))
+                }),
+            )
+            .route(
+                "/v1/relay/chunks/{tid}/{idx}",
+                post(
+                    |State(s): State<MockRelayCloudState>,
+                     AxumPath((tid, idx)): AxumPath<(String, u32)>,
+                     body: Bytes| async move {
+                        let attempt = s.chunk_puts.fetch_add(1, Ordering::SeqCst) + 1;
+                        if attempt == 1 {
+                            // First attempt hits 402 QuotaExhausted -> triggers F-05 release + rollover!
+                            return (
+                                StatusCode::PAYMENT_REQUIRED,
+                                Json(serde_json::json!({ "error": "reservation exhausted" })),
+                            );
+                        }
+                        s.chunks.lock().await.insert((tid, idx), body.to_vec());
+                        (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+                    },
+                )
+                .get(
+                    |State(s): State<MockRelayCloudState>,
+                     AxumPath((tid, idx)): AxumPath<(String, u32)>| async move {
+                        s.chunk_gets.fetch_add(1, Ordering::SeqCst);
+                        let data = s
+                            .chunks
+                            .lock()
+                            .await
+                            .get(&(tid, idx))
+                            .cloned()
+                            .unwrap_or_default();
+                        (StatusCode::OK, data)
+                    },
+                ),
+            )
+            .route(
+                "/v1/relay/envelopes",
+                post(|| async { Json(serde_json::json!({ "ok": true })) }),
+            )
+            .with_state(st);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        for bus in [&bus_a, &bus_b] {
+            assert!(
+                bus.dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::CloudLogin {
+                        api_base_url: base_url.clone(),
+                        email: "f05@wpmmcc.dev".into(),
+                        access_token: "tok_f05".into(),
+                    },
+                )
+                .await
+                .ok
+            );
+        }
+
+        let key_b64 = encode_e2ee_key_b64(&generate_project_e2ee_key().unwrap());
+        let push = bus_a
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&peer_a),
+                CommandRequest::P2pNetPush {
+                    shared_project_id: "shr_f05".into(),
+                    relay_url: base_url.clone(),
+                    transfer_id: None,
+                    e2ee_key: Some(key_b64.clone()),
+                    force_full: true,
+                },
+            )
+            .await;
+        assert!(push.ok, "F-05 push with 402 rollover failed: {:?}", push.error);
+        let push_rep: CloudP2pSyncReport = serde_json::from_value(push.data.unwrap()).unwrap();
+        assert_eq!(st_ref.release_calls.load(Ordering::SeqCst), 1, "must release exhausted reservation on 402");
+        assert!(st_ref.ticket_reqs.load(Ordering::SeqCst) >= 2, "must rollover to a fresh relay ticket");
+        assert!(st_ref.last_requested_bytes.lock().await.unwrap_or(0) > 0, "must send requested_bytes");
+
+        // G04: Pull preview (`apply_now: false`) downloads once and populates local pull cache
+        let pull_preview = bus_b
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&peer_b),
+                CommandRequest::P2pNetPull {
+                    shared_project_id: "shr_f05".into(),
+                    relay_url: base_url.clone(),
+                    transfer_id: push_rep.transfer_id.clone(),
+                    total_chunks: push_rep.chunk_count,
+                    expected_blake3: push_rep.bundle_blake3.clone(),
+                    apply_now: false,
+                    e2ee_key: Some(key_b64.clone()),
+                    direct_addr: None,
+                },
+            )
+            .await;
+        assert!(pull_preview.ok, "pull preview failed: {:?}", pull_preview.error);
+        let gets_after_preview = st_ref.chunk_gets.load(Ordering::SeqCst);
+        assert!(gets_after_preview >= 1);
+
+        // G04: Follow-up `apply_now: true` MUST reuse verified ciphertext cache with 0 extra relay GETs!
+        let pull_apply = bus_b
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&peer_b),
+                CommandRequest::P2pNetPull {
+                    shared_project_id: "shr_f05".into(),
+                    relay_url: base_url.clone(),
+                    transfer_id: push_rep.transfer_id.clone(),
+                    total_chunks: push_rep.chunk_count,
+                    expected_blake3: push_rep.bundle_blake3.clone(),
+                    apply_now: true,
+                    e2ee_key: Some(key_b64),
+                    direct_addr: None,
+                },
+            )
+            .await;
+        assert!(pull_apply.ok, "pull apply failed: {:?}", pull_apply.error);
+        assert_eq!(
+            st_ref.chunk_gets.load(Ordering::SeqCst),
+            gets_after_preview,
+            "G04 breach: apply_now=true re-downloaded chunks from relay instead of reusing pull cache!"
+        );
+
+        srv.abort();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn wave2_k15_k19_a10_b1_b6_a11_hardening_and_new_commands() {
+        let home = temp_dir("wave2-misc");
+        let proj = home.join("proj");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("w2misc"));
+        let bus = CommandBus::new(profile);
+
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "MiscDemo".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok);
+        let pid = init.project_id.clone().unwrap();
+
+        // A10: Secret spanning the exact 64 KiB head/tail cut boundary (>256 KiB) MUST still be redacted!
+        let log_file = home.join("boundary-secret.log");
+        let head_pad = "A".repeat(64 * 1024 - 10);
+        let mid_pad = "B".repeat(160 * 1024);
+        let tail_pad = "C".repeat(64 * 1024 - 10);
+        let secret = "Authorization: Bearer supersecret_boundary_token_1234567890";
+        let payload = format!("{head_pad} {secret} {mid_pad} {secret} {tail_pad}\n");
+        let total_len = payload.len() as u64;
+        fs::write(&log_file, &payload).unwrap();
+        let (clean, was_redacted, truncated) =
+            read_and_redact_log_bounded(&log_file, total_len)
+                .expect("bounded log read must return Some");
+        assert!(truncated, "oversized log must be truncated");
+        assert!(was_redacted, "boundary secret must trigger redaction");
+        assert!(
+            !clean.contains("supersecret_boundary_token_1234567890"),
+            "secret leaked across head/tail cut boundary!"
+        );
+
+        // K19: Worktree issue resolve MUST NOT inherit worktree card_id
+        let wt_dir = proj.join(".wpmmcc-dev/worktrees/TASK-99");
+        fs::create_dir_all(&wt_dir).unwrap();
+        let mcp_caller = CallerContext::AgentMcp {
+            session_project_id: Some(pid.clone()),
+            session_id: "codex-1".into(),
+        };
+        let issue_hook = bus
+            .extract_agent_run_hook(
+                &mcp_caller,
+                &wt_dir,
+                &CommandRequest::IssueResolve {
+                    issue_id: "ISS-7".into(),
+                    fix_summary_plain: "Fixed".into(),
+                    knowledge_note: None,
+                    agent_id: None,
+                },
+            )
+            .expect("issue hook must be created");
+        assert_eq!(issue_hook.issue_id.as_deref(), Some("ISS-7"));
+        assert!(
+            issue_hook.card_id.is_none(),
+            "K19 breach: IssueResolve inside card worktree inherited card_id!"
+        );
+
+        // B1: ProjectBriefData includes preview_telemetry field cleanly
+        let brief = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BriefGet {
+                    include_standards: true,
+                    include_open_issues: true,
+                },
+            )
+            .await;
+        assert!(brief.ok);
+        let brief_data: ProjectBriefData = serde_json::from_value(brief.data.unwrap()).unwrap();
+        assert!(brief_data.preview_telemetry.is_none());
+
+        // B6: RunningServicesList & RunningServicesStopAll
+        let running = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::RunningServicesList,
+            )
+            .await;
+        assert!(running.ok);
+        let stop_all = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::RunningServicesStopAll,
+            )
+            .await;
+        assert!(stop_all.ok);
+
+        // A11: AdapterPreview (read-only), ReleaseExportManifest, SchemasExport
+        let adp = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::AdapterPreview {
+                    agent_id: "codex".into(),
+                    scope: "project".into(),
+                    uninstall: false,
+                },
+            )
+            .await;
+        assert!(adp.ok, "adapter preview failed: {:?}", adp.error);
+
+        let man = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::ReleaseExportManifest,
+            )
+            .await;
+        assert!(man.ok, "release export manifest failed: {:?}", man.error);
+
+        let sch = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::SchemasExport)
+            .await;
+        assert!(sch.ok, "schemas export failed: {:?}", sch.error);
+        let sch_val = sch.data.unwrap();
+        assert!(sch_val["schemas"]["wpmmcc.json"].is_object());
+        assert!(sch_val["schemas"]["run.json"].is_object());
+        assert!(sch_val["schemas"]["board"].is_object());
+        assert!(sch_val["schemas"]["issues"].is_object());
+        assert!(sch_val["schemas"]["specs"].is_object());
+
+        // K15: ProjectDelete(purge_files=true) rejects non-project dir BEFORE deleting SQLite index entry!
+        fs::remove_file(proj.join("wpmmcc.json")).unwrap();
+        let bad_del = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectDelete {
+                    project_id: pid.clone(),
+                    purge_files: true,
+                },
+            )
+            .await;
+        assert!(!bad_del.ok);
+        assert!(
+            bus.index.get_project(&pid).unwrap().is_some(),
+            "K15 breach: SQLite record was deleted despite purge guardrail failure!"
         );
 
         let _ = fs::remove_dir_all(home);

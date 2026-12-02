@@ -39,8 +39,21 @@ use crate::daemon::{
 use crate::{
     CallerContext, CommandBus, L3PendingRequest, ProfileConfig, WorkspaceServiceSummary,
     caller_audit_identity, canonical_project_scope, canonical_request_sha256,
-    requires_l3_human_approval, write_secret_file_0600,
+    requires_l3_human_approval,
 };
+use wpmmcc_pm_engine::watcher::ProjectWatcher;
+
+/// Maximum bounded wait duration for `/v1/dispatch?wait_ms=` and `/v1/operations/{id}/wait?wait_ms=` (`A6`).
+pub const MAX_BOUNDED_WAIT_MS: u32 = 45_000;
+
+/// Interval for periodic `preview-proxy` lease sweeping (`B6`).
+const PREVIEW_LEASE_SWEEP_INTERVAL: Duration = Duration::from_secs(15);
+
+/// TTL for scoped `preview-proxy` leases (`B6`).
+pub const PREVIEW_PROXY_LEASE_TTL: Duration = Duration::from_secs(75);
+
+/// Maximum indexed projects auto-watched on owner startup (`K22`).
+const MAX_STARTUP_WATCHED_PROJECTS: usize = 32;
 
 /// Exclusive advisory file lock guard held by the active profile runtime owner (`owner.lock`).
 pub struct OwnerLockGuard {
@@ -49,7 +62,8 @@ pub struct OwnerLockGuard {
 }
 
 impl OwnerLockGuard {
-    /// Attempt to acquire the non-blocking exclusive advisory lock on `path`.
+    /// Attempt to acquire the non-blocking exclusive advisory lock on `path` with `A1` inode hygiene
+    /// (rejecting symlinks via `symlink_metadata` + `O_NOFOLLOW`, verifying regular file & `nlink() == 1`).
     /// Fails immediately with `ErrorCode::OwnerUnavailable` if held by another owner.
     pub fn try_acquire(path: &Path) -> Result<Self, CommandError> {
         if let Some(parent) = path.parent()
@@ -62,15 +76,92 @@ impl OwnerLockGuard {
                 ))
             })?;
         }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|e| {
-                owner_unavailable(&format!("无法打开 owner.lock `{}`: {e}", path.display()))
+
+        // A1: Reject pre-existing symlinks or non-regular files before opening.
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(owner_unavailable(&format!(
+                        "owner.lock `{}` 禁止为符号链接",
+                        path.display()
+                    )));
+                }
+                if !meta.is_file() {
+                    return Err(owner_unavailable(&format!(
+                        "owner.lock `{}` 必须是普通文件",
+                        path.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(owner_unavailable(&format!(
+                    "无法检查 owner.lock 元数据 `{}`: {e}",
+                    path.display()
+                )));
+            }
+        }
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            #[cfg(target_os = "macos")]
+            opts.custom_flags(0x0100); // O_NOFOLLOW
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            opts.custom_flags(0x20000); // O_NOFOLLOW
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            opts.custom_flags(0x10000); // O_NOFOLLOW
+        }
+
+        let mut file = opts.open(path).map_err(|e| {
+            #[cfg(unix)]
+            if matches!(e.raw_os_error(), Some(40 | 62)) {
+                return owner_unavailable(&format!(
+                    "owner.lock `{}` 禁止为符号链接 (O_NOFOLLOW)",
+                    path.display()
+                ));
+            }
+            owner_unavailable(&format!("无法打开 owner.lock `{}`: {e}", path.display()))
+        })?;
+
+        let fd_meta = file.metadata().map_err(|e| {
+            owner_unavailable(&format!("读取 owner.lock fd 元数据失败 `{}`: {e}", path.display()))
+        })?;
+        if !fd_meta.is_file() {
+            return Err(owner_unavailable(&format!(
+                "owner.lock `{}` 不是普通文件",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if fd_meta.nlink() != 1 {
+                return Err(owner_unavailable(&format!(
+                    "owner.lock `{}` 硬链接计数异常 (nlink={})，拒绝加锁",
+                    path.display(),
+                    fd_meta.nlink()
+                )));
+            }
+            let path_meta = fs::symlink_metadata(path).map_err(|e| {
+                owner_unavailable(&format!(
+                    "二次校验 owner.lock 元数据失败 `{}`: {e}",
+                    path.display()
+                ))
             })?;
+            if path_meta.file_type().is_symlink()
+                || path_meta.ino() != fd_meta.ino()
+                || path_meta.dev() != fd_meta.dev()
+            {
+                return Err(owner_unavailable(&format!(
+                    "owner.lock `{}` inode 校验不一致或疑似符号链接替换",
+                    path.display()
+                )));
+            }
+        }
 
         if let Err(e) = file.try_lock_exclusive() {
             return Err(owner_unavailable(&format!(
@@ -102,6 +193,12 @@ impl Drop for OwnerLockGuard {
 
 /// Probe whether `owner.lock` is currently held by another process/descriptor without waiting.
 pub fn is_owner_lock_held(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
     let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
         return false;
     };
@@ -124,6 +221,8 @@ pub struct OwnerDispatchRequest {
     pub request: CommandRequest,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub wait_ms: Option<u32>,
 }
 
 fn default_protocol_version() -> String {
@@ -135,6 +234,44 @@ pub struct OwnerDispatchResponse {
     pub operation_id: String,
     pub state: OperationState,
     pub envelope: CommandEnvelope<serde_json::Value>,
+}
+
+/// Response body returned with HTTP `202 Accepted` when a bounded-wait dispatch exceeds `wait_ms` (`A6`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnerPendingResponse {
+    pub pending: bool,
+    pub operation_id: String,
+    pub state: OperationState,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub command_id: String,
+}
+
+/// Outcome of `OwnerClient::dispatch_with_wait` (`A6`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum OwnerDispatchOutcome {
+    Completed(OwnerDispatchResponse),
+    Pending(OwnerPendingResponse),
+}
+
+/// Response body returned by `GET /v1/operations/{id}/wait` (`A6`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OwnerWaitResponse {
+    pub operation: OperationRecord,
+    pub completed: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DispatchQuery {
+    #[serde(default)]
+    wait_ms: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WaitOperationQuery {
+    #[serde(default)]
+    wait_ms: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,7 +339,14 @@ struct PreviewTelemetryQuery {
     project_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize)]
+struct PreviewLeaseRequest {
+    service_id: String,
+    #[serde(default)]
+    project_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct IdempotencyBinding {
     caller_kind: String,
     caller_id: String,
@@ -211,19 +355,20 @@ struct IdempotencyBinding {
     request_fingerprint: String,
 }
 
-const MAX_PERSISTED_IDEMPOTENCY_BINDINGS: usize = 4096;
-
-fn load_idempotency_bindings(path: &Path) -> HashMap<String, IdempotencyBinding> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return HashMap::new();
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
-}
-
-fn persist_idempotency_bindings(path: &Path, map: &HashMap<String, IdempotencyBinding>) {
-    if let Ok(bytes) = serde_json::to_vec(map) {
-        let _ = write_secret_file_0600(path, &bytes);
-    }
+/// Explicit zero-side-effect allowlist for releasing `idempotency_key` on failure (`G03`).
+/// `InternalError` and other post-mutation errors are intentionally EXCLUDED even when `retryable == true`.
+pub(crate) fn is_zero_side_effect_error_code(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::ResourceBusy
+            | ErrorCode::OwnerUnavailable
+            | ErrorCode::AuthScopeViolation
+            | ErrorCode::AuthHumanApprovalRequired
+            | ErrorCode::UntrustedProject
+            | ErrorCode::KeyringUnavailable
+            | ErrorCode::InvalidParams
+            | ErrorCode::ValidationFailed
+    )
 }
 
 fn compute_idempotency_project_scope(
@@ -250,11 +395,11 @@ struct OwnerState {
     owner_instance_id: String,
     daemon_info: DaemonInfo,
     owner_ui_secret: Option<String>,
+    safe_mode: bool,
     shutdown_tx: watch::Sender<bool>,
     shutting_down: Arc<AtomicBool>,
     cancelled_emitted: Arc<Mutex<HashSet<String>>>,
-    idempotency_bindings: Arc<Mutex<HashMap<String, IdempotencyBinding>>>,
-    idempotency_bindings_path: PathBuf,
+    watchers: Arc<Mutex<HashMap<PathBuf, ProjectWatcher>>>,
 }
 
 /// Active single-runtime-owner server handle. Holds `owner.lock` until shutdown or drop.
@@ -265,6 +410,8 @@ pub struct OwnerHandle {
     daemon_file: PathBuf,
     shutdown_tx: Option<watch::Sender<bool>>,
     task: Option<JoinHandle<()>>,
+    sweep_task: Option<JoinHandle<()>>,
+    watchers: Arc<Mutex<HashMap<PathBuf, ProjectWatcher>>>,
 }
 
 impl OwnerHandle {
@@ -276,10 +423,16 @@ impl OwnerHandle {
         &self.info
     }
 
-    /// Gracefully stop HTTP listener, managed services, preview proxies, `daemon.json`, and `owner.lock`.
+    /// Gracefully stop HTTP listener, watchers, lease sweeper, managed services, preview proxies, `daemon.json`, and `owner.lock`.
     pub async fn shutdown(&mut self) {
+        if let Ok(mut map) = self.watchers.lock() {
+            map.clear();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
+        }
+        if let Some(sweep) = self.sweep_task.take() {
+            sweep.abort();
         }
         if let Some(task) = self.task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
@@ -298,6 +451,12 @@ impl OwnerHandle {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+        if let Some(sweep) = self.sweep_task.take() {
+            sweep.abort();
+        }
+        if let Ok(mut map) = self.watchers.lock() {
+            map.clear();
+        }
         self.bus.shutdown_managed_services().await;
         cleanup_daemon_file_matching(
             &self.daemon_file,
@@ -310,8 +469,14 @@ impl OwnerHandle {
 
 impl Drop for OwnerHandle {
     fn drop(&mut self) {
+        if let Ok(mut map) = self.watchers.lock() {
+            map.clear();
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
+        }
+        if let Some(sweep) = self.sweep_task.take() {
+            sweep.abort();
         }
         if let Some(task) = self.task.take() {
             task.abort();
@@ -335,6 +500,16 @@ impl OwnerServer {
         profile: ProfileConfig,
         owner_ui_secret: Option<String>,
     ) -> Result<OwnerHandle, CommandError> {
+        Self::start_with_options(profile, owner_ui_secret, false)
+    }
+
+    /// Start the single runtime execution owner with explicit `safe_mode` control (`A5`).
+    /// In `safe_mode`, automatic orphan PGID sweeps and startup project file watchers are skipped.
+    pub fn start_with_options(
+        profile: ProfileConfig,
+        owner_ui_secret: Option<String>,
+        safe_mode: bool,
+    ) -> Result<OwnerHandle, CommandError> {
         profile
             .ensure_dirs()
             .map_err(|e| owner_unavailable(&format!("初始化 profile 目录失败: {e}")))?;
@@ -344,7 +519,7 @@ impl OwnerServer {
         let owner_instance_id = format!("own_{}", Uuid::new_v4().simple());
 
         if !bus.has_storage_init_error() {
-            reconcile_startup_orphans(&bus, &owner_instance_id);
+            reconcile_startup_orphans(&bus, &owner_instance_id, safe_mode);
         }
 
         let token = Uuid::new_v4().simple().to_string();
@@ -376,20 +551,41 @@ impl OwnerServer {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let idempotency_bindings_path = profile.data_dir.join("owner-idempotency-bindings.json");
-        let loaded_bindings = load_idempotency_bindings(&idempotency_bindings_path);
+        let watchers = Arc::new(Mutex::new(HashMap::new()));
+        if !safe_mode && !bus.has_storage_init_error() {
+            register_startup_project_watchers(&bus, &watchers);
+        }
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let mut sweep_shutdown_rx = shutdown_tx.subscribe();
+        let sweep_bus = bus.clone();
+        let sweep_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(PREVIEW_LEASE_SWEEP_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let _ = sweep_bus.sweep_expired_preview_proxies(PREVIEW_PROXY_LEASE_TTL).await;
+                    }
+                    changed = sweep_shutdown_rx.changed() => {
+                        if changed.is_err() || *sweep_shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
         let state = OwnerState {
             bus: bus.clone(),
             owner_instance_id,
             daemon_info: info.clone(),
             owner_ui_secret: cleaned_ui_secret,
+            safe_mode,
             shutdown_tx: shutdown_tx.clone(),
             shutting_down: Arc::new(AtomicBool::new(false)),
             cancelled_emitted: Arc::new(Mutex::new(HashSet::new())),
-            idempotency_bindings: Arc::new(Mutex::new(loaded_bindings)),
-            idempotency_bindings_path,
+            watchers: watchers.clone(),
         };
 
         let app = build_owner_router(state);
@@ -415,21 +611,106 @@ impl OwnerServer {
             daemon_file: profile.daemon_file,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
+            sweep_task: Some(sweep_task),
+            watchers,
         })
     }
 }
 
-fn reconcile_startup_orphans(bus: &CommandBus, current_owner_instance_id: &str) {
+fn register_startup_project_watchers(
+    bus: &CommandBus,
+    watchers: &Arc<Mutex<HashMap<PathBuf, ProjectWatcher>>>,
+) {
+    let projects = bus.index().list_projects().unwrap_or_default();
+    for proj in projects.into_iter().take(MAX_STARTUP_WATCHED_PROJECTS) {
+        let root = PathBuf::from(&proj.root_path);
+        if root.is_dir() && root.join("wpmmcc.json").is_file() {
+            let _ = start_watcher_for_project_dir(bus, watchers, &root, Some(proj.project_id));
+        }
+    }
+}
+
+fn start_watcher_for_project_dir(
+    bus: &CommandBus,
+    watchers: &Arc<Mutex<HashMap<PathBuf, ProjectWatcher>>>,
+    project_dir: &Path,
+    project_id_hint: Option<String>,
+) -> Result<PathBuf, CommandError> {
+    let canon = fs::canonicalize(project_dir).map_err(|e| CommandError {
+        code: ErrorCode::ProjectNotFound,
+        message: format!("无法监听项目目录 `{}`: {e}", project_dir.display()),
+        hint: "请确认项目目录存在。".to_string(),
+        retryable: false,
+    })?;
+    {
+        let map = watchers.lock().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&canon) {
+            return Ok(canon);
+        }
+    }
+
+    let resolved_pid = project_id_hint.or_else(|| {
+        fs::read_to_string(canon.join("wpmmcc.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<wpmmcc_protocol::WpmmccProject>(&raw).ok())
+            .map(|p| p.project_id)
+    });
+    let bus_cb = bus.clone();
+    let canon_str = canon.to_string_lossy().to_string();
+    let watcher = ProjectWatcher::start(&canon, bus.echo_suppressor(), move |rel_posix| {
+        let _ = bus_cb.emit_scoped(
+            "fs.changed",
+            resolved_pid.as_deref(),
+            None,
+            None,
+            serde_json::json!({
+                "project_dir": canon_str,
+                "path": rel_posix,
+            }),
+        );
+    })
+    .map_err(|e| CommandError {
+        code: ErrorCode::InternalError,
+        message: format!("启动项目文件监听器失败 `{}`: {e}", canon.display()),
+        hint: "请检查系统文件监听配额与目录权限。".to_string(),
+        retryable: true,
+    })?;
+
+    let mut map = watchers.lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(canon.clone(), watcher);
+    Ok(canon)
+}
+
+fn stop_watcher_for_project_dir(
+    watchers: &Arc<Mutex<HashMap<PathBuf, ProjectWatcher>>>,
+    project_dir: &Path,
+) -> bool {
+    let canon = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let mut map = watchers.lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(&canon).is_some() || map.remove(project_dir).is_some()
+}
+
+fn reconcile_startup_orphans(bus: &CommandBus, current_owner_instance_id: &str, safe_mode: bool) {
     let active = bus.index().list_active_operations().unwrap_or_default();
     if active.is_empty() {
         return;
     }
+
+    let mut crashed_env_project_ids: HashSet<String> = HashSet::new();
+    let mut saw_unscoped_crashed_env_op = false;
 
     if let Ok(mut sys) = System::new() {
         sys.refresh_processes(ProcessesToUpdate::All, true);
         for op in &active {
             if op.owner_instance_id == current_owner_instance_id {
                 continue;
+            }
+            if op.resource_scope == "env" || op.command_id == "env.control" {
+                if let Some(ref pid) = op.project_id {
+                    crashed_env_project_ids.insert(pid.clone());
+                } else {
+                    saw_unscoped_crashed_env_op = true;
+                }
             }
             let execs = bus
                 .index()
@@ -451,13 +732,43 @@ fn reconcile_startup_orphans(bus: &CommandBus, current_owner_instance_id: &str) 
                 }
             }
         }
+    } else {
+        for op in &active {
+            if op.owner_instance_id != current_owner_instance_id
+                && (op.resource_scope == "env" || op.command_id == "env.control")
+            {
+                if let Some(ref pid) = op.project_id {
+                    crashed_env_project_ids.insert(pid.clone());
+                } else {
+                    saw_unscoped_crashed_env_op = true;
+                }
+            }
+        }
+    }
+
+    // A4: Reclaim crash-orphaned managed service process groups when NOT in --safe-mode.
+    let mut cleaned_orphan_services: Vec<String> = Vec::new();
+    if !safe_mode && (!crashed_env_project_ids.is_empty() || saw_unscoped_crashed_env_op) {
+        let indexed = bus.index().list_projects().unwrap_or_default();
+        for proj in indexed {
+            if saw_unscoped_crashed_env_op || crashed_env_project_ids.contains(&proj.project_id) {
+                let root = Path::new(&proj.root_path);
+                if root.is_dir() {
+                    let cleaned =
+                        wpmmcc_env_providers::process_mgr::cleanup_orphan_services_for_project(root);
+                    for svc in cleaned {
+                        cleaned_orphan_services.push(format!("{}:{svc}", proj.project_id));
+                    }
+                }
+            }
+        }
     }
 
     let now_ms = Utc::now().timestamp_millis();
     if let Ok(reconciled) = bus
         .index()
         .reconcile_orphaned_operations(current_owner_instance_id, now_ms)
-        && !reconciled.is_empty()
+        && (!reconciled.is_empty() || !cleaned_orphan_services.is_empty())
     {
         let _ = bus.emit_scoped(
             "operation.reconciled",
@@ -467,6 +778,8 @@ fn reconcile_startup_orphans(bus: &CommandBus, current_owner_instance_id: &str) 
             serde_json::json!({
                 "owner_instance_id": current_owner_instance_id,
                 "reconciled_operations": reconciled,
+                "cleaned_orphan_services": cleaned_orphan_services,
+                "safe_mode": safe_mode,
             }),
         );
     }
@@ -478,7 +791,12 @@ fn build_owner_router(state: OwnerState) -> Router {
         .route("/v1/handshake", get(handle_handshake))
         .route("/v1/dispatch", post(handle_dispatch))
         .route("/v1/operations", get(handle_list_operations))
+        .route(
+            "/v1/operations/by-idempotency-key/{key}",
+            get(handle_get_operation_by_idempotency_key),
+        )
         .route("/v1/operations/{id}", get(handle_get_operation))
+        .route("/v1/operations/{id}/wait", get(handle_wait_operation))
         .route("/v1/operations/{id}/cancel", post(handle_cancel_operation))
         .route("/v1/events", get(handle_poll_events))
         .route("/v1/l3/pending", get(handle_l3_pending))
@@ -491,7 +809,10 @@ fn build_owner_router(state: OwnerState) -> Router {
         )
         .route("/v1/preview/start", post(handle_preview_start))
         .route("/v1/preview/stop", post(handle_preview_stop))
+        .route("/v1/preview/lease", post(handle_preview_lease))
         .route("/v1/preview/telemetry", get(handle_preview_telemetry))
+        .route("/v1/watcher/watch", post(handle_watcher_watch))
+        .route("/v1/watcher/unwatch", post(handle_watcher_unwatch))
         .route("/v1/owner/shutdown", post(handle_owner_shutdown))
         .route("/notify", post(handle_owner_notify))
         .with_state(state)
@@ -504,22 +825,31 @@ fn make_handshake(state: &OwnerState) -> ProtocolHandshake {
         .list_active_operations()
         .map(|v| v.len() as u32)
         .unwrap_or(0);
+    let mut capabilities = vec![
+        "single_owner_lock".to_string(),
+        "operations_tracking".to_string(),
+        "idempotency_dedup".to_string(),
+        "sqlite_idempotency".to_string(),
+        "operation_cancel".to_string(),
+        "bounded_wait_dispatch".to_string(),
+        "events_cursor_resync".to_string(),
+        "ui_secret_separation".to_string(),
+        "in_owner_watcher".to_string(),
+        "preview_lease_sweep".to_string(),
+    ];
+    if state.safe_mode {
+        capabilities.push("safe_mode".to_string());
+    }
     ProtocolHandshake {
         protocol_version: PROTOCOL_VERSION.to_string(),
         min_supported_version: MIN_SUPPORTED_PROTOCOL_VERSION.to_string(),
-        capabilities: vec![
-            "single_owner_lock".to_string(),
-            "operations_tracking".to_string(),
-            "idempotency_dedup".to_string(),
-            "operation_cancel".to_string(),
-            "events_cursor_resync".to_string(),
-            "ui_secret_separation".to_string(),
-        ],
+        capabilities,
         owner_instance_id: state.owner_instance_id.clone(),
         epoch: state.bus.epoch().to_string(),
         pid: state.daemon_info.pid,
         profile: state.daemon_info.profile.clone(),
         active_operations,
+        safe_mode: state.safe_mode,
     }
 }
 
@@ -645,6 +975,7 @@ async fn handle_handshake(
 async fn handle_dispatch(
     State(state): State<OwnerState>,
     headers: HeaderMap,
+    Query(query): Query<DispatchQuery>,
     Json(payload): Json<OwnerDispatchRequest>,
 ) -> Response {
     if let Err(err) = check_bearer_auth(&state, &headers) {
@@ -652,6 +983,10 @@ async fn handle_dispatch(
     }
 
     let command_id = payload.request.command_id();
+    let bounded_wait_ms = query
+        .wait_ms
+        .or(payload.wait_ms)
+        .map(|ms| ms.clamp(1, MAX_BOUNDED_WAIT_MS));
 
     if state.shutting_down.load(Ordering::Acquire) {
         let env = CommandEnvelope::<serde_json::Value>::failure(
@@ -829,7 +1164,8 @@ async fn handle_dispatch(
             )
                 .into_response();
         }
-        return idempotency_lookup_response(&state, &existing, binding, &project_id);
+        return idempotency_lookup_response(&state, &existing, binding, &project_id, bounded_wait_ms)
+            .await;
     }
 
     let now_ms = Utc::now().timestamp_millis();
@@ -849,26 +1185,23 @@ async fn handle_dispatch(
         error: None,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
+        project_scope: idem_binding.as_ref().map(|b| b.project_scope.clone()),
+        request_fingerprint: idem_binding.as_ref().map(|b| b.request_fingerprint.clone()),
     };
 
-    if persist_op
-        && let Some(ref binding) = idem_binding
-        && let Ok(mut map) = state.idempotency_bindings.lock()
-    {
-        if map.len() >= MAX_PERSISTED_IDEMPOTENCY_BINDINGS {
-            map.clear();
-        }
-        map.insert(operation_id.clone(), binding.clone());
-    }
-
+    // N-04 / E-02: Atomically commit operation record + (project_scope, request_fingerprint) inside control.sqlite.
     if persist_op && let Err(err) = state.bus.index().insert_operation(&op_rec) {
-        if let Ok(mut map) = state.idempotency_bindings.lock() {
-            map.remove(&operation_id);
-        }
         if let (Some(key), Some(binding)) = (clean_idem_key.as_ref(), idem_binding.as_ref())
             && let Ok(Some(existing)) = state.bus.index().get_operation_by_idempotency_key(key)
         {
-            return idempotency_lookup_response(&state, &existing, binding, &project_id);
+            return idempotency_lookup_response(
+                &state,
+                &existing,
+                binding,
+                &project_id,
+                bounded_wait_ms,
+            )
+            .await;
         }
         let env = CommandEnvelope::<serde_json::Value>::failure(
             command_id,
@@ -892,299 +1225,568 @@ async fn handle_dispatch(
             .into_response();
     }
 
-    if persist_op
-        && idem_binding.is_some()
-        && let Ok(map) = state.idempotency_bindings.lock()
+    // K22: Release any active file watcher before purging a project's directory on disk.
+    if let CommandRequest::ProjectDelete {
+        project_id: ref del_pid,
+        purge_files: true,
+    } = payload.request
+        && let Ok(Some(proj)) = state.bus.index().get_project(del_pid)
     {
-        persist_idempotency_bindings(&state.idempotency_bindings_path, &map);
+        let _ = stop_watcher_for_project_dir(&state.watchers, Path::new(&proj.root_path));
     }
 
-    let mut cancel_rx = state.bus.register_cancellation(&operation_id);
     let is_pure_read = payload.request.permission_level() == PermissionLevel::L0Read
         && payload.request.descriptor().idempotency_mode == IdempotencyMode::PureRead;
+    let is_manage_op = matches!(payload.request, CommandRequest::ManageOperation { .. });
+    let is_checkpoint_restore = command_id == "vcs.checkpoint.restore";
+    let project_drain_key = project_id
+        .clone()
+        .unwrap_or_else(|| canonical_project_scope(project_path.as_deref()));
 
-    let _write_guard = if is_pure_read {
-        None
-    } else {
-        let lock_key = format!(
-            "{}:{resource_scope}",
-            env_project_id
-                .as_deref()
-                .or(project_id.as_deref())
-                .unwrap_or("global")
-        );
-        let mutex = state.bus.acquire_resource_lock(&lock_key).await;
-        let acquired = tokio::select! {
-            g = mutex.lock_owned() => Some(g),
-            _ = async {
-                while !*cancel_rx.borrow() {
-                    if cancel_rx.changed().await.is_err() {
-                        std::future::pending::<()>().await;
+    // A7: vcs.checkpoint.restore is project-exclusive: fail immediately with ResourceBusy if ANY
+    // active operation holds ANY scope for the same project, and block new operations until restore completes!
+    let exclusive_project_guard = if is_checkpoint_restore {
+        let proj_rw = state.bus.acquire_project_drain_lock(&project_drain_key).await;
+        match proj_rw.try_write_owned() {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                let busy_err = CommandError {
+                    code: ErrorCode::ResourceBusy,
+                    message: format!(
+                        "项目 `{project_drain_key}` 当前存在运行中的其他操作，拒绝并发执行检查点恢复"
+                    ),
+                    hint: "请等待或取消该项目当前活跃操作后再重试检查点恢复。".to_string(),
+                    retryable: true,
+                };
+                let env = CommandEnvelope::<serde_json::Value>::failure(
+                    command_id,
+                    project_id.clone(),
+                    busy_err.clone(),
+                    ResponseMeta::default(),
+                );
+                if persist_op {
+                    let env_json = serde_json::to_value(&env).ok();
+                    let _ = state.bus.index().update_operation_state(
+                        &operation_id,
+                        OperationState::Failed,
+                        env_json.as_ref(),
+                        Some(&busy_err),
+                        Utc::now().timestamp_millis(),
+                    );
+                    if clean_idem_key.is_some() {
+                        let _ = state.bus.index().release_idempotency_key(&operation_id);
                     }
                 }
-            } => None,
+                let mut resp = (
+                    StatusCode::CONFLICT,
+                    Json(OwnerDispatchResponse {
+                        operation_id: operation_id.clone(),
+                        state: OperationState::Failed,
+                        envelope: env,
+                    }),
+                )
+                    .into_response();
+                if let Ok(hv) = HeaderValue::from_str(&operation_id) {
+                    resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
+                }
+                return resp;
+            }
+        }
+    } else {
+        None
+    };
+
+    let cancel_rx = state.bus.register_cancellation(&operation_id);
+    let _op_notifier = state.bus.register_operation_notifier(&operation_id);
+
+    let (done_tx, done_rx) =
+        tokio::sync::oneshot::channel::<(OperationState, CommandEnvelope<serde_json::Value>)>();
+
+    let bg_state = state.clone();
+    let bg_operation_id = operation_id.clone();
+    let bg_clean_idem_key = clean_idem_key.clone();
+    let bg_project_id = project_id.clone();
+    let bg_env_project_id = env_project_id.clone();
+    let bg_resource_scope = resource_scope.clone();
+    let bg_caller = payload.caller;
+    let bg_request = payload.request;
+    let bg_project_path = project_path;
+    let bg_command_id = command_id;
+
+    tokio::spawn(async move {
+        let mut cancel_rx = cancel_rx;
+        let _exclusive_guard = exclusive_project_guard;
+
+        let (_proj_read_guard, _write_guard) = if is_pure_read || is_manage_op || is_checkpoint_restore
+        {
+            (None, None)
+        } else {
+            let proj_rw = bg_state
+                .bus
+                .acquire_project_drain_lock(&project_drain_key)
+                .await;
+            let read_acquired = tokio::select! {
+                g = proj_rw.read_owned() => Some(g),
+                _ = async {
+                    while !*cancel_rx.borrow() {
+                        if cancel_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => None,
+            };
+            if read_acquired.is_none() {
+                let res = finish_cancelled_before_start(
+                    &bg_state,
+                    &bg_operation_id,
+                    bg_command_id,
+                    &bg_project_id,
+                    &bg_env_project_id,
+                    persist_op,
+                    "操作在等待项目排空锁期间被取消",
+                );
+                let _ = done_tx.send(res);
+                return;
+            }
+
+            let lock_key = format!(
+                "{}:{bg_resource_scope}",
+                bg_env_project_id
+                    .as_deref()
+                    .or(bg_project_id.as_deref())
+                    .unwrap_or("global")
+            );
+            let mutex = bg_state.bus.acquire_resource_lock(&lock_key).await;
+            let acquired = tokio::select! {
+                g = mutex.lock_owned() => Some(g),
+                _ = async {
+                    while !*cancel_rx.borrow() {
+                        if cancel_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                } => None,
+            };
+            if acquired.is_none() {
+                let res = finish_cancelled_before_start(
+                    &bg_state,
+                    &bg_operation_id,
+                    bg_command_id,
+                    &bg_project_id,
+                    &bg_env_project_id,
+                    persist_op,
+                    "操作在排队等待资源锁期间被取消",
+                );
+                let _ = done_tx.send(res);
+                return;
+            }
+            (read_acquired, acquired)
         };
-        if acquired.is_none() {
-            state.bus.unregister_cancellation(&operation_id);
+
+        let cancelled_before_run = {
+            let mut cancelled_set = bg_state
+                .cancelled_emitted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let db_cancelled = if persist_op {
+                bg_state
+                    .bus
+                    .index()
+                    .get_operation(&bg_operation_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|o| o.state == OperationState::Cancelled)
+            } else {
+                false
+            };
+            let is_cancelled =
+                *cancel_rx.borrow() || db_cancelled || cancelled_set.contains(&bg_operation_id);
+            if is_cancelled {
+                Some(cancelled_set.insert(bg_operation_id.clone()) && !db_cancelled)
+            } else {
+                if persist_op {
+                    let _ = bg_state.bus.index().update_operation_state(
+                        &bg_operation_id,
+                        OperationState::Running,
+                        None,
+                        None,
+                        Utc::now().timestamp_millis(),
+                    );
+                }
+                None
+            }
+        };
+        if let Some(should_emit_cancel) = cancelled_before_run {
+            bg_state.bus.unregister_cancellation(&bg_operation_id);
             let cancel_err = CommandError {
                 code: ErrorCode::InternalError,
-                message: "操作在排队等待资源锁期间被取消".to_string(),
+                message: "操作已被取消".to_string(),
                 hint: "如需执行请重新发起指令。".to_string(),
                 retryable: false,
             };
             let env = CommandEnvelope::<serde_json::Value>::failure(
-                command_id,
-                project_id.clone(),
+                bg_command_id,
+                bg_project_id.clone(),
                 cancel_err.clone(),
                 ResponseMeta::default(),
             );
-            let should_emit_cancel = {
-                let mut cancelled_set = state
-                    .cancelled_emitted
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let already_terminal = if persist_op {
-                    state
-                        .bus
-                        .index()
-                        .get_operation(&operation_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|o| o.state.is_terminal())
-                } else {
-                    false
-                };
-                if persist_op && !already_terminal {
-                    let env_json = serde_json::to_value(&env).ok();
-                    let _ = state.bus.index().update_operation_state(
-                        &operation_id,
-                        OperationState::Cancelled,
-                        env_json.as_ref(),
-                        Some(&cancel_err),
-                        Utc::now().timestamp_millis(),
-                    );
-                }
-                cancelled_set.insert(operation_id.clone()) && !already_terminal
-            };
-            if should_emit_cancel {
-                let _ = state.bus.emit_scoped(
-                    "operation.cancelled",
-                    project_id.as_deref(),
-                    env_project_id.as_deref(),
-                    Some(&operation_id),
-                    serde_json::json!({ "command_id": command_id }),
+            if persist_op {
+                let env_json = serde_json::to_value(&env).ok();
+                let _ = bg_state.bus.index().update_operation_state(
+                    &bg_operation_id,
+                    OperationState::Cancelled,
+                    env_json.as_ref(),
+                    Some(&cancel_err),
+                    Utc::now().timestamp_millis(),
                 );
             }
-            return Json(OwnerDispatchResponse {
-                operation_id,
-                state: OperationState::Cancelled,
-                envelope: env,
-            })
-            .into_response();
+            if should_emit_cancel {
+                let _ = bg_state.bus.emit_scoped(
+                    "operation.cancelled",
+                    bg_project_id.as_deref(),
+                    bg_env_project_id.as_deref(),
+                    Some(&bg_operation_id),
+                    serde_json::json!({ "command_id": bg_command_id }),
+                );
+            }
+            bg_state.bus.finish_operation_notifier(&bg_operation_id);
+            let _ = done_tx.send((OperationState::Cancelled, env));
+            return;
         }
-        acquired
-    };
 
-    let cancelled_before_run = {
+        if !is_pure_read && !is_manage_op {
+            let _ = bg_state.bus.emit_scoped(
+                "operation.started",
+                bg_project_id.as_deref(),
+                bg_env_project_id.as_deref(),
+                Some(&bg_operation_id),
+                serde_json::json!({ "command_id": bg_command_id }),
+            );
+        }
+
+        let mut env = bg_state
+            .bus
+            .dispatch_with_cancel(
+                &bg_caller,
+                bg_project_path.as_deref(),
+                bg_request,
+                Some(&bg_operation_id),
+                Some(cancel_rx.clone()),
+            )
+            .await;
+
+        bg_state.bus.unregister_cancellation(&bg_operation_id);
+        let (final_state, should_emit_event) = {
+            let mut cancelled_set = bg_state
+                .cancelled_emitted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let db_cancelled = if persist_op {
+                bg_state
+                    .bus
+                    .index()
+                    .get_operation(&bg_operation_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|o| o.state == OperationState::Cancelled)
+            } else {
+                false
+            };
+            let was_cancelled =
+                *cancel_rx.borrow() || db_cancelled || cancelled_set.contains(&bg_operation_id);
+            if was_cancelled && env.ok {
+                env = CommandEnvelope::failure(
+                    bg_command_id,
+                    env.project_id.clone(),
+                    CommandError {
+                        code: ErrorCode::InternalError,
+                        message: "操作已被取消".to_string(),
+                        hint: "操作已中止。".to_string(),
+                        retryable: false,
+                    },
+                    env.meta,
+                );
+            }
+
+            let final_state = if was_cancelled {
+                OperationState::Cancelled
+            } else if env.ok {
+                OperationState::Succeeded
+            } else {
+                OperationState::Failed
+            };
+
+            if persist_op {
+                let env_json = serde_json::to_value(&env).ok();
+                let _ = bg_state.bus.index().update_operation_state(
+                    &bg_operation_id,
+                    final_state,
+                    env_json.as_ref(),
+                    env.error.as_ref(),
+                    Utc::now().timestamp_millis(),
+                );
+                // G03: Release idempotency_key ONLY on explicit zero-side-effect errors (NEVER on InternalError!).
+                if final_state == OperationState::Failed
+                    && bg_clean_idem_key.is_some()
+                    && env
+                        .error
+                        .as_ref()
+                        .is_some_and(|e| is_zero_side_effect_error_code(e.code))
+                {
+                    let _ = bg_state
+                        .bus
+                        .index()
+                        .release_idempotency_key(&bg_operation_id);
+                }
+            }
+
+            let should_emit = if final_state == OperationState::Cancelled {
+                cancelled_set.insert(bg_operation_id.clone()) && !db_cancelled
+            } else {
+                true
+            };
+            (final_state, should_emit)
+        };
+
+        if should_emit_event
+            && ((!is_pure_read && !is_manage_op) || final_state == OperationState::Cancelled)
+        {
+            let evt_name = match final_state {
+                OperationState::Cancelled => "operation.cancelled",
+                OperationState::Succeeded => "operation.completed",
+                _ => "operation.failed",
+            };
+            let _ = bg_state.bus.emit_scoped(
+                evt_name,
+                env.project_id.as_deref().or(bg_project_id.as_deref()),
+                bg_env_project_id.as_deref(),
+                Some(&bg_operation_id),
+                serde_json::json!({
+                    "command_id": bg_command_id,
+                    "ok": env.ok,
+                    "state": final_state,
+                }),
+            );
+        }
+
+        bg_state.bus.finish_operation_notifier(&bg_operation_id);
+        let _ = done_tx.send((final_state, env));
+    });
+
+    if let Some(wait_ms) = bounded_wait_ms {
+        match tokio::time::timeout(Duration::from_millis(wait_ms as u64), done_rx).await {
+            Ok(Ok((final_state, env))) => {
+                let mut resp = Json(OwnerDispatchResponse {
+                    operation_id: operation_id.clone(),
+                    state: final_state,
+                    envelope: env,
+                })
+                .into_response();
+                if let Ok(hv) = HeaderValue::from_str(&operation_id) {
+                    resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
+                }
+                resp
+            }
+            Ok(Err(_)) => {
+                let op_now = state
+                    .bus
+                    .index()
+                    .get_operation(&operation_id)
+                    .ok()
+                    .flatten();
+                let (st, env) = match op_now {
+                    Some(op) => (op.state, reconstruct_envelope_from_operation(&op)),
+                    None => (
+                        OperationState::Failed,
+                        CommandEnvelope::failure(
+                            command_id,
+                            project_id,
+                            CommandError {
+                                code: ErrorCode::InternalError,
+                                message: "后台执行任务异常中断".to_string(),
+                                hint: "请重试该操作。".to_string(),
+                                retryable: true,
+                            },
+                            ResponseMeta::default(),
+                        ),
+                    ),
+                };
+                let mut resp = Json(OwnerDispatchResponse {
+                    operation_id: operation_id.clone(),
+                    state: st,
+                    envelope: env,
+                })
+                .into_response();
+                if let Ok(hv) = HeaderValue::from_str(&operation_id) {
+                    resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
+                }
+                resp
+            }
+            Err(_elapsed) => {
+                let current_state = state
+                    .bus
+                    .index()
+                    .get_operation(&operation_id)
+                    .ok()
+                    .flatten()
+                    .map(|o| o.state)
+                    .unwrap_or(OperationState::Running);
+                let mut resp = (
+                    StatusCode::ACCEPTED,
+                    Json(OwnerPendingResponse {
+                        pending: true,
+                        operation_id: operation_id.clone(),
+                        state: current_state,
+                        idempotency_key: clean_idem_key,
+                        command_id: command_id.to_string(),
+                    }),
+                )
+                    .into_response();
+                if let Ok(hv) = HeaderValue::from_str(&operation_id) {
+                    resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
+                }
+                resp
+            }
+        }
+    } else {
+        match done_rx.await {
+            Ok((final_state, env)) => {
+                let mut resp = Json(OwnerDispatchResponse {
+                    operation_id: operation_id.clone(),
+                    state: final_state,
+                    envelope: env,
+                })
+                .into_response();
+                if let Ok(hv) = HeaderValue::from_str(&operation_id) {
+                    resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
+                }
+                resp
+            }
+            Err(_) => {
+                let env = CommandEnvelope::<serde_json::Value>::failure(
+                    command_id,
+                    project_id,
+                    CommandError {
+                        code: ErrorCode::InternalError,
+                        message: "后台执行任务异常中断".to_string(),
+                        hint: "请重试该操作。".to_string(),
+                        retryable: true,
+                    },
+                    ResponseMeta::default(),
+                );
+                Json(OwnerDispatchResponse {
+                    operation_id,
+                    state: OperationState::Failed,
+                    envelope: env,
+                })
+                .into_response()
+            }
+        }
+    }
+}
+
+fn finish_cancelled_before_start(
+    state: &OwnerState,
+    operation_id: &str,
+    command_id: &str,
+    project_id: &Option<String>,
+    env_project_id: &Option<String>,
+    persist_op: bool,
+    msg: &str,
+) -> (OperationState, CommandEnvelope<serde_json::Value>) {
+    state.bus.unregister_cancellation(operation_id);
+    let cancel_err = CommandError {
+        code: ErrorCode::InternalError,
+        message: msg.to_string(),
+        hint: "如需执行请重新发起指令。".to_string(),
+        retryable: false,
+    };
+    let env = CommandEnvelope::<serde_json::Value>::failure(
+        command_id,
+        project_id.clone(),
+        cancel_err.clone(),
+        ResponseMeta::default(),
+    );
+    let should_emit_cancel = {
         let mut cancelled_set = state
             .cancelled_emitted
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let db_cancelled = if persist_op {
+        let already_terminal = if persist_op {
             state
                 .bus
                 .index()
-                .get_operation(&operation_id)
+                .get_operation(operation_id)
                 .ok()
                 .flatten()
-                .is_some_and(|o| o.state == OperationState::Cancelled)
+                .is_some_and(|o| o.state.is_terminal())
         } else {
             false
         };
-        let is_cancelled =
-            *cancel_rx.borrow() || db_cancelled || cancelled_set.contains(&operation_id);
-        if is_cancelled {
-            Some(cancelled_set.insert(operation_id.clone()) && !db_cancelled)
-        } else {
-            if persist_op {
-                let _ = state.bus.index().update_operation_state(
-                    &operation_id,
-                    OperationState::Running,
-                    None,
-                    None,
-                    Utc::now().timestamp_millis(),
-                );
-            }
-            None
-        }
-    };
-    if let Some(should_emit_cancel) = cancelled_before_run {
-        state.bus.unregister_cancellation(&operation_id);
-        let cancel_err = CommandError {
-            code: ErrorCode::InternalError,
-            message: "操作已被取消".to_string(),
-            hint: "如需执行请重新发起指令。".to_string(),
-            retryable: false,
-        };
-        let env = CommandEnvelope::<serde_json::Value>::failure(
-            command_id,
-            project_id.clone(),
-            cancel_err.clone(),
-            ResponseMeta::default(),
-        );
-        if persist_op {
+        if persist_op && !already_terminal {
             let env_json = serde_json::to_value(&env).ok();
             let _ = state.bus.index().update_operation_state(
-                &operation_id,
+                operation_id,
                 OperationState::Cancelled,
                 env_json.as_ref(),
                 Some(&cancel_err),
                 Utc::now().timestamp_millis(),
             );
         }
-        if should_emit_cancel {
-            let _ = state.bus.emit_scoped(
-                "operation.cancelled",
-                project_id.as_deref(),
-                env_project_id.as_deref(),
-                Some(&operation_id),
-                serde_json::json!({ "command_id": command_id }),
-            );
-        }
-        return Json(OwnerDispatchResponse {
-            operation_id,
-            state: OperationState::Cancelled,
-            envelope: env,
-        })
-        .into_response();
-    }
-    if !is_pure_read {
+        cancelled_set.insert(operation_id.to_string()) && !already_terminal
+    };
+    if should_emit_cancel {
         let _ = state.bus.emit_scoped(
-            "operation.started",
+            "operation.cancelled",
             project_id.as_deref(),
             env_project_id.as_deref(),
-            Some(&operation_id),
+            Some(operation_id),
             serde_json::json!({ "command_id": command_id }),
         );
     }
-
-    let mut env = state
-        .bus
-        .dispatch_with_cancel(
-            &payload.caller,
-            project_path.as_deref(),
-            payload.request,
-            Some(&operation_id),
-            Some(cancel_rx.clone()),
-        )
-        .await;
-
-    state.bus.unregister_cancellation(&operation_id);
-    let (final_state, should_emit_event) = {
-        let mut cancelled_set = state
-            .cancelled_emitted
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let db_cancelled = if persist_op {
-            state
-                .bus
-                .index()
-                .get_operation(&operation_id)
-                .ok()
-                .flatten()
-                .is_some_and(|o| o.state == OperationState::Cancelled)
-        } else {
-            false
-        };
-        let was_cancelled =
-            *cancel_rx.borrow() || db_cancelled || cancelled_set.contains(&operation_id);
-        if was_cancelled && env.ok {
-            env = CommandEnvelope::failure(
-                command_id,
-                env.project_id.clone(),
-                CommandError {
-                    code: ErrorCode::InternalError,
-                    message: "操作已被取消".to_string(),
-                    hint: "操作已中止。".to_string(),
-                    retryable: false,
-                },
-                env.meta,
-            );
-        }
-
-        let final_state = if was_cancelled {
-            OperationState::Cancelled
-        } else if env.ok {
-            OperationState::Succeeded
-        } else {
-            OperationState::Failed
-        };
-
-        if persist_op {
-            let env_json = serde_json::to_value(&env).ok();
-            let _ = state.bus.index().update_operation_state(
-                &operation_id,
-                final_state,
-                env_json.as_ref(),
-                env.error.as_ref(),
-                Utc::now().timestamp_millis(),
-            );
-        }
-
-        let should_emit = if final_state == OperationState::Cancelled {
-            cancelled_set.insert(operation_id.clone()) && !db_cancelled
-        } else {
-            true
-        };
-        (final_state, should_emit)
-    };
-
-    if should_emit_event && (!is_pure_read || final_state == OperationState::Cancelled) {
-        let evt_name = match final_state {
-            OperationState::Cancelled => "operation.cancelled",
-            OperationState::Succeeded => "operation.completed",
-            _ => "operation.failed",
-        };
-        let _ = state.bus.emit_scoped(
-            evt_name,
-            env.project_id.as_deref().or(project_id.as_deref()),
-            env_project_id.as_deref(),
-            Some(&operation_id),
-            serde_json::json!({
-                "command_id": command_id,
-                "ok": env.ok,
-                "state": final_state,
-            }),
-        );
-    }
-
-    let mut resp = Json(OwnerDispatchResponse {
-        operation_id: operation_id.clone(),
-        state: final_state,
-        envelope: env,
-    })
-    .into_response();
-    if let Ok(hv) = HeaderValue::from_str(&operation_id) {
-        resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
-    }
-    resp
+    state.bus.finish_operation_notifier(operation_id);
+    (OperationState::Cancelled, env)
 }
 
-fn idempotency_lookup_response(
+async fn wait_for_operation_record(
+    state: &OwnerState,
+    operation_id: &str,
+    wait_ms: u32,
+) -> Option<OperationRecord> {
+    let clamped = wait_ms.clamp(1, MAX_BOUNDED_WAIT_MS);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped as u64);
+    loop {
+        let op = state.bus.index().get_operation(operation_id).ok().flatten()?;
+        if op.state.is_terminal() {
+            return Some(op);
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Some(op);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let step = remaining.min(Duration::from_millis(100));
+        if let Some(notify) = state.bus.get_operation_notifier(operation_id) {
+            let _ = tokio::time::timeout(step, notify.notified()).await;
+        } else {
+            tokio::time::sleep(step).await;
+        }
+    }
+}
+
+async fn idempotency_lookup_response(
     state: &OwnerState,
     existing: &OperationRecord,
     expected: &IdempotencyBinding,
     project_id: &Option<String>,
+    bounded_wait_ms: Option<u32>,
 ) -> Response {
-    let stored_binding = state
-        .idempotency_bindings
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&existing.operation_id).cloned());
+    // N-04 / E-02: Verify scope & fingerprint strictly against the atomic control.sqlite record.
     let scope_matches = existing.caller_kind == expected.caller_kind
         && existing.caller_id == expected.caller_id
         && existing.command_id == expected.command_id
-        && stored_binding.as_ref() == Some(expected);
+        && existing.project_scope.as_deref() == Some(expected.project_scope.as_str())
+        && existing.request_fingerprint.as_deref() == Some(expected.request_fingerprint.as_str());
     if !scope_matches {
         let env = CommandEnvelope::<serde_json::Value>::failure(
             &expected.command_id,
@@ -1219,14 +1821,43 @@ fn idempotency_lookup_response(
         )
             .into_response();
     }
-    let envelope = reconstruct_envelope_from_operation(existing);
+
+    let current = if !existing.state.is_terminal()
+        && let Some(wait_ms) = bounded_wait_ms
+    {
+        wait_for_operation_record(state, &existing.operation_id, wait_ms)
+            .await
+            .unwrap_or_else(|| existing.clone())
+    } else {
+        existing.clone()
+    };
+
+    if !current.state.is_terminal() && bounded_wait_ms.is_some() {
+        let mut resp = (
+            StatusCode::ACCEPTED,
+            Json(OwnerPendingResponse {
+                pending: true,
+                operation_id: current.operation_id.clone(),
+                state: current.state,
+                idempotency_key: current.idempotency_key.clone(),
+                command_id: current.command_id.clone(),
+            }),
+        )
+            .into_response();
+        if let Ok(hv) = HeaderValue::from_str(&current.operation_id) {
+            resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
+        }
+        return resp;
+    }
+
+    let envelope = reconstruct_envelope_from_operation(&current);
     let mut resp = Json(OwnerDispatchResponse {
-        operation_id: existing.operation_id.clone(),
-        state: existing.state,
+        operation_id: current.operation_id.clone(),
+        state: current.state,
         envelope,
     })
     .into_response();
-    if let Ok(hv) = HeaderValue::from_str(&existing.operation_id) {
+    if let Ok(hv) = HeaderValue::from_str(&current.operation_id) {
         resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
     }
     resp
@@ -1342,6 +1973,86 @@ async fn handle_get_operation(
     }
 }
 
+/// F-06: Direct lookup of an operation by its `idempotency_key` (bypassing the 200-row list cap).
+async fn handle_get_operation_by_idempotency_key(
+    State(state): State<OwnerState>,
+    headers: HeaderMap,
+    AxumPath(key): AxumPath<String>,
+) -> Response {
+    if let Err(err) = check_bearer_auth(&state, &headers) {
+        return err.into_response();
+    }
+    let clean = key.trim();
+    if clean.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(CommandError {
+                code: ErrorCode::InvalidParams,
+                message: "idempotency_key 不能为空".to_string(),
+                hint: "请传入非空 idempotency_key。".to_string(),
+                retryable: false,
+            }),
+        )
+            .into_response();
+    }
+    match state.bus.index().get_operation_by_idempotency_key(clean) {
+        Ok(Some(op)) => Json(op).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(CommandError {
+                code: ErrorCode::ProjectNotFound,
+                message: format!("未找到幂等键 `{clean}` 对应的操作记录"),
+                hint: "请确认 idempotency_key 是否已派发或已被零副作用失败释放。".to_string(),
+                retryable: false,
+            }),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(CommandError {
+                code: ErrorCode::InternalError,
+                message: format!("按幂等键查询操作失败: {e}"),
+                hint: "请重试。".to_string(),
+                retryable: true,
+            }),
+        )
+            .into_response(),
+    }
+}
+
+/// A6: Long-poll until an operation reaches a terminal state or `wait_ms` (<= 45s) elapses.
+async fn handle_wait_operation(
+    State(state): State<OwnerState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<WaitOperationQuery>,
+) -> Response {
+    if let Err(err) = check_bearer_auth(&state, &headers) {
+        return err.into_response();
+    }
+    let wait_ms = query.wait_ms.unwrap_or(30_000).clamp(1, MAX_BOUNDED_WAIT_MS);
+    match wait_for_operation_record(&state, &id, wait_ms).await {
+        Some(op) => {
+            let completed = op.state.is_terminal();
+            Json(OwnerWaitResponse {
+                operation: op,
+                completed,
+            })
+            .into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(CommandError {
+                code: ErrorCode::ProjectNotFound,
+                message: format!("操作 `{id}` 不存在"),
+                hint: "请确认 operation_id 是否正确。".to_string(),
+                retryable: false,
+            }),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_cancel_operation(
     State(state): State<OwnerState>,
     headers: HeaderMap,
@@ -1442,6 +2153,7 @@ async fn handle_cancel_operation(
                 serde_json::json!({ "command_id": op.command_id }),
             );
         }
+        state.bus.finish_operation_notifier(&id);
     }
 
     let updated = state
@@ -1609,6 +2321,84 @@ async fn handle_preview_telemetry(
     Json(events).into_response()
 }
 
+/// B6: Renew the scoped lease of an active `preview-proxy` instance.
+async fn handle_preview_lease(
+    State(state): State<OwnerState>,
+    headers: HeaderMap,
+    Json(req): Json<PreviewLeaseRequest>,
+) -> Response {
+    if let Err(err) = check_bearer_auth(&state, &headers) {
+        return err.into_response();
+    }
+    let renewed = state
+        .bus
+        .touch_service_preview_lease(&req.service_id, req.project_dir.as_deref())
+        .await;
+    Json(serde_json::json!({
+        "ok": true,
+        "renewed": renewed,
+        "service_id": req.service_id,
+    }))
+    .into_response()
+}
+
+/// K22: Register a project directory with the in-owner echo-suppressed file watcher.
+async fn handle_watcher_watch(
+    State(state): State<OwnerState>,
+    headers: HeaderMap,
+    Json(req): Json<ProjectDirRequest>,
+) -> Response {
+    if let Err(err) = check_bearer_auth(&state, &headers) {
+        return err.into_response();
+    }
+    let dir = req.project_dir.trim();
+    if dir.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(CommandError {
+                code: ErrorCode::InvalidParams,
+                message: "project_dir 不能为空".to_string(),
+                hint: "请提供需要监听的项目根目录路径。".to_string(),
+                retryable: false,
+            }),
+        )
+            .into_response();
+    }
+    match start_watcher_for_project_dir(&state.bus, &state.watchers, Path::new(dir), None) {
+        Ok(canon) => Json(serde_json::json!({
+            "ok": true,
+            "watching": true,
+            "project_dir": canon.to_string_lossy(),
+        }))
+        .into_response(),
+        Err(err) => {
+            let status = if err.code == ErrorCode::ProjectNotFound {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(err)).into_response()
+        }
+    }
+}
+
+/// K22: Stop watching a project directory in the owner daemon.
+async fn handle_watcher_unwatch(
+    State(state): State<OwnerState>,
+    headers: HeaderMap,
+    Json(req): Json<ProjectDirRequest>,
+) -> Response {
+    if let Err(err) = check_bearer_auth(&state, &headers) {
+        return err.into_response();
+    }
+    let removed = stop_watcher_for_project_dir(&state.watchers, Path::new(req.project_dir.trim()));
+    Json(serde_json::json!({
+        "ok": true,
+        "removed": removed,
+    }))
+    .into_response()
+}
+
 async fn handle_owner_shutdown(State(state): State<OwnerState>, headers: HeaderMap) -> Response {
     if let Err(err) = check_bearer_auth(&state, &headers) {
         return err.into_response();
@@ -1728,6 +2518,16 @@ impl OwnerClient {
         ui_secret: Option<&str>,
         cli_bin_override: Option<&Path>,
     ) -> Result<Self, CommandError> {
+        Self::connect_or_spawn_with_options(profile, ui_secret, cli_bin_override, false).await
+    }
+
+    /// Variant of `connect_or_spawn` allowing `--safe-mode` when spawning a recovery owner (`A5`).
+    pub async fn connect_or_spawn_with_options(
+        profile: &ProfileConfig,
+        ui_secret: Option<&str>,
+        cli_bin_override: Option<&Path>,
+        safe_mode: bool,
+    ) -> Result<Self, CommandError> {
         let http = build_owner_http_client(Duration::from_secs(60))?;
         let probe_http = build_owner_http_client(Duration::from_millis(500))?;
         let cleaned_secret = ui_secret
@@ -1781,7 +2581,8 @@ impl OwnerClient {
 
         // 3. Unheld: spawn detached `wpmmcc-dev __owner --profile <p>`.
         let cli_bin = resolve_cli_binary(profile, cli_bin_override);
-        let mut child = spawn_detached_owner(profile, &cli_bin, cleaned_secret.as_deref())?;
+        let mut child =
+            spawn_detached_owner(profile, &cli_bin, cleaned_secret.as_deref(), safe_mode)?;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while tokio::time::Instant::now() < deadline {
@@ -1875,6 +2676,26 @@ impl OwnerClient {
         request: CommandRequest,
         idempotency_key: Option<&str>,
     ) -> Result<OwnerDispatchResponse, CommandError> {
+        self.dispatch_with_idempotency_and_timeout(
+            caller,
+            project_dir,
+            request,
+            idempotency_key,
+            None,
+        )
+        .await
+    }
+
+    /// Internal/testable variant allowing an explicit HTTP read timeout while preserving
+    /// `A6` timeout-vs-dead-owner reconciliation via `/health` + `get_operation_by_idempotency_key`.
+    pub async fn dispatch_with_idempotency_and_timeout(
+        &self,
+        caller: &CallerContext,
+        project_dir: Option<&Path>,
+        request: CommandRequest,
+        idempotency_key: Option<&str>,
+        http_timeout_override: Option<Duration>,
+    ) -> Result<OwnerDispatchResponse, CommandError> {
         let url = format!("http://{}/v1/dispatch", self.info.listen_addr);
         let body = OwnerDispatchRequest {
             protocol_version: PROTOCOL_VERSION.to_string(),
@@ -1882,17 +2703,50 @@ impl OwnerClient {
             project_dir: project_dir.map(|p| p.to_string_lossy().to_string()),
             request,
             idempotency_key: idempotency_key.map(ToString::to_string),
+            wait_ms: None,
         };
         let mut req = self.http.post(&url).bearer_auth(&self.info.token).json(&body);
+        if let Some(t) = http_timeout_override {
+            req = req.timeout(t);
+        }
         if matches!(caller, CallerContext::HumanUi)
             && let Some(ref secret) = self.ui_secret
         {
             req = req.header("X-Wpmmcc-Ui-Secret", secret);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| owner_unavailable(&format!("Owner dispatch 请求失败: {e}")))?;
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) if e.is_timeout() => {
+                // A6: Distinguish HTTP read timeout from a dead owner before surfacing OwnerUnavailable.
+                let probe_http = build_owner_http_client(Duration::from_secs(2))?;
+                if probe_owner_health(&probe_http, &self.info, &self.profile)
+                    .await
+                    .is_ok()
+                {
+                    if let Some(key) = idempotency_key.map(str::trim).filter(|s| !s.is_empty())
+                        && let Ok(Some(op)) = self.get_operation_by_idempotency_key(key).await
+                    {
+                        let envelope = reconstruct_envelope_from_operation(&op);
+                        return Ok(OwnerDispatchResponse {
+                            operation_id: op.operation_id,
+                            state: op.state,
+                            envelope,
+                        });
+                    }
+                    return Err(CommandError {
+                        code: ErrorCode::ResourceBusy,
+                        message: format!(
+                            "Owner dispatch 等待响应超时，但 runtime owner 仍在健康运行: {e}"
+                        ),
+                        hint: "操作可能仍在后台执行，请通过 operation_id 或 idempotency_key 对账查询结果。"
+                            .to_string(),
+                        retryable: true,
+                    });
+                }
+                return Err(owner_unavailable(&format!("Owner dispatch 请求超时且健康探测失败: {e}")));
+            }
+            Err(e) => return Err(owner_unavailable(&format!("Owner dispatch 请求失败: {e}"))),
+        };
         if resp.status() == StatusCode::UNAUTHORIZED {
             return Err(owner_unavailable("Owner Bearer 认证被拒绝"));
         }
@@ -1907,6 +2761,155 @@ impl OwnerClient {
         resp.json::<OwnerDispatchResponse>()
             .await
             .map_err(|e| owner_unavailable(&format!("解析 Owner dispatch 响应失败: {e}")))
+    }
+
+    /// A6: Bounded-wait dispatch (`POST /v1/dispatch?wait_ms=<ms>`).
+    /// Returns `Completed` if finished within `wait_ms` (<= 45s) or `Pending` (HTTP `202 Accepted`)
+    /// while execution continues in the owner daemon.
+    pub async fn dispatch_with_wait(
+        &self,
+        caller: &CallerContext,
+        project_dir: Option<&Path>,
+        request: CommandRequest,
+        idempotency_key: Option<&str>,
+        wait_ms: u32,
+    ) -> Result<OwnerDispatchOutcome, CommandError> {
+        let clamped_wait = wait_ms.clamp(1, MAX_BOUNDED_WAIT_MS);
+        let url = format!(
+            "http://{}/v1/dispatch?wait_ms={clamped_wait}",
+            self.info.listen_addr
+        );
+        let body = OwnerDispatchRequest {
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            caller: caller.clone(),
+            project_dir: project_dir.map(|p| p.to_string_lossy().to_string()),
+            request,
+            idempotency_key: idempotency_key.map(ToString::to_string),
+            wait_ms: Some(clamped_wait),
+        };
+        let mut req = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.info.token)
+            .timeout(Duration::from_millis((clamped_wait as u64) + 15_000))
+            .json(&body);
+        if matches!(caller, CallerContext::HumanUi)
+            && let Some(ref secret) = self.ui_secret
+        {
+            req = req.header("X-Wpmmcc-Ui-Secret", secret);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) if e.is_timeout() => {
+                let probe_http = build_owner_http_client(Duration::from_secs(2))?;
+                if probe_owner_health(&probe_http, &self.info, &self.profile)
+                    .await
+                    .is_ok()
+                {
+                    if let Some(key) = idempotency_key.map(str::trim).filter(|s| !s.is_empty())
+                        && let Ok(Some(op)) = self.get_operation_by_idempotency_key(key).await
+                    {
+                        if op.state.is_terminal() {
+                            let envelope = reconstruct_envelope_from_operation(&op);
+                            return Ok(OwnerDispatchOutcome::Completed(OwnerDispatchResponse {
+                                operation_id: op.operation_id,
+                                state: op.state,
+                                envelope,
+                            }));
+                        }
+                        return Ok(OwnerDispatchOutcome::Pending(OwnerPendingResponse {
+                            pending: true,
+                            operation_id: op.operation_id,
+                            state: op.state,
+                            idempotency_key: op.idempotency_key,
+                            command_id: op.command_id,
+                        }));
+                    }
+                    return Err(CommandError {
+                        code: ErrorCode::ResourceBusy,
+                        message: format!(
+                            "Owner 有界派发等待超时，但 runtime owner 仍在健康运行: {e}"
+                        ),
+                        hint: "可通过 manage_operation 或 idempotency_key 继续查询状态。".to_string(),
+                        retryable: true,
+                    });
+                }
+                return Err(owner_unavailable(&format!(
+                    "Owner dispatch_with_wait 超时且健康探测失败: {e}"
+                )));
+            }
+            Err(e) => return Err(owner_unavailable(&format!("Owner dispatch_with_wait 请求失败: {e}"))),
+        };
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            return Err(owner_unavailable("Owner Bearer 认证被拒绝"));
+        }
+        if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+            if let Ok(parsed) = resp.json::<OwnerDispatchResponse>().await
+                && let Some(err) = parsed.envelope.error
+            {
+                return Err(err);
+            }
+            return Err(owner_unavailable("Owner 正在关闭，请重新连接新 owner"));
+        }
+        if resp.status() == StatusCode::ACCEPTED {
+            let pending = resp
+                .json::<OwnerPendingResponse>()
+                .await
+                .map_err(|e| owner_unavailable(&format!("解析 202 Pending 响应失败: {e}")))?;
+            return Ok(OwnerDispatchOutcome::Pending(pending));
+        }
+        let completed = resp
+            .json::<OwnerDispatchResponse>()
+            .await
+            .map_err(|e| owner_unavailable(&format!("解析 Owner dispatch 响应失败: {e}")))?;
+        Ok(OwnerDispatchOutcome::Completed(completed))
+    }
+
+    /// F-06: Direct lookup of an operation by its `idempotency_key` (bypasses 200-row cap).
+    pub async fn get_operation_by_idempotency_key(
+        &self,
+        key: &str,
+    ) -> Result<Option<OperationRecord>, CommandError> {
+        let encoded = encode_url_path_segment(key);
+        let url = format!(
+            "http://{}/v1/operations/by-idempotency-key/{encoded}",
+            self.info.listen_addr
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.info.token)
+            .send()
+            .await
+            .map_err(|e| owner_unavailable(&format!("按幂等键查询 operation 失败: {e}")))?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let op: OperationRecord = decode_json_or_cmd_err(resp).await?;
+        Ok(Some(op))
+    }
+
+    /// A6: Long-poll until an operation completes or `wait_ms` (<= 45s) elapses.
+    pub async fn wait_operation(
+        &self,
+        operation_id: &str,
+        wait_ms: u32,
+    ) -> Result<OwnerWaitResponse, CommandError> {
+        let clamped = wait_ms.clamp(1, MAX_BOUNDED_WAIT_MS);
+        let url = format!(
+            "http://{}/v1/operations/{}/wait?wait_ms={clamped}",
+            self.info.listen_addr,
+            encode_url_path_segment(operation_id)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.info.token)
+            .timeout(Duration::from_millis((clamped as u64) + 15_000))
+            .send()
+            .await
+            .map_err(|e| owner_unavailable(&format!("等待 operation 完成失败: {e}")))?;
+        decode_json_or_cmd_err(resp).await
     }
 
     pub async fn list_operations(
@@ -2156,6 +3159,68 @@ impl OwnerClient {
         decode_json_or_cmd_err(resp).await
     }
 
+    /// B6: Touch/renew the lease for an active `preview-proxy` instance.
+    pub async fn preview_touch_lease(
+        &self,
+        service_id: &str,
+        project_dir: Option<&str>,
+    ) -> Result<bool, CommandError> {
+        let url = format!("http://{}/v1/preview/lease", self.info.listen_addr);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.info.token)
+            .json(&PreviewLeaseRequest {
+                service_id: service_id.to_string(),
+                project_dir: project_dir.map(ToString::to_string),
+            })
+            .send()
+            .await
+            .map_err(|e| owner_unavailable(&format!("续租预览代理失败: {e}")))?;
+        let val: serde_json::Value = decode_json_or_cmd_err(resp).await?;
+        Ok(val
+            .get("renewed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+
+    /// K22: Register a project directory for in-owner echo-suppressed file watching.
+    pub async fn watch_project(&self, project_dir: &str) -> Result<(), CommandError> {
+        let url = format!("http://{}/v1/watcher/watch", self.info.listen_addr);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.info.token)
+            .json(&ProjectDirRequest {
+                project_dir: project_dir.to_string(),
+            })
+            .send()
+            .await
+            .map_err(|e| owner_unavailable(&format!("注册项目监听失败: {e}")))?;
+        let _: serde_json::Value = decode_json_or_cmd_err(resp).await?;
+        Ok(())
+    }
+
+    /// K22: Unregister a project directory from the in-owner file watcher.
+    pub async fn unwatch_project(&self, project_dir: &str) -> Result<bool, CommandError> {
+        let url = format!("http://{}/v1/watcher/unwatch", self.info.listen_addr);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.info.token)
+            .json(&ProjectDirRequest {
+                project_dir: project_dir.to_string(),
+            })
+            .send()
+            .await
+            .map_err(|e| owner_unavailable(&format!("取消项目监听失败: {e}")))?;
+        let val: serde_json::Value = decode_json_or_cmd_err(resp).await?;
+        Ok(val
+            .get("removed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+
     pub async fn shutdown_if_idle(&self) -> Result<(), CommandError> {
         let url = format!("http://{}/v1/owner/shutdown", self.info.listen_addr);
         let resp = self
@@ -2268,15 +3333,31 @@ fn resolve_cli_binary(profile: &ProfileConfig, cli_bin_override: Option<&Path>) 
     PathBuf::from(bin_name)
 }
 
+fn encode_url_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn spawn_detached_owner(
     profile: &ProfileConfig,
     cli_bin: &Path,
     ui_secret: Option<&str>,
+    safe_mode: bool,
 ) -> Result<std::process::Child, CommandError> {
     let mut cmd = std::process::Command::new(cli_bin);
     cmd.arg("__owner")
         .arg("--profile")
         .arg(&profile.profile_name);
+    if safe_mode {
+        cmd.arg("--safe-mode");
+    }
 
     if let Some(home_dir) = profile.data_dir.parent()
         && dirs::home_dir().as_deref() != Some(home_dir)
@@ -2425,6 +3506,8 @@ mod tests {
                 error: None,
                 created_at_ms: 1000,
                 updated_at_ms: 1000,
+                project_scope: None,
+                request_fingerprint: None,
             })
             .unwrap();
         }
@@ -3253,6 +4336,274 @@ mod tests {
         );
 
         owner2.shutdown().await;
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wave2_a1_owner_lock_rejects_symlink_and_hardlink() {
+        use std::os::unix::fs::symlink;
+
+        let home = temp_home("wave2-a1-lock");
+        let lock_path = home.join("owner.lock");
+        let outside = home.join("outside.txt");
+        fs::write(&outside, "target").unwrap();
+
+        // 1. Symlink at owner.lock MUST be rejected
+        symlink(&outside, &lock_path).unwrap();
+        let sym_err = OwnerLockGuard::try_acquire(&lock_path)
+            .err()
+            .expect("symlink owner.lock must be rejected");
+        assert_eq!(sym_err.code, ErrorCode::OwnerUnavailable);
+        fs::remove_file(&lock_path).unwrap();
+
+        // 2. Hardlinked owner.lock (nlink == 2) MUST be rejected
+        fs::hard_link(&outside, &lock_path).unwrap();
+        let hl_err = OwnerLockGuard::try_acquire(&lock_path)
+            .err()
+            .expect("hardlinked owner.lock must be rejected");
+        assert_eq!(hl_err.code, ErrorCode::OwnerUnavailable);
+        fs::remove_file(&lock_path).unwrap();
+
+        // 3. Normal regular file succeeds
+        let guard = OwnerLockGuard::try_acquire(&lock_path).expect("normal owner.lock must succeed");
+        drop(guard);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn wave2_n04_g03_f06_atomic_sqlite_idempotency_no_sidecar_and_zero_side_effect_release() {
+        assert!(is_zero_side_effect_error_code(ErrorCode::InvalidParams));
+        assert!(is_zero_side_effect_error_code(ErrorCode::ResourceBusy));
+        assert!(is_zero_side_effect_error_code(ErrorCode::UntrustedProject));
+        assert!(is_zero_side_effect_error_code(ErrorCode::KeyringUnavailable));
+        assert!(!is_zero_side_effect_error_code(ErrorCode::InternalError));
+        assert!(!is_zero_side_effect_error_code(ErrorCode::EnvUnavailable));
+
+        let home = temp_home("wave2-n04-g03-f06");
+        let proj = home.join("proj");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("w2idem"));
+        let mut owner = OwnerServer::start(profile.clone(), Some("ui-idem".into())).unwrap();
+        let client = OwnerClient::connect_existing(&profile, Some("ui-idem"))
+            .await
+            .unwrap();
+
+        let init = client
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "IdemProj".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(init.ok);
+
+        // N-04: Sidecar JSON `owner-idempotency-bindings.json` MUST NOT exist!
+        assert!(
+            !profile.data_dir.join("owner-idempotency-bindings.json").exists(),
+            "legacy sidecar JSON must never be created"
+        );
+
+        // G03: Zero-side-effect InvalidParams failure releases idempotency key so caller can retry cleanly
+        let failed = client
+            .dispatch_with_idempotency(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::DecisionCreate {
+                    question_plain: "Pick an option".into(),
+                    context_plain: String::new(),
+                    options: vec![],
+                },
+                Some("idem-g03-release"),
+            )
+            .await
+            .unwrap();
+        assert!(!failed.envelope.ok);
+        assert_eq!(
+            failed.envelope.error.as_ref().unwrap().code,
+            ErrorCode::InvalidParams
+        );
+
+        // Reusing `idem-g03-release` with valid params MUST succeed because key was released!
+        let retried = client
+            .dispatch_with_idempotency(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-G03".into()),
+                    title: "Valid Card".into(),
+                    column: wpmmcc_protocol::BoardColumn::Todo,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+                Some("idem-g03-release"),
+            )
+            .await
+            .unwrap();
+        assert!(retried.envelope.ok, "retry after release failed: {:?}", retried.envelope.error);
+
+        // F-06: Direct lookup endpoint finds the operation by idempotency key
+        let looked_up = client
+            .get_operation_by_idempotency_key("idem-g03-release")
+            .await
+            .unwrap()
+            .expect("F-06 direct lookup must return OperationRecord");
+        assert_eq!(looked_up.operation_id, retried.operation_id);
+        assert!(looked_up.project_scope.is_some());
+        assert!(looked_up.request_fingerprint.is_some());
+        assert!(
+            client
+                .get_operation_by_idempotency_key("idem-nonexistent")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!profile.data_dir.join("owner-idempotency-bindings.json").exists());
+
+        owner.shutdown().await;
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn wave2_a5_a6_a7_b6_k22_safe_mode_bounded_wait_restore_drain_watcher_and_lease() {
+        let home = temp_home("wave2-owner-suite");
+        let proj = home.join("proj");
+
+        // 1. A5: safe_mode flag reflected in handshake & skips auto-watchers
+        let safe_profile = ProfileConfig::resolve_with_home(&home, Some("w2safe"));
+        let mut safe_owner =
+            OwnerServer::start_with_options(safe_profile.clone(), Some("ui-safe".into()), true)
+                .unwrap();
+        let safe_client = OwnerClient::connect_existing(&safe_profile, Some("ui-safe"))
+            .await
+            .unwrap();
+        assert!(safe_client.handshake().await.unwrap().safe_mode);
+        safe_owner.shutdown().await;
+
+        // 2. Normal OwnerServer for A6 / A7 / B6 / K22
+        let profile = ProfileConfig::resolve_with_home(&home, Some("w2norm"));
+        let mut owner = OwnerServer::start(profile.clone(), Some("ui-norm".into())).unwrap();
+        let client = OwnerClient::connect_existing(&profile, Some("ui-norm"))
+            .await
+            .unwrap();
+        assert!(!client.handshake().await.unwrap().safe_mode);
+
+        let init = client
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "DrainProj".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(init.ok);
+
+        // Create a checkpoint for A7 restore drain test
+        let cp = client
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::VcsCheckpointCreate {
+                    note: "before-drain".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(cp.ok, "checkpoint create failed: {:?}", cp.error);
+        let cp_id = cp.data.unwrap()["checkpoint_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // K22: Register in-owner watcher cleanly
+        client.watch_project(&proj.to_string_lossy()).await.unwrap();
+        // B6: Preview lease touch endpoint responds cleanly
+        let touched = client
+            .preview_touch_lease("web", Some(&proj.to_string_lossy()))
+            .await
+            .unwrap();
+        assert!(!touched); // no running preview proxy yet, returns false cleanly
+
+        // A6 + A7: Launch a ~650ms slow EnvControl(Exec) via bounded wait (100ms) -> 202 Pending!
+        let outcome = client
+            .dispatch_with_wait(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    target_service: None,
+                    action: wpmmcc_protocol::EnvAction::Exec,
+                    command: Some(
+                        "python3 -c 'import time; time.sleep(0.65); print(\"slow\")'".into(),
+                    ),
+                },
+                Some("idem-slow-exec"),
+                100,
+            )
+            .await
+            .unwrap();
+
+        if let OwnerDispatchOutcome::Pending(pending) = outcome {
+            assert!(pending.pending);
+            assert_eq!(pending.state, OperationState::Running);
+
+            // A7: Attempting VcsCheckpointRestore while Exec is running on the same project MUST return ResourceBusy!
+            let conflict_restore = client
+                .dispatch_with_idempotency(
+                    &CallerContext::HumanUi,
+                    Some(&proj),
+                    CommandRequest::VcsCheckpointRestore {
+                        checkpoint_id: cp_id.clone(),
+                    },
+                    Some("idem-restore-drain"),
+                )
+                .await
+                .unwrap();
+            assert!(!conflict_restore.envelope.ok);
+            assert_eq!(
+                conflict_restore.envelope.error.as_ref().unwrap().code,
+                ErrorCode::ResourceBusy
+            );
+
+            // A6: Wait for the slow operation via `/v1/operations/{id}/wait`
+            let waited = client
+                .wait_operation(&pending.operation_id, 10_000)
+                .await
+                .unwrap();
+            assert!(waited.completed);
+            assert_eq!(waited.operation.state, OperationState::Succeeded);
+
+            // A7 + G03: Because the busy rejection released `idem-restore-drain`, retrying restore now SUCCEEDS!
+            let ok_restore = client
+                .dispatch_with_idempotency(
+                    &CallerContext::HumanUi,
+                    Some(&proj),
+                    CommandRequest::VcsCheckpointRestore {
+                        checkpoint_id: cp_id,
+                    },
+                    Some("idem-restore-drain"),
+                )
+                .await
+                .unwrap();
+            assert!(
+                ok_restore.envelope.ok,
+                "restore after drain should succeed: {:?}",
+                ok_restore.envelope.error
+            );
+        }
+
+        client.unwatch_project(&proj.to_string_lossy()).await.unwrap();
+        owner.shutdown().await;
         let _ = fs::remove_dir_all(home);
     }
 }

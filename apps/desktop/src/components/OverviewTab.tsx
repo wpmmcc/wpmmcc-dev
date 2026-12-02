@@ -26,7 +26,7 @@ import {
   Sparkles,
   Terminal,
 } from "lucide-react";
-import type { HardwareReport_Serialize, ProfileRuntimeInfo, ProjectProfile } from "../bindings";
+import type { HardwareReport_Serialize, ProjectProfile } from "../bindings";
 import type { ViewId } from "../App";
 import { useI18n, type MessageKey } from "../i18n";
 import {
@@ -38,6 +38,7 @@ import {
   type CloudTemplateItemDto,
   type DecisionCardDto,
   type OfficialTemplateSummaryDto,
+  type ProfileRuntimeInfo,
   type ProjectBriefDto,
   type RuntimeCatalogItemDto,
   type RuntimeInstallReportDto,
@@ -60,6 +61,7 @@ interface Props {
   profileInfo: ProfileRuntimeInfo | null;
   onSelectProjectDir: (dir: string) => void;
   onProjectsChanged: () => void;
+  onProfileChanged?: () => void;
   onNavigate?: (view: ViewId) => void;
   hwReport: HardwareReport_Serialize | null;
 }
@@ -111,6 +113,7 @@ export default function OverviewTab({
   profileInfo,
   onSelectProjectDir,
   onProjectsChanged,
+  onProfileChanged,
   onNavigate,
   hwReport,
 }: Props) {
@@ -172,6 +175,7 @@ export default function OverviewTab({
     joinOsPath(profileInfo?.data_dir ?? "~/wpmmcc-dev", "runtimes-ext")
   );
   const [migrateMsg, setMigrateMsg] = useState<string | null>(null);
+  const [migrateReport, setMigrateReport] = useState<StorageMigrationReportDto | null>(null);
   const [wslReport, setWslReport] = useState<WslAssistReportDto | null>(null);
   const [pendingL3, setPendingL3] = useState<PendingL3Action | null>(null);
   const [l3Busy, setL3Busy] = useState(false);
@@ -460,10 +464,13 @@ export default function OverviewTab({
         });
         if (res.ok && res.data) {
           const rep = res.data as StorageMigrationReportDto;
+          setMigrateReport(rep);
           setMigrateMsg(
             `OK -> ${rep.new_runtimes_dir} (${rep.migrated_files} files, ${rep.migrated_kb} KB)`
           );
+          onProfileChanged?.();
         } else {
+          setMigrateReport(null);
           setMigrateMsg(res.error?.message ?? t("storageMigrateFailed"));
         }
       },
@@ -1161,6 +1168,16 @@ export default function OverviewTab({
                   <FolderInput className="h-4 w-4 text-emerald-600" />
                   {t("storageMigrateTitle")}
                 </div>
+                {profileInfo?.runtimes_dir && (
+                  <div
+                    data-testid="storage-current-runtimes-dir"
+                    className="truncate text-[11px] text-slate-500"
+                    title={profileInfo.runtimes_dir}
+                  >
+                    {t("storageMigrateCurrentDir")}{" "}
+                    <code className="font-mono text-slate-700">{profileInfo.runtimes_dir}</code>
+                  </div>
+                )}
                 <div className="flex gap-2">
                   <input
                     value={migrateTarget}
@@ -1185,6 +1202,30 @@ export default function OverviewTab({
                   </button>
                 </div>
                 {migrateMsg && <p className="text-[11px] text-emerald-800">{migrateMsg}</p>}
+                {migrateReport?.cleanup_hint && (
+                  <p
+                    data-testid="storage-migrate-cleanup-hint"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] text-slate-700"
+                  >
+                    {t("storageMigrateCleanupHint", { hint: migrateReport.cleanup_hint })}
+                  </p>
+                )}
+                {typeof migrateReport?.skipped_symlinks === "number" &&
+                  migrateReport.skipped_symlinks > 0 && (
+                    <p className="text-[11px] text-slate-600">
+                      {t("storageMigrateSkippedSymlinks", {
+                        count: migrateReport.skipped_symlinks,
+                      })}
+                    </p>
+                  )}
+                {migrateReport?.restart_recommended && (
+                  <div
+                    data-testid="storage-migrate-restart-notice"
+                    className="rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
+                  >
+                    {t("storageMigrateRestartNotice")}
+                  </div>
+                )}
               </div>
 
               <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs">

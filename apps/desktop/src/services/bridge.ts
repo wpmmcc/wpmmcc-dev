@@ -5,11 +5,13 @@ import {
   type AgentRunRecord_Serialize,
   type AgentRunStatus,
   type BusEvent_Serialize,
+  type CloudAuthCallbackPayload,
   type CommandDescriptorDto_Serialize,
   type CommandError,
   type CommandRequest_Deserialize,
   type CommandSurface,
-  type DeeplinkAuthPayload,
+  type DeeplinkAuthPayload_Serialize,
+  type DesktopCloudAuthStartDto,
   type DynamicCommandResponse_Serialize,
   type ErrorCode,
   type EventsPollResponse_Serialize,
@@ -22,26 +24,37 @@ import {
   type L3PendingRequestDto_Serialize,
   type OperationRecord_Serialize,
   type OperationState,
+  type OwnerStatusDto_Serialize,
+  type OwnerSupervisorPhase,
   type PreviewProxyInfo_Serialize,
   type PreviewTelemetryEvent_Serialize,
-  type ProfileRuntimeInfo,
-  type ProtocolHandshake,
+  type ProfileRuntimeInfo_Serialize,
+  type ProtocolHandshake_Serialize,
   type RunTargetDef_Serialize,
-  type UpdateCheckDto,
+  type UpdateCheckDto_Serialize,
   type UpdateInstallDto_Serialize,
   type WorkspaceServiceBrief_Serialize,
 } from "../bindings";
 import { getCurrentLocale, translate } from "../i18n";
+
+export const OFFICIAL_CLOUD_API_BASE_URL = "https://api.wpmmcc.dev";
+export const OFFICIAL_WEB_PORTAL_URL = "https://wpmmcc.dev";
+
+export function isOfficialCloudApiUrl(url: string): boolean {
+  return url.trim().replace(/\/+$/, "").toLowerCase() === OFFICIAL_CLOUD_API_BASE_URL;
+}
 
 export type {
   AdvisoryWarning,
   AgentRunRecord_Serialize as AgentRunRecordDto,
   AgentRunStatus,
   BusEvent_Serialize as BusEvent,
+  CloudAuthCallbackPayload,
   CommandDescriptorDto_Serialize as CommandDescriptorDto,
   CommandError,
   CommandSurface,
-  DeeplinkAuthPayload,
+  DeeplinkAuthPayload_Serialize as DeeplinkAuthPayload,
+  DesktopCloudAuthStartDto,
   ErrorCode,
   EventsPollResponse_Serialize as EventsPollResponse,
   ExecutionRecord_Serialize as ExecutionRecord,
@@ -51,8 +64,11 @@ export type {
   L3PendingRequestDto_Serialize as L3PendingRequestDto,
   OperationRecord_Serialize as OperationRecord,
   OperationState,
-  ProtocolHandshake,
-  UpdateCheckDto,
+  OwnerStatusDto_Serialize as OwnerStatusDto,
+  OwnerSupervisorPhase,
+  ProfileRuntimeInfo_Serialize as ProfileRuntimeInfo,
+  ProtocolHandshake_Serialize as ProtocolHandshake,
+  UpdateCheckDto_Serialize as UpdateCheckDto,
   UpdateInstallDto_Serialize as UpdateInstallDto,
   WorkspaceServiceBrief_Serialize,
 };
@@ -175,6 +191,8 @@ export interface IndexedProjectDto {
   spec_frozen: boolean;
   exists_on_disk: boolean;
   updated_at: string;
+  origin?: string;
+  exec_trusted_by_human?: boolean;
 }
 
 export interface SearchHitDto {
@@ -198,6 +216,7 @@ export interface SecretKeyStatusDto {
   configured: boolean;
   revision: number;
   updated_at: string;
+  storage_backend?: string;
 }
 
 export interface ChangeDeltaDto {
@@ -298,7 +317,7 @@ export function extractErrorCode(err: unknown): ErrorCode | string | null {
   }
   const msg = err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
   const match = msg.match(
-    /\b(OWNER_UNAVAILABLE|UNSUPPORTED_PROTOCOL_VERSION|VERSION_CONFLICT|LEASE_CONFLICT|RESOURCE_BUSY|AUTH_HUMAN_APPROVAL_REQUIRED|AUTH_SCOPE_VIOLATION)\b/
+    /\b(OWNER_UNAVAILABLE|UNSUPPORTED_PROTOCOL_VERSION|VERSION_CONFLICT|LEASE_CONFLICT|RESOURCE_BUSY|AUTH_HUMAN_APPROVAL_REQUIRED|AUTH_SCOPE_VIOLATION|UNTRUSTED_PROJECT|RECOVERY_REQUIRED|KEYRING_UNAVAILABLE|CORRUPT_TRUST_STORE|VALIDATION_FAILED)\b/
   );
   return match ? match[1] : null;
 }
@@ -382,6 +401,9 @@ export interface StorageMigrationReportDto {
   migrated_files: number;
   migrated_kb: number;
   config_path: string;
+  cleanup_hint?: string | null;
+  restart_recommended?: boolean;
+  skipped_symlinks?: number;
 }
 
 export interface WslAssistReportDto {
@@ -467,6 +489,48 @@ export interface IssueSyncReportDto {
   pushed_count: number;
   skipped_count: number;
   synced_at: string;
+  conflict_count?: number;
+  conflicts?: string[];
+}
+
+export interface CloudInvitationItemDto {
+  invitation_id: string;
+  shared_project_id: string;
+  project_name: string;
+  inviter_user_id: string;
+  inviter_email: string;
+  role: string;
+  status: string;
+  created_at: string;
+  expires_at?: string | null;
+}
+
+export interface RunningServiceSummaryDto {
+  project_id: string;
+  project_name: string;
+  service_id: string;
+  pid: number | null;
+  port: number | null;
+  preview_proxy_url: string | null;
+}
+
+export interface ReleaseExportManifestDto {
+  total_files: number;
+  total_bytes: number;
+  largest_files: Array<{ path: string; bytes: number }>;
+}
+
+export interface AdapterChangePreviewDto {
+  agent_id: string;
+  scope: string;
+  target_path: string;
+  action: string;
+  diff_preview: string;
+}
+
+export interface CheckpointRestoreConflictDto {
+  path: string;
+  reason: string;
 }
 
 export interface WorktreeInfoDto {
@@ -704,12 +768,12 @@ async function uiBridgeFetch<T>(
   return (await resp.json()) as T;
 }
 
-export async function getOwnerHandshake(): Promise<ProtocolHandshake> {
+export async function getOwnerHandshake(): Promise<ProtocolHandshake_Serialize> {
   if (isTauriRuntime()) {
     return commands.getOwnerHandshake();
   }
   if (hasUiBridge()) {
-    return uiBridgeFetch<ProtocolHandshake>("/api/ui/handshake", "GET");
+    return uiBridgeFetch<ProtocolHandshake_Serialize>("/api/ui/handshake", "GET");
   }
   return {
     protocol_version: "2.0",
@@ -720,7 +784,64 @@ export async function getOwnerHandshake(): Promise<ProtocolHandshake> {
     pid: 0,
     profile: "browser-preview",
     active_operations: 0,
+    safe_mode: false,
   };
+}
+
+export async function getOwnerStatus(): Promise<OwnerStatusDto_Serialize> {
+  if (isTauriRuntime()) {
+    return commands.getOwnerStatus();
+  }
+  if (hasUiBridge()) {
+    return uiBridgeFetch<OwnerStatusDto_Serialize>("/api/ui/owner/status", "GET");
+  }
+  return {
+    state: "ready",
+    safe_mode: false,
+    recent_restarts: 0,
+    max_restarts_per_window: 2,
+    last_error: null,
+    instance_id: "browser-preview",
+    epoch: "browser-preview",
+  };
+}
+
+export async function restartOwner(safeMode: boolean): Promise<OwnerStatusDto_Serialize> {
+  if (isTauriRuntime()) {
+    return commands.restartOwner(safeMode);
+  }
+  if (hasUiBridge()) {
+    return uiBridgeFetch<OwnerStatusDto_Serialize>("/api/ui/owner/restart", "POST", {
+      safe_mode: safeMode,
+    });
+  }
+  return {
+    state: "ready",
+    safe_mode: safeMode,
+    recent_restarts: 0,
+    max_restarts_per_window: 2,
+    last_error: null,
+    instance_id: "browser-preview",
+    epoch: "browser-preview",
+  };
+}
+
+export async function exportFallbackDiagnostics(): Promise<string> {
+  if (isTauriRuntime()) {
+    return commands.exportFallbackDiagnostics();
+  }
+  if (hasUiBridge()) {
+    const res = await uiBridgeFetch<{ ok: boolean; path?: string; error?: string }>(
+      "/api/ui/fallback-diagnostics",
+      "POST",
+      {}
+    );
+    if (res.ok && res.path) {
+      return res.path;
+    }
+    throw new Error(res.error ?? "Fallback diagnostics export failed");
+  }
+  throw new Error(translate(getCurrentLocale(), "bridgePreviewDispatchMsg"));
 }
 
 export async function listOperations(
@@ -757,12 +878,12 @@ export async function cancelOperation(
   throw new Error("Operation cancellation is unavailable in browser preview mode");
 }
 
-export async function getProfileInfo(): Promise<ProfileRuntimeInfo> {
+export async function getProfileInfo(): Promise<ProfileRuntimeInfo_Serialize> {
   if (isTauriRuntime()) {
     return commands.getProfileInfo();
   }
   if (hasUiBridge()) {
-    return uiBridgeFetch<ProfileRuntimeInfo>("/api/ui/profile-info", "GET");
+    return uiBridgeFetch<ProfileRuntimeInfo_Serialize>("/api/ui/profile-info", "GET");
   }
   return {
     profile_name: "browser-preview",
@@ -809,18 +930,82 @@ export async function runHardwareDoctor(): Promise<HardwareReport_Serialize | nu
   };
 }
 
+const PURE_READ_REQUEST_COMMANDS = new Set<string>([
+  "hw_doctor",
+  "mirror_race",
+  "agent_scan",
+  "brief_get",
+  "spec_get",
+  "decision_list",
+  "board_list",
+  "issue_list",
+  "vcs_checkpoint_status",
+  "checkpoint_restore_preview",
+  "release_preflight",
+  "release_export_manifest",
+  "deploy_history_list",
+  "project_list",
+  "project_search",
+  "change_delta_list",
+  "secret_list_keys",
+  "template_preview",
+  "cloud_session_status",
+  "cloud_templates_list",
+  "cloud_shared_projects_list",
+  "cloud_invitation_list",
+  "p2p_identity",
+  "p2p_sync_diff",
+  "p2p_sync_inbox",
+  "runtime_catalog_list",
+  "template_catalog_official",
+  "hardware_serial_list",
+  "hardware_serial_read",
+  "worktree_list",
+  "audit_log_list",
+  "agent_run_list",
+  "running_services_list",
+  "adapter_preview",
+  "schemas_export",
+]);
+
+export function createUserIntentIdempotencyKey(prefix = "ui"): string {
+  const cleanPrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, "") || "ui";
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${cleanPrefix}_${crypto.randomUUID().replace(/-/g, "")}`;
+  }
+  return `${cleanPrefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
 export async function dispatch(
   projectDir: string | null,
-  request: CommandRequest_Deserialize
+  request: CommandRequest_Deserialize,
+  idempotencyKey?: string | null
 ): Promise<DynamicCommandResponse_Serialize> {
+  const resolvedIdemKey =
+    idempotencyKey !== undefined
+      ? idempotencyKey && idempotencyKey.trim()
+        ? idempotencyKey.trim()
+        : null
+      : PURE_READ_REQUEST_COMMANDS.has(request.command)
+        ? null
+        : createUserIntentIdempotencyKey("ui");
+
   if (isTauriRuntime()) {
-    return commands.dispatchCommand(projectDir, request);
+    return commands.dispatchCommand(projectDir, request, resolvedIdemKey);
   }
   if (hasUiBridge()) {
-    return uiBridgeFetch<DynamicCommandResponse_Serialize>("/api/ui/dispatch", "POST", {
+    const body: {
+      project_dir: string | null;
+      request: CommandRequest_Deserialize;
+      idempotency_key?: string;
+    } = {
       project_dir: projectDir,
       request,
-    });
+    };
+    if (resolvedIdemKey) {
+      body.idempotency_key = resolvedIdemKey;
+    }
+    return uiBridgeFetch<DynamicCommandResponse_Serialize>("/api/ui/dispatch", "POST", body);
   }
   const locale = getCurrentLocale();
   return {
@@ -1020,7 +1205,9 @@ export async function pickDirectory(): Promise<string | null> {
   return commands.pickDirectory();
 }
 
-export async function parseDeeplinkAuth(url: string): Promise<DeeplinkAuthPayload | null> {
+export async function parseDeeplinkAuth(
+  url: string
+): Promise<DeeplinkAuthPayload_Serialize | null> {
   if (isTauriRuntime()) {
     return commands.parseDeeplinkAuth(url);
   }
@@ -1034,11 +1221,43 @@ export async function parseDeeplinkAuth(url: string): Promise<DeeplinkAuthPayloa
     return null;
   }
   const qs = new URLSearchParams(trimmed.slice(idx + 1));
-  const api_url = qs.get("api_url") ?? "http://127.0.0.1:8787";
-  const email = qs.get("email");
-  const token = qs.get("token");
+  const api_url = qs.get("api_url")?.trim() || OFFICIAL_CLOUD_API_BASE_URL;
+  const code = qs.get("code")?.trim() || null;
+  const email = qs.get("email")?.trim() ?? "";
+  const token = qs.get("token")?.trim() ?? "";
+  if (code) {
+    return { api_url, email, token: "", code };
+  }
   if (!email || !token) return null;
-  return { api_url, email, token };
+  return { api_url, email, token, code: null };
+}
+
+export async function startDesktopCloudAuth(
+  apiBaseUrl: string,
+  allowCustomApiUrl: boolean,
+  webPortalUrl?: string | null
+): Promise<DesktopCloudAuthStartDto> {
+  if (isTauriRuntime()) {
+    return commands.startDesktopCloudAuth(
+      apiBaseUrl,
+      allowCustomApiUrl,
+      webPortalUrl?.trim() ? webPortalUrl.trim() : null
+    );
+  }
+  throw new Error(translate(getCurrentLocale(), "bridgePreviewDispatchMsg"));
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  const clean = url.trim();
+  if (!clean) return;
+  if (isTauriRuntime()) {
+    const opener = await import("@tauri-apps/plugin-opener");
+    await opener.openUrl(clean);
+    return;
+  }
+  if (typeof window !== "undefined" && typeof window.open === "function") {
+    window.open(clean, "_blank", "noopener,noreferrer");
+  }
 }
 
 export async function startServicePreviewProxy(
@@ -1094,12 +1313,45 @@ export async function getServicePreviewTelemetry(
   return [];
 }
 
+export async function touchPreviewProxyLease(
+  serviceId: string,
+  projectDir?: string | null
+): Promise<boolean> {
+  const normalizedDir = projectDir?.trim() ? projectDir.trim() : null;
+  const svc = serviceId.trim() || "default";
+  try {
+    if (isTauriRuntime()) {
+      return await commands.touchPreviewProxyLease(svc, normalizedDir);
+    }
+    if (hasUiBridge()) {
+      const res = await uiBridgeFetch<{ ok: boolean; renewed?: boolean }>(
+        "/api/ui/preview/lease",
+        "POST",
+        {
+          service_id: svc,
+          project_dir: normalizedDir,
+        }
+      );
+      return Boolean(res.renewed);
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export async function watchProject(projectDir: string): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   return commands.watchProject(projectDir);
 }
 
-export async function checkDesktopUpdate(): Promise<UpdateCheckDto> {
+export async function unwatchProject(projectDir?: string | null): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  const normalizedDir = projectDir?.trim() ? projectDir.trim() : null;
+  return commands.unwatchProject(normalizedDir);
+}
+
+export async function checkDesktopUpdate(): Promise<UpdateCheckDto_Serialize> {
   if (!isTauriRuntime()) {
     return {
       current_version: "0.1.0",
@@ -1305,12 +1557,34 @@ export async function subscribeBusEvents(
 }
 
 export async function subscribeDeeplinkAuth(
-  onPayload: (payload: DeeplinkAuthPayload) => void
+  onPayload: (payload: DeeplinkAuthPayload_Serialize) => void
 ): Promise<() => void> {
   if (!isTauriRuntime()) {
     return () => {};
   }
-  return listen<DeeplinkAuthPayload>("wpmmcc://deeplink-auth", (event) => {
+  return listen<DeeplinkAuthPayload_Serialize>("wpmmcc://deeplink-auth", (event) => {
     onPayload(event.payload);
+  });
+}
+
+export async function subscribeCloudAuthCallback(
+  onPayload: (payload: CloudAuthCallbackPayload) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<CloudAuthCallbackPayload>("wpmmcc://cloud-auth-callback", (event) => {
+    onPayload(event.payload);
+  });
+}
+
+export async function subscribeOwnerStatus(
+  onStatus: (status: OwnerStatusDto_Serialize) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<OwnerStatusDto_Serialize>("wpmmcc://owner-status", (event) => {
+    onStatus(event.payload);
   });
 }

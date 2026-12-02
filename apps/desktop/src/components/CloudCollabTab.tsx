@@ -1,11 +1,14 @@
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   Cloud,
+  ExternalLink,
   Inbox,
   KeyRound,
   Lock,
   LogOut,
+  Mail,
   Network,
   Package,
   RefreshCw,
@@ -13,24 +16,29 @@ import {
   Settings2,
   ShieldCheck,
   UserCheck,
+  UserPlus,
   X,
 } from "lucide-react";
-import type {
-  DynamicCommandResponse_Serialize,
-  ProfileRuntimeInfo,
-} from "../bindings";
+import type { DynamicCommandResponse_Serialize } from "../bindings";
 import {
+  OFFICIAL_CLOUD_API_BASE_URL,
+  OFFICIAL_WEB_PORTAL_URL,
   dispatch,
   dispatchP2pNetPush,
+  isOfficialCloudApiUrl,
+  openExternalUrl,
   parseDeeplinkAuth,
+  startDesktopCloudAuth,
   type AdvisoryWarning,
   type AssistApprovalDto,
+  type CloudInvitationItemDto,
   type CloudP2pSyncReportDto,
   type CloudSessionInfoDto,
   type CloudSharedProjectItemDto,
   type P2pIdentityDto,
   type P2pInboxItemDto,
   type P2pSyncInboxResponseDto,
+  type ProfileRuntimeInfo,
   type SyncApplyReportDto,
   type SyncDiffReportDto,
   type SyncPackReportDto,
@@ -130,17 +138,28 @@ export default function CloudCollabTab({
   const [session, setSession] = useState<CloudSessionInfoDto | null>(null);
   const [identity, setIdentity] = useState<P2pIdentityDto | null>(null);
 
-  // Cloud login form + DeepLink
+  // Cloud login form + PKCE Loopback + Manual Exchange Code / DeepLink
+  const [allowCustomApiUrl, setAllowCustomApiUrl] = useState(false);
+  const [apiUrl, setApiUrl] = useState(OFFICIAL_CLOUD_API_BASE_URL);
+  const [webPortalUrl, setWebPortalUrl] = useState(OFFICIAL_WEB_PORTAL_URL);
+  const [pkceBusy, setPkceBusy] = useState(false);
   const [deeplinkInput, setDeeplinkInput] = useState("");
-  const [apiUrl, setApiUrl] = useState("http://127.0.0.1:8787");
-  const [email, setEmail] = useState("creator@example.com");
+  const [email, setEmail] = useState("");
   const [token, setToken] = useState("");
   const [cloudFeedback, setCloudFeedback] = useState<string | null>(null);
 
-  // P2P incremental bundle & L3 safe apply
+  // K29: Shared project invitations (invite + inbox)
+  const [invitations, setInvitations] = useState<CloudInvitationItemDto[]>([]);
+  const [invitationsBusy, setInvitationsBusy] = useState(false);
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState<"collaborator" | "viewer">("collaborator");
+  const [inviteFeedback, setInviteFeedback] = useState<string | null>(null);
+
+  // P2P local pack mode (F03 extended: incremental vs full) & L3 safe apply
   const [bundlePath, setBundlePath] = useState(() =>
     joinOsPath(profileInfo?.data_dir ?? "~/.wpmmcc-dev", "wpmmcc-sync-bundle.tar.zst")
   );
+  const [useBaselinePack, setUseBaselinePack] = useState(true);
   const [packReport, setPackReport] = useState<SyncPackReportDto | null>(null);
   const [diffReport, setDiffReport] = useState<SyncDiffReportDto | null>(null);
   const [applyReport, setApplyReport] = useState<SyncApplyReportDto | null>(null);
@@ -185,6 +204,24 @@ export default function CloudCollabTab({
   const [netFeedback, setNetFeedback] = useState<string | null>(null);
   const [netBusy, setNetBusy] = useState(false);
 
+  const loadInvitations = async () => {
+    setInvitationsBusy(true);
+    try {
+      const invRes = await dispatch(null, { command: "cloud_invitation_list" });
+      if (
+        invRes.ok &&
+        invRes.data &&
+        typeof invRes.data === "object" &&
+        "invitations" in invRes.data
+      ) {
+        const list = (invRes.data as { invitations: CloudInvitationItemDto[] }).invitations;
+        setInvitations(Array.isArray(list) ? list : []);
+      }
+    } finally {
+      setInvitationsBusy(false);
+    }
+  };
+
   const loadCloudAndIdentity = async () => {
     const [sesRes, idRes] = await Promise.all([
       dispatch(null, { command: "cloud_session_status" }),
@@ -194,7 +231,10 @@ export default function CloudCollabTab({
       const ses = sesRes.data as CloudSessionInfoDto;
       setSession(ses);
       if (ses.logged_in) {
-        const spRes = await dispatch(null, { command: "cloud_shared_projects_list" });
+        const [spRes] = await Promise.all([
+          dispatch(null, { command: "cloud_shared_projects_list" }),
+          loadInvitations(),
+        ]);
         if (spRes.ok && spRes.data && typeof spRes.data === "object" && "shared_projects" in spRes.data) {
           const list = (spRes.data as { shared_projects: CloudSharedProjectItemDto[] }).shared_projects;
           setSharedProjects(list);
@@ -204,6 +244,7 @@ export default function CloudCollabTab({
         }
       } else {
         setSharedProjects([]);
+        setInvitations([]);
       }
     }
     if (idRes.ok && idRes.data) {
@@ -299,56 +340,251 @@ export default function CloudCollabTab({
     };
   }, [selectedSharedId, sharedProjects]);
 
-  const handleLogin = async () => {
-    const res = await dispatch(null, {
-      command: "cloud_login",
-      params: { api_base_url: apiUrl, email, access_token: token },
-    });
-    if (res.ok && res.data) {
-      setSession(res.data as CloudSessionInfoDto);
-      setToken("");
-      setCloudFeedback(t("p2pLoginBoundOk"));
-    } else {
-      setCloudFeedback(t("p2pLoginFailed", { message: res.error?.message ?? "" }));
+  const effectiveApiUrl = allowCustomApiUrl
+    ? apiUrl.trim() || OFFICIAL_CLOUD_API_BASE_URL
+    : OFFICIAL_CLOUD_API_BASE_URL;
+
+  const handleStartBrowserPkceLogin = async () => {
+    setPkceBusy(true);
+    setCloudFeedback(null);
+    try {
+      const portalOverride = allowCustomApiUrl && webPortalUrl.trim() ? webPortalUrl.trim() : null;
+      const started = await startDesktopCloudAuth(
+        effectiveApiUrl,
+        allowCustomApiUrl,
+        portalOverride
+      );
+      await openExternalUrl(started.authorize_url);
+      setCloudFeedback(t("cloudPkceWaitingHint", { url: started.authorize_url }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      setCloudFeedback(t("p2pLoginFailed", { message: msg }));
+    } finally {
+      setPkceBusy(false);
     }
   };
 
-  const handleDeeplinkLogin = async () => {
-    const parsed = await parseDeeplinkAuth(deeplinkInput);
-    if (!parsed) {
-      setCloudFeedback(t("p2pDeeplinkInvalid"));
+  // K30 / B5: Never dispatch legacy token cloud_login silently; require ConfirmL3Modal showing target api_url!
+  const handleLogin = () => {
+    const cleanEmail = email.trim();
+    const cleanToken = token.trim();
+    if (!cleanEmail || !cleanToken) {
+      setCloudFeedback(t("cloudManualInputInvalid"));
       return;
     }
-    const res = await dispatch(null, {
-      command: "cloud_login",
-      params: {
-        api_base_url: parsed.api_url,
-        email: parsed.email,
-        access_token: parsed.token,
+    const targetApi = effectiveApiUrl;
+    const isNonOfficial = !isOfficialCloudApiUrl(targetApi);
+    setPendingL3({
+      title: t("cloudAuthConfirmTitle"),
+      description: isNonOfficial ? t("cloudAuthNonOfficialWarn") : t("cloudAuthConfirmDesc"),
+      targetSummary: `${t("cloudAuthTargetApiLabel")}: ${targetApi} · ${cleanEmail}`,
+      danger: true,
+      onConfirm: async () => {
+        const res = await dispatch(null, {
+          command: "cloud_login",
+          params: { api_base_url: targetApi, email: cleanEmail, access_token: cleanToken },
+        });
+        if (res.ok && res.data) {
+          setSession(res.data as CloudSessionInfoDto);
+          setToken("");
+          setCloudFeedback(t("p2pLoginBoundOk"));
+          await loadCloudAndIdentity();
+        } else {
+          setCloudFeedback(t("p2pLoginFailed", { message: res.error?.message ?? "" }));
+        }
       },
     });
-    if (res.ok && res.data) {
-      setSession(res.data as CloudSessionInfoDto);
-      setDeeplinkInput("");
-      setCloudFeedback(t("p2pDeeplinkOk", { email: parsed.email }));
-    } else {
-      setCloudFeedback(t("p2pDeeplinkFailed", { message: res.error?.message ?? "" }));
+  };
+
+  // K30 / B5: Manual exchange-code or pasted deeplink ALWAYS opens ConfirmL3Modal first (zero silent login!).
+  const handleDeeplinkLogin = async () => {
+    const raw = deeplinkInput.trim();
+    if (!raw) {
+      setCloudFeedback(t("cloudManualInputInvalid"));
+      return;
     }
+
+    const looksLikeDeeplink =
+      raw.startsWith("wpmmcc://") || raw.startsWith("wpmmcc-dev://");
+    if (looksLikeDeeplink) {
+      const parsed = await parseDeeplinkAuth(raw);
+      if (!parsed) {
+        setCloudFeedback(t("p2pDeeplinkInvalid"));
+        return;
+      }
+      const targetApi = parsed.api_url;
+      const isNonOfficial = !isOfficialCloudApiUrl(targetApi);
+      const hasCode = Boolean(parsed.code && parsed.code.trim());
+      setPendingL3({
+        title: t("cloudAuthConfirmTitle"),
+        description: isNonOfficial
+          ? t("cloudAuthNonOfficialWarn")
+          : hasCode
+            ? t("cloudAuthConfirmDesc")
+            : t("cloudAuthLegacyTokenWarn"),
+        targetSummary: `${t("cloudAuthTargetApiLabel")}: ${targetApi}${
+          parsed.email ? ` · ${parsed.email}` : ""
+        }`,
+        danger: isNonOfficial || !hasCode,
+        onConfirm: async () => {
+          const res = hasCode
+            ? await dispatch(null, {
+                command: "cloud_auth_exchange_code",
+                params: {
+                  api_base_url: targetApi,
+                  code: (parsed.code ?? "").trim(),
+                  code_verifier: null,
+                  device_name: "wpmmcc-desktop",
+                  allow_custom_api_url: isNonOfficial && allowCustomApiUrl,
+                },
+              })
+            : await dispatch(null, {
+                command: "cloud_login",
+                params: {
+                  api_base_url: targetApi,
+                  email: parsed.email,
+                  access_token: parsed.token,
+                },
+              });
+          if (res.ok && res.data) {
+            const nextSession = res.data as CloudSessionInfoDto;
+            setSession(nextSession);
+            setDeeplinkInput("");
+            setCloudFeedback(
+              t("p2pDeeplinkOk", { email: nextSession.email ?? parsed.email ?? targetApi })
+            );
+            await loadCloudAndIdentity();
+          } else {
+            setCloudFeedback(t("p2pDeeplinkFailed", { message: res.error?.message ?? "" }));
+          }
+        },
+      });
+      return;
+    }
+
+    // Plain 60s one-time exchange code entered directly -> confirm target API via ConfirmL3Modal!
+    const targetApi = effectiveApiUrl;
+    const isNonOfficial = !isOfficialCloudApiUrl(targetApi);
+    setPendingL3({
+      title: t("cloudAuthConfirmTitle"),
+      description: isNonOfficial ? t("cloudAuthNonOfficialWarn") : t("cloudAuthConfirmDesc"),
+      targetSummary: `${t("cloudAuthTargetApiLabel")}: ${targetApi} · code=${raw.slice(0, 8)}...`,
+      danger: isNonOfficial,
+      onConfirm: async () => {
+        const res = await dispatch(null, {
+          command: "cloud_auth_exchange_code",
+          params: {
+            api_base_url: targetApi,
+            code: raw,
+            code_verifier: null,
+            device_name: "wpmmcc-desktop",
+            allow_custom_api_url: allowCustomApiUrl && isNonOfficial,
+          },
+        });
+        if (res.ok && res.data) {
+          const nextSession = res.data as CloudSessionInfoDto;
+          setSession(nextSession);
+          setDeeplinkInput("");
+          setCloudFeedback(
+            t("cloudAuthExchangedOk", { email: nextSession.email ?? targetApi })
+          );
+          await loadCloudAndIdentity();
+        } else {
+          setCloudFeedback(t("cloudAuthExchangedFailed", { message: res.error?.message ?? "" }));
+        }
+      },
+    });
   };
 
   const handleLogout = async () => {
     const res = await dispatch(null, { command: "cloud_logout" });
     if (res.ok && res.data) {
       setSession(res.data as CloudSessionInfoDto);
-      setCloudFeedback(t("p2pLogoutOk"));
+      setSharedProjects([]);
+      setInvitations([]);
+      const warn = res.advisory_warnings.find(
+        (w) => w.code === "CLOUD_LOGOUT_SERVER_UNREACHABLE"
+      );
+      setCloudFeedback(
+        warn
+          ? t("cloudLogoutOfflineWarn", { message: warn.message })
+          : t("p2pLogoutOk")
+      );
+    } else {
+      setCloudFeedback(res.error?.message ?? t("p2pLoginFailed", { message: "" }));
     }
+  };
+
+  // K29: Send consent-based invitation (anti-enumeration)
+  const handleSendSharedProjectInvite = () => {
+    const projId = selectedSharedId.trim();
+    const target = inviteEmail.trim();
+    if (!projId || !target) return;
+    setPendingL3({
+      title: t("cloudInviteConfirmTitle"),
+      description: t("cloudInviteConfirmDesc"),
+      targetSummary: `${projId} <- ${target} (${inviteRole})`,
+      onConfirm: async () => {
+        const res = await dispatch(null, {
+          command: "cloud_shared_project_invite",
+          params: {
+            shared_project_id: projId,
+            email: target,
+            role: inviteRole,
+          },
+        });
+        if (res.ok) {
+          setInviteEmail("");
+          setInviteFeedback(t("cloudInviteSentOk"));
+        } else {
+          setInviteFeedback(t("cloudInviteSentFailed", { message: res.error?.message ?? "" }));
+        }
+      },
+    });
+  };
+
+  // K29: Accept or decline incoming collaboration invitation
+  const handleRespondInvitation = (inv: CloudInvitationItemDto, accept: boolean) => {
+    const actionLabel = accept
+      ? t("cloudInvitationActionAccept")
+      : t("cloudInvitationActionDecline");
+    setPendingL3({
+      title: accept ? t("cloudInvitationAcceptTitle") : t("cloudInvitationDeclineTitle"),
+      description: t("cloudInvitationRespondDesc", {
+        action: actionLabel,
+        project: inv.project_name || inv.shared_project_id,
+      }),
+      targetSummary: `${inv.project_name || inv.shared_project_id} · ${inv.inviter_email || inv.inviter_user_id} (${inv.role})`,
+      danger: !accept,
+      onConfirm: async () => {
+        const res = await dispatch(null, {
+          command: "cloud_invitation_respond",
+          params: {
+            invitation_id: inv.invitation_id,
+            accept,
+          },
+        });
+        if (res.ok) {
+          setInviteFeedback(t("cloudInvitationRespondedOk", { action: actionLabel }));
+          await loadCloudAndIdentity();
+        } else {
+          setInviteFeedback(
+            t("cloudInvitationRespondedFailed", { message: res.error?.message ?? "" })
+          );
+        }
+      },
+    });
   };
 
   const handlePackSyncBundle = async () => {
     if (!projectDir.trim()) return;
     const res = await dispatch(projectDir, {
       command: "p2p_sync_pack",
-      params: { output_path: bundlePath, base_manifest_path: null },
+      params: {
+        output_path: bundlePath,
+        base_manifest_path: null,
+        use_baseline: useBaselinePack,
+      },
     });
     if (res.ok && res.data) {
       setPackReport(res.data as SyncPackReportDto);
@@ -707,47 +943,110 @@ export default function CloudCollabTab({
               <p className="rounded-lg bg-slate-50 p-2.5 text-slate-600">
                 {t("p2pFreeModeBanner")}
               </p>
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                <input
-                  value={apiUrl}
-                  onChange={(e) => setApiUrl(e.target.value)}
-                  placeholder={t("p2pCloudApiPlaceholder")}
-                  className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
-                />
-                <input
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder={t("p2pEmailPlaceholder")}
-                  className="rounded-lg border border-slate-200 px-2.5 py-1.5"
-                />
-                <input
-                  type="password"
-                  value={token}
-                  onChange={(e) => setToken(e.target.value)}
-                  placeholder={t("p2pTokenPlaceholder")}
-                  className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
-                />
-              </div>
+
+              {/* K30 / B5: Primary Browser Loopback PKCE Sign-In */}
               <button
-                onClick={() => void handleLogin()}
-                className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
+                type="button"
+                data-testid="cloud-pkce-login-btn"
+                disabled={pkceBusy}
+                onClick={() => void handleStartBrowserPkceLogin()}
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
               >
-                <KeyRound className="h-3.5 w-3.5" /> {t("p2pBindTokenBtn")}
+                <ExternalLink className="h-3.5 w-3.5" />
+                {pkceBusy ? t("cloudPkceLaunching") : t("cloudPkceBrowserLoginBtn")}
               </button>
+
+              {/* K30 / B5: Explicit Custom HTTPS Cloud Server Opt-In */}
+              <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5">
+                <label className="flex cursor-pointer items-center gap-2 font-medium text-slate-700">
+                  <input
+                    type="checkbox"
+                    data-testid="cloud-allow-custom-api-checkbox"
+                    checked={allowCustomApiUrl}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setAllowCustomApiUrl(next);
+                      if (!next) {
+                        setApiUrl(OFFICIAL_CLOUD_API_BASE_URL);
+                        setWebPortalUrl(OFFICIAL_WEB_PORTAL_URL);
+                      }
+                    }}
+                    className="rounded border-slate-300 text-emerald-600"
+                  />
+                  <span>{t("cloudAllowCustomApiLabel")}</span>
+                </label>
+                {allowCustomApiUrl ? (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <input
+                      data-testid="cloud-custom-api-input"
+                      value={apiUrl}
+                      onChange={(e) => setApiUrl(e.target.value)}
+                      placeholder={t("p2pCloudApiPlaceholder")}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
+                    />
+                    <input
+                      value={webPortalUrl}
+                      onChange={(e) => setWebPortalUrl(e.target.value)}
+                      placeholder={t("cloudPortalUrlPlaceholder")}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
+                    />
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-500">
+                    {t("cloudOfficialApiLockedHint")}
+                  </p>
+                )}
+              </div>
+
+              {/* Manual 60s One-Time Exchange Code / DeepLink Paste (Confirm Modal Gated) */}
               <div className="flex gap-2 border-t border-slate-100 pt-2">
                 <input
+                  data-testid="cloud-manual-code-input"
                   value={deeplinkInput}
                   onChange={(e) => setDeeplinkInput(e.target.value)}
-                  placeholder={t("deeplinkPlaceholder")}
+                  placeholder={t("cloudManualCodePlaceholder")}
                   className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
                 />
                 <button
+                  type="button"
+                  data-testid="cloud-manual-code-btn"
                   onClick={() => void handleDeeplinkLogin()}
-                  className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700"
+                  className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
                 >
-                  {t("deeplinkApplyBtn")}
+                  {t("cloudManualCodeBtn")}
                 </button>
               </div>
+
+              {/* Collapsible Legacy Access Token Bind (Confirm Modal Gated) */}
+              <details className="rounded-lg border border-slate-200 bg-slate-50/50 p-2">
+                <summary className="cursor-pointer select-none text-[11px] font-medium text-slate-600">
+                  {t("cloudLegacyTokenToggle")}
+                </summary>
+                <div className="mt-2 space-y-2">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <input
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder={t("p2pEmailPlaceholder")}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+                    />
+                    <input
+                      type="password"
+                      value={token}
+                      onChange={(e) => setToken(e.target.value)}
+                      placeholder={t("p2pTokenPlaceholder")}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleLogin()}
+                    className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-100"
+                  >
+                    <KeyRound className="h-3.5 w-3.5" /> {t("p2pBindTokenBtn")}
+                  </button>
+                </div>
+              </details>
             </div>
           )}
           {cloudFeedback && <p className="text-xs text-emerald-800">{cloudFeedback}</p>}
@@ -784,6 +1083,35 @@ export default function CloudCollabTab({
             <Package className="h-5 w-5 text-emerald-600" />
             <h2 className="text-base font-semibold">{t("p2pLocalBundleTitle")}</h2>
           </div>
+          {/* F03 extended: Explicit Incremental vs Full Pack Mode Toggle */}
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px]">
+            <span className="font-medium text-slate-600">{t("p2pLocalPackModeLabel")}</span>
+            <button
+              type="button"
+              data-testid="p2p-pack-mode-incremental"
+              onClick={() => setUseBaselinePack(true)}
+              className={`rounded-md px-2 py-1 font-medium transition ${
+                useBaselinePack
+                  ? "bg-slate-900 text-white"
+                  : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              {t("p2pLocalPackIncremental")}
+            </button>
+            <button
+              type="button"
+              data-testid="p2p-pack-mode-full"
+              onClick={() => setUseBaselinePack(false)}
+              className={`rounded-md px-2 py-1 font-medium transition ${
+                !useBaselinePack
+                  ? "bg-amber-600 text-white"
+                  : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              {t("p2pLocalPackFull")}
+            </button>
+          </div>
+
           <div className="flex gap-2">
             <input
               value={bundlePath}
@@ -988,6 +1316,126 @@ export default function CloudCollabTab({
                   {sp.name} ({sp.my_role}) · {sp.shared_project_id}
                 </button>
               ))}
+            </div>
+          )}
+
+          {/* K29: Consent-Based Collaborator Invitation & My Invitations Inbox */}
+          {session?.logged_in && (
+            <div className="grid grid-cols-1 gap-3 pt-1 lg:grid-cols-2">
+              <div
+                data-testid="cloud-invite-collaborator-card"
+                className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3"
+              >
+                <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                  <UserPlus className="h-4 w-4 text-indigo-600" />
+                  <span>{t("cloudInviteSectionTitle")}</span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    data-testid="cloud-invite-email-input"
+                    value={inviteEmail}
+                    onChange={(e) => setInviteEmail(e.target.value)}
+                    placeholder={t("cloudInviteEmailPlaceholder")}
+                    className="min-w-36 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+                  />
+                  <select
+                    value={inviteRole}
+                    onChange={(e) =>
+                      setInviteRole(e.target.value === "viewer" ? "viewer" : "collaborator")
+                    }
+                    className="rounded-lg border border-slate-200 bg-white px-2 py-1.5"
+                  >
+                    <option value="collaborator">{t("cloudInviteRoleCollaborator")}</option>
+                    <option value="viewer">{t("cloudInviteRoleViewer")}</option>
+                  </select>
+                  <button
+                    type="button"
+                    data-testid="cloud-invite-send-btn"
+                    disabled={!selectedSharedId.trim() || !inviteEmail.trim()}
+                    onClick={() => handleSendSharedProjectInvite()}
+                    className="rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    {t("cloudInviteSendBtn")}
+                  </button>
+                </div>
+                <p className="text-[11px] leading-relaxed text-slate-500">
+                  {t("cloudInvitePrivacyNote")}
+                </p>
+                {inviteFeedback && (
+                  <p className="text-[11px] font-medium text-emerald-800">{inviteFeedback}</p>
+                )}
+              </div>
+
+              <div
+                data-testid="cloud-invitations-inbox"
+                className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3"
+              >
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                    <Mail className="h-4 w-4 text-emerald-600" />
+                    <span>{t("cloudMyInvitationsTitle")}</span>
+                    <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                      {invitations.length}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={invitationsBusy}
+                    onClick={() => void loadInvitations()}
+                    className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${invitationsBusy ? "animate-spin" : ""}`} />
+                    {t("cloudMyInvitationsRefreshBtn")}
+                  </button>
+                </div>
+                {invitations.length === 0 ? (
+                  <p className="text-[11px] text-slate-500">{t("cloudMyInvitationsEmpty")}</p>
+                ) : (
+                  <div className="max-h-40 space-y-1.5 overflow-y-auto">
+                    {invitations.map((inv) => (
+                      <div
+                        key={inv.invitation_id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-semibold text-slate-900">
+                            {inv.project_name || inv.shared_project_id}{" "}
+                            <span className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[10px] font-normal text-slate-600">
+                              {inv.status}
+                            </span>
+                          </div>
+                          <div className="truncate text-[10px] text-slate-500">
+                            {t("cloudInvitationFrom", {
+                              inviter: inv.inviter_email || inv.inviter_user_id,
+                              role: inv.role,
+                            })}
+                          </div>
+                        </div>
+                        {inv.status === "pending" && (
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              data-testid={`cloud-inv-accept-${inv.invitation_id}`}
+                              onClick={() => handleRespondInvitation(inv, true)}
+                              className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
+                            >
+                              <Check className="h-3 w-3" /> {t("cloudInvitationAcceptBtn")}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`cloud-inv-decline-${inv.invitation_id}`}
+                              onClick={() => handleRespondInvitation(inv, false)}
+                              className="rounded-md border border-rose-200 bg-white px-2 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-50"
+                            >
+                              {t("cloudInvitationDeclineBtn")}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
