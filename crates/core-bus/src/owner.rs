@@ -1613,7 +1613,7 @@ impl OwnerClient {
         let cli_bin = resolve_cli_binary(profile, cli_bin_override);
         let mut child = spawn_detached_owner(profile, &cli_bin, cleaned_secret.as_deref())?;
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while tokio::time::Instant::now() < deadline {
             if let Some(info) = read_daemon_info(&profile.daemon_file)
                 && probe_owner_health(&probe_http, &info, profile).await.is_ok()
@@ -1650,7 +1650,7 @@ impl OwnerClient {
         let _ = child.kill();
         let _ = child.wait();
         Err(owner_unavailable(&format!(
-            "等待 profile `{}` runtime owner 就绪超时 (5s)",
+            "等待 profile `{}` runtime owner 就绪超时 (20s)",
             profile.profile_name
         )))
     }

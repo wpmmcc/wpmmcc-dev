@@ -1031,7 +1031,11 @@ class ReviewHarness:
 
         prof = "r17-prof"
         proj = self.tmp_root / "r17-py-proj"
-        rc, env, _ = self.run_cli(["init", "--dir", str(proj), "--name", "R17 Py312", "--project-type", "script"], prof)
+        rc, env, _ = self.run_cli(
+            ["init", "--dir", str(proj), "--name", "R17 Py312", "--project-type", "script"],
+            prof,
+            env_override={"PATH": str(sh_only)},
+        )
         assert_true(rc == 0 and env.get("ok"), f"R-17 init failed: {env}")
 
         (proj / "workspace.toml").write_text(
@@ -1108,6 +1112,7 @@ class ReviewHarness:
         rc_ni, env_ni, _ = self.run_cli(
             ["init", "--dir", str(proj_nouv), "--name", "R17 NoUV Py312", "--project-type", "script"],
             prof_nouv,
+            env_override={"PATH": str(sh_only_nouv)},
         )
         assert_true(rc_ni == 0 and env_ni.get("ok"), f"R-17-UNMATCHED-NO-UV init failed: {env_ni}")
         (proj_nouv / "workspace.toml").write_text(

@@ -2025,6 +2025,7 @@ def main() -> int:
                 "ISS19 Py",
             ],
             "iss19-prof",
+            env_override={"PATH": str(sh_only_dir)},
         )
         assert_true(rc == 0 and env.get("ok"), f"ISS-19 official-use failed: {env}")
 
