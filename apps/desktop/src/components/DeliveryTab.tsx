@@ -32,9 +32,12 @@ interface RegistryRefreshReportDto {
   verified_ed25519: boolean;
 }
 
+export type DeliverySection = "delivery" | "mirror" | "registry" | "guides";
+
 interface Props {
   projectDir: string;
   refreshToken?: number;
+  sections?: readonly DeliverySection[];
 }
 
 type OfflineGuideTab = "docker_compose" | "1panel" | "baota" | "coolify_dokploy";
@@ -73,8 +76,13 @@ function fileBasename(rawPath: string): string {
   return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
 
-export default function DeliveryTab({ projectDir, refreshToken }: Props) {
+export default function DeliveryTab({ projectDir, refreshToken, sections }: Props) {
   const { t, locale } = useI18n();
+  const show = (sec: DeliverySection) => !sections || sections.includes(sec);
+  const showDelivery = show("delivery");
+  const showMirror = show("mirror");
+  const showRegistry = show("registry");
+  const showGuides = show("guides");
   const activeProjectRef = useRef(projectDir);
   const historySeqRef = useRef(0);
 
@@ -397,7 +405,12 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
       {/* Delivery Preflight & Bundler */}
-      <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+      {showDelivery && (
+      <section
+        className={`space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm${
+          showMirror ? "" : " lg:col-span-2"
+        }`}
+      >
         <div>
           <div className="flex items-center gap-2">
             <PackageCheck className="h-5 w-5 text-emerald-600" />
@@ -511,9 +524,15 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
           </pre>
         )}
       </section>
+      )}
 
       {/* Concurrent Mirror Race */}
-      <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+      {showMirror && (
+      <section
+        className={`space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm${
+          showDelivery ? "" : " lg:col-span-2"
+        }`}
+      >
         <div className="flex items-start justify-between gap-2">
           <div>
             <div className="flex items-center gap-2">
@@ -552,8 +571,10 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
           <p className="text-xs text-slate-500">{t("deliveryMirrorIdleHint")}</p>
         )}
       </section>
+      )}
 
       {/* Track-B Signed Registry Hot-Update (Ed25519) - MUST stay mounted & visible in DOM */}
+      {showRegistry && (
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -625,8 +646,10 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
           )}
         </div>
       </section>
+      )}
 
       {/* Pure Offline Export History & Deployment Guides (ZERO server connection / credential inputs) */}
+      {showGuides && (
       <section
         data-testid="delivery-offline-guides"
         className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2"
@@ -793,6 +816,7 @@ export default function DeliveryTab({ projectDir, refreshToken }: Props) {
           </div>
         </div>
       </section>
+      )}
 
       <ConfirmL3Modal
         open={confirmExportOpen}

@@ -3934,11 +3934,11 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       throw new Error("window.__TAURI_INTERNALS__.invoke is unavailable");
     }
 
-    // 1. Wait up to 8s for React root & navigation tabs to mount
+    // 1. Wait up to 8s for React root & shell activity buttons to mount
     const mounted = await waitUntil(() => {
       const root = document.getElementById("root");
-      const navBtns = document.querySelectorAll("aside nav button");
-      return root && root.innerText.trim().length > 40 && navBtns.length >= 7;
+      const activityBtns = document.querySelectorAll('[data-testid^="activity-btn-"]');
+      return root && root.innerText.trim().length > 40 && activityBtns.length >= 5;
     }, 8000, 120);
     if (!mounted) {
       throw new Error("React root or navigation tabs did not mount within 8s");
@@ -3981,12 +3981,23 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       }
     }
     await waitUntil(() => {
-      const asideText = document.querySelector("aside")?.innerText || "";
-      return asideText.includes("e2e.native.ping") || asideText.includes("native-window-ok");
+      const statusEl = document.querySelector('[data-testid="status-last-bus-event"]');
+      const statusText =
+        statusEl?.getAttribute("title") ||
+        statusEl?.textContent ||
+        document.body.innerText ||
+        "";
+      return statusText.includes("e2e.native.ping") || statusText.includes("native-window-ok");
     }, 3000, 100);
-    const asideSnapshot = document.querySelector("aside")?.innerText || "";
+    const busStatusEl = document.querySelector('[data-testid="status-last-bus-event"]');
+    const busStatusSnapshot =
+      busStatusEl?.getAttribute("title") ||
+      busStatusEl?.textContent ||
+      document.body.innerText ||
+      "";
     report.bus_event_received =
-      asideSnapshot.includes("e2e.native.ping") || asideSnapshot.includes("native-window-ok");
+      busStatusSnapshot.includes("e2e.native.ping") ||
+      busStatusSnapshot.includes("native-window-ok");
     report.deeplink_received = deeplinkModalOpened;
 
     // 4. Test real DOM language toggle (ensure ZH -> EN -> ZH)
@@ -3998,26 +4009,27 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       langBtn.click();
       await sleep(150);
     }
-    const zhBefore = (document.querySelector("aside")?.innerText || "").includes("概览与规范");
+    const zhBefore = (document.body.innerText || "").includes("项目大厅");
     langBtn.click();
     const switchedToEn = await waitUntil(
-      () => (document.querySelector("aside")?.innerText || "").includes("Overview & Spec"),
+      () => (document.body.innerText || "").includes("Project Lobby"),
       2000,
       80
     );
     langBtn.click();
     const switchedBackToZh = await waitUntil(
-      () => (document.querySelector("aside")?.innerText || "").includes("概览与规范"),
+      () => (document.body.innerText || "").includes("项目大厅"),
       2000,
       80
     );
     report.i18n_toggled = Boolean(zhBefore && switchedToEn && switchedBackToZh);
 
-    // 5. Switch to Overview tab and run real DOM 3-step Project Creation Wizard
+    // 5. Open Project Creation Wizard from Home rail and run real DOM 3-step Wizard
     const clickNavTab = (label) => {
-      const btn = Array.from(document.querySelectorAll("aside nav button")).find(
-        (b) => (b.textContent || "").trim() === label
-      );
+      const btn = Array.from(document.querySelectorAll("aside nav button")).find((b) => {
+        const span = b.querySelector("[data-label]");
+        return (span ? span.textContent : b.textContent || "").trim() === label;
+      });
       if (!btn) {
         throw new Error(`Navigation tab not found: ${label}`);
       }
@@ -4025,7 +4037,20 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       return btn;
     };
 
-    clickNavTab("概览与规范");
+    const homeBtn = document.querySelector('[data-testid="activity-btn-home"]');
+    if (!homeBtn) {
+      throw new Error("Home activity button not found");
+    }
+    homeBtn.click();
+    const newProjBtn = await waitUntil(
+      () => document.querySelector('[data-testid="rail-new-project-btn"]'),
+      3000,
+      80
+    );
+    if (!newProjBtn) {
+      throw new Error("ProjectRail new project button not found");
+    }
+    newProjBtn.click();
     const wizardReady = await waitUntil(
       () => (document.body.innerText || "").includes("向导式初始化项目"),
       4000,
@@ -4104,9 +4129,9 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     createTplBtn.click();
 
-    // Wait up to 5s for project creation to populate header projectDir
-    const headerDirInput = document.querySelector("header input");
+    // Wait up to 5s for project creation to populate topbar projectDir & enter project mode
     const createdDir = await waitUntil(() => {
+      const headerDirInput = document.querySelector('[data-testid="topbar-project-dir"]');
       const val = (headerDirInput && headerDirInput.value ? headerDirInput.value : "").trim();
       if (
         val.length > 0 &&
@@ -4119,15 +4144,16 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     report.wizard_project_created = Boolean(createdDir);
     report.created_project_dir = createdDir || null;
 
-    // 6. Click through ALL 7 navigation tabs in the real DOM
+    // 6. Click through ALL 8 project views + global views in the real DOM
     const expectedTabs = [
       "概览与规范",
+      "项目环境",
       "任务看板",
       "测试与预览",
       "问题与 Agent",
-      "安全与模板",
-      "会员与协同",
-      "交付与镜像",
+      "安全与密钥",
+      "项目协同",
+      "交付导出",
     ];
     for (const tabLabel of expectedTabs) {
       clickNavTab(tabLabel);
@@ -4150,6 +4176,44 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       report.tabs.push({ label: tabLabel, tab_text_length: textLen, ok: tabOk });
     }
     report.tabs_verified = report.tabs.filter((t) => t.ok).length;
+
+    for (const gid of ["templates", "machine", "account", "settings"]) {
+      const gBtn = document.querySelector(`[data-testid="activity-btn-${gid}"]`);
+      if (!gBtn) {
+        throw new Error(`Global activity button not found: ${gid}`);
+      }
+      gBtn.click();
+      await sleep(160);
+      const mainEl = document.querySelector("main > div");
+      const gLen = mainEl ? mainEl.innerText.trim().length : 0;
+      if (gLen <= 20) {
+        throw new Error(`Global view rendered empty content: ${gid}`);
+      }
+    }
+
+    // Re-enter the created project via Home rail before project workflows
+    const homeReenterBtn = document.querySelector('[data-testid="activity-btn-home"]');
+    if (!homeReenterBtn) {
+      throw new Error("Home activity button not found when returning to project");
+    }
+    homeReenterBtn.click();
+    const firstProjBtn = await waitUntil(
+      () => document.querySelector('[data-testid="rail-project-item"]'),
+      4000,
+      100
+    );
+    if (!firstProjBtn) {
+      throw new Error("Created project item not found in ProjectRail");
+    }
+    firstProjBtn.click();
+    const projectMenuReady = await waitUntil(
+      () => document.querySelector('[data-testid="project-nav-preview"]'),
+      4000,
+      100
+    );
+    if (!projectMenuReady) {
+      throw new Error("Project menu rail did not render after selecting project");
+    }
 
     // 7. Deep Interactive Flow #1: TestingTab Preview Proxy Error -> One-Click Issue
     if (!helperUrl) {
@@ -4246,7 +4310,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
 
     // 8. Deep Interactive Flow #2: WorkspaceSafetyTab Checkpoint + ConfirmL3Modal Cancel & Confirm
-    clickNavTab("安全与模板");
+    clickNavTab("安全与密钥");
     const cpSection = await waitUntil(
       () => findSectionByHeading("影子时光机快照与还原"),
       4000,
@@ -4329,7 +4393,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     report.checkpoint_restored = Boolean(restoredOk);
 
     // 9. Deep Interactive Flow #3: DeliveryTab Preflight + Prepare + L3 Export .tar.gz + registry_refresh
-    clickNavTab("交付与镜像");
+    clickNavTab("交付导出");
     const deliverySection = await waitUntil(
       () => findSectionByHeading("标准交付打包与 5 项安全门禁"),
       4000,
@@ -4404,15 +4468,28 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       report.exported_tarball_path = (m1 && m1[1]) || (m2 && m2[1]) || null;
     }
 
-    // Track-B Signed Registry Hot-Update via DeliveryTab UI
+    // Track-B Signed Registry Hot-Update via MachineView UI
     if (!registryPubkey) {
       throw new Error("WPMMCC_E2E_REGISTRY_PUBKEY missing from window.__WPMMCC_E2E_CONFIG__");
+    }
+    const machineBtn = document.querySelector('[data-testid="activity-btn-machine"]');
+    if (!machineBtn) {
+      throw new Error("Machine activity button not found");
+    }
+    machineBtn.click();
+    const regSectionReady = await waitUntil(
+      () => document.querySelector('[data-testid="registry-refresh-btn"]'),
+      4000,
+      100
+    );
+    if (!regSectionReady) {
+      throw new Error("MachineView Track-B registry refresh section did not render");
     }
     const regUrlInput = document.querySelector('[data-testid="registry-url-input"]');
     const regPubkeyInput = document.querySelector('[data-testid="registry-pubkey-input"]');
     const regBtn = document.querySelector('[data-testid="registry-refresh-btn"]');
     if (!regUrlInput || !regPubkeyInput || !regBtn) {
-      throw new Error("DeliveryTab Track-B registry refresh inputs/button not found");
+      throw new Error("MachineView Track-B registry refresh inputs/button not found");
     }
     setReactInputValue(regUrlInput, `${helperUrl}/signed-mirrors.json`);
     setReactInputValue(regPubkeyInput, registryPubkey);
@@ -4425,10 +4502,19 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }, 6000, 120);
     report.registry_refreshed = Boolean(regVerified);
 
-    // 10. Deep Interactive Flow #4: App.tsx Project Bar project_reindex + safe project_delete (purge_files=false)
-    const reindexBtn = document.querySelector('[data-testid="project-reindex-btn"]');
+    // 10. Deep Interactive Flow #4: ProjectRail project_reindex + safe project_delete (purge_files=false)
+    const homeCleanupBtn = document.querySelector('[data-testid="activity-btn-home"]');
+    if (!homeCleanupBtn) {
+      throw new Error("Home activity button not found before reindex/delete");
+    }
+    homeCleanupBtn.click();
+    const reindexBtn = await waitUntil(
+      () => document.querySelector('[data-testid="project-reindex-btn"]'),
+      4000,
+      100
+    );
     if (!reindexBtn) {
-      throw new Error("App header project-reindex-btn not found");
+      throw new Error("ProjectRail project-reindex-btn not found");
     }
     reindexBtn.click();
     const reindexOk = await waitUntil(() => {
@@ -4442,7 +4528,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       return btn && !btn.disabled ? btn : null;
     }, 4000, 100);
     if (!deleteBtn) {
-      throw new Error("App header project-delete-btn not enabled for active project");
+      throw new Error("ProjectRail project-delete-btn not enabled for active project");
     }
     deleteBtn.click();
 
@@ -4464,7 +4550,8 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
 
     const deletedSafeOk = await waitUntil(() => {
       const modalGone = !document.querySelector('[data-testid="project-delete-modal"]');
-      const dirCleared = ((document.querySelector("header input")?.value) || "").trim() === "";
+      const topbarInp = document.querySelector('[data-testid="topbar-project-dir"]');
+      const dirCleared = !topbarInp || (topbarInp.value || "").trim() === "";
       const asideTxt = document.querySelector("aside")?.innerText || "";
       const removedFromList = asideTxt.includes("暂无索引项目");
       const diagTxt = document.querySelector('[data-testid="diag-message"]')?.innerText || "";
@@ -5629,19 +5716,20 @@ mod tests {
     }
 
     #[test]
-    fn native_ui_e2e_script_covers_ipc_and_all_7_tabs() {
+    fn native_ui_e2e_script_covers_ipc_and_all_8_views() {
         for needle in [
             "get_profile_info",
             "run_hardware_doctor",
             "check_desktop_update",
             "finish_ui_e2e",
             "概览与规范",
+            "项目环境",
             "任务看板",
             "测试与预览",
             "问题与 Agent",
-            "安全与模板",
-            "会员与协同",
-            "交付与镜像",
+            "安全与密钥",
+            "项目协同",
+            "交付导出",
             "board_audit_rendered",
             "issue_created_from_preview",
             "l3_cancel_worked",

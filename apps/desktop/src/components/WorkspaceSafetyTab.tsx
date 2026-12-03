@@ -35,6 +35,15 @@ import {
 import { signatureTrustBadge } from "../utils/templateHelpers";
 import ConfirmL3Modal from "./ConfirmL3Modal";
 
+export type SafetySection =
+  | "official"
+  | "cloudMarket"
+  | "checkpoints"
+  | "secrets"
+  | "l3"
+  | "templates"
+  | "updater";
+
 interface Props {
   projectDir: string;
   refreshToken: number;
@@ -42,6 +51,7 @@ interface Props {
   onSelectProjectDir: (dir: string) => void;
   onProjectsChanged: () => void;
   controller?: WorkspaceSafetyController;
+  sections?: readonly SafetySection[];
 }
 
 const defaultWorkspaceSafetyBridge: WorkspaceSafetyBridge = {
@@ -60,8 +70,17 @@ export default function WorkspaceSafetyTab({
   onSelectProjectDir,
   onProjectsChanged,
   controller: externalController,
+  sections,
 }: Props) {
   const { t } = useI18n();
+  const show = (sec: SafetySection) => !sections || sections.includes(sec);
+  const showOfficial = show("official");
+  const showCloudMarket = show("cloudMarket");
+  const showCheckpoints = show("checkpoints");
+  const showSecrets = show("secrets");
+  const showL3 = show("l3");
+  const showTemplates = show("templates");
+  const showUpdater = show("updater");
   const [controller] = useState(
     () =>
       externalController ??
@@ -93,15 +112,16 @@ export default function WorkspaceSafetyTab({
   }, [controller, onSelectProjectDir, onProjectsChanged, t]);
 
   useEffect(() => {
+    if (!showOfficial) return;
     void controller.loadOfficialTemplates();
-  }, [controller]);
+  }, [controller, showOfficial]);
 
   useEffect(() => {
     controller.syncProps(projectDir, refreshToken, profileInfo);
   }, [controller, projectDir, refreshToken, profileInfo]);
 
   useEffect(() => {
-    if (state.pendingCliL3Reqs.length === 0 && state.issuedL3Ticket === null) {
+    if (!showL3 || (state.pendingCliL3Reqs.length === 0 && state.issuedL3Ticket === null)) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -110,11 +130,12 @@ export default function WorkspaceSafetyTab({
     return () => {
       window.clearInterval(timer);
     };
-  }, [state.pendingCliL3Reqs.length, state.issuedL3Ticket]);
+  }, [showL3, state.pendingCliL3Reqs.length, state.issuedL3Ticket]);
 
   return (
     <div className="space-y-6">
       {/* Row 0: Official Built-in Free Starter Templates */}
+      {showOfficial && (
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -167,8 +188,10 @@ export default function WorkspaceSafetyTab({
           ))}
         </div>
       </section>
+      )}
 
       {/* Row 0.5: Cloud Template Marketplace One-Click Install */}
+      {showCloudMarket && (
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -258,9 +281,18 @@ export default function WorkspaceSafetyTab({
           </div>
         )}
       </section>
+      )}
 
       {/* Row 1: Shadow Time Machine & OS Keyring Secrets */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      {(showCheckpoints || showSecrets) && (
+      <div
+        className={
+          showCheckpoints && showSecrets
+            ? "grid grid-cols-1 gap-6 lg:grid-cols-2"
+            : "space-y-6"
+        }
+      >
+        {showCheckpoints && (
         <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -328,7 +360,9 @@ export default function WorkspaceSafetyTab({
             )}
           </div>
         </section>
+        )}
 
+        {showSecrets && (
         <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -433,9 +467,12 @@ export default function WorkspaceSafetyTab({
             )}
           </div>
         </section>
+        )}
       </div>
+      )}
 
       {/* Row 1.5: CLI L3 Pending Approval Queue (--ui-ticket) */}
+      {showL3 && (
       <section
         data-testid="l3-cli-queue-section"
         className="space-y-3 rounded-2xl border border-amber-200 bg-white p-5 shadow-sm"
@@ -587,8 +624,10 @@ export default function WorkspaceSafetyTab({
           )}
         </div>
       </section>
+      )}
 
       {/* Row 2: .tplpkg Living Templates */}
+      {showTemplates && (
       <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex items-center gap-2">
           <Archive className="h-5 w-5 text-emerald-600" />
@@ -1064,8 +1103,10 @@ export default function WorkspaceSafetyTab({
           );
         })()}
       </section>
+      )}
 
       {/* Track-A Desktop Auto-Updater */}
+      {showUpdater && (
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -1128,6 +1169,7 @@ export default function WorkspaceSafetyTab({
           </div>
         )}
       </section>
+      )}
 
       <ConfirmL3Modal
         open={state.pendingL3 !== null}

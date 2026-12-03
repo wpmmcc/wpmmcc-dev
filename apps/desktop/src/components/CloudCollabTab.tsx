@@ -47,11 +47,19 @@ import { useI18n, type TranslateFn } from "../i18n";
 import { joinOsPath } from "../utils/paths";
 import ConfirmL3Modal from "./ConfirmL3Modal";
 
+export type CollabSection =
+  | "account"
+  | "identity"
+  | "localBundle"
+  | "assist"
+  | "netSync";
+
 interface Props {
   projectDir: string;
   refreshToken: number;
   profileInfo: ProfileRuntimeInfo | null;
   onProjectsChanged: () => void;
+  sections?: readonly CollabSection[];
 }
 
 interface PendingL3Action {
@@ -133,8 +141,15 @@ export default function CloudCollabTab({
   refreshToken,
   profileInfo,
   onProjectsChanged,
+  sections,
 }: Props) {
   const { t } = useI18n();
+  const show = (sec: CollabSection) => !sections || sections.includes(sec);
+  const showAccount = show("account");
+  const showIdentity = show("identity");
+  const showLocalBundle = show("localBundle");
+  const showAssist = show("assist");
+  const showNetSync = show("netSync");
   const [session, setSession] = useState<CloudSessionInfoDto | null>(null);
   const [identity, setIdentity] = useState<P2pIdentityDto | null>(null);
 
@@ -291,6 +306,7 @@ export default function CloudCollabTab({
   };
 
   useEffect(() => {
+    if (!showNetSync) return;
     const targetSharedId = selectedSharedId.trim();
     if (!targetSharedId) {
       setInboxItems([]);
@@ -338,7 +354,7 @@ export default function CloudCollabTab({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [selectedSharedId, sharedProjects]);
+  }, [selectedSharedId, sharedProjects, showNetSync]);
 
   const effectiveApiUrl = allowCustomApiUrl
     ? apiUrl.trim() || OFFICIAL_CLOUD_API_BASE_URL
@@ -885,7 +901,9 @@ export default function CloudCollabTab({
   return (
     <div className="space-y-6">
       {/* Cloud Account & Quotas */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      {(showAccount || showIdentity) && (
+      <div className={showAccount && showIdentity ? "grid grid-cols-1 gap-6 lg:grid-cols-2" : ""}>
+        {showAccount && (
         <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
@@ -1051,8 +1069,10 @@ export default function CloudCollabTab({
           )}
           {cloudFeedback && <p className="text-xs text-emerald-800">{cloudFeedback}</p>}
         </section>
+        )}
 
         {/* P2P Identity & Policy */}
+        {showIdentity && (
         <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs">
           <div className="flex items-center gap-2">
             <Network className="h-5 w-5 text-slate-800" />
@@ -1074,10 +1094,14 @@ export default function CloudCollabTab({
             <p className="text-slate-500">{t("p2pIdentityLoading")}</p>
           )}
         </section>
+        )}
       </div>
+      )}
 
       {/* Sync Pack/Apply & Live Assist L3 */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      {(showLocalBundle || showAssist) && (
+      <div className={showLocalBundle && showAssist ? "grid grid-cols-1 gap-6 lg:grid-cols-2" : ""}>
+        {showLocalBundle && (
         <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs">
           <div className="flex items-center gap-2">
             <Package className="h-5 w-5 text-emerald-600" />
@@ -1173,7 +1197,9 @@ export default function CloudCollabTab({
           )}
           {p2pFeedback && <p className="text-slate-700">{p2pFeedback}</p>}
         </section>
+        )}
 
+        {showAssist && (
         <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs">
           <div className="flex items-center gap-2">
             <ShieldCheck className="h-5 w-5 text-amber-600" />
@@ -1245,9 +1271,12 @@ export default function CloudCollabTab({
             </div>
           )}
         </section>
+        )}
       </div>
+      )}
 
       {/* Real Cross-Network P2P / Relay Sync */}
+      {showNetSync && (
       <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -1808,6 +1837,7 @@ export default function CloudCollabTab({
           </div>
         </details>
       </section>
+      )}
 
       <ConfirmL3Modal
         open={pendingL3 !== null}

@@ -236,7 +236,7 @@ optional = true
   ]
 }
 "#,
-        env_example: "# WordPress CMS 生产环境变量模板（真实数据库口令请通过桌面端「安全与模板」托管至 OS Keyring）\nAPP_ENV=production\nAPP_PORT=8080\nWORDPRESS_DB_HOST=mariadb:3306\nWORDPRESS_DB_NAME=wpmmcc_wp\nWORDPRESS_DB_USER=wp_app\n# 数据库应用密码（留空占位，切勿硬编码明文；本地开发启动容器时将自动生成并托管，生产部署请通过安全保险箱或环境变量注入）\nWP_DB_PASS=\"\"\n# MariaDB 管理员根密码（留空占位，切勿硬编码明文）\nWP_DB_ROOT_PASS=\"\"\n",
+        env_example: "# WordPress CMS 生产环境变量模板（真实数据库口令请通过桌面端「安全与密钥」托管至 OS Keyring）\nAPP_ENV=production\nAPP_PORT=8080\nWORDPRESS_DB_HOST=mariadb:3306\nWORDPRESS_DB_NAME=wpmmcc_wp\nWORDPRESS_DB_USER=wp_app\n# 数据库应用密码（留空占位，切勿硬编码明文；本地开发启动容器时将自动生成并托管，生产部署请通过安全保险箱或环境变量注入）\nWP_DB_PASS=\"\"\n# MariaDB 管理员根密码（留空占位，切勿硬编码明文）\nWP_DB_ROOT_PASS=\"\"\n",
         files: &[
             (
                 "deploy/docker-compose.yml",
@@ -1611,7 +1611,7 @@ optional = true
   ]
 }
 "#,
-        env_example: "# 请勿在此填写真实密钥，请前往桌面端「安全与模板」页面录入 OPENAI_API_KEY\nOLLAMA_BASE_URL=http://ollama:11434\nDEFAULT_MODEL=llama3.2:3b\n",
+        env_example: "# 请勿在此填写真实密钥，请前往桌面端「安全与密钥」页面录入 OPENAI_API_KEY\nOLLAMA_BASE_URL=http://ollama:11434\nDEFAULT_MODEL=llama3.2:3b\n",
         files: &[
             (
                 "src/rag_demo.py",
@@ -1695,7 +1695,7 @@ optional = true
   ]
 }
 "#,
-        env_example: "# 请在桌面端「安全与模板」录入云端模型凭据（如 OPENAI_API_KEY / ANTHROPIC_API_KEY）\nAPP_ENV=production\nLLM_PROVIDER=ollama\nLLM_MODEL=qwen2.5:3b\n",
+        env_example: "# 请在桌面端「安全与密钥」录入云端模型凭据（如 OPENAI_API_KEY / ANTHROPIC_API_KEY）\nAPP_ENV=production\nLLM_PROVIDER=ollama\nLLM_MODEL=qwen2.5:3b\n",
         files: &[(
             "src/mcp_tool_server.py",
             r#"import argparse

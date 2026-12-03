@@ -34,10 +34,13 @@ import {
 
 const PREVIEW_LEASE_HEARTBEAT_MS = 20_000;
 
+export type TestingSection = "env" | "proxy" | "runner" | "serial";
+
 interface Props {
   projectDir: string;
   refreshToken?: number;
   controller?: TestingController;
+  sections?: readonly TestingSection[];
 }
 
 const defaultTestingBridge: TestingBridge = {
@@ -49,8 +52,18 @@ const defaultTestingBridge: TestingBridge = {
   getServicePreviewTelemetry,
 };
 
-export default function TestingTab({ projectDir, refreshToken, controller: externalController }: Props) {
+export default function TestingTab({
+  projectDir,
+  refreshToken,
+  controller: externalController,
+  sections,
+}: Props) {
   const { t } = useI18n();
+  const show = (sec: TestingSection) => !sections || sections.includes(sec);
+  const showEnv = show("env");
+  const showProxy = show("proxy");
+  const showRunner = show("runner");
+  const showSerial = show("serial");
   const [controller] = useState(
     () =>
       externalController ??
@@ -89,7 +102,7 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
 
   // B6: Renew scoped preview-proxy lease every 20s while iframe preview is active.
   useEffect(() => {
-    if (!currentProxy.running || !currentProxy.proxy_url) {
+    if (!showProxy || !currentProxy.running || !currentProxy.proxy_url) {
       return;
     }
     const serviceId = state.activeServiceTab;
@@ -100,11 +113,12 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
     return () => {
       globalThis.clearInterval(timer);
     };
-  }, [currentProxy.running, currentProxy.proxy_url, state.activeServiceTab, state.projectDir]);
+  }, [showProxy, currentProxy.running, currentProxy.proxy_url, state.activeServiceTab, state.projectDir]);
 
   return (
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
       {/* Multi-Engine Environment Container Control & Logs */}
+      {showEnv && (
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -339,8 +353,10 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
           </div>
         )}
       </section>
+      )}
 
       {/* Multi-Service Axum Local Reverse Proxy Web Preview */}
+      {showProxy && (
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -470,8 +486,10 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
           </p>
         )}
       </section>
+      )}
 
       {/* Declarative run.json Runner */}
+      {showRunner && (
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div>
           <h2 className="text-base font-semibold">{t("testRunnerTitle")}</h2>
@@ -582,8 +600,10 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
           </div>
         )}
       </section>
+      )}
 
       {/* Hardware Serial Port Scanner & Monitor (Phase 3) */}
+      {showSerial && (
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -633,6 +653,7 @@ export default function TestingTab({ projectDir, refreshToken, controller: exter
           </pre>
         )}
       </section>
+      )}
     </div>
   );
 }

@@ -4,11 +4,106 @@
 
 :root {
   color-scheme: light;
+  --app-bg: #f4f6fa;
+  --panel: #ffffff;
+  --panel-2: #f8fafc;
+  --line: #e2e8f0;
+  --ink: #0f172a;
+  --muted: #64748b;
+  --accent: #2563eb;
+  --accent-soft: #eff6ff;
+}
+
+html,
+body,
+#root {
+  height: 100%;
 }
 
 body {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
-  background-color: #f8fafc;
-  color: #0f172a;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  background-color: var(--app-bg);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background-color: var(--accent-soft);
+  color: #1d4ed8;
+}
+
+@layer components {
+  .app-shell {
+    @apply h-screen w-screen overflow-hidden flex flex-col bg-[var(--app-bg)] text-[var(--ink)];
+  }
+
+  .activity-btn {
+    @apply relative w-10 h-10 rounded-lg flex items-center justify-center text-ink-400 transition-colors hover:text-white hover:bg-white/10;
+  }
+
+  .side-item {
+    @apply w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-[13px] font-medium transition-colors;
+  }
+
+  .chip {
+    @apply inline-flex items-center gap-1 rounded-full border border-ink-200 bg-ink-50 px-2 py-0.5 text-[11px] font-medium text-ink-700;
+  }
+
+  .pane-title {
+    @apply font-display text-sm font-semibold text-ink-900 tracking-tight;
+  }
+
+  .pane-lead {
+    @apply text-xs text-ink-500 leading-relaxed;
+  }
+
+  .cmd-btn {
+    @apply inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs font-medium text-ink-700 shadow-sm transition hover:bg-ink-50 hover:border-ink-300 disabled:opacity-50;
+  }
+}
+
+@keyframes fade-up {
+  0% {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes soft-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes rail-slide {
+  0% {
+    opacity: 0;
+    transform: translateX(-4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.animate-fade-up {
+  animation: fade-up 160ms ease-out;
+}
+
+.animate-soft-in {
+  animation: soft-in 150ms ease-out;
+}
+
+.animate-rail-slide {
+  animation: rail-slide 150ms ease-out;
 }

@@ -790,7 +790,7 @@ impl CommandBus {
                                 req.command_id()
                             ),
                             hint: format!(
-                                "请打开 wpmmcc-dev 桌面端「安全与模板 -> 终端 L3 审批队列」批准请求 {request_id} 后传入 --ui-ticket <ticket> 执行"
+                                "请打开 wpmmcc-dev 桌面端「项目 › 安全与密钥 -> 终端 L3 审批队列」批准请求 {request_id} 后传入 --ui-ticket <ticket> 执行"
                             ),
                             retryable: false,
                         });

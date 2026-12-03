@@ -202,7 +202,7 @@ pub fn render_constitution_md(project_name: &str, profile: wpmmcc_protocol::Proj
          - 每次提测 (`submit_for_testing`) 必须附带 3~5 条非技术用户看得懂的白话验收步骤。\n\n\
          ## 安全红线\n\
          - 严禁在源码、日志、模板包或发布交付物中硬编码任何真实 API Key、数据库密码、私钥或 `.env` 文件。\n\
-         - 所有敏感凭据统一通过桌面端「安全与模板」托管至 OS Keyring / 安全保险箱，仅通过环境变量在运行时注入。\n\
+         - 所有敏感凭据统一通过桌面端「安全与密钥」托管至 OS Keyring / 安全保险箱，仅通过环境变量在运行时注入。\n\
          - 严禁越出项目根目录读写外部文件或执行破坏性 Shell 指令。\n",
         profile.as_str()
     )

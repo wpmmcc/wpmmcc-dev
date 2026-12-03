@@ -1,26 +1,5 @@
 import { useEffect, useState } from "react";
-import {
-  Activity,
-  AlertTriangle,
-  Cloud,
-  FileDown,
-  FolderGit2,
-  FolderOpen,
-  Kanban,
-  Languages,
-  Layers,
-  PackageCheck,
-  RefreshCw,
-  Search,
-  Server,
-  ShieldAlert,
-  ShieldCheck,
-  Square,
-  Terminal,
-  Trash2,
-  Wrench,
-  X,
-} from "lucide-react";
+import { AlertTriangle, ShieldAlert, X } from "lucide-react";
 import type { HardwareReport_Serialize } from "./bindings";
 import { useI18n } from "./i18n";
 import {
@@ -32,6 +11,7 @@ import {
   getOwnerStatus,
   getProfileInfo,
   isOfficialCloudApiUrl,
+  listPendingL3CliRequests,
   pickDirectory,
   restartOwner,
   runHardwareDoctor,
@@ -51,13 +31,24 @@ import {
   type SearchHitDto,
 } from "./services/bridge";
 import OverviewTab from "./components/OverviewTab";
-import BoardTab from "./components/BoardTab";
-import TestingTab from "./components/TestingTab";
-import IssuesAgentsTab from "./components/IssuesAgentsTab";
-import DeliveryTab from "./components/DeliveryTab";
-import WorkspaceSafetyTab from "./components/WorkspaceSafetyTab";
-import CloudCollabTab from "./components/CloudCollabTab";
 import ConfirmL3Modal from "./components/ConfirmL3Modal";
+import {
+  type GlobalViewId,
+  type PaletteItem,
+  type ProjectViewId,
+  type ShellLocation,
+} from "./shell/navigation";
+import AppChrome from "./shell/AppChrome";
+import GlobalSidePanel from "./shell/GlobalSidePanel";
+import ProjectMenuRail from "./shell/ProjectMenuRail";
+import TopBar from "./shell/TopBar";
+import CommandPalette from "./shell/CommandPalette";
+import HomeView from "./views/HomeView";
+import TemplatesView from "./views/TemplatesView";
+import MachineView from "./views/MachineView";
+import AccountView from "./views/AccountView";
+import SettingsView from "./views/SettingsView";
+import ProjectViews from "./views/ProjectViews";
 import { joinOsPath } from "./utils/paths";
 
 const PURE_READ_COMMAND_IDS = new Set([
@@ -160,7 +151,7 @@ export function handleBusEvent(
   actions.bumpRefreshToken();
 }
 
-export type ViewId = "charter" | "board" | "preview" | "issues" | "safety" | "collab" | "delivery";
+export type ViewId = ProjectViewId;
 
 function normalizeProjectPath(raw: string): string {
   const cleaned = raw.trim().replace(/\\/g, "/").replace(/\/+$/, "");
@@ -212,7 +203,12 @@ export function DiagnosticsExportSummary({
 
 export default function App() {
   const { toggleLocale, t } = useI18n();
-  const [activeView, setActiveView] = useState<ViewId>("charter");
+  const [location, setLocation] = useState<ShellLocation>({ kind: "global", view: "home" });
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [l3PendingCount, setL3PendingCount] = useState(0);
+  const [cloudLoggedIn, setCloudLoggedIn] = useState(false);
+  const [openIssuesCount, setOpenIssuesCount] = useState(0);
   const [projectDir, setProjectDir] = useState<string>("");
   const [profileInfo, setProfileInfo] = useState<ProfileRuntimeInfo | null>(null);
   const [hwReport, setHwReport] = useState<HardwareReport_Serialize | null>(null);
@@ -220,14 +216,15 @@ export default function App() {
   const [refreshToken, setRefreshToken] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<SearchHitDto[] | null>(null);
+  const [searchAttempted, setSearchAttempted] = useState(false);
   const [lastBusEvent, setLastBusEvent] = useState<string | null>(null);
   const [ownerError, setOwnerError] = useState<string | null>(null);
   const [ownerStatus, setOwnerStatus] = useState<OwnerStatusDto | null>(null);
   const [restartingOwner, setRestartingOwner] = useState(false);
   const [exportingFallbackDiag, setExportingFallbackDiag] = useState(false);
   const [runningServices, setRunningServices] = useState<RunningServiceSummaryDto[]>([]);
-  const [servicesPopoverOpen, setServicesPopoverOpen] = useState(false);
   const [stoppingAllServices, setStoppingAllServices] = useState(false);
+  const [servicesNotice, setServicesNotice] = useState<string | null>(null);
   const [pendingAuthConfirm, setPendingAuthConfirm] = useState<PendingCloudAuthConfirm | null>(null);
   const [authNonOfficialConfirmed, setAuthNonOfficialConfirmed] = useState(false);
   const [authConfirmBusy, setAuthConfirmBusy] = useState(false);
@@ -238,26 +235,79 @@ export default function App() {
   const [diagReport, setDiagReport] = useState<DiagnosticBundleReportDto | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
   const [reindexing, setReindexing] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<IndexedProjectDto | null>(null);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [purgeFiles, setPurgeFiles] = useState(false);
   const [deletingProject, setDeletingProject] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  void reindexing;
+  void loading;
+
   const normalizedProjectDir = normalizeProjectPath(projectDir);
   const activeProject = normalizedProjectDir
     ? projects.find((p) => normalizeProjectPath(p.root_path) === normalizedProjectDir) ?? null
     : null;
+  const projectToDelete = deleteTarget ?? activeProject;
 
-  const views: Array<{ id: ViewId; label: string; icon: typeof Layers }> = [
-    { id: "charter", label: t("navCharter"), icon: Layers },
-    { id: "board", label: t("navBoard"), icon: Kanban },
-    { id: "preview", label: t("navPreview"), icon: Terminal },
-    { id: "issues", label: t("navIssues"), icon: Wrench },
-    { id: "safety", label: t("navSafety"), icon: ShieldCheck },
-    { id: "collab", label: t("navCollab"), icon: Cloud },
-    { id: "delivery", label: t("navDelivery"), icon: PackageCheck },
-  ];
+  const openProjectDir = (dir: string, view: ProjectViewId = "overview") => {
+    setProjectDir(dir);
+    setSearchHits(null);
+    setSearchAttempted(false);
+    setLocation({ kind: "project", view });
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadShellBadges = async () => {
+      try {
+        const [reqs, sesRes] = await Promise.all([
+          listPendingL3CliRequests().catch(() => []),
+          dispatch(null, { command: "cloud_session_status" }).catch(() => null),
+        ]);
+        if (cancelled) return;
+        setL3PendingCount(reqs.length);
+        if (sesRes && sesRes.ok && sesRes.data && typeof sesRes.data === "object") {
+          setCloudLoggedIn(Boolean((sesRes.data as CloudSessionInfoDto).logged_in));
+        }
+        if (projectDir.trim()) {
+          const issRes = await dispatch(projectDir, {
+            command: "issue_list",
+            params: {},
+          }).catch(() => null);
+          if (cancelled) return;
+          if (issRes && issRes.ok && issRes.data && typeof issRes.data === "object" && "issues" in issRes.data) {
+            const list = (issRes.data as { issues: Array<{ status: string }> }).issues;
+            setOpenIssuesCount(
+              Array.isArray(list) ? list.filter((i) => i.status !== "closed").length : 0
+            );
+          } else {
+            setOpenIssuesCount(0);
+          }
+        } else {
+          setOpenIssuesCount(0);
+        }
+      } catch {
+        // ignore transient badge poll errors
+      }
+    };
+    void loadShellBadges();
+    return () => {
+      cancelled = true;
+    };
+  }, [projectDir, refreshToken]);
 
   const refreshProfileInfo = async () => {
     try {
@@ -472,8 +522,8 @@ export default function App() {
       const res = await dispatch(null, { command: "running_services_stop_all" });
       if (res.ok) {
         setDiagReport(null);
+        setServicesNotice(t("runningServicesStoppedMsg"));
         setDiagMessage(t("runningServicesStoppedMsg"));
-        setServicesPopoverOpen(false);
         await loadRunningServices();
         setRefreshToken((n) => n + 1);
       } else {
@@ -552,7 +602,7 @@ export default function App() {
         setDiagReport(null);
         setDiagMessage(t("cloudAuthExchangedOk", { email: resolvedEmail }));
         setRefreshToken((n) => n + 1);
-        setActiveView("collab");
+        setLocation({ kind: "global", view: "account" });
       } else {
         setAuthConfirmError(
           t("cloudAuthExchangedFailed", { message: res.error?.message ?? "" })
@@ -566,20 +616,24 @@ export default function App() {
   const handleBrowseProject = async () => {
     const picked = await pickDirectory();
     if (picked) {
-      setProjectDir(picked);
+      openProjectDir(picked, "overview");
     }
   };
 
-  const handleReindexProjects = async () => {
+  const handleReindexProjects = async (targetDirOverride?: string) => {
+    const targetDir = (targetDirOverride ?? projectDir).trim();
+    const targetProj = targetDir
+      ? projects.find((p) => normalizeProjectPath(p.root_path) === normalizeProjectPath(targetDir)) ?? activeProject
+      : activeProject;
     setReindexing(true);
     try {
-      const res = await dispatch(projectDir.trim() || null, {
+      const res = await dispatch(targetDir || null, {
         command: "project_reindex",
       });
       await loadProjects();
       if (res.ok) {
         setDiagReport(null);
-        const suffix = activeProject ? `: ${activeProject.name}` : "";
+        const suffix = targetProj ? `: ${targetProj.name}` : "";
         setDiagMessage(`${t("reindexProjectsDone")}${suffix}`);
       } else {
         setDiagReport(null);
@@ -590,29 +644,38 @@ export default function App() {
     }
   };
 
-  const handleOpenDeleteModal = () => {
-    if (!activeProject) return;
+  const handleOpenDeleteModal = (proj?: IndexedProjectDto) => {
+    const target = proj ?? activeProject;
+    if (!target) return;
+    setDeleteTarget(target);
     setPurgeFiles(false);
     setDeleteError(null);
     setDeleteModalOpen(true);
   };
 
   const handleConfirmDeleteProject = async () => {
-    if (!activeProject) return;
+    if (!projectToDelete) return;
     setDeletingProject(true);
     setDeleteError(null);
     try {
-      const targetName = activeProject.name;
+      const targetName = projectToDelete.name;
+      const targetPath = projectToDelete.root_path;
       const shouldPurge = purgeFiles;
-      const res = await dispatch(projectDir, {
+      const res = await dispatch(targetPath, {
         command: "project_delete",
         params: {
-          project_id: activeProject.project_id,
+          project_id: projectToDelete.project_id,
           purge_files: shouldPurge,
         },
       });
       if (res.ok) {
-        setProjectDir("");
+        const deletedCurrent =
+          normalizeProjectPath(targetPath) === normalizeProjectPath(projectDir);
+        if (deletedCurrent) {
+          setProjectDir("");
+          setLocation({ kind: "global", view: "home" });
+        }
+        setDeleteTarget(null);
         setDeleteModalOpen(false);
         setPurgeFiles(false);
         await loadProjects();
@@ -661,286 +724,119 @@ export default function App() {
     const q = searchQuery.trim();
     if (!q) {
       setSearchHits(null);
+      setSearchAttempted(false);
       return;
     }
+    setSearchAttempted(true);
     const res = await dispatch(projectDir.trim() || null, {
       command: "project_search",
       params: { query: q },
     });
     if (res.ok && res.data && typeof res.data === "object" && "hits" in res.data) {
       setSearchHits((res.data as { hits: SearchHitDto[] }).hits);
+    } else {
+      setSearchHits([]);
     }
   };
 
+  const handleExecutePaletteItem = (item: PaletteItem) => {
+    switch (item.action.kind) {
+      case "global":
+        setLocation({ kind: "global", view: item.action.view });
+        break;
+      case "project_view":
+        setLocation({ kind: "project", view: item.action.view });
+        break;
+      case "select_project":
+        openProjectDir(item.action.projectDir, "overview");
+        break;
+      case "open_wizard":
+        setWizardOpen(true);
+        break;
+      case "refresh_doctor":
+        void loadDiagnostics();
+        break;
+      case "toggle_locale":
+        toggleLocale();
+        break;
+    }
+  };
+
+  const ownerDegraded = Boolean(
+    ownerError ||
+      (ownerStatus &&
+        (ownerStatus.state === "error" ||
+          ownerStatus.state === "recovering" ||
+          ownerStatus.safe_mode))
+  );
+  const ownerStatusReason = ownerError ?? ownerStatus?.last_error ?? ownerStatus?.state ?? null;
+
   return (
-    <div className="flex h-screen bg-slate-50 text-slate-900">
-      <aside className="flex w-64 flex-col border-r border-slate-200 bg-white p-4">
-        <div className="mb-4 flex items-start justify-between gap-2">
-          <div>
-            <h1 className="text-base font-bold tracking-tight text-slate-900">wpmmcc-dev</h1>
-            <p className="text-[11px] text-slate-500">{t("appSubtitle")}</p>
-          </div>
-          <button
-            onClick={toggleLocale}
-            title="Switch ZH / EN"
-            className="flex items-center gap-1 rounded-md border border-slate-200 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100"
-          >
-            <Languages className="h-3 w-3" />
-            {t("localeSwitchLabel")}
-          </button>
-        </div>
-
-        <div className="mb-3">
-          <span className="inline-block rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700">
-            {t("freeTierBadge")}
-          </span>
-        </div>
-
-        <nav className="space-y-1">
-          {views.map((view) => {
-            const Icon = view.icon;
-            const active = activeView === view.id;
-            return (
-              <button
-                key={view.id}
-                onClick={() => setActiveView(view.id)}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition ${
-                  active
-                    ? "bg-slate-900 text-white"
-                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                }`}
-              >
-                <Icon className="h-4 w-4" />
-                {view.label}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Local SQLite Project Switcher */}
-        <div className="mt-4 flex-1 overflow-hidden border-t border-slate-100 pt-3">
-          <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-slate-500">
-            <span className="flex items-center gap-1">
-              <FolderGit2 className="h-3.5 w-3.5" /> {t("localProjectIndex")} ({projects.length})
-            </span>
-          </div>
-          <div className="max-h-44 space-y-1 overflow-y-auto pr-1 text-xs">
-            {projects.length === 0 ? (
-              <p className="text-[11px] text-slate-400">{t("noIndexedProjects")}</p>
-            ) : (
-              projects.map((p) => (
-                <button
-                  key={p.project_id}
-                  onClick={() => setProjectDir(p.root_path)}
-                  className={`block w-full truncate rounded-lg px-2.5 py-1.5 text-left transition ${
-                    normalizedProjectDir !== "" &&
-                    normalizedProjectDir === normalizeProjectPath(p.root_path)
-                      ? "bg-emerald-50 font-semibold text-emerald-900"
-                      : "text-slate-600 hover:bg-slate-100"
-                  }`}
-                  title={p.root_path}
-                >
-                  {p.name}{" "}
-                  <span className="text-[10px] text-slate-400">({p.profile})</span>
-                </button>
-              ))
-            )}
-          </div>
-        </div>
-
-        <div className="mt-3 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
-          <div className="flex items-center justify-between font-medium text-slate-700">
-            <span className="flex items-center gap-1.5">
-              <Activity className="h-3.5 w-3.5 text-emerald-600" /> {t("profileBoxLabel")}
-            </span>
-            <code className="rounded bg-white px-1.5 py-0.5 text-[11px]">
-              {profileInfo?.profile_name ?? "..."}
-            </code>
-          </div>
-          <div className="truncate text-[11px] text-slate-500" title={profileInfo?.data_dir}>
-            {profileInfo?.data_dir ?? "~/.wpmmcc-dev"}
-          </div>
-          {lastBusEvent && (
-            <div className="truncate text-[10px] text-emerald-700" title={lastBusEvent}>
-              {lastBusEvent}
-            </div>
-          )}
-          <button
-            onClick={() => void handleExportDiagnostics()}
-            disabled={exportingDiag}
-            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
-          >
-            <FileDown className="h-3.5 w-3.5" />
-            {exportingDiag ? t("exportingDiagnostics") : t("exportDiagnostics")}
-          </button>
-          {diagMessage && (
-            <div data-testid="diag-message" className="break-all text-[10px] text-emerald-800">
-              {diagMessage}
-            </div>
-          )}
-          {diagReport && <DiagnosticsExportSummary report={diagReport} />}
-        </div>
-      </aside>
-
-      <main className="flex flex-1 flex-col overflow-hidden">
-        <header className="flex h-14 items-center justify-between gap-2 border-b border-slate-200 bg-white px-5">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <span className="shrink-0 text-xs font-medium text-slate-500">
-              {t("currentProjectDir")}
-            </span>
-            <input
-              value={projectDir}
-              onChange={(e) => setProjectDir(e.target.value)}
-              placeholder={t("projectDirPlaceholder")}
-              className="w-48 min-w-0 flex-1 max-w-xs rounded-lg border border-slate-200 px-2.5 py-1 font-mono text-xs"
+    <>
+      <AppChrome
+        activeGlobal={location.kind === "global" ? location.view : null}
+        l3PendingCount={l3PendingCount}
+        cloudLoggedIn={cloudLoggedIn}
+        runningServicesCount={runningServices.length}
+        ownerDegraded={ownerDegraded}
+        ownerStatusReason={ownerStatusReason}
+        profileLabel={profileInfo?.profile_name ?? ""}
+        lastBusEvent={lastBusEvent}
+        onSelectGlobal={(view: GlobalViewId) => setLocation({ kind: "global", view })}
+        onToggleRunningServices={() => setLocation({ kind: "global", view: "machine" })}
+        onToggleLocale={toggleLocale}
+        sidePanel={
+          location.kind === "global" ? (
+            <GlobalSidePanel
+              activeGlobal={location.view}
+              projects={projects}
+              activeProjectDir={projectDir}
+              onSelectProject={(dir) => openProjectDir(dir, "overview")}
+              onOpenWizard={() => setWizardOpen(true)}
+              onAddExisting={() => void handleBrowseProject()}
+              onRefresh={() => void loadDiagnostics()}
+              onReindexProject={(dir) => void handleReindexProjects(dir)}
+              onDeleteProject={(proj) => handleOpenDeleteModal(proj)}
             />
-            <button
-              onClick={() => void handleBrowseProject()}
-              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              <FolderOpen className="h-3.5 w-3.5" /> {t("browse")}
-            </button>
-            <button
-              data-testid="project-reindex-btn"
-              onClick={() => void handleReindexProjects()}
-              disabled={reindexing}
-              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${reindexing ? "animate-spin" : ""}`} />
-              {t("reindexProjectsBtn")}
-            </button>
-            <button
-              data-testid="project-delete-btn"
-              onClick={handleOpenDeleteModal}
-              disabled={!activeProject}
-              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-rose-200 bg-white px-2 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              {t("deleteProjectBtn")}
-            </button>
-          </div>
-
-          {/* Inline FTS5 Search */}
-          <div className="flex shrink-0 items-center gap-1.5">
-            <input
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") void handleSearch();
-              }}
-              placeholder={t("ftsPlaceholder")}
-              className="w-40 rounded-lg border border-slate-200 px-2.5 py-1 text-xs"
+          ) : (
+            <ProjectMenuRail
+              activeProject={activeProject}
+              projectDir={projectDir}
+              projects={projects}
+              activeView={location.view}
+              openIssuesCount={openIssuesCount}
+              l3PendingCount={l3PendingCount}
+              onBackToHome={() => setLocation({ kind: "global", view: "home" })}
+              onSelectProject={(dir) => openProjectDir(dir, "overview")}
+              onSelectView={(view) => setLocation({ kind: "project", view })}
+              onReindexProject={(dir) => void handleReindexProjects(dir)}
+              onDeleteProject={(proj) => handleOpenDeleteModal(proj)}
             />
-            <button
-              onClick={() => void handleSearch()}
-              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
-              <Search className="h-3.5 w-3.5" /> {t("search")}
-            </button>
-          </div>
-
-          {/* B6: Active Local Services Header Badge & Popover */}
-          <div className="relative shrink-0">
-            <button
-              type="button"
-              data-testid="running-services-badge"
-              onClick={() => {
-                setServicesPopoverOpen((prev) => !prev);
-                void loadRunningServices();
-              }}
-              className={`flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
-                runningServices.length > 0
-                  ? "border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
-                  : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
-              }`}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  runningServices.length > 0 ? "bg-emerald-500" : "bg-slate-300"
-                }`}
-              />
-              <Server className="h-3.5 w-3.5" />
-              {t("runningServicesBadge", { count: runningServices.length })}
-            </button>
-
-            {servicesPopoverOpen && (
-              <div
-                data-testid="running-services-popover"
-                className="absolute right-0 z-40 mt-2 w-80 rounded-xl border border-slate-200 bg-white p-3 text-xs shadow-xl"
-              >
-                <div className="mb-2 flex items-center justify-between border-b border-slate-100 pb-2">
-                  <span className="font-semibold text-slate-800">
-                    {t("runningServicesPopoverTitle", { count: runningServices.length })}
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    {runningServices.length > 0 && (
-                      <button
-                        type="button"
-                        data-testid="running-services-stop-all-btn"
-                        disabled={stoppingAllServices}
-                        onClick={() => void handleStopAllRunningServices()}
-                        className="flex items-center gap-1 rounded-md bg-rose-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-700 disabled:opacity-50"
-                      >
-                        <Square className="h-3 w-3" />
-                        {stoppingAllServices
-                          ? t("runningServicesStopping")
-                          : t("runningServicesStopAllBtn")}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setServicesPopoverOpen(false)}
-                      className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-                      aria-label={t("close")}
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-                {runningServices.length === 0 ? (
-                  <p className="py-2 text-slate-500">{t("runningServicesEmpty")}</p>
-                ) : (
-                  <div className="max-h-56 space-y-1.5 overflow-y-auto">
-                    {runningServices.map((svc) => (
-                      <div
-                        key={`${svc.project_id}::${svc.service_id}`}
-                        className="rounded-lg border border-slate-100 bg-slate-50 px-2.5 py-1.5"
-                      >
-                        <div className="flex items-center justify-between font-medium text-slate-800">
-                          <span className="truncate">
-                            {svc.project_name} / <code>{svc.service_id}</code>
-                          </span>
-                          {svc.port && (
-                            <span className="font-mono text-[10px] text-emerald-700">
-                              :{svc.port}
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-0.5 flex flex-wrap gap-2 font-mono text-[10px] text-slate-500">
-                          {svc.pid && <span>PID {svc.pid}</span>}
-                          {svc.preview_proxy_url && (
-                            <span className="truncate text-indigo-700">
-                              {svc.preview_proxy_url}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          <button
-            onClick={() => void loadDiagnostics()}
-            disabled={loading}
-            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            {t("refreshDoctor")}
-          </button>
-        </header>
+          )
+        }
+        topBar={
+          <TopBar
+            location={location}
+            activeProject={activeProject}
+            projectDir={projectDir}
+            searchQuery={searchQuery}
+            onSearchQueryChange={(q) => {
+              setSearchQuery(q);
+              if (!q.trim()) {
+                setSearchHits(null);
+                setSearchAttempted(false);
+              }
+            }}
+            onSearch={() => void handleSearch()}
+            onOpenTimeMachine={() => setLocation({ kind: "project", view: "safety" })}
+            onNavigateProjectView={(view) => setLocation({ kind: "project", view })}
+            onOpenWizard={() => setWizardOpen(true)}
+            onRefreshDoctor={() => void loadDiagnostics()}
+            onOpenPalette={() => setPaletteOpen(true)}
+          />
+        }
+        topBanners={
+          <>
 
         {/* A5: Owner Supervisor Banner (error / recovering / safe_mode / ownerError) */}
         {(ownerError ||
@@ -1016,7 +912,7 @@ export default function App() {
         )}
 
         {/* B3: Untrusted External-Origin Project Banner */}
-        {activeProject && activeProject.exec_trusted_by_human === false && (
+        {location.kind === "project" && activeProject && activeProject.exec_trusted_by_human === false && (
           <div
             data-testid="untrusted-project-banner"
             className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-300 bg-amber-50 px-6 py-2.5 text-xs text-amber-950"
@@ -1043,88 +939,167 @@ export default function App() {
           </div>
         )}
 
-        {searchHits && (
-          <div className="border-b border-slate-200 bg-amber-50/70 px-6 py-2.5 text-xs">
-            <div className="mb-1.5 flex items-center justify-between font-semibold text-slate-700">
-              <span>
-                {t("ftsResultsTitle")} ({searchHits.length})
-              </span>
-              <button
-                onClick={() => setSearchHits(null)}
-                className="flex items-center gap-0.5 text-slate-500 hover:text-slate-800"
-              >
-                <X className="h-3.5 w-3.5" /> {t("close")}
-              </button>
-            </div>
-            {searchHits.length === 0 ? (
-              <p className="text-slate-500">{t("ftsNoHits")}</p>
-            ) : (
-              <div className="grid grid-cols-1 gap-1.5 md:grid-cols-2">
-                {searchHits.slice(0, 6).map((hit, idx) => (
-                  <div
-                    key={`${hit.item_id}-${idx}`}
-                    className="rounded-lg border border-amber-200 bg-white px-2.5 py-1.5"
-                  >
-                    <div className="font-semibold text-slate-800">
-                      <span className="mr-1.5 rounded bg-slate-100 px-1 py-0.5 font-mono text-[10px] text-slate-600">
-                        {hit.kind} · {hit.item_id}
-                      </span>
-                      {hit.title}
-                    </div>
-                    <div className="mt-0.5 truncate text-[11px] text-slate-500">{hit.snippet}</div>
-                  </div>
-                ))}
-              </div>
-            )}
+        {diagMessage && (
+          <div
+            data-testid="diag-message"
+            className="flex items-center justify-between gap-2 border-b border-emerald-200 bg-emerald-50/90 px-4 py-1.5 text-xs text-emerald-900"
+          >
+            <span className="truncate">{diagMessage}</span>
+            <button
+              type="button"
+              onClick={() => setDiagMessage(null)}
+              aria-label={t("close")}
+              className="rounded p-0.5 text-emerald-700 hover:bg-emerald-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
+          </>
+        }
+      >
+        {location.kind === "global" ? (
+          <>
+            {location.view === "home" && (
+              <HomeView
+                projects={projects}
+                hasActiveProject={Boolean(projectDir.trim())}
+                searchHits={searchHits ?? []}
+                searchAttempted={searchAttempted}
+                onClearSearch={() => {
+                  setSearchHits(null);
+                  setSearchAttempted(false);
+                }}
+                onOpenProject={(dir) => openProjectDir(dir, "overview")}
+                onOpenWizard={() => setWizardOpen(true)}
+                onAddExisting={() => void handleBrowseProject()}
+                onGoGlobal={(view) => setLocation({ kind: "global", view })}
+                onOpenProjectSafety={() => setLocation({ kind: "project", view: "safety" })}
+              />
+            )}
 
-        <div className="flex-1 overflow-y-auto p-6">
-          {activeView === "charter" && (
-            <OverviewTab
-              projectDir={projectDir}
-              refreshToken={refreshToken}
-              profileInfo={profileInfo}
-              onSelectProjectDir={setProjectDir}
-              onProjectsChanged={() => void loadProjects()}
-              onProfileChanged={() => void refreshProfileInfo()}
-              onNavigate={setActiveView}
-              hwReport={hwReport}
-            />
-          )}
-          {activeView === "board" && (
-            <BoardTab projectDir={projectDir} refreshToken={refreshToken} />
-          )}
-          {activeView === "preview" && (
-            <TestingTab projectDir={projectDir} refreshToken={refreshToken} />
-          )}
-          {activeView === "issues" && (
-            <IssuesAgentsTab projectDir={projectDir} refreshToken={refreshToken} />
-          )}
-          {activeView === "safety" && (
-            <WorkspaceSafetyTab
-              projectDir={projectDir}
-              refreshToken={refreshToken}
-              profileInfo={profileInfo}
-              onSelectProjectDir={setProjectDir}
-              onProjectsChanged={() => void loadProjects()}
-            />
-          )}
-          {activeView === "collab" && (
-            <CloudCollabTab
-              projectDir={projectDir}
-              refreshToken={refreshToken}
-              profileInfo={profileInfo}
-              onProjectsChanged={() => void loadProjects()}
-            />
-          )}
-          {activeView === "delivery" && (
-            <DeliveryTab projectDir={projectDir} refreshToken={refreshToken} />
-          )}
+            {location.view === "templates" && (
+              <TemplatesView
+                projectDir={projectDir}
+                refreshToken={refreshToken}
+                profileInfo={profileInfo}
+                onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
+                onProjectsChanged={() => void loadProjects()}
+                onOpenWizard={() => setWizardOpen(true)}
+              />
+            )}
+
+            {location.view === "machine" && (
+              <MachineView
+                refreshToken={refreshToken}
+                profileInfo={profileInfo}
+                hwReport={hwReport}
+                runningServices={runningServices}
+                stoppingServices={stoppingAllServices}
+                servicesNotice={servicesNotice}
+                onStopAllServices={() => void handleStopAllRunningServices()}
+                onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
+                onProjectsChanged={() => void loadProjects()}
+                onProfileChanged={() => void refreshProfileInfo()}
+              />
+            )}
+
+            {location.view === "account" && (
+              <AccountView
+                refreshToken={refreshToken}
+                profileInfo={profileInfo}
+                onProjectsChanged={() => void loadProjects()}
+              />
+            )}
+
+            {location.view === "settings" && (
+              <SettingsView
+                refreshToken={refreshToken}
+                profileInfo={profileInfo}
+                ownerStatus={ownerStatus}
+                ownerActionBusy={restartingOwner}
+                diagBusy={exportingDiag}
+                diagReport={diagReport}
+                onRestartOwner={(safe) => void handleRestartOwner(safe)}
+                onExportDiagnostics={() => void handleExportDiagnostics()}
+                onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
+                onProjectsChanged={() => void loadProjects()}
+                renderDiagSummary={(rep) => <DiagnosticsExportSummary report={rep} />}
+              />
+            )}
+          </>
+        ) : (
+          <ProjectViews
+            view={location.view}
+            projectDir={projectDir}
+            activeProject={activeProject}
+            refreshToken={refreshToken}
+            profileInfo={profileInfo}
+            hwReport={hwReport}
+            onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
+            onProjectsChanged={() => void loadProjects()}
+            onProfileChanged={() => void refreshProfileInfo()}
+            onNavigateView={(view) => setLocation({ kind: "project", view })}
+            onOpenWizard={() => setWizardOpen(true)}
+            onOpenTrustModal={() => setTrustModalOpen(true)}
+            onBackToHome={() => setLocation({ kind: "global", view: "home" })}
+          />
+        )}
+      </AppChrome>
+
+      <CommandPalette
+        open={paletteOpen}
+        hasActiveProject={Boolean(projectDir.trim())}
+        projects={projects.map((p) => ({ root_path: p.root_path, name: p.name }))}
+        onClose={() => setPaletteOpen(false)}
+        onExecute={handleExecutePaletteItem}
+      />
+
+      {wizardOpen && (
+        <div
+          data-testid="wizard-modal"
+          className="fixed inset-0 z-40 flex items-center justify-center bg-ink-950/50 p-4 backdrop-blur-[1px]"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setWizardOpen(false);
+          }}
+        >
+          <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-ink-200 bg-white shadow-2xl animate-soft-in">
+            <div className="flex items-center justify-between border-b border-ink-100 px-5 py-3.5">
+              <div>
+                <h3 className="text-sm font-semibold text-ink-900">
+                  {t("shellWizardModalTitle")}
+                </h3>
+                <p className="mt-0.5 text-xs text-ink-500">{t("shellWizardModalSubtitle")}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWizardOpen(false)}
+                aria-label={t("close")}
+                className="rounded-lg p-1.5 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto p-5">
+              <OverviewTab
+                sections={["wizard"]}
+                projectDir=""
+                refreshToken={refreshToken}
+                profileInfo={profileInfo}
+                hwReport={hwReport}
+                onSelectProjectDir={(dir) => {
+                  setWizardOpen(false);
+                  openProjectDir(dir, "overview");
+                }}
+                onProjectsChanged={() => void loadProjects()}
+                onProfileChanged={() => void refreshProfileInfo()}
+              />
+            </div>
+          </div>
         </div>
-      </main>
+      )}
 
-      {deleteModalOpen && activeProject && (
+      {deleteModalOpen && projectToDelete && (
         <div
           data-testid="project-delete-modal"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
@@ -1161,9 +1136,9 @@ export default function App() {
             </p>
 
             <div className="mt-3 space-y-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
-              <div className="font-semibold text-slate-900">{activeProject.name}</div>
+              <div className="font-semibold text-slate-900">{projectToDelete.name}</div>
               <div className="break-all font-mono text-[11px] text-slate-600">
-                {activeProject.root_path}
+                {projectToDelete.root_path}
               </div>
             </div>
 
@@ -1311,6 +1286,6 @@ export default function App() {
         onCancel={() => setTrustModalOpen(false)}
         onConfirm={() => void handleConfirmTrustProject()}
       />
-    </div>
+    </>
   );
 }

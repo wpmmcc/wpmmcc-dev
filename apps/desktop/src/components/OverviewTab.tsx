@@ -55,6 +55,14 @@ import {
 } from "../utils/templateHelpers";
 import ConfirmL3Modal from "./ConfirmL3Modal";
 
+export type OverviewSection =
+  | "mainline"
+  | "quickstart"
+  | "hardware"
+  | "runtimes"
+  | "wizard"
+  | "spec";
+
 interface Props {
   projectDir: string;
   refreshToken: number;
@@ -64,6 +72,8 @@ interface Props {
   onProfileChanged?: () => void;
   onNavigate?: (view: ViewId) => void;
   hwReport: HardwareReport_Serialize | null;
+  sections?: readonly OverviewSection[];
+  onOpenWizard?: () => void;
 }
 
 interface PendingL3Action {
@@ -116,8 +126,17 @@ export default function OverviewTab({
   onProfileChanged,
   onNavigate,
   hwReport,
+  sections,
+  onOpenWizard,
 }: Props) {
   const { t } = useI18n();
+  const show = (sec: OverviewSection) => !sections || sections.includes(sec);
+  const showMainline = show("mainline");
+  const showQuickstart = show("quickstart");
+  const showHardware = show("hardware");
+  const showRuntimes = show("runtimes");
+  const showWizard = show("wizard");
+  const showSpec = show("spec");
   const activeProjectRef = useRef(projectDir);
   const briefSeqRef = useRef(0);
   const specSyncedProjectRef = useRef<string | null>(null);
@@ -204,12 +223,13 @@ export default function OverviewTab({
   }, [profileInfo]);
 
   useEffect(() => {
+    if (!showWizard) return;
     void dispatch(null, { command: "template_catalog_official" }).then((res) => {
       if (res.ok && res.data && typeof res.data === "object" && "templates" in res.data) {
         setOfficialTpls((res.data as { templates: OfficialTemplateSummaryDto[] }).templates);
       }
     });
-  }, []);
+  }, [showWizard]);
 
   useEffect(() => {
     setOfficialCategoryFilter("all");
@@ -370,22 +390,26 @@ export default function OverviewTab({
 
   useEffect(() => {
     const targetDir = projectDir;
-    void loadRuntimes();
-    void dispatch(targetDir.trim() || null, { command: "agent_scan" }).then((res) => {
-      if (activeProjectRef.current !== targetDir) return;
-      if (res.ok && Array.isArray(res.data)) {
-        const list = res.data as AgentAdapterDto[];
-        setConnectedAgentsCount(list.filter((a) => a.status === "connected_healthy").length);
-      }
-    });
-  }, [projectDir, refreshToken]);
+    if (showRuntimes) {
+      void loadRuntimes();
+    }
+    if (showMainline) {
+      void dispatch(targetDir.trim() || null, { command: "agent_scan" }).then((res) => {
+        if (activeProjectRef.current !== targetDir) return;
+        if (res.ok && Array.isArray(res.data)) {
+          const list = res.data as AgentAdapterDto[];
+          setConnectedAgentsCount(list.filter((a) => a.status === "connected_healthy").length);
+        }
+      });
+    }
+  }, [projectDir, refreshToken, showRuntimes, showMainline]);
 
   useEffect(() => {
     activeProjectRef.current = projectDir;
-    if (projectDir.trim()) {
+    if (projectDir.trim() && (showSpec || showMainline)) {
       void handleLoadBrief(projectDir, false);
     }
-  }, [projectDir, refreshToken]);
+  }, [projectDir, refreshToken, showSpec, showMainline]);
 
   const isGuidedSystemPkg = (rt: RuntimeCatalogItemDto): boolean =>
     rt.install_strategy === "guided_system_pkg" || rt.install_kind === "guided_system_pkg";
@@ -966,7 +990,13 @@ export default function OverviewTab({
       label: t("overviewStep1Label"),
       done: Boolean(projectDir.trim() && briefData),
       status: briefData ? briefData.project.name : t("overviewStep1Pending"),
-      onClick: () => wizardSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }),
+      onClick: () => {
+        if (onOpenWizard) {
+          onOpenWizard();
+          return;
+        }
+        wizardSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      },
     },
     {
       num: "②",
@@ -1023,6 +1053,7 @@ export default function OverviewTab({
   return (
     <div className="space-y-6">
       {/* 6-Step Beginner Mainline Guide Bar */}
+      {showMainline && (
       <section className="rounded-2xl border border-emerald-200 bg-gradient-to-r from-emerald-50 via-teal-50/70 to-sky-50/60 p-4 shadow-sm">
         <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-emerald-950">
@@ -1067,9 +1098,10 @@ export default function OverviewTab({
           ))}
         </div>
       </section>
+      )}
 
       {/* Beginner 3-Step Quickstart Banner */}
-      {!projectDir.trim() && (
+      {showQuickstart && !projectDir.trim() && (
         <section className="rounded-2xl border border-emerald-200 bg-gradient-to-r from-emerald-50 to-teal-50 p-4 shadow-sm">
           <div className="mb-2 flex items-center gap-2 text-sm font-semibold text-emerald-950">
             <Sparkles className="h-4 w-4 text-emerald-600" />
@@ -1084,6 +1116,7 @@ export default function OverviewTab({
       )}
 
       {/* Hardware Advisor */}
+      {showHardware && (
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="mb-4 flex items-start justify-between gap-2">
           <div>
@@ -1264,8 +1297,10 @@ export default function OverviewTab({
           <p className="text-sm text-slate-500">{t("hwDoctorProbing")}</p>
         )}
       </section>
+      )}
 
       {/* Managed Runtimes 1-Click Installer */}
+      {showRuntimes && (
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
           <div>
@@ -1388,9 +1423,12 @@ export default function OverviewTab({
           })}
         </div>
       </section>
+      )}
 
       {/* Unified 3-Step Project Creation Wizard & Charter/Spec Governance */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      {(showWizard || showSpec) && (
+      <div className={showWizard && showSpec ? "grid grid-cols-1 gap-6 lg:grid-cols-2" : "space-y-6"}>
+        {showWizard && (
         <section
           ref={wizardSectionRef}
           className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
@@ -1999,7 +2037,9 @@ export default function OverviewTab({
             <div className="rounded-lg bg-slate-50 p-2.5 text-xs text-slate-700">{statusMsg}</div>
           )}
         </section>
+        )}
 
+        {showSpec && (
         <section
           ref={specSectionRef}
           className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
@@ -2237,7 +2277,9 @@ export default function OverviewTab({
             )}
           </div>
         </section>
+        )}
       </div>
+      )}
 
       <ConfirmL3Modal
         open={pendingL3 !== null}
