@@ -31,8 +31,8 @@
 | W1.1 | pack/scan 排除项目级 Agent 配置（S1-7） | ✅ | `is_agent_project_config_path` + cloud scan 拒收 |
 | W1.2 | 镜像 blob 路径黑名单（S1-6） | ✅ | `oci-layout` / `blobs/sha256` / `*.docker.tar` 等 |
 | W1.3 | `code_baseline` 强类型 + pack 剥离（S1-8） | ✅ | protocol 字段；init/import 写入；pack 剥离 |
-| W1.4 | `template.adopt` + 三入口文案（S1-9） | ✅ 引擎 | `adopt_template*` 已落地；协议/CLI/UI 接线续做 |
-| W1.5 | 删卷开关默认留卷（S1-10） | ⬜ | UI/CLI + L3 |
+| W1.4 | `template.adopt` + 三入口文案（S1-9） | ✅ | 引擎 + `template.adopt` 协议/CLI/core-bus |
+| W1.5 | 删卷开关默认留卷（S1-10） | ✅ | `delete_volumes` 默认 false；compose `down -v`；桌面勾选 |
 | W1.6 | 流程规范短文（命令/错误码）（S1-13 初稿） | ⬜ | architecture 或 compatibility 一节 |
 
 ### W2 — 发布可信 + 六平台 CI
@@ -76,9 +76,9 @@
 
 ## 3. 当前执行指针
 
-- **已完成**：W1.1 / W1.2 / W1.3 / W1.4（引擎+文档）  
-- **正在做**：W1.4 协议/CLI 接线 → W1.5 删卷  
-- **下一件**：W1.6 → W2.1 Bundle schema  
+- **已完成**：W1.1–W1.5  
+- **下一件**：W1.6 流程短文 → **W2.1 Validation Bundle schema**  
+- **本机**：只写代码与单测；矩阵验收留给 W2.4 Runner
 - **本机**：只写代码与单测；矩阵验收留给 W2.4 Runner
 
 ---
