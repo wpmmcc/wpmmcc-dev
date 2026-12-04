@@ -131,6 +131,11 @@ enum Commands {
         #[command(subcommand)]
         action: TemplateSub,
     },
+    /// Public Git Soft Scan (Coolify Smart Scan–aligned; clone failure does not block create).
+    Github {
+        #[command(subcommand)]
+        action: GithubSub,
+    },
     /// Inspect managed runtime catalog or install isolated runtimes into the profile directory.
     Runtime {
         #[command(subcommand)]
@@ -715,6 +720,23 @@ enum TemplateSub {
         name: String,
         #[arg(long, default_value_t = false)]
         overwrite: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GithubSub {
+    /// Soft-scan a public repo URL or local checkout; Compose > Dockerfile.
+    SoftScan {
+        #[arg(long = "url")]
+        repo_url: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long = "base-dir", default_value = "")]
+        base_dir: String,
+        #[arg(long = "local-path")]
+        local_path: Option<String>,
+        #[arg(long = "dest-dir")]
+        dest_dir: Option<String>,
     },
 }
 
@@ -1579,6 +1601,21 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 dest_dir: dir,
                 project_name: name,
                 overwrite,
+            },
+        },
+        Commands::Github { action } => match action {
+            GithubSub::SoftScan {
+                repo_url,
+                branch,
+                base_dir,
+                local_path,
+                dest_dir,
+            } => CommandRequest::GithubSoftScan {
+                repo_url,
+                branch,
+                base_dir,
+                local_path,
+                dest_dir,
             },
         },
         Commands::Runtime { action } => match action {

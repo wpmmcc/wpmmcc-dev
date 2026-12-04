@@ -1212,6 +1212,51 @@ pub struct TemplateValidateReport {
     pub errors: Vec<String>,
 }
 
+/// Suggested build pack from GitHub Soft Scan (Coolify-aligned).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectionPack {
+    Compose,
+    Dockerfile,
+    None,
+}
+
+/// A nested / alternate detection candidate (not auto-selected).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DetectionCandidate {
+    pub kind: String,
+    pub path: String,
+    pub in_base_dir: bool,
+}
+
+/// Soft Scan report for a public Git repo or local checkout (architecture 13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DetectionReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub base_dir: String,
+    pub clone_ok: bool,
+    pub scan_ok: bool,
+    pub suggested_pack: DetectionPack,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dockerfile: Option<String>,
+    #[serde(default)]
+    pub candidates: Vec<DetectionCandidate>,
+    #[serde(default)]
+    pub env_templates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_port: Option<u32>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
 /// Dry-run security and contents inspection of a `.tplpkg` archive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplatePreviewReport {
@@ -1999,6 +2044,23 @@ pub enum CommandRequest {
         #[serde(default)]
         wizard_answers: BTreeMap<String, String>,
     },
+    /// Soft-scan a public Git URL or local path (Coolify Smart Scan–aligned; never blocks create).
+    GithubSoftScan {
+        /// HTTPS / git@ URL. When set, performs shallow clone (unless `local_path` is also set).
+        #[serde(default)]
+        repo_url: Option<String>,
+        #[serde(default)]
+        branch: Option<String>,
+        /// Relative base directory inside the repo (monorepo).
+        #[serde(default)]
+        base_dir: String,
+        /// Optional existing checkout to scan without cloning.
+        #[serde(default)]
+        local_path: Option<String>,
+        /// Optional destination for clone (kept for bootstrap). When None, uses temp + cleanup.
+        #[serde(default)]
+        dest_dir: Option<String>,
+    },
     TemplateTrustReset {
         #[serde(default)]
         registry_url: Option<String>,
@@ -2337,6 +2399,7 @@ const DESC_TEMPLATE_UPGRADE: CommandDescriptor = desc("template.upgrade", Permis
 const DESC_TEMPLATE_UPGRADE_WITH_MIGRATIONS: CommandDescriptor = desc("template.upgrade_with_migrations", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_upgrade_with_migrations.v2", "wpmmcc.res.template_upgrade.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_TEMPLATE_ADOPT: CommandDescriptor = desc("template.adopt", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_adopt.v2", "wpmmcc.res.template_upgrade.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_TEMPLATE_VALIDATE: CommandDescriptor = desc("template.validate", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.template_validate.v2", "wpmmcc.res.template_validate.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_GITHUB_SOFT_SCAN: CommandDescriptor = desc("github.soft_scan", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.github_soft_scan.v2", "wpmmcc.res.detection_report.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_CLOUD_SESSION_STATUS: CommandDescriptor = desc("cloud.session.status", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_session_status.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_CLOUD_LOGIN: CommandDescriptor = desc("cloud.login", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_login.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_CLOUD_LOGOUT: CommandDescriptor = desc("cloud.logout", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_logout.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
@@ -2433,6 +2496,7 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_TEMPLATE_UPGRADE_WITH_MIGRATIONS,
     DESC_TEMPLATE_ADOPT,
     DESC_TEMPLATE_VALIDATE,
+    DESC_GITHUB_SOFT_SCAN,
     DESC_TEMPLATE_TRUST_RESET,
     DESC_CLOUD_SESSION_STATUS,
     DESC_CLOUD_LOGIN,
@@ -2532,6 +2596,7 @@ impl CommandRequest {
             Self::TemplateUpgradeWithMigrations { .. } => &DESC_TEMPLATE_UPGRADE_WITH_MIGRATIONS,
             Self::TemplateAdopt { .. } => &DESC_TEMPLATE_ADOPT,
             Self::TemplateValidate { .. } => &DESC_TEMPLATE_VALIDATE,
+            Self::GithubSoftScan { .. } => &DESC_GITHUB_SOFT_SCAN,
             Self::TemplateTrustReset { .. } => &DESC_TEMPLATE_TRUST_RESET,
             Self::CloudSessionStatus => &DESC_CLOUD_SESSION_STATUS,
             Self::CloudLogin { .. } => &DESC_CLOUD_LOGIN,
@@ -2647,8 +2712,9 @@ impl CommandRequest {
             | Self::EnvControl { .. }
             | Self::TestRun { .. }
             | Self::ReleasePrepare { .. }
-            | Self::TemplatePack { .. }
+            |             Self::TemplatePack { .. }
             | Self::TemplateValidate { .. }
+            | Self::GithubSoftScan { .. }
             | Self::P2pAssistPropose { .. }
             | Self::P2pNetPush { .. }
             | Self::ManageOperation { .. }
@@ -2944,7 +3010,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 93);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 94);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -3122,6 +3188,13 @@ mod tests {
                 template_path: "p".into(),
                 level: "instantiate".into(),
                 wizard_answers: BTreeMap::new(),
+            },
+            CommandRequest::GithubSoftScan {
+                repo_url: Some("https://github.com/example/repo.git".into()),
+                branch: Some("main".into()),
+                base_dir: String::new(),
+                local_path: None,
+                dest_dir: None,
             },
             CommandRequest::TemplateTrustReset { registry_url: None },
             CommandRequest::CloudSessionStatus,

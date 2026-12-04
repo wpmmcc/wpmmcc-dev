@@ -8,6 +8,7 @@
 pub mod checkpoint;
 pub mod checkpoint_cas;
 pub mod fs_atomic;
+pub mod github_scan;
 pub mod index;
 pub mod issue_sync;
 pub mod lock;

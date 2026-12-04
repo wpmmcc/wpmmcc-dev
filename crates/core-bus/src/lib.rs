@@ -71,6 +71,7 @@ use wpmmcc_pm_engine::{
         pack_template_with_options, preview_template, upgrade_template_with_options,
         validate_template,
     },
+    github_scan::{detect_workspace_layout, soft_scan_public_git},
     watcher::EchoSuppressor,
 };
 use wpmmcc_preview_proxy::PreviewProxyServer;
@@ -706,6 +707,7 @@ impl CommandBus {
                     | CommandRequest::ProjectSearch { .. }
                     | CommandRequest::TemplatePreview { .. }
                     | CommandRequest::TemplateValidate { .. }
+                    | CommandRequest::GithubSoftScan { .. }
                     | CommandRequest::TemplateTrustReset { .. }
                     | CommandRequest::TemplateImport { .. }
                     | CommandRequest::CloudSessionStatus
@@ -1721,6 +1723,39 @@ impl CommandBus {
                                 rep.bundle.version,
                                 rep.bundle.level.as_str(),
                                 rep.passed
+                            ),
+                        );
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::GithubSoftScan {
+                repo_url,
+                branch,
+                base_dir,
+                local_path,
+                dest_dir,
+            } => {
+                return match handle_github_soft_scan(
+                    repo_url.as_deref(),
+                    branch.as_deref(),
+                    &base_dir,
+                    local_path.as_deref(),
+                    dest_dir.as_deref(),
+                ) {
+                    Ok(rep) => {
+                        self.emit(
+                            "github.soft_scanned",
+                            None,
+                            &format!(
+                                "pack={:?};clone_ok={};scan_ok={}",
+                                rep.suggested_pack, rep.clone_ok, rep.scan_ok
                             ),
                         );
                         ok_json(command_id, None, &rep, vec![], started)
@@ -3323,6 +3358,7 @@ impl CommandBus {
             | CommandRequest::ProjectSearch { .. }
             | CommandRequest::TemplatePreview { .. }
             | CommandRequest::TemplateValidate { .. }
+            | CommandRequest::GithubSoftScan { .. }
             | CommandRequest::TemplateTrustReset { .. }
             | CommandRequest::TemplateImport { .. }
             | CommandRequest::CloudSessionStatus
@@ -12144,6 +12180,29 @@ fn p2p_err_to_cmd_err(err: P2pError) -> CommandError {
         P2pError::Pm(e) => pm_err_to_cmd_err(e),
         other => internal_err(&other.to_string()),
     }
+}
+
+fn handle_github_soft_scan(
+    repo_url: Option<&str>,
+    branch: Option<&str>,
+    base_dir: &str,
+    local_path: Option<&str>,
+    dest_dir: Option<&str>,
+) -> Result<wpmmcc_protocol::DetectionReport, PmError> {
+    if let Some(local) = local_path.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(detect_workspace_layout(
+            Path::new(local),
+            base_dir,
+            repo_url,
+            branch,
+        ));
+    }
+    let Some(url) = repo_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(PmError::InvalidParam(
+            "github.soft_scan 需要 --url 或 --local-path".to_string(),
+        ));
+    };
+    soft_scan_public_git(url, branch, base_dir, dest_dir.map(Path::new))
 }
 
 fn pm_err_to_cmd_err(err: PmError) -> CommandError {
