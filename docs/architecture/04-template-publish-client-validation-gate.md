@@ -71,7 +71,7 @@
 
 ## 6. 验收清单
 
-- [ ] UI/CLI `template publish` 在门禁未通过时不可用或直接 Fail-Closed。
-- [ ] 云端 publish 接口校验 Validation Bundle。
-- [ ] 官方模板流水线（batch2 类）产出可归档的验证证据。
-- [ ] 验证用临时项目默认清理，避免作者磁盘堆积。
+- [x] CLI `template validate` / publish 路径无 Bundle 或级别不足 → Fail-Closed（W2.1/W2.3）。
+- [x] 云端 publish 接口校验 Validation Bundle（社区 ≥ L-B；官方/付费 ≥ L-C）。
+- [x] 六平台 workflow `template-flow-6platform` 已挂；完整 L-C smoke 证据由 Runner 产出（W2.4）。
+- [x] L-B/L-C harness 使用临时项目并清理；L-C 本机无引擎 Fail-Closed。

@@ -87,5 +87,5 @@ flowchart TD
 
 ## 6. 与基线文档的衔接
 
-- 包结构、`.tplpkg`、活升级、ACL → 仍以 [DOC-04](../04-template-standard-and-acl-ecosystem.md) 为准；本文件强调 **三体语义** 与「配置非镜像」硬约束。
+- 包结构、`.tplpkg`、活升级、ACL → 以 **代码实现 + 修订后的 [DOC-04](../04-template-standard-and-acl-ecosystem.md) v1.1** 为准（`template.json` + 可选 `wizard.schema.json` + `scaffold/**`；云端 `slug`/`visibility` 不进 `TemplateManifest`）。本文件强调 **三层归属语义** 与「配置非镜像」硬约束。
 - 端口租约、五层隔离 → [DOC-03](../03-hardware-advisor-and-multi-engine-env.md)。

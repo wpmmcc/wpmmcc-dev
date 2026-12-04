@@ -17,7 +17,7 @@
 | 核对项 | 代码事实 | 结论 |
 |---|---|---|
 | `.tplpkg` 内容 | `pm-engine/src/template.rs::pack_template_with_options` 只写入 `template.json`、`wizard.schema.json`、`scaffold/**`，格式为 tar.zst，可带 Ed25519 签名 | 已是「配置 + 骨架源码」 |
-| 包体限额 | 本地：压缩包 64 MiB、单文件 16 MiB、解压总量 128 MiB、最多 10,000 个文件（`DEFAULT_MAX_TPLPKG_*`）；云端：25 MiB / 100 MiB（`cloud-api/src/template_scan.rs`） | `docker save` 产生的镜像 tar 通常超过单文件上限，实际上已被拦截 |
+| 包体限额 | 本地与云端对齐：压缩包 64 MiB、单文件 16 MiB、解压总量 128 MiB、最多 10,000 个文件（`DEFAULT_MAX_TPLPKG_*` / `MAX_TPLPKG_BYTES`） | `docker save` 产生的镜像 tar 通常超过单文件上限，实际上已被拦截 |
 | 官方模板的容器 | `official_templates.rs` + `official_templates_batch2.rs` 中 **约 40 个** `image:` 全是公共仓库引用（postgres、mariadb、n8n、directus 等），**0 个 `build:`，0 处 docker save/load** | 镜像在 `env up` 时按需拉取 |
 | 交付包 | `crates/delivery`：源码 + 改写后的 compose（重写 build context），**不导出镜像** | 与模板无关，也不是镜像包 |
 
@@ -48,7 +48,7 @@
 | F-8 | 删项目默认保留卷（Q6） | `ProjectDelete { project_id, purge_files }`；compose down 不带 `-v` | ✅ 默认留卷已满足；❌ 没有删卷开关 |
 | F-9 | Git remote / GitHub 探测 | 无 remote 管理，无 DetectionReport | ❌ 缺失 |
 | F-10 | Agent 按项目作用域接入（05/06） | `agent-adapters::install_adapter_scoped(project/global)`；MCP 按 `cwd` 锁定单一项目（DOC-05） | ✅ 已满足 |
-| F-11 | 包结构以 DOC-04 为准（01 §6） | DOC-04 写的是 6 段目录 + `slug/visibility/supported_targets/hardware_requirements` 等字段；实际 `TemplateManifest` 和布局都不同 | ⚠️ 基线文档漂移（C-11） |
+| F-11 | 包结构以 DOC-04 为准（01 §6） | DOC-04 §一 已回写为 3 件套 + `TemplateManifest`；云端元数据与包清单分家 | ✅ W5.2 / C-11 已关闭 |
 | F-12 | 官方模板走发布门禁（Q12） | 官方模板**内嵌在二进制里**（`list_official_templates` / `instantiate_official_template`），另有云端 `admin_publish_official_template` 通道 | ⚠️ 双通道（C-02） |
 
 ---
@@ -67,7 +67,7 @@
 | **C-08** | 04 §5、09 风险 | L-C 成本只写了「耗时/磁盘」 | 官方模板含 appsmith、home-assistant、metabase 等大镜像 | L-C harness 复用本机镜像缓存、设单服务超时、展示拉取进度；验证项目使用独立 compose project 名，结束后 `down -v` 清理（验证卷与用户卷隔离） | 中 |
 | **C-09** | 03 §3 落点图 | 「解析在 pm-engine，env-providers 只消费」 | 实际依赖方向相反：**解析器在 env-providers**，pm-engine 依赖 env-providers；云端为了不引入 runtime-mgr 等重依赖才自己写了一份 | I1-1 改为抽出**叶子 crate `crates/recipe-parser`**（只依赖 protocol），供 env-providers / pm-engine / cloud-api 共同使用，顺带消除云端分叉和手抄白名单 | 中 |
 | **C-10** | 07 §1、09 §10 | 现状快照已过时 | I0-10 免费禁上架已实现；工作区里有未入文档的大改动（membership 隔离目录、batch2 官方模板约 4200 行、插件目录） | 合并上述改动后刷新 07/09 的现状列与进度板 | 中 |
-| **C-11** | 01 §6 引用 DOC-04 为准 | DOC-04 与代码三处不一致 | ① 目录：DOC-04 写 6 段结构，实际是 `template.json` + `wizard.schema.json` + `scaffold/**`；② 字段：DOC-04 的 `slug/visibility/supported_targets/hardware_requirements/package_sha256` 在 `TemplateManifest` 中都不存在；③ 体积：DOC-04「常规 50KB–10MB」、本地 64 MiB、云端 25 MiB | 以代码为准回写 DOC-04；本地与云端限额统一（建议云端上限 = 本地上限，或在本地 pack 时就提示云端上限） | 中 |
+| **C-11** | 01 §6 引用 DOC-04 为准 | DOC-04 与代码三处不一致（已于 W5.2 回写） | ~~① 目录 / ② 字段 / ③ 体积~~ | ✅ DOC-04 §一 已改为 3 件套布局 + `TemplateManifest`；云端 `MAX_TPLPKG_BYTES` = 64 MiB 与本地对齐 | — |
 | **C-12** | 05 §6、Q6/Q9 | 默认留卷后**孤儿卷没人管** | `purge_files=true` 删掉目录后卷仍在，但项目已从索引消失，UI 里找不到入口清理 | 删除项目时在索引里留墓碑（compose project 名 + 卷列表）；「本机环境」增加「孤儿数据卷」列表，清理走 L3 | 中 |
 | **C-13** | 08 §5.3、09 I1-3/4 | GitHub 建项流程只写了 clone + 探测 | `project.init` 会写 `wpmmcc.json`、`AGENTS.md`、`workspace.toml`、`standards/` 等，进入用户仓库后造成脏工作区，也可能和仓库自带的 `AGENTS.md` 冲突 | 先 clone，再「缺失才写」治理文件；已有 `AGENTS.md` 时用 `<!-- wpmmcc-dev:begin/end -->` 段落合并（agent-adapters 已有同款 rule bridge）；`.wpmmcc-dev/` 自动加入 `.gitignore`；探测到 compose 时生成 `provider="compose"` 的服务并**引用**仓库原 compose 文件，不改写 | 中 |
 

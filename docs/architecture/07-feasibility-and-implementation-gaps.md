@@ -137,13 +137,13 @@ project.delete = L3             删卷独立开关 + L3
 
 ## 7. 验收标准（落地后怎么算齐）
 
-- [ ] 无 Validation Bundle 的 publish → 云端 4xx
-- [ ] 付费/官方包 level≠env_live → 拒绝；社区 <instantiate → 拒绝
-- [ ] L-C 报告含镜像 pull 成功与 smoke pass；失败不可发布
-- [ ] 含 `docker save`/镜像 tar 的目录 → pack 失败
-- [ ] 新项目存在可读的 baseline 元数据；无自动 git commit
-- [ ] 「导入到已有项目」默认不覆盖业务 scaffold
-- [ ] 删除项目默认不删卷；勾选删卷须 L3 且文案正确
+- [x] 无 Validation Bundle 的 publish → 云端 4xx（W2.3）
+- [x] 付费/官方包 level≠env_live → 拒绝；社区 <instantiate → 拒绝（W2.x）
+- [x] L-C 证据 schema + 本机无引擎 Fail-Closed；完整六平台 smoke 归 Runner（W2.4）
+- [x] 含 `docker save`/镜像 tar / 魔数黑名单 → pack 失败（W1.2）
+- [x] 新项目存在可读的 `code_baseline`；无自动 git commit（W1.3）
+- [x] 无 lock → `template.adopt`；有 lock → upgrade；overwrite 显式危险（W1.4）
+- [x] 删除项目默认不删卷；勾选删卷须 L3；孤儿卷墓碑（W1.5/W5.1）
 
 ---
 

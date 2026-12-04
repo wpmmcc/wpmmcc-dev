@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::CloudError;
 
-pub const MAX_TPLPKG_BYTES: usize = 25 * 1024 * 1024;
+/// Aligned with local `DEFAULT_MAX_TPLPKG_ARCHIVE_BYTES` (64 MiB; C-11 / W5.2).
+pub const MAX_TPLPKG_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UNCOMPRESSED_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_ENTRIES: usize = 10_000;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
@@ -110,7 +111,7 @@ pub fn scan_tplpkg_bytes_with_spec(
 ) -> Result<ScanReport, CloudError> {
     if bytes.is_empty() || bytes.len() > MAX_TPLPKG_BYTES {
         return Err(CloudError::BadRequest(
-            "模板包体积须在 1B~25MB 之间".to_string(),
+            "模板包体积须在 1B~64MB 之间".to_string(),
         ));
     }
 

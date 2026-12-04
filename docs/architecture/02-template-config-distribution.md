@@ -68,7 +68,8 @@ workspace.toml / deploy/docker-compose.yml
 
 ## 5. 验收标准（发布与 CI）
 
-- [ ] 打包器拒绝将镜像层 / `docker save` / 超大二进制列入 `.tplpkg`（体积与扩展名黑名单）。
-- [ ] `template.json` / 配方中的 `image:` 仅为引用字符串；解析台可列出「将拉取的镜像列表」供安全预览。
-- [ ] 官方 / 付费发布（L-C）：客户端验证须完成 pull + 健康/冒烟，证据写入 Validation Bundle（见 [04](./04-template-publish-client-validation-gate.md)）。
-- [ ] 官方与社区模板 CI：包内无镜像 blob。
+- [x] 打包器拒绝将镜像层 / `docker save` / 超大二进制列入 `.tplpkg`（体积与扩展名/魔数黑名单；W1.2）。
+- [x] `template.json` / 配方中的 `image:` 仅为引用字符串；解析台可列出「将拉取的镜像列表」供安全预览。
+- [x] 官方 / 付费发布（L-C）：客户端 Validation Bundle；云端无 Bundle 拒收；L-A 对官方/付费浮动 `latest` 警告/阻断（W2.x / W2.5）。
+- [x] 官方与社区模板 CI：包内无镜像 blob；六平台 workflow 已挂（正式 L-C smoke 证据仍归 GitHub Runner）。
+- [x] 本地/云端压缩包上限统一 **64 MiB**（W5.2 / C-11）。

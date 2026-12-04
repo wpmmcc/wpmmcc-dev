@@ -93,9 +93,9 @@
 
 ## 7. 验收清单
 
-- [ ] UI 信息架构：环境/测试/打包/Agent/版本均从「项目」进入，无「全局容器控制台」替代项目视图。
-- [ ] 创建/导入后在 **`wpmmcc.json`** 写入 `code_baseline`（无强制首 commit）。
-- [ ] 项目管理页可配置/展示 Git remote（无 remote 时引导）；推送等仍为 L3（下一轮，Q11）。
-- [ ] Agent 相关列表可按当前项目过滤。
-- [ ] 删除项目：全局默认保留卷 + 弹窗可覆盖；删卷走 L3。
-- [ ] 已有项目用模板：默认 upgrade；overwrite 显式危险（Q7）。
+- [x] 控制面以项目为主维度（三层模型见 [10](./10-review-config-template-and-relationship.md)）；环境/测试/打包/Agent/版本挂在项目下。
+- [x] 创建/导入后在 **`wpmmcc.json`** 写入强类型 `code_baseline`；pack 剥离（W1.3）；无强制首 commit。
+- [x] `project.git_remote.get/set`（set=L3）；无 remote 时可引导（W4.4）。
+- [x] brief 暴露 `recommended_agents` / `agent_runs`；Agent 台账可按项目过滤（W4.2/W4.3）。
+- [x] 删除项目：全局默认保留卷 + 弹窗可覆盖；删卷走 L3；孤儿卷墓碑（W1.5/W5.1）。
+- [x] 已有项目用模板：有 lock → upgrade；无 lock → `template.adopt`；overwrite 显式危险（W1.4）。

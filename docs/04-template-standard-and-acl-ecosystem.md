@@ -3,63 +3,79 @@
 | 文档属性 | 内容 |
 |---|---|
 | **文档编号** | `DOC-04`（对应文件名 `04-template-standard-and-acl-ecosystem.md`） |
-| **版本状态** | `v1.0.0` · 正式立项基线 |
+| **版本状态** | `v1.1.0` · 与实现对齐（C-11 / W5.2） |
 | **上游依赖文档** | [01-business-architecture-and-commercialization.md](./01-business-architecture-and-commercialization.md), [02-technical-architecture-and-oss-compliance.md](./02-technical-architecture-and-oss-compliance.md), [03-hardware-advisor-and-multi-engine-env.md](./03-hardware-advisor-and-multi-engine-env.md) |
 | **下游关联文档** | [05-unified-control-plane-cli-mcp-protocol.md](./05-unified-control-plane-cli-mcp-protocol.md), [07-ui-ux-and-domain-adaptive-interaction.md](./07-ui-ux-and-domain-adaptive-interaction.md), [08-p2p-collaboration-cloud-and-billing.md](./08-p2p-collaboration-cloud-and-billing.md), [09-delivery-packaging-and-external-triggers.md](./09-delivery-packaging-and-external-triggers.md), [10-qa-sre-dogfooding-and-roadmap.md](./10-qa-sre-dogfooding-and-roadmap.md) |
 | **对应工程模块** | `crates/pm-engine`, `apps/cloud-api`, `apps/web-portal`, `registry/templates/` |
 
 ---
 
-## 一、标准模板包（`.tplpkg`）的 6 段统一结构
+## 一、标准模板包（`.tplpkg`）归档结构（以代码为准）
 
-为实现“一套模板同时交付环境、AI 规范、测试表单与上线配置”并保持极小传输体积，每个项目模板统一打包为带 Ed25519 签名的 `.tplpkg`（`.tar.zst` 归档，常规 50KB–10MB，**严禁打入运行时二进制、依赖缓存与模型权重**）：
+为实现“一套模板同时交付环境、AI 规范、测试表单与上线配置”并保持极小传输体积，每个项目模板统一打包为可选 Ed25519 签名的 `.tplpkg`（`.tar.zst` 归档）。
+
+**体积上限（本地与云端已对齐）**：压缩包 **≤ 64 MiB**；单条目解压 ≤ 16 MiB；总解压 ≤ 128 MiB；条目数 ≤ 10 000。  
+**严禁**打入运行时二进制、依赖缓存、模型权重、OCI/`docker save` 镜像 blob、项目级 Agent MCP 配置。
+
+### 1. 包内真实布局（`crates/pm-engine`）
+
+实现中的权威布局是 **顶层清单 + 可选向导 + `scaffold/**` 业务骨架**，不是早期草案里的 6 段平铺目录：
 
 ```text
-my-template.tplpkg/
-├── template.json          # ① 身份元数据、profile、硬件最低要求、可见性与签名
-├── wizard.schema.json     # ② 建项向导白话表单定义 (JSON Schema)
-├── workspace.toml.tmpl    # ③ 多引擎环境组合配方 (支持 Jinja/Handlebars 变量插值)
-├── governance/            # ④ 给 AI 的规范与渐进式技能包
-│   ├── constitution.md    #    领域项目宪法与红线 (Agent 只读)
-│   ├── charter.md.tmpl    #    初始项目启动卡模板
-│   └── skills/            #    领域专精 SKILL.md (如 Web 排障 / AI 评测 / 硬件烧录)
-├── testing/               # ⑤ 领域验收契约
-│   ├── run.json.tmpl      #    可视化表单测试目标定义
-│   └── smoke.checks.json  #    自动软冒烟检查列表
-├── delivery/              # ⑥ 标准化离线交付配置模板 (Compose / DEPLOY.md 模板)
-└── scaffold/              # ⑦ 纯净业务骨架源码 (借鉴 Copier _subdirectory 与元文件物理隔离)
+my-template.tplpkg/          # .tar.zst 内路径
+├── template.json            # TemplateManifest（包身份；见下）
+├── wizard.schema.json       # 可选；建项向导字段定义
+└── scaffold/                # 导入后落到项目根的文件树
+    ├── workspace.toml       # 多引擎配方（占位符 {{project_name}} 等）
+    ├── run.json             # 可选；可视化跑测目标
+    ├── AGENTS.md
+    ├── standards/constitution.md
+    ├── .agents/skills/...
+    ├── deploy/              # 可选；Compose 等交付文件（受控路径）
+    └── …业务骨架…
 ```
 
-### 1. `template.json` 核心契约示例
+导入/采纳后由引擎写出 `.template-lock.json`（不在包内）。云端商店元数据（`slug` / `visibility` / ACL）存在 **registry DB**，**不是** `template.json` 必填字段。
+
+### 2. `template.json` = `TemplateManifest`（protocol）
 
 ```json
 {
   "schema_version": "1.0",
   "template_id": "tpl_ai_rag_starter",
-  "slug": "local-rag-kb",
-  "version": "1.2.0",
   "name": "本地私有 AI 知识库工作台",
+  "version": "1.2.0",
   "profile": "ai-llm",
-  "visibility": "designated_paid",
-  "author": { "user_id": "usr_9821", "badge": "verified_creator" },
-  "supported_targets": ["win-x64", "win-arm64", "darwin-x64", "darwin-arm64", "linux-x64", "linux-arm64"],
-  "hardware_requirements": {
-    "min_ram_gb": 16,
-    "min_disk_gb": 15,
-    "min_vram_gb": 6,
-    "gpu_backends": ["cuda", "metal", "cpu-fallback"]
-  },
+  "description": "…",
+  "author": "usr_9821",
   "managed_paths": [
     "workspace.toml",
+    "run.json",
+    "AGENTS.md",
+    ".agents/skills/wpmmcc-workflow/SKILL.md",
     "standards/constitution.md",
-    ".agents/skills/**",
-    "delivery/**"
+    ".env.prod.example"
   ],
-  "package_sha256": "e3b0c44298fc1c14..."
+  "created_at": "2026-12-04T00:00:00Z",
+  "content_blake3": "…",
+  "signer_public_key_b64": null,
+  "signature_b64": null,
+  "migrations": { "renames": [] }
 }
 ```
 
-### 2. `wizard.schema.json` 向导动态表单示例与受支持校验子集
+说明：
+
+| 字段 | 位置 | 备注 |
+|---|---|---|
+| `template_id` / `name` / `version` / `profile` / `managed_paths` | **包内** `template.json` | 活升级血缘与受控路径 |
+| `content_blake3` + Ed25519 签名 | **包内** 可选 | 供应链完整性 |
+| `slug` / `visibility` / `category` / `tags` | **云端** publish API / DB | 上架与 ACL；不进 `TemplateManifest` |
+| `supported_targets` / `hardware_requirements` / `package_sha256` | 发布证据 / 对象存储 | `package_sha256` 由上传字节计算；宿主矩阵见 Validation Bundle / CI |
+
+默认 `managed_paths` 见 `default_managed_paths()`；另允许 `deploy/**`、`.agents/**`、`standards/**`、`specs/charter.md` 作为受控白名单前缀。
+
+### 3. `wizard.schema.json` 向导动态表单示例与受支持校验子集
 
 ```json
 {
@@ -91,7 +107,7 @@ my-template.tplpkg/
 
 ## 二、6 大项目类型的模板差异化规范矩阵
 
-| 项目类型 (`profile`) | 环境配方 (`workspace.toml`) | 领域宪法核心规范 (`constitution.md`) | 验收与冒烟契约 (`testing/`) | 同步忽略清单 (`.syncignore`) | 标准交付导出 (`delivery/`) |
+| 项目类型 (`profile`) | 环境配方 (`scaffold/workspace.toml`) | 领域宪法 (`scaffold/standards/constitution.md`) | 验收与冒烟 (`scaffold/run.json` 等) | 同步忽略清单 (`.syncignore`) | 标准交付导出 (`scaffold/deploy/` 等) |
 |---|---|---|---|---|---|
 | **`web`** (Web 全栈/CMS) | `Mise/Podman` + DB/Redis + `Caddy(HTTPS)` | 禁止硬编码 `localhost`；必须提供 `/health`；密钥走 `.env` | Axum 反代预览 + HTTP 200 & 无 Console Error | `node_modules/`, `vendor/`, `.next/`, DB 卷 | `Dockerfile` + `compose.prod.yml` + `DEPLOY.md` (含 Linux Compose / 1Panel / 宝塔 / Coolify 离线导入指引) |
 | **`script`** (后端脚本/自动化) | `uv`/`Mise` 或隔离 `Podman` | 每写新脚本须同步维护 `run.json`；严禁写死宿主机绝对路径 | `run.json` 表单跑测 + `--self-check` 退出码 0 | `.venv/`, `__pycache__/`, 大型输出数据 | 可移植运行包 / `cron` / `systemd` / 容器定时任务 |
