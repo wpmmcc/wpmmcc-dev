@@ -48,13 +48,23 @@ Fail-Closed：任一 **error** → 禁止导入完成、禁止发布、禁止 MC
 
 ---
 
-## 3. 落点（工程，Q1=A 已锁定）
+## 3. 落点（工程，Q1=A / C-09 / W3.5）
 
 ```text
-crates/pm-engine（或后续拆出 crates/recipe-parser）
-  ├─ 解析 template.json / workspace.toml / compose 片段 / run.json
-  ├─ 渲染 .tmpl + wizard 答案
-  └─ validate_template_recipes / 安全预览
+crates/recipe-parser          ← 叶子 crate（仅依赖 protocol）
+  ├─ WorkspaceRecipe / ServiceSpec
+  ├─ normalize_provider_name / SUPPORTED_PROVIDER_ALIASES
+  ├─ parse_and_validate_workspace_recipe（严格）
+  └─ collect_workspace_toml_scan_errors（云端静态：schema + provider 白名单）
+
+crates/env-providers
+  └─ 再导出类型；编排 prepare/up 消费已校验 Recipe
+
+crates/pm-engine
+  └─ validate_template_recipes / 安全预览 → 调 env-providers / recipe-parser
+
+apps/cloud-api
+  └─ template_scan 用 recipe-parser 静态扫描（去掉手抄白名单）
 
 被谁调用
   ├─ 桌面：创建/导入预览、发布前验证
@@ -63,7 +73,7 @@ crates/pm-engine（或后续拆出 crates/recipe-parser）
   └─ env-providers：只消费已校验 Recipe，不重复发明解析语义
 ```
 
-**云端**：仅元数据、配额、ACL、包签名与 Validation Bundle **核验**；**不做**权威「本机能否拉起」解析。可用性以客户端门禁为准（见 [04](./04-template-publish-client-validation-gate.md)）。
+**云端**：仅元数据、配额、ACL、包签名、Validation Bundle **核验**与配方**结构**预检；**不做**权威「本机能否拉起」解析。可用性以客户端门禁为准（见 [04](./04-template-publish-client-validation-gate.md)）。
 
 ---
 

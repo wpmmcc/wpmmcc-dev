@@ -24,28 +24,6 @@ const REQUIRED_CORE_FILES: &[&str] = &[
     "scaffold/standards/constitution.md",
 ];
 
-const ALLOWED_WORKSPACE_PROVIDERS: &[&str] = &[
-    "mise",
-    "local-process",
-    "native",
-    "uv",
-    "podman-compose",
-    "docker-compose",
-    "compose",
-    "caddy",
-    "ollama",
-    "flutter",
-    "fvm",
-    "gradle-android",
-    "gradle",
-    "android",
-    "platformio",
-    "pio",
-    "embedded-hw",
-    "arduino-cli",
-    "arduino",
-];
-
 static RE_SECRET_SK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"sk-[A-Za-z0-9_-]{12,}").expect("valid regex"));
 static RE_SECRET_GHP: LazyLock<Regex> =
@@ -347,54 +325,7 @@ fn validate_workspace_toml(bytes: &[u8], errors: &mut Vec<String>) {
         errors.push("scaffold/workspace.toml 必须为有效 UTF-8 文本".to_string());
         return;
     };
-    let val = match toml::from_str::<toml::Value>(toml_str) {
-        Ok(v) => v,
-        Err(e) => {
-            errors.push(format!("scaffold/workspace.toml TOML 解析失败: {e}"));
-            return;
-        }
-    };
-    let Some(table) = val.as_table() else {
-        errors.push("scaffold/workspace.toml 根结构必须为 TOML 表".to_string());
-        return;
-    };
-    match table.get("schema_version").and_then(|v| v.as_str()) {
-        Some("1.0") => {}
-        Some(other) => errors.push(format!(
-            "scaffold/workspace.toml 的 schema_version 必须为 \"1.0\"（收到: `{other}`）"
-        )),
-        None => errors.push(
-            "scaffold/workspace.toml 缺少必需的字符串字段 `schema_version = \"1.0\"`".to_string(),
-        ),
-    }
-    if let Some(services_val) = table.get("services") {
-        let Some(services) = services_val.as_array() else {
-            errors.push("scaffold/workspace.toml 的 `services` 字段必须为表数组 `[[services]]`".to_string());
-            return;
-        };
-        for (idx, svc) in services.iter().enumerate() {
-            let Some(svc_tbl) = svc.as_table() else {
-                errors.push(format!(
-                    "scaffold/workspace.toml 的 services[{idx}] 必须为 TOML 表"
-                ));
-                continue;
-            };
-            match svc_tbl
-                .get("provider")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(prov) if ALLOWED_WORKSPACE_PROVIDERS.contains(&prov) => {}
-                Some(unsupported) => errors.push(format!(
-                    "scaffold/workspace.toml 的 services[{idx}].provider `{unsupported}` 不在受支持白名单内"
-                )),
-                None => errors.push(format!(
-                    "scaffold/workspace.toml 的 services[{idx}] 缺少有效的字符串字段 `provider`"
-                )),
-            }
-        }
-    }
+    errors.extend(wpmmcc_recipe_parser::collect_workspace_toml_scan_errors(toml_str));
 }
 
 fn validate_run_json(bytes: &[u8], errors: &mut Vec<String>) {
@@ -1025,7 +956,7 @@ mod tests {
         }
 
         // Accept every allowed provider
-        for good_prov in ALLOWED_WORKSPACE_PROVIDERS {
+        for good_prov in wpmmcc_recipe_parser::SUPPORTED_PROVIDER_ALIASES {
             let ws = format!(
                 "schema_version = \"1.0\"\n[[services]]\nid = \"svc\"\nprovider = \"{good_prov}\"\n"
             );

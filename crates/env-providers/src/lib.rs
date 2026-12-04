@@ -9,7 +9,7 @@ pub use toml;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+#[cfg(test)]
 use wpmmcc_protocol::ProjectProfile;
+pub use wpmmcc_recipe_parser::{ServiceSpec, WorkspaceRecipe, is_compose_provider};
 
 const MAX_EXCERPT_LINES: usize = 50;
 const MAX_EXCERPT_BYTES: usize = 4096;
@@ -47,53 +49,10 @@ pub enum EnvError {
     Cancelled(String),
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct WorkspaceRecipe {
-    pub schema_version: String,
-    pub profile: ProjectProfile,
-    #[serde(default)]
-    pub services: Vec<ServiceSpec>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub extensions: BTreeMap<String, toml::Value>,
-    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub extra_unknown_fields: BTreeMap<String, toml::Value>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct ServiceSpec {
-    pub id: String,
-    pub label: String,
-    pub provider: String,
-    #[serde(default = "default_workdir")]
-    pub workdir: String,
-    #[serde(default)]
-    pub prepare_cmd: Option<String>,
-    #[serde(default)]
-    pub start_cmd: Option<String>,
-    #[serde(default)]
-    pub health_url: Option<String>,
-    #[serde(default)]
-    pub compose_file: Option<String>,
-    #[serde(default, alias = "service_name")]
-    pub compose_service: Option<String>,
-    #[serde(default)]
-    pub models: Vec<String>,
-    #[serde(default)]
-    pub optional: bool,
-    #[serde(default)]
-    pub port: Option<u32>,
-    #[serde(default)]
-    pub runtimes: BTreeMap<String, String>,
-    #[serde(default)]
-    pub exec_allowlist: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub extensions: BTreeMap<String, toml::Value>,
-    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub extra_unknown_fields: BTreeMap<String, toml::Value>,
-}
-
-fn default_workdir() -> String {
-    ".".to_string()
+impl From<wpmmcc_recipe_parser::RecipeError> for EnvError {
+    fn from(err: wpmmcc_recipe_parser::RecipeError) -> Self {
+        EnvError::Recipe(err.0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -150,129 +109,19 @@ pub trait EnvironmentProvider: Send + Sync {
     async fn health(&self, ctx: &EnvContext, spec: &ServiceSpec) -> ServiceHealth;
 }
 
-/// Return true if `provider` refers to an OCI Compose provider (`podman-compose`, `docker-compose`, or `compose`).
-pub fn is_compose_provider(provider: &str) -> bool {
-    matches!(provider.trim(), "podman-compose" | "docker-compose" | "compose")
-}
-
 /// Normalize supported provider names & aliases, explicitly rejecting unsupported or unimplemented engines.
 pub fn normalize_provider_name(provider: &str) -> Result<&'static str, EnvError> {
-    match provider.trim() {
-        "mise" | "local-process" | "native" => Ok("mise"),
-        "uv" => Ok("uv"),
-        "podman-compose" | "docker-compose" | "compose" => Ok("podman-compose"),
-        "caddy" => Ok("caddy"),
-        "ollama" => Ok("ollama"),
-        "flutter" | "fvm" => Ok("flutter"),
-        "gradle-android" | "gradle" | "android" => Ok("gradle-android"),
-        "platformio" | "pio" | "embedded-hw" => Ok("platformio"),
-        "arduino-cli" | "arduino" => Ok("arduino-cli"),
-        other => Err(EnvError::Recipe(format!(
-            "不支持或未实现的环境引擎 `{other}`；仅支持 mise / uv / podman-compose / docker-compose / compose / caddy / ollama / flutter / gradle-android / platformio / arduino-cli"
-        ))),
-    }
-}
-
-fn validate_relative_recipe_path(raw: &str, field_name: &str, service_id: &str) -> Result<(), EnvError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(EnvError::Recipe(format!(
-            "服务 `{service_id}` 的 `{field_name}` 不能为空"
-        )));
-    }
-    if trimmed.contains('\0')
-        || trimmed.starts_with('/')
-        || trimmed.starts_with('\\')
-        || (trimmed.len() >= 2
-            && trimmed.as_bytes()[0].is_ascii_alphabetic()
-            && trimmed.as_bytes()[1] == b':')
-    {
-        return Err(EnvError::Recipe(format!(
-            "服务 `{service_id}` 的 `{field_name}` 必须为项目内相对路径，禁止绝对路径: {trimmed}"
-        )));
-    }
-    let p = Path::new(trimmed);
-    if p.is_absolute()
-        || p.components().any(|c| {
-            matches!(
-                c,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-        || trimmed.split(['/', '\\']).any(|seg| seg == "..")
-    {
-        return Err(EnvError::Recipe(format!(
-            "服务 `{service_id}` 的 `{field_name}` 包含越界路径片段 `..`: {trimmed}"
-        )));
-    }
-    Ok(())
+    wpmmcc_recipe_parser::normalize_provider_name(provider).map_err(Into::into)
 }
 
 /// Strictly validate a parsed `WorkspaceRecipe` (schema version, unknown fields, supported providers, sandbox paths).
 pub fn validate_workspace_recipe(recipe: &WorkspaceRecipe) -> Result<(), EnvError> {
-    if recipe.schema_version.trim() != "1.0" {
-        return Err(EnvError::Recipe(format!(
-            "不支持的 workspace.toml schema_version `{}`，当前仅支持 \"1.0\"",
-            recipe.schema_version
-        )));
-    }
-    if !recipe.extra_unknown_fields.is_empty() {
-        let keys: Vec<&str> = recipe
-            .extra_unknown_fields
-            .keys()
-            .map(String::as_str)
-            .collect();
-        return Err(EnvError::Recipe(format!(
-            "workspace.toml 包含不支持的顶级字段: {}（扩展元数据请放入 [extensions]）",
-            keys.join(", ")
-        )));
-    }
-    for svc in &recipe.services {
-        if svc.id.trim().is_empty() {
-            return Err(EnvError::Recipe("workspace.toml 服务 id 不能为空".to_string()));
-        }
-        if !svc.extra_unknown_fields.is_empty() {
-            let keys: Vec<&str> = svc
-                .extra_unknown_fields
-                .keys()
-                .map(String::as_str)
-                .collect();
-            return Err(EnvError::Recipe(format!(
-                "workspace.toml 服务 `{}` 包含不支持的字段: {}（扩展字段请放入 [services.extensions]）",
-                svc.id,
-                keys.join(", ")
-            )));
-        }
-        normalize_provider_name(&svc.provider)?;
-        validate_relative_recipe_path(&svc.workdir, "workdir", &svc.id)?;
-        if let Some(cf) = svc.compose_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            validate_relative_recipe_path(cf, "compose_file", &svc.id)?;
-        }
-        if let Some(cs) = svc
-            .compose_service
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && (cs.starts_with('-')
-                || !cs
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-        {
-            return Err(EnvError::Recipe(format!(
-                "服务 `{}` 的 compose_service `{cs}` 包含非法字符",
-                svc.id
-            )));
-        }
-    }
-    Ok(())
+    wpmmcc_recipe_parser::validate_workspace_recipe(recipe).map_err(Into::into)
 }
 
 /// Parse and strictly validate raw `workspace.toml` text.
 pub fn parse_and_validate_workspace_recipe(raw: &str) -> Result<WorkspaceRecipe, EnvError> {
-    let recipe: WorkspaceRecipe =
-        toml::from_str(raw).map_err(|e| EnvError::Recipe(e.to_string()))?;
-    validate_workspace_recipe(&recipe)?;
-    Ok(recipe)
+    wpmmcc_recipe_parser::parse_and_validate_workspace_recipe(raw).map_err(Into::into)
 }
 
 /// Parse and strictly validate `<project_root>/workspace.toml`.

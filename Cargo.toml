@@ -4,6 +4,7 @@ members = [
     "crates/protocol",
     "crates/hw-advisor",
     "crates/runtime-mgr",
+    "crates/recipe-parser",
     "crates/env-providers",
     "crates/preview-proxy",
     "crates/agent-adapters",
@@ -33,6 +34,7 @@ unsafe_code = "forbid"
 wpmmcc-protocol = { path = "crates/protocol" }
 wpmmcc-hw-advisor = { path = "crates/hw-advisor" }
 wpmmcc-runtime-mgr = { path = "crates/runtime-mgr" }
+wpmmcc-recipe-parser = { path = "crates/recipe-parser" }
 wpmmcc-env-providers = { path = "crates/env-providers" }
 wpmmcc-preview-proxy = { path = "crates/preview-proxy" }
 wpmmcc-agent-adapters = { path = "crates/agent-adapters" }

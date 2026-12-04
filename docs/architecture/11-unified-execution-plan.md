@@ -53,7 +53,7 @@
 | W3.2 | 公开仓 clone + DetectionReport（S3-3） | ✅ | `github.soft_scan`；Compose>Dockerfile；clone 失败软返回 |
 | W3.3 | 缺失才写治理文件 / gitignore（C-13） | ✅ | `ensure_missing_governance_files` + `--ensure-governance` |
 | W3.4 | 「尝试启动」手动（S3-4，Q13） | ✅ | Soft Scan / 建项默认不 up；启动仍走既有 `env up`（L3） |
-| W3.5 | `recipe-parser` 抽出（S3-1，可与 W3 前期并行设计） | ⬜ | cloud 去重 |
+| W3.5 | `recipe-parser` 抽出（S3-1，可与 W3 前期并行设计） | ✅ | `crates/recipe-parser`；cloud 去手抄白名单 |
 
 ### W4 — 项目管理 ↔ Agent
 
@@ -76,8 +76,8 @@
 
 ## 3. 当前执行指针
 
-- **已完成**：W1–W5.3（含 DOC-04 v1.1、云端 64 MiB、S0 勾选）  
-- **下一件**：W3.5 抽出 `crates/recipe-parser`；W2.4 完整 L-C smoke 证据仍归 GitHub Runner  
+- **已完成**：W1–W5.3 + W3.5（`crates/recipe-parser`）  
+- **下一件**：W2.4 完整 L-C smoke 证据归 GitHub Runner；可选加深 recipe-parser（compose 片段）  
 - **本机**：只写代码与单测；矩阵验收留给 GitHub Runner
 
 ---

@@ -193,7 +193,7 @@ S4 requirements
 | **S0** | ✅ 完成 | 文档 10 + Q15–Q19；01/02/04/05 验收勾选；DOC-04 v1.1（W5.2/W5.3） |
 | **S1** | 进行中 | S1-1/2(L-B)/4/6–10/12–13 已落地；S1-3 L-C 本机 Fail-Closed，正式证据待 S2 |
 | **S2** | 进行中 | `template-flow-6platform` 已挂；完整 L-C smoke 证据待 Runner |
-| **S3** | 进行中 | Soft Scan / governance / git remote / 孤儿卷已落地；**recipe-parser 抽出待 W3.5** |
+| **S3** | 进行中 | Soft Scan / governance / git remote / 孤儿卷 / **recipe-parser（W3.5）** 已落地 |
 | **S4** | 部分 | S4-2/4 已做；S4-1/3 可选 |
 
 修订：2026-12-04 — 按产品确认「模板不调整、标准化关系流程、测试改 GitHub 六平台」改版；吸收文档 10 的 C-01～C-13。  

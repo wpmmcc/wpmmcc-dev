@@ -1,0 +1,17 @@
+[package]
+name = "wpmmcc-recipe-parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Leaf crate: workspace.toml recipe types, provider whitelist, and static/strict validation (C-09 / W3.5)"
+
+[lints]
+workspace = true
+
+[dependencies]
+wpmmcc-protocol = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }

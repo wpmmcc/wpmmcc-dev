@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 wpmmcc-protocol = { workspace = true }
+wpmmcc-recipe-parser = { workspace = true }
 wpmmcc-p2p-sync = { workspace = true }
 axum = { workspace = true }
 reqwest = { workspace = true }
