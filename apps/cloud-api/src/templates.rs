@@ -489,6 +489,12 @@ pub async fn admin_publish_official_version(
                 .to_string(),
         ));
     }
+    if !scan_report.floating_image_refs.is_empty() {
+        return Err(CloudError::BadRequest(format!(
+            "官方模板禁止浮动镜像标签（S1-12）: {}",
+            scan_report.floating_image_refs.join("; ")
+        )));
+    }
     if scan_report.flagged_for_review {
         return Err(CloudError::BadRequest(format!(
             "官方模板安全扫描发现可疑脚本或高危命令，禁止上架: {}",
@@ -605,6 +611,14 @@ pub async fn publish_template_version(
                 .to_string(),
         ));
     }
+    if (target.is_official || target.visibility == "designated_paid")
+        && !scan_report.floating_image_refs.is_empty()
+    {
+        return Err(CloudError::BadRequest(format!(
+            "付费/官方模板禁止浮动镜像标签（S1-12）: {}",
+            scan_report.floating_image_refs.join("; ")
+        )));
+    }
     let scan_json = serde_json::to_string(&scan_report)?;
     let (status, review_status) = if scan_report.flagged_for_review {
         ("pending_review", "pending_review")
@@ -705,6 +719,12 @@ async fn publish_template_bytes(
             "严格发布模式下必须上传通过结构与配方规范校验的有效 ZSTD (.tplpkg) 归档包"
                 .to_string(),
         ));
+    }
+    if visibility == "designated_paid" && !scan_report.floating_image_refs.is_empty() {
+        return Err(CloudError::BadRequest(format!(
+            "付费模板禁止浮动镜像标签（S1-12）: {}",
+            scan_report.floating_image_refs.join("; ")
+        )));
     }
     let scan_json = serde_json::to_string(&scan_report)?;
     let (status, review_status) = if scan_report.flagged_for_review {
@@ -839,6 +859,12 @@ async fn publish_official_template_bytes(
             "严格发布模式下必须上传通过结构与配方规范校验的有效 ZSTD (.tplpkg) 归档包"
                 .to_string(),
         ));
+    }
+    if !scan_report.floating_image_refs.is_empty() {
+        return Err(CloudError::BadRequest(format!(
+            "官方模板禁止浮动镜像标签（S1-12）: {}",
+            scan_report.floating_image_refs.join("; ")
+        )));
     }
     if scan_report.flagged_for_review {
         return Err(CloudError::BadRequest(format!(

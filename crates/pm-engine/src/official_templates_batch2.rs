@@ -502,7 +502,7 @@ BOOKSTACK_APP_KEY=""
                 "deploy/docker-compose.yml",
                 r#"services:
   bookstack:
-    image: lscr.io/linuxserver/bookstack:latest
+    image: lscr.io/linuxserver/bookstack:version-v25.05.1
     restart: unless-stopped
     depends_on:
       db:
@@ -2122,7 +2122,7 @@ UMAMI_APP_SECRET=""
                 "deploy/docker-compose.yml",
                 r#"services:
   umami:
-    image: ghcr.io/umami-software/umami:postgresql-latest
+    image: ghcr.io/umami-software/umami:postgresql-v2.15.1
     restart: unless-stopped
     depends_on:
       db:

@@ -82,6 +82,9 @@ pub struct ScanReport {
     pub detected_profile: Option<String>,
     pub has_wizard_schema: bool,
     pub missing_required_files: Vec<String>,
+    /// Floating OCI tags (`:latest`, `*-latest`, untagged, …). Paid/official publish Fail-Closed.
+    #[serde(default)]
+    pub floating_image_refs: Vec<String>,
 }
 
 /// Validate that a template `profile` matches one of the 6 canonical domain slugs.
@@ -112,6 +115,7 @@ pub fn scan_tplpkg_bytes_with_spec(
     }
 
     let mut warnings = Vec::new();
+    let mut floating_image_refs = Vec::new();
     let raw_text = String::from_utf8_lossy(bytes);
     scan_text_for_secrets(&raw_text, "raw_package")?;
     collect_suspicious_commands(&raw_text, "raw_package", &mut warnings);
@@ -192,6 +196,7 @@ pub fn scan_tplpkg_bytes_with_spec(
                 let text = String::from_utf8_lossy(&entry_buf);
                 scan_text_for_secrets(&text, &raw_path)?;
                 collect_suspicious_commands(&text, &raw_path, &mut warnings);
+                collect_floating_image_refs(&text, &raw_path, &mut floating_image_refs);
 
                 let norm_path = normalize_archive_path(&raw_path);
                 match norm_path.as_str() {
@@ -313,6 +318,7 @@ pub fn scan_tplpkg_bytes_with_spec(
         detected_profile,
         has_wizard_schema,
         missing_required_files,
+        floating_image_refs,
     })
 }
 
@@ -548,6 +554,68 @@ fn scan_text_for_secrets(text: &str, location: &str) -> Result<(), CloudError> {
         )));
     }
     Ok(())
+}
+
+fn collect_floating_image_refs(text: &str, location: &str, out: &mut Vec<String>) {
+    let lower_loc = location.to_ascii_lowercase();
+    let scan = lower_loc.ends_with(".yml")
+        || lower_loc.ends_with(".yaml")
+        || lower_loc.ends_with(".toml")
+        || lower_loc.contains("compose")
+        || lower_loc.ends_with("dockerfile");
+    if !scan {
+        return;
+    }
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let value = if lower.starts_with("image:") {
+            Some(trimmed["image:".len()..].trim())
+        } else if lower.starts_with("image =") {
+            Some(trimmed["image =".len()..].trim())
+        } else if lower.starts_with("from ") {
+            Some(
+                trimmed["from ".len()..]
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(""),
+            )
+        } else {
+            None
+        };
+        let Some(raw) = value else { continue };
+        let cleaned = raw
+            .trim_matches(|c| c == '"' || c == '\'' || c == ',')
+            .trim();
+        if cleaned.is_empty() || cleaned.starts_with('$') || cleaned.starts_with('{') {
+            continue;
+        }
+        if is_floating_image_ref(cleaned) {
+            let entry = format!("{cleaned} ({location})");
+            if !out.iter().any(|e| e == &entry) {
+                out.push(entry);
+            }
+        }
+    }
+}
+
+fn is_floating_image_ref(image_ref: &str) -> bool {
+    if image_ref.contains("@sha256:") {
+        return false;
+    }
+    let name_and_tag = image_ref.rsplit('/').next().unwrap_or(image_ref);
+    match name_and_tag.rsplit_once(':') {
+        None => true,
+        Some((_, tag)) => {
+            let tag_l = tag.to_ascii_lowercase();
+            matches!(
+                tag_l.as_str(),
+                "latest" | "main" | "master" | "nightly" | "stable" | "edge" | "dev" | "develop"
+            ) || tag_l.ends_with("-latest")
+                || tag_l.ends_with("_latest")
+        }
+    }
 }
 
 fn collect_suspicious_commands(text: &str, location: &str, warnings: &mut Vec<String>) {

@@ -1,0 +1,133 @@
+name: Template Flow 6-Platform (L-B / L-C evidence)
+
+# Formal acceptance for template validate harness (architecture 11 W2.4 / Q16).
+# Local machines are for development only — this matrix is the release gate.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "crates/pm-engine/**"
+      - "crates/protocol/**"
+      - "crates/app-cli/**"
+      - "crates/core-bus/**"
+      - "apps/cloud-api/src/template*.rs"
+      - ".github/workflows/template-flow-6platform.yml"
+      - "scripts/template-flow-validate.sh"
+  pull_request:
+    paths:
+      - "crates/pm-engine/**"
+      - "crates/protocol/**"
+      - "crates/app-cli/**"
+      - "crates/core-bus/**"
+      - "apps/cloud-api/src/template*.rs"
+      - ".github/workflows/template-flow-6platform.yml"
+      - "scripts/template-flow-validate.sh"
+
+jobs:
+  validate-lb:
+    name: L-B instantiate (${{ matrix.name }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: win-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: win-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - name: darwin-x64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+          - name: darwin-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build CLI
+        run: cargo build --release --target ${{ matrix.target }} -p wpmmcc-app-cli
+
+      - name: Run L-B template.validate harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/wpmmcc-dev"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            BIN="${BIN}.exe"
+          fi
+          bash scripts/template-flow-validate.sh \
+            --bin "$BIN" \
+            --level instantiate \
+            --bundle-out "validation-bundle-${{ matrix.name }}.json"
+
+      - name: Upload Validation Bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-bundle-lb-${{ matrix.name }}
+          path: validation-bundle-${{ matrix.name }}.json
+          if-no-files-found: error
+
+  validate-lc-linux:
+    name: L-C smoke scaffold (linux-x64)
+    needs: validate-lb
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build CLI
+        run: cargo build --release -p wpmmcc-app-cli
+
+      - name: Run env_live (expects Fail-Closed until full smoke wired)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Documented Fail-Closed: local/CI without archived smoke_results must not pass L-C.
+          # When W2.4 smoke is complete, this step will require passed=true + smoke_results.
+          if bash scripts/template-flow-validate.sh \
+              --bin target/release/wpmmcc-dev \
+              --level env_live \
+              --bundle-out validation-bundle-lc-linux-x64.json \
+              --allow-fail; then
+            echo "L-C harness invoked (allow-fail until full smoke lands)"
+          fi
+          test -f validation-bundle-lc-linux-x64.json
+
+      - name: Upload L-C bundle (may be passed=false)
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-bundle-lc-linux-x64
+          path: validation-bundle-lc-linux-x64.json
+          if-no-files-found: error
+
+  gate-summary:
+    name: Require L-B on all 6 platforms
+    needs: [validate-lb, validate-lc-linux]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Confirm matrix green
+        run: echo "All L-B platforms passed; L-C full smoke still tracked in W2.4 follow-up"

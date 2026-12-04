@@ -597,6 +597,19 @@ pub fn validate_template(
         }
     }
 
+    // Paid/official (L-C path) Fail-Closed on floating image tags (S1-12 / C-07).
+    let floating = preview
+        .safety_warnings
+        .iter()
+        .filter(|w| w.contains("浮动镜像标签"))
+        .cloned()
+        .collect::<Vec<_>>();
+    if level == TemplateValidationLevel::EnvLive && !floating.is_empty() {
+        for w in &floating {
+            errors.push(format!("L-A/S1-12: {w}"));
+        }
+    }
+
     if level == TemplateValidationLevel::EnvLive {
         match detect_container_engine_summary() {
             None => {
@@ -748,6 +761,79 @@ fn detect_container_engine_summary() -> Option<String> {
         }
     }
     None
+}
+
+/// Detect floating OCI image tags inside scaffold files (compose / toml / yaml).
+/// Returns `(relative_path, image_ref)` pairs.
+pub fn collect_floating_image_refs(scaffold_files: &[(String, Vec<u8>)]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (path, bytes) in scaffold_files {
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            continue;
+        };
+        let lower_path = path.to_ascii_lowercase();
+        let scan = lower_path.ends_with(".yml")
+            || lower_path.ends_with(".yaml")
+            || lower_path.ends_with(".toml")
+            || lower_path.contains("compose")
+            || lower_path.ends_with("dockerfile");
+        if !scan {
+            continue;
+        }
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let Some(raw_ref) = extract_image_ref_from_line(trimmed) else {
+                continue;
+            };
+            if is_floating_image_ref(&raw_ref) {
+                out.push((path.clone(), raw_ref));
+            }
+        }
+    }
+    out
+}
+
+fn extract_image_ref_from_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let value = if lower.starts_with("image:") {
+        trimmed.get("image:".len()..)?.trim()
+    } else if lower.starts_with("image =") {
+        trimmed.get("image =".len()..)?.trim()
+    } else if lower.starts_with("from ") {
+        trimmed
+            .get("from ".len()..)?
+            .trim()
+            .split_whitespace()
+            .next()?
+    } else {
+        return None;
+    };
+    let cleaned = value
+        .trim_matches(|c| c == '"' || c == '\'' || c == ',')
+        .trim();
+    if cleaned.is_empty() || cleaned.starts_with('$') || cleaned.starts_with('{') {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+fn is_floating_image_ref(image_ref: &str) -> bool {
+    if image_ref.contains("@sha256:") {
+        return false;
+    }
+    let name_and_tag = image_ref.rsplit('/').next().unwrap_or(image_ref);
+    match name_and_tag.rsplit_once(':') {
+        None => true,
+        Some((_, tag)) => {
+            let tag_l = tag.to_ascii_lowercase();
+            matches!(
+                tag_l.as_str(),
+                "latest" | "main" | "master" | "nightly" | "stable" | "edge" | "dev" | "develop"
+            ) || tag_l.ends_with("-latest")
+                || tag_l.ends_with("_latest")
+        }
+    }
 }
 
 /// Import a verified `.tplpkg` into `dest_dir` with placeholder substitution and `.template-lock.json`.
@@ -2642,6 +2728,13 @@ fn validate_template_recipes(
         }
     }
 
+    // 2b. Floating image tags (C-07 / S1-12): always warn in L-A.
+    for (path, image_ref) in collect_floating_image_refs(scaffold_files) {
+        safety_warnings.push(format!(
+            "浮动镜像标签 `{image_ref}`（于 `{path}`）：付费/官方发布禁止 latest 类浮动 tag，请钉死版本或 digest"
+        ));
+    }
+
     // 3. Validate `scaffold/run.json` when present via single canonical protocol parser (M-08)
     if let Some((_, bytes)) = scaffold_files.iter().find(|(p, _)| p == "run.json") {
         match std::str::from_utf8(bytes) {
@@ -3732,6 +3825,26 @@ mod tests {
         )
         .unwrap();
         atomic_write_bytes(&root.join("src/index.ts"), b"export const v = 1;\n").unwrap();
+    }
+
+    #[test]
+    fn floating_image_ref_detection() {
+        assert!(is_floating_image_ref("nginx"));
+        assert!(is_floating_image_ref("nginx:latest"));
+        assert!(is_floating_image_ref(
+            "ghcr.io/umami-software/umami:postgresql-latest"
+        ));
+        assert!(!is_floating_image_ref("nginx:1.27-alpine"));
+        assert!(!is_floating_image_ref(
+            "nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
+        let files = vec![(
+            "deploy/docker-compose.yml".to_string(),
+            b"services:\n  web:\n    image: redis:latest\n".to_vec(),
+        )];
+        let hits = collect_floating_image_refs(&files);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, "redis:latest");
     }
 
     #[test]
