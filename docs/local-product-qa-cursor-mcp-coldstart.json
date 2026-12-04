@@ -1,0 +1,35 @@
+{
+  "ok": true,
+  "steps": [
+    {
+      "name": "initialize",
+      "status": "PASS",
+      "detail": "{\"jsonrpc\": \"2.0\", \"id\": 1, \"result\": {\"protocolVersion\": \"2024-11-05\", \"capabilities\": {\"tools\": {}}, \"serverInfo\": {\"name\": \"rmcp\", \"version\": \"3.12.0\"}, \"instructions\": \"wpmmcc-dev MCP Server (contract v2.1): call get_project_brief first. Inspect preview_telemetry in get_project_brief or env_control(status) for browser console/error/fetch telemetry; use your external browser MCP (Playwright / C"
+    },
+    {
+      "name": "tools/list",
+      "status": "PASS",
+      "detail": "count=11 names=['env_control', 'get_project_brief', 'manage_issues', 'manage_operation', 'manage_spec', 'prepare_release_artifacts', 'request_user_decision', 'submit_for_testing', 'sync_project_assets', 'update_board_card', 'vcs_checkpoint']"
+    },
+    {
+      "name": "tools/call get_project_brief",
+      "status": "PASS",
+      "detail": "{\"protocol_version\":\"2.0\",\"ok\":true,\"command_id\":\"brief.get\",\"project_id\":\"proj_dc2db476ec8d45668663c65ef2cdd2f7\",\"advisory_warnings\":[],\"data\":{\"active_changes_count\":0,\"advisory_notes\":[\"当前项目规格书尚未冻结，如需求有歧义请先通过 request_user_decision 与小白确认。\",\"已启用领域宪法 standards/constitution.md（只读约束）。\"],\"board_cards_count\":0,\"charter_markdown\":\"# 项目启动卡：E2E Monorepo\\n\\n- 项目类型：`monorepo`\\n- 来源说明：官方免费模板 `official-monorepo-fullstack` (v1.0.0, `fullstack-monorepo`)\\n- 治理级别：软规范引导 + L3 人类安全红线\\n- 下一步：在外部 Agent 工具中先执行 `get"
+    },
+    {
+      "name": "tools/call env_control status",
+      "status": "PASS",
+      "detail": "{\"protocol_version\":\"2.0\",\"ok\":true,\"command_id\":\"env.control\",\"project_id\":\"proj_dc2db476ec8d45668663c65ef2cdd2f7\",\"advisory_warnings\":[],\"data\":{\"allocated_ports\":{\"api\":18331,\"db\":18332,\"web\":18330},\"compose_project_name\":\"wpmmcc-proj_dc2db476ec8d45668663c65ef2cdd2f7\",\"env_project_id\":\"proj_dc2db476ec8d45668663c65ef2cdd2f7\",\"preview_telemetry\":null,\"profile\":\"monorepo\",\"project_id\":\"proj_dc2db476ec8d45668663c65ef2cdd2f7\",\"services\":[{\"detail\":\"受管服务进程未启动 (未检测到 `mise`，可在设置托管安装)\",\"healthy\":false"
+    },
+    {
+      "name": "L3 tools not exposed",
+      "status": "PASS",
+      "detail": "[]"
+    }
+  ],
+  "project": "/Users/macos/wpmmcc-projects-product-qa-deep/03-monorepo-fullstack",
+  "mcp_command": "/Users/macos/.wpmmcc-dev-product-qa-cursor-mcp/bin/wpmmcc-dev-mcp",
+  "profile": "product-qa-cursor-mcp",
+  "cursor_mcp_global": "/Users/macos/.cursor/mcp.json",
+  "cursor_mcp_project": "/Users/macos/wpmmcc-projects-product-qa-deep/03-monorepo-fullstack/.cursor/mcp.json"
+}

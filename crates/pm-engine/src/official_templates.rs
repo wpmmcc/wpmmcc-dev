@@ -15,18 +15,33 @@ use crate::{
     template::{import_template_with_options, pack_template},
 };
 
-struct OfficialTemplateSpec {
-    id: &'static str,
-    name: &'static str,
-    version: &'static str,
-    profile: ProjectProfile,
-    category: &'static str,
-    description: &'static str,
-    tags: &'static [&'static str],
-    workspace_toml: &'static str,
-    run_json: &'static str,
-    env_example: &'static str,
-    files: &'static [(&'static str, &'static str)],
+#[path = "official_templates_batch2.rs"]
+mod official_templates_batch2;
+use official_templates_batch2::OFFICIAL_TEMPLATES_BATCH2;
+
+pub(crate) struct OfficialTemplateSpec {
+    pub(crate) id: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) version: &'static str,
+    pub(crate) profile: ProjectProfile,
+    pub(crate) category: &'static str,
+    pub(crate) description: &'static str,
+    pub(crate) tags: &'static [&'static str],
+    pub(crate) workspace_toml: &'static str,
+    pub(crate) run_json: &'static str,
+    pub(crate) env_example: &'static str,
+    pub(crate) files: &'static [(&'static str, &'static str)],
+}
+
+fn iter_official_templates() -> impl Iterator<Item = &'static OfficialTemplateSpec> {
+    OFFICIAL_TEMPLATES
+        .iter()
+        .chain(OFFICIAL_TEMPLATES_BATCH2.iter())
+}
+
+#[cfg(test)]
+fn official_template_count() -> usize {
+    OFFICIAL_TEMPLATES.len() + OFFICIAL_TEMPLATES_BATCH2.len()
 }
 
 const OFFICIAL_TEMPLATES: &[OfficialTemplateSpec] = &[
@@ -2457,8 +2472,7 @@ if __name__ == "__main__":
 
 /// List all built-in official free starter templates (100% login-free).
 pub fn list_official_templates() -> Vec<OfficialTemplateSummary> {
-    OFFICIAL_TEMPLATES
-        .iter()
+    iter_official_templates()
         .map(|spec| OfficialTemplateSummary {
             template_id: spec.id.to_string(),
             name: spec.name.to_string(),
@@ -2489,8 +2503,7 @@ pub fn instantiate_official_template_with_options(
     project_name: &str,
     allow_overwrite: bool,
 ) -> Result<TemplateImportReport, PmError> {
-    let spec = OFFICIAL_TEMPLATES
-        .iter()
+    let spec = iter_official_templates()
         .find(|s| s.id == template_id.trim())
         .ok_or_else(|| PmError::NotFound(format!("未找到官方免费模板: {template_id}")))?;
 
@@ -2603,9 +2616,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_six_profiles_have_podman_compose_service_and_15_templates_preserved() {
-        assert_eq!(list_official_templates().len(), 15);
+    fn all_six_profiles_have_podman_compose_service_and_45_templates_preserved() {
+        assert_eq!(list_official_templates().len(), 45);
+        assert_eq!(official_template_count(), 45);
         assert_eq!(OFFICIAL_TEMPLATES.len(), 15);
+        assert_eq!(OFFICIAL_TEMPLATES_BATCH2.len(), 30);
 
         let all_profiles = [
             ProjectProfile::Web,
@@ -2623,16 +2638,20 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
 
         for profile in all_profiles {
-            let matching_specs: Vec<&OfficialTemplateSpec> = OFFICIAL_TEMPLATES
-                .iter()
+            let matching_specs: Vec<&OfficialTemplateSpec> = iter_official_templates()
                 .filter(|s| s.profile == profile)
                 .collect();
-            assert!(!matching_specs.is_empty(), "no templates for {:?}", profile);
+            assert!(
+                matching_specs.len() >= 5,
+                "profile {:?} expected >=5 templates, got {}",
+                profile,
+                matching_specs.len()
+            );
 
             let mut found_compose = false;
-            for spec in matching_specs {
+            for spec in &matching_specs {
                 let dest = root.join(spec.id);
-                let _ = instantiate_official_template(spec.id, &dest, "Compose Check").unwrap();
+                let _ = instantiate_official_template(spec.id, &dest, "Compose Check").unwrap_or_else(|e| panic!("instantiate {} failed: {e}", spec.id));
                 let recipe = wpmmcc_env_providers::load_workspace_recipe(&dest).unwrap();
                 assert_eq!(recipe.profile, profile);
                 let has_compose_svc = recipe.services.iter().any(|svc| {
@@ -2674,8 +2693,13 @@ mod tests {
         let iot_compose = fs::read_to_string(iot_dir.join("deploy/docker-compose.yml")).unwrap();
         assert!(iot_compose.contains("$$SYS/broker/version"));
 
-        // ISS-19 & ISS-21: verify dynamic port placeholders & Python runtime declarations across all 15 templates
-        for spec in OFFICIAL_TEMPLATES {
+        // Batch-2 smoke: Ghost compose exists after instantiate
+        let ghost_dir = root.join("official-web-ghost-cms");
+        assert!(ghost_dir.join("deploy/docker-compose.yml").is_file());
+        assert!(ghost_dir.join("scripts/check_stack.py").is_file());
+
+        // ISS-19 & ISS-21: verify dynamic port placeholders & Python runtime declarations across all templates
+        for spec in iter_official_templates() {
             let dest = root.join(spec.id);
             let recipe = wpmmcc_env_providers::load_workspace_recipe(&dest).unwrap();
             for svc in &recipe.services {
@@ -2725,6 +2749,67 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn batch2_templates_satisfy_container_project_api_contract() {
+        // Template ↔ container ↔ project calling contract:
+        // every batch-2 template must expose podman-compose + dynamic health_url + offline check.
+        for spec in OFFICIAL_TEMPLATES_BATCH2 {
+            assert!(
+                spec.workspace_toml.contains("provider = \"podman-compose\""),
+                "{} missing podman-compose provider",
+                spec.id
+            );
+            assert!(
+                spec.workspace_toml
+                    .contains("compose_file = \"deploy/docker-compose.yml\""),
+                "{} missing compose_file contract",
+                spec.id
+            );
+            assert!(
+                spec.workspace_toml.contains("health_url")
+                    && spec.workspace_toml.contains("{{port"),
+                "{} health_url must use dynamic port placeholder",
+                spec.id
+            );
+            assert!(
+                spec.files
+                    .iter()
+                    .any(|(path, _)| *path == "deploy/docker-compose.yml"),
+                "{} missing deploy/docker-compose.yml",
+                spec.id
+            );
+            assert!(
+                spec.files
+                    .iter()
+                    .any(|(path, _)| *path == "scripts/check_stack.py"),
+                "{} missing offline scripts/check_stack.py",
+                spec.id
+            );
+            assert!(
+                !spec.workspace_toml.contains("postgres://")
+                    && !spec.workspace_toml.contains("postgresql://"),
+                "{} must not embed DB URIs in workspace.toml",
+                spec.id
+            );
+            let compose = spec
+                .files
+                .iter()
+                .find(|(path, _)| *path == "deploy/docker-compose.yml")
+                .map(|(_, body)| *body)
+                .unwrap_or("");
+            assert!(
+                !compose.contains("postgres://") && !compose.contains("postgresql://"),
+                "{} compose must not embed user:password@ DB URIs (secret firewall)",
+                spec.id
+            );
+            assert!(
+                !compose.contains("/home/"),
+                "{} compose must not contain /home/ paths (secret firewall)",
+                spec.id
+            );
+        }
     }
 
     #[test]

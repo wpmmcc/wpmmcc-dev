@@ -1,0 +1,147 @@
+[
+  {
+    "case": "free_is_paid_false",
+    "result": "PASS",
+    "detail": {
+      "email": "free-qa-355a29@local.test",
+      "email_verified": false,
+      "is_paid_member": false,
+      "max_members_per_project": 5,
+      "membership_expires_at": null,
+      "ok": true,
+      "published_templates_count": 0,
+      "published_templates_limit": 100,
+      "relay_included_bytes": 0,
+      "relay_included_gb": 0.0,
+      "relay_max_mbps": 10,
+      "relay_remaining_bytes": 0,
+      "relay_remaining_gb": 0.0,
+      "relay_topup_bytes": 0,
+      "relay_topup_gb": 0.0,
+      "relay_total_used_bytes": 0,
+      "role": "user",
+      "shared_projects_count": 0,
+      "shared_projects_limit": 100,
+      "status": "active",
+      "user_id": "usr_886ae26d6828"
+    }
+  },
+  {
+    "case": "pro_is_paid_true",
+    "result": "PASS",
+    "detail": {
+      "email": "pro-qa-355a29@local.test",
+      "email_verified": false,
+      "is_paid_member": true,
+      "max_members_per_project": 5,
+      "membership_expires_at": "2027-12-03T09:10:50.972870+00:00",
+      "ok": true,
+      "published_templates_count": 0,
+      "published_templates_limit": 100,
+      "relay_included_bytes": 1099511627776,
+      "relay_included_gb": 1024.0,
+      "relay_max_mbps": 10,
+      "relay_remaining_bytes": 1099511627776,
+      "relay_remaining_gb": 1024.0,
+      "relay_topup_bytes": 0,
+      "relay_topup_gb": 0.0,
+      "relay_total_used_bytes": 0,
+      "role": "user",
+      "shared_projects_count": 1,
+      "shared_projects_limit": 100,
+      "status": "active",
+      "user_id": "usr_9f91cad73e2b"
+    }
+  },
+  {
+    "case": "free_shared_project_blocked",
+    "result": "PASS",
+    "detail": {
+      "st": 403,
+      "body": {
+        "code": "QUOTA_EXCEEDED",
+        "error": "超出商业配额或权限限制: 共享项目协同为 $15/年 付费会员权益",
+        "ok": false
+      }
+    }
+  },
+  {
+    "case": "pro_shared_project_create",
+    "result": "PASS",
+    "detail": {
+      "key_epoch": 1,
+      "max_members": 5,
+      "name": "qa-share-pro",
+      "ok": true,
+      "shared_project_id": "shr_22bf3425d24c"
+    }
+  },
+  {
+    "case": "pro_invite_free",
+    "result": "PASS",
+    "detail": {
+      "st": 200,
+      "body": {
+        "accepted": true,
+        "message": "如果该邮箱满足协作条件，邀请已发送至对方收件箱。",
+        "ok": true,
+        "shared_project_id": "shr_22bf3425d24c",
+        "status": "invitation_submitted"
+      }
+    }
+  },
+  {
+    "case": "free_invitations_inbox",
+    "result": "PASS",
+    "detail": {
+      "st": 200,
+      "body": {
+        "invitations": [],
+        "ok": true
+      }
+    }
+  },
+  {
+    "case": "free_accept_invite",
+    "result": "FAIL",
+    "detail": {
+      "st": 200,
+      "body": {
+        "invitations": [],
+        "ok": true
+      },
+      "note": "no invitation id found"
+    }
+  },
+  {
+    "case": "list_members",
+    "result": "PASS",
+    "detail": {
+      "st": 200,
+      "body": {
+        "key_epoch": 1,
+        "members": [
+          {
+            "email": "pro-qa-355a29@local.test",
+            "last_seen_at": null,
+            "node_id": "",
+            "public_key_b64": null,
+            "role": "owner",
+            "user_id": "usr_9f91cad73e2b",
+            "workspace_manifest_blake3": null
+          }
+        ],
+        "ok": true,
+        "shared_project_id": "shr_22bf3425d24c"
+      }
+    }
+  },
+  {
+    "case": "free_template_catalog",
+    "result": "PASS",
+    "detail": {
+      "st": 200,
+      "count": 4
+    }
+  }
+]

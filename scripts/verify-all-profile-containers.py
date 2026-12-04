@@ -31,12 +31,17 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PROFILE_NAME = "container-e2e"
 WORK_ROOT = Path.home() / "wpmmcc-projects-container-e2e"
 PROFILE_DIR = Path.home() / f".wpmmcc-dev-{PROFILE_NAME}"
-CLI_BIN = REPO_ROOT / "target" / "debug" / "wpmmcc-dev"
-DESKTOP_BIN = REPO_ROOT / "target" / "debug" / "wpmmcc-desktop"
+CLI_BIN = REPO_ROOT / "target" / "release" / "wpmmcc-dev"
+DESKTOP_BIN = REPO_ROOT / "target" / "release" / "wpmmcc-desktop"
+if not CLI_BIN.is_file():
+    CLI_BIN = REPO_ROOT / "target" / "debug" / "wpmmcc-dev"
+if not DESKTOP_BIN.is_file():
+    DESKTOP_BIN = REPO_ROOT / "target" / "debug" / "wpmmcc-desktop"
 CREATED_PROJECT_IDS: list[str] = []
 UI_BRIDGE_PROC: subprocess.Popen[bytes] | None = None
 UI_BRIDGE_ADDR: str = ""
 UI_BRIDGE_TOKEN: str = ""
+KEEP_PROJECTS = False
 
 NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -55,8 +60,22 @@ def run_cmd(
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     merged_env = dict(os.environ)
+    # Ensure host uv/mise/docker remain discoverable.
+    extra_path = os.pathsep.join(
+        [
+            str(Path.home() / ".local" / "bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            merged_env.get("PATH", ""),
+        ]
+    )
+    merged_env["PATH"] = extra_path
     if env:
         merged_env.update(env)
+        if "PATH" in env:
+            merged_env["PATH"] = env["PATH"]
+        else:
+            merged_env["PATH"] = extra_path
     proc = subprocess.run(
         args,
         cwd=str(cwd) if cwd else None,
@@ -76,11 +95,23 @@ def run_cmd(
 def ensure_cli_binary() -> Path:
     if CLI_BIN.is_file() and DESKTOP_BIN.is_file():
         return CLI_BIN
-    log(f"Building wpmmcc-dev and wpmmcc-desktop binaries ...")
+    log("Building release wpmmcc-dev and wpmmcc-desktop binaries ...")
     run_cmd(
-        ["cargo", "build", "-p", "wpmmcc-app-cli", "--bin", "wpmmcc-dev", "-p", "wpmmcc-desktop", "--bin", "wpmmcc-desktop"],
+        [
+            "cargo",
+            "build",
+            "--release",
+            "-p",
+            "wpmmcc-app-cli",
+            "--bin",
+            "wpmmcc-dev",
+            "-p",
+            "wpmmcc-desktop",
+            "--bin",
+            "wpmmcc-desktop",
+        ],
         cwd=REPO_ROOT,
-        timeout=600,
+        timeout=900,
     )
     if not CLI_BIN.is_file():
         raise RuntimeError(f"Expected CLI binary not found after build: {CLI_BIN}")
@@ -526,6 +557,35 @@ def cleanup_stray_containers() -> None:
 
 
 def main() -> int:
+    global WORK_ROOT, PROFILE_DIR, PROFILE_NAME, KEEP_PROJECTS, CLI_BIN, DESKTOP_BIN
+    import argparse
+
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument(
+        "--keep",
+        action="store_true",
+        help="Keep instantiated projects on disk after verification (still stops containers)",
+    )
+    ap.add_argument(
+        "--work-root",
+        default=str(WORK_ROOT),
+        help="Directory for real project checkouts",
+    )
+    ap.add_argument(
+        "--profile",
+        default=PROFILE_NAME,
+        help="Isolated wpmmcc profile name",
+    )
+    ap.add_argument("--cli", default=str(CLI_BIN))
+    ap.add_argument("--desktop", default=str(DESKTOP_BIN))
+    args = ap.parse_args()
+    KEEP_PROJECTS = bool(args.keep)
+    WORK_ROOT = Path(args.work_root).expanduser().resolve()
+    PROFILE_NAME = args.profile
+    PROFILE_DIR = Path.home() / f".wpmmcc-dev-{PROFILE_NAME}"
+    CLI_BIN = Path(args.cli).expanduser().resolve()
+    DESKTOP_BIN = Path(args.desktop).expanduser().resolve()
+
     started_colima = False
     active_services: list[tuple[Path, str]] = []
     try:
@@ -541,6 +601,17 @@ def main() -> int:
 
         verify_all(active_services)
         log("ALL 6 PROFILES PASSED LIVE CONTAINER VERIFICATION!")
+        report = {
+            "ok": True,
+            "work_root": str(WORK_ROOT),
+            "profile": PROFILE_NAME,
+            "kept": KEEP_PROJECTS,
+            "project_ids": list(CREATED_PROJECT_IDS),
+            "projects": sorted(str(p) for p in WORK_ROOT.iterdir()) if WORK_ROOT.exists() else [],
+        }
+        out = REPO_ROOT / "docs" / "local-product-qa-deep-containers.json"
+        out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        log(f"Wrote report {out}")
         return 0
     finally:
         log("Running cleanup ...")
@@ -563,10 +634,15 @@ def main() -> int:
         except Exception as exc:
             log(f"  stray container cleanup warning: {exc}")
 
-        for path in (WORK_ROOT, PROFILE_DIR):
-            if path.exists():
-                shutil.rmtree(path, ignore_errors=True)
-                log(f"  removed {path}")
+        if KEEP_PROJECTS:
+            log(f"  keeping projects at {WORK_ROOT}")
+            if PROFILE_DIR.exists():
+                log(f"  keeping profile data at {PROFILE_DIR}")
+        else:
+            for path in (WORK_ROOT, PROFILE_DIR):
+                if path.exists():
+                    shutil.rmtree(path, ignore_errors=True)
+                    log(f"  removed {path}")
 
         if started_colima:
             colima_bin = shutil.which("colima")

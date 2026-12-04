@@ -1863,7 +1863,10 @@ async fn idempotency_lookup_response(
     resp
 }
 
-fn reconstruct_envelope_from_operation(op: &OperationRecord) -> CommandEnvelope<serde_json::Value> {
+/// Reconstruct a command envelope from a persisted operation (CLI/MCP A6 wait path).
+pub fn reconstruct_envelope_from_operation(
+    op: &OperationRecord,
+) -> CommandEnvelope<serde_json::Value> {
     if !op.state.is_terminal() {
         return CommandEnvelope::failure(
             &op.command_id,
@@ -2528,7 +2531,9 @@ impl OwnerClient {
         cli_bin_override: Option<&Path>,
         safe_mode: bool,
     ) -> Result<Self, CommandError> {
-        let http = build_owner_http_client(Duration::from_secs(60))?;
+        // env.control (compose pull/up) routinely exceeds 60s; keep socket open and rely on
+        // A6 wait_operation polling if the first response still times out.
+        let http = build_owner_http_client(Duration::from_secs(600))?;
         let probe_http = build_owner_http_client(Duration::from_millis(500))?;
         let cleaned_secret = ui_secret
             .map(str::trim)
@@ -2718,6 +2723,8 @@ impl OwnerClient {
             Ok(r) => r,
             Err(e) if e.is_timeout() => {
                 // A6: Distinguish HTTP read timeout from a dead owner before surfacing OwnerUnavailable.
+                // For long env.control (image pull / compose up), keep polling the same idempotency
+                // key until the operation reaches a terminal state instead of returning RESOURCE_BUSY.
                 let probe_http = build_owner_http_client(Duration::from_secs(2))?;
                 if probe_owner_health(&probe_http, &self.info, &self.profile)
                     .await
@@ -2726,10 +2733,22 @@ impl OwnerClient {
                     if let Some(key) = idempotency_key.map(str::trim).filter(|s| !s.is_empty())
                         && let Ok(Some(op)) = self.get_operation_by_idempotency_key(key).await
                     {
-                        let envelope = reconstruct_envelope_from_operation(&op);
+                        // Continue A6 wait/poll until terminal (env.control image pulls often > HTTP timeout).
+                        let mut current = op;
+                        let deadline =
+                            tokio::time::Instant::now() + Duration::from_secs(15 * 60);
+                        while !current.state.is_terminal()
+                            && tokio::time::Instant::now() < deadline
+                        {
+                            let waited = self
+                                .wait_operation(&current.operation_id, MAX_BOUNDED_WAIT_MS)
+                                .await?;
+                            current = waited.operation;
+                        }
+                        let envelope = reconstruct_envelope_from_operation(&current);
                         return Ok(OwnerDispatchResponse {
-                            operation_id: op.operation_id,
-                            state: op.state,
+                            operation_id: current.operation_id,
+                            state: current.state,
                             envelope,
                         });
                     }

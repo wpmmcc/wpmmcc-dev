@@ -94,3 +94,24 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
+
+# Disk / rebuild tradeoffs (local `target/` peaked ~118Gi; ~106Gi was debug/deps DWARF):
+# - Packaging uses `--release` and keeps `target/release/{deps,build}` warm (speed unchanged).
+# - Dev/test use line-tables only so debug artifacts stop dominating the disk.
+# - Do not enable LTO here: it would slow release packaging rebuilds.
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.build-override]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = true
+
+[profile.release]
+strip = "symbols"
+lto = false
+codegen-units = 16
+incremental = false

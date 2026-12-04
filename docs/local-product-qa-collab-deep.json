@@ -1,0 +1,104 @@
+{
+  "ok": true,
+  "passed": 18,
+  "failed": 0,
+  "checks": [
+    {
+      "name": "paired cloud-api health",
+      "status": "PASS",
+      "detail": "{'free_tier_requires_login': False, 'object_store': 'local', 'ok': True, 'service': 'wpmmcc-cloud-api', 'storage_backend': 'sqlite'}"
+    },
+    {
+      "name": "CLI p2p identity (sender)",
+      "status": "PASS",
+      "detail": "nd_a693082a2004ee2d0a1fc41ec67870e2"
+    },
+    {
+      "name": "Desktop dispatch p2p_identity (receiver)",
+      "status": "PASS",
+      "detail": "{\"protocol_version\": \"2.0\", \"ok\": true, \"command_id\": \"p2p.identity\", \"project_id\": null, \"advisory_warnings\": [], \"data\": {\"node_id\": \"nd_6f6ed501bdac32e8055409ba8f847d35\", \"preferred_mode\": \"direct_p2p_quic_then_metered_relay\", \"public_key_b64\": \"kc9kW/FoDF/3hqirNMsgr9+tAxwOX1IBD4XaZEsdBrg=\"}, \"error\": null, \"meta\": {\"duration_ms\": 0, \"truncated\": false, \"untrusted_log_excerpt\": null, \"full_log_"
+    },
+    {
+      "name": "P2P pack real monorepo project",
+      "status": "PASS",
+      "detail": "size=5205 data={\"bundle_blake3\": \"1790973f3ce80c78bffd39174473ae812b5fc1cf68ef17b113b3feab3dd596ed\", \"bundle_bytes\": 5205, \"bundle_path\": \"/Users/macos/wpmmcc-projects-product-qa-deep/collab/deep-collab-full.tar.zst\", \"deleted_count\": 0, \"files_packed\": 1"
+    },
+    {
+      "name": "P2P diff receiver vs pack",
+      "status": "PASS",
+      "detail": "{\"added_count\": 1, \"bundle_blake3\": \"1790973f3ce80c78bffd39174473ae812b5fc1cf68ef17b113b3feab3dd596ed\", \"conflict_count\": 1, \"deleted_count\": 0, \"entries\": [{\"action\": \"modify\", \"conflict\": true, \"incoming_blake3\": \"acf8e4115e052874ca95e9ffccef0898d8a8e8d2c626f5b5d740373e73b25580\", \"incoming_bytes\":"
+    },
+    {
+      "name": "P2P apply blocked without L3 ticket",
+      "status": "PASS",
+      "detail": "AUTH_HUMAN_APPROVAL_REQUIRED"
+    },
+    {
+      "name": "P2P apply via desktop L3 ticket (.env shielded)",
+      "status": "PASS",
+      "detail": "note_ok=True env_ok=True"
+    },
+    {
+      "name": "Live Assist propose (reject path)",
+      "status": "PASS",
+      "detail": "AST-ec0ec740"
+    },
+    {
+      "name": "Live Assist approve gated by L3",
+      "status": "PASS",
+      "detail": "AUTH_HUMAN_APPROVAL_REQUIRED"
+    },
+    {
+      "name": "Live Assist reject via desktop dispatch",
+      "status": "PASS",
+      "detail": "status=rejected_by_human body={\"protocol_version\": \"2.0\", \"ok\": true, \"command_id\": \"p2p.assist.approve\", \"project_id\": \"proj_11c7a614e9c54b0c80fc09319078dce0\", \"advisory_warnings\": [], \"data\": {\"created_at\": \"2026-12-03T13:10:26.062589+00:00\", \"peer_node_id\": \"nd_helper_deep\", \"proposed_command\": \"echo reject-me\", \"request_id\":"
+    },
+    {
+      "name": "Live Assist approve via desktop L3 ticket",
+      "status": "PASS",
+      "detail": "approved_by_human"
+    },
+    {
+      "name": "Pro create shared project",
+      "status": "PASS",
+      "detail": "{'key_epoch': 1, 'max_members': 5, 'name': 'qa-collab-deep-1796303426', 'ok': True, 'shared_project_id': 'shr_8b53d1b9e34c'}"
+    },
+    {
+      "name": "Invite collab (opaque)",
+      "status": "PASS",
+      "detail": "{'accepted': True, 'message': '如果该邮箱满足协作条件，邀请已发送至对方收件箱。', 'ok': True, 'shared_project_id': 'shr_8b53d1b9e34c', 'status': 'invitation_submitted'}"
+    },
+    {
+      "name": "Collab invitation inbox",
+      "status": "PASS",
+      "detail": "{\"invitations\": [{\"created_at\": \"2026-12-03T13:10:26.321447+00:00\", \"expires_at\": \"2026-12-06T13:10:26.321447+00:00\", \"invitation_id\": \"inv_98ccf34cbee0\", \"invitee_email\": \"collab-deep-c9cbd2@local.test\", \"invitee_user_id\": \"usr_285494de78e"
+    },
+    {
+      "name": "Collab accept invitation",
+      "status": "PASS",
+      "detail": "{'invitation_id': 'inv_98ccf34cbee0', 'key_epoch': 1, 'member_user_id': 'usr_285494de78e7', 'ok': True, 'role': 'collaborator', 'shared_project_id': 'shr_8b53d1b9e34c'}"
+    },
+    {
+      "name": "Relay E2EE p2p push",
+      "status": "PASS",
+      "detail": "{\"applied\": false, \"apply_report\": null, \"bundle_blake3\": \"0758516c2fa6c728ecc43549cd5b1c65876d3f9b68c766984e5c2557b560ebd9\", \"chunk_count\": 1, \"diff\": null, \"direct_addr\": \"192.168.1.6:58226\", \"direction\": \"push\", \"e2ee_encrypted\": true, \"e2ee_key_fingerprint\": \"fdaa0e734cc3980f\", \"files_packed\": 1"
+    },
+    {
+      "name": "Relay E2EE p2p pull --apply via L3",
+      "status": "PASS",
+      "detail": "marker_ok=True env_ok=True pull={\"applied\": true, \"apply_report\": {\"applied_files\": [\"src/relay_only_marker.txt\"], \"conflict_copies\": [{\"conflict_copy_path\": \"specs/charter.md.sync-conflict-nd_a693082a2004ee2d0a1fc\", \"incoming_blake3\": \"acf8e4115e052874ca95e9ffccef0898d8a"
+    },
+    {
+      "name": "Desktop p2p_sync_inbox dispatch",
+      "status": "PASS",
+      "detail": "{\"protocol_version\": \"2.0\", \"ok\": true, \"command_id\": \"p2p.sync.inbox\", \"project_id\": null, \"advisory_warnings\": [], \"data\": {\"direct_addrs\": [\"192.168.1.6:58243\"], \"items\": [], \"node_id\": \"nd_6f6ed501bdac32e8055409ba8f847d35\", \"relay_warning\": null, \"shared_project_id\": \"shr_8b53d1b9e34c\"}, \"error\""
+    }
+  ],
+  "sender": "/Users/macos/wpmmcc-projects-product-qa-deep/collab/sender-monorepo",
+  "receiver": "/Users/macos/wpmmcc-projects-product-qa-deep/collab/receiver-monorepo",
+  "cloud_url": "http://127.0.0.1:58149",
+  "relay_url": "http://127.0.0.1:58150",
+  "shared_project_id": "shr_8b53d1b9e34c",
+  "bridge_a": "http://127.0.0.1:58166",
+  "bridge_b": "http://127.0.0.1:58172"
+}

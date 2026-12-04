@@ -207,6 +207,7 @@ export default function App() {
   const [wizardOpen, setWizardOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [l3PendingCount, setL3PendingCount] = useState(0);
+  const [projectL3PendingCount, setProjectL3PendingCount] = useState(0);
   const [cloudLoggedIn, setCloudLoggedIn] = useState(false);
   const [openIssuesCount, setOpenIssuesCount] = useState(0);
   const [projectDir, setProjectDir] = useState<string>("");
@@ -278,7 +279,22 @@ export default function App() {
           dispatch(null, { command: "cloud_session_status" }).catch(() => null),
         ]);
         if (cancelled) return;
-        setL3PendingCount(reqs.length);
+        const allReqs = Array.isArray(reqs) ? reqs : [];
+        setL3PendingCount(allReqs.length);
+        if (projectDir.trim()) {
+          const norm = normalizeProjectPath(projectDir);
+          // Match WorkspaceSafetyTab: include requests with empty project_dir
+          // so the project rail badge covers the same queue the safety view shows.
+          setProjectL3PendingCount(
+            allReqs.filter((r) => {
+              const dir = typeof r.project_dir === "string" ? r.project_dir.trim() : "";
+              if (!dir) return true;
+              return normalizeProjectPath(dir) === norm;
+            }).length
+          );
+        } else {
+          setProjectL3PendingCount(0);
+        }
         if (sesRes && sesRes.ok && sesRes.data && typeof sesRes.data === "object") {
           setCloudLoggedIn(Boolean((sesRes.data as CloudSessionInfoDto).logged_in));
         }
@@ -437,13 +453,18 @@ export default function App() {
 
     void subscribeDeeplinkAuth((payload) => {
       const hasCode = Boolean(payload.code && payload.code.trim());
+      if (!hasCode) {
+        setDiagReport(null);
+        setDiagMessage(t("cloudAuthLegacyTokenWarn"));
+        return;
+      }
       void openCloudAuthConfirmation({
         apiUrl: payload.api_url,
-        code: hasCode ? (payload.code ?? "").trim() : null,
+        code: (payload.code ?? "").trim(),
         codeVerifier: null,
         email: payload.email ?? "",
-        token: hasCode ? "" : (payload.token ?? ""),
-        source: hasCode ? "deeplink_code" : "deeplink_legacy",
+        token: "",
+        source: "deeplink_code",
         allowCustomApiUrl: false,
       });
     }).then((fn) => {
@@ -568,25 +589,20 @@ export default function App() {
     setAuthConfirmBusy(true);
     setAuthConfirmError(null);
     try {
-      const res = pendingAuthConfirm.code
-        ? await dispatch(null, {
-            command: "cloud_auth_exchange_code",
-            params: {
-              api_base_url: pendingAuthConfirm.apiUrl,
-              code: pendingAuthConfirm.code,
-              code_verifier: pendingAuthConfirm.codeVerifier,
-              device_name: "wpmmcc-desktop",
-              allow_custom_api_url: isNonOfficial,
-            },
-          })
-        : await dispatch(null, {
-            command: "cloud_login",
-            params: {
-              api_base_url: pendingAuthConfirm.apiUrl,
-              email: pendingAuthConfirm.email,
-              access_token: pendingAuthConfirm.token,
-            },
-          });
+      if (!pendingAuthConfirm.code) {
+        setAuthConfirmError(t("cloudAuthLegacyTokenWarn"));
+        return;
+      }
+      const res = await dispatch(null, {
+        command: "cloud_auth_exchange_code",
+        params: {
+          api_base_url: pendingAuthConfirm.apiUrl,
+          code: pendingAuthConfirm.code,
+          code_verifier: pendingAuthConfirm.codeVerifier,
+          device_name: "wpmmcc-desktop",
+          allow_custom_api_url: isNonOfficial,
+        },
+      });
       if (res.ok) {
         const dataEmail =
           res.data &&
@@ -775,7 +791,9 @@ export default function App() {
     <>
       <AppChrome
         activeGlobal={location.kind === "global" ? location.view : null}
+        inProjectWorkspace={location.kind === "project"}
         l3PendingCount={l3PendingCount}
+        openIssuesCount={openIssuesCount}
         cloudLoggedIn={cloudLoggedIn}
         runningServicesCount={runningServices.length}
         ownerDegraded={ownerDegraded}
@@ -783,6 +801,13 @@ export default function App() {
         profileLabel={profileInfo?.profile_name ?? ""}
         lastBusEvent={lastBusEvent}
         onSelectGlobal={(view: GlobalViewId) => setLocation({ kind: "global", view })}
+        onOpenL3Queue={() => {
+          if (location.kind === "project" && projectDir.trim()) {
+            setLocation({ kind: "project", view: "safety" });
+            return;
+          }
+          setLocation({ kind: "global", view: "home" });
+        }}
         onToggleRunningServices={() => setLocation({ kind: "global", view: "machine" })}
         onToggleLocale={toggleLocale}
         sidePanel={
@@ -805,7 +830,13 @@ export default function App() {
               projects={projects}
               activeView={location.view}
               openIssuesCount={openIssuesCount}
-              l3PendingCount={l3PendingCount}
+              l3PendingCount={projectL3PendingCount}
+              runningServicesCount={
+                activeProject
+                  ? runningServices.filter((s) => s.project_id === activeProject.project_id)
+                      .length
+                  : 0
+              }
               onBackToHome={() => setLocation({ kind: "global", view: "home" })}
               onSelectProject={(dir) => openProjectDir(dir, "overview")}
               onSelectView={(view) => setLocation({ kind: "project", view })}
@@ -1036,10 +1067,12 @@ export default function App() {
             refreshToken={refreshToken}
             profileInfo={profileInfo}
             hwReport={hwReport}
+            runningServices={runningServices}
             onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
             onProjectsChanged={() => void loadProjects()}
             onProfileChanged={() => void refreshProfileInfo()}
             onNavigateView={(view) => setLocation({ kind: "project", view })}
+            onGoMachine={() => setLocation({ kind: "global", view: "machine" })}
             onOpenWizard={() => setWizardOpen(true)}
             onOpenTrustModal={() => setTrustModalOpen(true)}
             onBackToHome={() => setLocation({ kind: "global", view: "home" })}
@@ -1253,12 +1286,6 @@ export default function App() {
                 {t("cloudAuthReplaceAccountWarn", {
                   email: pendingAuthConfirm.existingAccountEmail,
                 })}
-              </div>
-            )}
-
-            {pendingAuthConfirm.source === "deeplink_legacy" && (
-              <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-900">
-                {t("cloudAuthLegacyTokenWarn")}
               </div>
             )}
 

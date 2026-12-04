@@ -1,0 +1,62 @@
+[
+  {
+    "profile": "web",
+    "template": "official-web-vite-api",
+    "name": "QA Web Vite",
+    "create": "PASS",
+    "create_detail": "_d5f84b61cd1c4140a18fd7ba4165f52f\",\"schema_version\":\"1.0\",\"slug\":\"qa-web-vite\",\"spec_frozen\":false},\"project_dir\":\"/private/var/folders/v9/plv42hsn101f6d4q9rsl13840000gn/T/wpmmcc-product-qa-matrix-pyg__ohy/projects/web-8860\",\"template_id\":\"official-web-vite-api\",\"template_version\":\"1.0.0\"},\"error\":null,\"meta\":{\"duration_ms\":112,\"truncated\":false,\"untrusted_log_excerpt\":null,\"full_log_path\":null}}\n",
+    "env_status": "PASS",
+    "env_status_detail": "ok",
+    "wpmmcc_json": "PASS"
+  },
+  {
+    "profile": "script",
+    "template": "official-script-python-uv",
+    "name": "QA Script UV",
+    "create": "PASS",
+    "create_detail": "d71f54444914ebd03bd716e86\",\"schema_version\":\"1.0\",\"slug\":\"qa-script-uv\",\"spec_frozen\":false},\"project_dir\":\"/private/var/folders/v9/plv42hsn101f6d4q9rsl13840000gn/T/wpmmcc-product-qa-matrix-pyg__ohy/projects/script-e447\",\"template_id\":\"official-script-python-uv\",\"template_version\":\"1.0.0\"},\"error\":null,\"meta\":{\"duration_ms\":111,\"truncated\":false,\"untrusted_log_excerpt\":null,\"full_log_path\":null}}\n",
+    "env_status": "PASS",
+    "env_status_detail": "ok",
+    "wpmmcc_json": "PASS"
+  },
+  {
+    "profile": "ai-llm",
+    "template": "official-ai-mcp-agent",
+    "name": "QA AI MCP",
+    "create": "PASS",
+    "create_detail": "_58306c85cb944c0a93da163fc647410b\",\"schema_version\":\"1.0\",\"slug\":\"qa-ai-mcp\",\"spec_frozen\":false},\"project_dir\":\"/private/var/folders/v9/plv42hsn101f6d4q9rsl13840000gn/T/wpmmcc-product-qa-matrix-pyg__ohy/projects/ai-llm-2558\",\"template_id\":\"official-ai-mcp-agent\",\"template_version\":\"1.0.0\"},\"error\":null,\"meta\":{\"duration_ms\":98,\"truncated\":false,\"untrusted_log_excerpt\":null,\"full_log_path\":null}}\n",
+    "env_status": "PASS",
+    "env_status_detail": "ok",
+    "wpmmcc_json": "PASS"
+  },
+  {
+    "profile": "monorepo",
+    "template": "official-monorepo-fullstack",
+    "name": "QA Monorepo",
+    "create": "PASS",
+    "create_detail": "c1406c97fff116a3d73724\",\"schema_version\":\"1.0\",\"slug\":\"qa-monorepo\",\"spec_frozen\":false},\"project_dir\":\"/private/var/folders/v9/plv42hsn101f6d4q9rsl13840000gn/T/wpmmcc-product-qa-matrix-pyg__ohy/projects/monorepo-6c72\",\"template_id\":\"official-monorepo-fullstack\",\"template_version\":\"1.0.0\"},\"error\":null,\"meta\":{\"duration_ms\":117,\"truncated\":false,\"untrusted_log_excerpt\":null,\"full_log_path\":null}}\n",
+    "env_status": "PASS",
+    "env_status_detail": "ok",
+    "wpmmcc_json": "PASS"
+  },
+  {
+    "profile": "app",
+    "template": "official-app-tauri-desktop",
+    "name": "QA App Tauri",
+    "create": "PASS",
+    "create_detail": "da1b9984b18bc52ee9f605abad6\",\"schema_version\":\"1.0\",\"slug\":\"qa-app-tauri\",\"spec_frozen\":false},\"project_dir\":\"/private/var/folders/v9/plv42hsn101f6d4q9rsl13840000gn/T/wpmmcc-product-qa-matrix-pyg__ohy/projects/app-7fc3\",\"template_id\":\"official-app-tauri-desktop\",\"template_version\":\"1.0.0\"},\"error\":null,\"meta\":{\"duration_ms\":137,\"truncated\":false,\"untrusted_log_excerpt\":null,\"full_log_path\":null}}\n",
+    "env_status": "PASS",
+    "env_status_detail": "ok",
+    "wpmmcc_json": "PASS"
+  },
+  {
+    "profile": "hardware",
+    "template": "official-hardware-iot-telemetry",
+    "name": "QA Hardware IoT",
+    "create": "PASS",
+    "create_detail": "4fbb0c0fa30444\",\"schema_version\":\"1.0\",\"slug\":\"qa-hardware-iot\",\"spec_frozen\":false},\"project_dir\":\"/private/var/folders/v9/plv42hsn101f6d4q9rsl13840000gn/T/wpmmcc-product-qa-matrix-pyg__ohy/projects/hardware-039e\",\"template_id\":\"official-hardware-iot-telemetry\",\"template_version\":\"1.0.0\"},\"error\":null,\"meta\":{\"duration_ms\":121,\"truncated\":false,\"untrusted_log_excerpt\":null,\"full_log_path\":null}}\n",
+    "env_status": "PASS",
+    "env_status_detail": "ok",
+    "wpmmcc_json": "PASS"
+  }
+]

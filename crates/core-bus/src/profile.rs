@@ -9,6 +9,9 @@ use wpmmcc_pm_engine::fs_atomic::{AtomicWriteOptions, SymlinkPolicy, atomic_writ
 use wpmmcc_protocol::{ProfileRuntimeInfo, StorageMigrationReport};
 
 const STORAGE_OVERRIDE_FILE: &str = "storage-override.json";
+const ACTIVE_MEMBERSHIP_FILE: &str = "active-membership.json";
+/// Offline / guest membership key used before cloud sign-in.
+pub const LOCAL_MEMBERSHIP_KEY: &str = "local";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StorageOverride {
@@ -458,10 +461,126 @@ impl ProfileConfig {
             &runtimes_dir,
             &self.logs_dir,
             &self.backups_dir,
+            &self.memberships_root(),
         ] {
             fs::create_dir_all(dir)?;
         }
+        // Always ensure the active (or default local) membership tree exists.
+        let key = self.read_active_membership_key();
+        self.ensure_membership_dirs(&key)?;
+        // One-shot migration: root-level cloud-session → memberships/local.
+        self.migrate_legacy_cloud_session_if_needed()?;
         Ok(())
+    }
+
+    /// Root directory that holds per-account membership homes under the app data dir.
+    pub fn memberships_root(&self) -> PathBuf {
+        self.data_dir.join("memberships")
+    }
+
+    /// Absolute path to a single membership home (`memberships/<key>`).
+    pub fn membership_home(&self, key: &str) -> PathBuf {
+        self.memberships_root().join(sanitize_membership_key(key))
+    }
+
+    /// Agent plugin staging directory for a membership.
+    pub fn membership_plugins_dir(&self, key: &str) -> PathBuf {
+        self.membership_home(key).join("plugins")
+    }
+
+    /// Adapter/config backup directory scoped to a membership.
+    pub fn membership_backups_dir(&self, key: &str) -> PathBuf {
+        self.membership_home(key).join("backups")
+    }
+
+    /// Cloud session meta file for a membership.
+    pub fn membership_cloud_session_path(&self, key: &str) -> PathBuf {
+        self.membership_home(key).join("cloud-session.json")
+    }
+
+    /// Ensure membership home + plugins + backups exist.
+    pub fn ensure_membership_dirs(&self, key: &str) -> std::io::Result<()> {
+        let home = self.membership_home(key);
+        fs::create_dir_all(home.join("plugins"))?;
+        fs::create_dir_all(home.join("backups"))?;
+        Ok(())
+    }
+
+    /// Read the active membership key (defaults to `local`).
+    pub fn read_active_membership_key(&self) -> String {
+        let path = self.data_dir.join(ACTIVE_MEMBERSHIP_FILE);
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return LOCAL_MEMBERSHIP_KEY.to_string();
+        };
+        let Ok(parsed) = serde_json::from_str::<ActiveMembershipFile>(&raw) else {
+            return LOCAL_MEMBERSHIP_KEY.to_string();
+        };
+        let key = sanitize_membership_key(parsed.key.trim());
+        if key.is_empty() {
+            LOCAL_MEMBERSHIP_KEY.to_string()
+        } else {
+            key
+        }
+    }
+
+    /// Persist the active membership pointer and ensure its directories exist.
+    pub fn set_active_membership_key(&self, key: &str) -> std::io::Result<String> {
+        let clean = sanitize_membership_key(key);
+        let key = if clean.is_empty() {
+            LOCAL_MEMBERSHIP_KEY.to_string()
+        } else {
+            clean
+        };
+        self.ensure_membership_dirs(&key)?;
+        let payload = ActiveMembershipFile {
+            key: key.clone(),
+            updated_at: chrono_like_now(),
+        };
+        let path = self.data_dir.join(ACTIVE_MEMBERSHIP_FILE);
+        let atomic_opts = AtomicWriteOptions {
+            mode: Some(0o600),
+            inherit_existing_mode: false,
+            symlink_policy: SymlinkPolicy::RejectSymlink,
+            sync_all: true,
+        };
+        atomic_write_json_with_options(&path, &payload, &atomic_opts).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("写入 active-membership.json 失败: {e}"),
+            )
+        })?;
+        Ok(key)
+    }
+
+    /// Move legacy root `cloud-session.json` into `memberships/local/` once.
+    fn migrate_legacy_cloud_session_if_needed(&self) -> std::io::Result<()> {
+        let legacy = self.data_dir.join("cloud-session.json");
+        if !legacy.is_file() {
+            return Ok(());
+        }
+        let local_home = self.membership_home(LOCAL_MEMBERSHIP_KEY);
+        fs::create_dir_all(&local_home)?;
+        let dest = local_home.join("cloud-session.json");
+        if !dest.exists() {
+            fs::rename(&legacy, &dest)?;
+        } else {
+            // Keep the newer membership copy; drop the legacy duplicate.
+            let _ = fs::remove_file(&legacy);
+        }
+        let _ = self.set_active_membership_key(LOCAL_MEMBERSHIP_KEY);
+        Ok(())
+    }
+
+    /// Derive a stable filesystem membership key from a cloud `user_id`.
+    pub fn membership_key_for_user_id(user_id: &str) -> String {
+        let clean = sanitize_membership_key(user_id);
+        if clean.is_empty() {
+            LOCAL_MEMBERSHIP_KEY.to_string()
+        } else if clean.starts_with("u_") {
+            clean
+        } else {
+            format!("u_{clean}")
+        }
     }
 
     /// Persist a migrated runtimes storage directory outside the default home path (e.g. off Windows C:).
@@ -563,7 +682,22 @@ impl ProfileConfig {
 
     /// Convert to serializable runtime descriptor exposed to the UI and CLI.
     pub fn to_runtime_info(&self) -> ProfileRuntimeInfo {
+        self.to_runtime_info_with_membership(&self.read_active_membership_key())
+    }
+
+    /// Runtime descriptor with an explicit active membership key (used by CommandBus).
+    pub fn to_runtime_info_with_membership(&self, membership_key: &str) -> ProfileRuntimeInfo {
         let runtimes_dir = self.effective_runtimes_dir();
+        let key = {
+            let clean = sanitize_membership_key(membership_key);
+            if clean.is_empty() {
+                LOCAL_MEMBERSHIP_KEY.to_string()
+            } else {
+                clean
+            }
+        };
+        let membership_dir = self.membership_home(&key);
+        let plugins_dir = self.membership_plugins_dir(&key);
         ProfileRuntimeInfo {
             profile_name: self.profile_name.clone(),
             instance_id: self.instance_id.clone(),
@@ -574,8 +708,42 @@ impl ProfileConfig {
             daemon_file: self.daemon_file.to_string_lossy().to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             default_projects_dir: self.projects_dir.to_string_lossy().to_string(),
+            membership_key: key,
+            membership_dir: membership_dir.to_string_lossy().to_string(),
+            plugins_dir: plugins_dir.to_string_lossy().to_string(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ActiveMembershipFile {
+    key: String,
+    #[serde(default)]
+    updated_at: String,
+}
+
+fn sanitize_membership_key(raw: &str) -> String {
+    let filtered: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    filtered.chars().take(80).collect()
+}
+
+fn chrono_like_now() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{secs}")
 }
 
 fn read_storage_override(data_dir: &Path) -> Option<PathBuf> {
@@ -739,6 +907,39 @@ fn is_cargo_hashed_binary(fname: &str, suffix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn membership_dirs_isolate_accounts_under_app_data() {
+        let home = std::env::temp_dir().join(format!(
+            "wpmmcc-membership-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cfg = ProfileConfig::resolve_with_home(&home, Some("acctiso"));
+        cfg.ensure_dirs().unwrap();
+
+        // Legacy root session migrates into memberships/local.
+        let legacy = cfg.data_dir.join("cloud-session.json");
+        fs::write(&legacy, r#"{"api_base_url":"http://127.0.0.1:8787","email":"a@example.com","updated_at":"t"}"#)
+            .unwrap();
+        cfg.ensure_dirs().unwrap();
+        assert!(!legacy.exists());
+        assert!(cfg.membership_cloud_session_path(LOCAL_MEMBERSHIP_KEY).is_file());
+
+        let user_key = ProfileConfig::membership_key_for_user_id("usr_abc-123");
+        assert_eq!(user_key, "u_usr_abc-123");
+        let activated = cfg.set_active_membership_key(&user_key).unwrap();
+        assert_eq!(activated, user_key);
+        assert_eq!(cfg.read_active_membership_key(), user_key);
+        assert!(cfg.membership_plugins_dir(&user_key).is_dir());
+        assert!(cfg.membership_backups_dir(&user_key).is_dir());
+
+        let info = cfg.to_runtime_info_with_membership(&user_key);
+        assert_eq!(info.membership_key, user_key);
+        assert!(info.membership_dir.contains("memberships"));
+        assert!(info.plugins_dir.ends_with("plugins"));
+
+        let _ = fs::remove_dir_all(home);
+    }
 
     #[test]
     fn migrate_storage_dir_copies_runtimes_and_persists_override() {

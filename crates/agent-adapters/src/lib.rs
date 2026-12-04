@@ -448,6 +448,49 @@ pub fn uninstall_adapter_scoped(
         ));
     }
 
+    // guided_manual_global: no writable global MCP path — clear skills / optional project bridge only.
+    if entry.mcp.install_mode == "guided_manual_global" {
+        if let Some(pdir) = project_dir {
+            if let Some(rel) = entry.mcp.project_path.as_deref() {
+                let target_path = pdir.join(rel);
+                if let Ok(safe_target) = resolve_project_target(pdir, &target_path)
+                    && safe_target.is_file()
+                {
+                    backup_if_exists(&safe_target, backups_dir, agent_id)?;
+                    let existing = fs::read_to_string(&safe_target).map_err(|e| e.to_string())?;
+                    let updated = remove_json_mcp(
+                        &existing,
+                        &entry.mcp.root_key,
+                        server_key,
+                        false,
+                    )?;
+                    atomic_write_with_policy(
+                        &target_path,
+                        &updated,
+                        WritePolicy::Project { root: pdir },
+                    )?;
+                }
+            }
+            if !any_other_adapter_shares_rule_bridge(&registry, &entry, home_dir, Some(pdir)) {
+                remove_agent_rule_bridge_with_backup(
+                    pdir,
+                    &entry.id,
+                    rule_path_override,
+                    backups_dir,
+                )?;
+            }
+        }
+        if !any_other_global_adapter_shares_skill(&registry, &entry, home_dir) {
+            remove_skill_file(&entry, home_dir);
+        }
+        return Ok(inspect_entry_scoped(
+            &entry,
+            home_dir,
+            project_dir,
+            Path::new("wpmmcc-dev-mcp"),
+        ));
+    }
+
     let target_path = resolve_global_mcp_path(&entry, home_dir)
         .ok_or_else(|| format!("`{agent_id}` 未声明配置文件路径"))?;
     let resolved_global = resolve_global_write_target(&target_path)?;

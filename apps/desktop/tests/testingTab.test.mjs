@@ -602,6 +602,29 @@ test("TestingTab.tsx SSR renderToStaticMarkup preserves E2E labels and data-test
   assert.match(html, /启动本地反代/);
   assert.match(html, /拉取捕获报错/);
   assert.match(html, /一键转为 Issue/);
+
+  // Shell split: Environment view keeps env controls; Preview keeps proxy/runner only.
+  const envOnly = renderToStaticMarkup(
+    createElement(TestingTab, {
+      projectDir: "/proj/a",
+      refreshToken: 0,
+      controller: ctrl,
+      sections: ["env"],
+    })
+  );
+  assert.match(envOnly, /data-testid="env-start-all-btn"/);
+  assert.doesNotMatch(envOnly, /启动本地反代/);
+
+  const previewOnly = renderToStaticMarkup(
+    createElement(TestingTab, {
+      projectDir: "/proj/a",
+      refreshToken: 0,
+      controller: ctrl,
+      sections: ["proxy", "runner"],
+    })
+  );
+  assert.match(previewOnly, /启动本地反代/);
+  assert.doesNotMatch(previewOnly, /data-testid="env-start-all-btn"/);
 });
 
 test("Challenge 4 (Probe 5C): unmount mid-mutation resets runningTarget, envBusyId, creatingIssue, secretSaving, envLoading on remount", async () => {

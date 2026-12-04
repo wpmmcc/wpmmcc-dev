@@ -7,6 +7,8 @@
 > * 数据、配置、检查点与协议兼容性规范：[./compatibility.md](./compatibility.md)
 > * 生产 PostgreSQL / R2 容灾演练手册：[./ops-dr-runbook.md](./ops-dr-runbook.md)
 > * 全仓第三方依赖零 OpenSSL / 零 GPL 清单：[./THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md)
+> * **产品架构决策**：[./architecture/README.md](./architecture/README.md)（[决策 Q1–Q19](./architecture/00-open-questions.md) · [迭代 S0–S4](./architecture/09-iteration-plan.md) · [评审 10](./architecture/10-review-config-template-and-relationship.md)）  
+>   · 模板配置化**已满足、不再改架构**；重心=关系/流程标准化；正式测试=**GitHub 六平台 Runner**
 
 ---
 
@@ -120,9 +122,9 @@ flowchart LR
 ## 四、按角色快速导读
 
 * **架构师 / 核心研发**：按顺序精读 [AGENTS.md](../AGENTS.md) → [compatibility.md](./compatibility.md) → `DOC-00` → `DOC-02` → `DOC-03` → `DOC-05` → `DOC-08` → `DOC-10`。
-* **产品经理 / UI 设计师**：重点阅读 `DOC-00` → `DOC-01` → `DOC-04` → `DOC-06` → `DOC-07`。
-* **运营官 / 商业化负责人**：重点阅读 `DOC-01` → `DOC-04` → `DOC-08` → `DOC-09`。
-* **QA 测试 / SRE 发布运维**：重点阅读 `DOC-02` → `DOC-03` → `DOC-05` → `DOC-09` → `DOC-10` → `DOC-11` → [ops-dr-runbook.md](./ops-dr-runbook.md)。
+* **产品经理 / UI 设计师**：重点阅读 `DOC-00` → `DOC-01` → `DOC-04` → `DOC-06` → `DOC-07`；用户操作路径见 [user-operation-business-lines.md](./user-operation-business-lines.md)（14 主业务线 + 身份覆盖矩阵）。
+* **运营官 / 商业化负责人**：重点阅读 `DOC-01` → `DOC-04` → `DOC-08` → `DOC-09` → [user-operation-business-lines.md](./user-operation-business-lines.md)（付费支线、漏斗、L13 管理员）。
+* **QA 测试 / SRE 发布运维**：重点阅读 `DOC-02` → `DOC-03` → `DOC-05` → `DOC-09` → `DOC-10` → `DOC-11` → [ops-dr-runbook.md](./ops-dr-runbook.md)；用例分层可对照 [user-operation-business-lines.md](./user-operation-business-lines.md)；**按用户操作流依赖序跑测**见 [product-qa-business-line-test-map.md](./product-qa-business-line-test-map.md)（入口 `scripts/run-product-qa-flow.py`）。
 
 ---
 

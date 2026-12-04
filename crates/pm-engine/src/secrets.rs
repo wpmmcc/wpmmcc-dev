@@ -15,6 +15,26 @@ use crate::{PmError, atomic_write_json, validate_safe_id};
 
 const ENV_SCHEMA_REL_PATH: &str = ".wpmmcc-dev/env-schema.json";
 
+fn sanitize_membership_scope(raw: &str) -> String {
+    let filtered: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed: String = filtered.chars().take(80).collect();
+    if trimmed.is_empty() {
+        "local".to_string()
+    } else {
+        trimmed
+    }
+}
+
 /// Standardized fail-closed error message when OS Keyring is locked or unavailable (`K18`).
 pub const KEYRING_UNAVAILABLE_MSG: &str = "系统钥匙串当前不可用或已锁定。请先解锁钥匙串；若处于无桌面环境且明确接受本地文件存储，请显式设置 WPMMCC_SECRET_BACKEND=file。";
 
@@ -279,6 +299,39 @@ impl SecretBackend {
     /// Truly delete an account-level secret from OS Keyring or profile file vault (`K16`/`K28`).
     pub fn delete_account_secret(&self, account_key: &str) -> Result<(), PmError> {
         self.delete("__cloud_account__", "cloud", account_key)
+    }
+
+    /// Store a secret scoped to a membership/account home (`memberships/<id>`).
+    pub fn set_membership_secret(
+        &self,
+        membership_key: &str,
+        secret_key: &str,
+        value: &str,
+    ) -> Result<(), PmError> {
+        let scope = sanitize_membership_scope(membership_key);
+        self.set("__cloud_account__", &scope, secret_key, value)
+    }
+
+    /// Read a membership-scoped secret.
+    pub fn get_membership_secret(
+        &self,
+        membership_key: &str,
+        secret_key: &str,
+    ) -> Result<Option<String>, PmError> {
+        let scope = sanitize_membership_scope(membership_key);
+        Ok(self
+            .get("__cloud_account__", &scope, secret_key)?
+            .filter(|v| !v.trim().is_empty()))
+    }
+
+    /// Delete a membership-scoped secret.
+    pub fn delete_membership_secret(
+        &self,
+        membership_key: &str,
+        secret_key: &str,
+    ) -> Result<(), PmError> {
+        let scope = sanitize_membership_scope(membership_key);
+        self.delete("__cloud_account__", &scope, secret_key)
     }
 
     /// Truly delete a project/profile secret entry from OS Keyring or profile file vault (`K16`/`K28`).

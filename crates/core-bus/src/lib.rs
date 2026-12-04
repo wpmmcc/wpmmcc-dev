@@ -84,7 +84,9 @@ use wpmmcc_protocol::{
     TemplateImportReport, TemplateMigrationManifest, TemplateTrustResetReport, WpmmccProject,
 };
 
-pub use profile::{ProfileConfig, StagingError, StagingFailure, StagingOutcome};
+pub use profile::{
+    LOCAL_MEMBERSHIP_KEY, ProfileConfig, StagingError, StagingFailure, StagingOutcome,
+};
 pub use wpmmcc_pm_engine::index::L3PendingRequest;
 pub use wpmmcc_protocol::{BusEvent, EventsPollResponse as BusEventsPollResponse};
 
@@ -141,6 +143,8 @@ pub struct CommandBus {
     hw_cache: Arc<std::sync::Mutex<Option<(Instant, wpmmcc_protocol::HardwareReport)>>>,
     storage_init_error: Option<String>,
     staging_error: Option<String>,
+    /// Active cloud/local membership key; data lives under `memberships/<key>/`.
+    active_membership: Arc<std::sync::RwLock<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,6 +154,8 @@ struct CloudSessionMeta {
     updated_at: String,
     #[serde(default)]
     device_id: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
 }
 
 impl CommandBus {
@@ -194,6 +200,18 @@ impl CommandBus {
             Some(storage_errors.join("; "))
         };
         let secrets = SecretBackend::for_profile(&profile.profile_name, &profile.data_dir);
+        // Migrate legacy flat cloud token into the active membership namespace once.
+        let active_key = profile.read_active_membership_key();
+        if let Ok(Some(legacy_tok)) = secrets.get_account_secret("access_token") {
+            let scoped = secrets
+                .get_membership_secret(&active_key, "access_token")
+                .ok()
+                .flatten();
+            if scoped.is_none() {
+                let _ = secrets.set_membership_secret(&active_key, "access_token", &legacy_tok);
+            }
+            let _ = secrets.delete_account_secret("access_token");
+        }
         let identity = DeviceIdentity::load_or_create(&profile.data_dir.join("node-identity.json"))
             .unwrap_or_else(|_| DeviceIdentity::generate_ephemeral().expect("ephemeral node id"));
         let mut fallback_key = [0u8; 32];
@@ -223,6 +241,7 @@ impl CommandBus {
             hw_cache: Arc::new(std::sync::Mutex::new(None)),
             storage_init_error,
             staging_error,
+            active_membership: Arc::new(std::sync::RwLock::new(active_key)),
         }
     }
 
@@ -234,6 +253,73 @@ impl CommandBus {
     /// Access the split `LocalIndex` (`index.sqlite` + `control.sqlite`).
     pub fn index(&self) -> &Arc<LocalIndex> {
         &self.index
+    }
+
+    fn active_membership_key(&self) -> String {
+        self.active_membership
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn cloud_session_path(&self) -> PathBuf {
+        self.profile
+            .membership_cloud_session_path(&self.active_membership_key())
+    }
+
+    fn membership_backups_dir(&self) -> PathBuf {
+        self.profile
+            .membership_backups_dir(&self.active_membership_key())
+    }
+
+    fn membership_plugins_dir(&self) -> PathBuf {
+        self.profile
+            .membership_plugins_dir(&self.active_membership_key())
+    }
+
+    fn activate_membership(&self, key: &str) -> Result<String, CommandError> {
+        let activated = self
+            .profile
+            .set_active_membership_key(key)
+            .map_err(|e| internal_err(&format!("切换本机会员目录失败: {e}")))?;
+        // Ensure plugin staging marker exists so the membership tree is inspectable.
+        let plugins = self.profile.membership_plugins_dir(&activated);
+        let marker = plugins.join("README.txt");
+        if !marker.exists() {
+            let _ = fs::write(
+                &marker,
+                "wpmmcc-dev membership plugin staging directory.\nAgent MCP binaries stay in the shared profile bin/; per-account plugin bundles and backups live here.\n",
+            );
+        }
+        {
+            let mut guard = self
+                .active_membership
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = activated.clone();
+        }
+        Ok(activated)
+    }
+
+    fn set_cloud_access_token(&self, token: &str) -> Result<(), CommandError> {
+        self.secrets
+            .set_membership_secret(&self.active_membership_key(), "access_token", token)
+            .map_err(pm_err_to_cmd_err)
+    }
+
+    fn get_cloud_access_token(&self) -> Option<String> {
+        self.secrets
+            .get_membership_secret(&self.active_membership_key(), "access_token")
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn delete_cloud_access_token(&self) -> Result<(), CommandError> {
+        self.secrets
+            .delete_membership_secret(&self.active_membership_key(), "access_token")
+            .map_err(pm_err_to_cmd_err)
     }
 
     /// Return whether persistent SQLite initialization failed.
@@ -1514,10 +1600,12 @@ impl CommandBus {
                 let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
                 let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
                 let resolved_proj = project_dir.and_then(sandbox::find_project_root);
+                let _ = fs::create_dir_all(self.membership_backups_dir());
+                let _ = fs::create_dir_all(self.membership_plugins_dir());
                 return match wpmmcc_agent_adapters::uninstall_adapter_scoped(
                     &home,
                     resolved_proj.as_deref().or(project_dir),
-                    &self.profile.backups_dir,
+                    &self.membership_backups_dir(),
                     agent_id,
                     scope,
                     Some(&adapters_override),
@@ -3612,10 +3700,12 @@ impl CommandBus {
         let extra_args = self.mcp_extra_args();
         let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
         let resolved_proj = project_dir.and_then(sandbox::find_project_root);
+        let _ = fs::create_dir_all(self.membership_backups_dir());
+        let _ = fs::create_dir_all(self.membership_plugins_dir());
         let mut status = wpmmcc_agent_adapters::install_adapter_scoped(
             &home,
             resolved_proj.as_deref().or(project_dir),
-            &self.profile.backups_dir,
+            &self.membership_backups_dir(),
             &mcp_bin,
             &extra_args,
             agent_id,
@@ -4051,24 +4141,62 @@ impl CommandBus {
             Ok(g) => g,
             Err(_) => return,
         };
+        let required = wpmmcc_env_providers::extract_required_compose_vars(&raw);
         let mut auto_keys = Vec::new();
-        for var in wpmmcc_env_providers::extract_required_compose_vars(&raw) {
-            if ctx.scoped_env.contains_key(&var) {
-                continue;
-            }
-            let secret: String = format!(
-                "{}{}",
-                Uuid::new_v4().simple(),
-                Uuid::new_v4().simple()
-            )
-            .chars()
-            .take(24)
-            .collect();
-            if set_secret(&self.secrets, root, &project.project_id, "dev", &var, &secret).is_ok() {
-                ctx.scoped_env.insert(var.clone(), secret);
-                auto_keys.push(var);
+
+        // DevLocal: project `.env` wins for required compose vars (also repairs stale vault junk
+        // that previously auto-filled connection URLs with random tokens).
+        if let Ok(dotenv_text) = fs::read_to_string(canonical_root.join(".env")) {
+            for (key, value) in parse_dotenv_assignments(&dotenv_text) {
+                if !required.iter().any(|r| r == &key) || value.is_empty() {
+                    continue;
+                }
+                if set_secret(&self.secrets, root, &project.project_id, "dev", &key, &value).is_ok()
+                {
+                    ctx.scoped_env.insert(key.clone(), value);
+                    if !auto_keys.contains(&key) {
+                        auto_keys.push(key);
+                    }
+                }
             }
         }
+
+        // Pass 1: scalar secrets (passwords / tokens / app keys) — never invent fake DB URLs here.
+        for var in &required {
+            if ctx.scoped_env.contains_key(var) || is_connection_url_secret_key(var) {
+                continue;
+            }
+            let secret = if is_laravel_style_app_key(var) {
+                synthesize_laravel_app_key()
+            } else {
+                random_dev_secret_token(24)
+            };
+            if set_secret(&self.secrets, root, &project.project_id, "dev", var, &secret).is_ok() {
+                ctx.scoped_env.insert(var.clone(), secret);
+                auto_keys.push(var.clone());
+            }
+        }
+
+        // Pass 2: synthesize connection URLs from the password secrets now in scoped_env.
+        for var in &required {
+            if ctx.scoped_env.contains_key(var) || !is_connection_url_secret_key(var) {
+                continue;
+            }
+            let Some(secret) = synthesize_dev_database_url(var, &ctx.scoped_env) else {
+                warnings.push(AdvisoryWarning {
+                    code: "ENV_DEV_SECRET_URL_REQUIRED".to_string(),
+                    message: format!(
+                        "compose 需要连接串 `{var}`，但无法从密码变量自动合成；请在项目 `.env` 或密钥保险箱中设置完整 URL"
+                    ),
+                });
+                continue;
+            };
+            if set_secret(&self.secrets, root, &project.project_id, "dev", var, &secret).is_ok() {
+                ctx.scoped_env.insert(var.clone(), secret);
+                auto_keys.push(var.clone());
+            }
+        }
+
         if !auto_keys.is_empty() {
             self.echo_suppressor.mark_self_write(root);
             warnings.push(AdvisoryWarning {
@@ -6331,15 +6459,8 @@ impl CommandBus {
     }
 
     async fn handle_cloud_session_status(&self) -> CloudSessionInfo {
-        let meta: Option<CloudSessionMeta> =
-            read_json_optional(&self.profile.data_dir.join("cloud-session.json"));
-        let token = self
-            .secrets
-            .get_account_secret("access_token")
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let meta: Option<CloudSessionMeta> = read_json_optional(&self.cloud_session_path());
+        let token = self.get_cloud_access_token();
 
         let (Some(session_meta), Some(tok)) = (meta, token) else {
             return offline_free_session(self.identity.node_id.clone(), None, None, false);
@@ -6426,17 +6547,22 @@ impl CommandBus {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
 
+        let user_id = me["user_id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let membership_key = user_id
+            .map(ProfileConfig::membership_key_for_user_id)
+            .unwrap_or_else(|| ProfileConfig::membership_key_for_user_id(&authoritative_email));
+        self.activate_membership(&membership_key)?;
+
         let meta = CloudSessionMeta {
             api_base_url: base.clone(),
             email: authoritative_email.clone(),
             updated_at: Utc::now().to_rfc3339(),
             device_id: device_id.clone(),
+            user_id: user_id.map(ToString::to_string),
         };
         // Persist keyring secret first so a keyring error does not leave orphaned cloud-session.json.
-        self.secrets
-            .set_account_secret("access_token", &tok)
-            .map_err(pm_err_to_cmd_err)?;
-        sandbox::atomic_write_json(&self.profile.data_dir.join("cloud-session.json"), &meta)
+        self.set_cloud_access_token(&tok)?;
+        sandbox::atomic_write_json(&self.cloud_session_path(), &meta)
             .map_err(|e| internal_err(&format!("保存云端会话配置失败: {e}")))?;
 
         self.emit("cloud.logged_in", None, &meta.email);
@@ -6519,16 +6645,29 @@ impl CommandBus {
                 .map(ToString::to_string)
         });
 
+        let user_id = me["user_id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let membership_key = user_id
+            .map(ProfileConfig::membership_key_for_user_id)
+            .filter(|k| k != LOCAL_MEMBERSHIP_KEY)
+            .or_else(|| {
+                if authoritative_email.is_empty() {
+                    None
+                } else {
+                    Some(ProfileConfig::membership_key_for_user_id(&authoritative_email))
+                }
+            })
+            .unwrap_or_else(|| LOCAL_MEMBERSHIP_KEY.to_string());
+        self.activate_membership(&membership_key)?;
+
         let meta = CloudSessionMeta {
             api_base_url: base.clone(),
             email: authoritative_email.clone(),
             updated_at: Utc::now().to_rfc3339(),
             device_id: device_id.clone(),
+            user_id: user_id.map(ToString::to_string),
         };
-        self.secrets
-            .set_account_secret("access_token", &access_token)
-            .map_err(pm_err_to_cmd_err)?;
-        sandbox::atomic_write_json(&self.profile.data_dir.join("cloud-session.json"), &meta)
+        self.set_cloud_access_token(&access_token)?;
+        sandbox::atomic_write_json(&self.cloud_session_path(), &meta)
             .map_err(|e| internal_err(&format!("保存云端会话配置失败: {e}")))?;
 
         self.emit("cloud.logged_in", None, &meta.email);
@@ -6557,7 +6696,9 @@ impl CommandBus {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let mcp_bin = self.resolve_effective_mcp_bin();
         let hw = self.get_cached_hardware_report();
-        let prof = self.profile.to_runtime_info();
+        let prof = self
+            .profile
+            .to_runtime_info_with_membership(&self.active_membership_key());
         let runtimes_dir = self.profile.effective_runtimes_dir();
         let catalog = wpmmcc_runtime_mgr::list_runtime_catalog(
             &runtimes_dir,
@@ -6663,15 +6804,9 @@ impl CommandBus {
 
     async fn handle_cloud_logout(&self) -> Result<(CloudSessionInfo, Vec<AdvisoryWarning>), CommandError> {
         let mut warnings = Vec::new();
-        let meta_path = self.profile.data_dir.join("cloud-session.json");
+        let meta_path = self.cloud_session_path();
         let existing_meta: Option<CloudSessionMeta> = read_json_optional(&meta_path);
-        let existing_token = self
-            .secrets
-            .get_account_secret("access_token")
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let existing_token = self.get_cloud_access_token();
 
         // K28: Revoke ONLY the current desktop Bearer session on the server before wiping local credentials.
         if let (Some(meta), Some(tok)) = (existing_meta, existing_token)
@@ -6725,9 +6860,9 @@ impl CommandBus {
                 )));
             }
         }
-        self.secrets
-            .delete_account_secret("access_token")
-            .map_err(pm_err_to_cmd_err)?;
+        self.delete_cloud_access_token()?;
+        // Switch back to the offline/local membership home; keep other accounts intact.
+        let _ = self.activate_membership(LOCAL_MEMBERSHIP_KEY);
 
         self.emit("cloud.logged_out", None, "logout");
         Ok((
@@ -6740,8 +6875,7 @@ impl CommandBus {
         if let Some(url) = override_url.map(str::trim).filter(|s| !s.is_empty()) {
             return url.trim_end_matches('/').to_string();
         }
-        let meta: Option<CloudSessionMeta> =
-            read_json_optional(&self.profile.data_dir.join("cloud-session.json"));
+        let meta: Option<CloudSessionMeta> = read_json_optional(&self.cloud_session_path());
         if let Some(m) = meta
             && !m.api_base_url.trim().is_empty()
         {
@@ -6753,23 +6887,21 @@ impl CommandBus {
     /// K28: Only return the stored Bearer token when `cloud-session.json` exists AND its
     /// normalized `api_base_url` matches `target_api_base` (preventing cross-host token leakage).
     fn optional_cloud_token(&self, target_api_base: &str) -> Option<String> {
-        let meta: CloudSessionMeta =
-            read_json_optional(&self.profile.data_dir.join("cloud-session.json"))?;
+        let meta: CloudSessionMeta = read_json_optional(&self.cloud_session_path())?;
         let saved_base = meta.api_base_url.trim().trim_end_matches('/');
         let target_base = target_api_base.trim().trim_end_matches('/');
         if saved_base.is_empty() || !saved_base.eq_ignore_ascii_case(target_base) {
             return None;
         }
-        self.secrets
-            .get_account_secret("access_token")
-            .ok()
-            .flatten()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        self.get_cloud_access_token()
     }
 
     fn require_cloud_session(&self) -> Result<(String, String), CommandError> {
-        require_cloud_session_parts(&self.profile, &self.secrets)
+        require_cloud_session_parts(
+            &self.cloud_session_path(),
+            &self.secrets,
+            &self.active_membership_key(),
+        )
     }
 
     async fn handle_cloud_templates_list(
@@ -9327,18 +9459,18 @@ fn p2p_member_cache_path_for(profile: &ProfileConfig, clean_proj_id: &str) -> Pa
 }
 
 fn require_cloud_session_parts(
-    profile: &ProfileConfig,
+    session_path: &Path,
     secrets: &SecretBackend,
+    membership_key: &str,
 ) -> Result<(String, String), CommandError> {
-    let meta: CloudSessionMeta = read_json_optional(&profile.data_dir.join("cloud-session.json"))
-        .ok_or_else(|| CommandError {
-            code: ErrorCode::AuthScopeViolation,
-            message: "尚未登录云端账号，无法访问云端协同或官方中转".to_string(),
-            hint: "请先运行 `wpmmcc-dev cloud login` 或在桌面端登录商业版会员账号。".to_string(),
-            retryable: false,
-        })?;
+    let meta: CloudSessionMeta = read_json_optional(session_path).ok_or_else(|| CommandError {
+        code: ErrorCode::AuthScopeViolation,
+        message: "尚未登录云端账号，无法访问云端协同或官方中转".to_string(),
+        hint: "请先在账号页完成官网登录，或使用浏览器安全授权登录。".to_string(),
+        retryable: false,
+    })?;
     let token = secrets
-        .get_account_secret("access_token")
+        .get_membership_secret(membership_key, "access_token")
         .ok()
         .flatten()
         .map(|s| s.trim().to_string())
@@ -9346,7 +9478,7 @@ fn require_cloud_session_parts(
         .ok_or_else(|| CommandError {
             code: ErrorCode::AuthScopeViolation,
             message: "云端访问令牌缺失或已登出".to_string(),
-            hint: "请重新运行 `wpmmcc-dev cloud login` 登录云端账号。".to_string(),
+            hint: "请重新登录官网账号后再试。".to_string(),
             retryable: false,
         })?;
     let base = meta.api_base_url.trim().trim_end_matches('/').to_string();
@@ -9364,7 +9496,9 @@ async fn resolve_project_member_directory(
     my_addrs: &[String],
     local_baseline_blake3: Option<&str>,
 ) -> Result<ResolvedProjectMembers, CommandError> {
-    let (api_base, token) = require_cloud_session_parts(profile, secrets)?;
+    let membership_key = profile.read_active_membership_key();
+    let session_path = profile.membership_cloud_session_path(&membership_key);
+    let (api_base, token) = require_cloud_session_parts(&session_path, secrets, &membership_key)?;
     let client = build_http_client(10)?;
 
     let mut registered_pubkeys: Vec<String> = Vec::new();
@@ -9844,6 +9978,83 @@ fn validate_template_migrations(
     Ok(Some(TemplateMigrationManifest {
         renames: clean_renames,
     }))
+}
+
+fn parse_dotenv_assignments(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || key.contains(char::is_whitespace) {
+            continue;
+        }
+        let mut value = value.trim().to_string();
+        if (value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\''))
+        {
+            value = value[1..value.len() - 1].to_string();
+        }
+        out.push((key.to_string(), value));
+    }
+    out
+}
+
+fn is_connection_url_secret_key(var: &str) -> bool {
+    let upper = var.to_ascii_uppercase();
+    upper.ends_with("_URL")
+        || upper.ends_with("_URI")
+        || upper == "DATABASE_URL"
+        || upper.contains("DATABASE_URL")
+}
+
+fn is_laravel_style_app_key(var: &str) -> bool {
+    let upper = var.to_ascii_uppercase();
+    upper == "APP_KEY" || upper.ends_with("_APP_KEY")
+}
+
+fn random_dev_secret_token(len: usize) -> String {
+    format!(
+        "{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    )
+    .chars()
+    .take(len)
+    .collect()
+}
+
+fn synthesize_laravel_app_key() -> String {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    format!("base64:{}", B64.encode(bytes))
+}
+
+fn synthesize_dev_database_url(var: &str, env: &BTreeMap<String, String>) -> Option<String> {
+    match var {
+        "JOBS_DATABASE_URL" => env
+            .get("JOBS_DB_PASS")
+            .map(|p| format!("postgres://jobs:{p}@db:5432/jobs?sslmode=disable")),
+        "PGRST_DB_URI" => env
+            .get("PGRST_DB_PASS")
+            .map(|p| format!("postgres://authenticator:{p}@db:5432/app")),
+        "HASURA_DATABASE_URL" => env
+            .get("HASURA_DB_PASS")
+            .map(|p| format!("postgres://hasura:{p}@db:5432/hasura")),
+        "SUPABASE_DB_URI" => env
+            .get("SUPABASE_DB_PASS")
+            .map(|p| format!("postgres://authenticator:{p}@db:5432/app")),
+        "UMAMI_DATABASE_URL" => env
+            .get("UMAMI_DB_PASS")
+            .map(|p| format!("postgresql://umami:{p}@db:5432/umami")),
+        _ => None,
+    }
 }
 
 fn sanitize_port_env_suffix(service_id: &str) -> String {
@@ -12921,12 +13132,12 @@ mod tests {
             email: email.to_string(),
             updated_at: Utc::now().to_rfc3339(),
             device_id: Some("dev_test_offline".to_string()),
+            user_id: Some("user_test_offline".to_string()),
         };
-        sandbox::atomic_write_json(&bus.profile.data_dir.join("cloud-session.json"), &meta)
-            .unwrap();
-        bus.secrets
-            .set_account_secret("access_token", token)
-            .unwrap();
+        let key = ProfileConfig::membership_key_for_user_id("user_test_offline");
+        bus.activate_membership(&key).unwrap();
+        sandbox::atomic_write_json(&bus.cloud_session_path(), &meta).unwrap();
+        bus.set_cloud_access_token(token).unwrap();
     }
 
     #[test]
@@ -14702,9 +14913,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_15_official_templates_instantiate_pass_preflight_and_offline_checks() {
-        let home = temp_dir("official-15-preflight");
-        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("official-15")));
+    async fn all_45_official_templates_instantiate_pass_preflight_and_offline_checks() {
+        let home = temp_dir("official-45-preflight");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("official-45")));
 
         let cat_res = bus
             .dispatch(
@@ -14716,7 +14927,7 @@ mod tests {
         assert!(cat_res.ok);
         let templates: Vec<wpmmcc_protocol::OfficialTemplateSummary> =
             serde_json::from_value(cat_res.data.unwrap()["templates"].clone()).unwrap();
-        assert_eq!(templates.len(), 15);
+        assert_eq!(templates.len(), 45);
 
         let has_python3 = ensure_test_python_runner(&bus.profile.bin_dir).is_some();
 
@@ -23580,7 +23791,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
             .await;
         assert!(!bad_login.ok);
         assert_eq!(bad_login.error.unwrap().code, ErrorCode::AuthScopeViolation);
-        assert!(!bus.profile.data_dir.join("cloud-session.json").exists());
+        assert!(!bus.cloud_session_path().exists());
 
         // B5 / K30: Exchange one-time PKCE code -> verifies /v1/me, persists session + device_id
         let ex = bus
@@ -23655,7 +23866,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
             .await;
         assert!(lo.ok, "logout failed: {:?}", lo.error);
         assert_eq!(logout_calls.load(Ordering::SeqCst), 1);
-        assert!(!bus.profile.data_dir.join("cloud-session.json").exists());
+        assert!(!bus.cloud_session_path().exists());
         assert!(bus.optional_cloud_token(&api_url).is_none());
 
         // K28: Offline logout clears local credentials AND emits CLOUD_LOGOUT_SERVER_UNREACHABLE warning!
@@ -23671,7 +23882,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                 .iter()
                 .any(|w| w.code == "CLOUD_LOGOUT_SERVER_UNREACHABLE")
         );
-        assert!(!bus.profile.data_dir.join("cloud-session.json").exists());
+        assert!(!bus.cloud_session_path().exists());
 
         let _ = fs::remove_dir_all(home);
     }

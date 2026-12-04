@@ -405,6 +405,15 @@ pub struct ProfileRuntimeInfo {
     pub app_version: String,
     #[serde(default)]
     pub default_projects_dir: String,
+    /// Active membership / account key under `memberships/` (`local` when logged out).
+    #[serde(default)]
+    pub membership_key: String,
+    /// Absolute path to the active membership home directory.
+    #[serde(default)]
+    pub membership_dir: String,
+    /// Agent plugin staging directory scoped to the active membership.
+    #[serde(default)]
+    pub plugins_dir: String,
 }
 
 /// Probe result for a single mirror candidate (`runtime-mgr`).

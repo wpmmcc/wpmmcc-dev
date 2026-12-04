@@ -3109,14 +3109,33 @@ class BeginnerWorkflowE2ERunner:
         )
         self.mark_pass("A3", "Project-scope install of global_only `windsurf` rejected cleanly")
 
-        # A4: Installing claude-code with pre-existing CLAUDE.md backs it up under profile `backups/claude-code/` & appends marker block
+        # A4: Installing claude-code with pre-existing CLAUDE.md backs it up under
+        # membership-scoped `memberships/<key>/backups/claude-code/` (not legacy profile/backups)
+        # and appends the marker block.
         claude_md = proj_dir / "CLAUDE.md"
         orig_claude_txt = "# User Existing CLAUDE Guide\nKeep this custom section untouched.\n"
         claude_md.write_text(orig_claude_txt, encoding="utf-8")
 
         assert self.profile_data_dir is not None
-        backup_dir = self.profile_data_dir / "backups" / "claude-code"
-        before_backups = set(p.name for p in backup_dir.iterdir()) if backup_dir.is_dir() else set()
+        memberships_root = self.profile_data_dir / "memberships"
+        # Prefer active membership backup dir; fall back to `local` then any u_* key.
+        candidate_backup_dirs = [
+            memberships_root / "local" / "backups" / "claude-code",
+        ]
+        if memberships_root.is_dir():
+            for child in sorted(memberships_root.iterdir()):
+                if child.is_dir() and child.name.startswith("u_"):
+                    candidate_backup_dirs.append(child / "backups" / "claude-code")
+        # Legacy fallback (pre-membership isolation)
+        candidate_backup_dirs.append(self.profile_data_dir / "backups" / "claude-code")
+
+        def _snapshot_backups() -> dict[Path, set[str]]:
+            snap: dict[Path, set[str]] = {}
+            for d in candidate_backup_dirs:
+                snap[d] = set(p.name for p in d.iterdir()) if d.is_dir() else set()
+            return snap
+
+        before_backups = _snapshot_backups()
 
         cc_re = self.bridge.dispatch(
             proj_dir,
@@ -3130,13 +3149,30 @@ class BeginnerWorkflowE2ERunner:
             and "<!-- wpmmcc-dev:end -->" in updated_claude,
             f"A4 CLAUDE.md missing original content or wpmmcc-dev marker block:\n{updated_claude}",
         )
-        assert_true(backup_dir.is_dir(), f"A4 backup directory missing: {backup_dir}")
-        new_backups = [p for p in backup_dir.iterdir() if p.is_file() and p.name not in before_backups]
+        backup_dir = next((d for d in candidate_backup_dirs if d.is_dir()), None)
+        assert_true(
+            backup_dir is not None,
+            f"A4 backup directory missing under memberships/*/backups/claude-code or legacy backups/claude-code (tried {candidate_backup_dirs})",
+        )
+        assert backup_dir is not None
+        before_names = before_backups.get(backup_dir, set())
+        new_backups = [p for p in backup_dir.iterdir() if p.is_file() and p.name not in before_names]
+        # Also accept new files in any candidate dir created during install
+        if not new_backups:
+            for d in candidate_backup_dirs:
+                if not d.is_dir():
+                    continue
+                prev = before_backups.get(d, set())
+                found = [p for p in d.iterdir() if p.is_file() and p.name not in prev]
+                if found:
+                    backup_dir = d
+                    new_backups = found
+                    break
         assert_true(
             any("Keep this custom section untouched." in p.read_text(encoding="utf-8", errors="replace") for p in new_backups),
             f"A4 backup of existing CLAUDE.md not found under {backup_dir} (new_backups={[p.name for p in new_backups]})",
         )
-        self.mark_pass("A4", f"Installing claude-code backed up existing CLAUDE.md to {backup_dir.name}/ & appended wpmmcc-dev marker block cleanly")
+        self.mark_pass("A4", f"Installing claude-code backed up existing CLAUDE.md to {backup_dir} & appended wpmmcc-dev marker block cleanly")
 
         # N-37: Global shared SKILL.md survives when factory-droid is uninstalled globally while cursor remains installed globally!
         fd_in = self.bridge.dispatch(

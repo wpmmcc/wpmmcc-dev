@@ -1,0 +1,9 @@
+# Repo-local Cargo config (profiles live in workspace Cargo.toml).
+# Goal: keep packaging/release rebuilds fast while avoiding accidental disk bloat.
+
+[build]
+# Prefer the workspace `target/` (default). Do not point this at a second tree.
+
+[term]
+# Keep normal progress so long release/package builds are observable.
+progress.when = "auto"

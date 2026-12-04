@@ -5,7 +5,6 @@ import {
   Cloud,
   ExternalLink,
   Inbox,
-  KeyRound,
   Lock,
   LogOut,
   Mail,
@@ -159,8 +158,6 @@ export default function CloudCollabTab({
   const [webPortalUrl, setWebPortalUrl] = useState(OFFICIAL_WEB_PORTAL_URL);
   const [pkceBusy, setPkceBusy] = useState(false);
   const [deeplinkInput, setDeeplinkInput] = useState("");
-  const [email, setEmail] = useState("");
-  const [token, setToken] = useState("");
   const [cloudFeedback, setCloudFeedback] = useState<string | null>(null);
 
   // K29: Shared project invitations (invite + inbox)
@@ -380,39 +377,8 @@ export default function CloudCollabTab({
     }
   };
 
-  // K30 / B5: Never dispatch legacy token cloud_login silently; require ConfirmL3Modal showing target api_url!
-  const handleLogin = () => {
-    const cleanEmail = email.trim();
-    const cleanToken = token.trim();
-    if (!cleanEmail || !cleanToken) {
-      setCloudFeedback(t("cloudManualInputInvalid"));
-      return;
-    }
-    const targetApi = effectiveApiUrl;
-    const isNonOfficial = !isOfficialCloudApiUrl(targetApi);
-    setPendingL3({
-      title: t("cloudAuthConfirmTitle"),
-      description: isNonOfficial ? t("cloudAuthNonOfficialWarn") : t("cloudAuthConfirmDesc"),
-      targetSummary: `${t("cloudAuthTargetApiLabel")}: ${targetApi} · ${cleanEmail}`,
-      danger: true,
-      onConfirm: async () => {
-        const res = await dispatch(null, {
-          command: "cloud_login",
-          params: { api_base_url: targetApi, email: cleanEmail, access_token: cleanToken },
-        });
-        if (res.ok && res.data) {
-          setSession(res.data as CloudSessionInfoDto);
-          setToken("");
-          setCloudFeedback(t("p2pLoginBoundOk"));
-          await loadCloudAndIdentity();
-        } else {
-          setCloudFeedback(t("p2pLoginFailed", { message: res.error?.message ?? "" }));
-        }
-      },
-    });
-  };
-
-  // K30 / B5: Manual exchange-code or pasted deeplink ALWAYS opens ConfirmL3Modal first (zero silent login!).
+  // Manual exchange-code or pasted deeplink always opens ConfirmL3Modal first.
+  // Legacy plaintext token callbacks are rejected — use browser PKCE or one-time codes only.
   const handleDeeplinkLogin = async () => {
     const raw = deeplinkInput.trim();
     if (!raw) {
@@ -431,37 +397,30 @@ export default function CloudCollabTab({
       const targetApi = parsed.api_url;
       const isNonOfficial = !isOfficialCloudApiUrl(targetApi);
       const hasCode = Boolean(parsed.code && parsed.code.trim());
+      if (!hasCode) {
+        setCloudFeedback(t("cloudAuthLegacyTokenWarn"));
+        return;
+      }
       setPendingL3({
         title: t("cloudAuthConfirmTitle"),
         description: isNonOfficial
           ? t("cloudAuthNonOfficialWarn")
-          : hasCode
-            ? t("cloudAuthConfirmDesc")
-            : t("cloudAuthLegacyTokenWarn"),
+          : t("cloudAuthConfirmDesc"),
         targetSummary: `${t("cloudAuthTargetApiLabel")}: ${targetApi}${
           parsed.email ? ` · ${parsed.email}` : ""
         }`,
-        danger: isNonOfficial || !hasCode,
+        danger: isNonOfficial,
         onConfirm: async () => {
-          const res = hasCode
-            ? await dispatch(null, {
-                command: "cloud_auth_exchange_code",
-                params: {
-                  api_base_url: targetApi,
-                  code: (parsed.code ?? "").trim(),
-                  code_verifier: null,
-                  device_name: "wpmmcc-desktop",
-                  allow_custom_api_url: isNonOfficial && allowCustomApiUrl,
-                },
-              })
-            : await dispatch(null, {
-                command: "cloud_login",
-                params: {
-                  api_base_url: targetApi,
-                  email: parsed.email,
-                  access_token: parsed.token,
-                },
-              });
+          const res = await dispatch(null, {
+            command: "cloud_auth_exchange_code",
+            params: {
+              api_base_url: targetApi,
+              code: (parsed.code ?? "").trim(),
+              code_verifier: null,
+              device_name: "wpmmcc-desktop",
+              allow_custom_api_url: isNonOfficial && allowCustomApiUrl,
+            },
+          });
           if (res.ok && res.data) {
             const nextSession = res.data as CloudSessionInfoDto;
             setSession(nextSession);
@@ -1035,36 +994,6 @@ export default function CloudCollabTab({
                 </button>
               </div>
 
-              {/* Collapsible Legacy Access Token Bind (Confirm Modal Gated) */}
-              <details className="rounded-lg border border-slate-200 bg-slate-50/50 p-2">
-                <summary className="cursor-pointer select-none text-[11px] font-medium text-slate-600">
-                  {t("cloudLegacyTokenToggle")}
-                </summary>
-                <div className="mt-2 space-y-2">
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <input
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder={t("p2pEmailPlaceholder")}
-                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
-                    />
-                    <input
-                      type="password"
-                      value={token}
-                      onChange={(e) => setToken(e.target.value)}
-                      placeholder={t("p2pTokenPlaceholder")}
-                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleLogin()}
-                    className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-100"
-                  >
-                    <KeyRound className="h-3.5 w-3.5" /> {t("p2pBindTokenBtn")}
-                  </button>
-                </div>
-              </details>
             </div>
           )}
           {cloudFeedback && <p className="text-xs text-emerald-800">{cloudFeedback}</p>}

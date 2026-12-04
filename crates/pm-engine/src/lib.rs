@@ -1033,7 +1033,7 @@ mod tests {
 
         let dir = TempDirGuard::new("official-tpls");
         let list = official_templates::list_official_templates();
-        assert_eq!(list.len(), 15);
+        assert_eq!(list.len(), 45);
         assert!(list.iter().all(|t| !t.requires_login));
         assert!(list.iter().all(|t| !t.category.trim().is_empty()));
 
@@ -1041,12 +1041,13 @@ mod tests {
         for tpl in &list {
             *counts.entry(tpl.profile.as_str().to_string()).or_default() += 1;
         }
-        assert_eq!(counts.get("web").copied(), Some(5));
-        assert_eq!(counts.get("script").copied(), Some(2));
-        assert_eq!(counts.get("ai-llm").copied(), Some(2));
-        assert_eq!(counts.get("monorepo").copied(), Some(2));
-        assert_eq!(counts.get("app").copied(), Some(2));
-        assert_eq!(counts.get("hardware").copied(), Some(2));
+        // Batch-1 + batch-2 (5 new runnable CMS/OSS stacks per profile)
+        assert_eq!(counts.get("web").copied(), Some(10));
+        assert_eq!(counts.get("script").copied(), Some(7));
+        assert_eq!(counts.get("ai-llm").copied(), Some(7));
+        assert_eq!(counts.get("monorepo").copied(), Some(7));
+        assert_eq!(counts.get("app").copied(), Some(7));
+        assert_eq!(counts.get("hardware").copied(), Some(7));
 
         let expected_ids = [
             "official-web-vite-api",
@@ -1054,16 +1055,46 @@ mod tests {
             "official-web-headless-cms",
             "official-web-astro-docs",
             "official-web-admin-saas",
+            "official-web-ghost-cms",
+            "official-web-drupal-cms",
+            "official-web-wikijs",
+            "official-web-bookstack",
+            "official-web-nocodb",
             "official-script-python-uv",
             "official-script-etl-batch",
+            "official-script-minio-objects",
+            "official-script-postgres-jobs",
+            "official-script-rabbitmq-worker",
+            "official-script-meilisearch-index",
+            "official-script-n8n-workflows",
             "official-ai-llm-rag",
             "official-ai-mcp-agent",
+            "official-ai-chromadb",
+            "official-ai-weaviate",
+            "official-ai-typesense",
+            "official-ai-redis-stack",
+            "official-ai-flowise",
             "official-monorepo-fullstack",
             "official-monorepo-cms-store",
+            "official-monorepo-umami",
+            "official-monorepo-listmonk",
+            "official-monorepo-metabase",
+            "official-monorepo-appsmith",
+            "official-monorepo-grafana-loki",
             "official-app-flutter",
             "official-app-tauri-desktop",
+            "official-app-pocketbase",
+            "official-app-supabase-lite",
+            "official-app-hasura",
+            "official-app-postgrest",
+            "official-app-surrealdb",
             "official-hardware-pio",
             "official-hardware-iot-telemetry",
+            "official-hardware-nodered",
+            "official-hardware-zigbee2mqtt",
+            "official-hardware-influx-telegraf",
+            "official-hardware-homeassistant",
+            "official-hardware-mosquitto-grafana",
         ];
         for expected_id in expected_ids {
             assert!(

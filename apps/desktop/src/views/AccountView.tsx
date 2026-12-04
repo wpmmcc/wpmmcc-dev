@@ -83,6 +83,35 @@ export default function AccountView({
           </table>
         </div>
       </Panel>
+
+      {profileInfo && (
+        <Panel>
+          <PanelHeader
+            title={t("shellAccountDataTitle")}
+            desc={t("shellAccountDataDesc")}
+          />
+          <div className="space-y-2 px-4 py-3.5 text-xs text-ink-700">
+            <div className="flex flex-wrap gap-x-3 gap-y-1">
+              <span className="text-ink-500">{t("shellAccountDataRoot")}</span>
+              <code className="font-mono text-[11px] text-ink-800">
+                {profileInfo.data_dir}
+              </code>
+            </div>
+            <div className="flex flex-wrap gap-x-3 gap-y-1">
+              <span className="text-ink-500">{t("shellAccountDataKey")}</span>
+              <code className="font-mono text-[11px] text-ink-800">
+                {profileInfo.membership_dir || profileInfo.membership_key || "—"}
+              </code>
+            </div>
+            <div className="flex flex-wrap gap-x-3 gap-y-1">
+              <span className="text-ink-500">{t("shellAccountDataPlugins")}</span>
+              <code className="font-mono text-[11px] text-ink-800">
+                {profileInfo.plugins_dir || "—"}
+              </code>
+            </div>
+          </div>
+        </Panel>
+      )}
     </div>
   );
 }

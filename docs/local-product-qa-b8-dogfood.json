@@ -1,0 +1,26 @@
+{
+  "free": {
+    "login": "PASS",
+    "membership_key": "u_usr_886ae26d6828",
+    "create_project": "PASS",
+    "env_prepare": "PASS",
+    "env_up": "PASS",
+    "agent_cursor": "PASS",
+    "mcp_self_check": "PASS",
+    "release_export": "PASS",
+    "share_gate": "PASS",
+    "env_down": "PASS"
+  },
+  "pro": {
+    "login": "PASS",
+    "membership_key": "u_usr_9f91cad73e2b",
+    "create_project": "PASS",
+    "env_prepare": "PASS",
+    "env_up": "PASS",
+    "agent_cursor": "PASS",
+    "mcp_self_check": "PASS",
+    "release_export": "PASS",
+    "share_gate": "PASS",
+    "env_down": "PASS"
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "collab_email": "collab-qa-11be55@local.test",
+  "shared_project_id": "shr_e73c1f81bca3",
+  "invite": {
+    "accepted": true,
+    "message": "如果该邮箱满足协作条件，邀请已发送至对方收件箱。",
+    "ok": true,
+    "shared_project_id": "shr_e73c1f81bca3",
+    "status": "invitation_submitted"
+  },
+  "inbox": {
+    "invitations": [
+      {
+        "created_at": "2026-12-03T09:36:09.843397+00:00",
+        "expires_at": "2026-12-06T09:36:09.843397+00:00",
+        "invitation_id": "inv_96ce7fa56872",
+        "invitee_email": "collab-qa-11be55@local.test",
+        "invitee_user_id": "usr_895b600f81ec",
+        "inviter_email": "pro-qa-355a29@local.test",
+        "inviter_user_id": "usr_9f91cad73e2b",
+        "project_name": "qa-share-11be55",
+        "responded_at": null,
+        "shared_project_id": "shr_e73c1f81bca3",
+        "status": "pending"
+      }
+    ],
+    "ok": true
+  },
+  "accept": {
+    "invitation_id": "inv_96ce7fa56872",
+    "key_epoch": 1,
+    "member_user_id": "usr_895b600f81ec",
+    "ok": true,
+    "role": "collaborator",
+    "shared_project_id": "shr_e73c1f81bca3"
+  },
+  "members": {
+    "key_epoch": 1,
+    "members": [
+      {
+        "email": "pro-qa-355a29@local.test",
+        "last_seen_at": null,
+        "node_id": "",
+        "public_key_b64": null,
+        "role": "owner",
+        "user_id": "usr_9f91cad73e2b",
+        "workspace_manifest_blake3": null
+      },
+      {
+        "email": "collab-qa-11be55@local.test",
+        "last_seen_at": null,
+        "node_id": "",
+        "public_key_b64": null,
+        "role": "collaborator",
+        "user_id": "usr_895b600f81ec",
+        "workspace_manifest_blake3": null
+      }
+    ],
+    "ok": true,
+    "shared_project_id": "shr_e73c1f81bca3"
+  },
+  "result": "PASS"
+}

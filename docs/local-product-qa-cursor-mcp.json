@@ -1,0 +1,42 @@
+{
+  "ok": true,
+  "gap": "GAP-B4-02",
+  "cursor_agent_mcp_list": "wpmmcc-dev: ready",
+  "tools_count": 11,
+  "tools": [
+    "env_control",
+    "get_project_brief",
+    "manage_issues",
+    "manage_operation",
+    "manage_spec",
+    "prepare_release_artifacts",
+    "request_user_decision",
+    "submit_for_testing",
+    "sync_project_assets",
+    "update_board_card",
+    "vcs_checkpoint"
+  ],
+  "install": {
+    "global_mcp": "/Users/macos/.cursor/mcp.json",
+    "project_mcp": "/Users/macos/wpmmcc-projects-product-qa-deep/03-monorepo-fullstack/.cursor/mcp.json",
+    "command": "/Users/macos/.wpmmcc-dev-product-qa-cursor-mcp/bin/wpmmcc-dev-mcp",
+    "profile": "product-qa-cursor-mcp",
+    "agents_scan_status": "connected_healthy"
+  },
+  "coldstart_stdio": "/Users/macos/wpmmcc-dev/docs/local-product-qa-cursor-mcp-coldstart.json",
+  "live_cursor_agent": {
+    "cwd": "/Users/macos/wpmmcc-projects-product-qa-deep/03-monorepo-fullstack",
+    "project_id": "proj_dc2db476ec8d45668663c65ef2cdd2f7",
+    "board_cards": 0,
+    "allocated_ports": {
+      "web": 18330,
+      "api": 18331,
+      "db": 18332
+    },
+    "mcp_calls": [
+      "get_project_brief",
+      "env_control(status)"
+    ],
+    "evidence_log": "/tmp/wpmmcc-cursor-mcp-agent.log"
+  }
+}

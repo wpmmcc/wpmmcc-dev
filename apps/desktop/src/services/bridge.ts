@@ -895,6 +895,9 @@ export async function getProfileInfo(): Promise<ProfileRuntimeInfo_Serialize> {
     daemon_file: "~/.wpmmcc-dev/daemon.json",
     app_version: "0.1.0",
     default_projects_dir: "~/wpmmcc-projects",
+    membership_key: "local",
+    membership_dir: "~/.wpmmcc-dev/memberships/local",
+    plugins_dir: "~/.wpmmcc-dev/memberships/local/plugins",
   };
 }
 

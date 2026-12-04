@@ -132,6 +132,22 @@ export default function WorkspaceSafetyTab({
     };
   }, [showL3, state.pendingCliL3Reqs.length, state.issuedL3Ticket]);
 
+  const normalizeDir = (raw: string) =>
+    raw.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+
+  // Project safety view: prefer requests for the active project directory.
+  const visibleCliL3Reqs = (() => {
+    if (!showL3) return state.pendingCliL3Reqs;
+    const active = projectDir.trim();
+    if (!active) return state.pendingCliL3Reqs;
+    const norm = normalizeDir(active);
+    return state.pendingCliL3Reqs.filter((req) => {
+      const dir = typeof req.project_dir === "string" ? req.project_dir.trim() : "";
+      if (!dir) return true;
+      return normalizeDir(dir) === norm;
+    });
+  })();
+
   return (
     <div className="space-y-6">
       {/* Row 0: Official Built-in Free Starter Templates */}
@@ -482,7 +498,10 @@ export default function WorkspaceSafetyTab({
             <Terminal className="h-5 w-5 text-amber-600" />
             <h2 className="text-base font-semibold">{t("l3QueueTitle")}</h2>
             <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
-              {state.pendingCliL3Reqs.length}
+              {visibleCliL3Reqs.length}
+              {visibleCliL3Reqs.length !== state.pendingCliL3Reqs.length
+                ? ` / ${state.pendingCliL3Reqs.length}`
+                : ""}
             </span>
           </div>
           <button
@@ -568,12 +587,12 @@ export default function WorkspaceSafetyTab({
         )}
 
         <div className="space-y-2 text-xs">
-          {state.pendingCliL3Reqs.length === 0 ? (
+          {visibleCliL3Reqs.length === 0 ? (
             <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-3.5 py-3 text-slate-500">
               {t("l3QueueEmpty")}
             </p>
           ) : (
-            state.pendingCliL3Reqs.map((req) => {
+            visibleCliL3Reqs.map((req) => {
               const remainingMs = req.expires_at_ms - nowMs;
               const isExpired = remainingMs <= 0;
               return (

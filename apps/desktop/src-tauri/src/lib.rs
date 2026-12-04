@@ -2481,13 +2481,14 @@ async fn emit_e2e_native_probes(
     if state.ui_e2e_report_path.is_none() {
         return Ok(false);
     }
+    // Prefer one-time code deeplink (legacy bare-token deeplinks are rejected in UI).
     let _ = app.emit(
         "wpmmcc://deeplink-auth",
         DeeplinkAuthPayload {
             api_url: "http://127.0.0.1:18999".to_string(),
             email: "native-e2e@example.com".to_string(),
-            token: "wpt_native_e2e_tok".to_string(),
-            code: None,
+            token: String::new(),
+            code: Some("e2e_native_code".to_string()),
         },
     );
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -2713,6 +2714,12 @@ fn build_desktop_updater_with_overrides<R: tauri::Runtime>(
         let parsed_url = endpoint_raw
             .parse::<tauri::Url>()
             .map_err(|err| format!("自定义更新源 URL 无效（{endpoint_raw}）：{err}"))?;
+        // Production stays HTTPS-only; loopback HTTP is allowed for local e2e mocks.
+        if parsed_url.scheme() == "http" && !is_loopback_updater_url(&parsed_url) {
+            return Err(format!(
+                "自定义更新源 `{endpoint_raw}` 禁止非回环明文 HTTP，请使用 HTTPS 或本机回环地址"
+            ));
+        }
         if is_loopback_updater_url(&parsed_url) {
             builder = builder.no_proxy();
         }
@@ -4025,7 +4032,25 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     report.i18n_toggled = Boolean(zhBefore && switchedToEn && switchedBackToZh);
 
     // 5. Open Project Creation Wizard from Home rail and run real DOM 3-step Wizard
+    const PROJECT_NAV_BY_LABEL = {
+      "概览与规范": "overview",
+      "项目环境": "environment",
+      "任务看板": "board",
+      "测试与预览": "preview",
+      "问题与 Agent": "issues",
+      "安全与密钥": "safety",
+      "项目协同": "collab",
+      "交付导出": "delivery",
+    };
     const clickNavTab = (label) => {
+      const navId = PROJECT_NAV_BY_LABEL[label];
+      const byTestId = navId
+        ? document.querySelector(`[data-testid="project-nav-${navId}"]`)
+        : null;
+      if (byTestId) {
+        byTestId.click();
+        return byTestId;
+      }
       const btn = Array.from(document.querySelectorAll("aside nav button")).find((b) => {
         const span = b.querySelector("[data-label]");
         return (span ? span.textContent : b.textContent || "").trim() === label;
@@ -4160,7 +4185,15 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       await sleep(220);
       const contentEl = document.querySelector("main > div");
       const textLen = contentEl ? contentEl.innerText.trim().length : 0;
-      const tabOk = textLen > 20;
+      let tabOk = textLen > 20;
+      if (tabLabel === "项目环境") {
+        const envRoot = await waitUntil(
+          () => document.querySelector('[data-testid="environment-view"]'),
+          3000,
+          100
+        );
+        tabOk = Boolean(envRoot) && textLen > 20;
+      }
       if (tabLabel === "任务看板") {
         const auditSection = await waitUntil(
           () =>
@@ -4569,7 +4602,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         report.deeplink_received &&
         report.bus_event_received &&
         report.wizard_project_created &&
-        report.tabs_verified >= 7 &&
+        report.tabs_verified >= 8 &&
         report.board_audit_rendered &&
         report.issue_created_from_preview &&
         report.l3_cancel_worked &&
@@ -6180,7 +6213,9 @@ mod tests {
             "updater".to_string(),
             serde_json::json!({
                 "pubkey": "",
-                "endpoints": ["https://releases.wpmmcc.dev/desktop/latest.json"]
+                "endpoints": ["https://releases.wpmmcc.dev/desktop/latest.json"],
+                // Loopback HTTP mocks for this unit test only; production default endpoints stay HTTPS.
+                "dangerousInsecureTransportProtocol": true
             }),
         );
         let app = tauri::test::mock_builder()

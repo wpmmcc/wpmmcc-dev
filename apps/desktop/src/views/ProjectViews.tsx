@@ -8,10 +8,15 @@ import OverviewTab from "../components/OverviewTab";
 import TestingTab from "../components/TestingTab";
 import WorkspaceSafetyTab from "../components/WorkspaceSafetyTab";
 import { useI18n, type MessageKey } from "../i18n";
-import type { IndexedProjectDto, ProfileRuntimeInfo } from "../services/bridge";
+import type {
+  IndexedProjectDto,
+  ProfileRuntimeInfo,
+  RunningServiceSummaryDto,
+} from "../services/bridge";
 import type { ProjectViewId } from "../shell/navigation";
 import TipBanner from "../shell/TipBanner";
 import { Badge, Button, EmptyHint, Panel, PanelHeader } from "../shell/primitives";
+import EnvironmentView from "./EnvironmentView";
 
 interface Props {
   view: ProjectViewId;
@@ -20,10 +25,12 @@ interface Props {
   refreshToken: number;
   profileInfo: ProfileRuntimeInfo | null;
   hwReport: HardwareReport_Serialize | null;
+  runningServices: readonly RunningServiceSummaryDto[];
   onSelectProjectDir: (dir: string) => void;
   onProjectsChanged: () => void;
   onProfileChanged: () => void;
   onNavigateView: (view: ProjectViewId) => void;
+  onGoMachine: () => void;
   onOpenWizard: () => void;
   onOpenTrustModal: () => void;
   onBackToHome: () => void;
@@ -47,10 +54,12 @@ export default function ProjectViews({
   refreshToken,
   profileInfo,
   hwReport,
+  runningServices,
   onSelectProjectDir,
   onProjectsChanged,
   onProfileChanged,
   onNavigateView,
+  onGoMachine,
   onOpenWizard,
   onOpenTrustModal,
   onBackToHome,
@@ -100,10 +109,13 @@ export default function ProjectViews({
       )}
 
       {view === "environment" && (
-        <TestingTab
-          sections={["env"]}
+        <EnvironmentView
           projectDir={projectDir}
+          activeProject={activeProject}
           refreshToken={refreshToken}
+          runningServices={runningServices}
+          onNavigateView={onNavigateView}
+          onGoMachine={onGoMachine}
         />
       )}
 

@@ -39,7 +39,7 @@ body {
   }
 
   .activity-btn {
-    @apply relative w-10 h-10 rounded-lg flex items-center justify-center text-ink-400 transition-colors hover:text-white hover:bg-white/10;
+    @apply relative text-ink-400;
   }
 
   .side-item {

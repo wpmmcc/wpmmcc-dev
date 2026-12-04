@@ -1001,17 +1001,101 @@ async fn main() {
         None
     };
 
-    let envelope = match client
-        .dispatch_with_idempotency(&caller, Some(project_dir), req, idem_key.as_deref())
-        .await
-    {
-        Ok(resp) => resp.envelope,
-        Err(err) => CommandEnvelope::<serde_json::Value>::failure(
-            command_id,
-            None,
-            err,
-            ResponseMeta::default(),
-        ),
+    // A6 calling standard: long env.control uses bounded-wait + operation poll so CLI/MCP/UI
+    // share one compatible path (never treat in-flight env work as a hard RESOURCE_BUSY failure).
+    let is_long_env = matches!(
+        &req,
+        CommandRequest::EnvControl {
+            action: wpmmcc_protocol::EnvAction::Prepare,
+            ..
+        } | CommandRequest::EnvControl {
+            action: wpmmcc_protocol::EnvAction::Up,
+            ..
+        } | CommandRequest::EnvControl {
+            action: wpmmcc_protocol::EnvAction::Down,
+            ..
+        }
+    );
+    let envelope = if is_long_env {
+        match client
+            .dispatch_with_wait(
+                &caller,
+                Some(project_dir),
+                req,
+                idem_key.as_deref(),
+                wpmmcc_core_bus::owner::MAX_BOUNDED_WAIT_MS,
+            )
+            .await
+        {
+            Ok(wpmmcc_core_bus::owner::OwnerDispatchOutcome::Completed(resp)) => resp.envelope,
+            Ok(wpmmcc_core_bus::owner::OwnerDispatchOutcome::Pending(pending)) => {
+                let mut op_id = pending.operation_id;
+                let mut last_env = None;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15 * 60);
+                while std::time::Instant::now() < deadline {
+                    match client
+                        .wait_operation(&op_id, wpmmcc_core_bus::owner::MAX_BOUNDED_WAIT_MS)
+                        .await
+                    {
+                        Ok(waited) => {
+                            op_id = waited.operation.operation_id.clone();
+                            if waited.completed || waited.operation.state.is_terminal() {
+                                last_env = Some(
+                                    wpmmcc_core_bus::owner::reconstruct_envelope_from_operation(
+                                        &waited.operation,
+                                    ),
+                                );
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            last_env = Some(CommandEnvelope::<serde_json::Value>::failure(
+                                &command_id,
+                                None,
+                                err,
+                                ResponseMeta::default(),
+                            ));
+                            break;
+                        }
+                    }
+                }
+                last_env.unwrap_or_else(|| {
+                    CommandEnvelope::<serde_json::Value>::failure(
+                        &command_id,
+                        None,
+                        wpmmcc_protocol::CommandError {
+                            code: wpmmcc_protocol::ErrorCode::ResourceBusy,
+                            message: format!(
+                                "env.control 仍在执行中 (operation_id={op_id})，已超过 CLI 最长等待窗口"
+                            ),
+                            hint: "请使用 manage_operation(wait/get) 继续跟进，或稍后重试 env status。"
+                                .to_string(),
+                            retryable: true,
+                        },
+                        ResponseMeta::default(),
+                    )
+                })
+            }
+            Err(err) => CommandEnvelope::<serde_json::Value>::failure(
+                &command_id,
+                None,
+                err,
+                ResponseMeta::default(),
+            ),
+        }
+    } else {
+        match client
+            .dispatch_with_idempotency(&caller, Some(project_dir), req, idem_key.as_deref())
+            .await
+        {
+            Ok(resp) => resp.envelope,
+            Err(err) => CommandEnvelope::<serde_json::Value>::failure(
+                &command_id,
+                None,
+                err,
+                ResponseMeta::default(),
+            ),
+        }
     };
     let exit_code = i32::from(!envelope.ok);
     print_envelope(&envelope, emit_json);

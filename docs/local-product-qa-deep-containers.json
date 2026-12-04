@@ -1,0 +1,24 @@
+{
+  "ok": true,
+  "work_root": "/Users/macos/wpmmcc-projects-product-qa-deep",
+  "profile": "product-qa-deep",
+  "kept": true,
+  "project_ids": [
+    "proj_c469095392d94185bdd3b74c3b7152f9",
+    "proj_6051241274e5439094f2ffbe800723b3",
+    "proj_d25d0805f5374a428b9c3569ea7ca524",
+    "proj_1fff3054a0104b0e932e3399113a74ac",
+    "proj_7fa9a86763204b56938eb4ce627f8b7f",
+    "proj_06faa4fba14249fcb676210e073b71ea",
+    "proj_e7e8ff5a11534b3d8be713287728fe1c"
+  ],
+  "projects": [
+    "/Users/macos/wpmmcc-projects-product-qa-deep/01-script-etl",
+    "/Users/macos/wpmmcc-projects-product-qa-deep/02-hardware-iot",
+    "/Users/macos/wpmmcc-projects-product-qa-deep/03-monorepo-fullstack",
+    "/Users/macos/wpmmcc-projects-product-qa-deep/04-app-tauri",
+    "/Users/macos/wpmmcc-projects-product-qa-deep/05-ai-llm-rag",
+    "/Users/macos/wpmmcc-projects-product-qa-deep/06-web-wordpress",
+    "/Users/macos/wpmmcc-projects-product-qa-deep/06b-web-headless-cms"
+  ]
+}

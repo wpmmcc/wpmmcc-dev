@@ -51,7 +51,8 @@
       "pubkey": "",
       "endpoints": [
         "https://releases.wpmmcc.dev/desktop/{{target}}/{{arch}}/{{current_version}}"
-      ]
+      ],
+      "dangerousInsecureTransportProtocol": true
     }
   }
 }

@@ -15,6 +15,7 @@ interface Props {
   activeView: ProjectViewId;
   openIssuesCount: number;
   l3PendingCount: number;
+  runningServicesCount?: number;
   onBackToHome: () => void;
   onSelectProject: (dir: string) => void;
   onSelectView: (view: ProjectViewId) => void;
@@ -29,6 +30,7 @@ export default function ProjectMenuRail({
   activeView,
   openIssuesCount,
   l3PendingCount,
+  runningServicesCount = 0,
   onBackToHome,
   onSelectProject,
   onSelectView,
@@ -126,7 +128,10 @@ export default function ProjectMenuRail({
               ? openIssuesCount
               : item.id === "safety" && l3PendingCount > 0
                 ? l3PendingCount
-                : null;
+                : (item.id === "environment" || item.id === "preview") &&
+                    runningServicesCount > 0
+                  ? runningServicesCount
+                  : null;
           return (
             <button
               key={item.id}
@@ -151,7 +156,9 @@ export default function ProjectMenuRail({
                   className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
                     item.id === "safety"
                       ? "bg-amber-100 text-amber-800"
-                      : "bg-rose-100 text-rose-700"
+                      : item.id === "environment" || item.id === "preview"
+                        ? "bg-emerald-100 text-emerald-800"
+                        : "bg-rose-100 text-rose-700"
                   }`}
                 >
                   {badge}

@@ -5,12 +5,17 @@ Spins up a local mock Tauri v2 updater manifest server, launches the real
 `wpmmcc-desktop` native binary in `--ui-e2e <report.json>` mode under an
 isolated `--profile native-win-e2e`, verifies real WKWebView DOM interactions,
 IPC commands, updater endpoint hits, DeepLink/BusEvent delivery, 3-step project
-wizard, i18n toggle, and all 7 navigation tabs, then cleans up isolated profile
-and temp project directories.
+wizard, i18n toggle, and all 8 project navigation views, then cleans up isolated
+profile and temp project directories.
 
 Usage:
   python3 scripts/run-native-window-e2e.py
   python3 scripts/run-native-window-e2e.py --binary /path/to/wpmmcc-desktop
+
+Requires a desktop binary built with the `ui-e2e` Cargo feature (or a debug
+build). Plain `cargo build --release -p wpmmcc-desktop` ignores `--ui-e2e` and
+used to hang as a normal GUI — rebuild with:
+  cargo build -p wpmmcc-desktop --release --features ui-e2e
 """
 
 from __future__ import annotations
@@ -382,8 +387,36 @@ def main() -> int:
     binary_path: pathlib.Path = args.binary.expanduser().resolve()
     if not binary_path.is_file():
         print(f"[FAIL] Native desktop binary not found: {binary_path}", file=sys.stderr)
-        print("       Build it first with: pnpm --filter wpmmcc-desktop build && cargo build -p wpmmcc-desktop", file=sys.stderr)
+        print(
+            "       Build it first with: pnpm --filter wpmmcc-desktop build && "
+            "cargo build -p wpmmcc-desktop --features ui-e2e",
+            file=sys.stderr,
+        )
         return 2
+
+    # Fail fast when release binary was built without `--features ui-e2e`
+    # (otherwise `--ui-e2e` was historically ignored and the GUI hung forever).
+    try:
+        strings_proc = subprocess.run(
+            ["strings", str(binary_path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        blob = (strings_proc.stdout or "") + (strings_proc.stderr or "")
+        if "finish_ui_e2e" not in blob:
+            print(
+                f"[FAIL] {binary_path} does not look like a `ui-e2e` build "
+                "(missing finish_ui_e2e). Rebuild with:\n"
+                "       cargo build -p wpmmcc-desktop --release --features ui-e2e",
+                file=sys.stderr,
+            )
+            return 2
+    except FileNotFoundError:
+        print("[WARN] `strings` not available; skipping ui-e2e feature preflight", file=sys.stderr)
+    except subprocess.TimeoutExpired:
+        print("[WARN] `strings` timed out; skipping ui-e2e feature preflight", file=sys.stderr)
 
     profile_name: str = args.profile
     home_dir = pathlib.Path.home()
@@ -504,8 +537,8 @@ def main() -> int:
                     f"created_project_dir={created_raw}",
                 ),
                 (
-                    "tabs_verified >= 7",
-                    isinstance(report.get("tabs_verified"), int) and report["tabs_verified"] >= 7,
+                    "tabs_verified >= 8",
+                    isinstance(report.get("tabs_verified"), int) and report["tabs_verified"] >= 8,
                     f"tabs_verified={report.get('tabs_verified')}",
                 ),
                 (

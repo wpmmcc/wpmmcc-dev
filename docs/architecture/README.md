@@ -1,0 +1,56 @@
+# 架构决策目录（`docs/architecture`）
+
+本目录沉淀 **产品级架构结论**：模板 / 项目 / 容器边界、配置化模板、解析台服务、发布校验门禁、以及「以项目为唯一管理维度」的后续治理。
+
+与正式基线文档（`docs/00`–`docs/11`）的关系：
+
+| 类型 | 位置 | 用途 |
+|---|---|---|
+| 立项基线 | `docs/0x-*.md` | 已锁定的工程与商业规范 |
+| 架构决策（本目录） | `docs/architecture/` | 近期产品澄清与落地约束；确认后可回写基线 |
+| 实测/QA 记录 | `docs/product-qa-*.md`、`docs/local-product-*.md` | 证据与缺口，不替代架构决策 |
+
+## 文档索引
+
+| 文件 | 主题 |
+|---|---|
+| [00-open-questions.md](./00-open-questions.md) | **已确认**决策记录（Q1–Q19） |
+| [01-template-project-container-model.md](./01-template-project-container-model.md) | 模板 · 项目 · 容器三体关系 |
+| [02-template-config-distribution.md](./02-template-config-distribution.md) | 模板仅配置分发（禁止完整镜像包） |
+| [03-recipe-parser-platform-service.md](./03-recipe-parser-platform-service.md) | 独立配置解析台服务 |
+| [04-template-publish-client-validation-gate.md](./04-template-publish-client-validation-gate.md) | 发布前客户端验证门禁 |
+| [05-project-centric-management-and-vcs.md](./05-project-centric-management-and-vcs.md) | 项目维度管理、版本与 Git |
+| [06-agent-code-vs-runtime-boundary.md](./06-agent-code-vs-runtime-boundary.md) | Agent 改项目代码 vs 管运行时 |
+| [07-feasibility-and-implementation-gaps.md](./07-feasibility-and-implementation-gaps.md) | **可行性验证 + 与现码差距 / 改造清单** |
+| [08-business-flow-access-github-soft-bootstrap.md](./08-business-flow-access-github-soft-bootstrap.md) | **业务流：权益/创建路径/付费可部署承诺/GitHub 软引导** |
+| [09-iteration-plan.md](./09-iteration-plan.md) | **迭代计划 S0–S4**（流程标准化；六平台 Runner 验收） |
+| [10-review-config-template-and-relationship.md](./10-review-config-template-and-relationship.md) | **评审**：配置化已满足；关系模型；C-01～C-13 |
+
+## 一句话总览
+
+```text
+模板（配置 + 骨架代码，无项目身份、无镜像 blob）
+        │  创建 / 导入（本地解析台；官方/付费发布须 L-C 含真实 pull）
+        ▼
+项目（唯一管理单元：初始版本元数据标记 · 环境栈 · 测试 · 打包 · Agent · Git 可选）
+        │  env up（按项目解析配方）
+        ▼
+容器/运行时实例（按项目隔离；删项目默认留卷可配置）
+```
+
+**已锁定**：Q1–Q19 → [00](./00-open-questions.md)  
+**边界**：模板架构**不调整**（配置化已满足）；做关系/流程**标准化**；正式测试在 **GitHub 六平台 Runner**  
+**执行**：[09](./09-iteration-plan.md)（S0 规范 → S1 流程落地 → S2 六平台 CI → S3/S4）  
+**评审**：[10](./10-review-config-template-and-relationship.md)
+
+## 修订记录
+
+| 日期 | 说明 |
+|---|---|
+| 2026-12-04 | 初稿：按「配置化模板 + 项目中心管理 + 发布前本地验证」整理 |
+| 2026-12-04 | 锁定 Q1=A Q2=A Q3=D Q4=B Q5=A Q6=C；正文改为已确认 |
+| 2026-12-04 | 新增 07：可行性验证与 P0–P2 改造清单 |
+| 2026-12-04 | 锁定 Q7=A Q8=A Q9=B Q10=C Q11=A（附 Q5/Q6 同迭代） |
+| 2026-12-04 | 新增 08：权益与创建路径、付费模板可部署承诺、GitHub 软探测 |
+| 2026-12-04 | 锁定 Q12=A Q13=B Q14=A；新增 09 迭代计划 |
+| 2026-12-04 | 确认文档 10：模板不调整；09 改版 S0–S4；Q15–Q19；测试改六平台 Runner |

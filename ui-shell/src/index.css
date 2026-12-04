@@ -1,0 +1,115 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+  --app-bg: #f3f5f4;
+  --panel: #ffffff;
+  --panel-2: #f7f8f8;
+  --line: rgba(28, 36, 34, 0.1);
+  --ink: #1a2421;
+  --muted: #66736e;
+  --accent: #0f766e;
+  --accent-soft: #d9f3ee;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  color: var(--ink);
+  font-family: Manrope, ui-sans-serif, system-ui, sans-serif;
+  background: var(--app-bg);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+::selection {
+  background: rgba(15, 118, 110, 0.18);
+}
+
+@layer components {
+  .app-shell {
+    @apply flex h-full min-h-0 flex-col overflow-hidden bg-[var(--app-bg)] text-[13px];
+  }
+
+  .activity-btn {
+    @apply relative transition;
+  }
+
+  .side-item {
+    @apply flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[13px] text-ink-700 transition;
+  }
+
+  .side-item:hover {
+    @apply bg-ink-50 text-ink-950;
+  }
+
+  .side-item[data-active="true"] {
+    @apply bg-accent-soft font-semibold text-accent-muted;
+  }
+
+  .chip {
+    @apply inline-flex items-center gap-1 rounded border border-ink-200/80 bg-white px-1.5 py-0.5 text-[10px] font-medium text-ink-600;
+  }
+
+  .pane-title {
+    @apply font-display text-xl font-semibold tracking-tight text-ink-950;
+  }
+
+  .pane-lead {
+    @apply mt-1 max-w-2xl text-[13px] leading-relaxed text-ink-500;
+  }
+
+  .mock-block {
+    @apply rounded-lg border border-dashed border-ink-200 bg-ink-50/60 px-4 py-4 text-[13px] text-ink-500;
+  }
+
+  .cmd-btn {
+    @apply inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-[12px] font-semibold transition;
+  }
+}
+
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes soft-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-fade-up {
+  animation: fade-up 0.28s ease-out both;
+}
+
+.animate-soft-in {
+  animation: soft-in 0.2s ease-out both;
+}
