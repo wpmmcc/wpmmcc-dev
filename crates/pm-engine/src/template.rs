@@ -27,7 +27,8 @@ use wpmmcc_protocol::{
 use crate::fs_atomic::read_file_mode;
 use crate::{
     PmError, atomic_write_bytes_in_sandbox, atomic_write_bytes_in_sandbox_with_mode, checkpoint,
-    create_dir_in_sandbox, dir_has_entries, is_workspace_excluded, normalize_safe_rel_path,
+    create_dir_in_sandbox, dir_has_entries, is_forbidden_container_blob_path,
+    is_workspace_excluded, normalize_safe_rel_path,
     remove_file_in_sandbox, render_agents_md, render_charter_md, render_constitution_md,
     render_default_run_json, render_default_skill_md, render_default_workspace_toml,
     resolve_sandbox_path_no_symlink, sha256_hex, slugify_name, validate_safe_id,
@@ -344,6 +345,11 @@ pub fn pack_template_with_options(
     let mut scaffold_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(files.len());
     let mut custom_wizard_bytes: Option<Vec<u8>> = None;
     for (rel_posix, abs_path) in &files {
+        if is_forbidden_container_blob_path(rel_posix) {
+            return Err(PmError::SecurityBlocked(format!(
+                "禁止将容器镜像/OCI 导出物打入模板: `{rel_posix}`（模板只允许配置与骨架源码）"
+            )));
+        }
         if rel_posix == "wizard.schema.json" {
             let bytes = fs::read(abs_path)?;
             if let Ok(text) = std::str::from_utf8(&bytes)
@@ -369,6 +375,13 @@ pub fn pack_template_with_options(
             return Err(PmError::SecretDetected(format!(
                 "文件 `{rel_posix}` 含疑似明文密钥，禁止打包进可分发模板"
             )));
+        }
+        // Q8: never leak author project baseline (or identity noise) via packed wpmmcc.json.
+        if rel_posix == "wpmmcc.json"
+            && let Ok(mut proj) = serde_json::from_slice::<WpmmccProject>(&bytes)
+        {
+            proj.code_baseline = None;
+            bytes = format!("{}\n", serde_json::to_string_pretty(&proj)?).into_bytes();
         }
         if opts.clean_skeleton {
             bytes = parameterize_governance_file(rel_posix, bytes, src_project.as_ref());
@@ -713,6 +726,7 @@ pub fn import_template_with_wizard(
         governance_level: "soft_advisory".to_string(),
         created_at: created_at.clone(),
         spec_frozen: false,
+        code_baseline: None,
     };
     if let Some((_, rendered_proj)) = rendered_scaffold.iter().find(|(p, _)| p == "wpmmcc.json")
         && let Ok(raw_str) = std::str::from_utf8(rendered_proj)
@@ -721,14 +735,24 @@ pub fn import_template_with_wizard(
         existing_proj.project_id = project_id;
         existing_proj.slug = slug.clone();
         existing_proj.name = clean_name.to_string();
-        existing_proj.created_at = created_at;
+        existing_proj.created_at = created_at.clone();
         project = existing_proj;
     } else if let Some(mut existing_proj) = existing_dest_project {
         existing_proj.project_id = project_id;
         existing_proj.slug = slug.clone();
         existing_proj.name = clean_name.to_string();
-        existing_proj.created_at = created_at;
+        existing_proj.created_at = created_at.clone();
         project = existing_proj;
+    }
+    // Q3/Q8: mark initial baseline once; never overwrite an existing marker on upgrade/import.
+    if project.code_baseline.is_none() {
+        project.code_baseline = Some(wpmmcc_protocol::CodeBaseline {
+            marked_at: created_at,
+            source: "template_import".to_string(),
+            template_id: Some(parsed.report.manifest.template_id.clone()),
+            template_version: Some(parsed.report.manifest.version.clone()),
+            note: None,
+        });
     }
     let proj_bytes = format!("{}\n", serde_json::to_string_pretty(&project)?).into_bytes();
 
@@ -3894,6 +3918,7 @@ mod tests {
             governance_level: "soft_advisory".into(),
             created_at: Utc::now().to_rfc3339(),
             spec_frozen: false,
+            code_baseline: None,
         };
         atomic_write_bytes(
             &author_dir.join("wpmmcc.json"),

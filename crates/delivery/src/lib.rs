@@ -6548,6 +6548,7 @@ mod tests {
             governance_level: "soft_advisory".into(),
             created_at: Utc::now().to_rfc3339(),
             spec_frozen: true,
+            code_baseline: None,
         }
     }
 

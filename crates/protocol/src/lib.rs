@@ -718,6 +718,22 @@ pub struct PreviewProxyInfo {
     pub telemetry_count: u32,
 }
 
+/// Initial code baseline marker written on create/import (Q3/Q8). Not a git commit.
+/// Stripped from `.tplpkg` on pack so authors do not leak their project baseline downstream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CodeBaseline {
+    /// ISO-8601 timestamp when the baseline was marked.
+    pub marked_at: String,
+    /// `template_import` | `official_template` | `project_init` | `github_bootstrap` | …
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// On-disk workspace metadata (`wpmmcc.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct WpmmccProject {
@@ -730,6 +746,9 @@ pub struct WpmmccProject {
     pub governance_level: String,
     pub created_at: String,
     pub spec_frozen: bool,
+    /// Project-layer initial version marker (optional for legacy projects).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_baseline: Option<CodeBaseline>,
 }
 
 /// Kanban column state (strictly 4 columns for non-technical clarity).

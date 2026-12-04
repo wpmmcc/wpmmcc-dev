@@ -3412,8 +3412,20 @@ impl CommandBus {
             profile,
             mode: ProjectMode::DevLocal,
             governance_level: "soft_advisory".to_string(),
-            created_at,
+            created_at: created_at.clone(),
             spec_frozen,
+            code_baseline: existing_proj
+                .as_ref()
+                .and_then(|p| p.code_baseline.clone())
+                .or_else(|| {
+                    Some(wpmmcc_protocol::CodeBaseline {
+                        marked_at: created_at,
+                        source: "project_init".to_string(),
+                        template_id: None,
+                        template_version: None,
+                        note: None,
+                    })
+                }),
         };
 
         for sub in [

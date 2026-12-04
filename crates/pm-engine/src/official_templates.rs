@@ -2564,6 +2564,7 @@ fn stage_and_import(
         governance_level: "soft_advisory".to_string(),
         created_at: Utc::now().to_rfc3339(),
         spec_frozen: false,
+        code_baseline: None,
     };
     atomic_write_json(&stage_dir.join("wpmmcc.json"), &seed)?;
     atomic_write_bytes(&stage_dir.join("workspace.toml"), spec.workspace_toml.as_bytes())?;

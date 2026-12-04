@@ -25,6 +25,7 @@
 | [08-business-flow-access-github-soft-bootstrap.md](./08-business-flow-access-github-soft-bootstrap.md) | **业务流：权益/创建路径/付费可部署承诺/GitHub 软引导** |
 | [09-iteration-plan.md](./09-iteration-plan.md) | **迭代计划 S0–S4**（流程标准化；六平台 Runner 验收） |
 | [10-review-config-template-and-relationship.md](./10-review-config-template-and-relationship.md) | **评审**：配置化已满足；关系模型；C-01～C-13 |
+| [11-unified-execution-plan.md](./11-unified-execution-plan.md) | **统一执行看板**（三目标 × W1–W5，持续跟进） |
 
 ## 一句话总览
 

@@ -606,9 +606,68 @@ fn validate_safe_archive_path(raw_path: &str) -> Result<(), CloudError> {
     Ok(())
 }
 
+fn normalize_archive_rel(raw_path: &str) -> String {
+    raw_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+/// Keep aligned with `wpmmcc_pm_engine::is_agent_project_config_path` (no pm-engine dep here).
+fn is_agent_project_config_path(rel_posix: &str) -> bool {
+    let norm = rel_posix.trim_start_matches("./");
+    if norm == ".agents/plugins" || norm.starts_with(".agents/plugins/") {
+        return true;
+    }
+    const EXACT: &[&str] = &[
+        ".mcp.json",
+        "opencode.json",
+        "opencode.jsonc",
+        ".cursor/mcp.json",
+        ".vscode/mcp.json",
+        ".trae/mcp.json",
+        ".codex/config.toml",
+        ".factory/mcp.json",
+        ".kimi-code/mcp.json",
+        ".qoder/settings.json",
+        ".cline/mcp.json",
+        ".gemini/settings.json",
+        ".codeium/windsurf/mcp_config.json",
+    ];
+    EXACT.iter().any(|p| norm == *p)
+}
+
+fn is_forbidden_container_blob_path(rel_posix: &str) -> bool {
+    let norm = rel_posix.trim_start_matches("./");
+    if norm == "oci-layout" || norm.ends_with("/oci-layout") {
+        return true;
+    }
+    if norm.starts_with("blobs/sha256/") || norm.contains("/blobs/sha256/") {
+        return true;
+    }
+    let lower = norm.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or("");
+    file_name.ends_with(".docker.tar")
+        || file_name.ends_with(".oci.tar")
+        || file_name == "image.tar"
+        || file_name.ends_with("-image.tar")
+        || file_name == "docker-save.tar"
+}
+
 fn validate_allowed_filename(raw_path: &str) -> Result<(), CloudError> {
-    let file_name = raw_path
-        .rsplit(['/', '\\'])
+    let norm = normalize_archive_rel(raw_path);
+    if is_agent_project_config_path(&norm) {
+        return Err(CloudError::BadRequest(format!(
+            "模板归档禁止包含项目级 Agent/MCP 配置 ({raw_path})，请移除后再发布"
+        )));
+    }
+    if is_forbidden_container_blob_path(&norm) {
+        return Err(CloudError::BadRequest(format!(
+            "模板归档禁止包含容器镜像/OCI 导出物 ({raw_path})"
+        )));
+    }
+    let file_name = norm
+        .rsplit('/')
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();

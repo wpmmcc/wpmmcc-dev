@@ -2943,6 +2943,7 @@ mod tests {
             governance_level: "standard".into(),
             created_at: Utc::now().to_rfc3339(),
             spec_frozen: false,
+            code_baseline: None,
         };
         fs::write(
             proj_dir.join("wpmmcc.json"),
@@ -3427,6 +3428,7 @@ mod tests {
             governance_level: "soft_advisory".into(),
             created_at: Utc::now().to_rfc3339(),
             spec_frozen: false,
+            code_baseline: None,
         };
         fs::write(
             proj_dir.join("wpmmcc.json"),

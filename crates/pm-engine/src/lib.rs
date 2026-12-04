@@ -295,11 +295,66 @@ pub fn render_default_run_json(_profile: wpmmcc_protocol::ProjectProfile) -> Str
         + "\n"
 }
 
+/// Project-scoped Agent MCP / adapter config paths that must never enter `.tplpkg`
+/// (machine-local paths and third-party tokens). Keep in sync with
+/// `registry/agent-adapters.json` → `mcp.project_path` (+ plugin staging dirs).
+/// Skills under `.agents/skills/**` remain packable.
+pub fn is_agent_project_config_path(rel_posix: &str) -> bool {
+    let norm = rel_posix.trim_start_matches("./");
+    if norm.is_empty() {
+        return false;
+    }
+    // Entire plugin staging tree is host-local.
+    if norm == ".agents/plugins" || norm.starts_with(".agents/plugins/") {
+        return true;
+    }
+    const EXACT: &[&str] = &[
+        ".mcp.json",
+        "opencode.json",
+        "opencode.jsonc",
+        ".cursor/mcp.json",
+        ".vscode/mcp.json",
+        ".trae/mcp.json",
+        ".codex/config.toml",
+        ".factory/mcp.json",
+        ".kimi-code/mcp.json",
+        ".qoder/settings.json",
+        ".cline/mcp.json",
+        ".gemini/settings.json",
+        ".codeium/windsurf/mcp_config.json",
+    ];
+    EXACT.iter().any(|p| norm == *p)
+}
+
+/// Paths that indicate container image / OCI dumps (must not ship inside `.tplpkg`).
+pub fn is_forbidden_container_blob_path(rel_posix: &str) -> bool {
+    let norm = rel_posix.trim_start_matches("./");
+    if norm.is_empty() {
+        return false;
+    }
+    if norm == "oci-layout" || norm.ends_with("/oci-layout") {
+        return true;
+    }
+    if norm.starts_with("blobs/sha256/") || norm.contains("/blobs/sha256/") {
+        return true;
+    }
+    let lower = norm.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or("");
+    file_name.ends_with(".docker.tar")
+        || file_name.ends_with(".oci.tar")
+        || file_name == "image.tar"
+        || file_name.ends_with("-image.tar")
+        || file_name == "docker-save.tar"
+}
+
 /// Return true if a relative POSIX workspace path should be excluded from snapshots and templates.
 pub fn is_workspace_excluded(rel_posix: &str) -> bool {
     let norm = rel_posix.trim_start_matches("./");
     if norm.is_empty() {
         return false;
+    }
+    if is_agent_project_config_path(norm) {
+        return true;
     }
     let segments: Vec<&str> = norm.split('/').collect();
     for seg in &segments {
@@ -626,6 +681,34 @@ mod tests {
         ProjectProfile, SpecDocument, WpmmccProject,
     };
 
+    #[test]
+    fn pack_excludes_project_scoped_agent_mcp_paths() {
+        assert!(is_agent_project_config_path(".mcp.json"));
+        assert!(is_agent_project_config_path(".cursor/mcp.json"));
+        assert!(is_agent_project_config_path(".vscode/mcp.json"));
+        assert!(is_agent_project_config_path(".codex/config.toml"));
+        assert!(is_agent_project_config_path("opencode.jsonc"));
+        assert!(is_agent_project_config_path(".agents/plugins/wpmmcc-dev/mcp_config.json"));
+        assert!(is_workspace_excluded(".cursor/mcp.json"));
+        // Skills remain packable.
+        assert!(!is_agent_project_config_path(
+            ".agents/skills/wpmmcc-workflow/SKILL.md"
+        ));
+        assert!(!is_workspace_excluded(
+            ".agents/skills/wpmmcc-workflow/SKILL.md"
+        ));
+    }
+
+    #[test]
+    fn pack_forbids_container_blob_paths() {
+        assert!(is_forbidden_container_blob_path("oci-layout"));
+        assert!(is_forbidden_container_blob_path("foo/blobs/sha256/deadbeef"));
+        assert!(is_forbidden_container_blob_path("exports/app.docker.tar"));
+        assert!(is_forbidden_container_blob_path("image.tar"));
+        assert!(!is_forbidden_container_blob_path("deploy/docker-compose.yml"));
+        assert!(!is_forbidden_container_blob_path("README.md"));
+    }
+
     mod tempfile_helper {
         use std::fs;
         use std::path::PathBuf;
@@ -660,6 +743,7 @@ mod tests {
             governance_level: "soft_advisory".to_string(),
             created_at: Utc::now().to_rfc3339(),
             spec_frozen: false,
+            code_baseline: None,
         };
         for d in [
             "specs",
