@@ -26,6 +26,9 @@
 | [09-iteration-plan.md](./09-iteration-plan.md) | **迭代计划 S0–S4**（流程标准化；六平台 Runner 验收） |
 | [10-review-config-template-and-relationship.md](./10-review-config-template-and-relationship.md) | **评审**：配置化已满足；关系模型；C-01～C-13 |
 | [11-unified-execution-plan.md](./11-unified-execution-plan.md) | **统一执行看板**（三目标 × W1–W5，持续跟进） |
+| [12-flow-command-norms.md](./12-flow-command-norms.md) | 模板 import/upgrade/adopt/delete 命令与错误码规范 |
+| [13-github-smart-scan-matrix.md](./13-github-smart-scan-matrix.md) | GitHub Soft Scan 对标 Coolify 能力矩阵 |
+| [14-execution-status-snapshot.md](./14-execution-status-snapshot.md) | **执行现状快照**（W1–W5 收口；交付与后续可选） |
 
 ## 一句话总览
 
@@ -41,7 +44,7 @@
 
 **已锁定**：Q1–Q19 → [00](./00-open-questions.md)  
 **边界**：模板架构**不调整**（配置化已满足）；做关系/流程**标准化**；正式测试在 **GitHub 六平台 Runner**  
-**执行**：[09](./09-iteration-plan.md)（S0 规范 → S1 流程落地 → S2 六平台 CI → S3/S4）  
+**执行**：[09](./09-iteration-plan.md)（S0 规范 → S1 流程落地 → S2 六平台 CI → S3/S4） · 看板 [11](./11-unified-execution-plan.md) · 现状 [14](./14-execution-status-snapshot.md)  
 **评审**：[10](./10-review-config-template-and-relationship.md)
 
 ## 修订记录
@@ -55,3 +58,4 @@
 | 2026-12-04 | 新增 08：权益与创建路径、付费模板可部署承诺、GitHub 软探测 |
 | 2026-12-04 | 锁定 Q12=A Q13=B Q14=A；新增 09 迭代计划 |
 | 2026-12-04 | 确认文档 10：模板不调整；09 改版 S0–S4；Q15–Q19；测试改六平台 Runner |
+| 2026-12-04 | 新增 14：W1–W5 主线收口执行现状快照；索引补全 12/13 |
