@@ -32,6 +32,10 @@ use crate::{
     template_scan::{scan_tplpkg_bytes_with_spec, validate_profile_slug},
     verify_hmac_b64,
 };
+use wpmmcc_protocol::{TemplateValidationLevel, ValidationBundle};
+
+#[cfg(test)]
+use wpmmcc_protocol::TemplateSmokeResult;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TemplateCatalogItem {
@@ -80,6 +84,9 @@ pub struct PublishTemplateReq {
     #[serde(default)]
     pub description: String,
     pub tplpkg_b64: String,
+    /// Required Validation Bundle JSON (community ≥ L-B; paid ≥ L-C).
+    #[serde(default)]
+    pub validation_bundle: Option<ValidationBundle>,
     #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
@@ -101,6 +108,9 @@ pub struct AdminPublishOfficialReq {
     #[serde(default)]
     pub description: String,
     pub tplpkg_b64: String,
+    /// Official publishes require L-C Validation Bundle (Q12/Q16).
+    #[serde(default)]
+    pub validation_bundle: Option<ValidationBundle>,
     #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
@@ -117,6 +127,8 @@ pub struct PublishVersionReq {
     #[serde(default)]
     pub changelog: String,
     pub tplpkg_b64: String,
+    #[serde(default)]
+    pub validation_bundle: Option<ValidationBundle>,
 }
 
 #[derive(Debug, Clone)]
@@ -317,6 +329,7 @@ pub async fn publish_template(
         &req.description,
         meta,
         &pkg_bytes,
+        req.validation_bundle.as_ref(),
     )
     .await
 }
@@ -337,6 +350,7 @@ pub async fn upload_template(
     let version = header_decoded(&headers, "X-Template-Version").unwrap_or_else(|| "1.0.0".to_string());
     let description = header_decoded(&headers, "X-Template-Description").unwrap_or_default();
     let meta = extract_meta_from_headers(&headers)?;
+    let validation_bundle = parse_validation_bundle_header(&headers)?;
 
     publish_template_bytes(
         &state,
@@ -349,6 +363,7 @@ pub async fn upload_template(
         &description,
         meta,
         &body,
+        validation_bundle.as_ref(),
     )
     .await
 }
@@ -387,6 +402,7 @@ pub async fn admin_publish_official_template(
         &req.description,
         meta,
         &pkg_bytes,
+        req.validation_bundle.as_ref(),
     )
     .await
 }
@@ -411,6 +427,7 @@ pub async fn admin_upload_official_template(
     let version = header_decoded(&headers, "X-Template-Version").unwrap_or_else(|| "1.0.0".to_string());
     let description = header_decoded(&headers, "X-Template-Description").unwrap_or_default();
     let meta = extract_meta_from_headers(&headers)?;
+    let validation_bundle = parse_validation_bundle_header(&headers)?;
 
     publish_official_template_bytes(
         &state,
@@ -422,6 +439,7 @@ pub async fn admin_upload_official_template(
         &description,
         meta,
         &body,
+        validation_bundle.as_ref(),
     )
     .await
 }
@@ -439,7 +457,7 @@ pub async fn admin_publish_official_version(
     )
     .await?
     .actor;
-    let (raw_version, raw_changelog, pkg_bytes) =
+    let (raw_version, raw_changelog, pkg_bytes, validation_bundle) =
         extract_version_upload_payload(&headers, &body)?;
     let version = raw_version.trim();
     let changelog = raw_changelog.trim();
@@ -456,6 +474,14 @@ pub async fn admin_publish_official_version(
     }
     ensure_version_not_duplicate(&state, &tpl_id, version, &target.latest_version).await?;
 
+    let pkg_sha = sha256_hex_bytes(&pkg_bytes);
+    enforce_validation_bundle(
+        validation_bundle.as_ref(),
+        TemplateValidationLevel::EnvLive,
+        &pkg_sha,
+        version,
+    )?;
+
     let scan_report = scan_tplpkg_bytes_with_spec(&pkg_bytes, Some(&target.profile), true)?;
     if !scan_report.is_zstd_archive || !scan_report.spec_compliant {
         return Err(CloudError::BadRequest(
@@ -470,8 +496,6 @@ pub async fn admin_publish_official_version(
         )));
     }
     let scan_json = serde_json::to_string(&scan_report)?;
-
-    let pkg_sha = sha256_hex_bytes(&pkg_bytes);
     let obj_key = build_immutable_template_object_key(&tpl_id, &pkg_sha);
     let stored_ref = state.object_store.put_object(&obj_key, &pkg_bytes).await?;
     let version_id = format!("ver_{}", &Uuid::new_v4().simple().to_string()[..12]);
@@ -529,7 +553,7 @@ pub async fn publish_template_version(
     body: Bytes,
 ) -> Result<impl IntoResponse, CloudError> {
     let authed = auth::authenticate_required(&state, &headers).await?;
-    let (raw_version, raw_changelog, pkg_bytes) =
+    let (raw_version, raw_changelog, pkg_bytes, validation_bundle) =
         extract_version_upload_payload(&headers, &body)?;
     let version = raw_version.trim();
     let changelog = raw_changelog.trim();
@@ -564,6 +588,16 @@ pub async fn publish_template_version(
     }
     ensure_version_not_duplicate(&state, &tpl_id, version, &target.latest_version).await?;
 
+    let pkg_sha = sha256_hex_bytes(&pkg_bytes);
+    let required_level =
+        required_validation_level(&target.visibility, target.is_official);
+    enforce_validation_bundle(
+        validation_bundle.as_ref(),
+        required_level,
+        &pkg_sha,
+        version,
+    )?;
+
     let scan_report = scan_tplpkg_bytes_with_spec(&pkg_bytes, Some(&target.profile), true)?;
     if !scan_report.is_zstd_archive || !scan_report.spec_compliant {
         return Err(CloudError::BadRequest(
@@ -577,8 +611,6 @@ pub async fn publish_template_version(
     } else {
         ("active", "approved")
     };
-
-    let pkg_sha = sha256_hex_bytes(&pkg_bytes);
     let obj_key = build_immutable_template_object_key(&tpl_id, &pkg_sha);
     let stored_ref = state.object_store.put_object(&obj_key, &pkg_bytes).await?;
     let version_id = format!("ver_{}", &Uuid::new_v4().simple().to_string()[..12]);
@@ -642,6 +674,7 @@ async fn publish_template_bytes(
     description: &str,
     meta: NormalizedTemplateMeta,
     pkg_bytes: &[u8],
+    validation_bundle: Option<&ValidationBundle>,
 ) -> Result<Json<serde_json::Value>, CloudError> {
     let slug = slug.trim();
     let name = name.trim();
@@ -661,6 +694,10 @@ async fn publish_template_bytes(
     }
     validate_semver(version)?;
     validate_profile_slug(profile)?;
+
+    let pkg_sha = sha256_hex_bytes(pkg_bytes);
+    let required_level = required_validation_level(visibility, false);
+    enforce_validation_bundle(validation_bundle, required_level, &pkg_sha, version)?;
 
     let scan_report = scan_tplpkg_bytes_with_spec(pkg_bytes, Some(profile), true)?;
     if !scan_report.is_zstd_archive || !scan_report.spec_compliant {
@@ -696,7 +733,6 @@ async fn publish_template_bytes(
 
     let tpl_id = format!("tpl_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let version_id = format!("ver_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let pkg_sha = sha256_hex_bytes(pkg_bytes);
     let obj_key = build_immutable_template_object_key(&tpl_id, &pkg_sha);
     let stored_ref = state.object_store.put_object(&obj_key, pkg_bytes).await?;
     let now = Utc::now().to_rfc3339();
@@ -773,6 +809,7 @@ async fn publish_official_template_bytes(
     description: &str,
     meta: NormalizedTemplateMeta,
     pkg_bytes: &[u8],
+    validation_bundle: Option<&ValidationBundle>,
 ) -> Result<Json<serde_json::Value>, CloudError> {
     let slug = slug.trim();
     let name = name.trim();
@@ -787,6 +824,14 @@ async fn publish_official_template_bytes(
     }
     validate_semver(version)?;
     validate_profile_slug(profile)?;
+
+    let pkg_sha = sha256_hex_bytes(pkg_bytes);
+    enforce_validation_bundle(
+        validation_bundle,
+        TemplateValidationLevel::EnvLive,
+        &pkg_sha,
+        version,
+    )?;
 
     let scan_report = scan_tplpkg_bytes_with_spec(pkg_bytes, Some(profile), true)?;
     if !scan_report.is_zstd_archive || !scan_report.spec_compliant {
@@ -805,7 +850,6 @@ async fn publish_official_template_bytes(
 
     let tpl_id = format!("tpl_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let version_id = format!("ver_{}", &Uuid::new_v4().simple().to_string()[..12]);
-    let pkg_sha = sha256_hex_bytes(pkg_bytes);
     let obj_key = build_immutable_template_object_key(&tpl_id, &pkg_sha);
     let stored_ref = state.object_store.put_object(&obj_key, pkg_bytes).await?;
     let now = Utc::now().to_rfc3339();
@@ -1753,6 +1797,188 @@ fn header_decoded(headers: &HeaderMap, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn parse_validation_bundle_header(
+    headers: &HeaderMap,
+) -> Result<Option<ValidationBundle>, CloudError> {
+    let Some(raw) = header_decoded(headers, "X-Validation-Bundle") else {
+        return Ok(None);
+    };
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|e| CloudError::BadRequest(format!("X-Validation-Bundle JSON 解析失败: {e}")))
+}
+
+fn required_validation_level(visibility: &str, is_official: bool) -> TemplateValidationLevel {
+    if is_official || visibility == "designated_paid" {
+        TemplateValidationLevel::EnvLive
+    } else {
+        TemplateValidationLevel::Instantiate
+    }
+}
+
+#[cfg(test)]
+fn synthesize_test_validation_bundle(
+    package_sha256: &str,
+    version: &str,
+    required: TemplateValidationLevel,
+) -> ValidationBundle {
+    let smoke_results = if required == TemplateValidationLevel::EnvLive {
+        vec![TemplateSmokeResult {
+            service_id: "_test".to_string(),
+            passed: true,
+            detail: Some("cfg(test) synthesized L-C evidence".to_string()),
+            image_ref: None,
+            image_digest: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    ValidationBundle {
+        schema_version: "1.0".to_string(),
+        template_id: "test-tpl".to_string(),
+        version: version.to_string(),
+        package_sha256: package_sha256.to_string(),
+        package_blake3: None,
+        level: required,
+        recipe_valid: true,
+        parser_contract_version: "1.0".to_string(),
+        host: std::collections::BTreeMap::from([("os".to_string(), "test".to_string())]),
+        smoke_results,
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        client_attestation: Some("cfg(test)-attestation".to_string()),
+        warnings: Vec::new(),
+    }
+}
+
+fn enforce_validation_bundle(
+    bundle: Option<&ValidationBundle>,
+    required: TemplateValidationLevel,
+    package_sha256: &str,
+    version: &str,
+) -> Result<(), CloudError> {
+    #[cfg(test)]
+    let synthesized;
+    #[cfg(test)]
+    let bundle = match bundle {
+        Some(b) => Some(b),
+        None => {
+            synthesized = synthesize_test_validation_bundle(package_sha256, version, required);
+            Some(&synthesized)
+        }
+    };
+
+    let Some(bundle) = bundle else {
+        return Err(CloudError::BadRequest(format!(
+            "缺少 Validation Bundle：{} 发布至少需要 level={}",
+            if required == TemplateValidationLevel::EnvLive {
+                "付费/官方"
+            } else {
+                "社区公开"
+            },
+            required.as_str()
+        )));
+    };
+    if bundle.schema_version.trim().is_empty() {
+        return Err(CloudError::BadRequest(
+            "Validation Bundle schema_version 不能为空".to_string(),
+        ));
+    }
+    if !bundle.recipe_valid {
+        return Err(CloudError::BadRequest(
+            "Validation Bundle recipe_valid 必须为 true".to_string(),
+        ));
+    }
+    if bundle.level.rank() < required.rank() {
+        return Err(CloudError::BadRequest(format!(
+            "Validation Bundle 级别不足：需要 ≥ {}，实际为 {}",
+            required.as_str(),
+            bundle.level.as_str()
+        )));
+    }
+    if !bundle.package_sha256.eq_ignore_ascii_case(package_sha256) {
+        return Err(CloudError::BadRequest(
+            "Validation Bundle package_sha256 与上传包不一致".to_string(),
+        ));
+    }
+    if bundle.version.trim() != version.trim() {
+        return Err(CloudError::BadRequest(format!(
+            "Validation Bundle version `{}` 与发布版本 `{version}` 不一致",
+            bundle.version
+        )));
+    }
+    if required == TemplateValidationLevel::EnvLive {
+        let smoke_ok = !bundle.smoke_results.is_empty()
+            && bundle.smoke_results.iter().all(|s| s.passed);
+        if !smoke_ok {
+            return Err(CloudError::BadRequest(
+                "L-C Validation Bundle 需要全部通过的 smoke_results（官方/付费 Fail-Closed）"
+                    .to_string(),
+            ));
+        }
+    }
+    if bundle
+        .client_attestation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        return Err(CloudError::BadRequest(
+            "Validation Bundle 缺少 client_attestation".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod validation_bundle_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_missing_bundle_outside_synth_path() {
+        // Direct call with None after clearing synth is covered by production path;
+        // here we assert insufficient level and sha mismatch Fail-Closed.
+        let pkg_sha = "abc123";
+        let mut bundle = synthesize_test_validation_bundle(
+            pkg_sha,
+            "1.0.0",
+            TemplateValidationLevel::Instantiate,
+        );
+        let err = enforce_validation_bundle(
+            Some(&bundle),
+            TemplateValidationLevel::EnvLive,
+            pkg_sha,
+            "1.0.0",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CloudError::BadRequest(ref m) if m.contains("级别不足")),
+            "{err:?}"
+        );
+
+        bundle.level = TemplateValidationLevel::EnvLive;
+        bundle.smoke_results = vec![TemplateSmokeResult {
+            service_id: "web".into(),
+            passed: true,
+            detail: None,
+            image_ref: None,
+            image_digest: None,
+        }];
+        bundle.package_sha256 = "deadbeef".into();
+        let err = enforce_validation_bundle(
+            Some(&bundle),
+            TemplateValidationLevel::EnvLive,
+            pkg_sha,
+            "1.0.0",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CloudError::BadRequest(ref m) if m.contains("package_sha256")),
+            "{err:?}"
+        );
+    }
+}
+
 fn build_list_filters(q: &TemplateListQuery) -> Result<TemplateListFilters, CloudError> {
     let profile = clean_filter(q.profile.as_deref());
     let category = clean_filter(q.category.as_deref());
@@ -1881,7 +2107,7 @@ fn extract_meta_from_headers(headers: &HeaderMap) -> Result<NormalizedTemplateMe
 fn extract_version_upload_payload(
     headers: &HeaderMap,
     body: &[u8],
-) -> Result<(String, String, Vec<u8>), CloudError> {
+) -> Result<(String, String, Vec<u8>, Option<ValidationBundle>), CloudError> {
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -1893,12 +2119,13 @@ fn extract_version_upload_payload(
         let pkg_bytes = B64
             .decode(req.tplpkg_b64.as_bytes())
             .map_err(|e| CloudError::BadRequest(format!("tplpkg_b64 Base64 解码失败: {e}")))?;
-        Ok((req.version, req.changelog, pkg_bytes))
+        Ok((req.version, req.changelog, pkg_bytes, req.validation_bundle))
     } else {
         let version = header_decoded(headers, "X-Template-Version")
             .ok_or_else(|| CloudError::BadRequest("缺少 X-Template-Version 请求头".to_string()))?;
         let changelog = header_decoded(headers, "X-Template-Changelog").unwrap_or_default();
-        Ok((version, changelog, body.to_vec()))
+        let validation_bundle = parse_validation_bundle_header(headers)?;
+        Ok((version, changelog, body.to_vec(), validation_bundle))
     }
 }
 

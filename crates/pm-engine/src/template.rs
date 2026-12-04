@@ -20,11 +20,12 @@ use wpmmcc_env_providers::redact_secrets;
 use wpmmcc_protocol::{
     ProjectMode, ProjectProfile, TemplateConflictItem, TemplateImportReport, TemplateManifest,
     TemplateMigrations, TemplatePendingRename, TemplatePreviewReport, TemplateRenameRule,
-    TemplateUpgradeReport, TemplateWizardField, WizardVisibleWhen, WpmmccProject,
+    TemplateSmokeResult, TemplateUpgradeReport, TemplateValidateReport, TemplateValidationLevel,
+    TemplateWizardField, ValidationBundle, WizardVisibleWhen, WpmmccProject,
     parse_and_validate_run_manifest,
 };
 
-use crate::fs_atomic::read_file_mode;
+use crate::fs_atomic::{read_file_mode, sha256_file_streaming};
 use crate::{
     PmError, atomic_write_bytes_in_sandbox, atomic_write_bytes_in_sandbox_with_mode, checkpoint,
     create_dir_in_sandbox, dir_has_entries, is_forbidden_container_blob_path,
@@ -538,6 +539,215 @@ pub fn preview_template(tplpkg_path: &Path) -> Result<TemplatePreviewReport, PmE
     }
     let parsed = inspect_archive_file(tplpkg_path)?;
     Ok(parsed.report)
+}
+
+/// Parser-contract version attested inside Validation Bundles (bump when recipe rules change).
+pub const PARSER_CONTRACT_VERSION: &str = "1.0";
+
+/// Validation Bundle schema version.
+pub const VALIDATION_BUNDLE_SCHEMA_VERSION: &str = "1.0";
+
+/// Run publish-gate validation for a `.tplpkg` and emit a `ValidationBundle`.
+///
+/// - **L-A / static**: preview + recipe validity (no write).
+/// - **L-B / instantiate**: temporary import + load `workspace.toml` / `wpmmcc.json`.
+/// - **L-C / env_live**: L-B plus Fail-Closed engine presence check; full compose smoke
+///   remains the GitHub six-platform harness (W2.4). Local L-C without smoke evidence fails closed.
+pub fn validate_template(
+    tplpkg_path: &Path,
+    level: TemplateValidationLevel,
+    wizard_answers: &BTreeMap<String, String>,
+) -> Result<TemplateValidateReport, PmError> {
+    if !tplpkg_path.is_file() {
+        return Err(PmError::NotFound(format!(
+            "模板包不存在: {}",
+            tplpkg_path.display()
+        )));
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut smoke_results: Vec<TemplateSmokeResult> = Vec::new();
+
+    let package_sha256 = sha256_file_streaming(tplpkg_path)?;
+    let preview = preview_template(tplpkg_path)?;
+    let package_blake3 = preview.manifest.content_blake3.clone();
+
+    if !preview.safe_to_import {
+        errors.push("L-A: 模板安全预览未通过（safe_to_import=false）".to_string());
+    }
+    if !preview.recipe_valid {
+        errors.push("L-A: 配方解析失败（recipe_valid=false）".to_string());
+    }
+    for w in &preview.safety_warnings {
+        warnings.push(format!("preview: {w}"));
+    }
+
+    let mut recipe_valid = preview.recipe_valid && preview.safe_to_import;
+
+    if level.rank() >= TemplateValidationLevel::Instantiate.rank() {
+        match run_instantiate_harness(tplpkg_path, wizard_answers) {
+            Ok(inst_warnings) => {
+                warnings.extend(inst_warnings);
+            }
+            Err(e) => {
+                recipe_valid = false;
+                errors.push(format!("L-B: 临时实例化失败: {e}"));
+            }
+        }
+    }
+
+    if level == TemplateValidationLevel::EnvLive {
+        match detect_container_engine_summary() {
+            None => {
+                errors.push(
+                    "L-C: 本机未检测到容器引擎（Docker/Podman），无法完成环境验证（Fail-Closed，Q10=C）"
+                        .to_string(),
+                );
+                smoke_results.push(TemplateSmokeResult {
+                    service_id: "_engine".to_string(),
+                    passed: false,
+                    detail: Some("container engine missing".to_string()),
+                    image_ref: None,
+                    image_digest: None,
+                });
+            }
+            Some(engine) => {
+                warnings.push(format!(
+                    "L-C: 检测到引擎 `{engine}`；完整 pull/smoke 由六平台 CI harness 出具正式证据"
+                ));
+                // Local env_live without archived smoke evidence stays Fail-Closed for publish.
+                errors.push(
+                    "L-C: 本机尚未产出完整 smoke_results（需 env up + pull + 健康检查）；官方/付费请走 GitHub 六平台 Runner"
+                        .to_string(),
+                );
+                smoke_results.push(TemplateSmokeResult {
+                    service_id: "_harness".to_string(),
+                    passed: false,
+                    detail: Some(format!(
+                        "local L-C smoke pending; engine={engine}"
+                    )),
+                    image_ref: None,
+                    image_digest: None,
+                });
+            }
+        }
+    }
+
+    let passed = errors.is_empty() && recipe_valid;
+    let mut host = BTreeMap::new();
+    host.insert("os".to_string(), std::env::consts::OS.to_string());
+    host.insert("arch".to_string(), std::env::consts::ARCH.to_string());
+    if let Some(engine) = detect_container_engine_summary() {
+        host.insert("engine".to_string(), engine);
+    }
+
+    let bundle = ValidationBundle {
+        schema_version: VALIDATION_BUNDLE_SCHEMA_VERSION.to_string(),
+        template_id: preview.manifest.template_id.clone(),
+        version: preview.manifest.version.clone(),
+        package_sha256,
+        package_blake3,
+        level,
+        recipe_valid,
+        parser_contract_version: PARSER_CONTRACT_VERSION.to_string(),
+        host,
+        smoke_results,
+        created_at: Utc::now().to_rfc3339(),
+        client_attestation: Some(format!(
+            "wpmmcc-local-validate;level={};passed={passed}",
+            level.as_str()
+        )),
+        warnings: warnings.clone(),
+    };
+
+    Ok(TemplateValidateReport {
+        bundle,
+        passed,
+        errors,
+    })
+}
+
+fn run_instantiate_harness(
+    tplpkg_path: &Path,
+    wizard_answers: &BTreeMap<String, String>,
+) -> Result<Vec<String>, PmError> {
+    let mut warnings = Vec::new();
+    let temp_root = std::env::temp_dir().join(format!(
+        "wpmmcc-validate-{}-{}",
+        Uuid::new_v4().simple(),
+        std::process::id()
+    ));
+    fs::create_dir_all(&temp_root)?;
+    let dest = temp_root.join("project");
+    let import_result = (|| {
+        let opts = TemplateImportOptions {
+            overwrite: false,
+            require_signature: false,
+            wizard_answers: wizard_answers.clone(),
+        };
+        import_template_with_wizard(
+            tplpkg_path,
+            &dest,
+            "ValidateProbe",
+            &[],
+            &opts,
+        )?;
+
+        let workspace_toml = dest.join("workspace.toml");
+        if !workspace_toml.is_file() {
+            return Err(PmError::InvalidParam(
+                "实例化后缺少 workspace.toml".to_string(),
+            ));
+        }
+        let ws_raw = fs::read_to_string(&workspace_toml)?;
+        wpmmcc_env_providers::parse_and_validate_workspace_recipe(&ws_raw).map_err(|e| {
+            PmError::InvalidParam(format!("实例化后 workspace.toml 无法加载: {e}"))
+        })?;
+
+        let wpmmcc_json = dest.join("wpmmcc.json");
+        if wpmmcc_json.is_file() {
+            let project: WpmmccProject = serde_json::from_str(&fs::read_to_string(&wpmmcc_json)?)
+                .map_err(|e| {
+                    PmError::InvalidParam(format!("实例化后 wpmmcc.json 非法: {e}"))
+                })?;
+            if project.project_id.trim().is_empty() {
+                return Err(PmError::InvalidParam(
+                    "实例化后 wpmmcc.json 缺少 project_id".to_string(),
+                ));
+            }
+        } else {
+            warnings.push("实例化项目未写出 wpmmcc.json（部分骨架模板允许）".to_string());
+        }
+
+        let lock = dest.join(TEMPLATE_LOCK_FILE);
+        if !lock.is_file() {
+            return Err(PmError::InvalidParam(
+                "实例化后缺少 .template-lock.json".to_string(),
+            ));
+        }
+
+        Ok(warnings)
+    })();
+
+    let _ = fs::remove_dir_all(&temp_root);
+    import_result
+}
+
+fn detect_container_engine_summary() -> Option<String> {
+    for bin in ["docker", "podman"] {
+        if std::process::Command::new(bin)
+            .arg("version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Some(bin.to_string());
+        }
+    }
+    None
 }
 
 /// Import a verified `.tplpkg` into `dest_dir` with placeholder substitution and `.template-lock.json`.
@@ -3522,6 +3732,47 @@ mod tests {
         )
         .unwrap();
         atomic_write_bytes(&root.join("src/index.ts"), b"export const v = 1;\n").unwrap();
+    }
+
+    #[test]
+    fn validate_template_static_and_instantiate_pass() {
+        let g = Guard::new("validate-lb");
+        let src = g.0.join("src");
+        fs::create_dir_all(&src).unwrap();
+        seed_minimal_workspace(&src);
+        let pkg = g.0.join("demo.tplpkg");
+        let manifest = pack_template(
+            &src,
+            &pkg,
+            "validate-demo",
+            "Validate Demo",
+            "1.0.0",
+            "validate harness",
+        )
+        .unwrap();
+        assert_eq!(manifest.template_id, "validate-demo");
+
+        let static_rep =
+            validate_template(&pkg, TemplateValidationLevel::Static, &BTreeMap::new()).unwrap();
+        assert!(static_rep.passed, "{:?}", static_rep.errors);
+        assert_eq!(static_rep.bundle.level, TemplateValidationLevel::Static);
+        assert!(static_rep.bundle.recipe_valid);
+        assert!(!static_rep.bundle.package_sha256.is_empty());
+
+        let lb_rep = validate_template(
+            &pkg,
+            TemplateValidationLevel::Instantiate,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(lb_rep.passed, "{:?}", lb_rep.errors);
+        assert_eq!(lb_rep.bundle.level, TemplateValidationLevel::Instantiate);
+        assert_eq!(lb_rep.bundle.package_sha256, static_rep.bundle.package_sha256);
+
+        let lc_rep =
+            validate_template(&pkg, TemplateValidationLevel::EnvLive, &BTreeMap::new()).unwrap();
+        assert!(!lc_rep.passed, "local L-C must Fail-Closed until six-platform smoke");
+        assert!(!lc_rep.errors.is_empty());
     }
 
     fn repack_tplpkg_with_mutation(

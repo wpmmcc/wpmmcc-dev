@@ -1126,6 +1126,92 @@ pub struct TemplateConflictItem {
     pub diff_preview: String,
 }
 
+/// Template publish / CI validation level (architecture 04 / Q2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TemplateValidationLevel {
+    /// Static pack/preview checks only.
+    Static,
+    /// Temporary instantiate (L-B).
+    Instantiate,
+    /// env up + pull + smoke (L-C).
+    EnvLive,
+}
+
+impl TemplateValidationLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Instantiate => "instantiate",
+            Self::EnvLive => "env_live",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "static" | "l-a" | "la" => Some(Self::Static),
+            "instantiate" | "l-b" | "lb" => Some(Self::Instantiate),
+            "env_live" | "env-live" | "l-c" | "lc" => Some(Self::EnvLive),
+            _ => None,
+        }
+    }
+
+    /// Numeric rank for comparing required vs attested level.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Static => 1,
+            Self::Instantiate => 2,
+            Self::EnvLive => 3,
+        }
+    }
+}
+
+/// One service smoke/pull result inside a Validation Bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateSmokeResult {
+    pub service_id: String,
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+}
+
+/// Client/CI attestation that a `.tplpkg` was validated (architecture 04).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ValidationBundle {
+    pub schema_version: String,
+    pub template_id: String,
+    pub version: String,
+    pub package_sha256: String,
+    pub package_blake3: Option<String>,
+    pub level: TemplateValidationLevel,
+    pub recipe_valid: bool,
+    pub parser_contract_version: String,
+    /// Host OS/arch/engine summary (desensitized).
+    #[serde(default)]
+    pub host: BTreeMap<String, String>,
+    #[serde(default)]
+    pub smoke_results: Vec<TemplateSmokeResult>,
+    pub created_at: String,
+    /// Opaque client attestation token / signature placeholder (strengthened in later W2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_attestation: Option<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Result of `template.validate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateValidateReport {
+    pub bundle: ValidationBundle,
+    pub passed: bool,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
 /// Dry-run security and contents inspection of a `.tplpkg` archive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplatePreviewReport {
@@ -1905,6 +1991,14 @@ pub enum CommandRequest {
         #[serde(default)]
         wizard_answers: BTreeMap<String, String>,
     },
+    /// Run publish-gate validation and produce a Validation Bundle (L-A/L-B/L-C).
+    TemplateValidate {
+        template_path: String,
+        /// `static` | `instantiate` | `env_live`
+        level: String,
+        #[serde(default)]
+        wizard_answers: BTreeMap<String, String>,
+    },
     TemplateTrustReset {
         #[serde(default)]
         registry_url: Option<String>,
@@ -2242,6 +2336,7 @@ const DESC_TEMPLATE_IMPORT: CommandDescriptor = desc("template.import", Permissi
 const DESC_TEMPLATE_UPGRADE: CommandDescriptor = desc("template.upgrade", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_upgrade.v2", "wpmmcc.res.template_upgrade.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_TEMPLATE_UPGRADE_WITH_MIGRATIONS: CommandDescriptor = desc("template.upgrade_with_migrations", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_upgrade_with_migrations.v2", "wpmmcc.res.template_upgrade.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_TEMPLATE_ADOPT: CommandDescriptor = desc("template.adopt", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_adopt.v2", "wpmmcc.res.template_upgrade.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_TEMPLATE_VALIDATE: CommandDescriptor = desc("template.validate", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.template_validate.v2", "wpmmcc.res.template_validate.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_CLOUD_SESSION_STATUS: CommandDescriptor = desc("cloud.session.status", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_session_status.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_CLOUD_LOGIN: CommandDescriptor = desc("cloud.login", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_login.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_CLOUD_LOGOUT: CommandDescriptor = desc("cloud.logout", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_logout.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
@@ -2336,6 +2431,8 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_TEMPLATE_IMPORT,
     DESC_TEMPLATE_UPGRADE,
     DESC_TEMPLATE_UPGRADE_WITH_MIGRATIONS,
+    DESC_TEMPLATE_ADOPT,
+    DESC_TEMPLATE_VALIDATE,
     DESC_TEMPLATE_TRUST_RESET,
     DESC_CLOUD_SESSION_STATUS,
     DESC_CLOUD_LOGIN,
@@ -2434,6 +2531,7 @@ impl CommandRequest {
             Self::TemplateUpgrade { .. } => &DESC_TEMPLATE_UPGRADE,
             Self::TemplateUpgradeWithMigrations { .. } => &DESC_TEMPLATE_UPGRADE_WITH_MIGRATIONS,
             Self::TemplateAdopt { .. } => &DESC_TEMPLATE_ADOPT,
+            Self::TemplateValidate { .. } => &DESC_TEMPLATE_VALIDATE,
             Self::TemplateTrustReset { .. } => &DESC_TEMPLATE_TRUST_RESET,
             Self::CloudSessionStatus => &DESC_CLOUD_SESSION_STATUS,
             Self::CloudLogin { .. } => &DESC_CLOUD_LOGIN,
@@ -2550,6 +2648,7 @@ impl CommandRequest {
             | Self::TestRun { .. }
             | Self::ReleasePrepare { .. }
             | Self::TemplatePack { .. }
+            | Self::TemplateValidate { .. }
             | Self::P2pAssistPropose { .. }
             | Self::P2pNetPush { .. }
             | Self::ManageOperation { .. }
@@ -2845,7 +2944,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 91);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 93);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -3017,6 +3116,11 @@ mod tests {
             CommandRequest::TemplateAdopt {
                 template_path: "p".into(),
                 accept_conflicts: vec![],
+                wizard_answers: BTreeMap::new(),
+            },
+            CommandRequest::TemplateValidate {
+                template_path: "p".into(),
+                level: "instantiate".into(),
                 wizard_answers: BTreeMap::new(),
             },
             CommandRequest::TemplateTrustReset { registry_url: None },

@@ -69,6 +69,7 @@ use wpmmcc_pm_engine::{
         TemplateImportOptions, TemplatePackOptions, TemplateUpgradeOptions,
         adopt_template_with_options, import_template_with_options, import_template_with_wizard,
         pack_template_with_options, preview_template, upgrade_template_with_options,
+        validate_template,
     },
     watcher::EchoSuppressor,
 };
@@ -704,6 +705,7 @@ impl CommandBus {
                     | CommandRequest::ProjectDelete { .. }
                     | CommandRequest::ProjectSearch { .. }
                     | CommandRequest::TemplatePreview { .. }
+                    | CommandRequest::TemplateValidate { .. }
                     | CommandRequest::TemplateTrustReset { .. }
                     | CommandRequest::TemplateImport { .. }
                     | CommandRequest::CloudSessionStatus
@@ -1674,6 +1676,55 @@ impl CommandBus {
             CommandRequest::TemplatePreview { template_path } => {
                 return match preview_template(Path::new(template_path)) {
                     Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::TemplateValidate {
+                template_path,
+                level,
+                wizard_answers,
+            } => {
+                let Some(parsed_level) =
+                    wpmmcc_protocol::TemplateValidationLevel::parse(&level)
+                else {
+                    return CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InvalidParams,
+                            message: format!(
+                                "无效的验证级别 `{level}`（支持 static|instantiate|env_live）"
+                            ),
+                            hint: "使用 --level instantiate（社区）或 env_live（付费/官方）".to_string(),
+                            retryable: false,
+                        },
+                        meta_elapsed(started),
+                    );
+                };
+                return match validate_template(
+                    Path::new(template_path),
+                    parsed_level,
+                    &wizard_answers,
+                ) {
+                    Ok(rep) => {
+                        self.emit(
+                            "template.validated",
+                            None,
+                            &format!(
+                                "{}@{};level={};passed={}",
+                                rep.bundle.template_id,
+                                rep.bundle.version,
+                                rep.bundle.level.as_str(),
+                                rep.passed
+                            ),
+                        );
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
                     Err(e) => CommandEnvelope::failure(
                         command_id,
                         None,
@@ -3271,6 +3322,7 @@ impl CommandBus {
             | CommandRequest::ProjectDelete { .. }
             | CommandRequest::ProjectSearch { .. }
             | CommandRequest::TemplatePreview { .. }
+            | CommandRequest::TemplateValidate { .. }
             | CommandRequest::TemplateTrustReset { .. }
             | CommandRequest::TemplateImport { .. }
             | CommandRequest::CloudSessionStatus

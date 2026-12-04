@@ -687,6 +687,19 @@ enum TemplateSub {
         #[arg(long = "answer")]
         answers: Vec<String>,
     },
+    /// Run publish-gate validation and emit a Validation Bundle (L-A/L-B/L-C).
+    Validate {
+        #[arg(long)]
+        file: String,
+        /// `static` | `instantiate` | `env_live` (aliases: l-a / l-b / l-c)
+        #[arg(long, default_value = "instantiate")]
+        level: String,
+        #[arg(long = "answer")]
+        answers: Vec<String>,
+        /// Optional path to write the Validation Bundle JSON (for cloud publish).
+        #[arg(long = "bundle-out")]
+        bundle_out: Option<String>,
+    },
     /// Reset a corrupted or rotated TOFU template registry public-key pin store with backup (L3).
     TrustReset {
         #[arg(long = "registry-url")]
@@ -974,6 +987,13 @@ async fn main() {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let project_dir = cli.project_dir.as_deref().unwrap_or(&cwd);
 
+    let validate_bundle_out = match &cli.command {
+        Commands::Template {
+            action: TemplateSub::Validate { bundle_out, .. },
+        } => bundle_out.clone(),
+        _ => None,
+    };
+
     let req = match build_command_request(cli.command) {
         Ok(req) => req,
         Err((cmd_id, err)) => {
@@ -1109,6 +1129,19 @@ async fn main() {
             ),
         }
     };
+    if envelope.ok
+        && let Some(out_path) = validate_bundle_out.as_deref()
+        && let Some(data) = envelope.data.as_ref()
+        && let Some(bundle) = data.get("bundle")
+    {
+        if let Err(e) = std::fs::write(
+            out_path,
+            serde_json::to_vec_pretty(bundle).unwrap_or_default(),
+        ) {
+            eprintln!("写入 Validation Bundle 失败 ({out_path}): {e}");
+        }
+    }
+
     let exit_code = i32::from(!envelope.ok);
     print_envelope(&envelope, emit_json);
     process::exit(exit_code);
@@ -1520,6 +1553,16 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             } => CommandRequest::TemplateAdopt {
                 template_path: file,
                 accept_conflicts,
+                wizard_answers: parse_kv_params(&answers),
+            },
+            TemplateSub::Validate {
+                file,
+                level,
+                answers,
+                bundle_out: _,
+            } => CommandRequest::TemplateValidate {
+                template_path: file,
+                level,
                 wizard_answers: parse_kv_params(&answers),
             },
             TemplateSub::TrustReset { registry_url } => {
@@ -2705,6 +2748,30 @@ mod tests {
                 assert_eq!(accept_delete_paths, vec!["deploy/obsolete.yml".to_string()]);
             }
             other => panic!("expected TemplateUpgradeWithMigrations, got {other:?}"),
+        }
+
+        let validate_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "validate",
+            "--file",
+            "/tmp/demo.tplpkg",
+            "--level",
+            "instantiate",
+            "--bundle-out",
+            "/tmp/bundle.json",
+        ])
+        .unwrap();
+        match build_command_request(validate_cli.command).unwrap() {
+            CommandRequest::TemplateValidate {
+                template_path,
+                level,
+                ..
+            } => {
+                assert_eq!(template_path, "/tmp/demo.tplpkg");
+                assert_eq!(level, "instantiate");
+            }
+            other => panic!("expected TemplateValidate, got {other:?}"),
         }
 
         // M-04: template trust-reset parses with optional --registry-url
