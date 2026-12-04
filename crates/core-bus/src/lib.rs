@@ -2670,18 +2670,18 @@ impl CommandBus {
         };
         let res = match req {
             CommandRequest::ProjectGitRemoteGet { name } => {
-                match git_remote_get(&project_root, name) {
+                match git_remote_get(&project_root, &name) {
                     Ok(rep) => Ok((serde_json::to_value(rep).unwrap(), vec![])),
                     Err(e) => Err(pm_err_to_cmd_err(e)),
                 }
             }
             CommandRequest::ProjectGitRemoteSet { url, name } => {
-                match git_remote_set(&project_root, name, url) {
+                match git_remote_set(&project_root, &name, &url) {
                     Ok(rep) => {
                         self.emit(
                             "project.git_remote.set",
                             Some(&project.project_id),
-                            name,
+                            &name,
                         );
                         Ok((serde_json::to_value(rep).unwrap(), vec![]))
                     }
