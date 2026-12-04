@@ -593,6 +593,18 @@ enum ProjectsSub {
         )]
         trusted: bool,
     },
+    /// Read project git remote URL (W4.4).
+    GitRemoteGet {
+        #[arg(long, default_value = "origin")]
+        name: String,
+    },
+    /// Set project git remote URL (L3).
+    GitRemoteSet {
+        #[arg(long)]
+        url: String,
+        #[arg(long, default_value = "origin")]
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1479,6 +1491,10 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             } => CommandRequest::ProjectSetExecTrusted {
                 project_id,
                 trusted,
+            },
+            ProjectsSub::GitRemoteGet { name } => CommandRequest::ProjectGitRemoteGet { name },
+            ProjectsSub::GitRemoteSet { url, name } => {
+                CommandRequest::ProjectGitRemoteSet { url, name }
             },
         },
         Commands::Change { action } => match action {

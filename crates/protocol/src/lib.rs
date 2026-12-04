@@ -1823,6 +1823,9 @@ pub struct ProjectBriefData {
     /// Project-scoped recommend-to-connect agents (S4-2); never auto-installed.
     #[serde(default)]
     pub recommended_agents: Vec<AgentAdapterStatus>,
+    /// Recent agent runs for this project (W4.3 read-only ledger).
+    #[serde(default)]
+    pub agent_runs: Vec<AgentRunRecord>,
 }
 
 /// Strongly-typed command union routed through `CommandBus::dispatch`.
@@ -1848,6 +1851,17 @@ pub enum CommandRequest {
         profile: ProjectProfile,
         #[serde(default)]
         overwrite: bool,
+    },
+    /// Read `git remote` URL for this project (W4.4).
+    ProjectGitRemoteGet {
+        #[serde(default = "default_origin_remote")]
+        name: String,
+    },
+    /// Set `git remote` URL (L3; creates remote if missing).
+    ProjectGitRemoteSet {
+        url: String,
+        #[serde(default = "default_origin_remote")]
+        name: String,
     },
     BriefGet {
         include_standards: bool,
@@ -2370,6 +2384,12 @@ const DESC_AGENT_SCAN: CommandDescriptor = desc("adapter.scan", PermissionLevel:
 const DESC_AGENT_INSTALL: CommandDescriptor = desc("adapter.install", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.agent_install.v2", "wpmmcc.res.agent_adapter.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_AGENT_UNINSTALL: CommandDescriptor = desc("adapter.uninstall", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.agent_uninstall.v2", "wpmmcc.res.agent_adapter.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_PROJECT_INIT: CommandDescriptor = desc("project.init", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.project_init.v2", "wpmmcc.res.project.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_PROJECT_GIT_REMOTE_GET: CommandDescriptor = desc("project.git_remote.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_git_remote_get.v2", "wpmmcc.res.git_remote.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_PROJECT_GIT_REMOTE_SET: CommandDescriptor = desc("project.git_remote.set", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.project_git_remote_set.v2", "wpmmcc.res.git_remote.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+
+fn default_origin_remote() -> String {
+    "origin".to_string()
+}
 const DESC_BRIEF_GET: CommandDescriptor = desc("brief.get", PermissionLevel::L0Read, Some("get_project_brief"), "wpmmcc.cmd.brief_get.v2", "wpmmcc.res.project_brief.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI_MCP);
 const DESC_SPEC_GET: CommandDescriptor = desc("spec.get", PermissionLevel::L0Read, Some("manage_spec"), "wpmmcc.cmd.spec_get.v2", "wpmmcc.res.spec_document.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI_MCP);
 const DESC_SPEC_PROPOSE: CommandDescriptor = desc("spec.propose", PermissionLevel::L1LocalSoftWrite, Some("manage_spec"), "wpmmcc.cmd.spec_propose.v2", "wpmmcc.res.spec_document.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
@@ -2467,6 +2487,8 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_AGENT_INSTALL,
     DESC_AGENT_UNINSTALL,
     DESC_PROJECT_INIT,
+    DESC_PROJECT_GIT_REMOTE_GET,
+    DESC_PROJECT_GIT_REMOTE_SET,
     DESC_BRIEF_GET,
     DESC_SPEC_GET,
     DESC_SPEC_PROPOSE,
@@ -2567,6 +2589,8 @@ impl CommandRequest {
             Self::AgentInstall { .. } => &DESC_AGENT_INSTALL,
             Self::AgentUninstall { .. } => &DESC_AGENT_UNINSTALL,
             Self::ProjectInit { .. } => &DESC_PROJECT_INIT,
+            Self::ProjectGitRemoteGet { .. } => &DESC_PROJECT_GIT_REMOTE_GET,
+            Self::ProjectGitRemoteSet { .. } => &DESC_PROJECT_GIT_REMOTE_SET,
             Self::BriefGet { .. } => &DESC_BRIEF_GET,
             Self::SpecGet => &DESC_SPEC_GET,
             Self::SpecPropose { .. } => &DESC_SPEC_PROPOSE,
@@ -2677,6 +2701,7 @@ impl CommandRequest {
             | Self::ReleasePreflight
             | Self::ProjectList
             | Self::ProjectSearch { .. }
+            | Self::ProjectGitRemoteGet { .. }
             | Self::ChangeDeltaList
             | Self::SecretListKeys { .. }
             | Self::TemplatePreview { .. }
@@ -2741,6 +2766,7 @@ impl CommandRequest {
             | Self::VcsCheckpointRestore { .. }
             | Self::ReleaseExport { .. }
             | Self::ProjectDelete { .. }
+            | Self::ProjectGitRemoteSet { .. }
             | Self::TemplateImport { .. }
             | Self::TemplateUpgrade { .. }
             | Self::TemplateUpgradeWithMigrations { .. }
@@ -3021,7 +3047,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 94);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 96);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -3077,6 +3103,13 @@ mod tests {
                 name: "n".into(),
                 profile: ProjectProfile::Web,
                 overwrite: false,
+            },
+            CommandRequest::ProjectGitRemoteGet {
+                name: "origin".into(),
+            },
+            CommandRequest::ProjectGitRemoteSet {
+                url: "https://github.com/example/repo.git".into(),
+                name: "origin".into(),
             },
             CommandRequest::BriefGet { include_standards: true, include_open_issues: true },
             CommandRequest::SpecGet,

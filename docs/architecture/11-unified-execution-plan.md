@@ -61,8 +61,8 @@
 |---|---|---|---|
 | W4.1 | AGENTS.md / brief 注入探测失败与环境摘要 | ✅ | `ProjectBriefData.github_detection` + detection-report.json |
 | W4.2 | 项目「推荐接入」卡片（S4-1/2，可选 requirements） | ✅ | brief.`recommended_agents`；不自动装 |
-| W4.3 | 项目 Agent 台账（安装/认领只读） | ⬜ | 按 project_id |
-| W4.4 | Git remote 项目设置（S3-2） | ⬜ | push=L3 |
+| W4.3 | 项目 Agent 台账（安装/认领只读） | ✅ | brief.`agent_runs` + 既有 `agent.run.list` |
+| W4.4 | Git remote 项目设置（S3-2） | ✅ | `project.git_remote.get/set`；set=L3 |
 
 ### W5 — 收尾
 
@@ -76,8 +76,8 @@
 
 ## 3. 当前执行指针
 
-- **已完成**：W1–W3.4；W4.1；W2.4 L-C 完整 smoke / W3.5 仍 Follow-up  
-- **下一件**：W4.2 推荐接入卡片；W4.3 Agent 台账；W4.4 Git remote  
+- **已完成**：W1–W4（W2.4 完整 L-C smoke / W3.5 recipe-parser 仍 Follow-up）  
+- **下一件**：W5 收尾（孤儿卷墓碑、DOC-04 对齐）  
 - **本机**：只写代码与单测；矩阵验收留给 GitHub Runner
 
 ---

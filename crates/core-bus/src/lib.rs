@@ -2669,6 +2669,25 @@ impl CommandBus {
             None
         };
         let res = match req {
+            CommandRequest::ProjectGitRemoteGet { name } => {
+                match git_remote_get(&project_root, name) {
+                    Ok(rep) => Ok((serde_json::to_value(rep).unwrap(), vec![])),
+                    Err(e) => Err(pm_err_to_cmd_err(e)),
+                }
+            }
+            CommandRequest::ProjectGitRemoteSet { url, name } => {
+                match git_remote_set(&project_root, name, url) {
+                    Ok(rep) => {
+                        self.emit(
+                            "project.git_remote.set",
+                            Some(&project.project_id),
+                            name,
+                        );
+                        Ok((serde_json::to_value(rep).unwrap(), vec![]))
+                    }
+                    Err(e) => Err(pm_err_to_cmd_err(e)),
+                }
+            }
             CommandRequest::BriefGet {
                 include_standards,
                 include_open_issues,
@@ -3971,6 +3990,11 @@ impl CommandBus {
             ));
         }
 
+        let agent_runs = self
+            .index
+            .list_agent_runs(Some(&project.project_id), None, 20)
+            .unwrap_or_default();
+
         let brief = ProjectBriefData {
             project: project.clone(),
             spec,
@@ -3987,6 +4011,7 @@ impl CommandBus {
             preview_telemetry,
             github_detection,
             recommended_agents,
+            agent_runs,
         };
 
         Ok((serde_json::to_value(brief).unwrap(), vec![]))
@@ -12223,6 +12248,86 @@ fn p2p_err_to_cmd_err(err: P2pError) -> CommandError {
         P2pError::Pm(e) => pm_err_to_cmd_err(e),
         other => internal_err(&other.to_string()),
     }
+}
+
+fn git_remote_get(root: &Path, name: &str) -> Result<serde_json::Value, PmError> {
+    let remote = name.trim();
+    if remote.is_empty() {
+        return Err(PmError::InvalidParam("remote 名称不能为空".to_string()));
+    }
+    let out = std::process::Command::new("git")
+        .args(["-C", &root.display().to_string(), "remote", "get-url", remote])
+        .output()
+        .map_err(|e| PmError::CommandFailed(format!("git remote get-url 失败: {e}")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Ok(serde_json::json!({
+            "name": remote,
+            "url": null,
+            "configured": false,
+            "detail": stderr.trim(),
+        }));
+    }
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok(serde_json::json!({
+        "name": remote,
+        "url": url,
+        "configured": true,
+    }))
+}
+
+fn git_remote_set(root: &Path, name: &str, url: &str) -> Result<serde_json::Value, PmError> {
+    let remote = name.trim();
+    let url = url.trim();
+    if remote.is_empty() || url.is_empty() {
+        return Err(PmError::InvalidParam(
+            "remote 名称与 URL 均不能为空".to_string(),
+        ));
+    }
+    if !(url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with("git@")
+        || url.starts_with("ssh://"))
+    {
+        return Err(PmError::InvalidParam(
+            "仅支持 http(s)/git@/ssh:// remote URL".to_string(),
+        ));
+    }
+    // Ensure we are inside a git work tree (or init soft? — require existing .git)
+    if !root.join(".git").exists() {
+        return Err(PmError::InvalidParam(
+            "项目目录不是 Git 仓库（缺少 .git）；请先 git init 或 clone".to_string(),
+        ));
+    }
+    let existing = std::process::Command::new("git")
+        .args(["-C", &root.display().to_string(), "remote", "get-url", remote])
+        .output();
+    let has_remote = existing
+        .as_ref()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["-C", &root.display().to_string(), "remote"]);
+    if has_remote {
+        cmd.args(["set-url", remote, url]);
+    } else {
+        cmd.args(["add", remote, url]);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| PmError::CommandFailed(format!("git remote 写入失败: {e}")))?;
+    if !out.status.success() {
+        return Err(PmError::CommandFailed(format!(
+            "git remote 写入失败: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(serde_json::json!({
+        "name": remote,
+        "url": url,
+        "configured": true,
+        "action": if has_remote { "set-url" } else { "add" },
+    }))
 }
 
 fn handle_github_soft_scan(
