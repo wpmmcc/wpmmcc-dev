@@ -6802,6 +6802,7 @@ dependencies = [
  "uuid",
  "wpmmcc-p2p-sync",
  "wpmmcc-protocol",
+ "wpmmcc-recipe-parser",
  "wpmmcc-relay-server",
  "zstd",
 ]
@@ -6905,6 +6906,7 @@ dependencies = [
  "toml 0.8.2",
  "uuid",
  "wpmmcc-protocol",
+ "wpmmcc-recipe-parser",
  "wpmmcc-runtime-mgr",
 ]
 
@@ -6992,6 +6994,16 @@ dependencies = [
  "serde",
  "serde_json",
  "specta",
+]
+
+[[package]]
+name = "wpmmcc-recipe-parser"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+ "toml 0.8.2",
+ "wpmmcc-protocol",
 ]
 
 [[package]]
