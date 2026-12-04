@@ -39,7 +39,7 @@ services:
   cache:
     image: nginx:1.27-alpine
     ports:
-      - "16379:80"
+      - "127.0.0.1:16379:80"
 EOF
 
 cat >"$OUT/workspace.toml" <<'EOF'

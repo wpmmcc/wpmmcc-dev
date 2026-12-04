@@ -1769,6 +1769,8 @@ pub struct CloudInvitationItem {
 pub struct RunningServiceSummary {
     pub project_id: String,
     pub project_name: String,
+    #[serde(default)]
+    pub worktree_id: Option<String>,
     pub service_id: String,
     pub pid: Option<u32>,
     pub port: Option<u32>,

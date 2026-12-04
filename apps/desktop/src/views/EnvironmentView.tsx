@@ -43,7 +43,7 @@ export default function EnvironmentView({
 
   const projectRunning = useMemo(() => {
     if (!activeProject) return [];
-    return runningServices.filter((s) => s.project_id === activeProject.project_id);
+    return runningServices.filter((s) => s.project_id === activeProject.project_id && !s.worktree_id);
   }, [runningServices, activeProject]);
 
   const load = async () => {

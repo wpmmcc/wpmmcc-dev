@@ -1259,6 +1259,19 @@ impl LocalIndex {
         Ok(())
     }
 
+    pub fn list_environment_instances(&self) -> Result<Vec<EnvironmentInstanceRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT env_project_id, project_id, worktree_id, canonical_root_path,
+                    compose_project_name, lease_namespace, updated_at_ms
+             FROM environment_instances ORDER BY env_project_id",
+        )?;
+        Ok(stmt.query_map([], map_env_instance_row)?.collect::<Result<_, _>>()?)
+    }
+
     /// Look up an environment instance binding by `env_project_id`.
     pub fn get_environment_instance(
         &self,

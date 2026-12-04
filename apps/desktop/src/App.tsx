@@ -226,6 +226,7 @@ export default function App() {
   const [runningServices, setRunningServices] = useState<RunningServiceSummaryDto[]>([]);
   const [stoppingAllServices, setStoppingAllServices] = useState(false);
   const [servicesNotice, setServicesNotice] = useState<string | null>(null);
+  const [servicesError, setServicesError] = useState<string | null>(null);
   const [pendingAuthConfirm, setPendingAuthConfirm] = useState<PendingCloudAuthConfirm | null>(null);
   const [authNonOfficialConfirmed, setAuthNonOfficialConfirmed] = useState(false);
   const [authConfirmBusy, setAuthConfirmBusy] = useState(false);
@@ -347,6 +348,9 @@ export default function App() {
     if (res.ok && res.data && typeof res.data === "object" && "services" in res.data) {
       const list = (res.data as { services: RunningServiceSummaryDto[] }).services;
       setRunningServices(Array.isArray(list) ? list : []);
+      setServicesError(res.advisory_warnings?.map((w) => w.message).join("; ") || null);
+    } else {
+      setServicesError(res.error?.message ?? t("ownerErrorBannerPrefix"));
     }
   };
 
@@ -540,17 +544,21 @@ export default function App() {
 
   const handleStopAllRunningServices = async () => {
     setStoppingAllServices(true);
+    setServicesNotice(null);
     try {
       const res = await dispatch(null, { command: "running_services_stop_all" });
       if (res.ok) {
         setDiagReport(null);
         setServicesNotice(t("runningServicesStoppedMsg"));
         setDiagMessage(t("runningServicesStoppedMsg"));
-        await loadRunningServices();
-        setRefreshToken((n) => n + 1);
-      } else {
-        setDiagMessage(res.error?.message ?? t("ownerErrorBannerPrefix"));
       }
+      await loadRunningServices();
+      if (!res.ok) {
+        const message = res.error?.message ?? t("ownerErrorBannerPrefix");
+        setServicesError(message);
+        setDiagMessage(message);
+      }
+      setRefreshToken((n) => n + 1);
     } finally {
       setStoppingAllServices(false);
     }
@@ -1033,6 +1041,7 @@ export default function App() {
                 runningServices={runningServices}
                 stoppingServices={stoppingAllServices}
                 servicesNotice={servicesNotice}
+                servicesError={servicesError}
                 onStopAllServices={() => void handleStopAllRunningServices()}
                 onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
                 onProjectsChanged={() => void loadProjects()}

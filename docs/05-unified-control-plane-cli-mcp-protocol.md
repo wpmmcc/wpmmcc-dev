@@ -12,6 +12,8 @@
 
 ## 一、单源统一控制面架构（One CommandBus, Four Thin Surfaces）
 
+`wpmmcc-dev env running`（`env.services.running`）在当前 Profile 内汇总宿主进程和 Compose 服务。`RunningServiceSummary.worktree_id` 在任务 worktree 中为任务 ID，主环境为 `null`；容器服务的 `pid` 为 `null`。已运行但尚未就绪或不健康的容器也会进入总览。查询不完整时返回告警，不能把告警当成没有运行服务。`wpmmcc-dev env stop-all`（`env.services.stop_all`）只统计已确认停止的服务；部分失败返回错误并说明结果，不删除源码、配置或命名卷。这两个入口只对桌面与 CLI 开放。
+
 吸取早期原型因三端代码膨胀导致业务分裂与安全绕过的教训，新项目将全部业务编排、状态机、锁与权限校验物理收敛在 **`crates/core-bus`** 中。`apps/desktop`、`crates/app-cli`（`wpmmcc-dev`）与 `crates/app-mcp`（`wpmmcc-dev-mcp`）全部严格保持为**零业务逻辑的薄壳适配器**：
 
 ```mermaid

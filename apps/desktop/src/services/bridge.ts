@@ -508,6 +508,7 @@ export interface CloudInvitationItemDto {
 export interface RunningServiceSummaryDto {
   project_id: string;
   project_name: string;
+  worktree_id?: string | null;
   service_id: string;
   pid: number | null;
   port: number | null;

@@ -96,7 +96,6 @@ jobs:
 
   validate-lc-linux:
     name: L-C compose smoke (linux-x64)
-    needs: validate-lb
     runs-on: ubuntu-22.04
     permissions:
       contents: read

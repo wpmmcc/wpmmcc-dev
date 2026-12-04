@@ -106,6 +106,16 @@ pub struct WorkspaceServiceSummary {
     pub health_url: Option<String>,
 }
 
+struct RunningManagedService {
+    summary: RunningServiceSummary,
+    runtime: RunningServiceRuntime,
+}
+
+enum RunningServiceRuntime {
+    Native(PathBuf, wpmmcc_env_providers::ServicePidRecord),
+    Compose(Arc<EnvContext>, Box<wpmmcc_env_providers::ServiceSpec>),
+}
+
 /// Caller identity passed to `CommandBus::dispatch`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CallerContext {
@@ -2031,18 +2041,19 @@ impl CommandBus {
                 };
             }
             CommandRequest::RunningServicesList => {
-                let services = self.collect_running_services().await;
-                return ok_json(
-                    command_id,
-                    None,
-                    &serde_json::json!({ "services": services }),
-                    vec![],
-                    started,
-                );
+                return match self.collect_running_services().await {
+                    Ok((running, warnings)) => {
+                        let services: Vec<_> = running.into_iter().map(|s| s.summary).collect();
+                        ok_json(command_id, None, &serde_json::json!({ "services": services }), warnings, started)
+                    }
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
             }
             CommandRequest::RunningServicesStopAll => {
-                let res = self.handle_running_services_stop_all().await;
-                return ok_json(command_id, None, &res, vec![], started);
+                return match self.handle_running_services_stop_all().await {
+                    Ok(res) => ok_json(command_id, None, &res, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
             }
             CommandRequest::AdapterPreview {
                 agent_id,
@@ -2130,7 +2141,10 @@ impl CommandBus {
             }
             CommandRequest::HwMigrateStorage { target_dir } => {
                 let _storage_guard = self.storage_runtime_lock.lock().await;
-                let has_running = !self.collect_running_services().await.is_empty();
+                let has_running = match self.collect_running_services().await {
+                    Ok((running, warnings)) => !running.is_empty() || !warnings.is_empty(),
+                    Err(e) => return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
                 return match self
                     .profile
                     .migrate_storage_dir_with_running_services(Path::new(target_dir), has_running)
@@ -6388,8 +6402,11 @@ impl CommandBus {
             .ok_or_else(|| internal_err("更新项目执行信任状态后未能重新读取项目记录"))
     }
 
-    async fn collect_running_services(&self) -> Vec<RunningServiceSummary> {
-        let projects = self.index.list_projects().unwrap_or_default();
+    async fn collect_running_services(
+        &self,
+    ) -> Result<(Vec<RunningManagedService>, Vec<AdvisoryWarning>), CommandError> {
+        let projects = self.index.list_projects().map_err(pm_err_to_cmd_err)?;
+        let instances = self.index.list_environment_instances().map_err(pm_err_to_cmd_err)?;
         let proxies_snapshot: BTreeMap<String, Option<String>> = {
             let guard = self.preview_proxies.lock().await;
             guard
@@ -6399,69 +6416,184 @@ impl CommandBus {
         };
 
         let mut running = Vec::new();
+        let mut warnings = Vec::new();
         for proj in projects {
-            let root = PathBuf::from(&proj.root_path);
-            let pids_dir = root.join(".wpmmcc-dev/pids");
-            if !pids_dir.is_dir() {
-                continue;
+            let live_instances: Vec<_> = instances.iter()
+                .filter(|inst| inst.project_id == proj.project_id)
+                .collect();
+            let main_root = PathBuf::from(&proj.root_path);
+            let mut roots = vec![(main_root.clone(), None, live_instances.iter().copied()
+                .find(|inst| inst.worktree_id.is_none()))];
+            let canonical_main = fs::canonicalize(&main_root).unwrap_or(main_root);
+            let worktrees = canonical_main.join(".wpmmcc-dev/worktrees");
+            for inst in live_instances.iter().copied().filter(|inst| inst.worktree_id.is_some()) {
+                let root = PathBuf::from(&inst.canonical_root_path);
+                if root.parent() == Some(worktrees.as_path()) {
+                    roots.push((root, inst.worktree_id.clone(), Some(inst)));
+                }
             }
-            let Ok(entries) = fs::read_dir(&pids_dir) else {
-                continue;
-            };
-            let root_str = root.to_string_lossy().to_string();
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            for (root, worktree_id, instance) in roots {
+                if let Some(inst) = instance
+                    && (!fs::canonicalize(&root)
+                        .is_ok_and(|path| path == Path::new(&inst.canonical_root_path))
+                        || inst.env_project_id
+                            != derive_env_project_id(&proj.project_id, worktree_id.as_deref()))
+                {
+                    warnings.push(AdvisoryWarning {
+                        code: "RUNNING_SERVICES_QUERY_FAILED".into(),
+                        message: format!("{}: 无法确认环境实例对应的目录", inst.env_project_id),
+                    });
                     continue;
                 }
-                let Some(service_id) = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(ToString::to_string)
-                else {
-                    continue;
-                };
-                if let Some(rec) =
-                    wpmmcc_env_providers::process_mgr::read_pid_record(&root, &service_id)
-                    && wpmmcc_env_providers::process_mgr::verify_pid_matches_record(&rec)
-                {
-                    let key = normalize_preview_key(Some(&root_str), &service_id);
-                    let preview_proxy_url = proxies_snapshot.get(&key).cloned().flatten();
-                    running.push(RunningServiceSummary {
+                let root_str = root.to_string_lossy();
+                let summary = |service_id: &str, pid, port| RunningServiceSummary {
                         project_id: proj.project_id.clone(),
                         project_name: proj.name.clone(),
-                        service_id,
-                        pid: Some(rec.pid),
-                        port: rec.port,
-                        preview_proxy_url,
-                    });
+                        worktree_id: worktree_id.clone(),
+                        service_id: service_id.to_string(),
+                        pid,
+                        port,
+                        preview_proxy_url: proxies_snapshot
+                            .get(&normalize_preview_key(Some(&root_str), service_id))
+                            .cloned()
+                            .flatten(),
+                };
+                if let Ok(entries) = fs::read_dir(root.join(".wpmmcc-dev/pids")) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                            continue;
+                        }
+                        if let Some(service_id) = path.file_stem().and_then(|s| s.to_str())
+                            && let Some(rec) = wpmmcc_env_providers::process_mgr::read_pid_record(&root, service_id)
+                            && wpmmcc_env_providers::process_mgr::verify_pid_matches_record(&rec)
+                        {
+                            running.push(RunningManagedService {
+                                summary: summary(service_id, Some(rec.pid), rec.port),
+                                runtime: RunningServiceRuntime::Native(root.clone(), rec),
+                            });
+                        }
+                    }
+                }
+                let Some(inst) = instance else { continue };
+                let recipe = match load_workspace_recipe(&root) {
+                    Ok(recipe) => recipe,
+                    Err(e) => {
+                        warnings.push(AdvisoryWarning {
+                            code: "RUNNING_SERVICES_QUERY_FAILED".into(),
+                            message: format!("{}: {e}", inst.env_project_id),
+                        });
+                        continue;
+                    }
+                };
+                if !recipe.services.iter().any(|svc| is_compose_provider(&svc.provider)) {
+                    continue;
+                }
+                let mut allocated_ports = BTreeMap::new();
+                for svc in &recipe.services {
+                    if let Some(port) = self.index.find_port_lease(&inst.lease_namespace, &svc.id)
+                        .map_err(pm_err_to_cmd_err)?
+                    {
+                        allocated_ports.insert(svc.id.clone(), port);
+                    }
+                }
+                if let Some(card_id) = &worktree_id
+                    && let Some(first) = recipe.services.first()
+                    && let Some(port) = self.index.find_port_lease(&proj.project_id, &format!("wt:{card_id}"))
+                        .map_err(pm_err_to_cmd_err)?
+                {
+                    allocated_ports.insert(first.id.clone(), port);
+                }
+                let ctx = Arc::new(EnvContext {
+                    project_id: inst.env_project_id.clone(),
+                    project_root: root.clone(),
+                    scoped_env: wpmmcc_runtime_mgr::build_scoped_env(
+                        &self.profile.effective_runtimes_dir(), &self.profile.bin_dir, "auto",
+                    ),
+                    allocated_ports,
+                    explicit_env_keys: BTreeSet::new(),
+                });
+                for svc in recipe.services.into_iter().filter(|s| is_compose_provider(&s.provider)) {
+                    match wpmmcc_env_providers::compose_service_is_running(&ctx, &svc).await {
+                        Ok(true) => running.push(RunningManagedService {
+                            summary: summary(&svc.id, None, wpmmcc_env_providers::effective_service_port(&ctx, &svc)),
+                            runtime: RunningServiceRuntime::Compose(Arc::clone(&ctx), Box::new(svc)),
+                        }),
+                        Ok(false) => {}
+                        Err(e) => warnings.push(AdvisoryWarning {
+                            code: "RUNNING_SERVICES_QUERY_FAILED".into(),
+                            message: format!("{} / {}: {e}", inst.env_project_id, svc.id),
+                        }),
+                    }
                 }
             }
         }
-        running
+        Ok((running, warnings))
     }
 
-    async fn handle_running_services_stop_all(&self) -> serde_json::Value {
-        let before = self.collect_running_services().await;
-        let projects = self.index.list_projects().unwrap_or_default();
-        for proj in &projects {
-            let root = Path::new(&proj.root_path);
-            if root.is_dir() {
-                self.stop_project_managed_services(root, &proj.project_id, false)
-                    .await;
+    async fn handle_running_services_stop_all(&self) -> Result<serde_json::Value, CommandError> {
+        let (before, warnings) = self.collect_running_services().await?;
+        let mut failures: Vec<_> = warnings.into_iter().map(|w| w.message).collect();
+        let mut stopped = Vec::new();
+        let mut native_roots = BTreeSet::new();
+        self.stop_all_preview_proxies().await;
+        for service in &before {
+            match &service.runtime {
+                RunningServiceRuntime::Native(root, _) => {
+                    if native_roots.insert(root) {
+                        let env_id = derive_env_project_id(&service.summary.project_id, service.summary.worktree_id.as_deref());
+                        self.stop_project_managed_services(root, &env_id, false).await;
+                    }
+                }
+                RunningServiceRuntime::Compose(ctx, svc) => {
+                    let mut ctx = wpmmcc_env_providers::service_scoped_context(ctx, svc);
+                    for (key, value) in resolve_runtime_secrets(
+                        &self.secrets, &ctx.project_root, &service.summary.project_id, "dev",
+                    ) {
+                        ctx.explicit_env_keys.insert(key.clone());
+                        ctx.scoped_env.insert(key, value);
+                    }
+                    let result = match self.orchestrator.try_resolve(&svc.provider) {
+                        Ok(provider) => provider.down(&ctx, svc).await,
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = result {
+                        failures.push(format!("{} / {}: {e}", ctx.project_id, svc.id));
+                    }
+                }
             }
         }
         self.orchestrator.stop_all().await;
-        self.stop_all_preview_proxies().await;
+
+        for service in before {
+            let sid = &service.summary.service_id;
+            let running = match &service.runtime {
+                RunningServiceRuntime::Native(_, rec) =>
+                    Ok(wpmmcc_env_providers::verify_pid_matches_record(rec)),
+                RunningServiceRuntime::Compose(ctx, svc) => wpmmcc_env_providers::compose_service_is_running(ctx, svc).await,
+            };
+            match running {
+                Ok(false) => stopped.push(service.summary),
+                Ok(true) => failures.push(format!("{} / {sid}: 服务仍在运行", service.summary.project_name)),
+                Err(e) => failures.push(format!("{} / {sid}: {e}", service.summary.project_name)),
+            }
+        }
         self.emit(
             "env.services.stopped_all",
             None,
-            format!("stopped={}", before.len()),
+            format!("stopped={}", stopped.len()),
         );
-        serde_json::json!({
-            "stopped_count": before.len(),
-            "stopped_services": before,
-        })
+        if !failures.is_empty() {
+            return Err(env_err_to_cmd_err(wpmmcc_env_providers::EnvError::Exec(format!(
+                "已停止 {} 个服务，部分服务无法停止或确认状态：{}",
+                stopped.len(),
+                failures.join("; "),
+            ))));
+        }
+        Ok(serde_json::json!({
+            "stopped_count": stopped.len(),
+            "stopped_services": stopped,
+        }))
     }
 
     fn handle_adapter_preview(

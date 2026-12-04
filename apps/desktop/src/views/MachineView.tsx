@@ -15,6 +15,7 @@ interface Props {
   runningServices: readonly RunningServiceSummaryDto[];
   stoppingServices: boolean;
   servicesNotice: string | null;
+  servicesError: string | null;
   onStopAllServices: () => void;
   onSelectProjectDir: (dir: string) => void;
   onProjectsChanged: () => void;
@@ -28,6 +29,7 @@ export default function MachineView({
   runningServices,
   stoppingServices,
   servicesNotice,
+  servicesError,
   onStopAllServices,
   onSelectProjectDir,
   onProjectsChanged,
@@ -61,6 +63,11 @@ export default function MachineView({
           }
         />
         <div data-testid="running-services-panel" className="p-4 space-y-2">
+          {servicesError && (
+            <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+              {servicesError}
+            </div>
+          )}
           {servicesNotice && (
             <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
               {servicesNotice}
@@ -72,12 +79,13 @@ export default function MachineView({
             <div className="divide-y divide-ink-100 rounded-xl border border-ink-100">
               {runningServices.map((svc) => (
                 <div
-                  key={`${svc.project_id}:${svc.service_id}`}
+                  key={`${svc.project_id}:${svc.worktree_id ?? ""}:${svc.service_id}`}
                   className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
                 >
                   <div className="flex items-center gap-2 font-medium text-ink-900">
                     <span className="h-2 w-2 rounded-full bg-emerald-500" />
                     <span>{svc.project_name}</span>
+                    {svc.worktree_id && <code>{svc.worktree_id}</code>}
                     <span className="text-ink-400">·</span>
                     <code className="text-ink-700">{svc.service_id}</code>
                   </div>

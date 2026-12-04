@@ -56,6 +56,7 @@ flowchart TD
 | P4（含原 P6/L10） | `verify-beginner-workflow-e2e.py` | `--no-containers --bin-dir` | beginner 报告 |
 | P5 | `verify-all-profile-containers.py` | `--keep --work-root` | `local-product-qa-deep-containers.json` |
 | P5b（轻量） | `run-product-qa-profile-matrix.py --with-env-up` | `--skip-containers` | matrix env |
+| P5 Compose 并发回归 | `verify-compose-running-services.py` | `--cli target/debug/wpmmcc-dev` | CI Fast 独立 Linux Job；两套真实 PostgreSQL 测隔离、总览、停止及数据保留 |
 | P7a | `run-local-membership-scenario-e2e.py` | `--api` 本机（DOWN→SKIP） | 隔离/墙 |
 | P7b+P9 | `run-web-portal-browser-e2e.py` | `--target-dir` release + dist（自启 API） | 6 panels 含 Admin/Legal |
 | P8 | `run-product-qa-collab-deep.py` | `--keep` | `local-product-qa-collab-deep.json` |

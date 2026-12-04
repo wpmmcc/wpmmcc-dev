@@ -12,6 +12,14 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/wpmmcc-tpl-flow.XXXXXX")"
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 
+native_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -am -- "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bin) BIN="$2"; shift 2 ;;
@@ -36,6 +44,7 @@ fi
 
 SRC="$WORK/project"
 mkdir -p "$SRC"
+SRC_NATIVE="$(native_path "$SRC")"
 
 INIT_NAME="CI Flow Demo"
 INIT_TYPE="web"
@@ -45,7 +54,7 @@ if [[ "$COMPOSE_FIXTURE" -eq 1 ]]; then
 fi
 
 "$BIN" --json --profile "$PROFILE" init \
-  --dir "$SRC" \
+  --dir "$SRC_NATIVE" \
   --name "$INIT_NAME" \
   --project-type "$INIT_TYPE" >/dev/null
 
@@ -56,28 +65,31 @@ if [[ "$COMPOSE_FIXTURE" -eq 1 ]]; then
 fi
 
 PKG="$WORK/demo.tplpkg"
-"$BIN" --json --profile "$PROFILE" --project-dir "$SRC" template pack \
-  --output "$PKG" \
+PKG_NATIVE="$(native_path "$PKG")"
+BUNDLE_NATIVE="$(native_path "$BUNDLE_OUT")"
+"$BIN" --json --profile "$PROFILE" --project-dir "$SRC_NATIVE" template pack \
+  --output "$PKG_NATIVE" \
   --id "ci-flow-demo" \
   --name "CI Flow Demo" \
   --version "1.0.0" \
   --description "template-flow-6platform fixture" >/dev/null
 
 RAW_OUT="$WORK/validate.json"
+RAW_NATIVE="$(native_path "$RAW_OUT")"
 export WPMMCC_VALIDATE_LC_SMOKE="${WPMMCC_VALIDATE_LC_SMOKE:-1}"
 
 set +e
 "$BIN" --json --profile "$PROFILE" template validate \
-  --file "$PKG" \
+  --file "$PKG_NATIVE" \
   --level "$LEVEL" \
-  --bundle-out "$BUNDLE_OUT" >"$RAW_OUT"
+  --bundle-out "$BUNDLE_NATIVE" >"$RAW_OUT"
 RC=$?
 set -e
 
 if [[ ! -f "$BUNDLE_OUT" ]]; then
-  python3 - <<PY
+  python3 - "$RAW_NATIVE" "$BUNDLE_NATIVE" <<'PY'
 import json, pathlib, sys
-raw = pathlib.Path("$RAW_OUT").read_text(encoding="utf-8")
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 try:
     env = json.loads(raw)
 except Exception as e:
@@ -88,7 +100,7 @@ bundle = data.get("bundle")
 if not bundle:
     print("no bundle in validate response", file=sys.stderr)
     sys.exit(1)
-pathlib.Path("$BUNDLE_OUT").write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+pathlib.Path(sys.argv[2]).write_text(json.dumps(bundle, indent=2), encoding="utf-8")
 PY
 fi
 
@@ -103,9 +115,10 @@ require_pass() {
     cat "$RAW_OUT" >&2 || true
     exit "$RC"
   fi
-  python3 - <<PY
+  python3 - "$RAW_NATIVE" <<'PY'
 import json, sys
-env=json.load(open("$RAW_OUT",encoding="utf-8"))
+with open(sys.argv[1], encoding="utf-8") as f:
+    env = json.load(f)
 if not env.get("ok"):
     print(env, file=sys.stderr)
     sys.exit(1)

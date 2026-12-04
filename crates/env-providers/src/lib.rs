@@ -2251,54 +2251,24 @@ pub async fn exec_compose_service_with_options_and_cancel(
     })
 }
 
-async fn compose_service_health(
-    provider: &str,
+async fn compose_ps(
     ctx: &EnvContext,
     spec: &ServiceSpec,
-) -> ServiceHealth {
-    let port = effective_service_port(ctx, spec);
+    port: Option<u32>,
+) -> Result<Option<Vec<serde_json::Value>>, EnvError> {
     let Some(compose_rel) = spec
         .compose_file
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return check_service_health(provider, ctx, spec).await;
+        return Ok(None);
     };
 
-    let workdir = match resolve_workdir_in_project(&ctx.project_root, &spec.workdir) {
-        Ok(w) => w,
-        Err(e) => {
-            return ServiceHealth {
-                service_id: spec.id.clone(),
-                provider: provider.to_string(),
-                healthy: false,
-                detail: e.to_string(),
-                port,
-            };
-        }
-    };
-    let compose_path = match resolve_compose_file_path(&ctx.project_root, &workdir, compose_rel) {
-        Ok(p) => p,
-        Err(_) => {
-            return ServiceHealth {
-                service_id: spec.id.clone(),
-                provider: provider.to_string(),
-                healthy: false,
-                detail: format!("Compose 文件不存在或越出沙箱: {compose_rel}"),
-                port,
-            };
-        }
-    };
-
+    let workdir = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)?;
+    let compose_path = resolve_compose_file_path(&ctx.project_root, &workdir, compose_rel)?;
     let Some((engine_name, bin_path)) = resolve_compose_engine(ctx) else {
-        return ServiceHealth {
-            service_id: spec.id.clone(),
-            provider: provider.to_string(),
-            healthy: false,
-            detail: "未检测到 podman 或 docker CLI".to_string(),
-            port,
-        };
+        return Err(EnvError::RuntimeMissing("未检测到 podman 或 docker CLI".to_string()));
     };
 
     let target_svc = resolve_compose_target_service_for_lifecycle(ctx, spec, &compose_path, None);
@@ -2316,27 +2286,10 @@ async fn compose_service_health(
     cmd.current_dir(&workdir);
     apply_compose_env(&mut cmd, ctx, spec, port, &compose_path, Some("__wpmmcc_ps__"));
 
-    let out = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
-            return ServiceHealth {
-                service_id: spec.id.clone(),
-                provider: provider.to_string(),
-                healthy: false,
-                detail: format!("执行 {engine_name} compose ps 失败: {e}"),
-                port,
-            };
-        }
-        Err(_) => {
-            return ServiceHealth {
-                service_id: spec.id.clone(),
-                provider: provider.to_string(),
-                healthy: false,
-                detail: format!("{engine_name} compose ps 超时 (10s)"),
-                port,
-            };
-        }
-    };
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| EnvError::Exec(format!("{engine_name} compose ps 超时 (10s)")))??;
 
     if !out.status.success() {
         let err_raw = format!(
@@ -2345,28 +2298,13 @@ async fn compose_service_health(
             String::from_utf8_lossy(&out.stderr)
         );
         let log = compress_build_log(&err_raw, None);
-        return ServiceHealth {
-            service_id: spec.id.clone(),
-            provider: provider.to_string(),
-            healthy: false,
-            detail: format!("{engine_name} compose ps 失败: {}", log.excerpt.trim()),
-            port,
-        };
+        return Err(EnvError::Exec(format!(
+            "{engine_name} compose ps 失败: {}", log.excerpt.trim()
+        )));
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut entries = match parse_compose_ps_json(&stdout) {
-        Ok(list) => list,
-        Err(msg) => {
-            return ServiceHealth {
-                service_id: spec.id.clone(),
-                provider: provider.to_string(),
-                healthy: false,
-                detail: msg,
-                port,
-            };
-        }
-    };
+    let mut entries = parse_compose_ps_json(&stdout).map_err(EnvError::Exec)?;
 
     if let Some(ref svc_name) = target_svc {
         let has_service_field = entries
@@ -2376,7 +2314,39 @@ async fn compose_service_health(
             entries.retain(|e| json_field_ci(e, "Service") == svc_name.as_str());
         }
     }
+    Ok(Some(entries))
+}
 
+pub async fn compose_service_is_running(ctx: &EnvContext, spec: &ServiceSpec) -> Result<bool, EnvError> {
+    Ok(compose_ps(ctx, spec, effective_service_port(ctx, spec))
+        .await?
+        .is_some_and(|entries| entries.iter().any(|entry| {
+            matches!(
+                json_field_ci(entry, "State").to_ascii_lowercase().as_str(),
+                "running" | "restarting" | "paused"
+            )
+        })))
+}
+
+async fn compose_service_health(
+    provider: &str,
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+) -> ServiceHealth {
+    let port = effective_service_port(ctx, spec);
+    let entries = match compose_ps(ctx, spec, port).await {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return check_service_health(provider, ctx, spec).await,
+        Err(err) => {
+            return ServiceHealth {
+                service_id: spec.id.clone(),
+                provider: provider.to_string(),
+                healthy: false,
+                detail: err.to_string(),
+                port,
+            };
+        }
+    };
     if entries.is_empty() {
         return ServiceHealth {
             service_id: spec.id.clone(),

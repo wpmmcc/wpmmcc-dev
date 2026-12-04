@@ -194,6 +194,21 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	name: string,
 	profile: ProjectProfile,
 	overwrite?: boolean,
+} } | 
+/**  Read `git remote` URL for this project (W4.4). */
+{ command: "project_git_remote_get"; params: {
+	name?: string,
+} } | 
+/**  Set `git remote` URL (L3; creates remote if missing). */
+{ command: "project_git_remote_set"; params: {
+	url: string,
+	name?: string,
+} } | 
+/**  List orphan compose-volume tombstones left after delete without --delete-volumes (W5.1). */
+{ command: "project_orphan_volumes_list" } | 
+/**  Drop a tombstone record after volumes were cleaned (L3; does not run docker volume rm). */
+{ command: "project_orphan_volume_clear"; params: {
+	tombstone_id: string,
 } } | { command: "brief_get"; params: {
 	include_standards: boolean,
 	include_open_issues: boolean,
@@ -271,6 +286,10 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "deploy_history_list" } | { command: "project_delete"; params: {
 	project_id: string,
 	purge_files?: boolean,
+	/**
+	 *  When true, compose teardown also removes named volumes (`docker compose down -v`).
+	 *  Default false (Q6/Q9). Requires L3 human confirmation in UI/CLI.
+	 */
 	delete_volumes?: boolean,
 } } | { command: "project_list" } | { command: "project_reindex" } | { command: "project_search"; params: {
 	query: string,
@@ -310,6 +329,34 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	accept_delete_paths?: string[],
 	accept_renames?: string[],
 	wizard_answers?: { [key in string]: string },
+} } | 
+/**  Adopt a template into a lockless existing project (managed paths only; Q19). */
+{ command: "template_adopt"; params: {
+	template_path: string,
+	accept_conflicts?: string[],
+	wizard_answers?: { [key in string]: string },
+} } | 
+/**  Run publish-gate validation and produce a Validation Bundle (L-A/L-B/L-C). */
+{ command: "template_validate"; params: {
+	template_path: string,
+	/**  `static` | `instantiate` | `env_live` */
+	level: string,
+	wizard_answers?: { [key in string]: string },
+} } | 
+/**  Soft-scan a public Git URL or local path (Coolify Smart Scan–aligned; never blocks create). */
+{ command: "github_soft_scan"; params: {
+	/**  HTTPS / git@ URL. When set, performs shallow clone (unless `local_path` is also set). */
+	repo_url?: string | null,
+	branch?: string | null,
+	/**  Relative base directory inside the repo (monorepo). */
+	base_dir?: string,
+	/**  Optional existing checkout to scan without cloning. */
+	local_path?: string | null,
+	/**  Optional destination for clone (kept for bootstrap). When None, uses temp + cleanup. */
+	dest_dir?: string | null,
+	/**  When true, write missing governance files only (C-13). Needs local_path or dest_dir. */
+	ensure_governance?: boolean,
+	project_name?: string | null,
 } } | { command: "template_trust_reset"; params: {
 	registry_url?: string | null,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
@@ -453,6 +500,21 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	name: string,
 	profile: ProjectProfile,
 	overwrite: boolean,
+} } | 
+/**  Read `git remote` URL for this project (W4.4). */
+{ command: "project_git_remote_get"; params: {
+	name: string,
+} } | 
+/**  Set `git remote` URL (L3; creates remote if missing). */
+{ command: "project_git_remote_set"; params: {
+	url: string,
+	name: string,
+} } | 
+/**  List orphan compose-volume tombstones left after delete without --delete-volumes (W5.1). */
+{ command: "project_orphan_volumes_list" } | 
+/**  Drop a tombstone record after volumes were cleaned (L3; does not run docker volume rm). */
+{ command: "project_orphan_volume_clear"; params: {
+	tombstone_id: string,
 } } | { command: "brief_get"; params: {
 	include_standards: boolean,
 	include_open_issues: boolean,
@@ -530,7 +592,11 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "deploy_history_list" } | { command: "project_delete"; params: {
 	project_id: string,
 	purge_files: boolean,
-	delete_volumes?: boolean,
+	/**
+	 *  When true, compose teardown also removes named volumes (`docker compose down -v`).
+	 *  Default false (Q6/Q9). Requires L3 human confirmation in UI/CLI.
+	 */
+	delete_volumes: boolean,
 } } | { command: "project_list" } | { command: "project_reindex" } | { command: "project_search"; params: {
 	query: string,
 } } | { command: "change_delta_list" } | { command: "change_delta_create"; params: {
@@ -569,6 +635,34 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	accept_delete_paths: string[],
 	accept_renames: string[],
 	wizard_answers: { [key in string]: string },
+} } | 
+/**  Adopt a template into a lockless existing project (managed paths only; Q19). */
+{ command: "template_adopt"; params: {
+	template_path: string,
+	accept_conflicts: string[],
+	wizard_answers: { [key in string]: string },
+} } | 
+/**  Run publish-gate validation and produce a Validation Bundle (L-A/L-B/L-C). */
+{ command: "template_validate"; params: {
+	template_path: string,
+	/**  `static` | `instantiate` | `env_live` */
+	level: string,
+	wizard_answers: { [key in string]: string },
+} } | 
+/**  Soft-scan a public Git URL or local path (Coolify Smart Scan–aligned; never blocks create). */
+{ command: "github_soft_scan"; params: {
+	/**  HTTPS / git@ URL. When set, performs shallow clone (unless `local_path` is also set). */
+	repo_url: string | null,
+	branch: string | null,
+	/**  Relative base directory inside the repo (monorepo). */
+	base_dir: string,
+	/**  Optional existing checkout to scan without cloning. */
+	local_path: string | null,
+	/**  Optional destination for clone (kept for bootstrap). When None, uses temp + cleanup. */
+	dest_dir: string | null,
+	/**  When true, write missing governance files only (C-13). Needs local_path or dest_dir. */
+	ensure_governance: boolean,
+	project_name: string | null,
 } } | { command: "template_trust_reset"; params: {
 	registry_url: string | null,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
@@ -1099,6 +1193,12 @@ export type ProfileRuntimeInfo_Deserialize = {
 	daemon_file: string,
 	app_version: string,
 	default_projects_dir?: string,
+	/**  Active membership / account key under `memberships/` (`local` when logged out). */
+	membership_key?: string,
+	/**  Absolute path to the active membership home directory. */
+	membership_dir?: string,
+	/**  Agent plugin staging directory scoped to the active membership. */
+	plugins_dir?: string,
 };
 
 /**  Resolved runtime profile & isolated path summary (`--profile <name>`). */
@@ -1112,6 +1212,12 @@ export type ProfileRuntimeInfo_Serialize = {
 	daemon_file: string,
 	app_version: string,
 	default_projects_dir: string,
+	/**  Active membership / account key under `memberships/` (`local` when logged out). */
+	membership_key: string,
+	/**  Absolute path to the active membership home directory. */
+	membership_dir: string,
+	/**  Agent plugin staging directory scoped to the active membership. */
+	plugins_dir: string,
 };
 
 /**  Supported project domain profiles (DOC-04 / DOC-07). */
