@@ -1015,6 +1015,174 @@ fn commit_staged_tree_into_dest(
     Ok(())
 }
 
+/// First-time adoption of a template into an existing project that has **no** `.template-lock.json`
+/// (blank / GitHub / `project.init` projects). Only `managed_paths` are considered; existing files
+/// that differ become conflicts unless listed in `accept_conflicts`. Business scaffold is never
+/// bulk-overwritten. Projects that already have a lock must use [`upgrade_template`].
+pub fn adopt_template(
+    project_root: &Path,
+    tplpkg_path: &Path,
+) -> Result<TemplateUpgradeReport, PmError> {
+    adopt_template_with_options(project_root, tplpkg_path, &TemplateUpgradeOptions::default())
+}
+
+/// Adopt a template with explicit conflict acceptance and wizard answers (Q5/Q7/Q19).
+pub fn adopt_template_with_options(
+    project_root: &Path,
+    tplpkg_path: &Path,
+    opts: &TemplateUpgradeOptions,
+) -> Result<TemplateUpgradeReport, PmError> {
+    let canonical_root = fs::canonicalize(project_root)?;
+    let lock_path = canonical_root.join(TEMPLATE_LOCK_FILE);
+    if lock_path.is_file() {
+        return Err(PmError::InvalidParam(
+            "当前项目已有 .template-lock.json，请使用 template.upgrade；adopt 仅用于无模板血缘的项目"
+                .to_string(),
+        ));
+    }
+    let proj_raw = fs::read_to_string(canonical_root.join("wpmmcc.json")).map_err(|_| {
+        PmError::NotFound("当前目录不是有效项目（缺少 wpmmcc.json），无法 adopt 模板".to_string())
+    })?;
+    let project: WpmmccProject = serde_json::from_str(&proj_raw)?;
+
+    let parsed = inspect_archive_file(tplpkg_path)?;
+    if !parsed.report.safe_to_import {
+        return Err(PmError::SecurityBlocked(format!(
+            "模板包安全预检未通过: {}",
+            parsed.report.safety_warnings.join("; ")
+        )));
+    }
+
+    let effective_answers = resolve_and_validate_wizard_answers(
+        &parsed.report.wizard_fields,
+        &opts.wizard_answers,
+        &project.name,
+        &project.slug,
+    )?;
+    let accept_conflicts_set: BTreeSet<&str> =
+        opts.accept_conflicts.iter().map(String::as_str).collect();
+    let requested_managed: BTreeSet<String> =
+        parsed.report.manifest.managed_paths.iter().cloned().collect();
+
+    let safety_cp = checkpoint::create_checkpoint(
+        &canonical_root,
+        &format!(
+            "Auto backup before template adopt ({})",
+            parsed.report.manifest.template_id
+        ),
+    )?;
+
+    let mut lock = TemplateLock {
+        schema_version: "1.0".to_string(),
+        template_id: parsed.report.manifest.template_id.clone(),
+        template_version: parsed.report.manifest.version.clone(),
+        source_path: tplpkg_path.display().to_string(),
+        managed_files: BTreeMap::new(),
+        updated_at: Utc::now().to_rfc3339(),
+        wizard_answers: effective_answers.clone(),
+        pending_target_version: None,
+        pending_managed_paths: Vec::new(),
+        removed_managed_paths: Vec::new(),
+        pending_renames: Vec::new(),
+    };
+
+    let mut updated_files: Vec<String> = Vec::new();
+    let mut conflicted_files: Vec<TemplateConflictItem> = Vec::new();
+    let mut conflict_warnings: Vec<String> = Vec::new();
+    let mut fully_applied = true;
+
+    for (rel_posix, raw_content) in &parsed.scaffold_files {
+        if !requested_managed.contains(rel_posix) || is_workspace_excluded(rel_posix) {
+            continue;
+        }
+        if !is_safe_template_manageable_path(rel_posix) {
+            continue;
+        }
+        let target = resolve_sandbox_path_no_symlink(&canonical_root, rel_posix)?;
+        let new_rel = format!("{rel_posix}.template-new");
+        resolve_sandbox_path_no_symlink(&canonical_root, &new_rel)?;
+        let rendered = render_template_file_bytes(
+            rel_posix,
+            raw_content,
+            &project.name,
+            &project.slug,
+            &parsed.report.wizard_fields,
+            &effective_answers,
+        )?;
+        validate_rendered_structured_file(rel_posix, &rendered)?;
+
+        if target.is_file() {
+            let cur_bytes = fs::read(&target)?;
+            if cur_bytes == rendered {
+                lock.managed_files
+                    .insert(rel_posix.clone(), sha256_hex(&rendered));
+                continue;
+            }
+            // Empty-baseline adopt: any differing existing file is a conflict (Q19).
+            let existing_mode = read_file_mode(&target);
+            if accept_conflicts_set.contains(rel_posix.as_str()) {
+                atomic_write_bytes_in_sandbox_with_mode(
+                    &canonical_root,
+                    rel_posix,
+                    &rendered,
+                    existing_mode,
+                )?;
+                let _ = remove_file_in_sandbox(&canonical_root, &new_rel);
+                lock.managed_files
+                    .insert(rel_posix.clone(), sha256_hex(&rendered));
+                updated_files.push(rel_posix.clone());
+            } else {
+                fully_applied = false;
+                atomic_write_bytes_in_sandbox_with_mode(
+                    &canonical_root,
+                    &new_rel,
+                    &rendered,
+                    existing_mode,
+                )?;
+                let diff_preview = build_concise_unified_diff(rel_posix, &cur_bytes, &rendered);
+                conflicted_files.push(TemplateConflictItem {
+                    path: rel_posix.clone(),
+                    new_file_path: new_rel.clone(),
+                    diff_preview,
+                });
+                conflict_warnings.push(format!(
+                    "采纳冲突：`{rel_posix}` 已存在且与模板不同，已写入 `{new_rel}`；确认后传入 accept_conflicts（回滚：checkpoint restore --id {}）",
+                    safety_cp.checkpoint_id
+                ));
+            }
+        } else {
+            atomic_write_bytes_in_sandbox(&canonical_root, rel_posix, &rendered)?;
+            lock.managed_files
+                .insert(rel_posix.clone(), sha256_hex(&rendered));
+            updated_files.push(rel_posix.clone());
+        }
+    }
+
+    lock.updated_at = Utc::now().to_rfc3339();
+    if !fully_applied {
+        lock.pending_target_version = Some(parsed.report.manifest.version.clone());
+    }
+    let lock_bytes = format!("{}\n", serde_json::to_string_pretty(&lock)?);
+    atomic_write_bytes_in_sandbox(&canonical_root, TEMPLATE_LOCK_FILE, lock_bytes.as_bytes())?;
+
+    Ok(TemplateUpgradeReport {
+        template_id: parsed.report.manifest.template_id.clone(),
+        from_version: "0.0.0-adopt".to_string(),
+        to_version: parsed.report.manifest.version.clone(),
+        safety_checkpoint_id: safety_cp.checkpoint_id,
+        updated_files,
+        preserved_user_files: Vec::new(),
+        conflict_warnings,
+        conflicted_files,
+        pending_managed_paths: Vec::new(),
+        fully_applied,
+        removed_managed_paths: Vec::new(),
+        deleted_files: Vec::new(),
+        pending_renames: Vec::new(),
+        renamed_files: Vec::new(),
+    })
+}
+
 /// Perform a living upgrade on an imported project using safe defaults (preserving user-modified files
 /// and requiring explicit opt-in for newly introduced managed paths).
 pub fn upgrade_template(

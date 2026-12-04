@@ -48,7 +48,9 @@ flowchart TD
 | 路径 | 结果 |
 |---|---|
 | **从模板创建项目** | 新目录 + 新 `project_id` + 渲染后的 scaffold/配方；写 `.template-lock.json` 血缘；权益见 08§2 |
-| **已有项目导入/升级模板** | **默认走 upgrade**（仅 `managed_paths`，**Q5=A / Q7=A**）；全量 overwrite 仅为显式危险选项 |
+| **已有项目 + 已有 lock** | **`template.upgrade`**：仅 `managed_paths`（Q5/Q7） |
+| **已有项目 · 无 lock**（空白/GitHub/init） | **`template.adopt`**：空基线合并 managed；已有文件冲突须 `accept_conflicts`（Q19）；禁止用 import overwrite 当默认 |
+| **危险重建** | `template.import --overwrite`：整包覆盖，仅显式危险确认 |
 | **从 0 创建（空白）** | 人人可建；最小骨架 + `code_baseline`；无模板 lock |
 | **从 0 + GitHub** | 写 remote + 软探测/可选尝试部署；**失败不回滚建项**；后续 Agent 可续作 |
 
