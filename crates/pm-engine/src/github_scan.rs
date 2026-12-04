@@ -380,7 +380,7 @@ fn read_first_expose_port(dockerfile: &Path) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs_atomic::atomic_write_bytes;
+    use crate::atomic_write_bytes;
 
     struct Guard(PathBuf);
     impl Guard {
