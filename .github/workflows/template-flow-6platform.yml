@@ -11,18 +11,24 @@ on:
       - "crates/protocol/**"
       - "crates/app-cli/**"
       - "crates/core-bus/**"
+      - "crates/env-providers/**"
+      - "crates/recipe-parser/**"
       - "apps/cloud-api/src/template*.rs"
       - ".github/workflows/template-flow-6platform.yml"
       - "scripts/template-flow-validate.sh"
+      - "scripts/template-lc-fixture.sh"
   pull_request:
     paths:
       - "crates/pm-engine/**"
       - "crates/protocol/**"
       - "crates/app-cli/**"
       - "crates/core-bus/**"
+      - "crates/env-providers/**"
+      - "crates/recipe-parser/**"
       - "apps/cloud-api/src/template*.rs"
       - ".github/workflows/template-flow-6platform.yml"
       - "scripts/template-flow-validate.sh"
+      - "scripts/template-lc-fixture.sh"
 
 jobs:
   validate-lb:
@@ -56,6 +62,7 @@ jobs:
     env:
       PYTHONUTF8: "1"
       CARGO_TERM_COLOR: always
+      WPMMCC_VALIDATE_LC_SMOKE: "0"
     steps:
       - uses: actions/checkout@v4
 
@@ -88,11 +95,15 @@ jobs:
           if-no-files-found: error
 
   validate-lc-linux:
-    name: L-C smoke scaffold (linux-x64)
+    name: L-C compose smoke (linux-x64)
     needs: validate-lb
     runs-on: ubuntu-22.04
     permissions:
       contents: read
+    env:
+      PYTHONUTF8: "1"
+      CARGO_TERM_COLOR: always
+      WPMMCC_VALIDATE_LC_SMOKE: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -102,22 +113,31 @@ jobs:
       - name: Build CLI
         run: cargo build --release -p wpmmcc-app-cli
 
-      - name: Run env_live (expects Fail-Closed until full smoke wired)
+      - name: Run L-C env_live with pinned compose fixture
         shell: bash
         run: |
           set -euo pipefail
-          # Documented Fail-Closed: local/CI without archived smoke_results must not pass L-C.
-          # When W2.4 smoke is complete, this step will require passed=true + smoke_results.
-          if bash scripts/template-flow-validate.sh \
-              --bin target/release/wpmmcc-dev \
-              --level env_live \
-              --bundle-out validation-bundle-lc-linux-x64.json \
-              --allow-fail; then
-            echo "L-C harness invoked (allow-fail until full smoke lands)"
-          fi
-          test -f validation-bundle-lc-linux-x64.json
+          docker version
+          bash scripts/template-flow-validate.sh \
+            --bin target/release/wpmmcc-dev \
+            --level env_live \
+            --compose-fixture \
+            --bundle-out validation-bundle-lc-linux-x64.json
 
-      - name: Upload L-C bundle (may be passed=false)
+      - name: Assert Bundle smoke digests
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          b = json.load(open("validation-bundle-lc-linux-x64.json", encoding="utf-8"))
+          assert b.get("level") in ("env_live",), b
+          smoke = b.get("smoke_results") or []
+          assert smoke, "missing smoke_results"
+          assert any(s.get("passed") for s in smoke), smoke
+          print("L-C bundle OK:", json.dumps({"services": [s.get("service_id") for s in smoke], "digests": [s.get("image_digest") for s in smoke]}, ensure_ascii=False))
+          PY
+
+      - name: Upload L-C bundle
         uses: actions/upload-artifact@v4
         with:
           name: validation-bundle-lc-linux-x64
@@ -125,9 +145,9 @@ jobs:
           if-no-files-found: error
 
   gate-summary:
-    name: Require L-B on all 6 platforms
+    name: Require L-B ×6 + L-C linux smoke
     needs: [validate-lb, validate-lc-linux]
     runs-on: ubuntu-22.04
     steps:
       - name: Confirm matrix green
-        run: echo "All L-B platforms passed; L-C full smoke still tracked in W2.4 follow-up"
+        run: echo "All L-B platforms passed; L-C linux-x64 compose smoke passed (W2.4)"

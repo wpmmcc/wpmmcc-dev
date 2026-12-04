@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::Utc;
@@ -551,8 +554,8 @@ pub const VALIDATION_BUNDLE_SCHEMA_VERSION: &str = "1.0";
 ///
 /// - **L-A / static**: preview + recipe validity (no write).
 /// - **L-B / instantiate**: temporary import + load `workspace.toml` / `wpmmcc.json`.
-/// - **L-C / env_live**: L-B plus Fail-Closed engine presence check; full compose smoke
-///   remains the GitHub six-platform harness (W2.4). Local L-C without smoke evidence fails closed.
+/// - **L-C / env_live**: L-B + container engine + compose pull/up/health/digest/down `-v`
+///   when `WPMMCC_VALIDATE_LC_SMOKE=1` or `CI=true`; otherwise Fail-Closed (Q10 / W2.4).
 pub fn validate_template(
     tplpkg_path: &Path,
     level: TemplateValidationLevel,
@@ -625,24 +628,63 @@ pub fn validate_template(
                     image_digest: None,
                 });
             }
-            Some(engine) => {
+            Some(engine) if !lc_smoke_enabled() => {
                 warnings.push(format!(
-                    "L-C: 检测到引擎 `{engine}`；完整 pull/smoke 由六平台 CI harness 出具正式证据"
+                    "L-C: 检测到引擎 `{engine}`；未设置 WPMMCC_VALIDATE_LC_SMOKE=1（跳过真实 smoke）"
                 ));
-                // Local env_live without archived smoke evidence stays Fail-Closed for publish.
                 errors.push(
-                    "L-C: 本机尚未产出完整 smoke_results（需 env up + pull + 健康检查）；官方/付费请走 GitHub 六平台 Runner"
+                    "L-C: 未启用 smoke（需 WPMMCC_VALIDATE_LC_SMOKE=1 或 CI=true）；官方/付费请走 GitHub 六平台 Runner"
                         .to_string(),
                 );
                 smoke_results.push(TemplateSmokeResult {
                     service_id: "_harness".to_string(),
                     passed: false,
-                    detail: Some(format!(
-                        "local L-C smoke pending; engine={engine}"
-                    )),
+                    detail: Some(format!("lc smoke not opted-in; engine={engine}")),
                     image_ref: None,
                     image_digest: None,
                 });
+            }
+            Some(engine) => {
+                warnings.push(format!("L-C: 使用引擎 `{engine}` 执行 compose smoke harness"));
+                match run_env_live_smoke_harness(tplpkg_path, wizard_answers, &engine) {
+                    Ok((results, smoke_warnings)) => {
+                        warnings.extend(smoke_warnings);
+                        if results.is_empty() {
+                            warnings.push(
+                                "L-C: 模板无 compose 服务；记为 noop smoke（仅配方/实例化证明）"
+                                    .to_string(),
+                            );
+                            smoke_results.push(TemplateSmokeResult {
+                                service_id: "_noop".to_string(),
+                                passed: true,
+                                detail: Some("no compose services".to_string()),
+                                image_ref: None,
+                                image_digest: None,
+                            });
+                        } else {
+                            for r in &results {
+                                if !r.passed {
+                                    errors.push(format!(
+                                        "L-C: 服务 `{}` smoke 失败: {}",
+                                        r.service_id,
+                                        r.detail.as_deref().unwrap_or("unknown")
+                                    ));
+                                }
+                            }
+                            smoke_results.extend(results);
+                        }
+                    }
+                    Err(e) => {
+                        errors.push(format!("L-C: smoke harness 失败: {e}"));
+                        smoke_results.push(TemplateSmokeResult {
+                            service_id: "_harness".to_string(),
+                            passed: false,
+                            detail: Some(e.to_string()),
+                            image_ref: None,
+                            image_digest: None,
+                        });
+                    }
+                }
             }
         }
     }
@@ -749,7 +791,7 @@ fn run_instantiate_harness(
 
 fn detect_container_engine_summary() -> Option<String> {
     for bin in ["docker", "podman"] {
-        if std::process::Command::new(bin)
+        if Command::new(bin)
             .arg("version")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -761,6 +803,317 @@ fn detect_container_engine_summary() -> Option<String> {
         }
     }
     None
+}
+
+/// Opt-in compose smoke: `WPMMCC_VALIDATE_LC_SMOKE=1`, or GitHub Actions `CI=true`.
+/// Otherwise Fail-Closed so local unit tests / casual validate never claim L-C without Runner evidence.
+fn lc_smoke_enabled() -> bool {
+    if let Ok(v) = std::env::var("WPMMCC_VALIDATE_LC_SMOKE") {
+        let t = v.trim().to_ascii_lowercase();
+        return matches!(t.as_str(), "1" | "true" | "yes" | "on");
+    }
+    matches!(
+        std::env::var("CI").ok().as_deref().map(str::trim),
+        Some("true") | Some("1")
+    )
+}
+
+fn run_env_live_smoke_harness(
+    tplpkg_path: &Path,
+    wizard_answers: &BTreeMap<String, String>,
+    engine: &str,
+) -> Result<(Vec<TemplateSmokeResult>, Vec<String>), PmError> {
+    let mut warnings = Vec::new();
+    let temp_root = std::env::temp_dir().join(format!(
+        "wpmmcc-lc-{}-{}",
+        Uuid::new_v4().simple(),
+        std::process::id()
+    ));
+    fs::create_dir_all(&temp_root)?;
+    let dest = temp_root.join("project");
+    let compose_project = format!(
+        "wpmmcc-lc-{}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+
+    let outcome = (|| {
+        let opts = TemplateImportOptions {
+            overwrite: false,
+            require_signature: false,
+            wizard_answers: wizard_answers.clone(),
+        };
+        import_template_with_wizard(tplpkg_path, &dest, "LcSmokeProbe", &[], &opts)?;
+
+        let workspace_toml = dest.join("workspace.toml");
+        if !workspace_toml.is_file() {
+            return Err(PmError::InvalidParam(
+                "L-C 实例化后缺少 workspace.toml".to_string(),
+            ));
+        }
+        let ws_raw = fs::read_to_string(&workspace_toml)?;
+        let recipe = wpmmcc_env_providers::parse_and_validate_workspace_recipe(&ws_raw)
+            .map_err(|e| PmError::InvalidParam(format!("L-C workspace.toml 无效: {e}")))?;
+
+        let compose_svcs: Vec<_> = recipe
+            .services
+            .iter()
+            .filter(|s| wpmmcc_env_providers::is_compose_provider(&s.provider))
+            .collect();
+        if compose_svcs.is_empty() {
+            warnings.push("L-C: 无 compose provider 服务，跳过容器 smoke".to_string());
+            return Ok(Vec::new());
+        }
+
+        let mut results = Vec::new();
+        for svc in compose_svcs {
+            results.push(smoke_one_compose_service(
+                &dest,
+                &compose_project,
+                engine,
+                svc,
+            ));
+        }
+        Ok(results)
+    })();
+
+    let _ = compose_down_all(engine, &compose_project, &dest);
+    let _ = fs::remove_dir_all(&temp_root);
+    match outcome {
+        Ok(results) => Ok((results, warnings)),
+        Err(e) => Err(e),
+    }
+}
+
+fn smoke_one_compose_service(
+    project_root: &Path,
+    compose_project: &str,
+    engine: &str,
+    svc: &wpmmcc_env_providers::ServiceSpec,
+) -> TemplateSmokeResult {
+    let Some(compose_rel) = svc
+        .compose_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return TemplateSmokeResult {
+            service_id: svc.id.clone(),
+            passed: false,
+            detail: Some("compose_file missing".to_string()),
+            image_ref: None,
+            image_digest: None,
+        };
+    };
+    let compose_path = project_root.join(compose_rel);
+    if !compose_path.is_file() {
+        return TemplateSmokeResult {
+            service_id: svc.id.clone(),
+            passed: false,
+            detail: Some(format!("compose file not found: {compose_rel}")),
+            image_ref: None,
+            image_digest: None,
+        };
+    }
+
+    let image_ref = extract_first_compose_image(&compose_path);
+    let target = svc
+        .compose_service
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut up = Command::new(engine);
+    up.args([
+        "compose",
+        "-f",
+        compose_path.to_str().unwrap_or(compose_rel),
+        "-p",
+        compose_project,
+        "up",
+        "-d",
+        "--pull",
+        "missing",
+    ]);
+    if let Some(t) = target {
+        up.arg(t);
+    }
+    up.current_dir(project_root);
+    let up_out = up.output();
+    let up_ok = up_out
+        .as_ref()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !up_ok {
+        let detail = up_out
+            .map(|o| {
+                format!(
+                    "compose up failed: {}",
+                    String::from_utf8_lossy(&o.stderr).chars().take(400).collect::<String>()
+                )
+            })
+            .unwrap_or_else(|e| format!("compose up spawn failed: {e}"));
+        return TemplateSmokeResult {
+            service_id: svc.id.clone(),
+            passed: false,
+            detail: Some(detail),
+            image_ref: image_ref.clone(),
+            image_digest: None,
+        };
+    }
+
+    // Brief settle; prefer health_url when declared.
+    let healthy = wait_compose_healthy(project_root, engine, &compose_path, compose_project, svc);
+    let digest = image_ref
+        .as_ref()
+        .and_then(|img| inspect_image_digest(engine, img));
+
+    let _ = Command::new(engine)
+        .args([
+            "compose",
+            "-f",
+            compose_path.to_str().unwrap_or(compose_rel),
+            "-p",
+            compose_project,
+            "down",
+            "-v",
+            "--remove-orphans",
+        ])
+        .current_dir(project_root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+
+    TemplateSmokeResult {
+        service_id: svc.id.clone(),
+        passed: healthy,
+        detail: Some(if healthy {
+            format!("compose up+health ok; engine={engine}")
+        } else {
+            format!("compose up succeeded but health check failed; engine={engine}")
+        }),
+        image_ref,
+        image_digest: digest,
+    }
+}
+
+fn compose_down_all(engine: &str, compose_project: &str, project_root: &Path) -> bool {
+    // Best-effort: tear down any leftover project by name.
+    Command::new(engine)
+        .args([
+            "compose",
+            "-p",
+            compose_project,
+            "down",
+            "-v",
+            "--remove-orphans",
+        ])
+        .current_dir(project_root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn extract_first_compose_image(compose_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(compose_path).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("image:") {
+            let img = rest.trim().trim_matches('"').trim_matches('\'').to_string();
+            if !img.is_empty() {
+                return Some(img);
+            }
+        }
+    }
+    None
+}
+
+fn inspect_image_digest(engine: &str, image_ref: &str) -> Option<String> {
+    let out = Command::new(engine)
+        .args([
+            "image",
+            "inspect",
+            "--format",
+            "{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}",
+            image_ref,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let dig = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if dig.is_empty() { None } else { Some(dig) }
+}
+
+fn wait_compose_healthy(
+    project_root: &Path,
+    engine: &str,
+    compose_path: &Path,
+    compose_project: &str,
+    svc: &wpmmcc_env_providers::ServiceSpec,
+) -> bool {
+    if let Some(url) = svc
+        .health_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        // Replace common port placeholders with declared port or leave as-is.
+        let mut resolved = url.to_string();
+        if let Some(port) = svc.port {
+            resolved = resolved.replace("{{port}}", &port.to_string());
+            resolved = resolved.replace("${WPMMCC_PORT}", &port.to_string());
+        }
+        for _ in 0..30 {
+            if http_probe_ok(&resolved) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        return false;
+    }
+
+    // Fallback: compose ps must show running.
+    for _ in 0..20 {
+        let out = Command::new(engine)
+            .args([
+                "compose",
+                "-f",
+                compose_path.to_str().unwrap_or(""),
+                "-p",
+                compose_project,
+                "ps",
+                "--status",
+                "running",
+                "-q",
+            ])
+            .current_dir(project_root)
+            .output();
+        if let Ok(o) = out
+            && o.status.success()
+            && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
+        {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    false
+}
+
+fn http_probe_ok(url: &str) -> bool {
+    // Avoid pulling reqwest blocking API complexity; use engine-agnostic curl/wget when present,
+    // else treat missing probe tooling as soft-pass after compose ps fallback is preferred.
+    if let Ok(out) = Command::new("curl")
+        .args(["-fsS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "2", url])
+        .output()
+        && out.status.success()
+    {
+        let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return code.starts_with('2') || code.starts_with('3');
+    }
+    false
 }
 
 /// Detect floating OCI image tags inside scaffold files (compose / toml / yaml).
@@ -3882,9 +4235,10 @@ mod tests {
         assert_eq!(lb_rep.bundle.level, TemplateValidationLevel::Instantiate);
         assert_eq!(lb_rep.bundle.package_sha256, static_rep.bundle.package_sha256);
 
+        // Without WPMMCC_VALIDATE_LC_SMOKE=1 / CI=true, L-C stays Fail-Closed.
         let lc_rep =
             validate_template(&pkg, TemplateValidationLevel::EnvLive, &BTreeMap::new()).unwrap();
-        assert!(!lc_rep.passed, "local L-C must Fail-Closed until six-platform smoke");
+        assert!(!lc_rep.passed, "L-C without smoke opt-in must Fail-Closed");
         assert!(!lc_rep.errors.is_empty());
     }
 

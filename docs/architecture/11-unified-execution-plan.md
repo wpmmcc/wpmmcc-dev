@@ -40,9 +40,9 @@
 | # | 任务 | 状态 | 验收 |
 |---|---|---|---|
 | W2.1 | Validation Bundle schema（S1-1） | ✅ | protocol + `template.validate` + CLI `--bundle-out` |
-| W2.2 | L-B / L-C harness（S1-2/3） | 🟡 | L-A/L-B 本地 harness 可用；L-C 本机 Fail-Closed，正式证据待 W2.4 |
+| W2.2 | L-B / L-C harness（S1-2/3） | ✅ | L-A/L-B；L-C compose pull/up/health/digest/down `-v`（需 `WPMMCC_VALIDATE_LC_SMOKE=1` 或 `CI=true`） |
 | W2.3 | 云端 publish 验 Bundle（S1-4/5/11/12） | ✅ | 无 Bundle / 级别不够 / sha 不一致 → 4xx |
-| W2.4 | `template-flow-6platform` workflow（S2-1/2/4） | 🟡 | workflow + L-B 六平台已加；完整 L-C smoke 仍 Follow-up |
+| W2.4 | `template-flow-6platform` workflow（S2-1/2/4） | ✅ | 六平台 L-B + linux-x64 L-C（pinned nginx fixture + digest） |
 | W2.5 | 浮动 tag 警告/禁止（S1-12） | ✅ | L-A 警告；付费/官方 Fail-Closed；官方 bookstack/umami 已钉版本 |
 
 ### W3 — GitHub 公开仓探测（行业对标）
@@ -76,8 +76,8 @@
 
 ## 3. 当前执行指针
 
-- **已完成**：W1–W5.3 + W3.5（`crates/recipe-parser`）  
-- **下一件**：W2.4 完整 L-C smoke 证据归 GitHub Runner；可选加深 recipe-parser（compose 片段）  
+- **已完成**：W1–W5.3 + W3.5 + W2.4（L-C smoke harness + 六平台 workflow）  
+- **下一件**：可选 — 官方大模板矩阵 smoke 证据进 release 门禁；recipe-parser 加深 compose 片段  
 - **本机**：只写代码与单测；矩阵验收留给 GitHub Runner
 
 ---

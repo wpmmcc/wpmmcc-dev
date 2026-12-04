@@ -191,8 +191,8 @@ S4 requirements
 | 阶段 | 状态 | 备注 |
 |---|---|---|
 | **S0** | ✅ 完成 | 文档 10 + Q15–Q19；01/02/04/05 验收勾选；DOC-04 v1.1（W5.2/W5.3） |
-| **S1** | 进行中 | S1-1/2(L-B)/4/6–10/12–13 已落地；S1-3 L-C 本机 Fail-Closed，正式证据待 S2 |
-| **S2** | 进行中 | `template-flow-6platform` 已挂；完整 L-C smoke 证据待 Runner |
+| **S1** | ✅ 基本完成 | S1-1～13 已落地（L-C smoke 经 `WPMMCC_VALIDATE_LC_SMOKE` / CI 启用） |
+| **S2** | 进行中 | 六平台 L-B + linux-x64 L-C fixture smoke 已挂；官方大模板全量证据可继续扩 |
 | **S3** | 进行中 | Soft Scan / governance / git remote / 孤儿卷 / **recipe-parser（W3.5）** 已落地 |
 | **S4** | 部分 | S4-2/4 已做；S4-1/3 可选 |
 
