@@ -325,7 +325,7 @@ pub fn is_agent_project_config_path(rel_posix: &str) -> bool {
         ".gemini/settings.json",
         ".codeium/windsurf/mcp_config.json",
     ];
-    EXACT.iter().any(|p| norm == *p)
+    EXACT.contains(&norm)
 }
 
 /// Paths that indicate container image / OCI dumps (must not ship inside `.tplpkg`).

@@ -1179,13 +1179,12 @@ async fn main() {
         && let Some(out_path) = validate_bundle_out.as_deref()
         && let Some(data) = envelope.data.as_ref()
         && let Some(bundle) = data.get("bundle")
-    {
-        if let Err(e) = std::fs::write(
+        && let Err(e) = std::fs::write(
             out_path,
             serde_json::to_vec_pretty(bundle).unwrap_or_default(),
-        ) {
-            eprintln!("写入 Validation Bundle 失败 ({out_path}): {e}");
-        }
+        )
+    {
+        eprintln!("写入 Validation Bundle 失败 ({out_path}): {e}");
     }
 
     let exit_code = i32::from(!envelope.ok);

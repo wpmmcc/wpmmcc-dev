@@ -508,7 +508,6 @@ fn collect_floating_image_refs(text: &str, location: &str, out: &mut Vec<String>
         } else if lower.starts_with("from ") {
             Some(
                 trimmed["from ".len()..]
-                    .trim()
                     .split_whitespace()
                     .next()
                     .unwrap_or(""),
@@ -634,7 +633,7 @@ fn is_agent_project_config_path(rel_posix: &str) -> bool {
         ".gemini/settings.json",
         ".codeium/windsurf/mcp_config.json",
     ];
-    EXACT.iter().any(|p| norm == *p)
+    EXACT.contains(&norm)
 }
 
 fn is_forbidden_container_blob_path(rel_posix: &str) -> bool {

@@ -1751,8 +1751,7 @@ impl CommandBus {
                 level,
                 wizard_answers,
             } => {
-                let Some(parsed_level) =
-                    wpmmcc_protocol::TemplateValidationLevel::parse(&level)
+                let Some(parsed_level) = wpmmcc_protocol::TemplateValidationLevel::parse(level)
                 else {
                     return CommandEnvelope::failure(
                         command_id,
@@ -1771,13 +1770,13 @@ impl CommandBus {
                 return match validate_template(
                     Path::new(template_path),
                     parsed_level,
-                    &wizard_answers,
+                    wizard_answers,
                 ) {
                     Ok(rep) => {
                         self.emit(
                             "template.validated",
                             None,
-                            &format!(
+                            format!(
                                 "{}@{};level={};passed={}",
                                 rep.bundle.template_id,
                                 rep.bundle.version,
@@ -1807,7 +1806,7 @@ impl CommandBus {
                 return match handle_github_soft_scan(
                     repo_url.as_deref(),
                     branch.as_deref(),
-                    &base_dir,
+                    base_dir,
                     local_path.as_deref(),
                     dest_dir.as_deref(),
                     *ensure_governance,

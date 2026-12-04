@@ -1154,11 +1154,7 @@ fn extract_image_ref_from_line(line: &str) -> Option<String> {
     } else if lower.starts_with("image =") {
         trimmed.get("image =".len()..)?.trim()
     } else if lower.starts_with("from ") {
-        trimmed
-            .get("from ".len()..)?
-            .trim()
-            .split_whitespace()
-            .next()?
+        trimmed.get("from ".len()..)?.split_whitespace().next()?
     } else {
         return None;
     };

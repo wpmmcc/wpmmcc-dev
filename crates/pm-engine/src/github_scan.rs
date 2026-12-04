@@ -140,7 +140,7 @@ pub fn detect_workspace_layout(
         .as_ref()
         .and_then(|rel| read_first_expose_port(&root_join(root, rel)));
 
-    if suggested_pack == DetectionPack::Compose && dockerfile_base.first().is_some() {
+    if suggested_pack == DetectionPack::Compose && !dockerfile_base.is_empty() {
         warnings.push(
             "基目录同时存在 Compose 与 Dockerfile：按 Coolify 规则优先建议 Compose".to_string(),
         );
@@ -269,7 +269,7 @@ fn root_join(root: &Path, rel: &str) -> PathBuf {
 
 fn is_compose_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    COMPOSE_BASE_NAMES.iter().any(|n| *n == lower.as_str())
+    COMPOSE_BASE_NAMES.contains(&lower.as_str())
 }
 
 fn is_dockerfile_filename(name: &str) -> bool {
@@ -278,31 +278,10 @@ fn is_dockerfile_filename(name: &str) -> bool {
 }
 
 fn is_env_template_filename(name: &str) -> bool {
-    ENV_TEMPLATE_NAMES.iter().any(|n| *n == name)
+    ENV_TEMPLATE_NAMES.contains(&name)
 }
 
 fn walk_nested(
-    dir: &Path,
-    base: &str,
-    depth: usize,
-    max_depth: usize,
-    compose_nested: &mut Vec<String>,
-    dockerfile_nested: &mut Vec<String>,
-    env_templates: &mut Vec<String>,
-) {
-    walk_nested_with_prefix(
-        dir,
-        "",
-        depth,
-        max_depth,
-        compose_nested,
-        dockerfile_nested,
-        env_templates,
-        base,
-    );
-}
-
-fn walk_nested_with_prefix(
     dir: &Path,
     prefix: &str,
     depth: usize,
@@ -310,7 +289,6 @@ fn walk_nested_with_prefix(
     compose_nested: &mut Vec<String>,
     dockerfile_nested: &mut Vec<String>,
     env_templates: &mut Vec<String>,
-    base: &str,
 ) {
     if depth >= max_depth {
         return;
@@ -324,26 +302,20 @@ fn walk_nested_with_prefix(
             continue;
         }
         let path = entry.path();
-        let child_prefix = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let rel = join_rel(base, &child_prefix);
+        let rel = join_rel(prefix, &name);
         if path.is_dir() {
-            walk_nested_with_prefix(
+            walk_nested(
                 &path,
-                &child_prefix,
+                &rel,
                 depth + 1,
                 max_depth,
                 compose_nested,
                 dockerfile_nested,
                 env_templates,
-                base,
             );
         } else if path.is_file() {
-            // Skip files already counted as base-dir direct children (prefix has no slash)
-            let is_base_file = !child_prefix.contains('/');
+            // Skip direct children already counted by the base scan.
+            let is_base_file = depth == 0;
             if is_compose_filename(&name) {
                 if !is_base_file {
                     compose_nested.push(rel);
@@ -540,10 +512,10 @@ fn read_first_expose_port(dockerfile: &Path) -> Option<u32> {
         let rest = trimmed.get(6..)?.trim();
         for token in rest.split_whitespace() {
             let port_part = token.split('/').next().unwrap_or(token);
-            if let Ok(port) = port_part.parse::<u32>() {
-                if (1..=65535).contains(&port) {
-                    return Some(port);
-                }
+            if let Ok(port) = port_part.parse::<u32>()
+                && (1..=65535).contains(&port)
+            {
+                return Some(port);
             }
         }
     }
@@ -586,20 +558,25 @@ mod tests {
     #[test]
     fn nested_compose_is_candidate_only() {
         let g = Guard::new("nested");
-        fs::create_dir_all(g.0.join("apps/api")).unwrap();
+        fs::create_dir_all(g.0.join("apps/backend/api")).unwrap();
         atomic_write_bytes(
-            g.0.join("apps/api/compose.yaml").as_path(),
+            g.0.join("apps/backend/api/compose.yaml").as_path(),
             b"services: {}\n",
         )
         .unwrap();
-        atomic_write_bytes(g.0.join("Dockerfile").as_path(), b"FROM alpine\nEXPOSE 3000\n").unwrap();
-        let rep = detect_workspace_layout(&g.0, "", None, None);
+        atomic_write_bytes(
+            g.0.join("apps/backend/Dockerfile").as_path(),
+            b"FROM alpine\nEXPOSE 3000\n",
+        )
+        .unwrap();
+        let rep = detect_workspace_layout(&g.0, "apps/backend", None, None);
         assert_eq!(rep.suggested_pack, DetectionPack::Dockerfile);
+        assert_eq!(rep.dockerfile.as_deref(), Some("apps/backend/Dockerfile"));
         assert_eq!(rep.suggested_port, Some(3000));
         assert!(
             rep.candidates
                 .iter()
-                .any(|c| c.kind == "compose" && c.path == "apps/api/compose.yaml")
+                .any(|c| c.kind == "compose" && c.path == "apps/backend/api/compose.yaml")
         );
     }
 

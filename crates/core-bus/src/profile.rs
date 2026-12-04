@@ -543,12 +543,8 @@ impl ProfileConfig {
             symlink_policy: SymlinkPolicy::RejectSymlink,
             sync_all: true,
         };
-        atomic_write_json_with_options(&path, &payload, &atomic_opts).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("写入 active-membership.json 失败: {e}"),
-            )
-        })?;
+        atomic_write_json_with_options(&path, &payload, &atomic_opts)
+            .map_err(|e| std::io::Error::other(format!("写入 active-membership.json 失败: {e}")))?;
         Ok(key)
     }
 
