@@ -131,7 +131,7 @@ enum Commands {
         #[command(subcommand)]
         action: TemplateSub,
     },
-    /// Public Git Soft Scan (Coolify Smart Scan–aligned; clone failure does not block create).
+    /// Detect Compose files and Dockerfiles in a public Git repository or local checkout.
     Github {
         #[command(subcommand)]
         action: GithubSub,
