@@ -67,8 +67,8 @@ use wpmmcc_pm_engine::{
     secrets::{SecretBackend, list_secret_keys, resolve_runtime_secrets, set_secret},
     template::{
         TemplateImportOptions, TemplatePackOptions, TemplateUpgradeOptions,
-        import_template_with_options, import_template_with_wizard, pack_template_with_options,
-        preview_template, upgrade_template_with_options,
+        adopt_template_with_options, import_template_with_options, import_template_with_wizard,
+        pack_template_with_options, preview_template, upgrade_template_with_options,
     },
     watcher::EchoSuppressor,
 };
@@ -1638,9 +1638,16 @@ impl CommandBus {
             CommandRequest::ProjectDelete {
                 project_id,
                 purge_files,
+                delete_volumes,
             } => {
                 return self
-                    .handle_project_delete(project_dir, project_id, *purge_files, started)
+                    .handle_project_delete(
+                        project_dir,
+                        project_id,
+                        *purge_files,
+                        *delete_volumes,
+                        started,
+                    )
                     .await;
             }
             CommandRequest::ProjectSearch { query } => {
@@ -3034,6 +3041,23 @@ impl CommandBus {
                     &upg_opts,
                 )
             }
+            CommandRequest::TemplateAdopt {
+                template_path,
+                accept_conflicts,
+                wizard_answers,
+            } => {
+                let adopt_opts = TemplateUpgradeOptions {
+                    accept_conflicts,
+                    wizard_answers,
+                    ..Default::default()
+                };
+                self.handle_template_adopt_inner(
+                    &project_root,
+                    &project,
+                    &template_path,
+                    &adopt_opts,
+                )
+            }
             CommandRequest::ReleasePreflight => {
                 let report = wpmmcc_delivery::run_release_preflight(&project_root);
                 let warnings = preflight_advisory_warnings(&report);
@@ -3533,6 +3557,7 @@ impl CommandBus {
         project_dir: Option<&Path>,
         project_id: &str,
         purge_files: bool,
+        delete_volumes: bool,
         started: Instant,
     ) -> CommandEnvelope<serde_json::Value> {
         let clean_id = project_id.trim();
@@ -3621,7 +3646,8 @@ impl CommandBus {
 
         // Step 2: Stop managed services & preview proxies before removing disk files.
         if let Some(ref root) = target_root {
-            self.stop_project_managed_services(root, clean_id).await;
+            self.stop_project_managed_services(root, clean_id, delete_volumes)
+                .await;
             self.stop_project_preview_proxies(root).await;
         }
 
@@ -5937,14 +5963,26 @@ impl CommandBus {
         Ok(())
     }
 
-    async fn stop_project_managed_services(&self, root: &Path, project_id: &str) {
+    async fn stop_project_managed_services(
+        &self,
+        root: &Path,
+        project_id: &str,
+        delete_volumes: bool,
+    ) {
         if root.join(".wpmmcc-dev/pids").is_dir()
             && let Ok(recipe) = load_workspace_recipe(root)
         {
+            let mut scoped_env = BTreeMap::new();
+            if delete_volumes {
+                scoped_env.insert(
+                    "WPMMCC_COMPOSE_REMOVE_VOLUMES".to_string(),
+                    "1".to_string(),
+                );
+            }
             let ctx = EnvContext {
                 project_id: project_id.to_string(),
                 project_root: root.to_path_buf(),
-                scoped_env: BTreeMap::new(),
+                scoped_env,
                 allocated_ports: BTreeMap::new(),
                 explicit_env_keys: BTreeSet::new(),
             };
@@ -6046,7 +6084,8 @@ impl CommandBus {
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         // A7: Stop running managed services & preview proxies before overwriting project files.
         let pid_label = project_id.unwrap_or("damaged");
-        self.stop_project_managed_services(root, pid_label).await;
+        self.stop_project_managed_services(root, pid_label, false)
+            .await;
         self.stop_project_preview_proxies(root).await;
 
         let _echo_guard = self.echo_suppressor.begin_self_write(root);
@@ -6194,7 +6233,7 @@ impl CommandBus {
         for proj in &projects {
             let root = Path::new(&proj.root_path);
             if root.is_dir() {
-                self.stop_project_managed_services(root, &proj.project_id)
+                self.stop_project_managed_services(root, &proj.project_id, false)
                     .await;
             }
         }
@@ -9292,6 +9331,35 @@ impl CommandBus {
         }
     }
 
+    fn handle_template_adopt_inner(
+        &self,
+        project_root: &Path,
+        project: &WpmmccProject,
+        template_path: &str,
+        adopt_opts: &TemplateUpgradeOptions,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        match ProjectWriteLock::acquire(project_root) {
+            Err(e) => Err(pm_err_to_cmd_err(e)),
+            Ok(_lock) => match adopt_template_with_options(
+                project_root,
+                Path::new(template_path),
+                adopt_opts,
+            ) {
+                Ok(rep) => {
+                    self.echo_suppressor.mark_self_write(project_root);
+                    let _ = self.index.reindex_project_from_fs(project_root);
+                    self.emit(
+                        "template.adopted",
+                        Some(&project.project_id),
+                        &rep.to_version,
+                    );
+                    Ok((serde_json::to_value(rep).unwrap(), vec![]))
+                }
+                Err(e) => Err(pm_err_to_cmd_err(e)),
+            },
+        }
+    }
+
     fn handle_agent_run_list(
         &self,
         project_id: Option<&str>,
@@ -11665,6 +11733,8 @@ fn is_mutating_command_id(command_id: &str) -> bool {
             | "release.export"
             | "template.import"
             | "template.upgrade"
+            | "template.upgrade_with_migrations"
+            | "template.adopt"
             | "template.instantiate.official"
             | "hw.storage.migrate"
             | "runtime.install"
@@ -13228,6 +13298,7 @@ mod tests {
             CommandRequest::ProjectDelete {
                 project_id: "proj_1".into(),
                 purge_files: false,
+                delete_volumes: false,
             },
             CommandRequest::TemplateImport {
                 template_path: "/tmp/nonexistent.tplpkg".into(),
@@ -15482,6 +15553,7 @@ mod tests {
                 CommandRequest::ProjectDelete {
                     project_id: pid.clone(),
                     purge_files: false,
+                    delete_volumes: false,
                 },
             )
             .await;
@@ -15513,6 +15585,7 @@ mod tests {
                 CommandRequest::ProjectDelete {
                     project_id: pid.clone(),
                     purge_files: true,
+                    delete_volumes: false,
                 },
             )
             .await;
@@ -22520,6 +22593,7 @@ prepare_cmd = "echo \"web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                 CommandRequest::ProjectDelete {
                     project_id: pid.clone(),
                     purge_files: false,
+                    delete_volumes: false,
                 },
             )
             .await;
@@ -24401,6 +24475,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                 CommandRequest::ProjectDelete {
                     project_id: pid.clone(),
                     purge_files: true,
+                    delete_volumes: false,
                 },
             )
             .await;

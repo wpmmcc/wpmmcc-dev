@@ -1229,6 +1229,7 @@ async fn handle_dispatch(
     if let CommandRequest::ProjectDelete {
         project_id: ref del_pid,
         purge_files: true,
+        delete_volumes: false,
     } = payload.request
         && let Ok(Some(proj)) = state.bus.index().get_project(del_pid)
     {

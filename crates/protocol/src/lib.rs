@@ -1829,6 +1829,10 @@ pub enum CommandRequest {
         project_id: String,
         #[serde(default)]
         purge_files: bool,
+        /// When true, compose teardown also removes named volumes (`docker compose down -v`).
+        /// Default false (Q6/Q9). Requires L3 human confirmation in UI/CLI.
+        #[serde(default)]
+        delete_volumes: bool,
     },
     ProjectList,
     ProjectReindex,
@@ -1890,6 +1894,14 @@ pub enum CommandRequest {
         accept_delete_paths: Vec<String>,
         #[serde(default)]
         accept_renames: Vec<String>,
+        #[serde(default)]
+        wizard_answers: BTreeMap<String, String>,
+    },
+    /// Adopt a template into a lockless existing project (managed paths only; Q19).
+    TemplateAdopt {
+        template_path: String,
+        #[serde(default)]
+        accept_conflicts: Vec<String>,
         #[serde(default)]
         wizard_answers: BTreeMap<String, String>,
     },
@@ -2229,6 +2241,7 @@ const DESC_TEMPLATE_PREVIEW: CommandDescriptor = desc("template.preview", Permis
 const DESC_TEMPLATE_IMPORT: CommandDescriptor = desc("template.import", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_import.v2", "wpmmcc.res.template_import.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_TEMPLATE_UPGRADE: CommandDescriptor = desc("template.upgrade", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_upgrade.v2", "wpmmcc.res.template_upgrade.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_TEMPLATE_UPGRADE_WITH_MIGRATIONS: CommandDescriptor = desc("template.upgrade_with_migrations", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_upgrade_with_migrations.v2", "wpmmcc.res.template_upgrade.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_TEMPLATE_ADOPT: CommandDescriptor = desc("template.adopt", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_adopt.v2", "wpmmcc.res.template_upgrade.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_CLOUD_SESSION_STATUS: CommandDescriptor = desc("cloud.session.status", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_session_status.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_CLOUD_LOGIN: CommandDescriptor = desc("cloud.login", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_login.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_CLOUD_LOGOUT: CommandDescriptor = desc("cloud.logout", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_logout.v2", "wpmmcc.res.cloud_session.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
@@ -2420,6 +2433,7 @@ impl CommandRequest {
             Self::TemplateImport { .. } => &DESC_TEMPLATE_IMPORT,
             Self::TemplateUpgrade { .. } => &DESC_TEMPLATE_UPGRADE,
             Self::TemplateUpgradeWithMigrations { .. } => &DESC_TEMPLATE_UPGRADE_WITH_MIGRATIONS,
+            Self::TemplateAdopt { .. } => &DESC_TEMPLATE_ADOPT,
             Self::TemplateTrustReset { .. } => &DESC_TEMPLATE_TRUST_RESET,
             Self::CloudSessionStatus => &DESC_CLOUD_SESSION_STATUS,
             Self::CloudLogin { .. } => &DESC_CLOUD_LOGIN,
@@ -2554,6 +2568,7 @@ impl CommandRequest {
             | Self::TemplateImport { .. }
             | Self::TemplateUpgrade { .. }
             | Self::TemplateUpgradeWithMigrations { .. }
+            | Self::TemplateAdopt { .. }
             | Self::TemplateTrustReset { .. }
             | Self::CloudLogin { .. }
             | Self::CloudLogout
@@ -2951,7 +2966,11 @@ mod tests {
             CommandRequest::ReleasePrepare { version: "1.0.0".into(), strict: false },
             CommandRequest::ReleaseExport { version: "1.0.0".into(), strict: false },
             CommandRequest::DeployHistoryList,
-            CommandRequest::ProjectDelete { project_id: "p".into(), purge_files: false },
+            CommandRequest::ProjectDelete {
+                project_id: "p".into(),
+                purge_files: false,
+                delete_volumes: false,
+            },
             CommandRequest::ProjectList,
             CommandRequest::ProjectReindex,
             CommandRequest::ProjectSearch { query: "q".into() },
@@ -2993,6 +3012,11 @@ mod tests {
                 accept_new_managed_paths: vec![],
                 accept_delete_paths: vec![],
                 accept_renames: vec![],
+                wizard_answers: BTreeMap::new(),
+            },
+            CommandRequest::TemplateAdopt {
+                template_path: "p".into(),
+                accept_conflicts: vec![],
                 wizard_answers: BTreeMap::new(),
             },
             CommandRequest::TemplateTrustReset { registry_url: None },

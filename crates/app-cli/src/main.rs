@@ -571,6 +571,9 @@ enum ProjectsSub {
         project_id: String,
         #[arg(long, default_value_t = false)]
         purge_files: bool,
+        /// Also remove compose named volumes (`down -v`). Default false; destructive (Q6/Q9).
+        #[arg(long = "delete-volumes", default_value_t = false)]
+        delete_volumes: bool,
     },
     /// Explicitly trust or untrust project execution for external/imported projects (L3) (`B3`).
     Trust {
@@ -672,6 +675,15 @@ enum TemplateSub {
         accept_delete_paths: Vec<String>,
         #[arg(long = "accept-rename")]
         accept_renames: Vec<String>,
+        #[arg(long = "answer")]
+        answers: Vec<String>,
+    },
+    /// Adopt a template into a lockless existing project (managed paths only; L3).
+    Adopt {
+        #[arg(long)]
+        file: String,
+        #[arg(long = "accept-conflict")]
+        accept_conflicts: Vec<String>,
         #[arg(long = "answer")]
         answers: Vec<String>,
     },
@@ -1395,9 +1407,11 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             ProjectsSub::Delete {
                 project_id,
                 purge_files,
+                delete_volumes,
             } => CommandRequest::ProjectDelete {
                 project_id,
                 purge_files,
+                delete_volumes,
             },
             ProjectsSub::Trust {
                 project_id,
@@ -1499,6 +1513,15 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                     }
                 }
             }
+            TemplateSub::Adopt {
+                file,
+                accept_conflicts,
+                answers,
+            } => CommandRequest::TemplateAdopt {
+                template_path: file,
+                accept_conflicts,
+                wizard_answers: parse_kv_params(&answers),
+            },
             TemplateSub::TrustReset { registry_url } => {
                 CommandRequest::TemplateTrustReset { registry_url }
             }

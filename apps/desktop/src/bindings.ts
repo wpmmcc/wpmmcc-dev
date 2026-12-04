@@ -271,6 +271,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "deploy_history_list" } | { command: "project_delete"; params: {
 	project_id: string,
 	purge_files?: boolean,
+	delete_volumes?: boolean,
 } } | { command: "project_list" } | { command: "project_reindex" } | { command: "project_search"; params: {
 	query: string,
 } } | { command: "change_delta_list" } | { command: "change_delta_create"; params: {
@@ -529,6 +530,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "deploy_history_list" } | { command: "project_delete"; params: {
 	project_id: string,
 	purge_files: boolean,
+	delete_volumes?: boolean,
 } } | { command: "project_list" } | { command: "project_reindex" } | { command: "project_search"; params: {
 	query: string,
 } } | { command: "change_delta_list" } | { command: "change_delta_create"; params: {

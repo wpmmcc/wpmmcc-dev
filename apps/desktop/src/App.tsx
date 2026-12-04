@@ -239,6 +239,7 @@ export default function App() {
   const [deleteTarget, setDeleteTarget] = useState<IndexedProjectDto | null>(null);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [purgeFiles, setPurgeFiles] = useState(false);
+  const [deleteVolumes, setDeleteVolumes] = useState(false);
   const [deletingProject, setDeletingProject] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -665,6 +666,7 @@ export default function App() {
     if (!target) return;
     setDeleteTarget(target);
     setPurgeFiles(false);
+    setDeleteVolumes(false);
     setDeleteError(null);
     setDeleteModalOpen(true);
   };
@@ -677,11 +679,13 @@ export default function App() {
       const targetName = projectToDelete.name;
       const targetPath = projectToDelete.root_path;
       const shouldPurge = purgeFiles;
+      const shouldDeleteVolumes = deleteVolumes;
       const res = await dispatch(targetPath, {
         command: "project_delete",
         params: {
           project_id: projectToDelete.project_id,
           purge_files: shouldPurge,
+          delete_volumes: shouldDeleteVolumes,
         },
       });
       if (res.ok) {
@@ -694,6 +698,7 @@ export default function App() {
         setDeleteTarget(null);
         setDeleteModalOpen(false);
         setPurgeFiles(false);
+        setDeleteVolumes(false);
         await loadProjects();
         setDiagReport(null);
         setDiagMessage(`${t("deleteProjectDone")}: ${targetName}`);
@@ -1185,6 +1190,18 @@ export default function App() {
                 className="mt-0.5 rounded border-rose-300 text-rose-600 focus:ring-rose-500"
               />
               <span className="font-medium">{t("deleteProjectPurgeLabel")}</span>
+            </label>
+
+            <label className="mt-2 flex cursor-pointer items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2.5 text-xs text-amber-950">
+              <input
+                type="checkbox"
+                data-testid="project-delete-volumes-checkbox"
+                checked={deleteVolumes}
+                onChange={(e) => setDeleteVolumes(e.target.checked)}
+                disabled={deletingProject}
+                className="mt-0.5 rounded border-amber-300 text-amber-700 focus:ring-amber-500"
+              />
+              <span className="font-medium">{t("deleteProjectVolumesLabel")}</span>
             </label>
 
             {deleteError && (

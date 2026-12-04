@@ -2779,6 +2779,14 @@ async fn run_compose_subcommand(
         }
     } else {
         cmd.arg("down");
+        if ctx
+            .scoped_env
+            .get("WPMMCC_COMPOSE_REMOVE_VOLUMES")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            cmd.arg("-v");
+        }
     }
     cmd.current_dir(&workdir);
     apply_compose_env(
