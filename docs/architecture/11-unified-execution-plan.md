@@ -51,8 +51,8 @@
 |---|---|---|---|
 | W3.1 | 对标矩阵（Coolify Smart Scan 能力表） | ✅ | [13-github-smart-scan-matrix.md](./13-github-smart-scan-matrix.md) |
 | W3.2 | 公开仓 clone + DetectionReport（S3-3） | ✅ | `github.soft_scan`；Compose>Dockerfile；clone 失败软返回 |
-| W3.3 | 缺失才写治理文件 / gitignore（C-13） | ⬜ | 不脏已有 AGENTS.md |
-| W3.4 | 「尝试启动」手动（S3-4，Q13） | ⬜ | 默认不 up |
+| W3.3 | 缺失才写治理文件 / gitignore（C-13） | ✅ | `ensure_missing_governance_files` + `--ensure-governance` |
+| W3.4 | 「尝试启动」手动（S3-4，Q13） | ✅ | Soft Scan / 建项默认不 up；启动仍走既有 `env up`（L3） |
 | W3.5 | `recipe-parser` 抽出（S3-1，可与 W3 前期并行设计） | ⬜ | cloud 去重 |
 
 ### W4 — 项目管理 ↔ Agent
@@ -76,8 +76,8 @@
 
 ## 3. 当前执行指针
 
-- **已完成**：W1–W2（L-C 完整 smoke 仍 Follow-up）；W3.1–W3.2  
-- **下一件**：W3.3 缺失才写治理文件；W3.4 手动尝试启动；随后 W4  
+- **已完成**：W1–W2（L-C 完整 smoke Follow-up）；W3.1–W3.4  
+- **下一件**：W3.5 recipe-parser 抽出（可并行）；**W4** Agent 对接  
 - **本机**：只写代码与单测；矩阵验收留给 GitHub Runner
 
 ---

@@ -71,7 +71,9 @@ use wpmmcc_pm_engine::{
         pack_template_with_options, preview_template, upgrade_template_with_options,
         validate_template,
     },
-    github_scan::{detect_workspace_layout, soft_scan_public_git},
+    github_scan::{
+        detect_workspace_layout, ensure_missing_governance_files, soft_scan_public_git,
+    },
     watcher::EchoSuppressor,
 };
 use wpmmcc_preview_proxy::PreviewProxyServer;
@@ -1741,6 +1743,8 @@ impl CommandBus {
                 base_dir,
                 local_path,
                 dest_dir,
+                ensure_governance,
+                project_name,
             } => {
                 return match handle_github_soft_scan(
                     repo_url.as_deref(),
@@ -1748,16 +1752,15 @@ impl CommandBus {
                     &base_dir,
                     local_path.as_deref(),
                     dest_dir.as_deref(),
+                    *ensure_governance,
+                    project_name.as_deref(),
                 ) {
                     Ok(rep) => {
-                        self.emit(
-                            "github.soft_scanned",
-                            None,
-                            &format!(
-                                "pack={:?};clone_ok={};scan_ok={}",
-                                rep.suggested_pack, rep.clone_ok, rep.scan_ok
-                            ),
-                        );
+                        let pack = rep
+                            .pointer("/detection/suggested_pack")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("none");
+                        self.emit("github.soft_scanned", None, pack);
                         ok_json(command_id, None, &rep, vec![], started)
                     }
                     Err(e) => CommandEnvelope::failure(
@@ -12188,21 +12191,54 @@ fn handle_github_soft_scan(
     base_dir: &str,
     local_path: Option<&str>,
     dest_dir: Option<&str>,
-) -> Result<wpmmcc_protocol::DetectionReport, PmError> {
-    if let Some(local) = local_path.map(str::trim).filter(|s| !s.is_empty()) {
-        return Ok(detect_workspace_layout(
-            Path::new(local),
-            base_dir,
-            repo_url,
-            branch,
-        ));
-    }
-    let Some(url) = repo_url.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Err(PmError::InvalidParam(
-            "github.soft_scan 需要 --url 或 --local-path".to_string(),
-        ));
+    ensure_governance: bool,
+    project_name: Option<&str>,
+) -> Result<serde_json::Value, PmError> {
+    let report = if let Some(local) = local_path.map(str::trim).filter(|s| !s.is_empty()) {
+        detect_workspace_layout(Path::new(local), base_dir, repo_url, branch)
+    } else {
+        let Some(url) = repo_url.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(PmError::InvalidParam(
+                "github.soft_scan 需要 --url 或 --local-path".to_string(),
+            ));
+        };
+        soft_scan_public_git(url, branch, base_dir, dest_dir.map(Path::new))?
     };
-    soft_scan_public_git(url, branch, base_dir, dest_dir.map(Path::new))
+
+    let gov = if ensure_governance {
+        let root = local_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                dest_dir
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+        let Some(root) = root else {
+            return Err(PmError::InvalidParam(
+                "--ensure-governance 需要 --local-path 或 --dest-dir 指向可写检出目录".to_string(),
+            ));
+        };
+        let name = project_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Imported Project");
+        Some(ensure_missing_governance_files(
+            &root,
+            name,
+            wpmmcc_protocol::ProjectProfile::Web,
+            &report,
+        )?)
+    } else {
+        None
+    };
+
+    Ok(serde_json::json!({
+        "detection": report,
+        "governance": gov,
+    }))
 }
 
 fn pm_err_to_cmd_err(err: PmError) -> CommandError {

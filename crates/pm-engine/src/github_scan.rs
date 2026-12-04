@@ -9,10 +9,13 @@ use std::process::Command;
 
 use uuid::Uuid;
 use wpmmcc_protocol::{
-    DetectionCandidate, DetectionPack, DetectionReport,
+    DetectionCandidate, DetectionPack, DetectionReport, ProjectProfile,
 };
 
-use crate::PmError;
+use crate::{
+    PmError, atomic_write_bytes, render_agents_md, render_constitution_md,
+    render_default_workspace_toml, slugify_name,
+};
 
 const COMPOSE_BASE_NAMES: &[&str] = &[
     "compose.yml",
@@ -356,6 +359,167 @@ fn walk_nested_with_prefix(
     }
 }
 
+const AGENTS_BEGIN: &str = "<!-- wpmmcc-dev:begin -->";
+const AGENTS_END: &str = "<!-- wpmmcc-dev:end -->";
+
+/// Result of C-13 "write only if missing" governance bootstrap.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct GovernanceWriteReport {
+    pub created: Vec<String>,
+    pub merged: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
+/// After clone/detect: create governance files only when absent; merge AGENTS.md markers;
+/// ensure `.wpmmcc-dev/` is gitignored; if Compose detected and `workspace.toml` missing,
+/// write a compose-provider recipe that **references** the existing compose file.
+pub fn ensure_missing_governance_files(
+    root: &Path,
+    project_name: &str,
+    profile: ProjectProfile,
+    detection: &DetectionReport,
+) -> Result<GovernanceWriteReport, PmError> {
+    let mut report = GovernanceWriteReport::default();
+    let slug = slugify_name(project_name);
+
+    // .gitignore — append .wpmmcc-dev/ if missing
+    ensure_gitignore_wpmmcc(root, &mut report)?;
+
+    // wpmmcc.json — only if missing
+    let wpmmcc_path = root.join("wpmmcc.json");
+    if wpmmcc_path.is_file() {
+        report.skipped.push("wpmmcc.json".into());
+    } else {
+        let project = serde_json::json!({
+            "schema_version": "1.0",
+            "project_id": format!("proj_{}", &Uuid::new_v4().simple().to_string()[..12]),
+            "name": project_name,
+            "slug": slug,
+            "profile": profile,
+            "mode": "local",
+            "spec_frozen": false,
+        });
+        atomic_write_bytes(&wpmmcc_path, serde_json::to_vec_pretty(&project)?.as_slice())?;
+        report.created.push("wpmmcc.json".into());
+    }
+
+    // workspace.toml — missing only; prefer compose reference
+    let ws_path = root.join("workspace.toml");
+    if ws_path.is_file() {
+        report.skipped.push("workspace.toml".into());
+    } else {
+        let body = if let Some(compose) = detection.compose_file.as_deref() {
+            render_compose_ref_workspace_toml(profile, compose, detection.suggested_port)
+        } else {
+            render_default_workspace_toml(profile, &slug)
+        };
+        atomic_write_bytes(&ws_path, body.as_bytes())?;
+        report.created.push("workspace.toml".into());
+    }
+
+    // AGENTS.md — create or marker-merge
+    let agents_path = root.join("AGENTS.md");
+    if agents_path.is_file() {
+        let existing = fs::read_to_string(&agents_path)?;
+        if existing.contains(AGENTS_BEGIN) && existing.contains(AGENTS_END) {
+            report.skipped.push("AGENTS.md".into());
+        } else {
+            let block = format!(
+                "\n\n{AGENTS_BEGIN}\n{}\n{AGENTS_END}\n",
+                render_agents_md(
+                    project_name,
+                    profile,
+                    Some("由 GitHub Soft Scan 追加的 wpmmcc-dev 协作段")
+                )
+                .trim()
+            );
+            let mut merged = existing;
+            if !merged.ends_with('\n') {
+                merged.push('\n');
+            }
+            merged.push_str(&block);
+            atomic_write_bytes(&agents_path, merged.as_bytes())?;
+            report.merged.push("AGENTS.md".into());
+        }
+    } else {
+        atomic_write_bytes(
+            &agents_path,
+            render_agents_md(
+                project_name,
+                profile,
+                Some("由 GitHub Soft Scan 创建"),
+            )
+            .as_bytes(),
+        )?;
+        report.created.push("AGENTS.md".into());
+    }
+
+    // standards/constitution.md — missing only
+    let constitution = root.join("standards/constitution.md");
+    if constitution.is_file() {
+        report.skipped.push("standards/constitution.md".into());
+    } else {
+        fs::create_dir_all(root.join("standards"))?;
+        atomic_write_bytes(
+            &constitution,
+            render_constitution_md(project_name, profile).as_bytes(),
+        )?;
+        report.created.push("standards/constitution.md".into());
+    }
+
+    Ok(report)
+}
+
+fn ensure_gitignore_wpmmcc(root: &Path, report: &mut GovernanceWriteReport) -> Result<(), PmError> {
+    let gi = root.join(".gitignore");
+    let needle = ".wpmmcc-dev/";
+    if gi.is_file() {
+        let raw = fs::read_to_string(&gi)?;
+        if raw.lines().any(|l| {
+            let t = l.trim();
+            t == needle || t == ".wpmmcc-dev" || t == "**/.wpmmcc-dev/"
+        }) {
+            report.skipped.push(".gitignore".into());
+        } else {
+            let mut out = raw;
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("\n# wpmmcc-dev local state\n.wpmmcc-dev/\n");
+            atomic_write_bytes(&gi, out.as_bytes())?;
+            report.merged.push(".gitignore".into());
+        }
+    } else {
+        atomic_write_bytes(
+            &gi,
+            b"# wpmmcc-dev local state\n.wpmmcc-dev/\n.env\n.env.*\n!.env.example\n",
+        )?;
+        report.created.push(".gitignore".into());
+    }
+    Ok(())
+}
+
+fn render_compose_ref_workspace_toml(
+    profile: ProjectProfile,
+    compose_rel: &str,
+    port: Option<u32>,
+) -> String {
+    let port_line = port
+        .map(|p| format!("port = {p}\n"))
+        .unwrap_or_default();
+    format!(
+        "schema_version = \"1.0\"\nprofile = \"{}\"\n\n\
+         [[services]]\n\
+         id = \"stack\"\n\
+         label = \"Compose 栈（引用仓库原文件）\"\n\
+         provider = \"docker-compose\"\n\
+         workdir = \".\"\n\
+         compose_file = \"{compose_rel}\"\n\
+         {port_line}",
+        profile.as_str(),
+    )
+}
+
 fn read_first_expose_port(dockerfile: &Path) -> Option<u32> {
     let text = fs::read_to_string(dockerfile).ok()?;
     for line in text.lines() {
@@ -434,5 +598,34 @@ mod tests {
     fn soft_scan_invalid_url_is_hard_error() {
         let err = soft_scan_public_git("not-a-url", None, "", None).unwrap_err();
         assert!(matches!(err, PmError::InvalidParam(_)));
+    }
+
+    #[test]
+    fn governance_writes_only_when_missing_and_merges_agents() {
+        let g = Guard::new("gov");
+        atomic_write_bytes(g.0.join("AGENTS.md").as_path(), b"# Upstream Agents\n").unwrap();
+        atomic_write_bytes(
+            g.0.join("docker-compose.yml").as_path(),
+            b"services:\n  web:\n    image: nginx:1.27\n",
+        )
+        .unwrap();
+        let det = detect_workspace_layout(&g.0, "", None, None);
+        let rep =
+            ensure_missing_governance_files(&g.0, "Demo", ProjectProfile::Web, &det).unwrap();
+        assert!(rep.created.iter().any(|p| p == "wpmmcc.json"));
+        assert!(rep.created.iter().any(|p| p == "workspace.toml"));
+        assert!(rep.merged.iter().any(|p| p == "AGENTS.md"));
+        let agents = fs::read_to_string(g.0.join("AGENTS.md")).unwrap();
+        assert!(agents.contains("# Upstream Agents"));
+        assert!(agents.contains(AGENTS_BEGIN));
+        let ws = fs::read_to_string(g.0.join("workspace.toml")).unwrap();
+        assert!(ws.contains("compose_file = \"docker-compose.yml\""));
+        let gi = fs::read_to_string(g.0.join(".gitignore")).unwrap();
+        assert!(gi.contains(".wpmmcc-dev/"));
+
+        let rep2 =
+            ensure_missing_governance_files(&g.0, "Demo", ProjectProfile::Web, &det).unwrap();
+        assert!(rep2.skipped.iter().any(|p| p == "wpmmcc.json"));
+        assert!(rep2.skipped.iter().any(|p| p == "AGENTS.md"));
     }
 }

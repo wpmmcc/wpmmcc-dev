@@ -737,6 +737,11 @@ enum GithubSub {
         local_path: Option<String>,
         #[arg(long = "dest-dir")]
         dest_dir: Option<String>,
+        /// After scan, write missing governance files only (C-13). Requires --dest-dir or --local-path.
+        #[arg(long = "ensure-governance", default_value_t = false)]
+        ensure_governance: bool,
+        #[arg(long = "project-name", default_value = "Imported Project")]
+        project_name: String,
     },
 }
 
@@ -1610,12 +1615,16 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 base_dir,
                 local_path,
                 dest_dir,
+                ensure_governance,
+                project_name,
             } => CommandRequest::GithubSoftScan {
                 repo_url,
                 branch,
                 base_dir,
                 local_path,
                 dest_dir,
+                ensure_governance,
+                project_name: Some(project_name),
             },
         },
         Commands::Runtime { action } => match action {

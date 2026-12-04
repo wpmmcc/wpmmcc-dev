@@ -2060,6 +2060,11 @@ pub enum CommandRequest {
         /// Optional destination for clone (kept for bootstrap). When None, uses temp + cleanup.
         #[serde(default)]
         dest_dir: Option<String>,
+        /// When true, write missing governance files only (C-13). Needs local_path or dest_dir.
+        #[serde(default)]
+        ensure_governance: bool,
+        #[serde(default)]
+        project_name: Option<String>,
     },
     TemplateTrustReset {
         #[serde(default)]
@@ -3195,6 +3200,8 @@ mod tests {
                 base_dir: String::new(),
                 local_path: None,
                 dest_dir: None,
+                ensure_governance: false,
+                project_name: None,
             },
             CommandRequest::TemplateTrustReset { registry_url: None },
             CommandRequest::CloudSessionStatus,
