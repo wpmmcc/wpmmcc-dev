@@ -1863,6 +1863,12 @@ pub enum CommandRequest {
         #[serde(default = "default_origin_remote")]
         name: String,
     },
+    /// List orphan compose-volume tombstones left after delete without --delete-volumes (W5.1).
+    ProjectOrphanVolumesList,
+    /// Drop a tombstone record after volumes were cleaned (L3; does not run docker volume rm).
+    ProjectOrphanVolumeClear {
+        tombstone_id: String,
+    },
     BriefGet {
         include_standards: bool,
         include_open_issues: bool,
@@ -2386,6 +2392,8 @@ const DESC_AGENT_UNINSTALL: CommandDescriptor = desc("adapter.uninstall", Permis
 const DESC_PROJECT_INIT: CommandDescriptor = desc("project.init", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.project_init.v2", "wpmmcc.res.project.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_PROJECT_GIT_REMOTE_GET: CommandDescriptor = desc("project.git_remote.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_git_remote_get.v2", "wpmmcc.res.git_remote.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_PROJECT_GIT_REMOTE_SET: CommandDescriptor = desc("project.git_remote.set", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.project_git_remote_set.v2", "wpmmcc.res.git_remote.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_PROJECT_ORPHAN_VOLUMES_LIST: CommandDescriptor = desc("project.orphan_volumes.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_orphan_volumes_list.v2", "wpmmcc.res.orphan_volumes.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_PROJECT_ORPHAN_VOLUME_CLEAR: CommandDescriptor = desc("project.orphan_volumes.clear", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.project_orphan_volumes_clear.v2", "wpmmcc.res.orphan_volumes.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 
 fn default_origin_remote() -> String {
     "origin".to_string()
@@ -2489,6 +2497,8 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_PROJECT_INIT,
     DESC_PROJECT_GIT_REMOTE_GET,
     DESC_PROJECT_GIT_REMOTE_SET,
+    DESC_PROJECT_ORPHAN_VOLUMES_LIST,
+    DESC_PROJECT_ORPHAN_VOLUME_CLEAR,
     DESC_BRIEF_GET,
     DESC_SPEC_GET,
     DESC_SPEC_PROPOSE,
@@ -2591,6 +2601,8 @@ impl CommandRequest {
             Self::ProjectInit { .. } => &DESC_PROJECT_INIT,
             Self::ProjectGitRemoteGet { .. } => &DESC_PROJECT_GIT_REMOTE_GET,
             Self::ProjectGitRemoteSet { .. } => &DESC_PROJECT_GIT_REMOTE_SET,
+            Self::ProjectOrphanVolumesList => &DESC_PROJECT_ORPHAN_VOLUMES_LIST,
+            Self::ProjectOrphanVolumeClear { .. } => &DESC_PROJECT_ORPHAN_VOLUME_CLEAR,
             Self::BriefGet { .. } => &DESC_BRIEF_GET,
             Self::SpecGet => &DESC_SPEC_GET,
             Self::SpecPropose { .. } => &DESC_SPEC_PROPOSE,
@@ -2702,6 +2714,7 @@ impl CommandRequest {
             | Self::ProjectList
             | Self::ProjectSearch { .. }
             | Self::ProjectGitRemoteGet { .. }
+            | Self::ProjectOrphanVolumesList
             | Self::ChangeDeltaList
             | Self::SecretListKeys { .. }
             | Self::TemplatePreview { .. }
@@ -2767,6 +2780,7 @@ impl CommandRequest {
             | Self::ReleaseExport { .. }
             | Self::ProjectDelete { .. }
             | Self::ProjectGitRemoteSet { .. }
+            | Self::ProjectOrphanVolumeClear { .. }
             | Self::TemplateImport { .. }
             | Self::TemplateUpgrade { .. }
             | Self::TemplateUpgradeWithMigrations { .. }
@@ -3047,7 +3061,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 96);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 98);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -3110,6 +3124,10 @@ mod tests {
             CommandRequest::ProjectGitRemoteSet {
                 url: "https://github.com/example/repo.git".into(),
                 name: "origin".into(),
+            },
+            CommandRequest::ProjectOrphanVolumesList,
+            CommandRequest::ProjectOrphanVolumeClear {
+                tombstone_id: "ovt_1".into(),
             },
             CommandRequest::BriefGet { include_standards: true, include_open_issues: true },
             CommandRequest::SpecGet,

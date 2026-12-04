@@ -707,6 +707,8 @@ impl CommandBus {
                     | CommandRequest::ProjectList
                     | CommandRequest::ProjectDelete { .. }
                     | CommandRequest::ProjectSearch { .. }
+                    | CommandRequest::ProjectOrphanVolumesList
+                    | CommandRequest::ProjectOrphanVolumeClear { .. }
                     | CommandRequest::TemplatePreview { .. }
                     | CommandRequest::TemplateValidate { .. }
                     | CommandRequest::GithubSoftScan { .. }
@@ -1639,6 +1641,52 @@ impl CommandBus {
                         ok_json(command_id, None, &serde_json::json!({ "projects": projects }), vec![], started)
                     }
                     Err(e) => CommandEnvelope::failure(command_id, None, pm_err_to_cmd_err(e), meta_elapsed(started)),
+                };
+            }
+            CommandRequest::ProjectOrphanVolumesList => {
+                let list = wpmmcc_pm_engine::orphan_volumes::list_orphan_volume_tombstones(
+                    &self.profile.data_dir,
+                );
+                return ok_json(
+                    command_id,
+                    None,
+                    &serde_json::json!({ "tombstones": list }),
+                    vec![],
+                    started,
+                );
+            }
+            CommandRequest::ProjectOrphanVolumeClear { tombstone_id } => {
+                return match wpmmcc_pm_engine::orphan_volumes::remove_orphan_volume_tombstone(
+                    &self.profile.data_dir,
+                    tombstone_id,
+                ) {
+                    Ok(true) => {
+                        self.emit("project.orphan_volumes.cleared", None, tombstone_id);
+                        ok_json(
+                            command_id,
+                            None,
+                            &serde_json::json!({ "ok": true, "tombstone_id": tombstone_id }),
+                            vec![],
+                            started,
+                        )
+                    }
+                    Ok(false) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::ProjectNotFound,
+                            message: format!("未找到孤儿卷墓碑 `{tombstone_id}`"),
+                            hint: "先执行 projects orphan-volumes 查看列表。".to_string(),
+                            retryable: false,
+                        },
+                        meta_elapsed(started),
+                    ),
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
                 };
             }
             CommandRequest::ProjectDelete {
@@ -3378,6 +3426,8 @@ impl CommandBus {
             | CommandRequest::ProjectList
             | CommandRequest::ProjectDelete { .. }
             | CommandRequest::ProjectSearch { .. }
+            | CommandRequest::ProjectOrphanVolumesList
+            | CommandRequest::ProjectOrphanVolumeClear { .. }
             | CommandRequest::TemplatePreview { .. }
             | CommandRequest::TemplateValidate { .. }
             | CommandRequest::GithubSoftScan { .. }
@@ -3759,6 +3809,14 @@ impl CommandBus {
             self.stop_project_managed_services(root, clean_id, delete_volumes)
                 .await;
             self.stop_project_preview_proxies(root).await;
+            // C-12 / W5.1: keep a tombstone when volumes are intentionally retained.
+            if !delete_volumes {
+                let _ = wpmmcc_pm_engine::orphan_volumes::record_orphan_volume_tombstone(
+                    &self.profile.data_dir,
+                    clean_id,
+                    Some(root.as_path()),
+                );
+            }
         }
 
         // Step 3: If `purge_files`, remove directory on disk FIRST; if it fails, leave SQLite intact!

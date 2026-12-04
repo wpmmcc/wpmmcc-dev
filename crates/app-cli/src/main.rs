@@ -605,6 +605,13 @@ enum ProjectsSub {
         #[arg(long, default_value = "origin")]
         name: String,
     },
+    /// List orphan compose-volume tombstones (kept after delete without --delete-volumes).
+    OrphanVolumes,
+    /// Clear a tombstone record after manual volume cleanup (L3).
+    OrphanVolumeClear {
+        #[arg(long = "tombstone-id")]
+        tombstone_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1495,6 +1502,10 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             ProjectsSub::GitRemoteGet { name } => CommandRequest::ProjectGitRemoteGet { name },
             ProjectsSub::GitRemoteSet { url, name } => {
                 CommandRequest::ProjectGitRemoteSet { url, name }
+            },
+            ProjectsSub::OrphanVolumes => CommandRequest::ProjectOrphanVolumesList,
+            ProjectsSub::OrphanVolumeClear { tombstone_id } => {
+                CommandRequest::ProjectOrphanVolumeClear { tombstone_id }
             },
         },
         Commands::Change { action } => match action {

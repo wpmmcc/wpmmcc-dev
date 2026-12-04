@@ -10,6 +10,7 @@ pub mod checkpoint_cas;
 pub mod fs_atomic;
 pub mod github_scan;
 pub mod index;
+pub mod orphan_volumes;
 pub mod issue_sync;
 pub mod lock;
 pub mod official_templates;
