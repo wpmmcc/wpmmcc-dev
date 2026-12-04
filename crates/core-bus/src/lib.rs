@@ -3933,6 +3933,22 @@ impl CommandBus {
 
         let preview_telemetry = self.get_project_preview_telemetry_summary(root, 20).await;
 
+        let github_detection: Option<wpmmcc_protocol::DetectionReport> =
+            read_json_optional(&root.join(".wpmmcc-dev/detection-report.json"));
+        if let Some(ref det) = github_detection {
+            if !det.clone_ok || !det.errors.is_empty() {
+                advisory_notes.push(format!(
+                    "GitHub Soft Scan 有失败/错误（不阻断项目）：{}",
+                    det.errors.join("; ")
+                ));
+            } else {
+                advisory_notes.push(format!(
+                    "GitHub Soft Scan 建议 pack={:?} compose={:?} dockerfile={:?}",
+                    det.suggested_pack, det.compose_file, det.dockerfile
+                ));
+            }
+        }
+
         let brief = ProjectBriefData {
             project: project.clone(),
             spec,
@@ -3947,6 +3963,7 @@ impl CommandBus {
             constitution_markdown,
             charter_markdown,
             preview_telemetry,
+            github_detection,
         };
 
         Ok((serde_json::to_value(brief).unwrap(), vec![]))

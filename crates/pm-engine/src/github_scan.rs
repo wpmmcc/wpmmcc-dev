@@ -467,6 +467,15 @@ pub fn ensure_missing_governance_files(
         report.created.push("standards/constitution.md".into());
     }
 
+    // Persist Soft Scan for Agent brief (W4.1); always refresh under .wpmmcc-dev/
+    let det_dir = root.join(".wpmmcc-dev");
+    fs::create_dir_all(&det_dir)?;
+    atomic_write_bytes(
+        &det_dir.join("detection-report.json"),
+        serde_json::to_vec_pretty(detection)?.as_slice(),
+    )?;
+    report.created.push(".wpmmcc-dev/detection-report.json".into());
+
     Ok(report)
 }
 

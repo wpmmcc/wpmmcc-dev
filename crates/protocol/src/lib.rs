@@ -1817,6 +1817,9 @@ pub struct ProjectBriefData {
     pub charter_markdown: Option<String>,
     #[serde(default)]
     pub preview_telemetry: Option<PreviewTelemetrySummary>,
+    /// Soft Scan / bootstrap detection summary for Agent continuity (W4.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_detection: Option<DetectionReport>,
 }
 
 /// Strongly-typed command union routed through `CommandBus::dispatch`.
