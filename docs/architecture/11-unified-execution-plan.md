@@ -60,7 +60,7 @@
 | # | 任务 | 状态 | 验收 |
 |---|---|---|---|
 | W4.1 | AGENTS.md / brief 注入探测失败与环境摘要 | ✅ | `ProjectBriefData.github_detection` + detection-report.json |
-| W4.2 | 项目「推荐接入」卡片（S4-1/2，可选 requirements） | ⬜ | 不自动装全局 |
+| W4.2 | 项目「推荐接入」卡片（S4-1/2，可选 requirements） | ✅ | brief.`recommended_agents`；不自动装 |
 | W4.3 | 项目 Agent 台账（安装/认领只读） | ⬜ | 按 project_id |
 | W4.4 | Git remote 项目设置（S3-2） | ⬜ | push=L3 |
 

@@ -3949,6 +3949,28 @@ impl CommandBus {
             }
         }
 
+        // S4-2: recommend project-scope connect; never auto-install.
+        let recommended_agents: Vec<AgentAdapterStatus> = self
+            .handle_agent_scan(Some(root))
+            .await
+            .into_iter()
+            .filter(|a| {
+                a.recommended
+                    && a.status != "connected_healthy"
+                    && a.supported_scopes.contains("project")
+            })
+            .collect();
+        if !recommended_agents.is_empty() {
+            advisory_notes.push(format!(
+                "推荐在本项目接入 Agent（不自动安装全局）: {}",
+                recommended_agents
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+
         let brief = ProjectBriefData {
             project: project.clone(),
             spec,
@@ -3964,6 +3986,7 @@ impl CommandBus {
             charter_markdown,
             preview_telemetry,
             github_detection,
+            recommended_agents,
         };
 
         Ok((serde_json::to_value(brief).unwrap(), vec![]))

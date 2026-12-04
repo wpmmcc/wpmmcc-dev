@@ -1820,6 +1820,9 @@ pub struct ProjectBriefData {
     /// Soft Scan / bootstrap detection summary for Agent continuity (W4.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github_detection: Option<DetectionReport>,
+    /// Project-scoped recommend-to-connect agents (S4-2); never auto-installed.
+    #[serde(default)]
+    pub recommended_agents: Vec<AgentAdapterStatus>,
 }
 
 /// Strongly-typed command union routed through `CommandBus::dispatch`.
