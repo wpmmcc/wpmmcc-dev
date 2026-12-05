@@ -1376,13 +1376,27 @@ impl Drop for InstallLockGuard {
 }
 
 #[cfg(test)]
-fn parse_lock_pid(lock_path: &Path) -> Option<u32> {
-    let raw = fs::read_to_string(lock_path).ok()?;
+fn parse_lock_pid_str(raw: &str) -> Option<u32> {
     raw.lines().find_map(|line| {
         line.trim()
             .strip_prefix("pid=")
             .and_then(|v| v.trim().parse::<u32>().ok())
     })
+}
+
+#[cfg(test)]
+fn parse_lock_pid(lock_path: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(lock_path).ok()?;
+    parse_lock_pid_str(&raw)
+}
+
+#[cfg(test)]
+fn parse_lock_pid_from_file(file: &mut File) -> Option<u32> {
+    use std::io::Read;
+    let _ = file.seek(SeekFrom::Start(0));
+    let mut raw = String::new();
+    file.read_to_string(&mut raw).ok()?;
+    parse_lock_pid_str(&raw)
 }
 
 fn in_process_lock_for_path(lock_path: &Path) -> Arc<tokio::sync::Mutex<()>> {
@@ -3550,12 +3564,19 @@ mod tests {
         // 2. Pre-existing stale/unlocked lock file (from a crashed process) is immediately acquirable via fs2!
         fs::write(&lock_file, "pid=999999\n").unwrap();
         {
-            let _guard = acquire_install_lock(&lock_file, Duration::from_secs(2))
+            let mut guard = acquire_install_lock(&lock_file, Duration::from_secs(2))
                 .await
                 .unwrap();
             assert!(lock_file.is_file());
+            // Read via the locked handle (Windows LockFileEx is mandatory and blocks external handles).
+            assert_eq!(
+                parse_lock_pid_from_file(&mut guard.file),
+                Some(std::process::id())
+            );
+            #[cfg(not(windows))]
             assert_eq!(parse_lock_pid(&lock_file), Some(std::process::id()));
         }
+        assert_eq!(parse_lock_pid(&lock_file), Some(std::process::id()));
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -3566,9 +3587,14 @@ mod tests {
         let lock_file = dir.join(".install.lock");
 
         // 1. Holding InstallLockGuard blocks both a second in-process waiter and an external OS flock handle!
-        let guard = acquire_install_lock(&lock_file, Duration::from_secs(2))
+        let mut guard = acquire_install_lock(&lock_file, Duration::from_secs(2))
             .await
             .unwrap();
+        assert_eq!(
+            parse_lock_pid_from_file(&mut guard.file),
+            Some(std::process::id())
+        );
+        #[cfg(not(windows))]
         assert_eq!(parse_lock_pid(&lock_file), Some(std::process::id()));
 
         let in_proc_err = acquire_install_lock(&lock_file, Duration::from_millis(120)).await;
@@ -3588,6 +3614,7 @@ mod tests {
         // 2. Dropping guard releases BOTH OS flock and in-process mutex immediately!
         drop(guard);
         assert!(lock_file.is_file(), "lockfile inode must not be unlinked on drop");
+        assert_eq!(parse_lock_pid(&lock_file), Some(std::process::id()));
         external_fd
             .try_lock_exclusive()
             .expect("OS flock must be released once InstallLockGuard drops");

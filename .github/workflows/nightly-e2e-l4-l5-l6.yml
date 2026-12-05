@@ -117,12 +117,12 @@ jobs:
               shutil.rmtree(prof, ignore_errors=True)
           PY
 
-      - name: Cross-OS (POSIX) — Local mock commercial E2E suite (Desktop UI Bridge L3)
-        if: runner.os != 'Windows'
+      - name: Linux (x64 & ARM64) — Local mock commercial E2E suite (Desktop UI Bridge L3 + Docker L-C)
+        if: runner.os == 'Linux'
         run: python3 scripts/run-local-mock-e2e.py --skip-build
 
-      - name: Cross-OS (POSIX) — 8-provider external API protocol mock E2E suite
-        if: runner.os != 'Windows'
+      - name: Linux (x64 & ARM64) — 8-provider external API protocol mock E2E suite (Docker L-C)
+        if: runner.os == 'Linux'
         run: python3 scripts/run-external-api-mock-e2e.py
 
       - name: Cross-OS (POSIX) — Full MCP JSON-RPC 2.0 E2E suite
