@@ -16885,7 +16885,7 @@ mod tests {
                 let stub_rs = home.join("mcp_self_check_stub.rs");
                 fs::write(
                     &stub_rs,
-                    "fn main() { println!(\"{\\\"ok\\\":true,\\\"tool_count\\\":11,\\\"l3_exposed\\\":false}\"); }\n",
+                    "fn main() { println!(\"{{\\\"ok\\\":true,\\\"tool_count\\\":11,\\\"l3_exposed\\\":false}}\"); }\n",
                 )
                 .unwrap();
                 let st = std::process::Command::new("rustc")

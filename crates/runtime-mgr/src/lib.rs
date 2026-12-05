@@ -1436,9 +1436,9 @@ fn open_install_lock_file_hygienic(lock_path: &Path) -> Result<File, RuntimeErro
         #[cfg(target_os = "macos")]
         opts.custom_flags(0x0100); // O_NOFOLLOW
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        opts.custom_flags(0x20000); // O_NOFOLLOW
+        opts.custom_flags(0o400000); // O_NOFOLLOW (0x20000)
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        opts.custom_flags(0x10000); // O_NOFOLLOW
+        opts.custom_flags(0o100000); // O_NOFOLLOW (0x8000; 0x10000 on arm64 is O_DIRECT!)
     }
 
     let file = match opts.open(lock_path) {

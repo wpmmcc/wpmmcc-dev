@@ -164,7 +164,19 @@ impl EnvironmentProvider for OllamaProvider {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let response = response.ok_or_else(|| {
-            EnvError::Unavailable(format!("无法确认项目的 Ollama 进程已在 {base} 就绪"))
+            let pid_alive = managed_listener(&ctx.project_root, &spec.id, port);
+            let log_excerpt = super::process_mgr::read_service_logs(&ctx.project_root, &spec.id)
+                .excerpt
+                .trim()
+                .to_string();
+            let detail = if log_excerpt.is_empty() {
+                format!("managed_listener={pid_alive}")
+            } else {
+                format!("managed_listener={pid_alive}; log={log_excerpt}")
+            };
+            EnvError::Unavailable(format!(
+                "无法确认项目的 Ollama 进程已在 {base} 就绪 ({detail})"
+            ))
         })?;
         if !response.status().is_success() {
             return Err(EnvError::Exec(format!(
@@ -360,13 +372,19 @@ models = ["fixture-model"]
             &executable,
             r#"#!/usr/bin/env python3
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import json, os
+import json, os, socketserver
 from pathlib import Path
 models = Path(os.environ["OLLAMA_MODELS"])
 assert os.environ["OLLAMA_NO_CLOUD"] == "1"
 assert os.environ["OLLAMA_MAX_LOADED_MODELS"] == "1"
 models.mkdir(parents=True, exist_ok=True)
 marker = models / "fixture"
+class LocalHttpServer(HTTPServer):
+    allow_reuse_address = True
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = self.server_address[0]
+        self.server_port = self.server_address[1]
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.reply({"models": [{"name": marker.read_text()}] if marker.exists() else []})
@@ -378,8 +396,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps(body).encode())
+    def log_message(self, format, *args):
+        pass
 host, port = os.environ["OLLAMA_HOST"].split(":")
-HTTPServer((host, int(port)), Handler).serve_forever()
+LocalHttpServer((host, int(port)), Handler).serve_forever()
 "#,
         )
         .unwrap();

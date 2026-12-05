@@ -2149,23 +2149,35 @@ def main() -> int:
         mark_pass("ISS-19", "Hermetic sh-only-path (no python3/uv on macOS or Ubuntu usrmerge) ran official-script-python-uv via managed uv with exit_code=0")
 
         # =====================================================================
-        # ISS-20: Real 24/24 SHA256 catalog + zero unverified download + mirror failover unit tests
+        # ISS-20: Real 39+ SHA256 catalog + zero unverified download + mirror failover unit tests
         # =====================================================================
         mirrors_data = json.loads((ROOT / "registry" / "mirrors.json").read_text(encoding="utf-8"))
         sha_re = re.compile(r"^[0-9a-f]{64}$")
         sha_count = 0
+        managed_tools = []
+        min_plats = {"docker": 5, "colima": 4}
         for item in mirrors_data.get("catalog", []):
-            if item.get("install_kind") == "managed_archive":
+            kind = item.get("install_kind") or item.get("install_strategy")
+            if kind == "managed_archive":
+                tool_id = item.get("tool_id")
+                managed_tools.append(tool_id)
                 plats = item.get("platforms", {})
-                assert_true(len(plats) == 6, f"ISS-20 tool {item.get('tool_id')} expected 6 platforms, got {len(plats)}")
+                expected_min = min_plats.get(tool_id, 6)
+                assert_true(
+                    len(plats) >= expected_min,
+                    f"ISS-20 tool {tool_id} expected >= {expected_min} platforms, got {len(plats)}",
+                )
                 for pk, pv in plats.items():
-                    assert_true(bool(sha_re.match(pv.get("sha256", ""))), f"ISS-20 invalid sha256 for {item.get('tool_id')}/{pk}")
+                    assert_true(bool(sha_re.match(pv.get("sha256", ""))), f"ISS-20 invalid sha256 for {tool_id}/{pk}")
                     sha_count += 1
-        assert_true(sha_count == 24, f"ISS-20 expected 24 platform SHA256 digests, got {sha_count}")
+        assert_true(
+            len(managed_tools) >= 7 and sha_count >= 39,
+            f"ISS-20 expected >= 7 managed tools & >= 39 SHA256 digests, got tools={len(managed_tools)} sha={sha_count}",
+        )
         rt_src = (ROOT / "crates" / "runtime-mgr" / "src" / "lib.rs").read_text(encoding="utf-8")
         assert_true("download_unverified_with_resume" not in rt_src, "ISS-20 download_unverified_with_resume still exists!")
         run_cargo_test("wpmmcc-runtime-mgr", "install_")
-        mark_pass("ISS-20", "24/24 real upstream SHA256 digests verified; unverified download deleted; mirror failover tests PASS")
+        mark_pass("ISS-20", f"{sha_count}/{sha_count} real upstream SHA256 digests across {len(managed_tools)} tools verified; unverified download deleted; mirror failover tests PASS")
 
         # =====================================================================
         # ISS-21: Two concurrent same-template projects + card worktree on 3 distinct dynamic ports

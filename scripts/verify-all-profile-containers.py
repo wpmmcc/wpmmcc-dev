@@ -546,8 +546,7 @@ def verify_all(active_services: list[tuple[Path, str]]) -> None:
     p_smart = WORK_ROOT / "07-smart-iot-cloud"
     env_smart = run_cli(
         [
-            "project",
-            "smart-init",
+            "init",
             "--dir",
             str(p_smart),
             "--name",
@@ -568,7 +567,7 @@ def verify_all(active_services: list[tuple[Path, str]]) -> None:
     run_cmd(
         ["docker", "compose", "-f", "deploy/docker-compose.yml", "config", "--quiet"],
         cwd=p_smart,
-        env={"GRAFANA_ADMIN_PASS": "__dummy_grafana_pass__"},
+        env={"GF_SECURITY_ADMIN_PASSWORD": "__dummy_grafana_pass__"},
         timeout=30,
     )
     env_p2p = run_cli(["p2p", "env-check"], project_dir=p_smart)
