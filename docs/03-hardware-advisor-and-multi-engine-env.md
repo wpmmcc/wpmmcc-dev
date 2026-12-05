@@ -141,10 +141,10 @@ routes = [
 * **模型下载与诊断**：回环 API 可用不代表模型已下载或可推理。若 Ollama 因模型 CDN 重定向指向非公网地址而拒绝下载，不关闭其检查。导出的服务日志会遮蔽预签名 URL 的凭证、签名和安全令牌。
 * **四层可热更镜像清单（`mirrors.json`）**：
   1. 开源二进制下载源（GitHub Releases / 国内对象存储与镜像站）；
-  2. 容器镜像加速器（由 `runtime-mgr` 与 Colima / Docker daemon 加速配置接入，兼顾历史 Podman `registries.conf`）；
-  3. 包管理器源（自动注入 `NPM_CONFIG_REGISTRY`、`UV_INDEX_URL`、`GOPROXY`、`CARGO_REGISTRIES`、`PIP_INDEX_URL`）；
-  4. 大模型与权重源（Ollama / ModelScope / HF-Mirror）。
-* **2 秒并发测速 + 安全校验**：候选源并发 2 秒 HEAD 测速择优，大文件强制 HTTP Range 断点续传与官方 SHA256 强校验（校验不符立即丢弃换源）；同时为企业内网或断网用户提供 **「导入本地离线运行时包」** 逃生门；自动向所有子进程注入 `NO_PROXY` 与小写 `no_proxy` 中的 `127.0.0.1,localhost,*.localhost,host.docker.internal`，防止代理软件劫持本地服务通信。
+  2. 容器镜像加速器（Docker Hub 国内源 `docker.m.daocloud.io` / `docker.1ms.run` / `docker.xuanyuan.me` / `mirror.ccs.tencentyun.com`，及非 Docker Hub 前缀代理 `prefix_mirrors_cn`：`ghcr.io` / `mcr.microsoft.com` / `lscr.io` / `quay.io` / `registry.k8s.io`，由 `runtime-mgr` 注入 Colima YAML / Docker `daemon-mirrors.json` / Podman `registries.conf`）；
+  3. 包管理器源（自动注入 `NPM_CONFIG_REGISTRY`、`UV_INDEX_URL`、`UV_PYTHON_INSTALL_MIRROR`、`PIP_INDEX_URL`、`GOPROXY`、`MISE_NODE_MIRROR_URL`、`CARGO_REGISTRIES_CRATES_IO_*`、`RUSTUP_*`、`COMPOSER_MIRROR_URL`、`NUGET_MIRROR_URL`，及受管 `PIXI_HOME/config.toml`）；
+  4. 大模型与权重源（自动注入 `HF_ENDPOINT`、`MODELSCOPE_MIRROR`，并支持 Ollama 本地复用）。
+* **2.5 秒多层并发测速 + 安全校验**：候选源并发 HTTP HEAD（支持 OCI `/v2/` 401 正常鉴权探测与 `405 -> GET` 回退）按 `binaries` / `containers` / `package_managers` / `models` 四层独立反馈并输出 `layer_summary`；大文件强制 HTTP Range 断点续传与官方 SHA256 强校验（校验不符立即丢弃换源）；同时为企业内网或断网用户提供 **「导入本地离线运行时包」** 逃生门；交付生成的 Python/Node/Go/Rust Dockerfile 暴露零污染可选构建参数 `ARG`（默认未设置不改动海外构建）；自动向所有子进程注入 `NO_PROXY` 与小写 `no_proxy` 中的 `127.0.0.1,localhost,*.localhost,host.docker.internal`，防止代理软件劫持本地服务通信。
 
 ---
 

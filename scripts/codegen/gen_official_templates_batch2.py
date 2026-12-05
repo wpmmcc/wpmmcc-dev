@@ -576,7 +576,7 @@ volumes:
 18480, "http://127.0.0.1:{{port}}/v1/.well-known/ready",
 '''services:
   weaviate:
-    image: cr.weaviate.io/semitechnologies/weaviate:1.27.6
+    image: docker.io/semitechnologies/weaviate:1.27.6
     restart: unless-stopped
     environment:
       QUERY_DEFAULTS_LIMIT: 25

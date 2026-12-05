@@ -2482,8 +2482,24 @@ async fn prepare_compose_service_images(
         } else {
             stdout.excerpt.trim()
         };
+        let mut prefix_hint = String::new();
+        if let Ok(manifest) = wpmmcc_runtime_mgr::load_mirrors_manifest(None) {
+            let rewritten: Vec<String> = declared_images
+                .iter()
+                .filter_map(|img| {
+                    let alt = wpmmcc_runtime_mgr::rewrite_container_image_for_cn(img, &manifest);
+                    (alt != *img).then_some(alt)
+                })
+                .collect();
+            if !rewritten.is_empty() {
+                prefix_hint = format!(
+                    "（非 Docker Hub 镜像国内加速等效参考：{}）",
+                    rewritten.join(", ")
+                );
+            }
+        }
         return Err(EnvError::Exec(format!(
-            "服务 `{}` Docker 镜像预拉取失败 (可检查 mirrors.json 国内镜像加速配置): {excerpt}",
+            "服务 `{}` Docker 镜像预拉取失败 (可检查 mirrors.json 国内镜像加速配置){prefix_hint}: {excerpt}",
             spec.id
         )));
     }
@@ -4422,20 +4438,36 @@ echo "compose-ok"
             .get("registry")
             .and_then(|v| v.as_array())
             .expect("[[registry]] entries");
-        assert_eq!(registries.len(), 2);
+        assert!(registries.len() >= 2, "expected docker.io + prefix mirrors, got {registries:?}");
         assert_eq!(registries[0]["prefix"].as_str(), Some("docker.io"));
-        assert_eq!(registries[1]["prefix"].as_str(), Some("ghcr.io"));
-        for reg in registries {
-            let mirrors = reg
-                .get("mirror")
-                .and_then(|v| v.as_array())
-                .expect("[[registry.mirror]] entries");
-            let locs: Vec<&str> = mirrors
+        let docker_locs: Vec<&str> = registries[0]["mirror"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m.get("location").and_then(|v| v.as_str()))
+            .collect();
+        assert!(docker_locs.contains(&"docker.m.daocloud.io"));
+        assert!(docker_locs.contains(&"docker.1ms.run"));
+        assert!(docker_locs.contains(&"mirror.ccs.tencentyun.com"));
+
+        for (prefix, expected_proxy) in [
+            ("ghcr.io", "ghcr.m.daocloud.io"),
+            ("mcr.microsoft.com", "mcr.m.daocloud.io"),
+            ("lscr.io", "lscr.m.daocloud.io"),
+            ("quay.io", "quay.m.daocloud.io"),
+            ("registry.k8s.io", "k8s.m.daocloud.io"),
+        ] {
+            let entry = registries
+                .iter()
+                .find(|r| r.get("prefix").and_then(|v| v.as_str()) == Some(prefix))
+                .unwrap_or_else(|| panic!("missing [[registry]] prefix={prefix}"));
+            let locs: Vec<&str> = entry["mirror"]
+                .as_array()
+                .unwrap()
                 .iter()
                 .filter_map(|m| m.get("location").and_then(|v| v.as_str()))
                 .collect();
-            assert!(locs.contains(&"docker.m.daocloud.io"));
-            assert!(locs.contains(&"mirror.ccs.tencentyun.com"));
+            assert!(locs.contains(&expected_proxy), "{prefix} missing {expected_proxy}: {locs:?}");
         }
     }
 

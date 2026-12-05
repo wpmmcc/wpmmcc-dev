@@ -2315,25 +2315,57 @@ impl CommandBus {
                     report.mirror_reachable = Some(race.winner_url.is_some());
                     report.mirror_best_url = race.winner_url.clone();
                     if let Some(m_item) = report.checks.iter_mut().find(|c| c.id == "mirrors") {
+                        let failed_layers: Vec<&str> = race
+                            .layer_summary
+                            .iter()
+                            .filter_map(|(k, ok)| (!*ok).then_some(k.as_str()))
+                            .collect();
+                        let layer_badge = if race.layer_summary.is_empty() {
+                            String::new()
+                        } else {
+                            let summary_parts: Vec<String> = race
+                                .layer_summary
+                                .iter()
+                                .map(|(k, ok)| format!("{k}:{}", if *ok { "✓" } else { "✗" }))
+                                .collect();
+                            format!(" [{}]", summary_parts.join(" "))
+                        };
                         if let Some(winner) = race.winner_url.as_deref() {
-                            if report.daemon_mirrors_configured {
+                            let container_blocked =
+                                race.layer_summary.get("containers") == Some(&false);
+                            if report.daemon_mirrors_configured && !container_blocked {
                                 m_item.status = "pass".to_string();
+                                m_item.summary = if failed_layers.is_empty() {
+                                    format!(
+                                        "镜像加速配置已生效且多层实测连通正常：{}（{} ms）{layer_badge}",
+                                        winner, race.latency_ms
+                                    )
+                                } else {
+                                    format!(
+                                        "本机镜像加速已配置，部分分层异常（{}），最优可达节点：{}（{} ms）{layer_badge}",
+                                        failed_layers.join(", "),
+                                        winner,
+                                        race.latency_ms
+                                    )
+                                };
+                            } else if container_blocked {
+                                m_item.status = "warn".to_string();
                                 m_item.summary = format!(
-                                    "镜像加速配置已生效且实测连通正常：{}（{} ms）",
+                                    "包管理源可达（{} · {} ms），但容器镜像加速节点均不可达，请检查代理或切换镜像预设{layer_badge}",
                                     winner, race.latency_ms
                                 );
                             } else {
                                 m_item.status = "warn".to_string();
                                 m_item.summary = format!(
-                                    "公共镜像源连通正常（{} · {} ms），建议写入本机 Docker daemon 配置",
+                                    "公共镜像源连通正常（{} · {} ms），建议写入本机 Docker daemon 配置{layer_badge}",
                                     winner, race.latency_ms
                                 );
                             }
                         } else {
                             m_item.status = "warn".to_string();
-                            m_item.summary =
-                                "镜像加速源连通测速未返回可达节点（可离线使用或检查代理网络）"
-                                    .to_string();
+                            m_item.summary = format!(
+                                "镜像加速源连通测速未返回可达节点（可离线使用或检查代理网络）{layer_badge}"
+                            );
                         }
                     }
                     report.overall_status = if report.checks.iter().all(|c| c.status == "pass") {
@@ -4280,10 +4312,11 @@ impl CommandBus {
 
         let rdir_clone = runtimes_dir.clone();
         let extra_clone = extra_dirs.clone();
+        let home_clone = self.profile.data_dir.parent().map(Path::to_path_buf);
         let mut rep = match tokio::time::timeout(
             Duration::from_secs(125),
             tokio::task::spawn_blocking(move || {
-                wpmmcc_hw_advisor::assist_docker_engine(
+                wpmmcc_hw_advisor::assist_docker_engine_with_home(
                     execute,
                     &action_owned,
                     &preset_owned,
@@ -4291,6 +4324,7 @@ impl CommandBus {
                     cpus,
                     &extra_clone,
                     Some(&rdir_clone),
+                    home_clone.as_deref(),
                 )
             }),
         )

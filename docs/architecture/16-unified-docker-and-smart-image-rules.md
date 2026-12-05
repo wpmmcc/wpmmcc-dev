@@ -51,7 +51,7 @@
 ### 1.4 必须同步落地的 5 项底层修复
 1. **单引擎确定性选择与项目记录**：优先识别已配置且连通的 `DOCKER_HOST`/`DOCKER_CONTEXT` 或默认本地 Docker Socket，彻底取消“只看 `podman` 可执行文件就劫持 Docker”的逻辑。
 2. **解除 `ComposeCleanup` 跨引擎互锁**：删除项目仅清理真正存在本项目容器/卷且端点健康的本机 Docker 实例，不再被未初始化的其他 CLI 阻断。
-3. **打通 Docker 国内镜像加速**：将 `registry/mirrors.json` 的 `layers.containers`（`docker.m.daocloud.io`、`mirror.ccs.tencentyun.com`）接入 Colima VM 启动参数 / Docker daemon `registry-mirrors` 预设引导与连通性测速。
+3. **打通 Docker 国内镜像加速**：将 `registry/mirrors.json` 的 `layers.containers`（`docker.m.daocloud.io`、`docker.1ms.run`、`docker.xuanyuan.me`、`mirror.ccs.tencentyun.com` 及非 Docker Hub 前缀映射 `prefix_mirrors_cn`）接入 Colima `~/.colima/default/colima.yaml`（安全备份 `.wpmmcc.bak` 后增量写入 `docker.registry-mirrors`）/ WSL2 & Linux Docker CE `--mirror Aliyun` 与 `daemon-mirrors.json` 预设引导及四层 `/v2/` 并发测速。
 4. **拆解镜像拉取与容器启动超时**：`env prepare` 显式执行受控 `docker compose pull`（带流式拉取进度、取消句柄与断点续传/多镜回退），与 `compose up -d` 的 `240s` 启动阶段严格解耦。
 5. **`NO_PROXY` 全覆盖**：保证 `127.0.0.1,localhost,*.localhost,host.docker.internal` 始终在代理豁免列表。
 

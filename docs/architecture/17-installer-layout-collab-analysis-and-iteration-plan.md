@@ -78,8 +78,8 @@ flowchart TD
 ### 3.2 安装后「容器 + 镜像源」首检规程（现状与 W6 升级）
 * **当前已实现基线**：
   * `hw-advisor` 的 `probe_docker_engine_status` 已区分 4 种状态（`ready` / `stopped_vm` / `missing_daemon` / `missing_cli`）与多提供方（Colima/OrbStack/Docker Desktop/WSL2 Docker CE/Linux Docker CE）；
-  * `hw.docker.assist`（L3）支持 `oss_default`（校验 SHA256 下载托管 `docker` / `docker-compose` / `colima` + 输出系统初始化指引）、`start_existing`（唤醒休眠 VM）、`configure_mirrors`（写 `<runtimes_dir>/docker/daemon-mirrors.json`）及 `external_guide`；
-  * `runtime-mgr` 支持 `mirrors.json` 2 秒 HEAD 并发测速、Range 断点续传与强制 64 位 SHA256 校验，并写入 `NO_PROXY`/`no_proxy`。
+  * `hw.docker.assist`（L3）支持 `oss_default`（校验 SHA256 下载托管 `docker` / `docker-compose` / `colima` + 国内场景 `--mirror Aliyun` 及系统初始化指引）、`start_existing`（唤醒休眠 VM）、`configure_mirrors`（写 `<runtimes_dir>/docker/daemon-mirrors.json` 并在存在 `~/.colima/default/colima.yaml` 时保留 `.wpmmcc.bak` 备份安全更新 `docker.registry-mirrors`）及 `external_guide`；
+  * `runtime-mgr` 支持 `mirrors.json` 四层并发测速（覆盖 `binaries` / `containers` `/v2/` / `package_managers` / `models` 并返回 `layer_summary`）、`HF_ENDPOINT`/`MODELSCOPE_MIRROR`/Rust Cargo/uv Python/mise Node/受管 `PIXI_HOME/config.toml` 注入、Range 断点续传与强制 64 位 SHA256 校验，并写入 `NO_PROXY`/`no_proxy`。
 * **W6 须补齐的标准化首检调整**：
   1. **前置磁盘余量分流引导**：首次运行检测到宿主默认目录所在磁盘（特别针对 Windows `C:\`）可用 `< 20 GiB` 且未设置 `storage-override.json` 时，在 `MachineView` 与首次开箱条置顶提供“**先选大容量盘作为重资产目录**”快捷跳转，防止先下镜像再迁移。
   2. **安装后“一健环境体检链路”（新增 `hw.setup_check` / `hw setup-check`）**：把「硬件/虚拟化可用性 + Docker CLI/Daemon 双段探测 + `daemon-mirrors.json` 状态 + `mirrors.json` 2 秒镜像测速连通结果 + `agent.scan` 检测结果」收拢为单条 **L0 综合自检摘要**，桌面端首次打开默认呈现五色体检灯；**只给温和警示与一键修复引导，绝不阻断小白免登录浏览大厅或纯文档工作**。

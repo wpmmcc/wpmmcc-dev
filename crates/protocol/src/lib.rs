@@ -452,6 +452,8 @@ pub struct MirrorProbe {
     pub ok: bool,
     pub latency_ms: u32,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
 }
 
 /// Result of a concurrent mirror race (`runtime-mgr`).
@@ -461,6 +463,8 @@ pub struct MirrorRaceResult {
     pub winner_url: Option<String>,
     pub latency_ms: u32,
     pub tested: Vec<MirrorProbe>,
+    #[serde(default)]
+    pub layer_summary: BTreeMap<String, bool>,
 }
 
 fn default_true_bool() -> bool {

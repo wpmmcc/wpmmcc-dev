@@ -555,13 +555,46 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
               <code>{mirrorResult.winner_url ?? t("deliveryMirrorNoCandidate")}</code> (
               {mirrorResult.latency_ms} ms)
             </div>
+            {mirrorResult.layer_summary && Object.keys(mirrorResult.layer_summary).length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {Object.entries(mirrorResult.layer_summary).map(([layer, ok]) => {
+                  const layerLabelKey =
+                    layer === "binaries"
+                      ? "deliveryMirrorLayerBinaries"
+                      : layer === "containers"
+                        ? "deliveryMirrorLayerContainers"
+                        : layer === "package_managers"
+                          ? "deliveryMirrorLayerPackageManagers"
+                          : layer === "models"
+                            ? "deliveryMirrorLayerModels"
+                            : null;
+                  return (
+                    <span
+                      key={layer}
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                        ok ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
+                      }`}
+                    >
+                      {layerLabelKey ? t(layerLabelKey) : layer}: {ok ? "✓" : "✗"}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
             {mirrorResult.tested.map((m) => (
               <div
-                key={m.name}
-                className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2"
+                key={`${m.layer ?? "all"}:${m.name}:${m.url}`}
+                className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2"
               >
-                <span className="font-medium">{m.name}</span>
-                <span className={m.ok ? "text-emerald-700" : "text-rose-600"}>
+                <div className="flex items-center gap-2 truncate">
+                  {m.layer && (
+                    <span className="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
+                      {m.layer}
+                    </span>
+                  )}
+                  <span className="truncate font-medium">{m.name}</span>
+                </div>
+                <span className={`shrink-0 ${m.ok ? "text-emerald-700" : "text-rose-600"}`}>
                   {m.ok ? `${m.latency_ms} ms` : m.error ?? t("deliveryMirrorFailed")}
                 </span>
               </div>

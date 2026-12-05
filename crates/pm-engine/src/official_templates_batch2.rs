@@ -1621,7 +1621,7 @@ APP_ENV=development
                 "deploy/docker-compose.yml",
                 r#"services:
   weaviate:
-    image: cr.weaviate.io/semitechnologies/weaviate:1.27.6
+    image: docker.io/semitechnologies/weaviate:1.27.6
     restart: unless-stopped
     environment:
       QUERY_DEFAULTS_LIMIT: 25

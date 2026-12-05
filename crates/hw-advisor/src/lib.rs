@@ -27,8 +27,181 @@ const HOST_TOOLS: &[&str] = &[
 
 const DEFAULT_CN_REGISTRY_MIRRORS: &[&str] = &[
     "https://docker.m.daocloud.io",
+    "https://docker.1ms.run",
+    "https://docker.xuanyuan.me",
     "https://mirror.ccs.tencentyun.com",
 ];
+
+fn render_daemon_mirrors_inline_json() -> String {
+    serde_json::to_string(&serde_json::json!({
+        "registry-mirrors": DEFAULT_CN_REGISTRY_MIRRORS,
+    }))
+    .unwrap_or_else(|_| {
+        "{\"registry-mirrors\":[\"https://docker.m.daocloud.io\",\"https://docker.1ms.run\",\"https://docker.xuanyuan.me\",\"https://mirror.ccs.tencentyun.com\"]}".to_string()
+    })
+}
+
+/// Safely insert or update `docker.registry-mirrors` inside Colima YAML text while preserving
+/// comments and sibling sections/keys.
+pub fn upsert_colima_registry_mirrors_yaml(existing: &str, mirrors: &[&str]) -> String {
+    let lines: Vec<&str> = existing.lines().collect();
+    let mirror_entries = |indent: usize| -> Vec<String> {
+        let key_pad = " ".repeat(indent);
+        let item_pad = " ".repeat(indent + 2);
+        let mut out = vec![format!("{key_pad}registry-mirrors:")];
+        for m in mirrors {
+            out.push(format!("{item_pad}- {m}"));
+        }
+        out
+    };
+
+    // Locate top-level `docker:` section (no leading spaces).
+    let mut docker_idx: Option<usize> = None;
+    let mut docker_inline_empty = false;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed_end = line.trim_end();
+        if trimmed_end.starts_with('#') || trimmed_end.is_empty() {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            if trimmed_end == "docker:" {
+                docker_idx = Some(i);
+                break;
+            }
+            if trimmed_end == "docker: {}" {
+                docker_idx = Some(i);
+                docker_inline_empty = true;
+                break;
+            }
+        }
+    }
+
+    let Some(d_start) = docker_idx else {
+        let mut out: Vec<String> = lines.iter().map(|s| (*s).to_string()).collect();
+        while out.last().is_some_and(|l| l.trim().is_empty()) {
+            out.pop();
+        }
+        if !out.is_empty() {
+            out.push(String::new());
+        }
+        out.push("# managed-by: wpmmcc-dev".to_string());
+        out.push("docker:".to_string());
+        out.extend(mirror_entries(2));
+        return out.join("\n") + "\n";
+    };
+
+    if docker_inline_empty {
+        let mut out: Vec<String> = Vec::with_capacity(lines.len() + mirrors.len() + 2);
+        for (i, line) in lines.iter().enumerate() {
+            if i == d_start {
+                out.push("docker:".to_string());
+                out.extend(mirror_entries(2));
+            } else {
+                out.push((*line).to_string());
+            }
+        }
+        return out.join("\n") + "\n";
+    }
+
+    // Find extent of the top-level `docker:` block.
+    let mut d_end = lines.len();
+    for (i, line) in lines.iter().enumerate().skip(d_start + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            d_end = i;
+            break;
+        }
+    }
+
+    // Determine child indentation (default 2 spaces).
+    let child_indent = lines[d_start + 1..d_end]
+        .iter()
+        .find(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#')
+        })
+        .map(|l| l.chars().take_while(|c| *c == ' ').count().max(2))
+        .unwrap_or(2);
+
+    // Search for existing `registry-mirrors:` inside [d_start + 1 .. d_end).
+    let mut rm_start: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate().take(d_end).skip(d_start + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.chars().take_while(|c| *c == ' ').count();
+        if indent == child_indent
+            && (trimmed == "registry-mirrors:"
+                || trimmed.starts_with("registry-mirrors: ["))
+        {
+            rm_start = Some(i);
+            break;
+        }
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + mirrors.len() + 2);
+    if let Some(rm_idx) = rm_start {
+        let mut rm_end = rm_idx + 1;
+        while rm_end < d_end {
+            let line = lines[rm_end];
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                rm_end += 1;
+                continue;
+            }
+            let indent = line.chars().take_while(|c| *c == ' ').count();
+            if indent <= child_indent && !trimmed.starts_with('-') {
+                break;
+            }
+            rm_end += 1;
+        }
+        for line in &lines[..rm_idx] {
+            out.push((*line).to_string());
+        }
+        out.extend(mirror_entries(child_indent));
+        for line in &lines[rm_end..] {
+            out.push((*line).to_string());
+        }
+    } else {
+        for line in &lines[..=d_start] {
+            out.push((*line).to_string());
+        }
+        out.extend(mirror_entries(child_indent));
+        for line in &lines[d_start + 1..] {
+            out.push((*line).to_string());
+        }
+    }
+
+    out.join("\n") + "\n"
+}
+
+fn configure_colima_yaml_mirrors_in_home(
+    home_dir: Option<&Path>,
+    mirrors: &[&str],
+) -> Result<Option<PathBuf>, String> {
+    let Some(home) = home_dir else {
+        return Ok(None);
+    };
+    let colima_yaml = home.join(".colima").join("default").join("colima.yaml");
+    if !colima_yaml.is_file() {
+        return Ok(None);
+    }
+    let existing = std::fs::read_to_string(&colima_yaml)
+        .map_err(|e| format!("读取 {} 失败: {e}", colima_yaml.display()))?;
+    let updated = upsert_colima_registry_mirrors_yaml(&existing, mirrors);
+    if updated != existing {
+        let backup = colima_yaml.with_file_name("colima.yaml.wpmmcc.bak");
+        std::fs::write(&backup, existing.as_bytes())
+            .map_err(|e| format!("备份 {} 失败: {e}", backup.display()))?;
+        std::fs::write(&colima_yaml, updated.as_bytes())
+            .map_err(|e| format!("写入 {} 失败: {e}", colima_yaml.display()))?;
+    }
+    Ok(Some(colima_yaml))
+}
 
 const CMD_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const CMD_PROBE_POLL: Duration = Duration::from_millis(15);
@@ -366,6 +539,34 @@ pub fn assist_docker_engine(
     extra_bin_dirs: &[PathBuf],
     runtimes_dir: Option<&Path>,
 ) -> DockerAssistReport {
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    assist_docker_engine_with_home(
+        execute,
+        action,
+        preset,
+        memory_mb,
+        cpus,
+        extra_bin_dirs,
+        runtimes_dir,
+        home.as_deref(),
+    )
+}
+
+/// Home-isolated variant of [`assist_docker_engine`] used by tests and `CommandBus` so
+/// Colima YAML auto-configuration scopes strictly to the active profile/home directory.
+#[allow(clippy::too_many_arguments)]
+pub fn assist_docker_engine_with_home(
+    execute: bool,
+    action: &str,
+    preset: &str,
+    memory_mb: Option<u32>,
+    cpus: Option<u32>,
+    extra_bin_dirs: &[PathBuf],
+    runtimes_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> DockerAssistReport {
     let os = env::consts::OS.to_string();
     let arch = env::consts::ARCH.to_string();
     let probe = probe_docker_engine_status(&os, &arch, 16_384, 8, probe_wsl2_status(&os).as_deref(), extra_bin_dirs);
@@ -527,13 +728,15 @@ pub fn assist_docker_engine(
 
     if clean_action == "configure_mirrors" {
         let mirror_path = runtimes_dir.map(|d| d.join("docker").join("daemon-mirrors.json"));
+        let inline_json = render_daemon_mirrors_inline_json();
         let cmds = match os.as_str() {
             "macos" => vec![
-                "# Colima 用户可在 ~/.colima/default/colima.yaml 的 docker.registry-mirrors 写入加速地址后 colima restart".to_string(),
+                "colima restart # 若已配置 ~/.colima/default/colima.yaml 中的 docker.registry-mirrors".to_string(),
             ],
-            "windows" => vec![
-                "wsl -- bash -lc 'sudo mkdir -p /etc/docker && printf \"%s\\n\" \"{\\\"registry-mirrors\\\":[\\\"https://docker.m.daocloud.io\\\",\\\"https://mirror.ccs.tencentyun.com\\\"]}\" | sudo tee /etc/docker/daemon.json && sudo service docker restart'".to_string(),
-            ],
+            "windows" => vec![format!(
+                "wsl -- bash -lc 'sudo mkdir -p /etc/docker && printf \"%s\\n\" {} | sudo tee /etc/docker/daemon.json && sudo service docker restart'",
+                format!("'{inline_json}'")
+            )],
             _ => vec![
                 "sudo mkdir -p /etc/docker && sudo cp <daemon-mirrors.json> /etc/docker/daemon.json && sudo systemctl restart docker".to_string(),
             ],
@@ -549,6 +752,25 @@ pub fn assist_docker_engine(
             }
             let _ = std::fs::write(p, json);
         }
+        let colima_updated = if execute && os == "macos" {
+            configure_colima_yaml_mirrors_in_home(home_dir, DEFAULT_CN_REGISTRY_MIRRORS)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let summary = if execute {
+            if let Some(colima_path) = colima_updated {
+                format!(
+                    "已写入 daemon-mirrors.json 并安全更新 {}（原配置已备份为 colima.yaml.wpmmcc.bak），请执行 `colima restart` 使镜像加速生效。",
+                    colima_path.display()
+                )
+            } else {
+                "已生成并刷新受管 Docker 国内镜像加速模板 daemon-mirrors.json（若未检测到现有 Colima 配置则保持主机配置只读）。".to_string()
+            }
+        } else {
+            "预览模式：将生成 mirrors.json 对应的 Docker daemon 镜像加速配置，并在存在 Colima 配置时备份并写入 docker.registry-mirrors。".to_string()
+        };
         return DockerAssistReport {
             os,
             action: clean_action,
@@ -559,36 +781,50 @@ pub fn assist_docker_engine(
             external_download_urls: vec![],
             managed_tools_installed: vec![],
             mirror_config_path: mirror_path.map(|p| p.to_string_lossy().to_string()),
-            summary: if execute {
-                "已生成并刷新受管 Docker 国内镜像加速模板 daemon-mirrors.json（不覆盖用户自定义全局配置）。".to_string()
-            } else {
-                "预览模式：将生成 mirrors.json 对应的 Docker daemon 镜像加速配置。".to_string()
-            },
+            summary,
         };
     }
 
     // Default: "oss_default" open-source friendly Docker Engine install / bootstrap plan.
     let mut cmds = Vec::new();
+    let inline_json = render_daemon_mirrors_inline_json();
+    let mut colima_note = String::new();
     match os.as_str() {
         "macos" => {
             if find_in_path_with_extra_bins("limactl", extra_bin_dirs).is_none() {
                 cmds.push("brew install lima".to_string());
             }
             let vz_flag = if arch == "aarch64" { " --vm-type vz" } else { "" };
-            let mirror_hint = if use_cn { " # 配合 daemon-mirrors.json 加速镜像拉取" } else { "" };
+            let mirror_hint = if use_cn { " # 已配置 domestic registry-mirrors 加速" } else { "" };
             cmds.push(format!("colima start --cpu {vm_cpus} --memory {vm_mem_gb}{vz_flag}{mirror_hint}"));
+            if execute
+                && use_cn
+                && let Ok(Some(colima_path)) =
+                    configure_colima_yaml_mirrors_in_home(home_dir, DEFAULT_CN_REGISTRY_MIRRORS)
+            {
+                colima_note = format!(
+                    "（已自动将国内加速写入 {} 并保留 .wpmmcc.bak 备份）",
+                    colima_path.display()
+                );
+            }
         }
         "windows" => {
             cmds.push("wsl --install -d Ubuntu --no-launch".to_string());
             cmds.push("wsl -d Ubuntu -- sudo apt-get update && sudo apt-get install -y docker.io docker-compose-v2".to_string());
             if use_cn {
-                cmds.push("wsl -d Ubuntu -- sudo mkdir -p /etc/docker && printf '{\"registry-mirrors\":[\"https://docker.m.daocloud.io\",\"https://mirror.ccs.tencentyun.com\"]}\\n' | sudo tee /etc/docker/daemon.json && sudo service docker restart".to_string());
+                cmds.push(format!(
+                    "wsl -d Ubuntu -- sudo mkdir -p /etc/docker && printf '%s\\n' '{inline_json}' | sudo tee /etc/docker/daemon.json && sudo service docker restart"
+                ));
             }
         }
         _ => {
-            cmds.push("curl -fsSL https://get.docker.com | sh".to_string());
             if use_cn {
-                cmds.push("sudo mkdir -p /etc/docker && printf '{\"registry-mirrors\":[\"https://docker.m.daocloud.io\",\"https://mirror.ccs.tencentyun.com\"]}\\n' | sudo tee /etc/docker/daemon.json".to_string());
+                cmds.push("curl -fsSL https://get.docker.com | bash -s docker --mirror Aliyun".to_string());
+                cmds.push(format!(
+                    "sudo mkdir -p /etc/docker && printf '%s\\n' '{inline_json}' | sudo tee /etc/docker/daemon.json"
+                ));
+            } else {
+                cmds.push("curl -fsSL https://get.docker.com | sh".to_string());
             }
             cmds.push("sudo systemctl enable --now docker && sudo usermod -aG docker \"$USER\"".to_string());
         }
@@ -605,7 +841,9 @@ pub fn assist_docker_engine(
         managed_tools_installed: vec![],
         mirror_config_path: runtimes_dir.map(|d| d.join("docker/daemon-mirrors.json").to_string_lossy().to_string()),
         summary: if execute {
-            "开源 Docker CLI/Compose 组件已校验安装规划，请按主机权限指引启动本地开源容器底座（macOS Colima+Lima / Windows WSL2 Docker CE / Linux Docker CE）。".to_string()
+            format!(
+                "开源 Docker CLI/Compose 组件已校验安装规划，请按主机权限指引启动本地开源容器底座（macOS Colima+Lima / Windows WSL2 Docker CE / Linux Docker CE）{colima_note}。"
+            )
         } else {
             format!(
                 "预览开源友好安装方案（macOS Colima+Lima / Windows WSL2 Docker CE / Linux Docker CE · 推荐容器配额 {vm_mem_mb} MiB / {vm_cpus} vCPU）。"
@@ -1647,5 +1885,64 @@ mod tests {
         assert!(!report.daemon_mirrors_configured);
         assert_eq!(report.installed_agents, vec!["codex".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colima_yaml_mirror_upsert_preserves_comments_and_sibling_keys_and_creates_backup() {
+        // Case 1: Empty config without docker:
+        let out_empty = upsert_colima_registry_mirrors_yaml("cpu: 4\nmemory: 8\n", DEFAULT_CN_REGISTRY_MIRRORS);
+        assert!(out_empty.contains("cpu: 4"));
+        assert!(out_empty.contains("docker:\n  registry-mirrors:\n    - https://docker.m.daocloud.io"));
+        assert!(out_empty.contains("docker.1ms.run"));
+
+        // Case 2: docker: {}
+        let out_braces = upsert_colima_registry_mirrors_yaml("cpu: 2\ndocker: {}\nvmType: vz\n", DEFAULT_CN_REGISTRY_MIRRORS);
+        assert!(out_braces.contains("docker:\n  registry-mirrors:"));
+        assert!(out_braces.contains("vmType: vz"));
+
+        // Case 3: Existing docker: with old registry-mirrors & sibling features
+        let existing = "\
+# Colima config
+cpu: 4
+docker:
+  features:
+    buildkit: true
+  registry-mirrors:
+    - https://old.example.com
+  insecure-registries: []
+memory: 8
+";
+        let out_replace = upsert_colima_registry_mirrors_yaml(existing, DEFAULT_CN_REGISTRY_MIRRORS);
+        assert!(out_replace.contains("# Colima config"));
+        assert!(out_replace.contains("buildkit: true"));
+        assert!(out_replace.contains("insecure-registries: []"));
+        assert!(out_replace.contains("memory: 8"));
+        assert!(!out_replace.contains("https://old.example.com"));
+        assert!(out_replace.contains("https://docker.m.daocloud.io"));
+
+        // Case 4: File-backed backup + atomic write
+        let tmp = env::temp_dir().join(format!(
+            "wpmmcc-colima-yaml-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let colima_dir = tmp.join(".colima").join("default");
+        std::fs::create_dir_all(&colima_dir).unwrap();
+        let yaml_path = colima_dir.join("colima.yaml");
+        std::fs::write(&yaml_path, existing).unwrap();
+        let updated_path = configure_colima_yaml_mirrors_in_home(Some(&tmp), DEFAULT_CN_REGISTRY_MIRRORS)
+            .unwrap()
+            .expect("should update existing colima.yaml");
+        assert_eq!(updated_path, yaml_path);
+        assert_eq!(
+            std::fs::read_to_string(colima_dir.join("colima.yaml.wpmmcc.bak")).unwrap(),
+            existing
+        );
+        let new_body = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(new_body.contains("https://docker.1ms.run"));
+        assert!(!new_body.contains("https://old.example.com"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

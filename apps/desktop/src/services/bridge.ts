@@ -189,12 +189,14 @@ export interface MirrorRaceDto {
   preset: string;
   winner_url: string | null;
   latency_ms: number;
+  layer_summary?: Record<string, boolean>;
   tested: Array<{
     name: string;
     url: string;
     ok: boolean;
     latency_ms: number;
     error: string | null;
+    layer?: string | null;
   }>;
 }
 

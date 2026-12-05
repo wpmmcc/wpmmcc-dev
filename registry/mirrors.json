@@ -40,25 +40,52 @@
     "containers": {
       "registries_cn": [
         "docker.m.daocloud.io",
+        "docker.1ms.run",
+        "docker.xuanyuan.me",
         "mirror.ccs.tencentyun.com"
       ],
       "registries_official": [
         "docker.io",
         "ghcr.io"
-      ]
+      ],
+      "prefix_mirrors_cn": {
+        "ghcr.io": "ghcr.m.daocloud.io",
+        "mcr.microsoft.com": "mcr.m.daocloud.io",
+        "lscr.io": "lscr.m.daocloud.io",
+        "quay.io": "quay.m.daocloud.io",
+        "registry.k8s.io": "k8s.m.daocloud.io"
+      }
     },
     "package_managers": {
       "cn": {
         "NPM_CONFIG_REGISTRY": "https://registry.npmmirror.com",
         "UV_INDEX_URL": "https://pypi.tuna.tsinghua.edu.cn/simple",
+        "UV_PYTHON_INSTALL_MIRROR": "https://registry.npmmirror.com/-/binary/python-build-standalone",
         "PIP_INDEX_URL": "https://pypi.tuna.tsinghua.edu.cn/simple",
-        "GOPROXY": "https://goproxy.cn,direct"
+        "GOPROXY": "https://goproxy.cn,direct",
+        "MISE_NODE_MIRROR_URL": "https://npmmirror.com/mirrors/node/",
+        "CARGO_REGISTRIES_CRATES_IO_PROTOCOL": "sparse",
+        "CARGO_REGISTRIES_CRATES_IO_INDEX": "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/",
+        "RUSTUP_DIST_SERVER": "https://rsproxy.cn",
+        "RUSTUP_UPDATE_ROOT": "https://rsproxy.cn/rustup",
+        "COMPOSER_MIRROR_URL": "https://mirrors.aliyun.com/composer/",
+        "NUGET_MIRROR_URL": "https://nuget.cdn.azure.cn/v3/index.json",
+        "PIXI_CONDA_FORGE_MIRROR": "https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge",
+        "PIXI_PYPI_MIRROR": "https://pypi.tuna.tsinghua.edu.cn/simple"
       },
       "official": {
         "NPM_CONFIG_REGISTRY": "https://registry.npmjs.org",
         "UV_INDEX_URL": "https://pypi.org/simple",
+        "UV_PYTHON_INSTALL_MIRROR": "https://github.com/astral-sh/python-build-standalone/releases/download",
         "PIP_INDEX_URL": "https://pypi.org/simple",
-        "GOPROXY": "https://proxy.golang.org,direct"
+        "GOPROXY": "https://proxy.golang.org,direct",
+        "MISE_NODE_MIRROR_URL": "https://nodejs.org/dist/",
+        "CARGO_REGISTRIES_CRATES_IO_PROTOCOL": "sparse",
+        "CARGO_REGISTRIES_CRATES_IO_INDEX": "sparse+https://index.crates.io/",
+        "RUSTUP_DIST_SERVER": "https://static.rust-lang.org",
+        "RUSTUP_UPDATE_ROOT": "https://static.rust-lang.org/rustup",
+        "COMPOSER_MIRROR_URL": "https://repo.packagist.org",
+        "NUGET_MIRROR_URL": "https://api.nuget.org/v3/index.json"
       }
     },
     "models": {
