@@ -42,19 +42,60 @@ aws s3 cp "${DUMP_FILE}.age" "s3://${OFFSITE_BACKUP_BUCKET}/postgres/"
 Execute `scripts/restore-drill.sh` on a non-production staging instance (or ephemeral Docker Postgres 16 container) **at least weekly** and before every major release:
 
 ```bash
-DUMP_FILE=/var/backups/wpmmcc-postgres/wpmmcc-cloud-latest.dump \
-MIN_USERS=1 \
-/srv/wpmmcc/scripts/restore-drill.sh
+MIN_USERS=1 /srv/wpmmcc/scripts/restore-drill.sh \
+  /path/to/wpmmcc-cloud.sql.gz /path/to/wpmmcc-cloud.sql.gz.sha256
 ```
 
 `scripts/restore-drill.sh` verifies:
-1. Checksum verification (`sha256sum -c` / `shasum -a 256 -c`) if `.sha256` sidecar exists.
-2. Clean restore (`pg_restore --clean --if-exists --no-owner --no-acl`) into an isolated temporary database (`wpmmcc_restore_drill_*`).
-3. **All 12 core tables** exist (`users`, `sessions`, `templates`, `template_grants`, `template_invite_codes`, `orders`, `shared_projects`, `shared_project_members`, `admin_audit_logs`, `membership_grants`, `quota_topup_batches`, `billing_refund_events`).
-4. Applied schema migrations count `>= 6`.
+1. Mandatory SHA-256 sidecar verification and `gzip -t` before restoring.
+2. Restore plain SQL with `psql -v ON_ERROR_STOP=1` into an isolated drill database.
+3. **All 12 core tables** exist (`users`, `sessions`, `memberships`, `relay_quotas`, `billing_orders`, `membership_grants`, `quota_topup_batches`, `billing_refund_events`, `templates`, `template_grants`, `shared_projects`, `admin_audit_logs`).
+4. When present, the `schema_migrations` table records at least six applied migrations.
 5. `users` row count `>= MIN_USERS`.
-6. **Zero foreign-key orphans** across `orders -> users`, `template_grants -> templates`, `shared_project_members -> shared_projects`, `membership_grants -> users`, and `quota_topup_batches -> users`.
-7. Automatic cleanup of the temporary drill database on exit.
+6. **Zero foreign-key orphans** for `billing_orders`, `membership_grants`, and `quota_topup_batches` referencing users.
+7. Automatic cleanup of the temporary drill database unless `KEEP_DRILL_DB=1` is set.
+
+For a local check, run `python3 scripts/run-postgres-prod-e2e.py` with the debug binaries and a local
+Docker engine. It populates a disposable loopback PostgreSQL 16 through commercial and governance
+flows. To use Chromium Portal forms and sandbox payments instead, build the Portal and add
+`--portal-restore`. Both modes run the backup and restore scripts, require a checksum mismatch to
+be rejected, and compare counts and full-row SHA-256 fingerprints for 12 nonempty tables. Neither
+mode connects to production, and the SQL drill does not restore template object storage.
+
+### Local PostgreSQL + S3 template restore drill
+
+Run `python3 -B scripts/verify-template-object-restore-e2e.py` with the debug Cloud API,
+CLI and Desktop binaries, a local Docker engine, and `curl` with AWS SigV4 support.
+Pre-cache `postgres:16-alpine`, `nginx:1.27-alpine`, and the pinned
+[SeaweedFS 4.56](https://github.com/seaweedfs/seaweedfs/releases/tag/4.56) image:
+
+```bash
+docker pull docker.io/chrislusf/seaweedfs@sha256:01e431db4f26c46be5c9a038e52931e7a067066b4d1fa3cbf08f720481f8466d
+```
+
+The drill publishes two versions of one designated paid template through Cloud API with real
+L-C evidence and grants one fixture account access. For each checkpoint it stops the source
+Cloud writer, takes a SQL dump with the existing backup script, and captures the S3 objects
+referenced by that checkpoint's version rows. The manifest records the dump and checksum names,
+versions, object keys and SHA-256 values. The source database and bucket are removed before
+restoring to a separate PostgreSQL instance and a fresh S3 instance per checkpoint.
+
+1. Restore the SQL dump using `restore-drill.sh`. Compare the recovered catalog and version
+   metadata with the manifest and restore verified bytes under the original object keys.
+2. With the recovered Cloud API, obtain a fresh presigned URL as the restored authorized
+   account. Compare download bytes and SHA-256. Anonymous and paid-but-ungranted requests
+   must not receive a URL. The acquire route serves the latest version, so the drill verifies
+   1.0.0 and 1.1.0 at separate recovery points and checks that the newer checkpoint also
+   preserves the historical 1.0.0 object.
+3. With a pinned test registry key, install 1.1.0 using the CLI. Remove only the fixture
+   object, then place the 1.0.0 archive at the 1.1.0 key. The CLI must report the missing
+   object and SHA-256 mismatch respectively, without importing either case.
+
+This uses generated fixture identities and separate loopback endpoints, and removes the
+temporary containers, volumes and backup files. It does not exercise production S3/R2,
+bucket versioning, continuous writes during backup, signer-key continuity, or production
+RTO/RPO. A production recovery plan must preserve its registry signing identity separately
+and pair a consistent database recovery point with the exact object versions it references.
 
 ### Post-Restore Production Smoke Checks
 After restoring into production:

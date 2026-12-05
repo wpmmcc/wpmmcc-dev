@@ -541,17 +541,53 @@ def verify_all(active_services: list[tuple[Path, str]]) -> None:
     )
     log("  verified official-web-headless-cms `docker compose config --quiet`")
 
+    # 7. Smart Container Rules Synthesis (project smart-init + docker compose config --quiet + p2p env-check)
+    log("=== [7/7] Smart Container Rules Synthesis: hardware.iot-cloud (smart-init + p2p env-check) ===")
+    p_smart = WORK_ROOT / "07-smart-iot-cloud"
+    env_smart = run_cli(
+        [
+            "project",
+            "smart-init",
+            "--dir",
+            str(p_smart),
+            "--name",
+            "Smart Telemetry Lab",
+            "--project-type",
+            "hardware",
+            "--archetype",
+            "hardware.iot-cloud",
+            "--capability",
+            "iot.mqtt",
+            "--capability",
+            "iot.dashboard",
+        ]
+    )
+    smart_pid = ((env_smart.get("data") or {}).get("project") or {}).get("project_id")
+    if smart_pid:
+        CREATED_PROJECT_IDS.append(smart_pid)
+    run_cmd(
+        ["docker", "compose", "-f", "deploy/docker-compose.yml", "config", "--quiet"],
+        cwd=p_smart,
+        env={"GRAFANA_ADMIN_PASS": "__dummy_grafana_pass__"},
+        timeout=30,
+    )
+    env_p2p = run_cli(["p2p", "env-check"], project_dir=p_smart)
+    p2p_data = env_p2p.get("data") or {}
+    req_imgs = p2p_data.get("required_compose_images") or []
+    assert any("eclipse-mosquitto:" in img for img in req_imgs), f"Unexpected smart-init images: {req_imgs}"
+    log(f"  verified smart-init compose config + p2p env-check images={req_imgs}")
+
 
 def cleanup_stray_containers() -> None:
     for pid in CREATED_PROJECT_IDS:
         res = run_cmd(
-            ["docker", "ps", "-aq", "--filter", f"name=wpmmcc-{pid}"],
+            ["docker", "ps", "-aq", "--no-trunc", "--filter", f"label=com.docker.compose.project=wpmmcc-{pid}"],
             check=False,
             timeout=20,
         )
         if res.returncode == 0:
             ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-            if ids:
+            if ids and all(re.fullmatch(r"[0-9a-f]{64}", cid) for cid in ids):
                 log(f"Cleaning up stray wpmmcc containers for {pid}: {ids}")
                 run_cmd(["docker", "rm", "-f", *ids], check=False, timeout=30)
 
@@ -578,25 +614,33 @@ def main() -> int:
     )
     ap.add_argument("--cli", default=str(CLI_BIN))
     ap.add_argument("--desktop", default=str(DESKTOP_BIN))
+    ap.add_argument("--report", type=Path, help="Write the result to a new file instead of the repository report")
     args = ap.parse_args()
     KEEP_PROJECTS = bool(args.keep)
-    WORK_ROOT = Path(args.work_root).expanduser().resolve()
+    WORK_ROOT = Path(args.work_root).expanduser().absolute()
     PROFILE_NAME = args.profile
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", PROFILE_NAME) or PROFILE_NAME == "default":
+        ap.error("--profile must be a non-default profile name containing only letters, digits, hyphens or underscores")
     PROFILE_DIR = Path.home() / f".wpmmcc-dev-{PROFILE_NAME}"
     CLI_BIN = Path(args.cli).expanduser().resolve()
     DESKTOP_BIN = Path(args.desktop).expanduser().resolve()
+    out = args.report.expanduser().absolute() if args.report else REPO_ROOT / "docs" / "local-product-qa-deep-containers.json"
+    if args.report and (out.exists() or out.is_symlink()):
+        ap.error("--report must name a new file")
+
+    for path in (WORK_ROOT, PROFILE_DIR):
+        if path.exists() or path.is_symlink():
+            ap.error(f"refusing to reuse existing directory: {path}; choose a new --work-root and --profile")
 
     started_colima = False
     active_services: list[tuple[Path, str]] = []
+    owned_dirs: list[Path] = []
     try:
+        for path in (WORK_ROOT, PROFILE_DIR):
+            path.mkdir(mode=0o700, parents=True)
+            owned_dirs.append(path)
         ensure_cli_binary()
         started_colima = ensure_docker_daemon()
-
-        if WORK_ROOT.exists():
-            shutil.rmtree(WORK_ROOT)
-        if PROFILE_DIR.exists():
-            shutil.rmtree(PROFILE_DIR)
-        WORK_ROOT.mkdir(parents=True, exist_ok=True)
         start_ui_bridge()
 
         verify_all(active_services)
@@ -609,8 +653,8 @@ def main() -> int:
             "project_ids": list(CREATED_PROJECT_IDS),
             "projects": sorted(str(p) for p in WORK_ROOT.iterdir()) if WORK_ROOT.exists() else [],
         }
-        out = REPO_ROOT / "docs" / "local-product-qa-deep-containers.json"
-        out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        with out.open("x" if args.report else "w", encoding="utf-8") as f:
+            f.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
         log(f"Wrote report {out}")
         return 0
     finally:
@@ -639,7 +683,7 @@ def main() -> int:
             if PROFILE_DIR.exists():
                 log(f"  keeping profile data at {PROFILE_DIR}")
         else:
-            for path in (WORK_ROOT, PROFILE_DIR):
+            for path in reversed(owned_dirs):
                 if path.exists():
                     shutil.rmtree(path, ignore_errors=True)
                     log(f"  removed {path}")

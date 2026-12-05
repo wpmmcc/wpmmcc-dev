@@ -33,10 +33,16 @@ import {
   dispatch,
   pickDirectory,
   type AgentAdapterDto,
+  type ArchetypePresetDto,
   type BoardCardDto,
+  type CapabilityAtomDto,
+  type CapabilityCatalogReportDto,
   type ChangeDeltaDto,
   type CloudTemplateItemDto,
+  type ContainerSynthesisPlanDto,
   type DecisionCardDto,
+  type DockerAssistReportDto,
+  type GitDetectionDto,
   type OfficialTemplateSummaryDto,
   type ProfileRuntimeInfo,
   type ProjectBriefDto,
@@ -48,6 +54,7 @@ import {
   type WslAssistReportDto,
 } from "../services/bridge";
 import { defaultBaseDir, joinOsPath } from "../utils/paths";
+import { checkCapabilityHostCompat } from "../utils/capabilityCompat";
 import {
   isNonEmptyDirError,
   isUnsignedTemplateError,
@@ -59,6 +66,7 @@ export type OverviewSection =
   | "mainline"
   | "quickstart"
   | "hardware"
+  | "docker"
   | "runtimes"
   | "wizard"
   | "spec";
@@ -86,7 +94,24 @@ interface PendingL3Action {
 }
 
 type WizardStep = 1 | 2 | 3;
-type TemplateMode = "none" | "official" | "cloud" | "local";
+type TemplateMode = "none" | "official" | "cloud" | "local" | "git";
+
+function GitDetectionDetails({ report }: { report: GitDetectionDto }) {
+  const { t } = useI18n();
+  return (
+    <div className="space-y-1 break-words rounded-lg border border-slate-200 bg-white p-3 text-xs" data-testid="git-detection">
+      <p className="font-semibold">{t(report.clone_ok && report.scan_ok ? "wizardGitScanned" : "wizardGitNeedsAttention")}</p>
+      {report.compose_file && <p>Compose: <code>{report.compose_file}</code></p>}
+      {report.dockerfile && <p>Dockerfile: <code>{report.dockerfile}</code></p>}
+      {report.suggested_port != null && <p>{t("wizardGitSuggestedPort", { port: report.suggested_port })}</p>}
+      {report.candidates.map((candidate) => (
+        <p key={`${candidate.kind}:${candidate.path}`}>{t("wizardGitCandidate")}: <code>{candidate.path}</code></p>
+      ))}
+      {report.env_templates.map((path) => <p key={path}>{t("wizardGitEnvExample")}: <code>{path}</code></p>)}
+      {[...report.errors, ...report.warnings].map((message, index) => <p key={index}>{message}</p>)}
+    </div>
+  );
+}
 
 interface ProfileOption {
   id: ProjectProfile;
@@ -134,6 +159,7 @@ export default function OverviewTab({
   const showMainline = show("mainline");
   const showQuickstart = show("quickstart");
   const showHardware = show("hardware");
+  const showDocker = show("docker");
   const showRuntimes = show("runtimes");
   const showWizard = show("wizard");
   const showSpec = show("spec");
@@ -169,6 +195,18 @@ export default function OverviewTab({
   const [localTplPreview, setLocalTplPreview] = useState<TemplatePreviewDto | null>(null);
   const [localWizardAnswers, setLocalWizardAnswers] = useState<Record<string, string>>({});
   const [wizardBusy, setWizardBusy] = useState(false);
+  const [gitUrl, setGitUrl] = useState("");
+  const [gitBranch, setGitBranch] = useState("");
+  const [gitBaseDir, setGitBaseDir] = useState("");
+  const [gitPreview, setGitPreview] = useState<GitDetectionDto | null>(null);
+  const [containerCatalog, setContainerCatalog] = useState<CapabilityCatalogReportDto | null>(null);
+  const [selectedArchetype, setSelectedArchetype] = useState<string | null>(null);
+  const [selectedCapabilities, setSelectedCapabilities] = useState<string[]>([]);
+  const [showAllCapabilities, setShowAllCapabilities] = useState(false);
+  const [smartScanDir, setSmartScanDir] = useState("");
+  const [smartPlan, setSmartPlan] = useState<ContainerSynthesisPlanDto | null>(null);
+  const [smartPlanBusy, setSmartPlanBusy] = useState(false);
+  const [showSmartPreviewYaml, setShowSmartPreviewYaml] = useState(false);
 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [briefSummary, setBriefSummary] = useState<string | null>(null);
@@ -196,6 +234,8 @@ export default function OverviewTab({
   const [migrateMsg, setMigrateMsg] = useState<string | null>(null);
   const [migrateReport, setMigrateReport] = useState<StorageMigrationReportDto | null>(null);
   const [wslReport, setWslReport] = useState<WslAssistReportDto | null>(null);
+  const [dockerReport, setDockerReport] = useState<DockerAssistReportDto | null>(null);
+  const [dockerBusy, setDockerBusy] = useState(false);
   const [pendingL3, setPendingL3] = useState<PendingL3Action | null>(null);
   const [l3Busy, setL3Busy] = useState(false);
 
@@ -229,11 +269,89 @@ export default function OverviewTab({
         setOfficialTpls((res.data as { templates: OfficialTemplateSummaryDto[] }).templates);
       }
     });
+    void dispatch(null, { command: "container_capabilities_list" }).then((res) => {
+      if (
+        res.ok &&
+        res.data &&
+        typeof res.data === "object" &&
+        "capabilities" in res.data &&
+        "archetypes" in res.data
+      ) {
+        setContainerCatalog(res.data as CapabilityCatalogReportDto);
+      }
+    });
   }, [showWizard]);
 
   useEffect(() => {
     setOfficialCategoryFilter("all");
+    setSelectedArchetype(null);
+    setSelectedCapabilities([]);
+    setSmartPlan(null);
   }, [initProfile]);
+
+  const matchingArchetypes = useMemo(
+    () => (containerCatalog?.archetypes ?? []).filter((a) => a.profile === initProfile),
+    [containerCatalog, initProfile]
+  );
+
+  const selectedArchetypeMeta = useMemo(
+    () => matchingArchetypes.find((a) => a.archetype_id === selectedArchetype) ?? null,
+    [matchingArchetypes, selectedArchetype]
+  );
+
+  const hasSmartRules =
+    selectedArchetype !== null ||
+    selectedCapabilities.length > 0 ||
+    smartScanDir.trim().length > 0;
+
+  useEffect(() => {
+    if (!showWizard || wizardStep !== 3 || templateMode !== "none" || !hasSmartRules) {
+      if (!hasSmartRules) {
+        setSmartPlan(null);
+      }
+      return;
+    }
+    let cancelled = false;
+    const timer = globalThis.setTimeout(() => {
+      setSmartPlanBusy(true);
+      void dispatch(null, {
+        command: "container_rules_synthesize",
+        params: {
+          input: {
+            project_name: initName.trim() || computedSlug,
+            profile: initProfile,
+            archetype: selectedArchetype,
+            capabilities: selectedCapabilities,
+            scan_dir: smartScanDir.trim() || null,
+          },
+        },
+      })
+        .then((res) => {
+          if (cancelled) return;
+          if (res.ok && res.data && typeof res.data === "object" && "workspace_toml" in res.data) {
+            setSmartPlan(res.data as ContainerSynthesisPlanDto);
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setSmartPlanBusy(false);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      globalThis.clearTimeout(timer);
+    };
+  }, [
+    showWizard,
+    wizardStep,
+    templateMode,
+    hasSmartRules,
+    initName,
+    computedSlug,
+    initProfile,
+    selectedArchetype,
+    selectedCapabilities,
+    smartScanDir,
+  ]);
 
   const filteredBuiltinOfficial = useMemo(
     () => officialTpls.filter((tpl) => tpl.profile === initProfile),
@@ -526,6 +644,92 @@ export default function OverviewTab({
     });
   };
 
+  const executeDockerAssist = async (
+    execute: boolean,
+    action: "oss_default" | "start_existing" | "configure_mirrors" | "external_guide"
+  ) => {
+    setDockerBusy(true);
+    try {
+      const res = await dispatch(null, {
+        command: "hw_docker_assist",
+        params: {
+          execute,
+          action,
+          preset: "auto",
+          memory_mb: hwReport?.docker_status?.recommended_vm_memory_mb ?? null,
+          cpus: hwReport?.docker_status?.recommended_vm_cpus ?? null,
+        },
+      });
+      if (res.ok && res.data) {
+        setDockerReport(res.data as DockerAssistReportDto);
+        if (execute) {
+          onProfileChanged?.();
+        }
+      }
+    } finally {
+      setDockerBusy(false);
+    }
+  };
+
+  const handleDockerAssist = (
+    action: "oss_default" | "start_existing" | "configure_mirrors" | "external_guide"
+  ) => {
+    if (action === "external_guide") {
+      void executeDockerAssist(false, "external_guide");
+      return;
+    }
+    const vmQuota = hwReport?.docker_status
+      ? `${hwReport.docker_status.recommended_vm_memory_mb} MiB / ${hwReport.docker_status.recommended_vm_cpus} vCPU`
+      : "auto";
+    if (action === "oss_default") {
+      setPendingL3({
+        title: t("dockerAssistConfirmOssTitle"),
+        description: t("dockerAssistConfirmOssDesc"),
+        targetSummary: `docker + docker-compose + OSS engine (${vmQuota})`,
+        onConfirm: async () => {
+          await executeDockerAssist(true, "oss_default");
+        },
+      });
+      return;
+    }
+    if (action === "start_existing") {
+      setPendingL3({
+        title: t("dockerAssistConfirmWakeTitle"),
+        description: t("dockerAssistConfirmWakeDesc"),
+        targetSummary: `wake container engine (${vmQuota})`,
+        onConfirm: async () => {
+          await executeDockerAssist(true, "start_existing");
+        },
+      });
+      return;
+    }
+    setPendingL3({
+      title: t("dockerAssistConfirmMirrorsTitle"),
+      description: t("dockerAssistConfirmMirrorsDesc"),
+      targetSummary: "docker/daemon-mirrors.json",
+      onConfirm: async () => {
+        await executeDockerAssist(true, "configure_mirrors");
+      },
+    });
+  };
+
+  const handleSelectArchetype = (preset: ArchetypePresetDto | null) => {
+    if (!preset) {
+      setSelectedArchetype(null);
+      setSelectedCapabilities([]);
+      setSmartPlan(null);
+      return;
+    }
+    setSelectedArchetype(preset.archetype_id);
+    setSelectedCapabilities([...preset.default_capabilities]);
+  };
+
+  const handleToggleCapability = (capId: string) => {
+    setSelectedCapabilities((prev) =>
+      prev.includes(capId) ? prev.filter((id) => id !== capId) : [...prev, capId]
+    );
+  };
+
   const handleProposeSpec = async () => {
     const targetDir = projectDir;
     if (!targetDir.trim() || !specTitle.trim()) return;
@@ -585,11 +789,28 @@ export default function OverviewTab({
     const name = initName.trim();
     if (!dest || !name) return;
     setWizardBusy(true);
+    const makeInitReq = (overwrite: boolean) =>
+      hasSmartRules
+        ? {
+            command: "project_smart_init" as const,
+            params: {
+              dir: dest,
+              input: {
+                project_name: name,
+                profile: initProfile,
+                archetype: selectedArchetype,
+                capabilities: selectedCapabilities,
+                scan_dir: smartScanDir.trim() || null,
+              },
+              overwrite,
+            },
+          }
+        : {
+            command: "project_init" as const,
+            params: { dir: dest, name, profile: initProfile, overwrite },
+          };
     try {
-      const res = await dispatch(null, {
-        command: "project_init",
-        params: { dir: dest, name, profile: initProfile, overwrite: false },
-      });
+      const res = await dispatch(null, makeInitReq(false));
       if (res.ok) {
         onSelectProjectDir(dest);
         onProjectsChanged();
@@ -602,10 +823,7 @@ export default function OverviewTab({
           confirmLabel: t("safetyCtrlOverwriteConfirmBtn"),
           danger: true,
           onConfirm: async () => {
-            const retry = await dispatch(null, {
-              command: "project_init",
-              params: { dir: dest, name, profile: initProfile, overwrite: true },
-            });
+            const retry = await dispatch(null, makeInitReq(true));
             if (retry.ok) {
               onSelectProjectDir(dest);
               onProjectsChanged();
@@ -624,6 +842,43 @@ export default function OverviewTab({
           t("wizardInitFailed", { message: res.error?.message ?? t("issuesUnknownError") })
         );
       }
+    } finally {
+      setWizardBusy(false);
+    }
+  };
+
+  const handleGitScan = async (createProject: boolean) => {
+    const repoUrl = gitUrl.trim();
+    const dest = initDir.trim();
+    const name = initName.trim();
+    if (!repoUrl || (createProject && (!dest || !name || !gitPreview))) return;
+    setWizardBusy(true);
+    setStatusMsg(null);
+    try {
+      const res = await dispatch(null, {
+        command: "github_soft_scan",
+        params: {
+          repo_url: repoUrl,
+          branch: gitBranch.trim() || null,
+          base_dir: gitBaseDir.trim(),
+          dest_dir: createProject ? dest : null,
+          ensure_governance: createProject,
+          project_name: createProject ? name : null,
+          project_profile: createProject ? initProfile : null,
+        },
+      });
+      const data = res.data as { detection?: GitDetectionDto; project_dir?: string } | null;
+      if (!res.ok || !data?.detection || (createProject && !data.project_dir)) {
+        setStatusMsg(t("wizardGitFailed", { message: res.error?.message ?? t("issuesUnknownError") }));
+        return;
+      }
+      setGitPreview(data.detection);
+      if (createProject && data.project_dir) {
+        onSelectProjectDir(data.project_dir);
+        onProjectsChanged();
+      }
+    } catch (error) {
+      setStatusMsg(t("wizardGitFailed", { message: error instanceof Error ? error.message : String(error) }));
     } finally {
       setWizardBusy(false);
     }
@@ -1052,6 +1307,13 @@ export default function OverviewTab({
 
   return (
     <div className="space-y-6">
+      {showMainline && briefData?.github_detection && (
+        <section className="space-y-2">
+          <h2 className="text-sm font-semibold">{t("wizardGitTitle")}</h2>
+          <GitDetectionDetails report={briefData.github_detection} />
+          <p className="text-xs text-slate-600">{t("wizardGitReviewBeforeRun")}</p>
+        </section>
+      )}
       {/* 6-Step Beginner Mainline Guide Bar */}
       {showMainline && (
       <section className="rounded-2xl border border-emerald-200 bg-gradient-to-r from-emerald-50 via-teal-50/70 to-sky-50/60 p-4 shadow-sm">
@@ -1299,6 +1561,184 @@ export default function OverviewTab({
       </section>
       )}
 
+      {/* Unified Docker Engine Detection & OSS Bootstrap */}
+      {showDocker && (
+      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        {hwReport?.docker_status ? (
+          <div
+            data-testid="docker-engine-status-card"
+            className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold text-slate-900">
+                <Sparkles className="h-4 w-4 text-emerald-600" />
+                <span>{t("dockerEngineCardTitle")}</span>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                  hwReport.docker_status.daemon_reachable
+                    ? "bg-emerald-100 text-emerald-800"
+                    : hwReport.docker_status.cli_available
+                      ? "bg-amber-100 text-amber-900"
+                      : "bg-rose-100 text-rose-800"
+                }`}
+              >
+                {hwReport.docker_status.daemon_reachable
+                  ? t("dockerStatusReadyBadge")
+                  : hwReport.docker_status.cli_available
+                    ? t("dockerStatusStoppedBadge")
+                    : t("dockerStatusMissingBadge")}
+              </span>
+            </div>
+
+            <p className="text-[11px] leading-relaxed text-slate-700">
+              {hwReport.docker_status.summary}
+            </p>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div className="rounded-lg border border-slate-200 bg-white p-2.5">
+                <div className="text-[11px] text-slate-500">
+                  {t("dockerDetectedProvidersLabel")}
+                </div>
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {hwReport.docker_status.detected_providers.length > 0 ? (
+                    hwReport.docker_status.detected_providers.map((p) => (
+                      <span
+                        key={p}
+                        className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[11px] text-emerald-800"
+                      >
+                        {p}
+                      </span>
+                    ))
+                  ) : (
+                    <span className="text-[11px] text-slate-400">
+                      {t("dockerNoneDetected")}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-white p-2.5">
+                <div className="text-[11px] text-slate-500">
+                  {t("dockerRecommendedPlanLabel")}
+                </div>
+                <div className="mt-1 font-mono text-[11px] font-semibold text-slate-800">
+                  {hwReport.docker_status.recommended_oss_plan}
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-white p-2.5">
+                <div className="text-[11px] text-slate-500">
+                  {t("dockerRecommendedQuotaLabel")}
+                </div>
+                <div className="mt-1 font-mono text-[11px] font-semibold text-slate-800">
+                  {hwReport.docker_status.recommended_vm_memory_mb} MiB /{" "}
+                  {hwReport.docker_status.recommended_vm_cpus} vCPU
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                data-testid="docker-install-oss-btn"
+                disabled={dockerBusy}
+                onClick={() => handleDockerAssist("oss_default")}
+                className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {t("dockerInstallOssBtn")}
+              </button>
+              <button
+                type="button"
+                disabled={dockerBusy}
+                onClick={() => handleDockerAssist("start_existing")}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                {t("dockerStartExistingBtn")}
+              </button>
+              <button
+                type="button"
+                disabled={dockerBusy}
+                onClick={() => handleDockerAssist("configure_mirrors")}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                {t("dockerConfigureMirrorsBtn")}
+              </button>
+              <button
+                type="button"
+                disabled={dockerBusy}
+                onClick={() => handleDockerAssist("external_guide")}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                {t("dockerExternalGuideBtn")}
+              </button>
+            </div>
+
+            {dockerReport && (
+              <div className="space-y-1.5 rounded-lg border border-emerald-200 bg-white p-3 text-[11px] text-slate-800">
+                <p className="font-medium">{dockerReport.summary}</p>
+                {dockerReport.managed_tools_installed.length > 0 && (
+                  <p>
+                    {t("dockerInstalledToolsLabel")}:{" "}
+                    <code className="font-mono text-emerald-800">
+                      {dockerReport.managed_tools_installed.join(", ")}
+                    </code>
+                  </p>
+                )}
+                {dockerReport.mirror_config_path && (
+                  <p className="break-all">
+                    {t("dockerMirrorPathLabel")}:{" "}
+                    <code className="font-mono text-slate-700">
+                      {dockerReport.mirror_config_path}
+                    </code>
+                  </p>
+                )}
+                {dockerReport.commands_to_run.length > 0 && (
+                  <div>
+                    <div className="font-medium text-slate-600">
+                      {t("dockerCommandsPreviewLabel")}:
+                    </div>
+                    <pre className="mt-1 overflow-x-auto rounded bg-slate-900 p-2 font-mono text-[10px] text-slate-100">
+                      {dockerReport.commands_to_run.join("\n")}
+                    </pre>
+                  </div>
+                )}
+                {dockerReport.external_download_urls.length > 0 && (
+                  <div>
+                    <div className="font-medium text-slate-600">
+                      {t("dockerExternalUrlsLabel")}:
+                    </div>
+                    <ul className="mt-1 list-disc space-y-0.5 pl-4 font-mono text-emerald-800">
+                      {dockerReport.external_download_urls.map((u) => (
+                        <li key={u} className="break-all">
+                          {u}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {hwReport.docker_status.native_os_boundaries.length > 0 && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-2.5 text-[11px] text-amber-950">
+                <div className="mb-1 font-semibold">{t("dockerBoundariesTitle")}</div>
+                <ul className="list-disc space-y-0.5 pl-4">
+                  {hwReport.docker_status.native_os_boundaries.map((b, idx) => (
+                    <li key={idx}>{b}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        ) : (
+          <p className="text-sm text-slate-500">{t("hwDoctorProbing")}</p>
+        )}
+      </section>
+      )}
+
       {/* Managed Runtimes 1-Click Installer */}
       {showRuntimes && (
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
@@ -1512,6 +1952,52 @@ export default function OverviewTab({
                   );
                 })}
               </div>
+              {matchingArchetypes.length > 0 && (
+                <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                  <div className="font-semibold text-slate-800">
+                    {t("wizardArchetypeLabel")}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectArchetype(null)}
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                        selectedArchetype === null
+                          ? "border-emerald-500 bg-emerald-50 text-emerald-900"
+                          : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                      }`}
+                    >
+                      {t("wizardArchetypeAuto")}
+                    </button>
+                    {matchingArchetypes.map((arch) => {
+                      const active = selectedArchetype === arch.archetype_id;
+                      return (
+                        <button
+                          key={arch.archetype_id}
+                          type="button"
+                          title={arch.description}
+                          onClick={() => handleSelectArchetype(arch)}
+                          className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                            active
+                              ? "border-emerald-500 bg-emerald-50 text-emerald-900"
+                              : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                          }`}
+                        >
+                          {arch.display_name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {selectedArchetypeMeta && (
+                    <p className="text-[11px] text-slate-600">
+                      {selectedArchetypeMeta.description}
+                      {selectedArchetypeMeta.host_native_note
+                        ? ` (${selectedArchetypeMeta.host_native_note})`
+                        : ""}
+                    </p>
+                  )}
+                </div>
+              )}
               <div className="flex justify-end">
                 <button
                   type="button"
@@ -1612,7 +2098,7 @@ export default function OverviewTab({
               </div>
 
               {/* Template Mode Selector */}
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
                 {(
                   [
                     { id: "none" as TemplateMode, label: t("wizardModeNone"), icon: FolderPlus },
@@ -1623,6 +2109,7 @@ export default function OverviewTab({
                     },
                     { id: "cloud" as TemplateMode, label: t("wizardModeCloud"), icon: Cloud },
                     { id: "local" as TemplateMode, label: t("wizardModeLocal"), icon: Archive },
+                    { id: "git" as TemplateMode, label: t("wizardGitTitle"), icon: FolderGit2 },
                   ] as const
                 ).map((mode) => {
                   const Icon = mode.icon;
@@ -1649,14 +2136,243 @@ export default function OverviewTab({
               {templateMode === "none" && (
                 <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
                   <p className="text-slate-600">{t("wizardModeNoneDesc")}</p>
+
+                  {containerCatalog && (
+                    <div className="space-y-2.5 rounded-xl border border-emerald-200 bg-white p-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                          <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
+                          <span>{t("wizardSmartBlueprintTitle")}</span>
+                        </div>
+                        <span className="text-[11px] text-emerald-700">
+                          {t("wizardCapsSelectedCount", {
+                            count: selectedCapabilities.length,
+                          })}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-600">
+                        {t("wizardSmartBlueprintDesc")}
+                      </p>
+
+                      {matchingArchetypes.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {matchingArchetypes.map((arch) => {
+                            const active = selectedArchetype === arch.archetype_id;
+                            return (
+                              <button
+                                key={arch.archetype_id}
+                                type="button"
+                                onClick={() =>
+                                  handleSelectArchetype(active ? null : arch)
+                                }
+                                className={`rounded-md border px-2 py-0.5 text-[11px] ${
+                                  active
+                                    ? "border-emerald-500 bg-emerald-50 font-medium text-emerald-900"
+                                    : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                                }`}
+                              >
+                                {arch.display_name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-slate-700">
+                          {t("wizardScanDirLabel")}
+                        </label>
+                        <div className="flex gap-2">
+                          <input
+                            value={smartScanDir}
+                            onChange={(e) => setSmartScanDir(e.target.value)}
+                            placeholder={t("wizardScanDirPlaceholder")}
+                            className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void pickDirectory().then((p) => {
+                                if (p) setSmartScanDir(p);
+                              })
+                            }
+                            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 hover:bg-slate-100"
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap gap-1.5">
+                          {(showAllCapabilities
+                            ? containerCatalog.capabilities
+                            : containerCatalog.capabilities.slice(0, 12)
+                          ).map((cap: CapabilityAtomDto) => {
+                            const checked = selectedCapabilities.includes(cap.capability_id);
+                            const compat = checkCapabilityHostCompat(cap, hwReport);
+                            const compatLabel =
+                              compat.reason === "low_ram"
+                                ? t("wizardCapCompatLowRam")
+                                : compat.reason === "needs_docker"
+                                  ? t("wizardCapCompatNoDocker")
+                                  : compat.reason === "no_nvidia"
+                                    ? t("wizardCapCompatNoGpu")
+                                    : null;
+                            return (
+                              <button
+                                key={cap.capability_id}
+                                type="button"
+                                title={`${cap.image} (${cap.default_resources.mem_limit_mb} MiB)`}
+                                onClick={() => handleToggleCapability(cap.capability_id)}
+                                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition ${
+                                  checked
+                                    ? "border-emerald-500 bg-emerald-600 text-white"
+                                    : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+                                }`}
+                              >
+                                <span>{cap.display_name}</span>
+                                {compatLabel && (
+                                  <span
+                                    className={`rounded px-1 py-0.2 text-[9px] font-medium ${
+                                      checked
+                                        ? "bg-white/20 text-white"
+                                        : "bg-amber-100 text-amber-900"
+                                    }`}
+                                  >
+                                    {compatLabel}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {containerCatalog.capabilities.length > 12 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAllCapabilities((prev) => !prev)}
+                            className="text-[11px] font-medium text-emerald-700 underline hover:text-emerald-900"
+                          >
+                            {t("wizardShowAllCapsBtn", {
+                              count: containerCatalog.capabilities.length,
+                            })}
+                          </button>
+                        )}
+                      </div>
+
+                      {smartPlanBusy && (
+                        <p className="text-[11px] text-slate-500">
+                          {t("wizardSynthesizingLabel")}
+                        </p>
+                      )}
+
+                      {smartPlan && (
+                        <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-[11px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2 font-medium text-slate-800">
+                            <span>
+                              {t("wizardEstimatedResources", {
+                                mem: smartPlan.estimated_memory_mb,
+                                cpu: (smartPlan.estimated_cpu_millis / 1000).toFixed(2),
+                              })}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setShowSmartPreviewYaml((prev) => !prev)}
+                              className="text-emerald-700 underline"
+                            >
+                              {t("wizardTogglePreviewYaml")}
+                            </button>
+                          </div>
+                          {smartPlan.detected_frameworks.length > 0 && (
+                            <p className="text-emerald-800">
+                              {t("wizardDetectedFrameworks", {
+                                frameworks: smartPlan.detected_frameworks.join(", "),
+                              })}
+                            </p>
+                          )}
+                          {smartPlan.advisories.map((adv, idx) => (
+                            <div
+                              key={`${adv.code}-${idx}`}
+                              className={`rounded px-2 py-1 ${
+                                adv.severity === "blocked_os"
+                                  ? "border border-rose-200 bg-rose-50 text-rose-900"
+                                  : adv.severity === "warn"
+                                    ? "border border-amber-200 bg-amber-50 text-amber-900"
+                                    : "border border-slate-200 bg-white text-slate-700"
+                              }`}
+                            >
+                              <code className="mr-1 font-mono text-[10px]">{adv.code}</code>
+                              {adv.message}
+                            </div>
+                          ))}
+                          {showSmartPreviewYaml && (
+                            <div className="space-y-1.5">
+                              <pre className="max-h-36 overflow-auto rounded bg-slate-900 p-2 font-mono text-[10px] text-slate-100">
+                                {smartPlan.workspace_toml}
+                              </pre>
+                              {smartPlan.compose_yml && (
+                                <pre className="max-h-36 overflow-auto rounded bg-slate-900 p-2 font-mono text-[10px] text-emerald-200">
+                                  {smartPlan.compose_yml}
+                                </pre>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <button
                     type="button"
                     disabled={wizardBusy}
                     onClick={() => void handleInitBlank()}
                     className="w-full rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
                   >
-                    {wizardBusy ? "..." : t("wizardCreateBlankBtn")}
+                    {wizardBusy
+                      ? "..."
+                      : hasSmartRules
+                        ? t("wizardCreateSmartBtn")
+                        : t("wizardCreateBlankBtn")}
                   </button>
+                </div>
+              )}
+
+              {templateMode === "git" && (
+                <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                  <p className="text-slate-600">{t("wizardGitHint")}</p>
+                  {([
+                    ["wizardGitUrl", gitUrl, setGitUrl],
+                    ["wizardGitBranch", gitBranch, setGitBranch],
+                    ["wizardGitBase", gitBaseDir, setGitBaseDir],
+                  ] as const).map(([label, value, setValue]) => (
+                    <label key={label} className="block space-y-1">
+                      <span className="font-medium">{t(label)}</span>
+                      <input
+                        type={label === "wizardGitUrl" ? "url" : "text"}
+                        value={value}
+                        disabled={wizardBusy}
+                        onChange={(event) => {
+                          setValue(event.target.value);
+                          setGitPreview(null);
+                        }}
+                        className="w-full rounded-lg border border-slate-200 bg-white p-2"
+                      />
+                    </label>
+                  ))}
+                  {gitPreview && <GitDetectionDetails report={gitPreview} />}
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" disabled={wizardBusy || !gitUrl.trim()}
+                      onClick={() => void handleGitScan(false)}
+                      className="rounded-lg border border-slate-300 bg-white px-3 py-2 font-medium disabled:opacity-50">
+                      {t("wizardGitScan")}
+                    </button>
+                    <button type="button" disabled={wizardBusy || !gitPreview}
+                      onClick={() => void handleGitScan(true)}
+                      className="rounded-lg bg-slate-900 px-3 py-2 font-medium text-white disabled:opacity-50">
+                      {t(gitPreview && (!gitPreview.clone_ok || !gitPreview.scan_ok) ? "wizardGitRecover" : "wizardGitImport")}
+                    </button>
+                  </div>
+                  {wizardBusy && <p role="status">{t("wizardGitBusy")}</p>}
                 </div>
               )}
 

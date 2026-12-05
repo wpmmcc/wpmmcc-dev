@@ -819,6 +819,7 @@ paths:
       tags: [Templates]
       summary: Publish a new template package from JSON base64 payload
       operationId: publishTemplate
+      description: The decoded package limit is 64 MiB. The full JSON request may be at most 90,527,064 bytes.
       security:
         - BearerAuth: []
       requestBody:
@@ -834,6 +835,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PublishTemplateResp"
+        "413":
+          $ref: "#/components/responses/ErrorTemplateUploadTooLarge"
         "400":
           $ref: "#/components/responses/ErrorBadRequest"
         "401":
@@ -850,9 +853,16 @@ paths:
       tags: [Templates]
       summary: Publish a new template package from raw ZSTD binary upload
       operationId: uploadTemplate
+      description: The raw compressed package may be at most 64 MiB (67,108,864 bytes).
       security:
         - BearerAuth: []
       parameters:
+        - name: X-Validation-Bundle
+          in: header
+          required: true
+          description: Percent-encoded validation JSON. Community requires L-B or higher; paid requires a trusted L-C attestation.
+          schema:
+            type: string
         - name: X-Template-Slug
           in: header
           required: true
@@ -917,6 +927,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PublishTemplateResp"
+        "413":
+          $ref: "#/components/responses/ErrorTemplateUploadTooLarge"
         "400":
           $ref: "#/components/responses/ErrorBadRequest"
         "401":
@@ -933,9 +945,16 @@ paths:
       tags: [Templates]
       summary: Publish a new SemVer version for an existing user-owned template
       operationId: publishTemplateVersion
+      description: The raw or Base64-decoded package limit is 64 MiB. The full JSON request may be at most 90,527,064 bytes.
       security:
         - BearerAuth: []
       parameters:
+        - name: X-Validation-Bundle
+          in: header
+          required: false
+          description: Required for raw uploads (percent-encoded validation JSON); JSON uploads use validation_bundle.
+          schema:
+            type: string
         - name: id
           in: path
           required: true
@@ -969,6 +988,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PublishVersionResp"
+        "413":
+          $ref: "#/components/responses/ErrorTemplateUploadTooLarge"
         "400":
           $ref: "#/components/responses/ErrorBadRequest"
         "401":
@@ -1671,6 +1692,7 @@ paths:
       tags: [Admin]
       summary: Publish a new official template from JSON base64 payload
       operationId: adminPublishOfficialTemplate
+      description: The decoded package limit is 64 MiB. The full JSON request may be at most 90,527,064 bytes.
       security:
         - AdminSecretAuth: []
         - AdminSecretAuth: []
@@ -1694,6 +1716,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PublishTemplateResp"
+        "413":
+          $ref: "#/components/responses/ErrorTemplateUploadTooLarge"
         "400":
           $ref: "#/components/responses/ErrorBadRequest"
         "401":
@@ -1708,11 +1732,18 @@ paths:
       tags: [Admin]
       summary: Publish a new official template from raw ZSTD binary upload
       operationId: adminUploadOfficialTemplate
+      description: The raw compressed package may be at most 64 MiB (67,108,864 bytes).
       security:
         - AdminSecretAuth: []
         - AdminSecretAuth: []
           AdminTotpAuth: []
       parameters:
+        - name: X-Validation-Bundle
+          in: header
+          required: true
+          description: Percent-encoded, trusted L-C validation JSON for this exact archive and version.
+          schema:
+            type: string
         - name: X-Admin-Actor
           in: header
           required: false
@@ -1777,6 +1808,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PublishTemplateResp"
+        "413":
+          $ref: "#/components/responses/ErrorTemplateUploadTooLarge"
         "400":
           $ref: "#/components/responses/ErrorBadRequest"
         "401":
@@ -1791,11 +1824,18 @@ paths:
       tags: [Admin]
       summary: Publish a new SemVer version for an official template
       operationId: adminPublishOfficialVersion
+      description: The raw or Base64-decoded package limit is 64 MiB. The full JSON request may be at most 90,527,064 bytes.
       security:
         - AdminSecretAuth: []
         - AdminSecretAuth: []
           AdminTotpAuth: []
       parameters:
+        - name: X-Validation-Bundle
+          in: header
+          required: false
+          description: Required for raw uploads (percent-encoded, trusted L-C validation JSON); JSON uploads use validation_bundle.
+          schema:
+            type: string
         - name: id
           in: path
           required: true
@@ -1834,6 +1874,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PublishVersionResp"
+        "413":
+          $ref: "#/components/responses/ErrorTemplateUploadTooLarge"
         "400":
           $ref: "#/components/responses/ErrorBadRequest"
         "401":
@@ -2593,7 +2635,7 @@ components:
     BearerAuth:
       type: http
       scheme: bearer
-      description: Session token (`Authorization: Bearer wpt_...`)
+      description: "Session token (`Authorization: Bearer wpt_...`)"
     AdminSecretAuth:
       type: apiKey
       in: header
@@ -2623,6 +2665,12 @@ components:
   responses:
     ErrorBadRequest:
       description: Invalid request parameters or malformed payload
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ErrorTemplateUploadTooLarge:
+      description: Template upload exceeds the raw or Base64-decoded 64 MiB limit or the JSON request cap. Error code is PAYLOAD_TOO_LARGE.
       content:
         application/json:
           schema:
@@ -2703,6 +2751,7 @@ components:
       type: string
       enum:
         - BAD_REQUEST
+        - PAYLOAD_TOO_LARGE
         - UNAUTHORIZED
         - FORBIDDEN
         - PAYMENT_REQUIRED
@@ -3585,7 +3634,7 @@ components:
 
     PublishTemplateReq:
       type: object
-      required: [slug, name, profile, visibility, version, tplpkg_b64]
+      required: [slug, name, profile, visibility, version, tplpkg_b64, validation_bundle]
       properties:
         slug:
           type: string
@@ -3605,6 +3654,8 @@ components:
         tplpkg_b64:
           type: string
           format: byte
+        validation_bundle:
+          $ref: "#/components/schemas/TemplateValidationBundle"
         category:
           type: string
           nullable: true
@@ -3622,7 +3673,7 @@ components:
 
     AdminPublishOfficialReq:
       type: object
-      required: [slug, name, profile, version, tplpkg_b64]
+      required: [slug, name, profile, version, tplpkg_b64, validation_bundle]
       properties:
         slug:
           type: string
@@ -3642,6 +3693,8 @@ components:
         tplpkg_b64:
           type: string
           format: byte
+        validation_bundle:
+          $ref: "#/components/schemas/TemplateValidationBundle"
         category:
           type: string
           nullable: true
@@ -3708,7 +3761,7 @@ components:
 
     PublishVersionReq:
       type: object
-      required: [version, tplpkg_b64]
+      required: [version, tplpkg_b64, validation_bundle]
       properties:
         version:
           type: string
@@ -3718,6 +3771,89 @@ components:
         tplpkg_b64:
           type: string
           format: byte
+        validation_bundle:
+          $ref: "#/components/schemas/TemplateValidationBundle"
+
+    TemplateValidationBundle:
+      type: object
+      description: Evidence exported for the exact package bytes, manifest template_id and version. Community requires instantiate or env_live; official and paid require env_live. Every env_live bundle requires a trusted validation attestation, regardless of upload encoding.
+      required: [schema_version, template_id, version, package_sha256, level, recipe_valid, parser_contract_version, created_at, client_attestation]
+      properties:
+        schema_version:
+          type: string
+        template_id:
+          type: string
+        version:
+          type: string
+        package_sha256:
+          type: string
+          pattern: "^[0-9a-fA-F]{64}$"
+        package_blake3:
+          type: string
+          nullable: true
+        level:
+          type: string
+          enum: [instantiate, env_live]
+        recipe_valid:
+          type: boolean
+          enum: [true]
+        parser_contract_version:
+          type: string
+          description: Must be 1.1 for env_live.
+        created_at:
+          type: string
+        client_attestation:
+          type: string
+          description: L-B accepts a local validation marker. L-C requires wpmmcc-validation-ed25519-v1 with the SHA-256 ID of a server-pinned verifier key and a Base64 Ed25519 signature over the domain-separated canonical bundle, excluding this field. This key is separate from the registry download key.
+        host:
+          type: object
+          description: L-C requires nonempty os, arch and engine_version, and engine=docker.
+          additionalProperties:
+            type: string
+        smoke_results:
+          type: array
+          description: L-C requires nonempty, distinct passing results matching Compose services in the archived recipe and covering all required services. Placeholders, unrelated IDs and uncovered required services are not accepted.
+          items:
+            type: object
+            required: [service_id, passed]
+            properties:
+              service_id:
+                type: string
+              passed:
+                type: boolean
+              detail:
+                type: string
+              image_ref:
+                type: string
+              image_digest:
+                type: string
+                pattern: "^sha256:[0-9a-fA-F]{64}$"
+                description: Image content ID observed on the primary target container, not a registry manifest digest.
+              readiness:
+                type: string
+                enum: [loopback_http+actual_publish, docker_container_healthy]
+              containers:
+                type: array
+                minItems: 1
+                description: L-C evidence for target and dependency containers. IDs must be distinct across the bundle, and the primary image pair must match an entry.
+                items:
+                  type: object
+                  required: [container_id, compose_service, image_ref, image_digest]
+                  properties:
+                    container_id:
+                      type: string
+                      pattern: "^[0-9a-fA-F]{64}$"
+                    compose_service:
+                      type: string
+                    image_ref:
+                      type: string
+                    image_digest:
+                      type: string
+                      pattern: "^sha256:[0-9a-fA-F]{64}$"
+        warnings:
+          type: array
+          items:
+            type: string
 
     PublishVersionResp:
       type: object

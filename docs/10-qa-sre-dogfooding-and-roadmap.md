@@ -19,7 +19,7 @@
 | **L1：契约一致性与合规** | `cargo-deny` 校验零 GPL/AGPL 核心依赖；校验 `protocol` → `tauri-specta` (`bindings.ts`)、CLI `--json`、`rmcp` Schema 无漂移；校验前端 i18n 双语键全覆盖 | 每次 PR（< 3 分钟） |
 | **L2：安全与权限渗透** | 遍历所有 **L3 高危指令**，断言在 `wpmmcc-dev-mcp` 工具表绝对不存在，且非交互 CLI 必定返回 `AUTH_HUMAN_APPROVAL_REQUIRED`；测试路径穿越、软链接逃逸、密钥脱敏、P2P 远程执行未授权拦截 | 每次 PR |
 | **L3：Mock Agent 与多并发闭环** | 模拟多 Agent 并发调用：`立项澄清 → 冻结 → 提测软告警 → Issue 抢锁 → 活模板升级不覆盖用户代码 → 1 万条 ACL 权限鉴权压测` | 每次 PR |
-| **L4：真实多引擎环境 E2E** | GitHub Runner 实测 Podman / Mise / uv / Caddy / Axum 反代抓错探针的真实拉起、健康检查与内存释放 | 每日夜间 & 发版前 |
+| **L4：真实多引擎环境 E2E** | GitHub Runner 实测 Docker Compose / Mise / uv / Caddy / Axum 反代抓错探针的真实拉起、健康检查与内存释放（`recipe-parser` 保留 `podman-compose` 别名兼容） | 每日夜间 & 发版前 |
 | **L5：P2P 弱网与计费精度压测** | 模拟对称 NAT 强迫切入 `app-relay`，实测 **10 Mbps 令牌桶限速误差**、断点续传、以及 **字节计量与账本扣减误差 `< 1%`** | 每次云端/中转发版前 |
 | **L6：六平台装卸更新全生命周期** | 在 6 目标平台实测：**静默安装 → `--smoke-test` → 本地 Mock Server 离线模拟 `v0.1→v0.2` 公钥验签热更新 → 卸载并断言用户项目目录 100% 未被删** | 每次发版必跑硬门禁 |
 
@@ -89,6 +89,10 @@ flowchart LR
 | 阶段 | 核心交付里程碑 (Definition of Done) |
 |---|---|
 | **Phase 0：底座与门禁先行** | 初始化全新 Monorepo；跑通 `protocol -> core-bus -> app-cli + app-mcp(rmcp) + Tauri 2 (tauri-specta)` 四端薄壳与 `--profile` 隔离；立起 `cargo-deny` 许可证门禁、L3 越权门禁及 **6 平台** GitHub Actions 打包框架 |
-| **Phase 1：免费版 MVP（免登录上线）** | 完成 `hw-advisor`（含 GPU/WSL2/C 盘搬家）、`Podman + Mise + uv + Pixi + Caddy + Ollama` 组合编排、`mirrors.json` 四层加速；上线零内置 LLM 共创、软规范看板、Axum 反代 Web 抓错 & `run.json` 表单、国内外 10+ Agent 一键配置、标准离线交付包与多平台 `DEPLOY.md` 指引；**开启内部自举开发** |
+| **Phase 1：免费版 MVP（免登录上线）** | 完成 `hw-advisor`（含 GPU/WSL2/C 盘搬家）、`Docker Compose + Mise + uv + Caddy + Ollama` 组合编排（2026-12-05 Q20 已从早期 Podman 默认草案收敛为单一 Docker 底座）、`mirrors.json` 四层加速；上线零内置 LLM 共创、软规范看板、Axum 反代 Web 抓错 & `run.json` 表单、国内外 10+ Agent 一键配置、标准离线交付包与多平台 `DEPLOY.md` 指引；**开启内部自举开发** |
 | **Phase 2：商业化与共享协同闭环** | 上线官网与 `$15/年` 会员 + `$3/1TB` 支付（Stripe + 支付宝 RSA2 + 微信支付 v3 RSA2048/AEAD）、`100 模板` 发布与活模板升级、万级指定用户 ACL（CSV/兑换码/Webhook）+ CDN 签名分发；上线**自研纯 Rust Ed25519 + ChaCha20-Poly1305 E2EE + TCP/UDP 直连与自建 `app-relay` 分片中继协议**（当前实现未采用第三方 `iroh` 栈，支持 `100 共享项目 × 5 人`、远程协助 L3 现场授权、拉取同步回传与 `relay_usage_outbox` 10Mbps/1TB 持久化计量） |
 | **Phase 3：全领域与开放生态** | 接入二期 `app`（FVM/Android/桌面打包）与三期 `hardware`（PlatformIO/Arduino CLI/`serialport` 串口测试台）；开放 GitHub/Gitee/Forgejo/Plane 双向同步适配器与多 Agent 并行 Git Worktree |
+
+> **[2026-12-05 演进补充 · 架构 16/17]**：
+> 1. **测试与协议基线同步**：当前协议总描述符 **103 条**（MCP 保持 **11 工具 / 0 L3**）、桌面端 i18n 为 **1273 键**严格对称、`registry/mirrors.json` 受管工具 **9 项**（含 `docker` / `docker-compose` / `colima`，`public-beta-go-nogo` 验证 `managed_tools=7` 与 `39` 条每平台 SHA256），新增 `registry/capability-catalog.json`（35 原子）与 `crates/pm-engine/src/smart_container.rs`（24 套预设）规则单测回归。
+> 2. **后续 W6–W9 测试调整**：针对即将开展的安装首检与 C 盘分流（W6）、`MachineView` 4-SubTab 与镜像缓存清理 UI（W7）、独立合作 `p2p.env_check`（W8）及六平台真机 Docker/WSL2/GPU 全链覆盖（W9），详细用例与脚本调整见 [17-installer-layout-collab-analysis-and-iteration-plan.md §七](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md#七后续迭代改进计划w6w9与对应测试--ci-调整记录)。

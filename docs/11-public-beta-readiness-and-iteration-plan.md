@@ -32,11 +32,11 @@
 
 | 评估维度 | 当前成熟度等级 | 已验证核心成果（`ISS-01..23` 与本地闭环） | 晋级 `干净真机已验证` / `生产实测已验证` 的必补阻断项 |
 | --- | :---: | --- | --- |
-| **1. 免费用户端到端体验** | **`本地 Mock 与对抗回归已验证`** | `hw-advisor` 体检、1-Click 运行时（强制每平台 64 位 SHA256 校验、移除非校验下载路径）、15 套官方模板、零 `/tmp` 默认路径、中英 145 键一致、环境 `Prepare/Up/Down/Logs` 与 `ConfirmL3Modal` 全栈打通 | **干净真机已验证**：6-OS 干净真机双击安装、冷启动、无缺库/未签名拦截及卸载保留用户项目目录实测 |
+| **1. 免费用户端到端体验** | **`本地 Mock 与对抗回归已验证`** | `hw-advisor` 体检、1-Click 运行时（强制每平台 64 位 SHA256 校验、移除非校验下载路径）、**45 套**官方模板、零 `/tmp` 默认路径、**中英 1344 键**一致、环境 `Prepare/Up/Down/Logs` 与 `ConfirmL3Modal` 全栈打通 | **干净真机已验证**：6-OS 干净真机双击安装、冷启动、无缺库/未签名拦截及卸载保留用户项目目录实测 |
 | **2. 付费闭环与商业变现** | **`本地 Mock 与对抗回归已验证`** | `PostgreSQL 16` 全量 `sqlx` 事务 + `pg_advisory_xact_lock` 并发锁、`0004` 订单级权益批次表（`membership_grants` / `quota_topup_batches`）；Stripe 嵌套 Event + `/v1/refunds`、支付宝官方 `RSA2`、微信支付 v3 `RSA2048 + AEAD_AES_256_GCM` 及退款链路已在协议级 Mock 实测通过 | **生产实测已验证**：挂载真实 Stripe / 支付宝 / 微信商户沙箱与生产凭据完成小额实付、官方回调验签及上游原路退款实测 |
 | **3. 官网管理员与运营后台** | **`本地 Mock 与对抗回归已验证`** | 独立 Admin RBAC + TOTP MFA + 不可篡改审计日志；模板下架防作者绕过重传 + 管理员 `unsuspend` 恢复；用户/订单/退款联动与 Track-B Ed25519 签名热更新闭环 | **生产实测已验证**：上线 `admin.wpmmcc.dev` 真实域名、MFA 运维演练、WAF/IP 策略与线上告警联调 |
-| **4. 多环境容器与开发规范** | **`本地 Mock 与对抗回归已验证`** | 6 类 `ProjectProfile` 配方与真入口校验（ISS-10）、`EnvOrchestrator` 启停日志、Worktree 独立端口隔离、软规范看板、`Spec/Decision` 可视面板 | **干净真机已验证**：在 Win11（含 WSL2）/ macOS / Ubuntu 真机实测 Podman/Mise/uv/Pixi/Caddy 冷启动与释放 |
-| **5. 外部 Agent 生态接入** | **`本地 Mock 与对抗回归已验证`** | MCP 严守 10 个 L0–L2 工具与 0 个 L3 工具、真实 PTY 交互式 `[L3 人类安全确认]` 与防伪造 `--ui-nonce` 阻断、`SKILL.md` 自动部署与 Windows 路径展开 | **干净真机已验证**：在真机桌面版 Cursor / Claude Desktop / Codex / Cline 实测 Sidecar 自动落位与 MCP 连接 |
+| **4. 多环境容器与开发规范** | **`本地 Mock 与对抗回归已验证`** | 6 类 `ProjectProfile` 配方与真入口校验（ISS-10）、`EnvOrchestrator` 启停日志、Worktree 独立端口隔离、软规范看板、`Spec/Decision` 可视面板 | **干净真机已验证**：在 Win11（含 WSL2）/ macOS / Ubuntu 真机实测 Docker Compose/Mise/uv/Caddy 冷启动与释放（`recipe-parser` 保留 `podman-compose` 别名兼容） |
+| **5. 外部 Agent 生态接入** | **`本地 Mock 与对抗回归已验证`** | MCP 严守 **11 个 L0–L2 工具与 0 个 L3 工具**、通过 Desktop UI Bridge 审批 `[L3 人类安全确认]` 与防伪造 `--ui-nonce` 阻断、`SKILL.md` 自动部署与 Windows 路径展开 | **干净真机已验证**：在真机桌面版 Cursor / Claude Desktop / Codex / Cline 实测 Sidecar 自动落位与 MCP 连接 |
 | **6. 跨端打包与基础设施** | **`本地 Mock 与对抗回归已验证`** | 6 平台 CI 构建脚本、`stage-sidecars.py`、`Info.plist` / NSIS `hooks.nsh` 深链、`docker-compose.prod.yml`、`Caddyfile.prod`、Prometheus/Grafana 与 PG 备份恢复脚本 | **干净真机已验证 + 生产实测已验证**：配置 Apple 公证 / Azure Trusted Signing / Minisign 生产冷钥；解决 Linux ARM64 24.04 vs 22.04 glibc 基线；部署 5 个生产域名 + R2/S3 + WAF + 国内 ICP 备案 |
 | **7. P2P 协同与安全合规** | **`本地 Mock 与对抗回归已验证`** | 自研纯 Rust Ed25519 + ChaCha20-Poly1305 E2EE + TCP/UDP/Relay 分片同步、`relay_usage_outbox` 持久化计量与项目命名空间隔离、零 OpenSSL/零 GPL (`cargo deny`)、严格 CORS 白名单与限流 | **生产实测已验证**：公网跨双对称 NAT 多地真实节点 P2P 打洞 / Relay 自动回落、10 Mbps 限速与长稳计量对账试验 |
 
@@ -67,7 +67,7 @@
 | 对标赛道 | 竞品长板 | `wpmmcc-dev` 坚持的定位铁律 | 公测前必须补齐的体验基线 |
 | --- | --- | --- | --- |
 | **本地环境**<br>Mise / ServBay / Podman Desktop | 多服务启停可视化、实时日志与虚拟机引导 | 不造新包管理器，专注 `workspace.toml` 统一编排与硬件小白引导 | 容器 `Prepare/Up/Down/Logs` 面板、`.zip` 解压与 6 类配方差异化 |
-| **AI 规范台**<br>Kiro / Cursor / OpenSpec | Spec→Tasks 可视化交互与上下文聚焦 | 不抢 Agent 饭碗，守住中立规则底座 + 10 个 L0–L2 MCP 安全防火墙 | 可视 `Spec/Brief` 面板、白话决策收件箱、`SKILL.md` 自动部署 |
+| **AI 规范台**<br>Kiro / Cursor / OpenSpec | Spec→Tasks 可视化交互与上下文聚焦 | 不抢 Agent 饭碗，守住中立规则底座 + **11 个 L0–L2 MCP** 安全防火墙 | 可视 `Spec/Brief` 面板、白话决策收件箱、`SKILL.md` 自动部署 |
 | **P2P 协同**<br>Tailscale / Syncthing / Linear | 零配置跨网打洞与丝滑验收流 | 免费端永久免登录 + 本地文件即真相 + E2EE P2P，$15/年不靠存储加价 | 桌面端一键云端项目配对与真实跨网 UDP/Relay 同步闭环 |
 | **交付运维**<br>1Panel / Coolify / Dokploy | 生产部署一键化与监控运维 | 严守本地开发与交付边界，仅做 5 项体检与纯离线交付打包（零服务器连接、零 Webhook 触发） | 统一 L3 二次确认弹窗 + 一键导出与多平台 `DEPLOY.md` 离线导入清晰指引 |
 
@@ -118,3 +118,10 @@
 | **Beta-1** | 桌面端云端模板直装（**P0 #4 Ed25519 签名 + SHA-256 + TOFU 公钥钉扎防篡改**）与**自研纯 Rust Ed25519 + ChaCha20-Poly1305 E2EE + TCP/UDP/Relay 分片同步**（非 `iroh`）：**R-02/S-05** 全成员基线一致才走增量且缺基线报 `SYNC_BASELINE_MISMATCH`、**R-03/R-08/R-09** `0.0.0.0` 非回环 LAN 直连 + ACK 前 Ed25519/AEAD 验签 + 拉取校验云端成员公钥、**R-04/R-04-FRESH/ISS-09-CONCURRENT** Relay SQLite 持久化、全新空库按票据 `issued_used_bytes` 防多票据超额与并发 poll 防双计、**R-05** `p2p-staging/` 显式 `transfer_id` 续传 | `crates/{protocol,core-bus,p2p-sync,app-cli}/`, `apps/cloud-api/src/templates.rs`, `apps/relay-server/src/{store.rs,metering.rs,lib.rs}`, `apps/desktop/src/components/{WorkspaceSafetyTab,CloudCollabTab}.tsx` | **`本地 Mock 与对抗回归已验证`** | 公网跨双对称 NAT 真实网络 P2P 打洞 / Relay 自动回落与多成员长稳压测 |
 | **Beta-2** | 恶意 `.tplpkg` 二进制安全扫描、下架模板禁止作者绕过重传 + 管理员 `unsuspend`、`admin.rs` RBAC/TOTP 审计后台、**P0 #1/#2/#3 安全闭环**（无邮件服务拒绝密码重置 `503` 零令牌回显、空 `WPMMCC_ADMIN_SECRET` 拒绝 `401`、`WPMMCC_ENV=production` 拒绝开发默认密钥启动）、官网 Admin Console（USD/CNY 分账 KPI）、CORS 白名单、限流防刷、`/metrics` 与 `relay_usage_outbox` / 项目命名空间隔离（ISS-15/16/17） | `apps/cloud-api/src/{template_scan.rs,templates.rs,admin.rs,auth.rs,lib.rs,security.rs}`, `apps/relay-server/src/{store.rs,metering.rs}`, `apps/web-portal/src/components/AdminConsolePanel.tsx` | **`本地 Mock 与对抗回归已验证`** | 上线公网 `admin.wpmmcc.dev` + Cloudflare WAF/Turnstile + 线上 Prometheus/Grafana 告警实测 |
 | **Beta-2/3** | 生产容器与 5 域名 Caddy/Prometheus/Grafana 编排、PG 备份与 **12 表 + 行级/外键零孤儿 + `MIN_USERS` 恢复演练脚本（P0 #17）**、CI 严格 `--frozen-lockfile` 与 `cargo deny check advisories licenses bans sources` 供应链门禁（**P0 #18**）、法务合规 UI、`THIRD_PARTY_LICENSES.md`、`public-beta-go-nogo.py`（ISS-18 诚实三段式审计 + 注册 `verify-fix-review-r01-17.py` & `verify-6platform-runner.py`，绝不单独签发公测 `GO`） | `deploy/`, `deny.toml`, `.github/workflows/{ci-fast,nightly-e2e-l4-l5-l6,release-6platform}.yml`, `scripts/{backup-postgres.sh,restore-drill.sh,generate-third-party-licenses.py,public-beta-go-nogo.py,verify-fix-review-r01-17.py,verify-6platform-runner.py}`, `apps/web-portal/src/components/LegalComplianceModal.tsx` | **`本地 Mock 与对抗回归已验证`**（静态工程资产 `10/10 PASS`；公测裁决 `PENDING_DYNAMIC_AND_PROD_GATES`） | 生产域名 DNS/TLS、Cloudflare R2/S3、定时 PG 恢复演练、国内镜像节点 ICP 备案上线，并归档全套 T4/T5 实测签核记录 |
+
+---
+
+## 六、2026-12-05 架构与指标基线演进补充（对应 `ARCH-16` / `ARCH-17`）
+
+* **最新基线口径（已同步前文统计）**：当前官方内置模板为 **45 套**（6 类画像，含 `recipe-parser` 对 `"compose"` / `"podman-compose"` 兼容解析）；`MCP_CONTRACT_VERSION = "2.1"` 严格为 **11 个 L0–L2 工具、0 个 L3 工具**；桌面端 `i18n.tsx` 为 **1344 键**（ZH/EN 1:1 校验，AST 门禁零硬编码中文）；协议总描述符 **107 条**；容器底座已统一收敛为 **标准 Docker Engine + Docker Compose v2** 配合 35 项《能力镜像目录》与智能容器合成引擎（[16](./architecture/16-unified-docker-and-smart-image-rules.md)）。
+* **W6–W8 代码实施状态（2026-12-05 合入并通过本地单测与构筑验证）**：依据 [17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)，已完成 W6 启动五绿灯自检 (`hw.setup_check`) 与 C 盘 `<20 GiB` 提示、W7 `MachineView` 4-SubTab 隔离 + `container.images.{list,prune}` 悬空层清理 + `EnvironmentView` 拓扑与智能重装配、W8 协同零明文 `p2p.env_check` + 三分组 Diff + 看板 Agent 指纹复制及 `get_project_brief.docker_readiness`；W9 六平台真机实测与生产云基础设施签核继续归入外部发布门槛（`public_beta_verdict = PENDING_DYNAMIC_AND_PROD_GATES`）。

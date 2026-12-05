@@ -55,7 +55,7 @@ releases/
    * 同步识别 **UTF-16LE / UTF-16BE** 编码的敏感凭据（含 BOM 与零字节交错 ASCII 密钥模式），严厉拦截残留真实 `.env` 文件、API Key（`sk-`、云厂商 AK/SK、数据库连接串）与私钥内容；
    * **高危密钥库与私钥扩展名硬黑名单**：无论是否可读文本，一律硬拦截 `.p12`、`.pfx`、`.jks`、`.keystore`、`.kdbx`、`.key`、`.pem`、`.der` 文件进入交付物；
    * 超过扫描体积阈值的普通媒体/二进制资产给出结构化非阻断 **`AdvisoryWarning`**（透明告警而不静默跳过）。
-2. **本地硬编码地址扫描**：拦截代码与生产配置中未抽离为环境变量的 `localhost:`、`127.0.0.1:`、`*.localhost`。
+2. **本地硬编码地址扫描**：标记代码与生产配置中硬编码的回环 HTTP URL。Compose `services.<service>.healthcheck.test` 中单行 exec 形式的 `curl`/`wget` 回环探针不是应用访问地址，仍执行密钥扫描。Ghost、BookStack 和 n8n 的离线包要求使用者在目标环境填写 `PUBLIC_URL`，不复用本机预览地址。
 3. **环境变量对齐核验**：核对代码中读取的环境变量键名是否已全部登记在 `.env.prod.example` 与 `release-manifest.json`。
 4. **无关缓存物理剔除确认**：强制过滤 `.git/`、`.wpmmcc-dev/`、`node_modules/`、`.venv/`、`target/`、`__pycache__/` 与测试截图。
 5. **生产编排静态校验与 Compose 碰撞免疫重写（`N-01` / `E-01` / `F-01`）**：

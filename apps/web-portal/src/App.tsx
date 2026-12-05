@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -111,6 +111,8 @@ export default function App() {
   const [templates, setTemplates] = useState<PortalTemplateItem[]>([]);
   const [sharedProjects, setSharedProjects] = useState<PortalSharedProject[]>([]);
   const [refreshing, setRefreshing] = useState(false);
+  const session = useRef({ token, apiBase, controller: new AbortController() });
+  const pendingRefresh = useRef<AbortController | null>(null);
 
   const [notice, setNotice] = useState<NoticeState | null>(null);
   const [legalOpen, setLegalOpen] = useState(false);
@@ -120,26 +122,42 @@ export default function App() {
     setNotice({ message, tone });
   }, []);
 
+  const getSessionSignal = useCallback((requestToken: string, requestBase: string) => {
+    const active = session.current;
+    return active.token === requestToken && active.apiBase === requestBase
+      ? active.controller.signal
+      : AbortSignal.abort();
+  }, []);
+
   const refreshPortal = useCallback(
     async (activeTok: string | null = token, base: string = apiBase) => {
+      if (activeTok !== session.current.token || base !== session.current.apiBase) return;
+      pendingRefresh.current?.abort();
+      const refresh = new AbortController();
+      pendingRefresh.current = refresh;
+      const { signal } = refresh;
       setRefreshing(true);
       try {
         const tplResp = await apiRequest<{ templates: PortalTemplateItem[] }>(
           base,
           "/v1/templates",
-          activeTok
+          activeTok,
+          { signal }
         );
+        if (signal.aborted) return;
         setTemplates(Array.isArray(tplResp.templates) ? tplResp.templates : []);
 
         if (activeTok) {
           const [meData, spData] = await Promise.all([
-            apiRequest<PortalMe>(base, "/v1/me", activeTok),
+            apiRequest<PortalMe>(base, "/v1/me", activeTok, { signal }),
             apiRequest<{ shared_projects: PortalSharedProject[] }>(
               base,
               "/v1/shared-projects",
-              activeTok
+              activeTok,
+              { signal }
             ),
           ]);
+          if (signal.aborted) return;
           setMe(meData);
           setSharedProjects(
             Array.isArray(spData.shared_projects) ? spData.shared_projects : []
@@ -149,12 +167,16 @@ export default function App() {
           setSharedProjects([]);
         }
       } catch (err) {
+        if (signal.aborted) return;
         notify(
           err instanceof Error ? err.message : "加载云端控制面状态失败",
           "error"
         );
       } finally {
-        setRefreshing(false);
+        if (pendingRefresh.current === refresh) {
+          pendingRefresh.current = null;
+          setRefreshing(false);
+        }
       }
     },
     [apiBase, notify, token]
@@ -180,6 +202,8 @@ export default function App() {
       return;
     }
     // Strictly bind Bearer tokens to their issuing apiBase: clear old token BEFORE switching host!
+    session.current.controller.abort();
+    session.current = { token: null, apiBase: nextBase, controller: new AbortController() };
     setToken(null);
     writeSessionStorage(STORAGE_TOKEN_KEY, null);
     writeSessionStorage(STORAGE_TOKEN_API_KEY, null);
@@ -200,6 +224,11 @@ export default function App() {
     mode: "login" | "register"
   ) => {
     const normalizedBase = normalizeApiBase(apiBase);
+    if (session.current.apiBase !== normalizedBase) return;
+    session.current.controller.abort();
+    session.current = {
+      token: resp.access_token, apiBase: normalizedBase, controller: new AbortController(),
+    };
     setToken(resp.access_token);
     writeSessionStorage(STORAGE_TOKEN_KEY, resp.access_token);
     writeSessionStorage(STORAGE_TOKEN_API_KEY, normalizedBase);
@@ -213,21 +242,27 @@ export default function App() {
   };
 
   const handleLogout = async (options?: { skipServerRevoke?: boolean }) => {
-    const activeTok = token;
-    if (activeTok && !options?.skipServerRevoke) {
-      try {
-        await logoutSession(apiBase, activeTok);
-      } catch {
-        // Still clear local session even if server is offline or token already expired
-      }
-    }
+    const previous = session.current;
+    const activeTok = previous.token;
+    const loggedOut = { token: null, apiBase: previous.apiBase, controller: new AbortController() };
+    previous.controller.abort();
+    session.current = loggedOut;
+    pendingRefresh.current?.abort();
     setToken(null);
     writeSessionStorage(STORAGE_TOKEN_KEY, null);
     writeSessionStorage(STORAGE_TOKEN_API_KEY, null);
     setMe(null);
     setSharedProjects([]);
+    if (activeTok && !options?.skipServerRevoke) {
+      try {
+        await logoutSession(previous.apiBase, activeTok);
+      } catch {
+        // Still clear local session even if server is offline or token already expired
+      }
+    }
+    if (session.current !== loggedOut) return;
     notify("已吊销当前官网会话并退出登录，当前为免登录公开访客视角。", "info");
-    void refreshPortal(null, apiBase);
+    void refreshPortal(null, loggedOut.apiBase);
   };
 
   const handleSwitchTopView = (view: TopView) => {
@@ -472,6 +507,7 @@ export default function App() {
               <SharedProjectsPanel
                 apiBase={apiBase}
                 token={token}
+                getSessionSignal={getSessionSignal}
                 me={me}
                 sharedProjects={sharedProjects}
                 onRefreshProjects={() => refreshPortal(token, apiBase)}

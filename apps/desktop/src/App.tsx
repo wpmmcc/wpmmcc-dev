@@ -29,6 +29,7 @@ import {
   type ProfileRuntimeInfo,
   type RunningServiceSummaryDto,
   type SearchHitDto,
+  type SetupCheckReportDto,
 } from "./services/bridge";
 import OverviewTab from "./components/OverviewTab";
 import ConfirmL3Modal from "./components/ConfirmL3Modal";
@@ -45,7 +46,7 @@ import TopBar from "./shell/TopBar";
 import CommandPalette from "./shell/CommandPalette";
 import HomeView from "./views/HomeView";
 import TemplatesView from "./views/TemplatesView";
-import MachineView from "./views/MachineView";
+import MachineView, { type MachineSubTab } from "./views/MachineView";
 import AccountView from "./views/AccountView";
 import SettingsView from "./views/SettingsView";
 import ProjectViews from "./views/ProjectViews";
@@ -53,6 +54,7 @@ import { joinOsPath } from "./utils/paths";
 
 const PURE_READ_COMMAND_IDS = new Set([
   "hw.doctor",
+  "hw.setup_check",
   "runtime.mirror_race",
   "adapter.scan",
   "brief.get",
@@ -73,6 +75,7 @@ const PURE_READ_COMMAND_IDS = new Set([
   "cloud.session.status",
   "cloud.invitation.list",
   "p2p.identity",
+  "p2p.env_check",
   "p2p.sync.diff",
   "runtime.catalog.list",
   "template.catalog.official",
@@ -87,6 +90,9 @@ const PURE_READ_COMMAND_IDS = new Set([
   "env.services.running",
   "agent.adapter.preview",
   "schemas.export",
+  "container.capabilities.list",
+  "container.images.list",
+  "container.rules.synthesize",
 ]);
 
 export interface PendingCloudAuthConfirm {
@@ -140,7 +146,12 @@ export function handleBusEvent(
 ): void {
   const detailText = formatBusEventDetail(evt.detail);
   actions.setLastBusEvent(detailText ? `${evt.event}: ${detailText}` : evt.event);
-  if (evt.event === "hw.storage_migrated") {
+  if (
+    evt.event === "hw.storage_migrated" ||
+    evt.event === "hw.docker.assisted" ||
+    evt.event === "container.images.pruned" ||
+    evt.event === "runtime.installed"
+  ) {
     actions.refreshProfileInfo?.();
   }
   if (!shouldRefreshOnBusEvent(evt)) {
@@ -213,6 +224,10 @@ export default function App() {
   const [projectDir, setProjectDir] = useState<string>("");
   const [profileInfo, setProfileInfo] = useState<ProfileRuntimeInfo | null>(null);
   const [hwReport, setHwReport] = useState<HardwareReport_Serialize | null>(null);
+  const [setupCheck, setSetupCheck] = useState<SetupCheckReportDto | null>(null);
+  const [setupCheckLoading, setSetupCheckLoading] = useState(false);
+  const [mirrorProbing, setMirrorProbing] = useState(false);
+  const [machineTab, setMachineTab] = useState<MachineSubTab>("hardware");
   const [projects, setProjects] = useState<IndexedProjectDto[]>([]);
   const [refreshToken, setRefreshToken] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
@@ -327,10 +342,75 @@ export default function App() {
     };
   }, [projectDir, refreshToken]);
 
+  const loadSetupCheck = async (probeMirrors = false) => {
+    if (probeMirrors) {
+      setMirrorProbing(true);
+    } else {
+      setSetupCheckLoading(true);
+    }
+    try {
+      const res = await dispatch(null, {
+        command: "hw_setup_check",
+        params: { probe_mirrors: probeMirrors },
+      });
+      if (res.ok && res.data && typeof res.data === "object") {
+        setSetupCheck(res.data as SetupCheckReportDto);
+      }
+    } catch {
+      // ignore transient setup check failure
+    } finally {
+      if (probeMirrors) {
+        setMirrorProbing(false);
+      } else {
+        setSetupCheckLoading(false);
+      }
+    }
+  };
+
+  const navigateSetupAction = (action: string) => {
+    if (action === "machine:docker") {
+      setMachineTab("docker");
+      setLocation({ kind: "global", view: "machine" });
+      return;
+    }
+    if (action === "machine:catalog") {
+      setMachineTab("catalog");
+      setLocation({ kind: "global", view: "machine" });
+      return;
+    }
+    if (action === "machine:runtimes") {
+      setMachineTab("runtimes");
+      setLocation({ kind: "global", view: "machine" });
+      return;
+    }
+    if (action === "agents") {
+      if (projectDir.trim()) {
+        setLocation({ kind: "project", view: "issues" });
+      } else if (projects.length > 0) {
+        openProjectDir(projects[0].root_path, "issues");
+      } else {
+        setMachineTab("hardware");
+        setLocation({ kind: "global", view: "machine" });
+      }
+      return;
+    }
+    setMachineTab("hardware");
+    setLocation({ kind: "global", view: "machine" });
+  };
+
   const refreshProfileInfo = async () => {
     try {
-      const fresh = await getProfileInfo();
-      setProfileInfo(fresh);
+      const [fresh, freshHw] = await Promise.allSettled([
+        getProfileInfo(),
+        runHardwareDoctor(),
+        loadSetupCheck(false),
+      ]);
+      if (fresh.status === "fulfilled") {
+        setProfileInfo(fresh.value);
+      }
+      if (freshHw.status === "fulfilled" && freshHw.value) {
+        setHwReport(freshHw.value);
+      }
     } catch {
       // ignore transient errors
     }
@@ -389,6 +469,7 @@ export default function App() {
         getOwnerHandshake(),
         loadProjects(),
         loadRunningServices(),
+        loadSetupCheck(false),
       ]);
       if (pInfoRes.status === "fulfilled") {
         setProfileInfo(pInfoRes.value);
@@ -1010,6 +1091,12 @@ export default function App() {
                 hasActiveProject={Boolean(projectDir.trim())}
                 searchHits={searchHits ?? []}
                 searchAttempted={searchAttempted}
+                setupCheck={setupCheck}
+                setupCheckLoading={setupCheckLoading}
+                mirrorProbing={mirrorProbing}
+                onRefreshSetupCheck={() => void loadSetupCheck(false)}
+                onProbeMirrors={() => void loadSetupCheck(true)}
+                onNavigateSetupAction={navigateSetupAction}
                 onClearSearch={() => {
                   setSearchHits(null);
                   setSearchAttempted(false);
@@ -1038,6 +1125,14 @@ export default function App() {
                 refreshToken={refreshToken}
                 profileInfo={profileInfo}
                 hwReport={hwReport}
+                setupCheck={setupCheck}
+                setupCheckLoading={setupCheckLoading}
+                mirrorProbing={mirrorProbing}
+                activeTab={machineTab}
+                onTabChange={setMachineTab}
+                onRefreshSetupCheck={() => void loadSetupCheck(false)}
+                onProbeMirrors={() => void loadSetupCheck(true)}
+                onNavigateSetupAction={navigateSetupAction}
                 runningServices={runningServices}
                 stoppingServices={stoppingAllServices}
                 servicesNotice={servicesNotice}
@@ -1082,6 +1177,7 @@ export default function App() {
             profileInfo={profileInfo}
             hwReport={hwReport}
             runningServices={runningServices}
+            servicesError={servicesError}
             onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
             onProjectsChanged={() => void loadProjects()}
             onProfileChanged={() => void refreshProfileInfo()}

@@ -15,6 +15,11 @@
 为实现“一套模板同时交付环境、AI 规范、测试表单与上线配置”并保持极小传输体积，每个项目模板统一打包为可选 Ed25519 签名的 `.tplpkg`（`.tar.zst` 归档）。
 
 **体积上限（本地与云端已对齐）**：压缩包 **≤ 64 MiB**；单条目解压 ≤ 16 MiB；总解压 ≤ 128 MiB；条目数 ≤ 10 000。  
+云端创建模板与发布新版本（包括官方模板）以压缩包本身的字节数为准：二进制直传上限 **67,108,864 字节**；JSON 兼容接口对 Base64 解码后的包应用同一上限，完整 JSON 另有 **90,527,064 字节** 请求体上限（最大包的标准 Base64 编码加 1 MiB 元数据空间）。超限响应为 **HTTP `413`**，错误码 `PAYLOAD_TOO_LARGE`。未超限仍须通过原有权限、Validation Bundle 和内容检查。具体路由见 [Cloud OpenAPI](../apps/cloud-api/openapi.yaml)。
+
+Portal 的社区/付费首发、新版本和管理员官方首发需选择同一版本、同一包的 `template validate --bundle-out` JSON。二进制请求用百分号编码后的 `X-Validation-Bundle`，Base64 兼容请求在 JSON 内传 `validation_bundle`。Cloud 保留最终的哈希、等级、权限及内容核验；选择验证文件不代表审核通过。
+
+Cloud 核对上传包的哈希、包内 `template_id`、版本及必需服务。L-C 要求 `parser_contract_version=1.1`、真实 Docker 目标容器的就绪方式和镜像内容 ID，以及由 Cloud 钉扎的独立验证器签发的 `client_attestation`。无签名、未知密钥或签名后改动均拒绝；社区 L-B 仍可用本地实例化报告。当前验证器不为缺少可运行 Compose 服务、含必需原生服务或未验证的引擎出具 L-C，官方/付费不能降级。签名格式和运维配置见[发布验证门禁](./architecture/04-template-publish-client-validation-gate.md)。
 **严禁**打入运行时二进制、依赖缓存、模型权重、OCI/`docker save` 镜像 blob、项目级 Agent MCP 配置。
 
 ### 1. 包内真实布局（`crates/pm-engine`）
@@ -107,10 +112,12 @@ my-template.tplpkg/          # .tar.zst 内路径
 
 ## 二、6 大项目类型的模板差异化规范矩阵
 
+> **容器口径对齐注记（2026-12-05 · Q20–Q21）**：下表中的容器部分均已统一对齐 **标准 Docker Compose**（历史模板与代码仍兼容 `"podman-compose"` 别名），并在新建项目/制作模板阶段引入可选「镜像能力目录 + 智能镜像规则」自动生成标准 `workspace.toml` / `deploy/docker-compose.yml`（不改动 `.tplpkg` 包结构）。完整扩展业务矩阵见 [16-unified-docker-and-smart-image-rules.md](./architecture/16-unified-docker-and-smart-image-rules.md)。
+
 | 项目类型 (`profile`) | 环境配方 (`scaffold/workspace.toml`) | 领域宪法 (`scaffold/standards/constitution.md`) | 验收与冒烟 (`scaffold/run.json` 等) | 同步忽略清单 (`.syncignore`) | 标准交付导出 (`scaffold/deploy/` 等) |
 |---|---|---|---|---|---|
-| **`web`** (Web 全栈/CMS) | `Mise/Podman` + DB/Redis + `Caddy(HTTPS)` | 禁止硬编码 `localhost`；必须提供 `/health`；密钥走 `.env` | Axum 反代预览 + HTTP 200 & 无 Console Error | `node_modules/`, `vendor/`, `.next/`, DB 卷 | `Dockerfile` + `compose.prod.yml` + `DEPLOY.md` (含 Linux Compose / 1Panel / 宝塔 / Coolify 离线导入指引) |
-| **`script`** (后端脚本/自动化) | `uv`/`Mise` 或隔离 `Podman` | 每写新脚本须同步维护 `run.json`；严禁写死宿主机绝对路径 | `run.json` 表单跑测 + `--self-check` 退出码 0 | `.venv/`, `__pycache__/`, 大型输出数据 | 可移植运行包 / `cron` / `systemd` / 容器定时任务 |
+| **`web`** (Web 全栈/CMS) | `Mise/Compose (Docker)` + DB/Redis + `Caddy(HTTPS)` | 禁止硬编码 `localhost`；必须提供 `/health`；密钥走 `.env` | Axum 反代预览 + HTTP 200 & 无 Console Error | `node_modules/`, `vendor/`, `.next/`, DB 卷 | `Dockerfile` + `compose.prod.yml` + `DEPLOY.md` (含 Linux Compose / 1Panel / 宝塔 / Coolify 离线导入指引) |
+| **`script`** (后端脚本/自动化) | `uv`/`Mise` 或隔离 `Compose (Docker)` | 每写新脚本须同步维护 `run.json`；严禁写死宿主机绝对路径 | `run.json` 表单跑测 + `--self-check` 退出码 0 | `.venv/`, `__pycache__/`, 大型输出数据 | 可移植运行包 / `cron` / `systemd` / 容器定时任务 |
 | **`ai-llm`** (AI/LLM 应用) | `uv`/`Pixi` + `Ollama` + 向量库容器 | 声明最低内存/显存；评测集与提示词解耦；严禁日志打印 Key | 批量评测样本表单 + 模型延迟与连通探针 | `*.gguf`, `*.safetensors`, `.pixi/`, 模型缓存 | API 编排包 + `models.lock` + 硬件需求卡 |
 | **`app`** *(二期)* (桌面/移动 App) | `Mise` + `FVM` / Tauri / Android SDK | 明确目标平台 ABI；跨端路径与权限声明规范 | 一键构建唤起模拟器/客户端 + 崩溃日志采集 | `target/`, `build/`, `.gradle/`, `Pods/` | 多端安装包构建流水线 + GitHub/Gitee Releases 配置 |
 | **`hardware`** *(三期)* (智能硬件/IoT) | `PlatformIO Core` / `Arduino CLI` | 锁死板卡 FQBN、引脚映射表与波特率；禁用高危熔丝命令 | 固件编译（检查 Flash/RAM 占用）+ 串口报文监视 | `.pio/build/`, 交叉编译缓存 | 烧录固件包 (`.bin/.hex`) + 接线/烧录白话指南 |

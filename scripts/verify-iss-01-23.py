@@ -42,6 +42,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from validation_attestation_fixture import isolated_fixture_env, stop_fixture_owners, validate_package
+
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -99,12 +101,7 @@ def reserve_port() -> int:
 
 
 def clean_env(home_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-        env.pop(k, None)
-    env["NO_PROXY"] = "127.0.0.1,localhost"
-    env["HOME"] = str(home_dir)
-    env["WPMMCC_SECRET_BACKEND"] = "file"
+    env = isolated_fixture_env(home_dir)
     env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
     if extra:
         env.update(extra)
@@ -502,7 +499,7 @@ def main() -> int:
     servers: list[ThreadingHTTPServer] = []
     ui_pool = DesktopUiBridgePool(home_dir)
     started_colima_here = False
-    pg_container_name = f"wpmmcc-iss17-pg-{os.getpid()}"
+    pg_container_name = f"wpmmcc-iss17-pg-{tmp_root.name.rsplit('-', 1)[-1]}"
     pg_container_started = False
     iss21_dirs: list[Path] = []
 
@@ -1717,7 +1714,7 @@ def main() -> int:
         )
         assert_true(rc == 0 and env.get("ok"), f"ISS-15 stage init failed: {env}")
 
-        def pack_tpl(ver: str, marker_txt: str) -> bytes:
+        def pack_tpl(ver: str, marker_txt: str) -> tuple[bytes, dict]:
             (tpl_stage / "dist" / "index.html").write_text(f"<h1>{marker_txt}</h1>\n", encoding="utf-8")
             out_pkg = tmp_root / f"iss15-{ver.replace('+', '_')}.tplpkg"
             rc_p, env_p, _ = run_cli(
@@ -1740,9 +1737,16 @@ def main() -> int:
                 project_dir=tpl_stage,
             )
             assert_true(rc_p == 0 and env_p.get("ok"), f"pack {ver} failed: {env_p}")
-            return out_pkg.read_bytes()
+            evidence = validate_package(CLI_BIN, out_pkg, "instantiate")
+            assert_true(evidence.get("version") == ver, f"L-B evidence version mismatch for {ver}")
+            package = out_pkg.read_bytes()
+            return package, {
+                "version": ver,
+                "tplpkg_b64": base64.b64encode(package).decode("ascii"),
+                "validation_bundle": evidence,
+            }
 
-        pkg_v1 = pack_tpl("1.0.0", "VERSION_1_0_0")
+        _, v1 = pack_tpl("1.0.0", "VERSION_1_0_0")
         st_pub, pub_r = http_json(
             f"{cloud_url}/v1/templates",
             method="POST",
@@ -1752,9 +1756,8 @@ def main() -> int:
                 "name": "ISS15 Author Template",
                 "profile": "web",
                 "visibility": "free_public",
-                "version": "1.0.0",
                 "description": "v1",
-                "tplpkg_b64": base64.b64encode(pkg_v1).decode("ascii"),
+                **v1,
             },
         )
         assert_true(st_pub == 200 and pub_r.get("template_id"), f"ISS-15 publish v1 failed: {st_pub} {pub_r}")
@@ -1770,14 +1773,17 @@ def main() -> int:
         assert_true(st_sus == 200, f"ISS-15 suspend failed: {st_sus}")
 
         # Author publishing new version MUST be blocked with 403!
-        pkg_v2 = pack_tpl("1.0.1", "VERSION_1_0_1")
+        _, v2 = pack_tpl("1.0.1", "VERSION_1_0_1")
         st_blk, blk_r = http_json(
             f"{cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST",
             token=u14_tok,
-            json_body={"version": "1.0.1", "tplpkg_b64": base64.b64encode(pkg_v2).decode("ascii")},
+            json_body=v2,
         )
-        assert_true(st_blk == 403, f"ISS-15 author bypassed suspended lock! got {st_blk} {blk_r}")
+        assert_true(
+            st_blk == 403 and "平台管理员下架封禁" in blk_r.get("error", ""),
+            f"ISS-15 wrong denial for a valid version while suspended: {st_blk} {blk_r}",
+        )
 
         # Admin unsuspends -> author can now publish 1.0.1
         st_uns, uns_r = http_json(
@@ -1791,35 +1797,44 @@ def main() -> int:
             f"{cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST",
             token=u14_tok,
-            json_body={"version": "1.0.1", "tplpkg_b64": base64.b64encode(pkg_v2).decode("ascii")},
+            json_body=v2,
         )
-        assert_true(st_v2 == 200, f"ISS-15 publish after unsuspend failed: {st_v2} {v2_r}")
+        assert_true(
+            st_v2 == 200 and v2_r.get("latest_version") == "1.0.1",
+            f"ISS-15 publish after unsuspend failed: {st_v2} {v2_r}",
+        )
         mark_pass("ISS-15", "Suspended template blocked author version publish (403); admin /unsuspend cleanly restored access")
 
         # ISS-16: Reject invalid SemVer `1.0.0_build.1`; immutable object keys for `1.0.0+1` vs `1.0.0+2`
-        st_badv, _ = http_json(
+        st_badv, badv = http_json(
             f"{cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST",
             token=u14_tok,
-            json_body={"version": "1.0.0_build.1", "tplpkg_b64": base64.b64encode(pkg_v2).decode("ascii")},
+            json_body={**v2, "version": "1.0.0_build.1"},
         )
-        assert_true(st_badv == 400, f"ISS-16 invalid SemVer 1.0.0_build.1 expected 400, got {st_badv}")
+        assert_true(
+            st_badv == 400 and "不符合严格 SemVer 2.0" in badv.get("error", ""),
+            f"ISS-16 invalid SemVer rejected by wrong gate: {st_badv} {badv}",
+        )
 
-        pkg_b1 = pack_tpl("1.0.0+1", "BUILD_META_ONE")
-        pkg_b2 = pack_tpl("1.0.0+2", "BUILD_META_TWO")
-        st_b1, _ = http_json(
+        pkg_b1, b1 = pack_tpl("1.0.0+1", "BUILD_META_ONE")
+        pkg_b2, b2 = pack_tpl("1.0.0+2", "BUILD_META_TWO")
+        st_b1, br1 = http_json(
             f"{cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST",
             token=u14_tok,
-            json_body={"version": "1.0.0+1", "tplpkg_b64": base64.b64encode(pkg_b1).decode("ascii")},
+            json_body=b1,
         )
-        st_b2, _ = http_json(
+        st_b2, br2 = http_json(
             f"{cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST",
             token=u14_tok,
-            json_body={"version": "1.0.0+2", "tplpkg_b64": base64.b64encode(pkg_b2).decode("ascii")},
+            json_body=b2,
         )
-        assert_true(st_b1 == 200 and st_b2 == 200, f"ISS-16 valid build metadata publish failed: {st_b1} {st_b2}")
+        assert_true(
+            st_b1 == 200 and st_b2 == 200,
+            f"ISS-16 valid build metadata publish failed: {st_b1} {br1}; {st_b2} {br2}",
+        )
 
         cloud_db = sqlite3.connect(str(cloud_data / "cloud.sqlite"))
         ver_rows = cloud_db.execute(
@@ -1829,11 +1844,16 @@ def main() -> int:
         cloud_db.close()
         vmap = {v: (k, s) for v, k, s in ver_rows}
         assert_true(len(vmap) == 2 and vmap["1.0.0+1"][0] != vmap["1.0.0+2"][0], f"ISS-16 colliding object keys: {vmap}")
-        key_b1 = vmap["1.0.0+1"][0]
-        f_b1 = Path(key_b1) if Path(key_b1).is_absolute() else (cloud_data / "objects" / key_b1)
-        if not f_b1.is_file():
-            f_b1 = cloud_data / key_b1
-        assert_true(f_b1.is_file() and f_b1.read_bytes() == pkg_b1, f"ISS-16 historical 1.0.0+1 bytes overwritten at {f_b1}")
+        for version, package in (("1.0.0+1", pkg_b1), ("1.0.0+2", pkg_b2)):
+            key, stored_sha = vmap[version]
+            path = Path(key) if Path(key).is_absolute() else cloud_data / "objects" / key
+            if not path.is_file():
+                path = cloud_data / key
+            assert_true(
+                stored_sha == hashlib.sha256(package).hexdigest()
+                and path.is_file() and path.read_bytes() == package,
+                f"ISS-16 archived bytes or SHA-256 for {version} changed",
+            )
         mark_pass("ISS-16", "Invalid SemVer rejected (400); immutable UUID+SHA keys preserved historical 1.0.0+1 exact bytes")
 
         # =====================================================================
@@ -1853,7 +1873,6 @@ def main() -> int:
                     started_colima_here = True
 
             pg_port = reserve_port()
-            subprocess.run(["docker", "rm", "-f", pg_container_name], capture_output=True)
             subprocess.run(
                 [
                     "docker",
@@ -2037,7 +2056,7 @@ def main() -> int:
         )
         stop_proc(pg_cloud_proc)
         if pg_container_started:
-            subprocess.run(["docker", "rm", "-f", pg_container_name], capture_output=True)
+            subprocess.run(["docker", "rm", "-fv", pg_container_name], capture_output=True, check=True)
             pg_container_started = False
         mark_pass("ISS-17", "Live PostgreSQL 16 2-thread barrier race on 4/5 cap: strictly 1 won, 1 rejected, DB member count=5")
 
@@ -2266,9 +2285,10 @@ def main() -> int:
             except Exception:
                 pass
         if pg_container_started:
-            subprocess.run(["docker", "rm", "-f", pg_container_name], capture_output=True)
+            subprocess.run(["docker", "rm", "-fv", pg_container_name], capture_output=True)
         if started_colima_here and not args.keep_colima:
             subprocess.run(["colima", "stop"], capture_output=True)
+        stop_fixture_owners(home_dir)
         if not args.keep_temp:
             shutil.rmtree(tmp_root, ignore_errors=True)
 

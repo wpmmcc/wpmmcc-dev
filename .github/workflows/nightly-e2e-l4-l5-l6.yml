@@ -50,9 +50,10 @@ jobs:
         if: runner.os == 'macOS'
         run: command -v zstd >/dev/null 2>&1 || brew install zstd
 
-      - name: Build frontend bundles & binaries
+      - name: Build & test frontend bundles and binaries
         run: |
           pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop test
           pnpm --filter wpmmcc-desktop build
           pnpm --filter wpmmcc-web-portal build
           cargo build --bins
@@ -83,9 +84,9 @@ jobs:
               shutil.rmtree(tmp, ignore_errors=True)
           PY
 
-      - name: L5 — Cross-OS Hardware, Providers, Worktree, P2P, Relay & Cloud Suite
+      - name: L5 — Cross-OS Protocol, Hardware, CoreBus, CLI/MCP, Providers, P2P, Relay & Cloud Suite
         run: |
-          cargo test -p wpmmcc-hw-advisor -p wpmmcc-env-providers -p wpmmcc-pm-engine -p wpmmcc-p2p-sync -p wpmmcc-relay-server -p wpmmcc-cloud-api -- --nocapture
+          cargo test -p wpmmcc-protocol -p wpmmcc-runtime-mgr -p wpmmcc-hw-advisor -p wpmmcc-env-providers -p wpmmcc-pm-engine -p wpmmcc-p2p-sync -p wpmmcc-core-bus -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-relay-server -p wpmmcc-cloud-api -- --nocapture
 
       - name: L6 — Isolated Profile CLI, MCP 11-Tool Guard & Desktop Smoke with User File Preservation
         shell: bash
@@ -188,9 +189,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd postgresql-client
 
-      - name: Build frontend bundles & binaries
+      - name: Build & test frontend bundles and binaries
         run: |
           pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop test
           pnpm --filter wpmmcc-desktop build
           pnpm --filter wpmmcc-web-portal build
           cargo build --bins

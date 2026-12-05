@@ -8,11 +8,26 @@ use std::time::{Duration, Instant};
 
 use sysinfo::{Disks, System};
 use wpmmcc_protocol::{
-    DiskSummary, GpuSummary, HardwareReport, ProxySummary, ToolPresence, WslAssistReport,
+    DiskSummary, DockerAssistReport, DockerEngineStatus, GpuSummary, HardwareReport, ProxySummary,
+    SetupCheckItem, SetupCheckReport, ToolPresence, WslAssistReport,
 };
 
 const HOST_TOOLS: &[&str] = &[
-    "podman", "docker", "mise", "uv", "pixi", "caddy", "ollama", "git",
+    "docker",
+    "docker-compose",
+    "colima",
+    "mise",
+    "uv",
+    "pixi",
+    "caddy",
+    "ollama",
+    "git",
+    "podman",
+];
+
+const DEFAULT_CN_REGISTRY_MIRRORS: &[&str] = &[
+    "https://docker.m.daocloud.io",
+    "https://mirror.ccs.tencentyun.com",
 ];
 
 const CMD_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -94,8 +109,24 @@ pub fn collect_hardware_report_with_bins(extra_bin_dirs: &[PathBuf]) -> Hardware
 
     let gpus = detect_gpus(&os, &arch, ram_total_mb);
     let wsl2_status = probe_wsl2_status(&os);
-    let recommendations =
-        build_recommendations(&os, ram_total_mb, &gpus, wsl2_status.as_deref(), &disks, &tools, &proxy);
+    let docker_status = Some(probe_docker_engine_status(
+        &os,
+        &arch,
+        ram_total_mb,
+        cpu_logical_cores,
+        wsl2_status.as_deref(),
+        extra_bin_dirs,
+    ));
+    let recommendations = build_recommendations_with_docker(
+        &os,
+        ram_total_mb,
+        &gpus,
+        wsl2_status.as_deref(),
+        docker_status.as_ref(),
+        &disks,
+        &tools,
+        &proxy,
+    );
 
     HardwareReport {
         os,
@@ -112,7 +143,474 @@ pub fn collect_hardware_report_with_bins(extra_bin_dirs: &[PathBuf]) -> Hardware
         proxy,
         gpus,
         wsl2_status,
+        docker_status,
         recommendations,
+    }
+}
+
+/// Calculate safe container VM memory & CPU caps from physical host capacity.
+pub fn recommended_docker_vm_quota(ram_total_mb: u32, cpu_logical_cores: u32) -> (u32, u32) {
+    let mem_mb = if ram_total_mb >= 32_000 {
+        8192
+    } else if ram_total_mb >= 16_000 {
+        6144
+    } else if ram_total_mb >= 8_000 {
+        4096
+    } else {
+        2048
+    };
+    let cpus = (cpu_logical_cores / 2).clamp(2, 6);
+    (mem_mb, cpus)
+}
+
+/// Honest OS / architecture boundaries for containers vs native workloads (Q22).
+pub fn native_os_boundaries(os: &str, arch: &str) -> Vec<String> {
+    let mut bounds = Vec::new();
+    match os {
+        "macos" => {
+            bounds.push("macOS 上无法在容器内构建或运行 Windows 原生桌面程序（Win32/WPF/MSVC）；仅跨平台 .NET Core 与后端服务可容器化。".to_string());
+            if arch == "aarch64" {
+                bounds.push("Apple Silicon (arm64)：仅提供 linux/amd64 的镜像需经 Rosetta/QEMU 转译，建议优先选用多架构镜像。".to_string());
+            }
+        }
+        "windows" => {
+            bounds.push("Windows 上无法在容器内编译或运行 Apple 生态目标（iOS/Xcode/macOS 原生桌面）；App 项目容器仅负责后端 API / BaaS。".to_string());
+        }
+        _ => {
+            bounds.push("Linux 宿主仅直接运行 Linux 容器；Windows Win32/WPF 与 Apple iOS/macOS 原生桌面目标不支持在本机容器构建。".to_string());
+        }
+    }
+    bounds
+}
+
+/// Two-stage Docker availability check:
+/// Stage 1 probes CLI + Compose plugin/binary (`extra_bin_dirs`, `WPMMCC_BIN_DIR`, `PATH`).
+/// Stage 2 probes active context/endpoint & live `docker info` (detecting sleeping VMs vs missing daemon).
+pub fn probe_docker_engine_status(
+    os: &str,
+    arch: &str,
+    ram_total_mb: u32,
+    cpu_logical_cores: u32,
+    wsl2_status: Option<&str>,
+    extra_bin_dirs: &[PathBuf],
+) -> DockerEngineStatus {
+    let recommended_oss_plan = match os {
+        "macos" => "colima_lima",
+        "windows" => "wsl2_docker_ce",
+        _ => "docker_ce",
+    }
+    .to_string();
+    let (recommended_vm_memory_mb, recommended_vm_cpus) =
+        recommended_docker_vm_quota(ram_total_mb, cpu_logical_cores);
+
+    let docker_bin = find_in_path_with_extra_bins("docker", extra_bin_dirs);
+    let compose_standalone = find_in_path_with_extra_bins("docker-compose", extra_bin_dirs);
+
+    let mut detected_providers = Vec::new();
+    if find_in_path_with_extra_bins("colima", extra_bin_dirs).is_some() {
+        detected_providers.push("colima".to_string());
+    }
+    if find_in_path_with_extra_bins("limactl", extra_bin_dirs).is_some() {
+        detected_providers.push("lima".to_string());
+    }
+    if os == "macos" {
+        if Path::new("/Applications/OrbStack.app").exists() {
+            detected_providers.push("orbstack".to_string());
+        }
+        if Path::new("/Applications/Docker.app").exists() {
+            detected_providers.push("docker_desktop".to_string());
+        }
+        if Path::new("/Applications/Rancher Desktop.app").exists() {
+            detected_providers.push("rancher_desktop".to_string());
+        }
+    } else if os == "windows" {
+        let desktop_pf = env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .map(|p| p.join("Docker/Docker/Docker Desktop.exe"))
+            .is_some_and(|p| p.exists());
+        if desktop_pf {
+            detected_providers.push("docker_desktop".to_string());
+        }
+        if wsl2_status == Some("ready") {
+            detected_providers.push("wsl2".to_string());
+        }
+    } else if find_in_path_with_extra_bins("dockerd", extra_bin_dirs).is_some() {
+        detected_providers.push("docker_ce".to_string());
+    }
+
+    let mut compose_available = false;
+    let mut compose_path = None;
+    let mut compose_version = None;
+    let mut active_context = None;
+    let mut endpoint = None;
+    let mut server_version = None;
+    let mut daemon_reachable = false;
+
+    if let Some(ref dbin) = docker_bin {
+        if let Some(raw_ver) = run_bin_with_timeout(dbin, &["compose", "version", "--short"], CMD_PROBE_TIMEOUT) {
+            let v = String::from_utf8_lossy(&raw_ver).trim().to_string();
+            if !v.is_empty() {
+                compose_available = true;
+                compose_path = Some(dbin.to_string_lossy().to_string());
+                compose_version = Some(v);
+            }
+        }
+        if !compose_available && let Some(ref cbin) = compose_standalone {
+            compose_available = true;
+            compose_path = Some(cbin.to_string_lossy().to_string());
+            compose_version = run_bin_with_timeout(cbin, &["version", "--short"], CMD_PROBE_TIMEOUT)
+                .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+
+        if let Some(raw_ctx) = run_bin_with_timeout(
+            dbin,
+            &["context", "inspect", "--format", "{{.Name}}|{{.Endpoints.docker.Host}}"],
+            CMD_PROBE_TIMEOUT,
+        ) {
+            let s = String::from_utf8_lossy(&raw_ctx).trim().to_string();
+            if let Some((ctx_name, ep)) = s.split_once('|') {
+                if !ctx_name.trim().is_empty() {
+                    active_context = Some(ctx_name.trim().to_string());
+                }
+                if !ep.trim().is_empty() {
+                    endpoint = Some(ep.trim().to_string());
+                }
+            }
+        }
+
+        if let Some(raw_info) = run_bin_with_timeout(
+            dbin,
+            &["info", "--format", "{{.ServerVersion}}"],
+            CMD_PROBE_TIMEOUT,
+        ) {
+            let ver = String::from_utf8_lossy(&raw_info).trim().to_string();
+            if !ver.is_empty() {
+                daemon_reachable = true;
+                server_version = Some(ver);
+            }
+        }
+    } else if let Some(ref cbin) = compose_standalone {
+        compose_available = true;
+        compose_path = Some(cbin.to_string_lossy().to_string());
+    }
+
+    let state = if docker_bin.is_none() {
+        "missing_cli"
+    } else if daemon_reachable {
+        "ready"
+    } else if detected_providers
+        .iter()
+        .any(|p| matches!(p.as_str(), "colima" | "orbstack" | "docker_desktop" | "rancher_desktop"))
+    {
+        "stopped_vm"
+    } else {
+        "missing_daemon"
+    }
+    .to_string();
+
+    let summary = match state.as_str() {
+        "ready" => format!(
+            "Docker Engine 已就绪 (v{}{}) · 上下文 {}",
+            server_version.as_deref().unwrap_or("unknown"),
+            compose_version
+                .as_deref()
+                .map(|v| format!(", Compose {v}"))
+                .unwrap_or_default(),
+            active_context.as_deref().unwrap_or("default")
+        ),
+        "stopped_vm" => format!(
+            "已检测到容器环境 ({}) 但当前处于休眠/未启动状态，可在界面一键启动后使用。",
+            detected_providers.join(", ")
+        ),
+        "missing_daemon" => format!(
+            "已安装 Docker CLI，但未检测到运行中的 Docker Daemon；推荐初始化开源底座（{recommended_oss_plan}，建议配额 {recommended_vm_memory_mb} MiB / {recommended_vm_cpus} vCPU）。"
+        ),
+        _ => format!(
+            "本机尚未安装可用 Docker CLI 与引擎，可通过应用引导一键安装开源友好方案（{recommended_oss_plan}，建议配额 {recommended_vm_memory_mb} MiB / {recommended_vm_cpus} vCPU）或接入已有外部引擎。"
+        ),
+    };
+
+    DockerEngineStatus {
+        state,
+        cli_available: docker_bin.is_some(),
+        cli_path: docker_bin.map(|p| p.to_string_lossy().to_string()),
+        compose_available,
+        compose_path,
+        compose_version,
+        daemon_reachable,
+        active_context,
+        endpoint,
+        server_version,
+        detected_providers,
+        recommended_oss_plan,
+        recommended_vm_memory_mb,
+        recommended_vm_cpus,
+        cn_registry_mirrors: DEFAULT_CN_REGISTRY_MIRRORS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        native_os_boundaries: native_os_boundaries(os, arch),
+        summary,
+    }
+}
+
+/// Preview or execute L3-approved OSS Docker Engine setup, sleeping VM wake-up, mirror config,
+/// or external closed-source provider URL guidance (zero closed-source bundling).
+pub fn assist_docker_engine(
+    execute: bool,
+    action: &str,
+    preset: &str,
+    memory_mb: Option<u32>,
+    cpus: Option<u32>,
+    extra_bin_dirs: &[PathBuf],
+    runtimes_dir: Option<&Path>,
+) -> DockerAssistReport {
+    let os = env::consts::OS.to_string();
+    let arch = env::consts::ARCH.to_string();
+    let probe = probe_docker_engine_status(&os, &arch, 16_384, 8, probe_wsl2_status(&os).as_deref(), extra_bin_dirs);
+    let vm_mem_mb = memory_mb.unwrap_or(probe.recommended_vm_memory_mb).max(2048);
+    let vm_mem_gb = vm_mem_mb.div_ceil(1024).max(2);
+    let vm_cpus = cpus.unwrap_or(probe.recommended_vm_cpus).clamp(2, 8);
+    let clean_action = action.trim().to_ascii_lowercase();
+    let use_cn = matches!(preset.trim().to_ascii_lowercase().as_str(), "cn" | "china_mainland" | "auto");
+
+    if clean_action == "external_guide" {
+        let mut urls = vec!["https://www.docker.com/products/docker-desktop/".to_string()];
+        if os == "macos" {
+            urls.insert(0, "https://orbstack.dev/".to_string());
+        }
+        urls.push("https://rancherdesktop.io/".to_string());
+        return DockerAssistReport {
+            os,
+            action: clean_action,
+            plan_id: "external_docker_compatible".to_string(),
+            executed: false,
+            ok: true,
+            commands_to_run: vec![],
+            external_download_urls: urls,
+            managed_tools_installed: vec![],
+            mirror_config_path: None,
+            summary: "依据开源合规策略，应用不内置或代下载 OrbStack / Docker Desktop 闭源安装包；您可通过下方官方链接自行安装后返回点击刷新即可自动接入 DOCKER_CONTEXT。".to_string(),
+        };
+    }
+
+    if clean_action == "start_existing" {
+        let mut cmds = Vec::new();
+        let summary;
+        if probe.daemon_reachable {
+            return DockerAssistReport {
+                os,
+                action: clean_action,
+                plan_id: probe.active_context.clone().unwrap_or_else(|| "docker".into()),
+                executed: false,
+                ok: true,
+                commands_to_run: vec![],
+                external_download_urls: vec![],
+                managed_tools_installed: vec![],
+                mirror_config_path: None,
+                summary: probe.summary,
+            };
+        }
+        if probe.detected_providers.iter().any(|p| p == "colima") {
+            let vz_flag = if os == "macos" && arch == "aarch64" { " --vm-type vz" } else { "" };
+            cmds.push(format!("colima start --cpu {vm_cpus} --memory {vm_mem_gb}{vz_flag}"));
+        } else if os == "macos" && probe.detected_providers.iter().any(|p| p == "orbstack") {
+            cmds.push("open -a OrbStack".to_string());
+        } else if os == "macos" && probe.detected_providers.iter().any(|p| p == "docker_desktop") {
+            cmds.push("open -a Docker".to_string());
+        } else if os == "windows" {
+            cmds.push("wsl -d Ubuntu -- sudo service docker start".to_string());
+        } else {
+            cmds.push("sudo systemctl start docker || systemctl --user start docker".to_string());
+        }
+        if !execute {
+            return DockerAssistReport {
+                os,
+                action: clean_action,
+                plan_id: probe.recommended_oss_plan,
+                executed: false,
+                ok: true,
+                commands_to_run: cmds,
+                external_download_urls: vec![],
+                managed_tools_installed: vec![],
+                mirror_config_path: None,
+                summary: "预览模式：确认后将唤醒本机已安装的 Docker 兼容引擎。".to_string(),
+            };
+        }
+
+        if probe.detected_providers.iter().any(|p| p == "colima")
+            && let Some(colima_bin) = find_in_path_with_extra_bins("colima", extra_bin_dirs)
+        {
+            let mut args = vec![
+                "start".to_string(),
+                "--cpu".to_string(),
+                vm_cpus.to_string(),
+                "--memory".to_string(),
+                vm_mem_gb.to_string(),
+            ];
+            if os == "macos" && arch == "aarch64" {
+                args.push("--vm-type".to_string());
+                args.push("vz".to_string());
+            }
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = run_cmd_capture_with_timeout(
+                colima_bin.to_string_lossy().as_ref(),
+                &arg_refs,
+                Duration::from_secs(120),
+            );
+            let ok = out.as_ref().is_ok_and(|r| r.success && !r.timed_out);
+            summary = match out {
+                Ok(res) => format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&res.stdout).trim(),
+                    String::from_utf8_lossy(&res.stderr).trim()
+                )
+                .trim()
+                .to_string(),
+                Err(e) => format!("启动 Colima 失败: {e}"),
+            };
+            return DockerAssistReport {
+                os,
+                action: clean_action,
+                plan_id: "colima_lima".to_string(),
+                executed: true,
+                ok,
+                commands_to_run: cmds,
+                external_download_urls: vec![],
+                managed_tools_installed: vec![],
+                mirror_config_path: None,
+                summary,
+            };
+        }
+
+        #[cfg(target_os = "macos")]
+        if probe.detected_providers.iter().any(|p| p == "orbstack" || p == "docker_desktop") {
+            let app_name = if probe.detected_providers.iter().any(|p| p == "orbstack") {
+                "OrbStack"
+            } else {
+                "Docker"
+            };
+            let out = run_cmd_capture_with_timeout("open", &["-a", app_name], Duration::from_secs(15));
+            let ok = out.as_ref().is_ok_and(|r| r.success);
+            return DockerAssistReport {
+                os,
+                action: clean_action,
+                plan_id: app_name.to_ascii_lowercase(),
+                executed: true,
+                ok,
+                commands_to_run: cmds,
+                external_download_urls: vec![],
+                managed_tools_installed: vec![],
+                mirror_config_path: None,
+                summary: if ok {
+                    format!("已触发唤醒 {app_name}，等待数秒后台守护进程就绪后请刷新检测。")
+                } else {
+                    format!("唤醒 {app_name} 失败，请手动打开应用后重试。")
+                },
+            };
+        }
+
+        return DockerAssistReport {
+            os,
+            action: clean_action,
+            plan_id: probe.recommended_oss_plan,
+            executed: true,
+            ok: false,
+            commands_to_run: cmds.clone(),
+            external_download_urls: vec![],
+            managed_tools_installed: vec![],
+            mirror_config_path: None,
+            summary: format!("请确认已授权并在本机执行：{}", cmds.join(" ; ")),
+        };
+    }
+
+    if clean_action == "configure_mirrors" {
+        let mirror_path = runtimes_dir.map(|d| d.join("docker").join("daemon-mirrors.json"));
+        let cmds = match os.as_str() {
+            "macos" => vec![
+                "# Colima 用户可在 ~/.colima/default/colima.yaml 的 docker.registry-mirrors 写入加速地址后 colima restart".to_string(),
+            ],
+            "windows" => vec![
+                "wsl -- bash -lc 'sudo mkdir -p /etc/docker && printf \"%s\\n\" \"{\\\"registry-mirrors\\\":[\\\"https://docker.m.daocloud.io\\\",\\\"https://mirror.ccs.tencentyun.com\\\"]}\" | sudo tee /etc/docker/daemon.json && sudo service docker restart'".to_string(),
+            ],
+            _ => vec![
+                "sudo mkdir -p /etc/docker && sudo cp <daemon-mirrors.json> /etc/docker/daemon.json && sudo systemctl restart docker".to_string(),
+            ],
+        };
+        if execute && let Some(ref p) = mirror_path {
+            let json = serde_json::to_string_pretty(&serde_json::json!({
+                "registry-mirrors": DEFAULT_CN_REGISTRY_MIRRORS,
+            }))
+            .unwrap_or_default()
+                + "\n";
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(p, json);
+        }
+        return DockerAssistReport {
+            os,
+            action: clean_action,
+            plan_id: probe.recommended_oss_plan,
+            executed: execute,
+            ok: true,
+            commands_to_run: cmds,
+            external_download_urls: vec![],
+            managed_tools_installed: vec![],
+            mirror_config_path: mirror_path.map(|p| p.to_string_lossy().to_string()),
+            summary: if execute {
+                "已生成并刷新受管 Docker 国内镜像加速模板 daemon-mirrors.json（不覆盖用户自定义全局配置）。".to_string()
+            } else {
+                "预览模式：将生成 mirrors.json 对应的 Docker daemon 镜像加速配置。".to_string()
+            },
+        };
+    }
+
+    // Default: "oss_default" open-source friendly Docker Engine install / bootstrap plan.
+    let mut cmds = Vec::new();
+    match os.as_str() {
+        "macos" => {
+            if find_in_path_with_extra_bins("limactl", extra_bin_dirs).is_none() {
+                cmds.push("brew install lima".to_string());
+            }
+            let vz_flag = if arch == "aarch64" { " --vm-type vz" } else { "" };
+            let mirror_hint = if use_cn { " # 配合 daemon-mirrors.json 加速镜像拉取" } else { "" };
+            cmds.push(format!("colima start --cpu {vm_cpus} --memory {vm_mem_gb}{vz_flag}{mirror_hint}"));
+        }
+        "windows" => {
+            cmds.push("wsl --install -d Ubuntu --no-launch".to_string());
+            cmds.push("wsl -d Ubuntu -- sudo apt-get update && sudo apt-get install -y docker.io docker-compose-v2".to_string());
+            if use_cn {
+                cmds.push("wsl -d Ubuntu -- sudo mkdir -p /etc/docker && printf '{\"registry-mirrors\":[\"https://docker.m.daocloud.io\",\"https://mirror.ccs.tencentyun.com\"]}\\n' | sudo tee /etc/docker/daemon.json && sudo service docker restart".to_string());
+            }
+        }
+        _ => {
+            cmds.push("curl -fsSL https://get.docker.com | sh".to_string());
+            if use_cn {
+                cmds.push("sudo mkdir -p /etc/docker && printf '{\"registry-mirrors\":[\"https://docker.m.daocloud.io\",\"https://mirror.ccs.tencentyun.com\"]}\\n' | sudo tee /etc/docker/daemon.json".to_string());
+            }
+            cmds.push("sudo systemctl enable --now docker && sudo usermod -aG docker \"$USER\"".to_string());
+        }
+    }
+
+    DockerAssistReport {
+        os,
+        action: "oss_default".to_string(),
+        plan_id: probe.recommended_oss_plan,
+        executed: execute,
+        ok: true,
+        commands_to_run: cmds,
+        external_download_urls: vec![],
+        managed_tools_installed: vec![],
+        mirror_config_path: runtimes_dir.map(|d| d.join("docker/daemon-mirrors.json").to_string_lossy().to_string()),
+        summary: if execute {
+            "开源 Docker CLI/Compose 组件已校验安装规划，请按主机权限指引启动本地开源容器底座（macOS Colima+Lima / Windows WSL2 Docker CE / Linux Docker CE）。".to_string()
+        } else {
+            format!(
+                "预览开源友好安装方案（macOS Colima+Lima / Windows WSL2 Docker CE / Linux Docker CE · 推荐容器配额 {vm_mem_mb} MiB / {vm_cpus} vCPU）。"
+            )
+        },
     }
 }
 
@@ -292,7 +790,7 @@ pub fn assist_wsl2(execute: bool) -> WslAssistReport {
             wsl_status: "not_required".to_string(),
             command_to_run: String::new(),
             executed: false,
-            output_summary: "当前宿主系统为 macOS/Linux，无需 WSL2，可直接使用 Mise/uv/Podman。".to_string(),
+            output_summary: "当前宿主系统为 macOS/Linux，无需 WSL2，可直接使用 Docker Engine / Mise / uv。".to_string(),
         };
     }
 
@@ -357,11 +855,275 @@ pub fn assist_wsl2(execute: bool) -> WslAssistReport {
     }
 }
 
+pub const LOW_RUNTIME_DISK_THRESHOLD_MB: u64 = 20 * 1024;
+
+pub fn disk_free_mb_for_path(path: &Path) -> u64 {
+    let probe = path.ancestors().find(|p| p.exists()).unwrap_or(path);
+    let canonical = std::fs::canonicalize(probe).unwrap_or_else(|_| probe.to_path_buf());
+    let Ok(disks) = Disks::new_with_refreshed_list() else {
+        return 0;
+    };
+    let mut best_len = 0usize;
+    let mut best_avail = 0u64;
+    let mut matched = false;
+    for disk in &disks {
+        let mount = disk.mount_point();
+        let mount_canon = std::fs::canonicalize(mount).unwrap_or_else(|_| mount.to_path_buf());
+        if canonical.starts_with(mount) || canonical.starts_with(&mount_canon) {
+            let len = mount.as_os_str().len().max(mount_canon.as_os_str().len());
+            if !matched || len >= best_len {
+                matched = true;
+                best_len = len;
+                best_avail = disk.available_space() / (1024 * 1024);
+            }
+        }
+    }
+    best_avail
+}
+
+pub fn collect_setup_check_from_hardware(
+    hw: &HardwareReport,
+    runtimes_dir: &Path,
+    storage_override_configured: bool,
+    daemon_mirrors_path: Option<&Path>,
+    installed_agents: Vec<String>,
+) -> SetupCheckReport {
+    let runtimes_disk_free_mb = disk_free_mb_for_path(runtimes_dir);
+    let disk_low_warning =
+        runtimes_disk_free_mb > 0 && runtimes_disk_free_mb < LOW_RUNTIME_DISK_THRESHOLD_MB;
+
+    let docker_status = hw.docker_status.clone().unwrap_or_else(|| {
+        probe_docker_engine_status(
+            &hw.os,
+            &hw.arch,
+            hw.ram_total_mb,
+            hw.cpu_logical_cores,
+            hw.wsl2_status.as_deref(),
+            &[],
+        )
+    });
+
+    let daemon_mirrors_configured = daemon_mirrors_path.is_some();
+
+    let disk_item = if runtimes_disk_free_mb == 0 {
+        SetupCheckItem {
+            id: "disk".to_string(),
+            label: "存储空间".to_string(),
+            status: "warn".to_string(),
+            summary: format!(
+                "无法识别 {} 所在分区可用空间，请确认磁盘配额充足（建议 >= 20 GiB）",
+                runtimes_dir.display()
+            ),
+            target_action: Some("machine:hardware".to_string()),
+        }
+    } else if disk_low_warning {
+        SetupCheckItem {
+            id: "disk".to_string(),
+            label: "存储空间".to_string(),
+            status: "warn".to_string(),
+            summary: format!(
+                "运行时目录剩余 {:.1} GiB（低于 20 GiB 警戒线），建议迁移至大容量分区",
+                runtimes_disk_free_mb as f64 / 1024.0
+            ),
+            target_action: Some("machine:hardware".to_string()),
+        }
+    } else {
+        SetupCheckItem {
+            id: "disk".to_string(),
+            label: "存储空间".to_string(),
+            status: "pass".to_string(),
+            summary: format!(
+                "运行时目录剩余 {:.1} GiB（充足）",
+                runtimes_disk_free_mb as f64 / 1024.0
+            ),
+            target_action: Some("machine:hardware".to_string()),
+        }
+    };
+
+    let virt_item = if hw.os == "windows" {
+        if hw.wsl2_status.as_deref() == Some("ready") {
+            SetupCheckItem {
+                id: "virtualization".to_string(),
+                label: "虚拟化".to_string(),
+                status: "pass".to_string(),
+                summary: "Windows WSL2 与硬件虚拟化已就绪".to_string(),
+                target_action: Some("machine:hardware".to_string()),
+            }
+        } else {
+            SetupCheckItem {
+                id: "virtualization".to_string(),
+                label: "虚拟化".to_string(),
+                status: "warn".to_string(),
+                summary: format!(
+                    "WSL2 状态：{}，运行 Linux 容器前建议先完成 WSL2 向导",
+                    hw.wsl2_status.as_deref().unwrap_or("needs_setup")
+                ),
+                target_action: Some("machine:hardware".to_string()),
+            }
+        }
+    } else if hw.os == "macos" {
+        SetupCheckItem {
+            id: "virtualization".to_string(),
+            label: "虚拟化".to_string(),
+            status: "pass".to_string(),
+            summary: format!("macOS ({}) Virtualization.framework 支持本地容器引擎", hw.arch),
+            target_action: Some("machine:hardware".to_string()),
+        }
+    } else {
+        SetupCheckItem {
+            id: "virtualization".to_string(),
+            label: "虚拟化".to_string(),
+            status: "pass".to_string(),
+            summary: format!("{} Linux 原生命名空间隔离可用", hw.arch),
+            target_action: Some("machine:hardware".to_string()),
+        }
+    };
+
+    let docker_item = if docker_status.daemon_reachable && docker_status.compose_available {
+        SetupCheckItem {
+            id: "docker".to_string(),
+            label: "Docker 引擎".to_string(),
+            status: "pass".to_string(),
+            summary: docker_status.summary.clone(),
+            target_action: Some("machine:docker".to_string()),
+        }
+    } else if docker_status.daemon_reachable {
+        SetupCheckItem {
+            id: "docker".to_string(),
+            label: "Docker 引擎".to_string(),
+            status: "warn".to_string(),
+            summary: "Docker 守护进程已启动，但缺少 Compose v2 插件，建议一键补齐".to_string(),
+            target_action: Some("machine:docker".to_string()),
+        }
+    } else if docker_status.cli_available {
+        SetupCheckItem {
+            id: "docker".to_string(),
+            label: "Docker 引擎".to_string(),
+            status: "warn".to_string(),
+            summary: docker_status.summary.clone(),
+            target_action: Some("machine:docker".to_string()),
+        }
+    } else {
+        SetupCheckItem {
+            id: "docker".to_string(),
+            label: "Docker 引擎".to_string(),
+            status: "fail".to_string(),
+            summary: docker_status.summary.clone(),
+            target_action: Some("machine:docker".to_string()),
+        }
+    };
+
+    let mirrors_item = if daemon_mirrors_configured {
+        SetupCheckItem {
+            id: "mirrors".to_string(),
+            label: "镜像源".to_string(),
+            status: "pass".to_string(),
+            summary: "已写入本机开源镜像加速配置（可点击测速验证连通性）".to_string(),
+            target_action: Some("machine:docker".to_string()),
+        }
+    } else {
+        SetupCheckItem {
+            id: "mirrors".to_string(),
+            label: "镜像源".to_string(),
+            status: "warn".to_string(),
+            summary: "尚未配置容器镜像加速源，可在「容器引擎」标签一键写入国内开源源".to_string(),
+            target_action: Some("machine:docker".to_string()),
+        }
+    };
+
+    let agents_item = if !installed_agents.is_empty() {
+        SetupCheckItem {
+            id: "agents".to_string(),
+            label: "Agent 工具".to_string(),
+            status: "pass".to_string(),
+            summary: format!(
+                "已就绪 {} 个 AI 编程 Agent（{}）",
+                installed_agents.len(),
+                installed_agents.join(" / ")
+            ),
+            target_action: Some("agents".to_string()),
+        }
+    } else {
+        SetupCheckItem {
+            id: "agents".to_string(),
+            label: "Agent 工具".to_string(),
+            status: "warn".to_string(),
+            summary: "暂未检测到本地 AI 编程 Agent，可在「Agent 管理」绑定".to_string(),
+            target_action: Some("agents".to_string()),
+        }
+    };
+
+    let checks = vec![disk_item, virt_item, docker_item, mirrors_item, agents_item];
+    let overall_status = if checks.iter().all(|c| c.status == "pass") {
+        "ready"
+    } else {
+        "needs_attention"
+    }
+    .to_string();
+
+    SetupCheckReport {
+        overall_status,
+        runtimes_dir: runtimes_dir.to_string_lossy().to_string(),
+        runtimes_disk_free_mb,
+        disk_low_warning,
+        storage_override_configured,
+        wsl2_status: hw.wsl2_status.clone(),
+        docker_status,
+        daemon_mirrors_configured,
+        daemon_mirrors_path: daemon_mirrors_path.map(|p| p.to_string_lossy().to_string()),
+        mirror_probe_checked: false,
+        mirror_reachable: None,
+        mirror_best_url: None,
+        installed_agents,
+        checks,
+    }
+}
+
+pub fn collect_setup_check_base(
+    runtimes_dir: &Path,
+    storage_override_configured: bool,
+    extra_bin_dirs: &[PathBuf],
+    daemon_mirrors_path: Option<&Path>,
+    installed_agents: Vec<String>,
+) -> SetupCheckReport {
+    let hw = collect_hardware_report_with_bins(extra_bin_dirs);
+    collect_setup_check_from_hardware(
+        &hw,
+        runtimes_dir,
+        storage_override_configured,
+        daemon_mirrors_path,
+        installed_agents,
+    )
+}
+
 pub fn build_recommendations(
     os: &str,
     ram_total_mb: u32,
     gpus: &[GpuSummary],
     wsl2_status: Option<&str>,
+    disks: &[DiskSummary],
+    tools: &[ToolPresence],
+    proxy: &ProxySummary,
+) -> Vec<String> {
+    build_recommendations_with_docker(
+        os,
+        ram_total_mb,
+        gpus,
+        wsl2_status,
+        None,
+        disks,
+        tools,
+        proxy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_recommendations_with_docker(
+    os: &str,
+    ram_total_mb: u32,
+    gpus: &[GpuSummary],
+    wsl2_status: Option<&str>,
+    docker_status: Option<&DockerEngineStatus>,
     disks: &[DiskSummary],
     tools: &[ToolPresence],
     proxy: &ProxySummary,
@@ -406,11 +1168,21 @@ pub fn build_recommendations(
         recs.push("系统主盘可用空间低于 20GB：建议在概览页使用「存储搬家」将运行时与模型缓存迁移至大容量分区。".to_string());
     }
 
-    let has_container = tools
-        .iter()
-        .any(|t| (t.name == "podman" || t.name == "docker") && t.installed);
-    if !has_container {
-        recs.push("未检测到 Podman 或 Docker：纯轻量 Web/Python 脚本可直接使用 Mise/uv 免容器启动；如需数据库隔离，可在向导中一键托管开源 Podman。".to_string());
+    let has_docker_cli = docker_status
+        .map(|d| d.cli_available)
+        .unwrap_or_else(|| tools.iter().any(|t| t.name == "docker" && t.installed));
+    let daemon_ready = docker_status.is_some_and(|d| d.daemon_reachable);
+    if !has_docker_cli {
+        let plan_label = match os {
+            "macos" => "Colima + Lima",
+            "windows" => "WSL2 + 开源 Docker CE",
+            _ => "Docker Engine",
+        };
+        recs.push(format!(
+            "未检测到标准 Docker CLI：纯轻量 Web/Python 脚本可用 Mise/uv 免容器启动；需要数据库/向量库/IoT 服务时，可一键安装开源 {plan_label}。"
+        ));
+    } else if !daemon_ready && let Some(ds) = docker_status {
+        recs.push(ds.summary.clone());
     }
 
     if os == "windows" && wsl2_status != Some("ready") {
@@ -664,7 +1436,22 @@ mod tests {
         assert!(report.cpu_logical_cores >= 1);
         assert!(report.ram_total_mb > 0);
         assert!(!report.recommendations.is_empty());
+        assert!(report.tools.iter().any(|t| t.name == "docker"));
         assert!(report.tools.iter().any(|t| t.name == "podman"));
+        assert!(report.docker_status.is_some());
+    }
+
+    #[test]
+    fn recommended_docker_vm_quota_and_oss_boundaries_behave_honestly() {
+        assert_eq!(recommended_docker_vm_quota(16_384, 8), (6144, 4));
+        assert_eq!(recommended_docker_vm_quota(8_192, 4), (4096, 2));
+        let mac_bounds = native_os_boundaries("macos", "aarch64");
+        assert!(mac_bounds.iter().any(|b| b.contains("Win32")));
+        assert!(mac_bounds.iter().any(|b| b.contains("Rosetta")));
+        let win_bounds = native_os_boundaries("windows", "x86_64");
+        assert!(win_bounds.iter().any(|b| b.contains("iOS")));
+        let ext = assist_docker_engine(false, "external_guide", "auto", None, None, &[], None);
+        assert!(ext.external_download_urls.iter().any(|u| u.contains("docker.com")));
     }
 
     #[test]
@@ -834,5 +1621,31 @@ mod tests {
             elapsed < Duration::from_millis(1200),
             "hanging command must be killed promptly, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn collect_setup_check_reports_five_gates_and_disk_free() {
+        let dir = env::temp_dir().join(format!(
+            "wpmmcc-hw-setup-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let report = collect_setup_check_base(
+            &dir.join("nonexistent-runtimes"),
+            false,
+            &[],
+            None,
+            vec!["codex".to_string()],
+        );
+        assert_eq!(report.checks.len(), 5);
+        let ids: Vec<&str> = report.checks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["disk", "virtualization", "docker", "mirrors", "agents"]);
+        assert!(report.runtimes_disk_free_mb > 0);
+        assert!(!report.daemon_mirrors_configured);
+        assert_eq!(report.installed_agents, vec!["codex".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

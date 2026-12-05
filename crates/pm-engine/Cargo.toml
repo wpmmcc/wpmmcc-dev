@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 wpmmcc-protocol = { workspace = true }
 wpmmcc-env-providers = { workspace = true }
+wpmmcc-runtime-mgr = { workspace = true }
+wpmmcc-hw-advisor = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }

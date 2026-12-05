@@ -2,6 +2,7 @@
 //! shadow checkpoints, OS Keyring secrets, `.tplpkg` templates, and EventBus.
 
 pub mod daemon;
+mod host_admission;
 pub mod owner;
 pub mod profile;
 pub mod sandbox;
@@ -65,6 +66,7 @@ use wpmmcc_pm_engine::{
     lock::ProjectWriteLock,
     official_templates::{instantiate_official_template_with_options, list_official_templates},
     secrets::{SecretBackend, list_secret_keys, resolve_runtime_secrets, set_secret},
+    smart_container::{SmartContainerRuleEngine, list_archetype_presets},
     template::{
         TemplateImportOptions, TemplatePackOptions, TemplateUpgradeOptions,
         adopt_template_with_options, import_template_with_options, import_template_with_wizard,
@@ -72,20 +74,22 @@ use wpmmcc_pm_engine::{
         validate_template,
     },
     github_scan::{
-        detect_workspace_layout, ensure_missing_governance_files, soft_scan_public_git,
+        detect_workspace_layout, ensure_missing_governance_files, import_public_git_project,
+        soft_scan_public_git,
     },
     watcher::EchoSuppressor,
 };
 use wpmmcc_preview_proxy::PreviewProxyServer;
 use wpmmcc_protocol::{
     AdvisoryWarning, AgentAdapterStatus, AgentRunStatus, AssetType, BoardCard, BoardColumn,
-    ChangeDeltaCard, ChecklistItem, CloudInvitationItem, CloudP2pSyncReport, CloudSessionInfo,
-    CloudSharedProjectItem, CloudTemplateItem, CommandEnvelope, CommandError, CommandRequest,
-    DecisionCard, DecisionOption, DiagnosticBundleReport, EnvAction, ErrorCode, EventsPollResponse,
-    ExecutionRecord, IssueRecord, IssueStatus, OperationState, P2pInboxItem, PermissionLevel,
-    PreviewProxyInfo, PreviewTelemetryEvent, PreviewTelemetrySummary, ProjectBriefData,
-    ProjectMode, ProjectProfile, ResponseMeta, RunTargetDef, RunningServiceSummary, SpecDocument,
-    TemplateImportReport, TemplateMigrationManifest, TemplateTrustResetReport, WpmmccProject,
+    CapabilityCatalogReport, ChangeDeltaCard, ChecklistItem, CloudInvitationItem, CloudP2pSyncReport,
+    CloudSessionInfo, CloudSharedProjectItem, CloudTemplateItem, CommandEnvelope, CommandError,
+    CommandRequest, ContainerRuleAdvisory, ContainerSynthesisInput, DecisionCard, DecisionOption,
+    DiagnosticBundleReport, EnvAction, ErrorCode, EventsPollResponse, ExecutionRecord, IssueRecord,
+    IssueStatus, OperationState, P2pEnvCheckReport, P2pInboxItem, PermissionLevel, PreviewProxyInfo,
+    PreviewTelemetryEvent, PreviewTelemetrySummary, ProjectBriefData, ProjectMode, ProjectProfile,
+    ResponseMeta, RunTargetDef, RunningServiceSummary, SpecDocument, TemplateImportReport,
+    TemplateMigrationManifest, TemplateTrustResetReport, WpmmccProject,
 };
 
 pub use profile::{
@@ -346,7 +350,7 @@ impl CommandBus {
         self.staging_error.as_deref()
     }
 
-    fn collect_hardware_report_fresh(&self) -> wpmmcc_protocol::HardwareReport {
+    fn extra_bin_dirs(&self) -> Vec<PathBuf> {
         let mut extra_dirs: Vec<PathBuf> = Vec::new();
         if let Some(env_bin) = std::env::var_os("WPMMCC_BIN_DIR")
             && !env_bin.is_empty()
@@ -354,6 +358,11 @@ impl CommandBus {
             extra_dirs.push(PathBuf::from(env_bin));
         }
         extra_dirs.push(self.profile.bin_dir.clone());
+        extra_dirs
+    }
+
+    fn collect_hardware_report_fresh(&self) -> wpmmcc_protocol::HardwareReport {
+        let extra_dirs = self.extra_bin_dirs();
         let mut report = wpmmcc_hw_advisor::collect_hardware_report_with_bins(&extra_dirs);
         for tool in &mut report.tools {
             if !tool.installed {
@@ -734,6 +743,13 @@ impl CommandBus {
                     | CommandRequest::P2pSyncInbox { .. }
                     | CommandRequest::HwMigrateStorage { .. }
                     | CommandRequest::HwWslAssist { .. }
+                    | CommandRequest::HwDockerAssist { .. }
+                    | CommandRequest::HwSetupCheck { .. }
+                    | CommandRequest::ContainerCapabilitiesList
+                    | CommandRequest::ContainerImagesList
+                    | CommandRequest::ContainerImagesPrune { .. }
+                    | CommandRequest::ContainerRulesSynthesize { .. }
+                    | CommandRequest::ProjectSmartInit { .. }
                     | CommandRequest::RuntimeCatalogList
                     | CommandRequest::RuntimeInstall { .. }
                     | CommandRequest::TemplateCatalogOfficial
@@ -1654,16 +1670,10 @@ impl CommandBus {
                 };
             }
             CommandRequest::ProjectOrphanVolumesList => {
-                let list = wpmmcc_pm_engine::orphan_volumes::list_orphan_volume_tombstones(
-                    &self.profile.data_dir,
-                );
-                return ok_json(
-                    command_id,
-                    None,
-                    &serde_json::json!({ "tombstones": list }),
-                    vec![],
-                    started,
-                );
+                return match wpmmcc_pm_engine::orphan_volumes::list_orphan_volume_tombstones(&self.profile.data_dir) {
+                    Ok(list) => ok_json(command_id, None, &serde_json::json!({ "tombstones": list }), vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, pm_err_to_cmd_err(e), meta_elapsed(started)),
+                };
             }
             CommandRequest::ProjectOrphanVolumeClear { tombstone_id } => {
                 return match wpmmcc_pm_engine::orphan_volumes::remove_orphan_volume_tombstone(
@@ -1767,12 +1777,14 @@ impl CommandBus {
                         meta_elapsed(started),
                     );
                 };
-                return match validate_template(
-                    Path::new(template_path),
-                    parsed_level,
-                    wizard_answers,
-                ) {
-                    Ok(rep) => {
+                let path = PathBuf::from(template_path);
+                let answers = wizard_answers.clone();
+                let validation = tokio::task::spawn_blocking(move || {
+                    validate_template(&path, parsed_level, &answers)
+                })
+                .await;
+                return match validation {
+                    Ok(Ok(rep)) => {
                         self.emit(
                             "template.validated",
                             None,
@@ -1786,39 +1798,38 @@ impl CommandBus {
                         );
                         ok_json(command_id, None, &rep, vec![], started)
                     }
-                    Err(e) => CommandEnvelope::failure(
+                    Ok(Err(e)) => CommandEnvelope::failure(
                         command_id,
                         None,
                         pm_err_to_cmd_err(e),
                         meta_elapsed(started),
                     ),
+                    Err(error) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InternalError,
+                            message: format!("模板验证任务异常终止: {error}"),
+                            hint: "请重试；若持续失败，请检查容器引擎和本地磁盘状态。".to_string(),
+                            retryable: true,
+                        },
+                        meta_elapsed(started),
+                    ),
                 };
             }
-            CommandRequest::GithubSoftScan {
-                repo_url,
-                branch,
-                base_dir,
-                local_path,
-                dest_dir,
-                ensure_governance,
-                project_name,
-            } => {
-                return match handle_github_soft_scan(
-                    repo_url.as_deref(),
-                    branch.as_deref(),
-                    base_dir,
-                    local_path.as_deref(),
-                    dest_dir.as_deref(),
-                    *ensure_governance,
-                    project_name.as_deref(),
-                ) {
+            scan @ CommandRequest::GithubSoftScan { .. } => {
+                return match handle_github_soft_scan(&self.index, scan).await {
                     Ok(rep) => {
                         let pack = rep
                             .pointer("/detection/suggested_pack")
                             .and_then(|v| v.as_str())
                             .unwrap_or("none");
-                        self.emit("github.soft_scanned", None, pack);
-                        ok_json(command_id, None, &rep, vec![], started)
+                        let project_id = rep.pointer("/project/project_id").and_then(|v| v.as_str());
+                        if let Some(dir) = rep.get("project_dir").and_then(|v| v.as_str()) {
+                            self.emit("project.created", project_id, dir);
+                        }
+                        self.emit("github.soft_scanned", project_id, pack);
+                        ok_json(command_id, project_id.map(str::to_string), &rep, vec![], started)
                     }
                     Err(e) => CommandEnvelope::failure(
                         command_id,
@@ -2254,6 +2265,173 @@ impl CommandBus {
                         meta_elapsed(started),
                     ),
                 };
+            }
+            CommandRequest::HwDockerAssist {
+                execute,
+                action,
+                preset,
+                memory_mb,
+                cpus,
+            } => {
+                return self
+                    .handle_hw_docker_assist(DockerAssistParams {
+                        command_id,
+                        execute: *execute,
+                        action,
+                        preset,
+                        memory_mb: *memory_mb,
+                        cpus: *cpus,
+                        started,
+                    })
+                    .await;
+            }
+            CommandRequest::HwSetupCheck { probe_mirrors } => {
+                let hw = self.collect_hardware_report_fresh();
+                let runtimes_dir = self.profile.effective_runtimes_dir();
+                let daemon_mirrors_candidate =
+                    runtimes_dir.join("docker").join("daemon-mirrors.json");
+                let daemon_mirrors_path = daemon_mirrors_candidate
+                    .is_file()
+                    .then_some(daemon_mirrors_candidate.as_path());
+                let adapters = self.handle_agent_scan(None).await;
+                let installed_agents: Vec<String> = adapters
+                    .into_iter()
+                    .filter(|a| a.status == "connected_healthy")
+                    .map(|a| a.name)
+                    .collect();
+                let mut report = wpmmcc_hw_advisor::collect_setup_check_from_hardware(
+                    &hw,
+                    &runtimes_dir,
+                    self.profile.has_storage_override(),
+                    daemon_mirrors_path,
+                    installed_agents,
+                );
+                if *probe_mirrors {
+                    let mirrors_override = self.profile.data_dir.join("registry/mirrors.json");
+                    let race =
+                        wpmmcc_runtime_mgr::race_default_mirrors("auto", Some(&mirrors_override))
+                            .await;
+                    report.mirror_probe_checked = true;
+                    report.mirror_reachable = Some(race.winner_url.is_some());
+                    report.mirror_best_url = race.winner_url.clone();
+                    if let Some(m_item) = report.checks.iter_mut().find(|c| c.id == "mirrors") {
+                        if let Some(winner) = race.winner_url.as_deref() {
+                            if report.daemon_mirrors_configured {
+                                m_item.status = "pass".to_string();
+                                m_item.summary = format!(
+                                    "镜像加速配置已生效且实测连通正常：{}（{} ms）",
+                                    winner, race.latency_ms
+                                );
+                            } else {
+                                m_item.status = "warn".to_string();
+                                m_item.summary = format!(
+                                    "公共镜像源连通正常（{} · {} ms），建议写入本机 Docker daemon 配置",
+                                    winner, race.latency_ms
+                                );
+                            }
+                        } else {
+                            m_item.status = "warn".to_string();
+                            m_item.summary =
+                                "镜像加速源连通测速未返回可达节点（可离线使用或检查代理网络）"
+                                    .to_string();
+                        }
+                    }
+                    report.overall_status = if report.checks.iter().all(|c| c.status == "pass") {
+                        "ready".to_string()
+                    } else {
+                        "needs_attention".to_string()
+                    };
+                }
+                return ok_json(command_id, None, &report, vec![], started);
+            }
+            CommandRequest::ContainerImagesList => {
+                let extra_dirs = self.extra_bin_dirs();
+                let report = wpmmcc_env_providers::list_docker_images(&extra_dirs).await;
+                return ok_json(command_id, None, &report, vec![], started);
+            }
+            CommandRequest::ContainerImagesPrune { execute } => {
+                let extra_dirs = self.extra_bin_dirs();
+                let _storage_guard = if *execute {
+                    Some(self.storage_runtime_lock.lock().await)
+                } else {
+                    None
+                };
+                return match wpmmcc_env_providers::prune_dangling_docker_images(
+                    &extra_dirs,
+                    *execute,
+                )
+                .await
+                {
+                    Ok(rep) => {
+                        if *execute && rep.ok {
+                            self.emit("container.images.pruned", None, &rep.summary);
+                        }
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
+                    Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        env_err_to_cmd_err(err),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::ContainerCapabilitiesList => {
+                let catalog_override = self.profile.data_dir.join("registry/capability-catalog.json");
+                return match wpmmcc_runtime_mgr::load_capability_catalog(Some(&catalog_override)) {
+                    Ok(cat) => {
+                        let report = CapabilityCatalogReport {
+                            schema_version: cat.schema_version,
+                            updated_at: cat.updated_at,
+                            capabilities: cat.capabilities,
+                            archetypes: list_archetype_presets(),
+                        };
+                        ok_json(command_id, None, &report, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        internal_err(&format!("加载能力镜像目录失败: {e}")),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::ContainerRulesSynthesize { input } => {
+                let mut clean_input = input.clone();
+                match validate_global_scan_dir(&clean_input.scan_dir) {
+                    Ok(Some(canon)) => {
+                        clean_input.scan_dir = Some(canon.to_string_lossy().to_string());
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
+                    }
+                }
+                let reg_dir = self.profile.data_dir.join("registry");
+                let hw_report = self.get_cached_hardware_report();
+                return match SmartContainerRuleEngine::synthesize_with_report(
+                    &clean_input,
+                    &hw_report,
+                    Some(&reg_dir),
+                ) {
+                    Ok(plan) => {
+                        let advisories = container_advisories_to_warnings(&plan.advisories);
+                        ok_json(command_id, None, &plan, advisories, started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::ProjectSmartInit {
+                dir,
+                input,
+                overwrite,
+            } => {
+                return self.handle_project_smart_init(dir, input, *overwrite, started);
             }
             CommandRequest::TemplateCatalogOfficial => {
                 let templates = list_official_templates();
@@ -3169,6 +3347,9 @@ impl CommandBus {
                     }
                 }
             },
+            CommandRequest::TemplateSmartConfigure { input, overwrite } => {
+                self.handle_template_smart_configure(&project_root, &project, input, overwrite)
+            }
             CommandRequest::TemplateUpgrade {
                 template_path,
                 accept_conflicts,
@@ -3361,6 +3542,9 @@ impl CommandBus {
                     Err(e) => Err(p2p_err_to_cmd_err(e)),
                 }
             }
+            CommandRequest::P2pEnvCheck => {
+                self.handle_p2p_env_check(&project_root, &project).await
+            }
             CommandRequest::P2pAssistPropose {
                 peer_node_id,
                 tier,
@@ -3456,6 +3640,13 @@ impl CommandBus {
             | CommandRequest::P2pSyncInbox { .. }
             | CommandRequest::HwMigrateStorage { .. }
             | CommandRequest::HwWslAssist { .. }
+            | CommandRequest::HwDockerAssist { .. }
+            | CommandRequest::HwSetupCheck { .. }
+            | CommandRequest::ContainerCapabilitiesList
+            | CommandRequest::ContainerImagesList
+            | CommandRequest::ContainerImagesPrune { .. }
+            | CommandRequest::ContainerRulesSynthesize { .. }
+            | CommandRequest::ProjectSmartInit { .. }
             | CommandRequest::RuntimeCatalogList
             | CommandRequest::RuntimeInstall { .. }
             | CommandRequest::TemplateCatalogOfficial
@@ -3543,13 +3734,121 @@ impl CommandBus {
                 meta_elapsed(started),
             );
         }
+        let slug = slugify(trimmed_name);
+        let files = ProjectInitFileSet {
+            workspace_toml: render_workspace_toml(profile, &slug),
+            run_json: render_default_run_json(profile),
+            env_prod_example: "# 生产环境变量模板\nAPP_PORT=8080\n".to_string(),
+            compose_file: None,
+        };
+        self.write_initialized_project_files(
+            "project.init",
+            dir,
+            trimmed_name,
+            profile,
+            overwrite,
+            files,
+            vec![],
+            None,
+            started,
+        )
+    }
 
+    fn handle_project_smart_init(
+        &self,
+        dir: &str,
+        input: &ContainerSynthesisInput,
+        overwrite: bool,
+        started: Instant,
+    ) -> CommandEnvelope<serde_json::Value> {
+        let trimmed_name = input.project_name.trim();
+        if trimmed_name.is_empty() {
+            return CommandEnvelope::failure(
+                "project.smart_init",
+                None,
+                invalid_params("项目名称不能为空"),
+                meta_elapsed(started),
+            );
+        }
+        let mut clean_input = input.clone();
+        match validate_global_scan_dir(&clean_input.scan_dir) {
+            Ok(Some(canon)) => {
+                clean_input.scan_dir = Some(canon.to_string_lossy().to_string());
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return CommandEnvelope::failure("project.smart_init", None, e, meta_elapsed(started));
+            }
+        }
+        if overwrite && clean_input.include_compose.is_none() && !clean_input.capabilities.is_empty()
+        {
+            clean_input.include_compose = Some(true);
+        }
+        let reg_dir = self.profile.data_dir.join("registry");
+        let hw_report = self.get_cached_hardware_report();
+        let plan = match SmartContainerRuleEngine::synthesize_with_report(
+            &clean_input,
+            &hw_report,
+            Some(&reg_dir),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                return CommandEnvelope::failure(
+                    "project.smart_init",
+                    None,
+                    pm_err_to_cmd_err(e),
+                    meta_elapsed(started),
+                );
+            }
+        };
+        let compose_file = plan.compose_yml.as_ref().map(|yml| {
+            let rel = plan
+                .compose_file_rel
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "deploy/docker-compose.yml".to_string());
+            (rel, yml.clone())
+        });
+        let advisories = container_advisories_to_warnings(&plan.advisories);
+        let plan_json = serde_json::to_value(&plan).unwrap_or(serde_json::Value::Null);
+        let files = ProjectInitFileSet {
+            workspace_toml: plan.workspace_toml.clone(),
+            run_json: plan.run_json.clone(),
+            env_prod_example: plan.env_prod_example.clone(),
+            compose_file,
+        };
+        self.write_initialized_project_files(
+            "project.smart_init",
+            dir,
+            trimmed_name,
+            clean_input.profile,
+            overwrite,
+            files,
+            advisories,
+            Some(("plan", plan_json)),
+            started,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_initialized_project_files(
+        &self,
+        command_id: &str,
+        dir: &str,
+        trimmed_name: &str,
+        profile: ProjectProfile,
+        overwrite: bool,
+        files: ProjectInitFileSet,
+        advisories: Vec<AdvisoryWarning>,
+        extra_field: Option<(&str, serde_json::Value)>,
+        started: Instant,
+    ) -> CommandEnvelope<serde_json::Value> {
         let target = PathBuf::from(dir);
         let target_non_empty = match wpmmcc_pm_engine::dir_has_entries(&target) {
             Ok(v) => v,
             Err(e) => {
                 return CommandEnvelope::failure(
-                    "project.init",
+                    command_id,
                     None,
                     internal_err(&format!("检查目标项目目录状态失败: {e}")),
                     meta_elapsed(started),
@@ -3558,7 +3857,7 @@ impl CommandBus {
         };
         if target_non_empty && !overwrite {
             return CommandEnvelope::failure(
-                "project.init",
+                command_id,
                 None,
                 invalid_params(
                     "目标目录已存在项目或文件，为防止覆盖您的业务代码与规则已拦截初始化。请更换新目录，或显式确认备份并覆盖 (--overwrite)。",
@@ -3570,7 +3869,7 @@ impl CommandBus {
             && let Err(e) = create_checkpoint(&target, "Auto backup before re-init")
         {
             return CommandEnvelope::failure(
-                "project.init",
+                command_id,
                 None,
                 pm_err_to_cmd_err(e),
                 meta_elapsed(started),
@@ -3579,7 +3878,7 @@ impl CommandBus {
 
         if let Err(e) = fs::create_dir_all(&target) {
             return CommandEnvelope::failure(
-                "project.init",
+                command_id,
                 None,
                 internal_err(&format!("创建项目目录失败: {e}")),
                 meta_elapsed(started),
@@ -3617,7 +3916,7 @@ impl CommandBus {
                 .or_else(|| {
                     Some(wpmmcc_protocol::CodeBaseline {
                         marked_at: created_at,
-                        source: "project_init".to_string(),
+                        source: command_id.to_string(),
                         template_id: None,
                         template_version: None,
                         note: None,
@@ -3641,7 +3940,7 @@ impl CommandBus {
         ] {
             if let Err(e) = fs::create_dir_all(target.join(sub)) {
                 return CommandEnvelope::failure(
-                    "project.init",
+                    command_id,
                     Some(project_id),
                     internal_err(&format!("初始化子目录 {sub} 失败: {e}")),
                     meta_elapsed(started),
@@ -3649,26 +3948,50 @@ impl CommandBus {
             }
         }
 
-        let workspace_toml = render_workspace_toml(profile, &slug);
-        let run_json = render_default_run_json(profile);
         let constitution_md = render_constitution_md(profile, trimmed_name);
         let charter_md = wpmmcc_pm_engine::render_charter_md(trimmed_name, profile, None);
         let agents_md = render_project_agents_md(trimmed_name, profile);
         let skill_md = render_project_skill_md();
 
-        let writes: Vec<(&str, String)> = vec![
-            ("workspace.toml", workspace_toml),
-            ("run.json", run_json),
-            (".env.prod.example", "# 生产环境变量模板\nAPP_PORT=8080\n".to_string()),
-            ("standards/constitution.md", constitution_md),
-            ("specs/charter.md", charter_md),
-            ("AGENTS.md", agents_md),
-            (".agents/skills/wpmmcc-workflow/SKILL.md", skill_md),
+        let mut writes: Vec<(String, String)> = vec![
+            ("workspace.toml".to_string(), files.workspace_toml),
+            ("run.json".to_string(), files.run_json),
+            (".env.prod.example".to_string(), files.env_prod_example),
+            ("standards/constitution.md".to_string(), constitution_md),
+            ("specs/charter.md".to_string(), charter_md),
+            ("AGENTS.md".to_string(), agents_md),
+            (".agents/skills/wpmmcc-workflow/SKILL.md".to_string(), skill_md),
         ];
+        if let Some((compose_rel, compose_yml)) = files.compose_file {
+            if compose_rel.contains("..") || Path::new(&compose_rel).is_absolute() {
+                return CommandEnvelope::failure(
+                    command_id,
+                    Some(project_id),
+                    CommandError {
+                        code: ErrorCode::GuardrailPathOutOfSandbox,
+                        message: format!("Compose 输出路径非法越界: {compose_rel}"),
+                        hint: "仅允许项目目录内的相对路径。".to_string(),
+                        retryable: false,
+                    },
+                    meta_elapsed(started),
+                );
+            }
+            if let Some(parent) = target.join(&compose_rel).parent()
+                && let Err(e) = fs::create_dir_all(parent)
+            {
+                return CommandEnvelope::failure(
+                    command_id,
+                    Some(project_id),
+                    internal_err(&format!("创建 Compose 父目录失败: {e}")),
+                    meta_elapsed(started),
+                );
+            }
+            writes.push((compose_rel, compose_yml));
+        }
 
         if let Err(e) = sandbox::atomic_write_json(&target.join("wpmmcc.json"), &project) {
             return CommandEnvelope::failure(
-                "project.init",
+                command_id,
                 Some(project_id),
                 internal_err(&format!("写入 wpmmcc.json 失败: {e}")),
                 meta_elapsed(started),
@@ -3676,14 +3999,14 @@ impl CommandBus {
         }
         for (rel, content) in writes {
             if overwrite
-                && matches!(rel, "standards/constitution.md" | "specs/charter.md")
-                && target.join(rel).is_file()
+                && matches!(rel.as_str(), "standards/constitution.md" | "specs/charter.md")
+                && target.join(&rel).is_file()
             {
                 continue;
             }
-            if let Err(e) = sandbox::atomic_write_str(&target.join(rel), &content) {
+            if let Err(e) = sandbox::atomic_write_str(&target.join(&rel), &content) {
                 return CommandEnvelope::failure(
-                    "project.init",
+                    command_id,
                     Some(project_id),
                     internal_err(&format!("写入 {rel} 失败: {e}")),
                     meta_elapsed(started),
@@ -3692,7 +4015,7 @@ impl CommandBus {
         }
         if let Err(e) = ensure_wpmmcc_dev_gitignore(&target) {
             return CommandEnvelope::failure(
-                "project.init",
+                command_id,
                 Some(project_id),
                 internal_err(&format!("写入 .wpmmcc-dev/.gitignore 失败: {e}")),
                 meta_elapsed(started),
@@ -3708,21 +4031,316 @@ impl CommandBus {
             }
         }
         let _ = self.index.reindex_project_from_fs(&target);
-        // B3: Projects created locally via `project.init` are trusted by default.
+        // B3: Projects created locally via `project.init` / `project.smart_init` are trusted by default.
         let _ = self
             .index
             .set_project_origin_and_trust(&project_id, "created", true);
         self.emit("project.created", Some(&project_id), target.to_string_lossy());
+        let mut payload = serde_json::json!({
+            "project": project,
+            "project_dir": target.to_string_lossy()
+        });
+        if let Some((k, v)) = extra_field
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(k.to_string(), v);
+        }
         ok_json(
-            "project.init",
+            command_id,
             Some(project_id),
-            &serde_json::json!({
-                "project": project,
-                "project_dir": target.to_string_lossy()
-            }),
-            vec![],
+            &payload,
+            advisories,
             started,
         )
+    }
+
+    fn handle_template_smart_configure(
+        &self,
+        project_root: &Path,
+        project: &WpmmccProject,
+        input: ContainerSynthesisInput,
+        overwrite: bool,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let mut clean_input = input;
+        if clean_input.project_name.trim().is_empty() {
+            clean_input.project_name = project.name.clone();
+        }
+        match clean_input
+            .scan_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => {
+                clean_input.scan_dir = Some(project_root.to_string_lossy().to_string());
+            }
+            Some(raw) => {
+                let raw_path = Path::new(raw);
+                if raw_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(CommandError {
+                        code: ErrorCode::GuardrailPathOutOfSandbox,
+                        message: format!("scan_dir 不允许越界父目录: {raw}"),
+                        hint: "仅允许项目目录内部路径。".to_string(),
+                        retryable: false,
+                    });
+                }
+                let checked = if raw == "." {
+                    project_root.to_path_buf()
+                } else if raw_path.is_absolute() {
+                    let canon_root = fs::canonicalize(project_root)
+                        .map_err(|e| internal_err(&format!("无法定位项目目录: {e}")))?;
+                    let canon_raw = fs::canonicalize(raw_path).map_err(|e| {
+                        invalid_params(&format!("无法访问 scan_dir `{raw}`: {e}"))
+                    })?;
+                    let rel = canon_raw.strip_prefix(&canon_root).map_err(|_| CommandError {
+                        code: ErrorCode::GuardrailPathOutOfSandbox,
+                        message: format!("scan_dir 必须位于当前项目目录内: {raw}"),
+                        hint: "仅允许扫描当前项目根目录及其子目录。".to_string(),
+                        retryable: false,
+                    })?;
+                    if rel.as_os_str().is_empty() {
+                        canon_root
+                    } else {
+                        wpmmcc_pm_engine::resolve_sandbox_path_no_symlink(
+                            &canon_root,
+                            &rel.to_string_lossy(),
+                        )
+                        .map_err(pm_err_to_cmd_err)?
+                    }
+                } else {
+                    wpmmcc_pm_engine::resolve_sandbox_path_no_symlink(project_root, raw)
+                        .map_err(pm_err_to_cmd_err)?
+                };
+                if !checked.is_dir() {
+                    return Err(invalid_params(&format!("scan_dir 必须是项目内有效目录: {raw}")));
+                }
+                clean_input.scan_dir = Some(checked.to_string_lossy().to_string());
+            }
+        }
+
+        if overwrite && clean_input.include_compose.is_none() && !clean_input.capabilities.is_empty()
+        {
+            clean_input.include_compose = Some(true);
+        }
+        let reg_dir = self.profile.data_dir.join("registry");
+        let hw_report = self.get_cached_hardware_report();
+        let plan = SmartContainerRuleEngine::synthesize_with_report(
+            &clean_input,
+            &hw_report,
+            Some(&reg_dir),
+        )
+        .map_err(pm_err_to_cmd_err)?;
+
+        let compose_rel = plan
+            .compose_file_rel
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "deploy/docker-compose.yml".to_string());
+        if compose_rel.contains("..") || Path::new(&compose_rel).is_absolute() {
+            return Err(CommandError {
+                code: ErrorCode::GuardrailPathOutOfSandbox,
+                message: format!("Compose 输出路径非法越界: {compose_rel}"),
+                hint: "仅允许项目目录内的相对路径。".to_string(),
+                retryable: false,
+            });
+        }
+        let compose_dest = project_root.join(&compose_rel);
+        let ws_dest = project_root.join("workspace.toml");
+        if !overwrite && (ws_dest.is_file() || (plan.compose_yml.is_some() && compose_dest.is_file())) {
+            return Err(invalid_params(
+                "项目已存在 workspace.toml / Compose 配置，请确认开启 overwrite (--overwrite) 以自动创建影子备份并应用智能容器规则。",
+            ));
+        }
+
+        let _lock = ProjectWriteLock::acquire(project_root).map_err(pm_err_to_cmd_err)?;
+        if overwrite {
+            create_checkpoint(project_root, "Auto backup before smart container template configure")
+                .map_err(pm_err_to_cmd_err)?;
+        }
+
+        sandbox::atomic_write_str(&ws_dest, &plan.workspace_toml)
+            .map_err(|e| internal_err(&format!("写入 workspace.toml 失败: {e}")))?;
+
+        if let Some(ref yml) = plan.compose_yml {
+            if let Some(parent) = compose_dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| internal_err(&format!("创建 Compose 目录失败: {e}")))?;
+            }
+            sandbox::atomic_write_str(&compose_dest, yml)
+                .map_err(|e| internal_err(&format!("写入 {compose_rel} 失败: {e}")))?;
+        }
+
+        let env_example_path = project_root.join(".env.prod.example");
+        let existing_env = fs::read_to_string(&env_example_path).ok();
+        let merged_env = merge_env_example_content(existing_env.as_deref(), &plan.env_prod_example);
+        sandbox::atomic_write_str(&env_example_path, &merged_env)
+            .map_err(|e| internal_err(&format!("更新 .env.prod.example 失败: {e}")))?;
+
+        sandbox::atomic_write_str(&project_root.join("run.json"), &plan.run_json)
+            .map_err(|e| internal_err(&format!("写入 run.json 失败: {e}")))?;
+
+        self.echo_suppressor.mark_self_write(project_root);
+        if let Ok(recipe) = load_workspace_recipe(project_root) {
+            for svc in &recipe.services {
+                let _ = self
+                    .index
+                    .allocate_port_with_hint(&project.project_id, &svc.id, svc.port);
+            }
+        }
+        let _ = self.index.reindex_project_from_fs(project_root);
+        self.emit(
+            "project.smart_configured",
+            Some(&project.project_id),
+            project_root.to_string_lossy(),
+        );
+        let advisories = container_advisories_to_warnings(&plan.advisories);
+        Ok((
+            serde_json::json!({
+                "project_dir": project_root.to_string_lossy(),
+                "plan": plan,
+            }),
+            advisories,
+        ))
+    }
+
+    async fn handle_hw_docker_assist(
+        &self,
+        params: DockerAssistParams<'_>,
+    ) -> CommandEnvelope<serde_json::Value> {
+        let DockerAssistParams {
+            command_id,
+            execute,
+            action,
+            preset,
+            memory_mb,
+            cpus,
+            started,
+        } = params;
+        let mut extra_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(env_bin) = std::env::var_os("WPMMCC_BIN_DIR")
+            && !env_bin.is_empty()
+        {
+            extra_dirs.push(PathBuf::from(env_bin));
+        }
+        extra_dirs.push(self.profile.bin_dir.clone());
+
+        let runtimes_dir = self.profile.effective_runtimes_dir();
+        let mirrors_override = self.profile.data_dir.join("registry/mirrors.json");
+        let clean_action = action.trim().to_ascii_lowercase();
+        let preset_owned = preset.to_string();
+        let action_owned = action.to_string();
+        let _storage_guard = if execute {
+            Some(self.storage_runtime_lock.lock().await)
+        } else {
+            None
+        };
+
+        let mut installed_tools: Vec<String> = Vec::new();
+        let mut install_notes: Vec<String> = Vec::new();
+        let mut mirror_path: Option<PathBuf> = None;
+
+        if execute && (clean_action == "oss_default" || clean_action == "configure_mirrors") {
+            let mirror_preset = if clean_action == "configure_mirrors"
+                && preset.trim().eq_ignore_ascii_case("auto")
+            {
+                "cn"
+            } else {
+                preset
+            };
+            mirror_path =
+                wpmmcc_runtime_mgr::ensure_docker_daemon_mirrors_hint(&runtimes_dir, mirror_preset);
+        }
+
+        if execute && clean_action == "oss_default" {
+            let mut tools_to_install = vec!["docker", "docker-compose"];
+            if cfg!(any(target_os = "macos", target_os = "linux")) {
+                tools_to_install.push("colima");
+            }
+            for tool_id in tools_to_install {
+                match wpmmcc_runtime_mgr::install_managed_runtime(
+                    tool_id,
+                    &runtimes_dir,
+                    &self.profile.bin_dir,
+                    &preset_owned,
+                    None,
+                    None,
+                    None,
+                    Some(&mirrors_override),
+                )
+                .await
+                {
+                    Ok(rep) => installed_tools.push(rep.tool_id),
+                    Err(err) => install_notes.push(format!("{tool_id}: {err}")),
+                }
+            }
+        }
+
+        let rdir_clone = runtimes_dir.clone();
+        let extra_clone = extra_dirs.clone();
+        let mut rep = match tokio::time::timeout(
+            Duration::from_secs(125),
+            tokio::task::spawn_blocking(move || {
+                wpmmcc_hw_advisor::assist_docker_engine(
+                    execute,
+                    &action_owned,
+                    &preset_owned,
+                    memory_mb,
+                    cpus,
+                    &extra_clone,
+                    Some(&rdir_clone),
+                )
+            }),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                return CommandEnvelope::failure(
+                    command_id,
+                    None,
+                    internal_err(&format!("执行 Docker 引擎引导任务失败: {e}")),
+                    meta_elapsed(started),
+                );
+            }
+            Err(_) => {
+                return CommandEnvelope::failure(
+                    command_id,
+                    None,
+                    CommandError {
+                        code: ErrorCode::EnvUnavailable,
+                        message: "Docker 引擎辅助配置超时 (125s)".to_string(),
+                        hint: "请检查网络镜像预设后在终端完成 Colima / Docker daemon 启动。".to_string(),
+                        retryable: true,
+                    },
+                    meta_elapsed(started),
+                );
+            }
+        };
+
+        if !installed_tools.is_empty() {
+            rep.managed_tools_installed = installed_tools;
+        }
+        if let Some(mp) = mirror_path {
+            rep.mirror_config_path = Some(mp.to_string_lossy().to_string());
+        }
+        if !install_notes.is_empty() {
+            rep.summary = format!(
+                "{}（受管组件下载提示：{}）",
+                rep.summary,
+                install_notes.join("; ")
+            );
+            if rep.managed_tools_installed.is_empty() && clean_action == "oss_default" {
+                rep.ok = false;
+            }
+        }
+        if execute {
+            self.invalidate_hw_cache();
+            self.emit("hw.docker.assisted", None, &rep.action);
+        }
+        ok_json(command_id, None, &rep, vec![], started)
     }
 
     async fn handle_project_delete(
@@ -3744,12 +4362,13 @@ impl CommandBus {
         }
 
         // Resolve target project root from SQLite global index or caller-provided project_dir.
-        let indexed_root = self
-            .index
-            .list_projects()
-            .ok()
-            .and_then(|list| list.into_iter().find(|p| p.project_id == clean_id))
-            .map(|p| PathBuf::from(p.root_path));
+        let failure = |err| CommandEnvelope::failure(
+            "project.delete", Some(clean_id.to_string()), err, meta_elapsed(started),
+        );
+        let indexed_root = match self.index.get_project(clean_id) {
+            Ok(project) => project.map(|p| PathBuf::from(p.root_path)),
+            Err(err) => return failure(pm_err_to_cmd_err(err)),
+        };
 
         let fallback_root = project_dir.and_then(sandbox::find_project_root).filter(|root| {
             load_project(root)
@@ -3810,26 +4429,8 @@ impl CommandBus {
             None
         };
 
-        // Snapshot worktree list BEFORE physical deletion so we can release leases cleanly afterward.
-        let worktree_card_ids: Vec<String> = target_root
-            .as_deref()
-            .and_then(|root| wpmmcc_pm_engine::worktree::list_card_worktrees(root).ok())
-            .map(|wts| wts.into_iter().map(|wt| wt.card_id).collect())
-            .unwrap_or_default();
-
-        // Step 2: Stop managed services & preview proxies before removing disk files.
-        if let Some(ref root) = target_root {
-            self.stop_project_managed_services(root, clean_id, delete_volumes)
-                .await;
-            self.stop_project_preview_proxies(root).await;
-            // C-12 / W5.1: keep a tombstone when volumes are intentionally retained.
-            if !delete_volumes {
-                let _ = wpmmcc_pm_engine::orphan_volumes::record_orphan_volume_tombstone(
-                    &self.profile.data_dir,
-                    clean_id,
-                    Some(root.as_path()),
-                );
-            }
+        if let Err(err) = self.retire_project_runtime(target_root.as_deref(), clean_id, delete_volumes).await {
+            return failure(err);
         }
 
         // Step 3: If `purge_files`, remove directory on disk FIRST; if it fails, leave SQLite intact!
@@ -3846,15 +4447,12 @@ impl CommandBus {
 
         // Step 4: ONLY AFTER physical deletion succeeds (or when keeping files), clean SQLite index,
         // environment instances, and port leases!
-        for card_id in worktree_card_ids {
-            let wt_ns = format!("{clean_id}::wt::{card_id}");
-            let _ = self.index.release_port_leases(&wt_ns);
-            let wt_env_id = derive_env_project_id(clean_id, Some(&card_id));
-            let _ = self.index.remove_environment_instance(&wt_env_id);
+        if let Err(err) = self.index.remove_project_runtime_bindings(clean_id) {
+            return failure(pm_err_to_cmd_err(err));
         }
-        let _ = self.index.remove_environment_instance(clean_id);
-        let _ = self.index.release_port_leases(clean_id);
-        let _ = self.index.remove_project(clean_id);
+        if let Err(err) = self.index.remove_project(clean_id) {
+            return failure(pm_err_to_cmd_err(err));
+        }
 
         self.emit("project.deleted", Some(clean_id), clean_id);
         if let Some(canon_root) = validated_purge_canon {
@@ -3883,6 +4481,122 @@ impl CommandBus {
                 started,
             )
         }
+    }
+
+    async fn retire_project_runtime(
+        &self,
+        root: Option<&Path>,
+        project_id: &str,
+        delete_volumes: bool,
+    ) -> Result<(), CommandError> {
+        use wpmmcc_env_providers::{ComposeCleanup, process_mgr};
+
+        let instances = self.index.list_environment_instances().map_err(pm_err_to_cmd_err)?;
+        let instances = instances.iter().filter(|record| record.project_id == project_id);
+        let Some(root) = root else {
+            return if instances.count() == 0 { Ok(()) } else {
+                Err(invalid_params("项目没有可核对的目录，无法确认其环境归属"))
+            };
+        };
+        let canonical = |path: &Path| -> Result<PathBuf, CommandError> {
+            match fs::canonicalize(path) {
+                Ok(p) => Ok(p),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && path.is_absolute() => {
+                    Ok(path.to_path_buf())
+                }
+                Err(err) => Err(invalid_params(&format!("无法解析项目环境目录: {err}"))),
+            }
+        };
+        let root = canonical(root)?;
+        let check_project = |path: &Path, worktree: bool| -> Result<(), CommandError> {
+            let identity_path = path.join("wpmmcc.json");
+            if path.try_exists().map_err(|e| internal_err(&e.to_string()))?
+                && (!worktree || identity_path.try_exists().map_err(|e| internal_err(&e.to_string()))?)
+            {
+                sandbox::safe_join_in_sandbox(path, "wpmmcc.json")?;
+                let project = load_project(path)?;
+                if project.project_id != project_id {
+                    return Err(invalid_params("磁盘上的项目 ID 与待移出的项目不一致"));
+                }
+            }
+            Ok(())
+        };
+        check_project(&root, false)?;
+        let worktrees = root.join(".wpmmcc-dev/worktrees");
+        let mut scopes = BTreeMap::from([(root.clone(), (project_id.to_string(), false))]);
+        for inst in instances {
+            let (expected, lease_namespace) = if let Some(card) = inst.worktree_id.as_deref() {
+                if Path::new(card).file_name().and_then(|s| s.to_str()) != Some(card) {
+                    return Err(invalid_params("无法确认工作树环境的任务 ID"));
+                }
+                (worktrees.join(card), format!("{project_id}::wt::{card}"))
+            } else {
+                (root.clone(), project_id.to_string())
+            };
+            let env_id = derive_env_project_id(project_id, inst.worktree_id.as_deref());
+            if canonical(&expected)? != expected
+                || Path::new(&inst.canonical_root_path) != expected
+                || inst.env_project_id != env_id
+                || inst.lease_namespace != lease_namespace
+                || inst.compose_project_name != format!("wpmmcc-{env_id}")
+            {
+                return Err(invalid_params("环境绑定与待移出的项目或工作树不一致"));
+            }
+            // A new Git worktree may only inherit the main project's identity.
+            check_project(&expected, inst.worktree_id.is_some())?;
+            scopes.insert(expected, (env_id, true));
+        }
+
+        let runtime_env = wpmmcc_runtime_mgr::build_scoped_env(
+            &self.profile.effective_runtimes_dir(), &self.profile.bin_dir, "auto",
+        );
+        let mut plans = Vec::new();
+        let mut native = Vec::new();
+        let mut retained = Vec::new();
+        for (path, (env_id, bound)) in &scopes {
+            let current_recipe_uses_compose = match load_workspace_recipe(path) {
+                Ok(recipe) => recipe.services.iter().any(|s| {
+                    is_compose_provider(&s.provider) && s.compose_file.is_some()
+                }),
+                // The recipe may have been removed since the last start.
+                Err(_) => *bound && path == &root,
+            };
+            native.push((path, process_mgr::project_pid_records(path).map_err(env_err_to_cmd_err)?));
+            let compose_name = format!("wpmmcc-{env_id}");
+            if current_recipe_uses_compose
+                || (*bound && self.index.has_compose_start_record(env_id, &compose_name).map_err(pm_err_to_cmd_err)?)
+            {
+                let ctx = EnvContext {
+                    project_id: env_id.clone(),
+                    project_root: path.clone(),
+                    scoped_env: runtime_env.clone(),
+                    allocated_ports: BTreeMap::new(),
+                    explicit_env_keys: BTreeSet::new(),
+                };
+                plans.extend(ComposeCleanup::plan(&ctx, delete_volumes).await.map_err(env_err_to_cmd_err)?);
+                retained.push((env_id.as_str(), Some(path.as_path())));
+            }
+        }
+
+        // Plan every scope before stopping anything. Keep files, volumes, and control
+        // records if a stop fails or cannot be verified.
+        for plan in &plans {
+            plan.stop_and_remove_containers().await.map_err(env_err_to_cmd_err)?;
+        }
+        for (path, records) in native {
+            process_mgr::stop_verified_project_processes(path, records).await.map_err(env_err_to_cmd_err)?;
+            self.stop_project_preview_proxies(path).await;
+        }
+        if delete_volumes {
+            for plan in &plans {
+                plan.remove_volumes().await.map_err(env_err_to_cmd_err)?;
+            }
+        } else if !retained.is_empty() {
+            wpmmcc_pm_engine::orphan_volumes::record_project_volume_tombstones(
+                &self.profile.data_dir, project_id, &retained,
+            ).map_err(pm_err_to_cmd_err)?;
+        }
+        Ok(())
     }
 
     async fn handle_agent_scan(&self, project_dir: Option<&Path>) -> Vec<AgentAdapterStatus> {
@@ -4066,13 +4780,16 @@ impl CommandBus {
             .list_agent_runs(Some(&project.project_id), None, 20)
             .unwrap_or_default();
 
+        let hw_summary = self.get_cached_hardware_report();
+        let docker_readiness = hw_summary.docker_status.as_ref().map(|d| d.state.clone());
         let brief = ProjectBriefData {
             project: project.clone(),
             spec,
             open_issues_count,
             pending_decisions_count,
             board_cards_count: cards.len() as u32,
-            hardware_summary: Some(self.get_cached_hardware_report()),
+            hardware_summary: Some(hw_summary),
+            docker_readiness,
             advisory_notes,
             secret_keys,
             port_leases,
@@ -4086,6 +4803,146 @@ impl CommandBus {
         };
 
         Ok((serde_json::to_value(brief).unwrap(), vec![]))
+    }
+
+    async fn handle_p2p_env_check(
+        &self,
+        root: &Path,
+        project: &WpmmccProject,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let secret_statuses =
+            list_secret_keys(&self.secrets, root, &project.project_id, None).unwrap_or_default();
+        let mut present_set = BTreeSet::new();
+        let mut required_secret_keys = BTreeSet::new();
+        for status in secret_statuses {
+            if status.configured {
+                present_set.insert(status.key.clone());
+            } else {
+                required_secret_keys.insert(status.key);
+            }
+        }
+
+        if let Some(env_example) = resolve_sandboxed_regular_file(root, ".env.prod.example")
+            .and_then(|p| fs::read_to_string(p).ok())
+        {
+            for (k, v) in parse_dotenv_assignments(&env_example) {
+                let upper = v.trim().to_ascii_uppercase();
+                if v.trim().is_empty() || upper == "CHANGE_ME" || upper.starts_with('<') {
+                    required_secret_keys.insert(k);
+                }
+            }
+        }
+
+        let mut required_images_set = BTreeSet::new();
+        if let Ok(canonical_root) = fs::canonicalize(root)
+            && let Ok(recipe) = wpmmcc_env_providers::load_workspace_recipe(&canonical_root)
+        {
+            for svc in &recipe.services {
+                if !wpmmcc_env_providers::is_compose_provider(&svc.provider) {
+                    continue;
+                }
+                let compose_rel = svc.compose_file.as_deref().unwrap_or("docker-compose.yml");
+                let Ok(workdir) = fs::canonicalize(canonical_root.join(&svc.workdir)) else {
+                    continue;
+                };
+                if !workdir.starts_with(&canonical_root) {
+                    continue;
+                }
+                let Ok(compose_path) = fs::canonicalize(workdir.join(compose_rel)) else {
+                    continue;
+                };
+                if !compose_path.starts_with(&canonical_root) {
+                    continue;
+                }
+                if let Ok(raw) = fs::read_to_string(&compose_path) {
+                    for var in wpmmcc_env_providers::extract_required_compose_vars(&raw) {
+                        required_secret_keys.insert(var);
+                    }
+                    for image in extract_compose_images_from_yaml(&raw) {
+                        required_images_set.insert(image);
+                    }
+                }
+            }
+        }
+
+        let missing_secret_keys: Vec<String> = required_secret_keys
+            .into_iter()
+            .filter(|k| !present_set.contains(k))
+            .collect();
+        let present_secret_keys: Vec<String> = present_set.into_iter().collect();
+        let required_compose_images: Vec<String> = required_images_set.into_iter().collect();
+
+        let extra_dirs = self.extra_bin_dirs();
+        let cached_images = wpmmcc_env_providers::list_docker_images(&extra_dirs).await;
+        let docker_ready = cached_images.engine_reachable;
+        let cached_image_refs: BTreeSet<String> = cached_images
+            .images
+            .iter()
+            .filter(|img| !img.dangling)
+            .map(|img| normalize_image_ref(&format!("{}:{}", img.repository, img.tag)))
+            .collect();
+
+        let missing_compose_images: Vec<String> = if required_compose_images.is_empty() {
+            Vec::new()
+        } else if !docker_ready {
+            required_compose_images.clone()
+        } else {
+            required_compose_images
+                .iter()
+                .filter(|img| !cached_image_refs.contains(&normalize_image_ref(img)))
+                .cloned()
+                .collect()
+        };
+
+        let mut advisories = Vec::new();
+        if !missing_secret_keys.is_empty() {
+            advisories.push(format!(
+                "零明文安全协同：以下密钥键名尚未在本机密钥库填写（{}），请协作者自行补充或使用临时 E2EE 密钥传递。",
+                missing_secret_keys.join(", ")
+            ));
+        }
+        if !required_compose_images.is_empty() && !docker_ready {
+            advisories.push(
+                "项目依赖容器服务，但本机 Docker daemon 尚未就绪，请先在「本机与容器 -> 容器引擎」启动引擎。"
+                    .to_string(),
+            );
+        } else if !missing_compose_images.is_empty() {
+            advisories.push(format!(
+                "以下项目容器镜像尚未缓存到本机（{}），可点击「一键准备协同环境」预拉取。",
+                missing_compose_images.join(", ")
+            ));
+        }
+
+        let ready_for_collab = missing_secret_keys.is_empty()
+            && missing_compose_images.is_empty()
+            && (required_compose_images.is_empty() || docker_ready);
+        let summary = if ready_for_collab {
+            "协作者环境对齐检查通过：密钥键名与容器依赖均已就绪（零明文泄露）".to_string()
+        } else {
+            format!(
+                "待对齐项目依赖：缺失 {} 个密钥键名、{} 个容器镜像{}",
+                missing_secret_keys.len(),
+                missing_compose_images.len(),
+                if !required_compose_images.is_empty() && !docker_ready {
+                    "（Docker daemon 未运行）"
+                } else {
+                    ""
+                }
+            )
+        };
+
+        let report = P2pEnvCheckReport {
+            project_id: project.project_id.clone(),
+            missing_secret_keys,
+            present_secret_keys,
+            required_compose_images,
+            missing_compose_images,
+            docker_ready,
+            ready_for_collab,
+            advisories,
+            summary,
+        };
+        Ok((serde_json::to_value(report).unwrap(), vec![]))
     }
 
     fn handle_spec_get(
@@ -4252,7 +5109,8 @@ impl CommandBus {
         project: &WpmmccProject,
         recipe: Option<&WorkspaceRecipe>,
         target_service: Option<&str>,
-    ) -> EnvContext {
+        register_environment: bool,
+    ) -> Result<EnvContext, CommandError> {
         let runtimes_dir = self.profile.effective_runtimes_dir();
         let mut scoped_env = wpmmcc_runtime_mgr::build_scoped_env(
             &runtimes_dir,
@@ -4282,11 +5140,11 @@ impl CommandBus {
             None => project.project_id.clone(),
         };
 
-        if self.storage_init_error.is_none() {
+        if register_environment && self.storage_init_error.is_none() {
             let canon_root = fs::canonicalize(root)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| root.to_string_lossy().into_owned());
-            let _ = self.index.upsert_environment_instance(&EnvironmentInstanceRecord {
+            self.index.upsert_environment_instance(&EnvironmentInstanceRecord {
                 env_project_id: env_project_id.clone(),
                 project_id: project.project_id.clone(),
                 worktree_id: wt_ctx.as_ref().map(|(c, _)| c.clone()),
@@ -4294,34 +5152,28 @@ impl CommandBus {
                 compose_project_name: format!("wpmmcc-{env_project_id}"),
                 lease_namespace: effective_lease_ns.clone(),
                 updated_at_ms: Utc::now().timestamp_millis(),
-            });
+            }).map_err(pm_err_to_cmd_err)?;
         }
 
         if let Some(recipe) = recipe {
             for (idx, svc) in recipe.services.iter().enumerate() {
-                let port_res = match &wt_ctx {
-                    Some((card_id, port_base)) => {
-                        if idx == 0
-                            && let Some(base_p) = *port_base
-                            && self
-                                .index
-                                .find_port_lease(&project.project_id, &format!("wt:{card_id}"))
-                                .ok()
-                                .flatten()
-                                == Some(base_p)
-                        {
-                            Ok(base_p)
-                        } else {
-                            let hint = port_base.map(|b| b.saturating_add(idx as u32));
-                            self.index
-                                .allocate_port_with_hint(&effective_lease_ns, &svc.id, hint)
-                        }
-                    }
-                    None => self
-                        .index
-                        .allocate_port_with_hint(&effective_lease_ns, &svc.id, svc.port),
+                let port = if idx == 0
+                    && let Some((card_id, Some(base))) = &wt_ctx
+                    && self.index.find_port_lease(&project.project_id, &format!("wt:{card_id}"))
+                        .map_err(pm_err_to_cmd_err)? == Some(*base)
+                {
+                    Some(*base)
+                } else if register_environment {
+                    let hint = match &wt_ctx {
+                        Some((_, base)) => base.map(|b| b.saturating_add(idx as u32)),
+                        None => svc.port,
+                    };
+                    self.index.allocate_port_with_hint(&effective_lease_ns, &svc.id, hint).ok()
+                } else {
+                    self.index.find_port_lease(&effective_lease_ns, &svc.id)
+                        .map_err(pm_err_to_cmd_err)?
                 };
-                if let Ok(port) = port_res {
+                if let Some(port) = port {
                     allocated_ports.insert(svc.id.clone(), port);
                 }
             }
@@ -4354,13 +5206,13 @@ impl CommandBus {
             }
         }
 
-        EnvContext {
+        Ok(EnvContext {
             project_id: env_project_id,
             project_root: root.to_path_buf(),
             scoped_env,
             allocated_ports,
             explicit_env_keys,
-        }
+        })
     }
 
     fn provision_compose_dev_secrets_if_needed(
@@ -4444,7 +5296,7 @@ impl CommandBus {
 
         // Pass 2: synthesize connection URLs from the password secrets now in scoped_env.
         for var in &required {
-            if ctx.scoped_env.contains_key(var) || !is_connection_url_secret_key(var) {
+            if var == "PUBLIC_URL" || ctx.scoped_env.contains_key(var) || !is_connection_url_secret_key(var) {
                 continue;
             }
             let Some(secret) = synthesize_dev_database_url(var, &ctx.scoped_env) else {
@@ -4572,12 +5424,44 @@ impl CommandBus {
             self.enforce_exec_trust_gate(root, project, caller, matches!(action, EnvAction::Prepare | EnvAction::Up))?;
         }
 
+        let heavy_service = |svc: &ServiceSpec| {
+            (is_compose_provider(&svc.provider) && svc.compose_file.is_some())
+                || svc.provider.eq_ignore_ascii_case("ollama")
+        };
+        let heavy_start = action == EnvAction::Up && match target_trimmed {
+            Some(raw) if raw.eq_ignore_ascii_case("all") => recipe.services.iter().any(heavy_service),
+            Some(raw) => recipe.services.iter().find(|svc| svc.id == raw).is_some_and(heavy_service),
+            None => recipe.services.first().is_some_and(heavy_service),
+        };
+        let (host_warning, _shared_start_guard, _profile_start_guard) = if heavy_start {
+            let policy = host_admission::HostAdmission::load(&self.profile.data_dir)?;
+            let shared = host_admission::HostAdmission::load_shared(&self.profile.data_dir)?;
+            let shared_guard = shared.as_ref()
+                .map(|(_, path)| host_admission::HostAdmission::acquire_shared_slot(path))
+                .transpose()?;
+            let profile_guard = if shared_guard.is_none() && policy.is_some() {
+                Some(self.acquire_resource_lock("host:heavy-service-start").await.try_lock_owned()
+                    .map_err(|_| host_admission::HostAdmission::busy("本 Profile 正在启动另一个重型服务".into()))?)
+            } else {
+                None
+            };
+            let policies = policy.into_iter().chain(shared.map(|(p, _)| p));
+            (host_admission::HostAdmission::check_live(policies)?, shared_guard, profile_guard)
+        } else {
+            (None, None, None)
+        };
+
+        // The UI can have a status/Log request queued when unindex completes. It may
+        // observe the retained directory, but cannot recreate its bindings or leases.
+        let register_environment = matches!(action, EnvAction::Up | EnvAction::Prepare | EnvAction::Exec)
+            || self.index.get_project(&project.project_id).map_err(pm_err_to_cmd_err)?.is_some();
         let mut ctx = self.build_env_context(
             root,
             project,
             Some(&recipe),
             target_trimmed.filter(|raw| !raw.eq_ignore_ascii_case("all")),
-        );
+            register_environment,
+        )?;
 
         match action {
             EnvAction::Status => {
@@ -4740,10 +5624,10 @@ impl CommandBus {
                 if action == EnvAction::Down {
                     self.stop_project_preview_proxies(root).await;
                 }
-                let exec_id = operation_id.map(|op_id| {
+                let exec_id = if let Some(op_id) = operation_id {
                     let eid = format!("exec_{}", Uuid::new_v4().simple());
                     let has_compose = recipe.services.iter().any(|s| is_compose_provider(&s.provider));
-                    let _ = self.index.insert_execution(&ExecutionRecord {
+                    self.index.insert_execution(&ExecutionRecord {
                         execution_id: eid.clone(),
                         operation_id: op_id.to_string(),
                         env_project_id: ctx.project_id.clone(),
@@ -4757,10 +5641,12 @@ impl CommandBus {
                         exit_code: None,
                         started_at_ms: Utc::now().timestamp_millis(),
                         ended_at_ms: None,
-                    });
-                    eid
-                });
-                let mut warnings = Vec::new();
+                    }).map_err(pm_err_to_cmd_err)?;
+                    Some(eid)
+                } else {
+                    None
+                };
+                let mut warnings: Vec<_> = host_warning.into_iter().collect();
                 if target_trimmed.is_some_and(|raw| raw.eq_ignore_ascii_case("all")) {
                     let action_str = if action == EnvAction::Up { "up" } else { "down" };
                     let mut service_results = Vec::with_capacity(recipe.services.len());
@@ -5680,7 +6566,8 @@ impl CommandBus {
             project,
             recipe.as_ref(),
             bound_service_id.as_deref(),
-        );
+            true,
+        )?;
         let exec_id = operation_id.map(|op_id| {
             let eid = format!("exec_{}", Uuid::new_v4().simple());
             let _ = self.index.insert_execution(&ExecutionRecord {
@@ -6456,6 +7343,7 @@ impl CommandBus {
                             .get(&normalize_preview_key(Some(&root_str), service_id))
                             .cloned()
                             .flatten(),
+                        compose: None,
                 };
                 if let Ok(entries) = fs::read_dir(root.join(".wpmmcc-dev/pids")) {
                     for entry in entries.flatten() {
@@ -6513,12 +7401,21 @@ impl CommandBus {
                     explicit_env_keys: BTreeSet::new(),
                 });
                 for svc in recipe.services.into_iter().filter(|s| is_compose_provider(&s.provider)) {
-                    match wpmmcc_env_providers::compose_service_is_running(&ctx, &svc).await {
-                        Ok(true) => running.push(RunningManagedService {
-                            summary: summary(&svc.id, None, wpmmcc_env_providers::effective_service_port(&ctx, &svc)),
-                            runtime: RunningServiceRuntime::Compose(Arc::clone(&ctx), Box::new(svc)),
-                        }),
-                        Ok(false) => {}
+                    match wpmmcc_env_providers::observe_running_compose_service(&ctx, &svc).await {
+                        Ok(Some(observation)) => {
+                            let preferred_port = wpmmcc_env_providers::effective_service_port(&ctx, &svc);
+                            let port = observation.published_ports.iter()
+                                .find(|mapping| Some(mapping.host_port) == preferred_port)
+                                .or_else(|| observation.published_ports.first())
+                                .map(|mapping| mapping.host_port);
+                            let mut summary = summary(&svc.id, None, port);
+                            summary.compose = Some(observation);
+                            running.push(RunningManagedService {
+                                summary,
+                                runtime: RunningServiceRuntime::Compose(Arc::clone(&ctx), Box::new(svc)),
+                            });
+                        }
+                        Ok(None) => {}
                         Err(e) => warnings.push(AdvisoryWarning {
                             code: "RUNNING_SERVICES_QUERY_FAILED".into(),
                             message: format!("{} / {}: {e}", inst.env_project_id, svc.id),
@@ -10430,6 +11327,42 @@ fn parse_dotenv_assignments(text: &str) -> Vec<(String, String)> {
     out
 }
 
+fn extract_compose_images_from_yaml(compose_text: &str) -> Vec<String> {
+    let mut images = Vec::new();
+    for raw in compose_text.lines() {
+        let no_comment = raw.split('#').next().unwrap_or("").trim();
+        let line = no_comment.strip_prefix("- ").unwrap_or(no_comment).trim();
+        let Some(rest) = line.strip_prefix("image:") else {
+            continue;
+        };
+        let cleaned = rest
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() && !cleaned.contains("${") && !images.contains(&cleaned) {
+            images.push(cleaned);
+        }
+    }
+    images
+}
+
+fn normalize_image_ref(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    for prefix in ["docker.io/library/", "docker.io/", "library/"] {
+        if let Some(stripped) = s.strip_prefix(prefix) {
+            s = stripped.to_string();
+            break;
+        }
+    }
+    let last_segment = s.rsplit('/').next().unwrap_or(&s);
+    if !last_segment.contains(':') && !last_segment.contains('@') {
+        s.push_str(":latest");
+    }
+    s
+}
+
 fn is_connection_url_secret_key(var: &str) -> bool {
     let upper = var.to_ascii_uppercase();
     upper.ends_with("_URL")
@@ -12050,6 +12983,16 @@ fn read_change_deltas(root: &Path) -> Vec<ChangeDeltaCard> {
     out
 }
 
+struct DockerAssistParams<'a> {
+    command_id: &'a str,
+    execute: bool,
+    action: &'a str,
+    preset: &'a str,
+    memory_mb: Option<u32>,
+    cpus: Option<u32>,
+    started: Instant,
+}
+
 fn is_mutating_command_id(command_id: &str) -> bool {
     matches!(
         command_id,
@@ -12082,6 +13025,10 @@ fn is_mutating_command_id(command_id: &str) -> bool {
             | "template.adopt"
             | "template.instantiate.official"
             | "hw.storage.migrate"
+            | "hw.docker.assist"
+            | "container.images.prune"
+            | "project.smart_init"
+            | "template.smart_configure"
             | "runtime.install"
             | "cloud.login"
             | "cloud.logout"
@@ -12519,59 +13466,153 @@ fn git_remote_set(root: &Path, name: &str, url: &str) -> Result<serde_json::Valu
     }))
 }
 
-fn handle_github_soft_scan(
-    repo_url: Option<&str>,
-    branch: Option<&str>,
-    base_dir: &str,
-    local_path: Option<&str>,
-    dest_dir: Option<&str>,
-    ensure_governance: bool,
-    project_name: Option<&str>,
+struct ProjectInitFileSet {
+    workspace_toml: String,
+    run_json: String,
+    env_prod_example: String,
+    compose_file: Option<(String, String)>,
+}
+
+fn validate_global_scan_dir(scan_dir: &Option<String>) -> Result<Option<PathBuf>, CommandError> {
+    let Some(raw) = scan_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let path = Path::new(raw);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CommandError {
+            code: ErrorCode::GuardrailPathOutOfSandbox,
+            message: format!("scan_dir 不允许包含父目录越界片段 `..`: {raw}"),
+            hint: "请提供明确的源码目录路径（禁止包含 `..`）。".to_string(),
+            retryable: false,
+        });
+    }
+    let canon = fs::canonicalize(path)
+        .map_err(|e| invalid_params(&format!("无法访问 scan_dir `{raw}`: {e}")))?;
+    if !canon.is_dir() {
+        return Err(invalid_params(&format!("scan_dir 必须是有效目录: {raw}")));
+    }
+    Ok(Some(canon))
+}
+
+fn container_advisories_to_warnings(advisories: &[ContainerRuleAdvisory]) -> Vec<AdvisoryWarning> {
+    advisories
+        .iter()
+        .filter(|a| a.severity != "info")
+        .map(|a| AdvisoryWarning {
+            code: a.code.clone(),
+            message: format!("[{}] {}", a.severity, a.message),
+        })
+        .collect()
+}
+
+fn merge_env_example_content(existing: Option<&str>, generated: &str) -> String {
+    let Some(old) = existing.map(str::trim_end).filter(|s| !s.is_empty()) else {
+        return generated.to_string();
+    };
+    let mut seen_keys = BTreeSet::new();
+    for line in old.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, _)) = trimmed.split_once('=') {
+            seen_keys.insert(k.trim().to_string());
+        }
+    }
+    let mut additions = Vec::new();
+    for line in generated.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, _)) = trimmed.split_once('=')
+            && seen_keys.insert(k.trim().to_string())
+        {
+            additions.push(line.to_string());
+        }
+    }
+    if additions.is_empty() {
+        format!("{old}\n")
+    } else {
+        format!(
+            "{old}\n\n# Added by SmartContainerRuleEngine\n{}\n",
+            additions.join("\n")
+        )
+    }
+}
+
+async fn handle_github_soft_scan(
+    index: &LocalIndex,
+    scan: &CommandRequest,
 ) -> Result<serde_json::Value, PmError> {
-    let report = if let Some(local) = local_path.map(str::trim).filter(|s| !s.is_empty()) {
-        detect_workspace_layout(Path::new(local), base_dir, repo_url, branch)
-    } else {
-        let Some(url) = repo_url.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Err(PmError::InvalidParam(
-                "github.soft_scan 需要 --url 或 --local-path".to_string(),
-            ));
-        };
-        soft_scan_public_git(url, branch, base_dir, dest_dir.map(Path::new))?
+    let CommandRequest::GithubSoftScan {
+        repo_url, branch, base_dir, local_path, dest_dir, ensure_governance, project_name,
+        project_profile,
+    } = scan else {
+        return Err(PmError::InvalidParam("需要 github.soft_scan 请求。".to_string()));
     };
-
-    let gov = if ensure_governance {
-        let root = local_path
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                dest_dir
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-            });
-        let Some(root) = root else {
-            return Err(PmError::InvalidParam(
-                "--ensure-governance 需要 --local-path 或 --dest-dir 指向可写检出目录".to_string(),
-            ));
+    let local = local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(Path::new);
+    let dest = dest_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(Path::new);
+    let url = repo_url.as_deref();
+    let branch = branch.as_deref();
+    let require_url = || url.ok_or_else(|| PmError::InvalidParam(
+        "github.soft_scan 需要 --url 或 --local-path。".to_string(),
+    ));
+    if !ensure_governance {
+        let detection = match local {
+            Some(root) => detect_workspace_layout(root, base_dir, url, branch),
+            None => soft_scan_public_git(require_url()?, branch, base_dir, dest).await?,
         };
-        let name = project_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Imported Project");
-        Some(ensure_missing_governance_files(
-            &root,
-            name,
-            wpmmcc_protocol::ProjectProfile::Web,
-            &report,
-        )?)
-    } else {
-        None
+        return Ok(serde_json::json!({ "detection": detection, "governance": null }));
+    }
+    let name = project_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        .unwrap_or("Imported Project");
+    let profile = project_profile.unwrap_or(ProjectProfile::Web);
+    let (root, detection, governance) = match local {
+        Some(root) => {
+            let root = fs::canonicalize(root)?;
+            let detection = detect_workspace_layout(&root, base_dir, url, branch);
+            if !detection.scan_ok {
+                return Err(PmError::InvalidParam(detection.errors.join("; ")));
+            }
+            // Never use an existing checkout to move another project's index/trust to this path.
+            let profile = match fs::symlink_metadata(root.join("wpmmcc.json")) {
+                Ok(meta) if meta.is_file() => {
+                    let existing = load_project(&root)
+                        .map_err(|e| PmError::InvalidParam(e.message))?;
+                    if let Some(indexed) = index.get_project(&existing.project_id)?
+                        && fs::canonicalize(&indexed.root_path).ok().as_ref() != Some(&root)
+                    {
+                        return Err(PmError::InvalidParam("该项目身份已在另一目录登记。".to_string()));
+                    }
+                    existing.profile
+                }
+                Ok(_) => return Err(PmError::SecurityBlocked("wpmmcc.json 不是普通文件。".to_string())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => profile,
+                Err(e) => return Err(e.into()),
+            };
+            let governance = ensure_missing_governance_files(&root, name, profile, &detection)?;
+            (root, detection, governance)
+        }
+        None => {
+            let root = dest.ok_or_else(|| PmError::InvalidParam(
+                "--ensure-governance 需要 --local-path 或 --dest-dir。".to_string(),
+            ))?;
+            let (detection, governance) =
+                import_public_git_project(require_url()?, branch, base_dir, root, name, profile).await?;
+            (fs::canonicalize(root)?, detection, governance)
+        }
     };
-
+    let project = load_project(&root).map_err(|e| PmError::InvalidParam(e.message))?;
+    index.reindex_external_project_from_fs(&root)?;
     Ok(serde_json::json!({
-        "detection": report,
-        "governance": gov,
+        "detection": detection,
+        "governance": governance,
+        "project": project,
+        "project_dir": root,
     }))
 }
 
@@ -13485,6 +14526,12 @@ fn env_err_to_cmd_err(err: wpmmcc_env_providers::EnvError) -> CommandError {
     let msg = err.to_string();
     match err {
         wpmmcc_env_providers::EnvError::Recipe(_) => invalid_params(&msg),
+        wpmmcc_env_providers::EnvError::ResourceBusy(detail) => CommandError {
+            code: ErrorCode::ResourceBusy,
+            message: detail,
+            hint: "请手动停止不再需要的项目后重试；不会自动停止其他项目。".into(),
+            retryable: true,
+        },
         wpmmcc_env_providers::EnvError::Unavailable(_) => CommandError {
             code: ErrorCode::EnvUnavailable,
             message: msg,
@@ -13781,6 +14828,13 @@ mod tests {
                 purge_files: false,
                 delete_volumes: false,
             },
+            CommandRequest::ProjectGitRemoteSet {
+                url: "https://example.invalid/team/project.git".into(),
+                name: "origin".into(),
+            },
+            CommandRequest::ProjectOrphanVolumeClear {
+                tombstone_id: "tombstone-fixture".into(),
+            },
             CommandRequest::TemplateImport {
                 template_path: "/tmp/nonexistent.tplpkg".into(),
                 dest_dir: proj.to_string_lossy().to_string(),
@@ -13793,6 +14847,11 @@ mod tests {
                 template_path: "/tmp/nonexistent.tplpkg".into(),
                 accept_conflicts: vec![],
                 accept_new_managed_paths: vec![],
+                wizard_answers: BTreeMap::new(),
+            },
+            CommandRequest::TemplateAdopt {
+                template_path: home.join("missing.tplpkg").to_string_lossy().to_string(),
+                accept_conflicts: vec![],
                 wizard_answers: BTreeMap::new(),
             },
             CommandRequest::CloudLogin {
@@ -13812,6 +14871,14 @@ mod tests {
                 target_dir: home.join("ext").to_string_lossy().to_string(),
             },
             CommandRequest::HwWslAssist { execute: false },
+            CommandRequest::HwDockerAssist {
+                execute: false,
+                action: "oss_default".into(),
+                preset: "auto".into(),
+                memory_mb: Some(4096),
+                cpus: Some(4),
+            },
+            CommandRequest::ContainerImagesPrune { execute: false },
             CommandRequest::RuntimeInstall {
                 tool_id: "uv".into(),
                 preset: "auto".into(),
@@ -13892,14 +14959,17 @@ mod tests {
             },
         ];
 
-        let l3_count = ALL_COMMAND_DESCRIPTORS
+        let declared_l3: BTreeSet<_> = ALL_COMMAND_DESCRIPTORS
             .iter()
             .filter(|d| d.permission == PermissionLevel::L3HumanOnly)
-            .count();
-        assert_eq!(l3_requests.len(), l3_count);
+            .map(|d| d.command_id)
+            .collect();
+        let tested_l3: BTreeSet<_> = l3_requests.iter().map(CommandRequest::command_id).collect();
+        assert_eq!(tested_l3.len(), l3_requests.len(), "duplicate L3 fixture");
+        assert_eq!(tested_l3, declared_l3);
 
         let mcp_caller = CallerContext::AgentMcp {
-            session_project_id: None,
+            session_project_id: init_res.project_id,
             session_id: "test-mcp-session".to_string(),
         };
         let cli_non_tty = CallerContext::LocalCli {
@@ -13912,7 +14982,9 @@ mod tests {
             assert!(!mcp_env.ok, "MCP MUST reject {}", req.command_id());
             assert_eq!(
                 mcp_env.error.unwrap().code,
-                ErrorCode::AuthHumanApprovalRequired
+                ErrorCode::AuthHumanApprovalRequired,
+                "MCP gate for {}",
+                req.command_id()
             );
 
             let cli_env = bus.dispatch(&cli_non_tty, Some(&proj), req.clone()).await;
@@ -13923,7 +14995,9 @@ mod tests {
             );
             assert_eq!(
                 cli_env.error.unwrap().code,
-                ErrorCode::AuthHumanApprovalRequired
+                ErrorCode::AuthHumanApprovalRequired,
+                "CLI gate for {}",
+                req.command_id()
             );
         }
 
@@ -15900,18 +16974,37 @@ mod tests {
         let profile = ProfileConfig::resolve_with_home(&home, Some("autosecret"));
         let bus = CommandBus::new(profile.clone());
 
-        // Stage a mock `podman` binary in profile.bin_dir so it wins PATH resolution safely.
-        let capture_file = home.join("podman_capture.txt");
-        let mock_podman = profile.bin_dir.join("podman");
+        // Stage a mock `docker` binary in profile.bin_dir so it wins PATH resolution safely.
+        let capture_file = home.join("docker_capture.txt");
+        let mock_docker = profile.bin_dir.join("docker");
         fs::write(
-            &mock_podman,
+            &mock_docker,
             format!(
-                "#!/bin/sh\necho \"PG_PASS=$PG_PASS PORT=$PORT APP_PORT=$APP_PORT ARGS=$*\" >> \"{}\"\necho \"mock-compose-ok\"\n",
-                capture_file.display()
+                r#"#!/bin/sh
+echo "PG_PASS=$PG_PASS PORT=$PORT APP_PORT=$APP_PORT ARGS=$*" >> "{}"
+if [ "$1" = "compose" ] && [ "$2" = "version" ]; then
+  echo "Docker Compose version v5.8.1"
+  exit 0
+fi
+slug=""
+prev=""
+is_cfg=0
+for a in "$@"; do
+  if [ "$prev" = "-p" ]; then slug="$a"; fi
+  if [ "$a" = "config" ]; then is_cfg=1; fi
+  prev="$a"
+done
+if [ "$is_cfg" = "1" ]; then
+  printf '{{"name":"%s","services":{{"db":{{"image":"postgres:16-alpine"}}}}}}\n' "$slug"
+  exit 0
+fi
+echo "mock-compose-ok"
+"#,
+                capture_file.display(),
             ),
         )
         .unwrap();
-        fs::set_permissions(&mock_podman, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&mock_docker, fs::Permissions::from_mode(0o755)).unwrap();
 
         let dest = home.join("mono-proj");
         let inst = bus
@@ -21068,7 +22161,7 @@ mod tests {
             extensions: BTreeMap::new(),
             extra_unknown_fields: BTreeMap::new(),
         };
-        let mut ctx = bus.build_env_context(&proj, &meta, None, None);
+        let mut ctx = bus.build_env_context(&proj, &meta, None, None, true).unwrap();
         let mut warns = Vec::new();
         bus.provision_compose_dev_secrets_if_needed(&proj, &meta, &compose_svc, &mut ctx, &mut warns);
         assert!(ctx.scoped_env.contains_key("DB_PASS"));
@@ -21207,17 +22300,17 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let invoke_log = home.join("compose-invocations.log");
-            let podman_stub = profile.bin_dir.join("podman");
+            let docker_stub = profile.bin_dir.join("docker");
             fs::create_dir_all(&profile.bin_dir).unwrap();
             fs::write(
-                &podman_stub,
+                &docker_stub,
                 format!(
-                    "#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 0\n",
+                    "#!/bin/sh\nif [ \"$1\" = \"compose\" ] && [ \"$2\" = \"version\" ]; then exit 0; fi\necho \"$@\" >> \"{}\"\nexit 0\n",
                     invoke_log.display()
                 ),
             )
             .unwrap();
-            fs::set_permissions(&podman_stub, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&docker_stub, fs::Permissions::from_mode(0o755)).unwrap();
 
             fs::write(
                 proj.join("docker-compose.yml"),
@@ -24964,6 +26057,324 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
         assert!(
             bus.index.get_project(&pid).unwrap().is_some(),
             "K15 breach: SQLite record was deleted despite purge guardrail failure!"
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn smart_container_rules_project_init_template_configure_and_docker_assist_flow() {
+        let home = temp_dir("smart-container-bus");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("test")));
+
+        // 1. L0 Capability catalog listing
+        let cat_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ContainerCapabilitiesList,
+            )
+            .await;
+        assert!(cat_env.ok, "catalog list failed: {:?}", cat_env.error);
+        let cat: CapabilityCatalogReport = serde_json::from_value(cat_env.data.unwrap()).unwrap();
+        assert!(cat.capabilities.len() >= 30);
+        assert!(cat.archetypes.len() >= 20);
+
+        // 2. L0 Rules synthesize (IoT + Hardware profile) + path traversal guard
+        let bad_scan = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ContainerRulesSynthesize {
+                    input: ContainerSynthesisInput {
+                        project_name: "Bad".into(),
+                        profile: ProjectProfile::Web,
+                        archetype: None,
+                        capabilities: vec![],
+                        scan_dir: Some("../outside".into()),
+                        runtime_preference: None,
+                        include_compose: None,
+                    },
+                },
+            )
+            .await;
+        assert!(!bad_scan.ok);
+
+        let syn_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ContainerRulesSynthesize {
+                    input: ContainerSynthesisInput {
+                        project_name: "Telemetry Lab".into(),
+                        profile: ProjectProfile::Hardware,
+                        archetype: Some("hardware.iot-cloud".into()),
+                        capabilities: vec!["iot.mqtt".into(), "iot.dashboard".into()],
+                        scan_dir: None,
+                        runtime_preference: None,
+                        include_compose: None,
+                    },
+                },
+            )
+            .await;
+        assert!(syn_env.ok, "synthesize failed: {:?}", syn_env.error);
+        let plan: wpmmcc_protocol::ContainerSynthesisPlan =
+            serde_json::from_value(syn_env.data.unwrap()).unwrap();
+        assert!(plan.compose_yml.as_deref().unwrap().contains("eclipse-mosquitto:2"));
+
+        // 3. L2 ProjectSmartInit writes files + deploy/docker-compose.yml WITHOUT starting containers
+        let proj = home.join("smart-proj");
+        let init_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectSmartInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    input: ContainerSynthesisInput {
+                        project_name: "Smart SaaS".into(),
+                        profile: ProjectProfile::Web,
+                        archetype: Some("web.fullstack".into()),
+                        capabilities: vec!["db.postgres".into(), "cache.redis".into()],
+                        scan_dir: None,
+                        runtime_preference: None,
+                        include_compose: None,
+                    },
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init_env.ok, "project.smart_init failed: {:?}", init_env.error);
+        assert!(proj.join("wpmmcc.json").is_file());
+        assert!(proj.join("workspace.toml").is_file());
+        assert!(proj.join("deploy/docker-compose.yml").is_file());
+        let recipe = wpmmcc_env_providers::load_workspace_recipe(&proj).unwrap();
+        assert!(recipe.services.iter().any(|s| s.id == "db" && s.provider == "compose"));
+        let running = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::RunningServicesList)
+            .await;
+        assert!(running.ok);
+        let running_arr = running.data.unwrap()["services"].as_array().cloned().unwrap_or_default();
+        assert!(running_arr.is_empty(), "ProjectSmartInit MUST NOT auto-start containers");
+
+        // 4. L2 TemplateSmartConfigure guards overwrite=false, checkpoints & merges .env on overwrite=true
+        let no_ow = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::TemplateSmartConfigure {
+                    input: ContainerSynthesisInput {
+                        project_name: "Smart SaaS".into(),
+                        profile: ProjectProfile::AiLlm,
+                        archetype: Some("ai.rag".into()),
+                        capabilities: vec!["vector.qdrant".into()],
+                        scan_dir: None,
+                        runtime_preference: None,
+                        include_compose: None,
+                    },
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(!no_ow.ok);
+
+        fs::write(proj.join(".env.prod.example"), "CUSTOM_KEEP=1\n").unwrap();
+        let cfg_ok = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::TemplateSmartConfigure {
+                    input: ContainerSynthesisInput {
+                        project_name: "Smart SaaS".into(),
+                        profile: ProjectProfile::AiLlm,
+                        archetype: Some("ai.rag".into()),
+                        capabilities: vec!["vector.qdrant".into()],
+                        scan_dir: None,
+                        runtime_preference: None,
+                        include_compose: None,
+                    },
+                    overwrite: true,
+                },
+            )
+            .await;
+        assert!(cfg_ok.ok, "template.smart_configure failed: {:?}", cfg_ok.error);
+        let env_merged = fs::read_to_string(proj.join(".env.prod.example")).unwrap();
+        assert!(env_merged.contains("CUSTOM_KEEP=1"));
+        assert!(fs::read_to_string(proj.join("deploy/docker-compose.yml")).unwrap().contains("qdrant/qdrant"));
+
+        // 5. L3 HwDockerAssist preview, external_guide, and configure_mirrors offline
+        let preview = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::HwDockerAssist {
+                    execute: false,
+                    action: "oss_default".into(),
+                    preset: "cn".into(),
+                    memory_mb: Some(4096),
+                    cpus: Some(4),
+                },
+            )
+            .await;
+        assert!(preview.ok);
+        let prev_rep: wpmmcc_protocol::DockerAssistReport =
+            serde_json::from_value(preview.data.unwrap()).unwrap();
+        assert!(!prev_rep.executed);
+        assert!(!prev_rep.commands_to_run.is_empty());
+
+        let guide = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::HwDockerAssist {
+                    execute: false,
+                    action: "external_guide".into(),
+                    preset: "auto".into(),
+                    memory_mb: None,
+                    cpus: None,
+                },
+            )
+            .await;
+        assert!(guide.ok);
+        let guide_rep: wpmmcc_protocol::DockerAssistReport =
+            serde_json::from_value(guide.data.unwrap()).unwrap();
+        assert!(!guide_rep.external_download_urls.is_empty());
+
+        let mirrors = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::HwDockerAssist {
+                    execute: true,
+                    action: "configure_mirrors".into(),
+                    preset: "cn".into(),
+                    memory_mb: None,
+                    cpus: None,
+                },
+            )
+            .await;
+        assert!(mirrors.ok, "configure_mirrors failed: {:?}", mirrors.error);
+        let mir_rep: wpmmcc_protocol::DockerAssistReport =
+            serde_json::from_value(mirrors.data.unwrap()).unwrap();
+        let mir_path = mir_rep.mirror_config_path.expect("daemon-mirrors.json must be written");
+        assert!(Path::new(&mir_path).is_file());
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn w6_w7_w8_setup_check_image_list_and_p2p_zero_plaintext_env_check() {
+        let home = std::env::temp_dir().join(format!(
+            "wpmmcc-bus-w678-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proj = home.join("proj-w8");
+        fs::create_dir_all(&proj).unwrap();
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("test")));
+
+        // 1. W6 HwSetupCheck returns all 5 lights & includes runtimes disk free MB
+        let setup_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::HwSetupCheck {
+                    probe_mirrors: false,
+                },
+            )
+            .await;
+        assert!(setup_env.ok, "hw.setup_check failed: {:?}", setup_env.error);
+        let setup_rep: wpmmcc_protocol::SetupCheckReport =
+            serde_json::from_value(setup_env.data.unwrap()).unwrap();
+        assert_eq!(setup_rep.checks.len(), 5);
+        assert!(setup_rep.checks.iter().any(|c| c.id == "disk"));
+        assert!(setup_rep.checks.iter().any(|c| c.id == "docker"));
+
+        // 2. W7 ContainerImagesList + ContainerImagesPrune dry-run (human-only L3)
+        let imgs_env = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::ContainerImagesList)
+            .await;
+        assert!(imgs_env.ok, "container.images.list failed: {:?}", imgs_env.error);
+        let mcp_caller = CallerContext::AgentMcp {
+            session_project_id: Some("dummy".into()),
+            session_id: "mcp-1".into(),
+        };
+        let mcp_prune = bus
+            .dispatch(
+                &mcp_caller,
+                None,
+                CommandRequest::ContainerImagesPrune { execute: false },
+            )
+            .await;
+        assert!(!mcp_prune.ok, "MCP caller must be blocked from L3 ContainerImagesPrune");
+
+        // 3. W8 P2pEnvCheck never leaks plaintext secret values and reports missing compose images/secrets
+        let init_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "W8 Demo".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init_env.ok, "project.init failed: {:?}", init_env.error);
+        fs::write(
+            proj.join(".env.prod.example"),
+            "APP_PORT=8080\nSTRIPE_SECRET_KEY=\nDATABASE_URL=\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("workspace.toml"),
+            r#"schema_version = "1.0"
+profile = "web"
+
+[[services]]
+id = "web-compose"
+label = "Compose Stack"
+provider = "docker-compose"
+compose_file = "docker-compose.yml"
+compose_service = "db"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("docker-compose.yml"),
+            "services:\n  db:\n    image: postgres:16.4-alpine\n  cache:\n    image: \"redis:7.4-alpine\"\n",
+        )
+        .unwrap();
+
+        let set_env = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::SecretSet {
+                    key: "STRIPE_SECRET_KEY".into(),
+                    value: "sk_live_NEVER_LEAK_THIS_PLAINTEXT".into(),
+                    env_profile: "dev".into(),
+                },
+            )
+            .await;
+        assert!(set_env.ok, "secret.set failed: {:?}", set_env.error);
+
+        let check_env = bus
+            .dispatch(&CallerContext::HumanUi, Some(&proj), CommandRequest::P2pEnvCheck)
+            .await;
+        assert!(check_env.ok, "p2p.env_check failed: {:?}", check_env.error);
+        let serialized = serde_json::to_string(&check_env).unwrap();
+        assert!(
+            !serialized.contains("sk_live_NEVER_LEAK_THIS_PLAINTEXT"),
+            "P2pEnvCheck MUST NEVER contain plaintext secret values"
+        );
+        let p2p_rep: P2pEnvCheckReport =
+            serde_json::from_value(check_env.data.unwrap()).unwrap();
+        assert!(p2p_rep.present_secret_keys.contains(&"STRIPE_SECRET_KEY".to_string()));
+        assert!(p2p_rep.missing_secret_keys.contains(&"DATABASE_URL".to_string()));
+        assert!(!p2p_rep.missing_secret_keys.contains(&"APP_PORT".to_string()));
+        assert_eq!(
+            p2p_rep.required_compose_images,
+            vec!["postgres:16.4-alpine".to_string(), "redis:7.4-alpine".to_string()]
         );
 
         let _ = fs::remove_dir_all(home);

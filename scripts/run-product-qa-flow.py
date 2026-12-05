@@ -87,8 +87,6 @@ def docker_ok() -> bool:
 
 def build_phases(
     bin_dir: Path,
-    api: str,
-    portal: str,
     keep: bool,
     skip_containers: bool,
     include_safety_net: bool,
@@ -294,15 +292,15 @@ def build_phases(
                     [
                         sys.executable,
                         str(scripts / "run-local-membership-scenario-e2e.py"),
-                        "--api",
-                        api,
+                        "--cloud",
+                        str(bin_dir / "wpmmcc-cloud-api"),
                         "--cli",
                         cli,
                         "--desktop",
                         desktop,
                         *keep_flag,
                     ],
-                    skip_if="no_api",
+                    skip_if="no_docker",
                     optional=True,
                 ),
                 # Portal CDP self-boots cloud-api; real Chrome form clicks (not API substitutes).
@@ -601,8 +599,6 @@ def main() -> int:
 
     all_phases = build_phases(
         bin_dir,
-        args.api,
-        args.portal,
         args.keep,
         args.skip_containers,
         args.include_safety_net,
@@ -710,7 +706,7 @@ def main() -> int:
     if not have_api or not have_portal:
         log(
             "TIP: start local stack (API :8787 + portal :5180) before full/paid/portal suites; "
-            "P7.portal self-boots API but P7.membership needs live --api."
+            "P7.portal and P7.membership start their own API; P7.membership needs local Docker."
         )
     return 0 if report["ok"] or args.dry_run else 1
 

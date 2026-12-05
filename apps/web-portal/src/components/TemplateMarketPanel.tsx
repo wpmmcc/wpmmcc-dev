@@ -19,14 +19,18 @@ import {
   formatBytes,
   normalizeTemplateTags,
   publishTemplateVersion,
+  readTemplateValidationBundle,
   resolveDownloadUrl,
   TEMPLATE_CATEGORIES,
+  TEMPLATE_PACKAGE_MAX_BYTES,
+  TEMPLATE_PACKAGE_MAX_MIB,
   TEMPLATE_PROFILES,
   uploadBinaryTemplate,
   type AcquireTemplateResp,
   type PortalTemplateItem,
   type PublishTemplateResp,
 } from "../api";
+import { TemplateValidationFile } from "./TemplateValidationFile";
 
 interface Props {
   apiBase: string;
@@ -36,8 +40,6 @@ interface Props {
   onRefreshTemplates: () => Promise<void>;
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
 }
-
-const MAX_PACKAGE_BYTES = 25 * 1024 * 1024;
 
 function isSafeHttpUrl(raw?: string): boolean {
   if (!raw) return false;
@@ -128,6 +130,7 @@ export default function TemplateMarketPanel({
   const [tplUpstreamUrl, setTplUpstreamUrl] = useState("");
   const [tplDescription, setTplDescription] = useState("Standardized .tplpkg template package");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [publishEvidence, setPublishEvidence] = useState<File | null>(null);
   const [tplB64, setTplB64] = useState("");
   const [busyPublish, setBusyPublish] = useState(false);
 
@@ -136,6 +139,7 @@ export default function TemplateMarketPanel({
   const [upgradeVersion, setUpgradeVersion] = useState("1.1.0");
   const [upgradeChangelog, setUpgradeChangelog] = useState("");
   const [upgradeFile, setUpgradeFile] = useState<File | null>(null);
+  const [upgradeEvidence, setUpgradeEvidence] = useState<File | null>(null);
   const [upgradeFileKey, setUpgradeFileKey] = useState(0);
   const [busyUpgrade, setBusyUpgrade] = useState(false);
 
@@ -226,9 +230,9 @@ export default function TemplateMarketPanel({
 
   const validatePackageFile = (file: File | null): File | null => {
     if (!file) return null;
-    if (file.size > MAX_PACKAGE_BYTES) {
+    if (file.size > TEMPLATE_PACKAGE_MAX_BYTES) {
       onNotify(
-        `文件 ${file.name} (${formatBytes(file.size)}) 超过 25 MB 模板包上限，请精简后再上传。`,
+        `文件 ${file.name} (${formatBytes(file.size)}) 超过 ${TEMPLATE_PACKAGE_MAX_MIB} MiB 模板包上限，请精简后再上传。`,
         "error"
       );
       return null;
@@ -275,12 +279,19 @@ export default function TemplateMarketPanel({
       onNotify("模板 Slug、名称和版本号不能为空。", "error");
       return;
     }
+    if (uploadMode === "binary" ? !selectedFile : !tplB64.trim() && !selectedFile) {
+      onNotify("请选择模板包或填写对应的 Base64 载荷。", "error");
+      return;
+    }
 
     const normalizedTagsStr = normalizeTemplateTags(tplTags);
     const parsedTags = normalizedTagsStr ? normalizedTagsStr.split(",") : undefined;
 
     setBusyPublish(true);
     try {
+      const validationBundle = await readTemplateValidationBundle(
+        publishEvidence, tplVersion, tplVisibility === "designated_paid" ? "env_live" : "instantiate"
+      );
       let resp: PublishTemplateResp;
       if (uploadMode === "binary" && selectedFile) {
         resp = await uploadBinaryTemplate(apiBase, token, {
@@ -294,6 +305,7 @@ export default function TemplateMarketPanel({
           tags: parsedTags,
           license: tplLicense.trim() || undefined,
           upstream_url: tplUpstreamUrl.trim() || undefined,
+          validationBundle,
           data: selectedFile,
         });
       } else {
@@ -301,9 +313,6 @@ export default function TemplateMarketPanel({
         if (!b64Payload && selectedFile) {
           const buf = await selectedFile.arrayBuffer();
           b64Payload = arrayBufferToBase64(buf);
-        }
-        if (!b64Payload) {
-          b64Payload = btoa("wpmmcc-demo-tplpkg");
         }
         resp = await apiRequest<PublishTemplateResp>(
           apiBase,
@@ -323,6 +332,7 @@ export default function TemplateMarketPanel({
               license: tplLicense.trim() || undefined,
               upstream_url: tplUpstreamUrl.trim() || undefined,
               tplpkg_b64: b64Payload,
+              validation_bundle: validationBundle,
             }),
           }
         );
@@ -361,6 +371,11 @@ export default function TemplateMarketPanel({
     }
     setBusyUpgrade(true);
     try {
+      const current = strictlyOwnedTemplates.find((template) => template.id === effectiveUpgradeTemplateId);
+      const validationBundle = await readTemplateValidationBundle(
+        upgradeEvidence, upgradeVersion,
+        current?.is_official || current?.visibility === "designated_paid" ? "env_live" : "instantiate"
+      );
       const resp = await publishTemplateVersion(
         apiBase,
         token,
@@ -369,9 +384,11 @@ export default function TemplateMarketPanel({
           version: upgradeVersion.trim(),
           changelog: upgradeChangelog.trim() || undefined,
           data: upgradeFile,
+          validationBundle,
         }
       );
       setUpgradeFile(null);
+      setUpgradeEvidence(null);
       setUpgradeFileKey((k) => k + 1);
       setUpgradeChangelog("");
       const publishedVersion =
@@ -877,6 +894,10 @@ export default function TemplateMarketPanel({
           className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5"
         />
 
+        <TemplateValidationFile
+          label={`首发验证 JSON（${tplVisibility === "designated_paid" ? "L-C" : "L-B+"}）`}
+          onChange={setPublishEvidence}
+        />
         {uploadMode === "binary" ? (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3">
             <label className="flex cursor-pointer items-center gap-2 font-medium text-slate-700">
@@ -884,7 +905,7 @@ export default function TemplateMarketPanel({
               <span>
                 {selectedFile
                   ? `${selectedFile.name} (${formatBytes(selectedFile.size)})`
-                  : "选择 .tplpkg / .tar.zst 模板包（≤ 25 MB）"}
+                  : `选择 .tplpkg / .tar.zst 模板包（≤ ${TEMPLATE_PACKAGE_MAX_MIB} MiB）`}
               </span>
               <input
                 type="file"
@@ -904,9 +925,7 @@ export default function TemplateMarketPanel({
             >
               {busyPublish
                 ? "上传发布中..."
-                : selectedFile
-                ? "上传 .tplpkg 并发布"
-                : "使用示例载荷发布"}
+                : "上传 .tplpkg 并发布"}
             </button>
           </div>
         ) : (
@@ -914,7 +933,7 @@ export default function TemplateMarketPanel({
             <input
               value={tplB64}
               onChange={(e) => setTplB64(e.target.value)}
-              placeholder="Base64 载荷（留空将自动回退为示例载荷或已选文件）"
+              placeholder="Base64 载荷（可使用先前已选模板包）"
               className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
             />
             <button
@@ -971,17 +990,23 @@ export default function TemplateMarketPanel({
             />
           </div>
 
+          <TemplateValidationFile
+            key={upgradeFileKey}
+            label="新版验证 JSON（社区 L-B+，付费 L-C）"
+            onChange={setUpgradeEvidence}
+          />
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-emerald-200 bg-emerald-50/40 p-3">
             <label className="flex cursor-pointer items-center gap-2 font-medium text-slate-700">
               <FileArchive className="h-4 w-4 text-emerald-600" />
               <span>
                 {upgradeFile
                   ? `${upgradeFile.name} (${formatBytes(upgradeFile.size)})`
-                  : "选择新版本 .tplpkg / .tar.zst 模板包"}
+                  : `选择新版本 .tplpkg / .tar.zst 模板包（≤ ${TEMPLATE_PACKAGE_MAX_MIB} MiB）`}
               </span>
               <input
                 key={upgradeFileKey}
                 type="file"
+                aria-label="选择新版本模板包"
                 accept=".tplpkg,.tar.zst"
                 onChange={handleUpgradeFileChange}
                 className="sr-only"

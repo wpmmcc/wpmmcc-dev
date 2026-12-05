@@ -26,13 +26,14 @@ import {
   apiRequest,
   buildAdminHeaders,
   describeAdminRefundOutcome,
-  encodeHeaderValue,
   extractRevenueByCurrency,
   formatBytes,
   formatMoney,
   normalizeApiBase,
-  normalizeTemplateTags,
+  readTemplateValidationBundle,
   TEMPLATE_CATEGORIES,
+  TEMPLATE_PACKAGE_MAX_BYTES,
+  TEMPLATE_PACKAGE_MAX_MIB,
   TEMPLATE_PROFILES,
   type AdminAuditLogItem,
   type AdminCredentials,
@@ -43,17 +44,15 @@ import {
   type AdminTemplateItem,
   type AdminUnsuspendTemplateResp,
   type AdminUserItem,
-  type PublishTemplateResp,
   type TemplateReviewAction,
 } from "../api";
+import { TemplateValidationFile } from "./TemplateValidationFile";
 
 interface Props {
   apiBase: string;
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
   onRefreshTemplates?: () => Promise<void>;
 }
-
-const MAX_PACKAGE_BYTES = 25 * 1024 * 1024;
 
 type AdminTab = "overview" | "templates" | "users" | "orders" | "audit";
 type AdminAuthMode = "bootstrap" | "session";
@@ -267,6 +266,7 @@ export default function AdminConsolePanel({
   const [officialUpstreamUrl, setOfficialUpstreamUrl] = useState("");
   const [officialDescription, setOfficialDescription] = useState("");
   const [officialFile, setOfficialFile] = useState<File | null>(null);
+  const [officialEvidence, setOfficialEvidence] = useState<File | null>(null);
   const [officialFileKey, setOfficialFileKey] = useState(0);
   const [busyOfficialUpload, setBusyOfficialUpload] = useState(false);
 
@@ -506,9 +506,9 @@ export default function AdminConsolePanel({
       setOfficialFile(null);
       return;
     }
-    if (file.size > MAX_PACKAGE_BYTES) {
+    if (file.size > TEMPLATE_PACKAGE_MAX_BYTES) {
       onNotify(
-        `官方模板包 ${file.name} (${formatBytes(file.size)}) 超过 25 MB 上限，请精简后再上传。`,
+        `官方模板包 ${file.name} (${formatBytes(file.size)}) 超过 ${TEMPLATE_PACKAGE_MAX_MIB} MiB 上限，请精简后再上传。`,
         "error"
       );
       setOfficialFile(null);
@@ -544,62 +544,9 @@ export default function AdminConsolePanel({
     }
     setBusyOfficialUpload(true);
     try {
-      let resp: PublishTemplateResp;
-      if (authMode === "session" && sessionToken) {
-        const bodyBuffer = await officialFile.arrayBuffer();
-        const headers: Record<string, string> = {
-          "Content-Type": "application/octet-stream",
-          "X-Template-Slug": encodeHeaderValue(officialSlug.trim()),
-          "X-Template-Name": encodeHeaderValue(officialName.trim()),
-          "X-Template-Profile": encodeHeaderValue(officialProfile),
-          "X-Template-Version": encodeHeaderValue(officialVersion.trim()),
-          "X-Template-Description": encodeHeaderValue(
-            officialDescription.trim()
-          ),
-          "X-Template-Category": encodeHeaderValue(officialCategory),
-          Authorization: `Bearer ${sessionToken}`,
-        };
-        const normalizedTags = normalizeTemplateTags(officialTags.trim());
-        if (normalizedTags) {
-          headers["X-Template-Tags"] = encodeHeaderValue(normalizedTags);
-        }
-        if (officialLicense.trim()) {
-          headers["X-Template-License"] = encodeHeaderValue(
-            officialLicense.trim()
-          );
-        }
-        if (officialUpstreamUrl.trim()) {
-          headers["X-Template-Upstream-Url"] = encodeHeaderValue(
-            officialUpstreamUrl.trim()
-          );
-        }
-        const rawResp = await fetch(
-          `${normalizeApiBase(apiBase)}/v1/admin/templates/upload`,
-          {
-            method: "POST",
-            headers,
-            body: bodyBuffer,
-          }
-        );
-        const text = await rawResp.text();
-        let data: Record<string, unknown> = {};
-        if (text) {
-          try {
-            data = JSON.parse(text) as Record<string, unknown>;
-          } catch {
-            throw new Error(`HTTP ${rawResp.status}: ${text.slice(0, 200)}`);
-          }
-        }
-        if (!rawResp.ok || data.ok === false) {
-          const msg =
-            typeof data.error === "string" && data.error.trim()
-              ? data.error
-              : `HTTP ${rawResp.status}`;
-          throw new Error(`${rawResp.status} ${msg}`);
-        }
-        resp = data as unknown as PublishTemplateResp;
-      } else {
-        resp = await adminUploadOfficialTemplate(apiBase, currentCreds, {
+      const validationBundle = await readTemplateValidationBundle(officialEvidence, officialVersion, "env_live");
+      const resp = await adminUploadOfficialTemplate(
+        apiBase, authMode === "session" && sessionToken ? sessionToken : currentCreds, {
           slug: officialSlug.trim(),
           name: officialName.trim(),
           profile: officialProfile,
@@ -609,10 +556,12 @@ export default function AdminConsolePanel({
           tags: officialTags.trim() || undefined,
           license: officialLicense.trim() || undefined,
           upstream_url: officialUpstreamUrl.trim() || undefined,
+          validationBundle,
           data: officialFile,
-        });
-      }
+        }
+      );
       setOfficialFile(null);
+      setOfficialEvidence(null);
       setOfficialFileKey((k) => k + 1);
       await loadAllAdminData(activeAuthContext(), true);
       if (onRefreshTemplates) {
@@ -1262,13 +1211,18 @@ export default function AdminConsolePanel({
                   className="w-full rounded-lg border border-slate-200 px-3 py-1.5"
                 />
 
+                <TemplateValidationFile
+                  key={officialFileKey}
+                  label="官方模板验证 JSON（L-C）"
+                  onChange={setOfficialEvidence}
+                />
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-sky-300 bg-sky-50/50 p-3">
                   <label className="flex cursor-pointer items-center gap-2 font-medium text-slate-700">
                     <FileArchive className="h-4 w-4 text-sky-600" />
                     <span>
                       {officialFile
                         ? `${officialFile.name} (${formatBytes(officialFile.size)})`
-                        : "选择官方 .tplpkg / .tar.zst 模板包（≤ 25 MB）"}
+                        : `选择官方 .tplpkg / .tar.zst 模板包（≤ ${TEMPLATE_PACKAGE_MAX_MIB} MiB）`}
                     </span>
                     <input
                       key={officialFileKey}

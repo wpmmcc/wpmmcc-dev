@@ -38,7 +38,7 @@ wpmmcc-dev template adopt   --file x.tplpkg [--accept-conflict PATH]
 | 参数 | 默认 | 含义 |
 |---|---|---|
 | `purge_files` | `false` | 是否删除项目目录 |
-| `delete_volumes` | `false` | 是否 `compose down -v` 删命名卷 |
+| `delete_volumes` | `false` | 在确认停服后删除可确认归属的项目命名卷；不删外部卷或绑定目录 |
 
 两者均 L3；UI 分开展示。删卷不等于删目录。
 

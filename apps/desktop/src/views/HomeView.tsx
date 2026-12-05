@@ -1,6 +1,7 @@
 import { ArrowRight, Cpu, FolderOpen, FolderPlus, LayoutTemplate, Search, ShieldCheck, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import type { IndexedProjectDto, SearchHitDto } from "../services/bridge";
+import type { IndexedProjectDto, SearchHitDto, SetupCheckReportDto } from "../services/bridge";
+import SetupHealthBanner from "../components/SetupHealthBanner";
 import {
   projectModeLabelKey,
   projectProfileLabelKey,
@@ -14,6 +15,12 @@ interface Props {
   hasActiveProject: boolean;
   searchHits: readonly SearchHitDto[];
   searchAttempted: boolean;
+  setupCheck?: SetupCheckReportDto | null;
+  setupCheckLoading?: boolean;
+  mirrorProbing?: boolean;
+  onRefreshSetupCheck?: () => void;
+  onProbeMirrors?: () => void;
+  onNavigateSetupAction?: (action: string) => void;
   onClearSearch: () => void;
   onOpenProject: (dir: string) => void;
   onOpenWizard: () => void;
@@ -27,6 +34,12 @@ export default function HomeView({
   hasActiveProject,
   searchHits,
   searchAttempted,
+  setupCheck = null,
+  setupCheckLoading = false,
+  mirrorProbing = false,
+  onRefreshSetupCheck,
+  onProbeMirrors,
+  onNavigateSetupAction,
   onClearSearch,
   onOpenProject,
   onOpenWizard,
@@ -61,6 +74,16 @@ export default function HomeView({
           }
         />
       </Panel>
+
+      <SetupHealthBanner
+        compact
+        report={setupCheck}
+        loading={setupCheckLoading}
+        probingMirrors={mirrorProbing}
+        onRefresh={onRefreshSetupCheck}
+        onProbeMirrors={onProbeMirrors}
+        onNavigateAction={onNavigateSetupAction}
+      />
 
       {searchAttempted && (
         <Panel>

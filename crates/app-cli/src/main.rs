@@ -12,8 +12,8 @@ use wpmmcc_core_bus::{
 };
 use wpmmcc_protocol::{
     AssetType, AssistPermissionTier, BoardColumn, ChecklistItem, CommandEnvelope, CommandError,
-    CommandRequest, DecisionOption, EnvAction, ErrorCode, IssueStatus, ProjectProfile,
-    ResponseMeta, TemplateMigrationManifest,
+    CommandRequest, ContainerSynthesisInput, DecisionOption, EnvAction, ErrorCode, IssueStatus,
+    ProjectProfile, ResponseMeta, TemplateMigrationManifest,
 };
 
 #[derive(Parser)]
@@ -141,7 +141,12 @@ enum Commands {
         #[command(subcommand)]
         action: RuntimeSub,
     },
-    /// Hardware & WSL2 / storage migration assistance (`L3` for mutations).
+    /// Inspect capability image catalog & synthesize smart container rules.
+    Container {
+        #[command(subcommand)]
+        action: ContainerSub,
+    },
+    /// Hardware & WSL2 / Docker / storage migration assistance (`L3` for mutations).
     Hw {
         #[command(subcommand)]
         action: HwSub,
@@ -255,6 +260,16 @@ struct InitArgs {
     project_type: ProfileArg,
     #[arg(long, default_value_t = false)]
     overwrite: bool,
+    #[arg(long)]
+    archetype: Option<String>,
+    #[arg(long = "capability")]
+    capabilities: Vec<String>,
+    #[arg(long = "scan-dir")]
+    scan_dir: Option<String>,
+    #[arg(long = "runtime-preference")]
+    runtime_preference: Option<String>,
+    #[arg(long = "no-compose", default_value_t = false)]
+    no_compose: bool,
 }
 
 #[derive(Subcommand)]
@@ -576,7 +591,7 @@ enum ProjectsSub {
         project_id: String,
         #[arg(long, default_value_t = false)]
         purge_files: bool,
-        /// Also remove compose named volumes (`down -v`). Default false; destructive (Q6/Q9).
+        /// Also remove verified project-owned Compose named volumes. Default false; destructive (Q6/Q9).
         #[arg(long = "delete-volumes", default_value_t = false)]
         delete_volumes: bool,
     },
@@ -740,6 +755,55 @@ enum TemplateSub {
         #[arg(long, default_value_t = false)]
         overwrite: bool,
     },
+    /// Configure smart container rules onto an existing project/template workspace (L2).
+    SmartConfigure {
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long = "project-type", value_enum, default_value_t = ProfileArg::Web)]
+        project_type: ProfileArg,
+        #[arg(long)]
+        archetype: Option<String>,
+        #[arg(long = "capability")]
+        capabilities: Vec<String>,
+        #[arg(long = "scan-dir")]
+        scan_dir: Option<String>,
+        #[arg(long = "runtime-preference")]
+        runtime_preference: Option<String>,
+        #[arg(long = "no-compose", default_value_t = false)]
+        no_compose: bool,
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContainerSub {
+    /// List curated capability image catalog atoms and 24 archetypes.
+    Capabilities,
+    /// List cached local Docker images and reclaimable dangling layers.
+    ImagesList,
+    /// Preview or prune dangling (`<none>`) Docker image layers only (`L3`, preserves base images & volumes).
+    ImagesPrune {
+        #[arg(long, default_value_t = false)]
+        execute: bool,
+    },
+    /// Preview synthesized workspace.toml, Compose v2, .env.prod.example, and OS advisories.
+    Synthesize {
+        #[arg(long)]
+        name: String,
+        #[arg(long = "project-type", value_enum, default_value_t = ProfileArg::Web)]
+        project_type: ProfileArg,
+        #[arg(long)]
+        archetype: Option<String>,
+        #[arg(long = "capability")]
+        capabilities: Vec<String>,
+        #[arg(long = "scan-dir")]
+        scan_dir: Option<String>,
+        #[arg(long = "runtime-preference")]
+        runtime_preference: Option<String>,
+        #[arg(long = "no-compose", default_value_t = false)]
+        no_compose: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -756,11 +820,13 @@ enum GithubSub {
         local_path: Option<String>,
         #[arg(long = "dest-dir")]
         dest_dir: Option<String>,
-        /// After scan, write missing governance files only (C-13). Requires --dest-dir or --local-path.
+        /// Bootstrap and index a project without running it. Requires --dest-dir or --local-path.
         #[arg(long = "ensure-governance", default_value_t = false)]
         ensure_governance: bool,
         #[arg(long = "project-name", default_value = "Imported Project")]
         project_name: String,
+        #[arg(long, value_enum)]
+        project_profile: Option<ProfileArg>,
     },
 }
 
@@ -783,6 +849,11 @@ enum RuntimeSub {
 
 #[derive(Subcommand)]
 enum HwSub {
+    /// Run 5-light post-install / first-launch readiness check (disk, virtualization, Docker, mirrors, agents).
+    SetupCheck {
+        #[arg(long = "probe-mirrors", default_value_t = false)]
+        probe_mirrors: bool,
+    },
     MigrateStorage {
         #[arg(long = "target-dir")]
         target_dir: String,
@@ -790,6 +861,19 @@ enum HwSub {
     WslAssist {
         #[arg(long, default_value_t = false)]
         execute: bool,
+    },
+    /// Preview or run OSS Docker Engine setup (`oss_default` / `start_existing` / `configure_mirrors` / `external_guide`, L3).
+    DockerAssist {
+        #[arg(long, default_value_t = false)]
+        execute: bool,
+        #[arg(long, default_value = "oss_default")]
+        action: String,
+        #[arg(long, default_value = "auto")]
+        preset: String,
+        #[arg(long = "memory-mb")]
+        memory_mb: Option<u32>,
+        #[arg(long)]
+        cpus: Option<u32>,
     },
     SerialList,
     SerialRead {
@@ -926,6 +1010,8 @@ impl From<AssistTierArg> for AssistPermissionTier {
 #[derive(Subcommand)]
 enum P2pSub {
     Identity,
+    /// Zero-plaintext collaborator environment readiness check (key names, Docker & Compose images).
+    EnvCheck,
     Pack {
         #[arg(long)]
         output: String,
@@ -1241,12 +1327,35 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 CommandRequest::AgentUninstall { agent_id, scope }
             }
         },
-        Commands::Init(args) => CommandRequest::ProjectInit {
-            dir: args.dir,
-            name: args.name,
-            profile: args.project_type.into(),
-            overwrite: args.overwrite,
-        },
+        Commands::Init(args) => {
+            if args.archetype.is_some()
+                || !args.capabilities.is_empty()
+                || args.scan_dir.is_some()
+                || args.runtime_preference.is_some()
+                || args.no_compose
+            {
+                CommandRequest::ProjectSmartInit {
+                    dir: args.dir,
+                    input: ContainerSynthesisInput {
+                        project_name: args.name,
+                        profile: args.project_type.into(),
+                        archetype: args.archetype,
+                        capabilities: args.capabilities,
+                        scan_dir: args.scan_dir,
+                        runtime_preference: args.runtime_preference,
+                        include_compose: if args.no_compose { Some(false) } else { None },
+                    },
+                    overwrite: args.overwrite,
+                }
+            } else {
+                CommandRequest::ProjectInit {
+                    dir: args.dir,
+                    name: args.name,
+                    profile: args.project_type.into(),
+                    overwrite: args.overwrite,
+                }
+            }
+        }
         Commands::Brief {
             include_standards,
             include_open_issues,
@@ -1633,6 +1742,27 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 project_name: name,
                 overwrite,
             },
+            TemplateSub::SmartConfigure {
+                name,
+                project_type,
+                archetype,
+                capabilities,
+                scan_dir,
+                runtime_preference,
+                no_compose,
+                overwrite,
+            } => CommandRequest::TemplateSmartConfigure {
+                input: ContainerSynthesisInput {
+                    project_name: name,
+                    profile: project_type.into(),
+                    archetype,
+                    capabilities,
+                    scan_dir,
+                    runtime_preference,
+                    include_compose: if no_compose { Some(false) } else { None },
+                },
+                overwrite,
+            },
         },
         Commands::Github { action } => match action {
             GithubSub::SoftScan {
@@ -1643,6 +1773,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 dest_dir,
                 ensure_governance,
                 project_name,
+                project_profile,
             } => CommandRequest::GithubSoftScan {
                 repo_url,
                 branch,
@@ -1651,6 +1782,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 dest_dir,
                 ensure_governance,
                 project_name: Some(project_name),
+                project_profile: project_profile.map(Into::into),
             },
         },
         Commands::Runtime { action } => match action {
@@ -1669,9 +1801,49 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 offline_archive: offline_file,
             },
         },
+        Commands::Container { action } => match action {
+            ContainerSub::Capabilities => CommandRequest::ContainerCapabilitiesList,
+            ContainerSub::ImagesList => CommandRequest::ContainerImagesList,
+            ContainerSub::ImagesPrune { execute } => {
+                CommandRequest::ContainerImagesPrune { execute }
+            }
+            ContainerSub::Synthesize {
+                name,
+                project_type,
+                archetype,
+                capabilities,
+                scan_dir,
+                runtime_preference,
+                no_compose,
+            } => CommandRequest::ContainerRulesSynthesize {
+                input: ContainerSynthesisInput {
+                    project_name: name,
+                    profile: project_type.into(),
+                    archetype,
+                    capabilities,
+                    scan_dir,
+                    runtime_preference,
+                    include_compose: if no_compose { Some(false) } else { None },
+                },
+            },
+        },
         Commands::Hw { action } => match action {
+            HwSub::SetupCheck { probe_mirrors } => CommandRequest::HwSetupCheck { probe_mirrors },
             HwSub::MigrateStorage { target_dir } => CommandRequest::HwMigrateStorage { target_dir },
             HwSub::WslAssist { execute } => CommandRequest::HwWslAssist { execute },
+            HwSub::DockerAssist {
+                execute,
+                action,
+                preset,
+                memory_mb,
+                cpus,
+            } => CommandRequest::HwDockerAssist {
+                execute,
+                action,
+                preset,
+                memory_mb,
+                cpus,
+            },
             HwSub::SerialList => CommandRequest::HardwareSerialList,
             HwSub::SerialRead { port, max_lines } => CommandRequest::HardwareSerialRead {
                 port,
@@ -1769,6 +1941,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
         },
         Commands::P2p { action } => match action {
             P2pSub::Identity => CommandRequest::P2pIdentity,
+            P2pSub::EnvCheck => CommandRequest::P2pEnvCheck,
             P2pSub::Pack {
                 output,
                 base_manifest,
@@ -3050,5 +3223,130 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn parses_container_smart_init_template_smart_configure_and_docker_assist_cli() {
+        let cap = Cli::try_parse_from(["wpmmcc-dev", "container", "capabilities"]).unwrap();
+        assert!(matches!(
+            build_command_request(cap.command).unwrap(),
+            CommandRequest::ContainerCapabilitiesList
+        ));
+
+        let syn = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "container",
+            "synthesize",
+            "--name",
+            "Telemetry",
+            "--project-type",
+            "hardware",
+            "--archetype",
+            "hardware.iot-cloud",
+            "--capability",
+            "iot.mqtt",
+            "--capability",
+            "iot.dashboard",
+        ])
+        .unwrap();
+        match build_command_request(syn.command).unwrap() {
+            CommandRequest::ContainerRulesSynthesize { input } => {
+                assert_eq!(input.project_name, "Telemetry");
+                assert_eq!(input.profile, ProjectProfile::Hardware);
+                assert_eq!(input.archetype.as_deref(), Some("hardware.iot-cloud"));
+                assert_eq!(input.capabilities, vec!["iot.mqtt", "iot.dashboard"]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let s_init = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "init",
+            "--dir",
+            "/tmp/smart-demo",
+            "--name",
+            "SmartDemo",
+            "--project-type",
+            "ai-llm",
+            "--archetype",
+            "ai.rag",
+            "--capability",
+            "vector.qdrant",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(s_init.command).unwrap(),
+            CommandRequest::ProjectSmartInit { .. }
+        ));
+
+        let tpl_cfg = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "smart-configure",
+            "--project-type",
+            "web",
+            "--archetype",
+            "web.fullstack",
+            "--capability",
+            "db.postgres",
+            "--overwrite",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(tpl_cfg.command).unwrap(),
+            CommandRequest::TemplateSmartConfigure { overwrite: true, .. }
+        ));
+
+        let doc = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "hw",
+            "docker-assist",
+            "--action",
+            "configure_mirrors",
+            "--preset",
+            "cn",
+            "--memory-mb",
+            "4096",
+            "--cpus",
+            "4",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(doc.command).unwrap(),
+            CommandRequest::HwDockerAssist {
+                execute: false,
+                memory_mb: Some(4096),
+                cpus: Some(4),
+                ..
+            }
+        ));
+
+        let setup = Cli::try_parse_from(["wpmmcc-dev", "hw", "setup-check", "--probe-mirrors"])
+            .unwrap();
+        assert!(matches!(
+            build_command_request(setup.command).unwrap(),
+            CommandRequest::HwSetupCheck {
+                probe_mirrors: true
+            }
+        ));
+
+        let imgs = Cli::try_parse_from(["wpmmcc-dev", "container", "images-list"]).unwrap();
+        assert!(matches!(
+            build_command_request(imgs.command).unwrap(),
+            CommandRequest::ContainerImagesList
+        ));
+
+        let prune =
+            Cli::try_parse_from(["wpmmcc-dev", "container", "images-prune", "--execute"]).unwrap();
+        assert!(matches!(
+            build_command_request(prune.command).unwrap(),
+            CommandRequest::ContainerImagesPrune { execute: true }
+        ));
+
+        let p2p_env = Cli::try_parse_from(["wpmmcc-dev", "p2p", "env-check"]).unwrap();
+        assert!(matches!(
+            build_command_request(p2p_env.command).unwrap(),
+            CommandRequest::P2pEnvCheck
+        ));
     }
 }

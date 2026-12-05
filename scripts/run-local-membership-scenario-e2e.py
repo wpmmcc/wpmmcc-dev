@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Local e2e: membership isolation + official templates + create-project + plugin dirs.
 
-Requires running cloud-api (default http://127.0.0.1:8787).
-Uses release CLI + `wpmmcc-desktop --ui-bridge` (HumanUi dispatch + L3 ticket approve).
+Starts a disposable SQLite cloud-api on loopback and requires local Docker for L-C.
+Uses CLI + `wpmmcc-desktop --ui-bridge` (HumanUi dispatch + test L3 ticket approval).
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -26,10 +27,19 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from validation_attestation_fixture import (
+    generate_keypair,
+    isolated_fixture_env,
+    public_key_b64,
+    stop_fixture_owners,
+    validate_package,
+    validation_header,
+    write_live_probe,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 L3REQ_RE = re.compile(r"l3req_[0-9a-f]{32}")
-DEFAULT_BILLING_HMAC = "mock-billing-hmac"
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def sign_hmac_b64(secret: str, payload: bytes) -> str:
@@ -53,7 +63,7 @@ def http_json(
         hdrs.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with LOCAL_HTTP.open(req, timeout=timeout) as resp:
             raw_body = resp.read()
             if not raw_body:
                 return resp.status, {}
@@ -69,13 +79,15 @@ def http_json(
             return e.code, {"raw": raw_body.decode("utf-8", "replace")}
 
 
-def wait_healthy(api: str, timeout: float = 30) -> None:
+def wait_healthy(api: str, proc: subprocess.Popen, timeout: float = 30) -> None:
     deadline = time.time() + timeout
     last: Any = None
     while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"fixture cloud-api exited with status {proc.returncode}")
         try:
             st, body = http_json(f"{api}/health", timeout=3)
-            if st == 200 and body.get("ok"):
+            if st == 200 and body.get("ok") and body.get("storage_backend") == "sqlite":
                 return
             last = (st, body)
         except Exception as e:  # noqa: BLE001
@@ -93,24 +105,9 @@ def encode_header(value: str) -> str:
 
 
 def build_isolated_env(isolated_home: Path, *, api: str) -> dict[str, str]:
-    env = os.environ.copy()
-    home_str = str(isolated_home)
-    env["HOME"] = home_str
-    env["USERPROFILE"] = home_str
-    env["XDG_CONFIG_HOME"] = str(isolated_home / ".config")
-    env["XDG_DATA_HOME"] = str(isolated_home / ".local" / "share")
-    env["XDG_CACHE_HOME"] = str(isolated_home / ".cache")
-    env["WPMMCC_SECRET_BACKEND"] = "file"
+    env = isolated_fixture_env(isolated_home)
     env["WPMMCC_CLOUD_API_URL"] = api
     env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
-    env["RUST_LOG"] = env.get("RUST_LOG", "warn")
-    existing = env.get("NO_PROXY") or env.get("no_proxy") or ""
-    parts = [p.strip() for p in existing.split(",") if p.strip()]
-    for host in ("127.0.0.1", "localhost"):
-        if host not in parts:
-            parts.append(host)
-    env["NO_PROXY"] = ",".join(parts)
-    env["no_proxy"] = env["NO_PROXY"]
     return env
 
 
@@ -281,35 +278,48 @@ def run_cli_with_l3(
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--api", default=os.environ.get("WPMMCC_CLOUD_API_URL", "http://127.0.0.1:8787"))
     ap.add_argument("--cli", default=str(ROOT / "target/release/wpmmcc-dev"))
     ap.add_argument("--desktop", default=str(ROOT / "target/release/wpmmcc-desktop"))
+    ap.add_argument("--cloud", default=str(ROOT / "target/release/wpmmcc-cloud-api"))
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
 
     cli = Path(args.cli).expanduser().resolve()
     desktop = Path(args.desktop).expanduser().resolve()
-    if not cli.is_file() or not desktop.is_file():
-        print(f"[FAIL] missing binaries cli={cli} desktop={desktop}", file=sys.stderr)
+    cloud = Path(args.cloud).expanduser().resolve()
+    missing = [str(binary) for binary in (cli, desktop, cloud) if not binary.is_file()]
+    if missing:
+        print(f"[FAIL] missing binaries: {', '.join(missing)}", file=sys.stderr)
         return 2
 
-    wait_healthy(args.api)
-    print(f"[OK] cloud-api healthy at {args.api}")
-
-    st, tpk = http_json(f"{args.api}/v1/meta/template-public-key")
-    assert st == 200 and tpk.get("public_key_b64"), tpk
-    registry_pubkey = str(tpk["public_key_b64"])
-    print(f"[OK] pinned template registry pubkey ({registry_pubkey[:12]}…)")
-
-    tmp = Path(tempfile.mkdtemp(prefix="wpmmcc-membership-e2e-"))
+    tmp = Path(tempfile.mkdtemp(prefix="wpmmcc-membership-e2e-")).resolve()
     home = tmp / "home"
     home.mkdir()
-    profile = f"memb-e2e-{secrets.token_hex(3)}"
-    env = build_isolated_env(home, api=args.api)
-    env["WPMMCC_TEMPLATE_REGISTRY_PUBKEY"] = registry_pubkey
-    bridge = DesktopUiBridge(desktop, profile, home, args.api)
+    profile = "membership-fixture"
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        listen = f"127.0.0.1:{reservation.getsockname()[1]}"
+    api = f"http://{listen}"
+    env = build_isolated_env(home, api=api)
+    bridge = DesktopUiBridge(desktop, profile, home, api)
+    cloud_proc = None
 
     try:
+        keypair = generate_keypair()
+        admin_secret, billing_hmac = secrets.token_hex(24), secrets.token_hex(24)
+        cloud_env = isolated_fixture_env(home)
+        cloud_env.update(WPMMCC_EXPOSE_DEV_TOKENS="1",
+                         WPMMCC_TEMPLATE_VALIDATION_PUBLIC_KEYS_B64=public_key_b64(keypair[2]))
+        cloud_proc = subprocess.Popen(
+            [str(cloud), "--listen", listen, "--data-dir", str(tmp / "cloud-data"),
+             "--admin-secret", admin_secret, "--billing-hmac-secret", billing_hmac],
+            cwd=tmp, env=cloud_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        )
+        wait_healthy(api, cloud_proc)
+        print(f"[OK] isolated SQLite cloud-api healthy at {api}")
+        st, tpk = http_json(f"{api}/v1/meta/template-public-key")
+        assert st == 200 and tpk.get("public_key_b64"), "fixture registry key unavailable"
+        registry_pubkey = str(tpk["public_key_b64"])
         bridge.start()
         print(f"[OK] ui-bridge {bridge.base_url} profile={profile}")
 
@@ -319,7 +329,7 @@ def main() -> int:
         password = "ScenarioTest!234"
 
         st, free_reg = http_json(
-            f"{args.api}/v1/auth/register",
+            f"{api}/v1/auth/register",
             method="POST",
             body={"email": free_email, "password": password, "display_name": "Free User"},
         )
@@ -329,7 +339,7 @@ def main() -> int:
         print(f"[OK] free user {free_email}")
 
         st, pro_reg = http_json(
-            f"{args.api}/v1/auth/register",
+            f"{api}/v1/auth/register",
             method="POST",
             body={"email": pro_email, "password": password, "display_name": "Pro User"},
         )
@@ -338,9 +348,8 @@ def main() -> int:
         pro_uid = pro_reg["user_id"]
         print(f"[OK] pro user {pro_email}")
 
-        billing_hmac = os.environ.get("WPMMCC_BILLING_HMAC_SECRET", DEFAULT_BILLING_HMAC)
         st, checkout = http_json(
-            f"{args.api}/v1/billing/checkout",
+            f"{api}/v1/billing/checkout",
             method="POST",
             headers={"Authorization": f"Bearer {pro_token}"},
             body={"sku": "membership_annual_15usd", "provider": "sandbox"},
@@ -350,7 +359,7 @@ def main() -> int:
             {"order_id": checkout["order_id"]}, separators=(",", ":")
         ).encode("utf-8")
         st, wh = http_json(
-            f"{args.api}/v1/billing/webhook",
+            f"{api}/v1/billing/webhook",
             method="POST",
             headers={
                 "Content-Type": "application/json",
@@ -360,32 +369,16 @@ def main() -> int:
         )
         assert st == 200 and wh.get("ok"), (st, wh)
         st, me_pro = http_json(
-            f"{args.api}/v1/me",
+            f"{api}/v1/me",
             headers={"Authorization": f"Bearer {pro_token}"},
         )
         assert st == 200 and me_pro.get("is_paid_member") is True, me_pro
         print(f"[OK] pro upgraded via sandbox checkout ({pro_uid})")
 
-        admin_secret = os.environ.get("WPMMCC_ADMIN_SECRET", "dev-admin-secret")
-        # Prefer admin secret header path used by local stack; fall back to bootstrap login.
         admin_hdr_base: dict[str, str] = {
             "X-Admin-Secret": admin_secret,
             "X-Admin-Actor": encode_header("local-scenario-admin"),
         }
-        admin_token: str | None = None
-        admin_user = os.environ.get("WPMMCC_BOOTSTRAP_ADMIN_EMAIL", "admin@local.test")
-        admin_pass = os.environ.get("WPMMCC_BOOTSTRAP_ADMIN_PASSWORD", "admin-change-me")
-        st, admin_login = http_json(
-            f"{args.api}/v1/auth/login",
-            method="POST",
-            body={"email": admin_user, "password": admin_pass},
-        )
-        if st == 200 and admin_login.get("access_token"):
-            admin_token = admin_login["access_token"]
-            print(f"[OK] admin login as {admin_user}")
-        else:
-            print(f"[INFO] bootstrap admin login unavailable ({st}); using X-Admin-Secret")
-
         stage = tmp / "stage-official-wp"
         pkg = tmp / "official-scenario-wp.tplpkg"
         rc, env_json, out = run_cli_with_l3(
@@ -406,6 +399,7 @@ def main() -> int:
             timeout=180,
         )
         assert rc == 0 and env_json and env_json.get("ok"), out[-800:]
+        write_live_probe(stage, "web")
         rc, env_json, out = run_cli_with_l3(
             cli,
             [
@@ -420,7 +414,7 @@ def main() -> int:
                 "--version",
                 "1.0.0",
                 "--description",
-                "membership scenario official free template",
+                "WordPress scaffold with a disposable HTTP probe",
             ],
             env=env,
             profile=profile,
@@ -434,6 +428,7 @@ def main() -> int:
         slug = f"official-scenario-wp-{suffix}"
         hdrs = {
             **admin_hdr_base,
+            **validation_header(validate_package(cli, pkg, "env_live", keypair)),
             "Content-Type": "application/octet-stream",
             "X-Template-Slug": slug,
             "X-Template-Name": encode_header("官方场景 WordPress 模板"),
@@ -442,12 +437,10 @@ def main() -> int:
             "X-Template-Tags": encode_header("cms,wordpress,scenario"),
             "X-Template-License": "MIT",
             "X-Template-Version": "1.0.0",
-            "X-Template-Description": encode_header("membership scenario official free template"),
+            "X-Template-Description": "WordPress scaffold with a disposable HTTP probe",
         }
-        if admin_token:
-            hdrs["Authorization"] = f"Bearer {admin_token}"
         st, pub = http_json(
-            f"{args.api}/v1/admin/templates/upload",
+            f"{api}/v1/admin/templates/upload",
             method="POST",
             headers=hdrs,
             raw=pkg_bytes,
@@ -458,12 +451,12 @@ def main() -> int:
         print(f"[OK] admin published official template {template_id}")
 
         st, catalog = http_json(
-            f"{args.api}/v1/templates",
+            f"{api}/v1/templates",
             headers={"Authorization": f"Bearer {free_token}"},
         )
         assert st == 200, catalog
         items = catalog.get("items") or catalog.get("templates") or []
-        assert isinstance(items, list) and len(items) >= 1, catalog
+        assert any(item.get("id") == template_id for item in items), catalog
         print(f"[OK] free user catalog has {len(items)} templates")
 
         # Login free via HumanUi dispatch (L3 allowed)
@@ -471,7 +464,7 @@ def main() -> int:
             {
                 "command": "cloud_login",
                 "params": {
-                    "api_base_url": args.api,
+                    "api_base_url": api,
                     "email": free_email,
                     "access_token": free_token,
                 },
@@ -479,25 +472,26 @@ def main() -> int:
         )
         assert login.get("ok"), login
         info = bridge.profile_info()
-        assert str(info.get("membership_key", "")).startswith("u_"), info
+        assert info.get("membership_key") == f"u_{free_uid}", info
         membership_dir = Path(info["membership_dir"])
         plugins = Path(info["plugins_dir"])
         backups = membership_dir / "backups"
         assert membership_dir.is_dir() and plugins.is_dir(), (membership_dir, plugins)
-        assert "memberships" in str(membership_dir)
+        assert membership_dir.parent == bridge.profile_dir / "memberships", membership_dir
+        assert plugins.parent == membership_dir, plugins
         backups.mkdir(parents=True, exist_ok=True)
         print(f"[OK] free membership_dir={membership_dir}")
 
         (plugins / "marker-free.txt").write_text("free-plugin\n", encoding="utf-8")
         (backups / "marker-free.bak").write_text("free-backup\n", encoding="utf-8")
-        # membership-scoped secret via file backend path (access_token already set by login)
+        # An account-scoped data marker, not a credential.
         secrets_marker = membership_dir / "scenario-marker.json"
         secrets_marker.write_text(json.dumps({"who": "free", "uid": free_uid}), encoding="utf-8")
 
         # Persist explicit trust pin under profile (matches production TOFU reset path)
         bridge.profile_dir.mkdir(parents=True, exist_ok=True)
         (bridge.profile_dir / "trusted-template-registries.json").write_text(
-            json.dumps({args.api.rstrip("/"): registry_pubkey}, indent=2) + "\n",
+            json.dumps({api: registry_pubkey}, indent=2) + "\n",
             encoding="utf-8",
         )
 
@@ -515,7 +509,7 @@ def main() -> int:
                 "--name",
                 "Free From Official",
                 "--api-base-url",
-                args.api,
+                api,
             ],
             env=env,
             profile=profile,
@@ -529,11 +523,14 @@ def main() -> int:
         # Switch to pro
         logout = bridge.dispatch({"command": "cloud_logout"})
         assert logout.get("ok"), logout
+        assert bridge.profile_info().get("membership_key") == "local"
+        st, _ = http_json(f"{api}/v1/me", headers={"Authorization": f"Bearer {free_token}"})
+        assert st == 401, f"logout left the free session usable: HTTP {st}"
         login2 = bridge.dispatch(
             {
                 "command": "cloud_login",
                 "params": {
-                    "api_base_url": args.api,
+                    "api_base_url": api,
                     "email": pro_email,
                     "access_token": pro_token,
                 },
@@ -541,13 +538,14 @@ def main() -> int:
         )
         assert login2.get("ok"), login2
         info2 = bridge.profile_info()
-        assert info2.get("membership_key", "").startswith("u_"), info2
+        assert info2.get("membership_key") == f"u_{pro_uid}", info2
         assert info2["membership_key"] != info["membership_key"], (info, info2)
         mh2 = Path(info2["membership_dir"])
         plugins2 = Path(info2["plugins_dir"])
         backups2 = mh2 / "backups"
         backups2.mkdir(parents=True, exist_ok=True)
         assert mh2 != membership_dir
+        assert mh2.parent == membership_dir.parent and plugins2.parent == mh2
         assert not (plugins2 / "marker-free.txt").exists()
         assert not (backups2 / "marker-free.bak").exists()
         assert not (mh2 / "scenario-marker.json").exists()
@@ -573,7 +571,7 @@ def main() -> int:
                 "--name",
                 "Pro From Official",
                 "--api-base-url",
-                args.api,
+                api,
             ],
             env=env,
             profile=profile,
@@ -587,41 +585,38 @@ def main() -> int:
         # Second isolated HOME must not inherit membership trees
         home_b = tmp / "home-b"
         home_b.mkdir()
-        env_b = build_isolated_env(home_b, api=args.api)
-        rc, _, out = run_cli(cli, ["--help"], env=env_b, profile="other-home", timeout=30)
-        assert rc == 0, out
-        other_profile = home_b / ".wpmmcc-dev-other-home"
-        assert not other_profile.exists() or not (other_profile / "memberships").exists() or not any(
-            (other_profile / "memberships").glob("u_*")
-        )
-        print("[OK] separate HOME remains without foreign memberships")
-
-        portal_ok = False
-        for port in range(5180, 5220):
-            try:
-                st, _ = http_json(f"http://127.0.0.1:{port}/", timeout=1)
-                if st == 200:
-                    portal_ok = True
-                    print(f"[OK] web portal reachable on :{port}")
-                    break
-            except Exception:
-                continue
-        if not portal_ok:
-            print("[WARN] web portal not detected on 5180-5219")
-
-        # Installed Applications bundle sanity
-        app = Path("/Applications/wpmmcc-dev.app/Contents/MacOS/wpmmcc-desktop")
-        assert app.is_file(), "Applications bundle missing"
-        print(f"[OK] installed app present ({app.stat().st_size} bytes)")
+        other = DesktopUiBridge(desktop, profile, home_b, api)
+        try:
+            other.start()
+            info_b = other.profile_info()
+            other_memberships = other.profile_dir / "memberships"
+            assert info_b.get("membership_key") == "local", info_b
+            assert Path(info_b["membership_dir"]) == other_memberships / "local", info_b
+            assert not any(other_memberships.glob("u_*"))
+            assert bridge.profile_info().get("membership_key") == f"u_{pro_uid}"
+        finally:
+            other.stop()
+            stop_fixture_owners(home_b)
+        print("[OK] same profile in a separate HOME started with only local membership")
 
         print("\n[PASS] membership scenario e2e")
         return 0
     finally:
-        bridge.stop()
-        if args.keep:
-            print(f"[INFO] keeping temp: {tmp}")
-        else:
-            shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            bridge.stop()
+            stop_fixture_owners(home)
+        finally:
+            if cloud_proc is not None and cloud_proc.poll() is None:
+                cloud_proc.terminate()
+                try:
+                    cloud_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    cloud_proc.kill()
+                    cloud_proc.wait(timeout=5)
+            if args.keep:
+                print(f"[INFO] keeping temp: {tmp}")
+            else:
+                shutil.rmtree(tmp)
 
 
 if __name__ == "__main__":

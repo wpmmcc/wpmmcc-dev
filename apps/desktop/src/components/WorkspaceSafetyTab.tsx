@@ -16,7 +16,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import type { ProfileRuntimeInfo } from "../bindings";
+import type { ProfileRuntimeInfo, ProjectProfile } from "../bindings";
 import {
   createWorkspaceSafetyController,
   formatCountdownMs,
@@ -31,8 +31,11 @@ import {
   installDesktopUpdate,
   listPendingL3CliRequests,
   pickDirectory,
+  type CapabilityAtomDto,
+  type CapabilityCatalogReportDto,
+  type ContainerSynthesisPlanDto,
 } from "../services/bridge";
-import { signatureTrustBadge } from "../utils/templateHelpers";
+import { isNonEmptyDirError, signatureTrustBadge } from "../utils/templateHelpers";
 import ConfirmL3Modal from "./ConfirmL3Modal";
 
 export type SafetySection =
@@ -99,6 +102,100 @@ export default function WorkspaceSafetyTab({
     controller.getSnapshot
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [smartOpen, setSmartOpen] = useState(false);
+  const [smartCatalog, setSmartCatalog] = useState<CapabilityCatalogReportDto | null>(null);
+  const [smartProfile, setSmartProfile] = useState<ProjectProfile>("web");
+  const [smartArchetype, setSmartArchetype] = useState<string | null>(null);
+  const [smartCaps, setSmartCaps] = useState<string[]>([]);
+  const [smartPlan, setSmartPlan] = useState<ContainerSynthesisPlanDto | null>(null);
+  const [smartBusy, setSmartBusy] = useState(false);
+  const [smartFeedback, setSmartFeedback] = useState<string | null>(null);
+  const [smartOverwriteModal, setSmartOverwriteModal] = useState(false);
+
+  useEffect(() => {
+    if (!showTemplates || !smartOpen || smartCatalog) return;
+    void dispatch(null, { command: "container_capabilities_list" }).then((res) => {
+      if (
+        res.ok &&
+        res.data &&
+        typeof res.data === "object" &&
+        "capabilities" in res.data &&
+        "archetypes" in res.data
+      ) {
+        setSmartCatalog(res.data as CapabilityCatalogReportDto);
+      }
+    });
+  }, [showTemplates, smartOpen, smartCatalog]);
+
+  useEffect(() => {
+    if (!showTemplates || !smartOpen || !projectDir.trim()) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void dispatch(null, {
+        command: "container_rules_synthesize",
+        params: {
+          input: {
+            project_name: state.packName.trim() || state.packId.trim() || "template-project",
+            profile: smartProfile,
+            archetype: smartArchetype,
+            capabilities: smartCaps,
+            scan_dir: projectDir,
+          },
+        },
+      }).then((res) => {
+        if (cancelled) return;
+        if (res.ok && res.data && typeof res.data === "object" && "workspace_toml" in res.data) {
+          setSmartPlan(res.data as ContainerSynthesisPlanDto);
+        }
+      });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [showTemplates, smartOpen, projectDir, state.packName, state.packId, smartProfile, smartArchetype, smartCaps]);
+
+  const applySmartConfigure = async (overwrite: boolean) => {
+    if (!projectDir.trim()) return;
+    setSmartBusy(true);
+    try {
+      const res = await dispatch(projectDir, {
+        command: "template_smart_configure",
+        params: {
+          input: {
+            project_name: state.packName.trim() || state.packId.trim() || "template-project",
+            profile: smartProfile,
+            archetype: smartArchetype,
+            capabilities: smartCaps,
+            scan_dir: projectDir,
+            include_compose: true,
+          },
+          overwrite,
+        },
+      });
+      if (res.ok && res.data && typeof res.data === "object" && "plan" in res.data) {
+        const out = res.data as { plan: ContainerSynthesisPlanDto };
+        setSmartPlan(out.plan);
+        setSmartOverwriteModal(false);
+        setSmartFeedback(
+          t("safetyTplSmartApplied", {
+            count: out.plan.selected_capabilities.length,
+            mem: out.plan.estimated_memory_mb,
+          })
+        );
+        onProjectsChanged();
+      } else if (!overwrite && isNonEmptyDirError(res.error)) {
+        setSmartOverwriteModal(true);
+      } else {
+        setSmartOverwriteModal(false);
+        setSmartFeedback(
+          t("safetyTplSmartError", { message: res.error?.message ?? "" })
+        );
+      }
+    } finally {
+      setSmartBusy(false);
+    }
+  };
 
   useEffect(() => {
     controller.mount();
@@ -656,6 +753,128 @@ export default function WorkspaceSafetyTab({
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <div className="space-y-2.5 text-xs">
             <div className="font-semibold text-slate-700">{t("safetyTplPackHeading")}</div>
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-2.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setSmartOpen((prev) => !prev)}
+                className="flex w-full items-center justify-between text-left font-semibold text-emerald-900"
+              >
+                <span className="flex items-center gap-1.5">
+                  <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
+                  {t("safetyTplSmartToggle")}
+                </span>
+                <span className="font-mono text-[10px]">{smartOpen ? "-" : "+"}</span>
+              </button>
+              {smartOpen && (
+                <div className="mt-2.5 space-y-2 border-t border-emerald-200 pt-2">
+                  <p className="text-slate-600">{t("safetyTplSmartDesc")}</p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(["web", "ai-llm", "monorepo", "app", "hardware", "script"] as ProjectProfile[]).map(
+                      (p) => (
+                        <button
+                          key={p}
+                          type="button"
+                          onClick={() => {
+                            setSmartProfile(p);
+                            setSmartArchetype(null);
+                            setSmartCaps([]);
+                          }}
+                          className={`rounded border px-2 py-0.5 font-mono text-[10px] ${
+                            smartProfile === p
+                              ? "border-emerald-500 bg-emerald-600 text-white"
+                              : "border-slate-200 bg-white text-slate-700"
+                          }`}
+                        >
+                          {p}
+                        </button>
+                      )
+                    )}
+                  </div>
+                  {smartCatalog && (
+                    <>
+                      <div className="flex flex-wrap gap-1">
+                        {smartCatalog.archetypes
+                          .filter((a) => a.profile === smartProfile)
+                          .map((a) => {
+                            const active = smartArchetype === a.archetype_id;
+                            return (
+                              <button
+                                key={a.archetype_id}
+                                type="button"
+                                onClick={() => {
+                                  if (active) {
+                                    setSmartArchetype(null);
+                                    setSmartCaps([]);
+                                  } else {
+                                    setSmartArchetype(a.archetype_id);
+                                    setSmartCaps([...a.default_capabilities]);
+                                  }
+                                }}
+                                className={`rounded border px-2 py-0.5 text-[10px] ${
+                                  active
+                                    ? "border-emerald-500 bg-emerald-100 font-medium text-emerald-900"
+                                    : "border-slate-200 bg-white text-slate-700"
+                                }`}
+                              >
+                                {a.display_name}
+                              </button>
+                            );
+                          })}
+                      </div>
+                      <div className="flex max-h-28 flex-wrap gap-1 overflow-y-auto">
+                        {smartCatalog.capabilities.map((cap: CapabilityAtomDto) => {
+                          const checked = smartCaps.includes(cap.capability_id);
+                          return (
+                            <button
+                              key={cap.capability_id}
+                              type="button"
+                              onClick={() =>
+                                setSmartCaps((prev) =>
+                                  prev.includes(cap.capability_id)
+                                    ? prev.filter((x) => x !== cap.capability_id)
+                                    : [...prev, cap.capability_id]
+                                )
+                              }
+                              className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                                checked
+                                  ? "border-emerald-500 bg-emerald-600 text-white"
+                                  : "border-slate-200 bg-white text-slate-700"
+                              }`}
+                            >
+                              {cap.display_name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                  {smartPlan && (
+                    <div className="rounded border border-slate-200 bg-white p-2 text-[10px] text-slate-700">
+                      {t("wizardEstimatedResources", {
+                        mem: smartPlan.estimated_memory_mb,
+                        cpu: (smartPlan.estimated_cpu_millis / 1000).toFixed(2),
+                      })}
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      disabled={smartBusy || !projectDir.trim()}
+                      onClick={() => void applySmartConfigure(false)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      <Check className="h-3 w-3" />
+                      {smartBusy ? "..." : t("safetyTplSmartApplyBtn")}
+                    </button>
+                    {smartFeedback && (
+                      <span className="truncate text-[10px] text-emerald-900">
+                        {smartFeedback}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
             <div className="grid grid-cols-2 gap-2">
               <input
                 value={state.packId}
@@ -1200,6 +1419,17 @@ export default function WorkspaceSafetyTab({
         busy={state.l3Busy}
         onCancel={() => controller.cancelPendingL3()}
         onConfirm={() => void controller.runL3Confirmed()}
+      />
+      <ConfirmL3Modal
+        open={smartOverwriteModal}
+        title={t("safetyTplSmartOverwriteTitle")}
+        description={t("safetyTplSmartOverwriteDesc")}
+        targetSummary={projectDir}
+        confirmLabel={t("safetyTplSmartOverwriteBtn")}
+        danger
+        busy={smartBusy}
+        onCancel={() => setSmartOverwriteModal(false)}
+        onConfirm={() => void applySmartConfigure(true)}
       />
     </div>
   );

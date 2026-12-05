@@ -456,6 +456,24 @@ class DesktopUiBridgeHandle:
     def stop(self) -> None:
         stop_proc(self.proc)
         self.proc = None
+        daemon_json = Path.home() / f".wpmmcc-dev-{self.profile}" / "daemon.json"
+        if daemon_json.is_file():
+            try:
+                info = json.loads(daemon_json.read_text(encoding="utf-8"))
+                addr = info.get("listen_addr", "")
+                tok = info.get("token", "")
+                if addr.startswith("127.0.0.1:") and tok:
+                    http_json(
+                        f"http://{addr}/v1/owner/shutdown",
+                        method="POST",
+                        headers={"Authorization": f"Bearer {tok}"},
+                        timeout=8.0,
+                    )
+                deadline = time.time() + 5.0
+                while daemon_json.is_file() and time.time() < deadline:
+                    time.sleep(0.05)
+            except Exception:
+                pass
 
 
 class SixPlatformRunner:
@@ -1188,6 +1206,19 @@ class SixPlatformRunner:
         sentinel_bytes = b"WPMMCC_L6_USER_WORKSPACE_PRESERVED_2026\n"
         sentinel_path.write_bytes(sentinel_bytes)
 
+        # Stop active services from prior checks and shut down the UI bridge Owner
+        # so `--smoke-test` starts a fresh Owner with its own in-memory UI secret.
+        for prof, d in reversed(self.active_env_dirs):
+            try:
+                if d.exists():
+                    self.run_cli(["env", "down"], profile=prof, project_dir=d, timeout=20)
+            except Exception:
+                pass
+        self.active_env_dirs.clear()
+        bridge = self.bridges.pop(self.profile, None)
+        if bridge is not None:
+            bridge.stop()
+
         # 1) wpmmcc-desktop --smoke-test
         p_smk = subprocess.run(
             [str(self.desktop_bin), "--profile", self.profile, "--smoke-test"],
@@ -1202,9 +1233,24 @@ class SixPlatformRunner:
             f"PLAT-07 wpmmcc-desktop --smoke-test failed (rc={p_smk.returncode}):\n{p_smk.stdout}\n{p_smk.stderr}",
         )
 
-        # 2) wpmmcc-dev doctor --json
+        # 2) wpmmcc-dev doctor --json & wpmmcc-dev hw setup-check (W6 cold-start check)
         rc_doc, env_doc, err_doc = self.run_cli(["doctor"])
         assert_true(rc_doc == 0 and env_doc.get("ok") is True, f"PLAT-07 wpmmcc-dev doctor failed: {env_doc} {err_doc}")
+        rc_sc, env_sc, err_sc = self.run_cli(["hw", "setup-check"])
+        sc_payload = env_sc.get("data") or {}
+        sc_ids = [c.get("id") for c in (sc_payload.get("checks") or []) if isinstance(c, dict)]
+        assert_true(
+            rc_sc == 0
+            and env_sc.get("ok") is True
+            and sc_ids == ["disk", "virtualization", "docker", "mirrors", "agents"]
+            and (sc_payload.get("runtimes_disk_free_mb") or 0) >= 0,
+            f"PLAT-07 hw setup-check failed: rc={rc_sc} env={env_sc} err={err_sc}",
+        )
+        if platform.system() == "Windows":
+            assert_true(
+                sc_payload.get("wsl2_status") is not None,
+                f"PLAT-07 Windows hw setup-check must report honest wsl2_status: {sc_payload}",
+            )
 
         # 3) wpmmcc-dev-mcp --self-check
         p_mcp = subprocess.run(

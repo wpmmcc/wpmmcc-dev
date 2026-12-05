@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
   Cloud,
   ExternalLink,
   Inbox,
+  KeyRound,
+  Layers,
   Lock,
   LogOut,
   Mail,
@@ -34,6 +36,7 @@ import {
   type CloudP2pSyncReportDto,
   type CloudSessionInfoDto,
   type CloudSharedProjectItemDto,
+  type P2pEnvCheckReportDto,
   type P2pIdentityDto,
   type P2pInboxItemDto,
   type P2pSyncInboxResponseDto,
@@ -42,6 +45,8 @@ import {
   type SyncDiffReportDto,
   type SyncPackReportDto,
 } from "../services/bridge";
+import type { ProjectViewId } from "../shell/navigation";
+import { groupP2pDiffEntries } from "../utils/capabilityCompat";
 import { useI18n, type TranslateFn } from "../i18n";
 import { joinOsPath } from "../utils/paths";
 import ConfirmL3Modal from "./ConfirmL3Modal";
@@ -59,6 +64,7 @@ interface Props {
   profileInfo: ProfileRuntimeInfo | null;
   onProjectsChanged: () => void;
   sections?: readonly CollabSection[];
+  onNavigateProjectView?: (view: ProjectViewId) => void;
 }
 
 interface PendingL3Action {
@@ -135,14 +141,78 @@ function extractP2pAdvisories(
   });
 }
 
+function DiffGroupedBuckets({
+  diff,
+  t,
+}: {
+  diff: SyncDiffReportDto;
+  t: TranslateFn;
+}) {
+  const entries = Array.isArray(diff.entries) ? diff.entries : [];
+  if (entries.length === 0) return null;
+  const grouped = groupP2pDiffEntries(entries);
+  const buckets = [
+    { key: "code", label: t("p2pDiffBucketCode", { count: grouped.code.length }), items: grouped.code },
+    { key: "env", label: t("p2pDiffBucketEnv", { count: grouped.env.length }), items: grouped.env },
+    { key: "specs", label: t("p2pDiffBucketSpecs", { count: grouped.specs.length }), items: grouped.specs },
+  ].filter((b) => b.items.length > 0);
+
+  return (
+    <div data-testid="p2p-diff-grouped-buckets" className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-3">
+      {buckets.map((bucket) => (
+        <div
+          key={bucket.key}
+          className="rounded-lg border border-amber-200/80 bg-white/80 p-2 text-[10px] text-slate-800"
+        >
+          <div className="mb-1 flex items-center gap-1 font-semibold text-amber-950">
+            <Layers className="h-3 w-3 shrink-0 text-amber-700" />
+            <span>{bucket.label}</span>
+          </div>
+          <ul className="space-y-0.5 font-mono">
+            {bucket.items.slice(0, 6).map((item) => {
+              const actionBadge = item.conflict
+                ? t("p2pDiffActionConflict")
+                : item.action === "added" || item.action === "add"
+                  ? t("p2pDiffActionAdd")
+                  : item.action === "deleted" || item.action === "delete"
+                    ? t("p2pDiffActionDelete")
+                    : t("p2pDiffActionModify");
+              return (
+                <li key={`${item.action}:${item.path}`} className="flex items-center justify-between gap-1 truncate">
+                  <span className="truncate" title={item.path}>
+                    {item.path}
+                  </span>
+                  <span
+                    className={`shrink-0 rounded px-1 py-0.2 text-[9px] font-sans font-semibold ${
+                      item.conflict ? "bg-rose-100 text-rose-800" : "bg-slate-100 text-slate-700"
+                    }`}
+                  >
+                    {actionBadge}
+                  </span>
+                </li>
+              );
+            })}
+            {bucket.items.length > 6 && (
+              <li className="text-slate-500">+{bucket.items.length - 6}</li>
+            )}
+          </ul>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export default function CloudCollabTab({
   projectDir,
   refreshToken,
   profileInfo,
   onProjectsChanged,
   sections,
+  onNavigateProjectView,
 }: Props) {
   const { t } = useI18n();
+  const activeProjectRef = useRef(projectDir);
+  const envCheckSeqRef = useRef(0);
   const show = (sec: CollabSection) => !sections || sections.includes(sec);
   const showAccount = show("account");
   const showIdentity = show("identity");
@@ -151,6 +221,16 @@ export default function CloudCollabTab({
   const showNetSync = show("netSync");
   const [session, setSession] = useState<CloudSessionInfoDto | null>(null);
   const [identity, setIdentity] = useState<P2pIdentityDto | null>(null);
+  const [envCheck, setEnvCheck] = useState<P2pEnvCheckReportDto | null>(null);
+  const [envCheckBusy, setEnvCheckBusy] = useState(false);
+  const [envPrepareBusy, setEnvPrepareBusy] = useState(false);
+  const [envPrepareNotice, setEnvPrepareNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    activeProjectRef.current = projectDir;
+    setEnvCheck(null);
+    setEnvPrepareNotice(null);
+  }, [projectDir]);
 
   // Cloud login form + PKCE Loopback + Manual Exchange Code / DeepLink
   const [allowCustomApiUrl, setAllowCustomApiUrl] = useState(false);
@@ -264,9 +344,54 @@ export default function CloudCollabTab({
     }
   };
 
+  const loadEnvCheck = async (explicitDir?: string) => {
+    const targetDir = explicitDir ?? activeProjectRef.current;
+    if (!targetDir.trim()) return;
+    const seq = ++envCheckSeqRef.current;
+    setEnvCheckBusy(true);
+    try {
+      const res = await dispatch(targetDir, { command: "p2p_env_check" });
+      if (seq !== envCheckSeqRef.current || activeProjectRef.current !== targetDir) {
+        return;
+      }
+      if (res.ok && res.data && typeof res.data === "object") {
+        setEnvCheck(res.data as P2pEnvCheckReportDto);
+      }
+    } finally {
+      if (seq === envCheckSeqRef.current && activeProjectRef.current === targetDir) {
+        setEnvCheckBusy(false);
+      }
+    }
+  };
+
+  const handlePrepareCollabEnv = async () => {
+    const targetDir = activeProjectRef.current;
+    if (!targetDir.trim()) return;
+    setEnvPrepareBusy(true);
+    setEnvPrepareNotice(null);
+    try {
+      const res = await dispatch(targetDir, {
+        command: "env_control",
+        params: { target_service: "all", action: "prepare", command: null },
+      });
+      if (res.ok) {
+        setEnvPrepareNotice(t("p2pEnvCheckPrepared"));
+      } else {
+        setEnvPrepareNotice(res.error?.message ?? null);
+      }
+      await loadEnvCheck(targetDir);
+    } finally {
+      setEnvPrepareBusy(false);
+    }
+  };
+
   useEffect(() => {
     void loadCloudAndIdentity();
-  }, [refreshToken]);
+    if (showLocalBundle || showNetSync) {
+      void loadEnvCheck(projectDir);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshToken, projectDir]);
 
   const loadSyncInbox = async (sharedIdOverride?: string) => {
     const targetSharedId = (sharedIdOverride ?? selectedSharedId).trim();
@@ -1027,6 +1152,130 @@ export default function CloudCollabTab({
       </div>
       )}
 
+      {/* Zero-plaintext Collaborator Environment Check */}
+      {(showLocalBundle || showNetSync) && projectDir.trim() && (
+        <section
+          data-testid="p2p-env-check-panel"
+          className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 text-xs shadow-sm"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-emerald-600" />
+                <h2 className="text-sm font-semibold text-slate-900">{t("p2pEnvCheckTitle")}</h2>
+                {envCheck && (
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                      envCheck.ready_for_collab
+                        ? "bg-emerald-100 text-emerald-800"
+                        : "bg-amber-100 text-amber-900"
+                    }`}
+                  >
+                    {envCheck.ready_for_collab
+                      ? t("p2pEnvCheckAllReady")
+                      : t("p2pEnvCheckNeedsAction", {
+                          secrets: envCheck.missing_secret_keys.length,
+                          images: envCheck.missing_compose_images.length,
+                        })}
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] text-slate-500">{t("p2pEnvCheckDesc")}</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                data-testid="p2p-env-check-btn"
+                disabled={envCheckBusy}
+                onClick={() => void loadEnvCheck(projectDir)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${envCheckBusy ? "animate-spin" : ""}`} />
+                <span>{t("p2pEnvCheckBtn")}</span>
+              </button>
+              {envCheck && envCheck.missing_compose_images.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="p2p-env-prepare-btn"
+                  disabled={envPrepareBusy}
+                  onClick={() => void handlePrepareCollabEnv()}
+                  className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <span>{t("p2pEnvCheckPrepareBtn")}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {envCheck && (
+            <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
+              {envCheck.missing_secret_keys.length > 0 && (
+                <div className="space-y-1">
+                  <div className="font-medium text-amber-900">{t("p2pEnvMissingSecretsLabel")}</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {envCheck.missing_secret_keys.map((keyName) => (
+                      <span
+                        key={keyName}
+                        className="rounded border border-amber-300 bg-amber-100 px-2 py-0.5 font-mono text-[11px] text-amber-950"
+                      >
+                        {keyName}
+                      </span>
+                    ))}
+                  </div>
+                  {onNavigateProjectView && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigateProjectView("safety")}
+                      className="text-[11px] font-medium text-emerald-700 underline hover:text-emerald-900"
+                    >
+                      {t("p2pEnvSecretJumpHint")}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {envCheck.present_secret_keys.length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] text-slate-600">{t("p2pEnvPresentSecretsLabel")}</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {envCheck.present_secret_keys.map((keyName) => (
+                      <span
+                        key={keyName}
+                        className="rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[11px] text-emerald-800"
+                      >
+                        {keyName}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {envCheck.missing_compose_images.length > 0 && (
+                <div className="space-y-1">
+                  <div className="font-medium text-rose-900">{t("p2pEnvMissingImagesLabel")}</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {envCheck.missing_compose_images.map((imgRef) => (
+                      <code
+                        key={imgRef}
+                        className="rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] text-rose-900"
+                      >
+                        {imgRef}
+                      </code>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <p className="text-[11px] text-slate-500">{t("p2pEnvZeroPlaintextNote")}</p>
+            </div>
+          )}
+
+          {envPrepareNotice && (
+            <p className="text-[11px] text-emerald-800">{envPrepareNotice}</p>
+          )}
+        </section>
+      )}
+
       {/* Sync Pack/Apply & Live Assist L3 */}
       {(showLocalBundle || showAssist) && (
       <div className={showLocalBundle && showAssist ? "grid grid-cols-1 gap-6 lg:grid-cols-2" : ""}>
@@ -1105,13 +1354,16 @@ export default function CloudCollabTab({
 
           {diffReport && (
             <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-amber-950">
-              {t("p2pDiffSummary", {
-                added: diffReport.added_count,
-                modified: diffReport.modified_count,
-                deleted: diffReport.deleted_count,
-                conflict: diffReport.conflict_count,
-                skipped: diffReport.skipped_protected_files.join(", ") || t("p2pNoneText"),
-              })}
+              <div>
+                {t("p2pDiffSummary", {
+                  added: diffReport.added_count,
+                  modified: diffReport.modified_count,
+                  deleted: diffReport.deleted_count,
+                  conflict: diffReport.conflict_count,
+                  skipped: diffReport.skipped_protected_files.join(", ") || t("p2pNoneText"),
+                })}
+              </div>
+              <DiffGroupedBuckets diff={diffReport} t={t} />
             </div>
           )}
 
@@ -1604,13 +1856,16 @@ export default function CloudCollabTab({
 
             {netReport.diff && (
               <div className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-950">
-                {t("p2pDiffReportLine", {
-                  added: netReport.diff.added_count,
-                  modified: netReport.diff.modified_count,
-                  deleted: netReport.diff.deleted_count,
-                  conflict: netReport.diff.conflict_count,
-                  skipped: netReport.diff.skipped_protected_files.join(", ") || t("p2pNoneText"),
-                })}
+                <div>
+                  {t("p2pDiffReportLine", {
+                    added: netReport.diff.added_count,
+                    modified: netReport.diff.modified_count,
+                    deleted: netReport.diff.deleted_count,
+                    conflict: netReport.diff.conflict_count,
+                    skipped: netReport.diff.skipped_protected_files.join(", ") || t("p2pNoneText"),
+                  })}
+                </div>
+                <DiffGroupedBuckets diff={netReport.diff} t={t} />
               </div>
             )}
 

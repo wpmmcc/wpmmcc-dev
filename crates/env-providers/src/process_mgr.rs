@@ -382,6 +382,14 @@ impl ProcessManager {
         Ok(stopped)
     }
 
+    pub(super) async fn has_live_children(&self) -> bool {
+        self.children
+            .lock()
+            .await
+            .values_mut()
+            .any(|child| !matches!(child.try_wait(), Ok(Some(_))))
+    }
+
     /// Terminate all background processes tracked by this in-memory manager (used on app exit).
     pub async fn stop_all(&self) {
         let mut drained = Vec::new();
@@ -702,8 +710,8 @@ fn visit_command_position_tokens(command: &str, mut on_token: impl FnMut(&str, u
             }
             let token = &command[tok_start..i];
 
-            // Keep `at_cmd_start = true` after leading `ENV_VAR=value` assignments.
-            if is_env_assignment_token(token) {
+            // Keep `at_cmd_start = true` after assignments and the shell `exec` builtin.
+            if is_env_assignment_token(token) || token == "exec" {
                 continue;
             }
 
@@ -1597,6 +1605,64 @@ pub fn cleanup_orphan_services_for_project(project_root: &Path) -> Vec<String> {
     cleaned
 }
 
+/// Capture all managed PID records before project removal, including services no longer in the recipe.
+pub fn project_pid_records(project_root: &Path) -> Result<Vec<ServicePidRecord>, EnvError> {
+    let dir = project_root.join(PIDS_REL_DIR);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    if !fs::canonicalize(&dir)?.starts_with(fs::canonicalize(project_root)?) {
+        return Err(EnvError::Exec("PID 记录目录不在项目内".into()));
+    }
+    let mut records = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let id = path.file_stem().and_then(|stem| stem.to_str())
+            .ok_or_else(|| EnvError::Exec("无法确认 PID 记录的服务标识".into()))?;
+        validate_service_id(id)?;
+        let record = entry.file_type()?.is_file()
+            .then(|| read_pid_record(project_root, id))
+            .flatten()
+            .filter(|rec| rec.service_id == id)
+            .ok_or_else(|| EnvError::Exec(format!("无法确认服务 `{id}` 的 PID 记录")))?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+pub async fn stop_verified_project_processes(
+    root: &Path,
+    records: Vec<ServicePidRecord>,
+) -> Result<(), EnvError> {
+    for rec in records {
+        if verify_pid_matches_record(&rec) {
+            let snapshot = rec.clone();
+            tokio::task::spawn_blocking(move || {
+                if verify_pid_matches_record(&snapshot) {
+                    terminate_pid_and_pgid_sync(snapshot.pid, snapshot.pgid);
+                }
+            }).await.map_err(|_| EnvError::Exec("无法等待本机进程停止".into()))?;
+            for _ in 0..10 {
+                if !verify_pid_matches_record(&rec) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            if verify_pid_matches_record(&rec) {
+                return Err(EnvError::Exec(format!("服务 `{}` 仍在运行", rec.service_id)));
+            }
+        }
+        fs::remove_file(root.join(PIDS_REL_DIR).join(format!("{}.json", rec.service_id)))?;
+    }
+    Ok(())
+}
+
 #[cfg(any(unix, test))]
 fn exec_family_matches_cmdline(exec_tok: &str, cmdline_lower: &str) -> bool {
     if exec_tok.is_empty() {
@@ -2174,6 +2240,31 @@ mod tests {
             "@echo off\r\npython -c \"print('%%d' %% 5)\" --port %PORT%\r\n"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_exec_prefix_fingerprints_the_replacement_executable() {
+        let command = "exec ./ParcelCounter.app/Contents/MacOS/ParcelCounter";
+        assert_eq!(extract_exec_token(command), "parcelcounter");
+        let rec = ManagedProcessRecord {
+            service_id: "counter".to_string(),
+            pid: 4242,
+            pgid: Some(4242),
+            port: Some(18102),
+            started_at: Utc::now().to_rfc3339(),
+            log_path: String::new(),
+            command_fingerprint: Some(build_command_fingerprint("counter", command, Some(18102))),
+            os_start_marker: Some("12345".to_string()),
+        };
+        assert!(cmdline_matches_managed_record(
+            "./parcelcounter.app/contents/macos/parcelcounter",
+            &rec,
+        ));
+        assert!(!cmdline_matches_managed_record(
+            "/usr/bin/another-app",
+            &rec
+        ));
     }
 
     #[cfg(unix)]

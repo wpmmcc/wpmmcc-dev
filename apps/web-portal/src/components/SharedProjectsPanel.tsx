@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -29,6 +29,7 @@ import {
 interface Props {
   apiBase: string;
   token: string | null;
+  getSessionSignal: (token: string, apiBase: string) => AbortSignal;
   me: PortalMe | null;
   sharedProjects: PortalSharedProject[];
   onRefreshProjects: () => Promise<void>;
@@ -38,6 +39,7 @@ interface Props {
 export default function SharedProjectsPanel({
   apiBase,
   token,
+  getSessionSignal,
   me,
   sharedProjects,
   onRefreshProjects,
@@ -66,6 +68,7 @@ export default function SharedProjectsPanel({
   const [myInvitations, setMyInvitations] = useState<SharedProjectInvitationItem[]>([]);
   const [loadingMyInvitations, setLoadingMyInvitations] = useState(false);
   const [respondingInvitationId, setRespondingInvitationId] = useState<string | null>(null);
+  const inboxRequest = useRef<AbortController | null>(null);
 
   const effectiveProjectId =
     selectedSharedId.trim() || sharedProjects[0]?.shared_project_id || "";
@@ -75,30 +78,42 @@ export default function SharedProjectsPanel({
 
   const loadMyInvitations = useCallback(async () => {
     if (!token) {
-      setMyInvitations([]);
       return;
     }
+    const sessionSignal = getSessionSignal(token, apiBase);
+    if (sessionSignal.aborted) return;
+    inboxRequest.current?.abort();
+    const request = new AbortController();
+    inboxRequest.current = request;
+    const abort = () => request.abort();
+    sessionSignal.addEventListener("abort", abort, { once: true });
     setLoadingMyInvitations(true);
     try {
-      const items = await fetchMyInvitations(apiBase, token);
-      setMyInvitations(items);
+      const items = await fetchMyInvitations(apiBase, token, request.signal);
+      if (!request.signal.aborted) setMyInvitations(items);
     } catch (err) {
+      if (request.signal.aborted) return;
       onNotify(
         err instanceof Error ? `加载我的协作邀请失败：${err.message}` : "加载我的协作邀请失败",
         "error"
       );
     } finally {
-      setLoadingMyInvitations(false);
+      sessionSignal.removeEventListener("abort", abort);
+      if (inboxRequest.current === request) {
+        inboxRequest.current = null;
+        setLoadingMyInvitations(false);
+      }
     }
-  }, [apiBase, onNotify, token]);
+  }, [apiBase, getSessionSignal, onNotify, token]);
 
   useEffect(() => {
-    if (token) {
-      void loadMyInvitations();
-    } else {
-      setMyInvitations([]);
-    }
-  }, [apiBase, token, loadMyInvitations]);
+    setMyInvitations([]);
+    void loadMyInvitations();
+    return () => {
+      inboxRequest.current?.abort();
+      inboxRequest.current = null;
+    };
+  }, [loadMyInvitations]);
 
   const loadProjectMembers = async (projectId: string) => {
     if (!token) {

@@ -38,7 +38,7 @@ flowchart TB
     end
 
     subgraph L4["4. 宽松许可开源引擎 Sidecar / 库"]
-        S1["Podman + bollard (Apache-2.0)"]
+        S1["Docker Engine / Compose v2 CLI\n(Colima+Lima / Docker CE · 2026-12-05 Q20收敛)"]
         S2["Mise (MIT) + uv (MIT/Apache) + Pixi (BSD-3)"]
         S3["Caddy (Apache-2.0) + mkcert (BSD-3) + Ollama (MIT)"]
         S4["二三期：FVM (MIT) / PlatformIO & Arduino CLI (Apache-2.0)"]
@@ -93,8 +93,8 @@ flowchart TB
 |---|---|---|---|---|
 | **桌面壳与通信** | **Tauri 2** + **`tauri-specta`** | MIT / Apache-2.0 | ✅ 全六平台 | 安装包 ~15MB；全纯 Rust `rustls` TLS 避开 OpenSSL 交叉编译坑；`tauri-specta` 消灭 `ts-rs` 符号链接跨端故障 |
 | **MCP 与 CLI** | **`rmcp` (official Rust SDK)** + **`clap`** | Apache-2.0 / MIT | ✅ 全六平台 | `rmcp` 采用 **stdio-first**（`transport-io`，拒绝固定端口静态 Token HTTP MCP）+ `schemars` 自动 Schema；`clap` 提供单二进制 CLI |
-| **容器底座** | **Podman** + **`bollard`** | Apache-2.0 | ✅ 全六平台（含 Win ARM64 MSI & Mac AppleHV） | `bollard` 直连兼容 Docker API 的 Socket；无 Docker 时引导安装开源 Podman，已有 Docker/OrbStack/Colima 自动复用 |
-| **多语言运行时** | **Mise** + **uv** + **Pixi** | MIT / Apache-2.0 / BSD-3 | ✅ 全六平台（均为 Rust 单二进制） | Mise 管 Node/Go/Rust/PHP/Java/Flutter；uv 管常规 Python；Pixi 管含 C++/CUDA/OpenCV 的 AI 复杂依赖 |
+| **容器底座** | **标准 Docker Engine (`docker` + `docker compose v2`)**<br>*(macOS: Colima+Lima · Win: WSL2 Docker CE · Linux: Docker CE)* | MIT / Apache-2.0 | ✅ 全六平台开源载体 | **2026-12-05 已按 [Q20](./architecture/00-open-questions.md) 与 [架构 16](./architecture/16-unified-docker-and-smart-image-rules.md) 从早期 `Podman + bollard` 草案收敛**：以外部 `docker compose` CLI 对接标准开源 Docker 引擎（已有 Docker Desktop/OrbStack 仅做探测复用，绝不捆绑闭源本体）；`recipe-parser` 保留 `"podman-compose"` 兼容别名 |
+| **多语言运行时** | **Mise** + **uv** *(+ Pixi 待开放)* | MIT / Apache-2.0 / BSD-3 | ✅ 全六平台（均为 Rust 单二进制） | Mise 管 Node/Go/Rust/PHP/Java/Flutter；uv 管常规 Python；`Pixi` 已有 `runtime-mgr` 镜像目录资产，暂待 `recipe-parser` 开放 service provider |
 | **本地路由 HTTPS** | **Caddy** + **mkcert** | Apache-2.0 / BSD-3 | ✅ 全六平台（Go 单二进制） | 私有托管，负责 `https://*.localhost` 本地域名路由与本地静态/反代服务 |
 | **本地 LLM** | **Ollama** | MIT | ✅ 全六平台（原生 Metal/CUDA/ROCm/CPU） | 宿主机原生调用 GPU，绝不装进 Linux 容器；Rust 内核通过 HTTP API 管控模型生命周期 |
 | **本地 Git 引擎** | **gitoxide (`gix`)** | MIT / Apache-2.0 | ✅ 全六平台 | 纯 Rust 实现，零 C 库 `libgit2` 编译依赖，支撑影子快照与跨端增量差异 |

@@ -36,7 +36,7 @@ flowchart TB
     end
 
     subgraph Dom2["域 2：本机协助与多引擎环境治理"]
-        B1["按 workspace.toml 配方\n装配 Podman/Mise/uv/Pixi/Ollama"]
+        B1["按 workspace.toml 配方\n装配 Docker Compose/Mise/uv/Ollama"]
         B2["多项目 5 层隔离与资源软休眠"]
     end
 

@@ -160,7 +160,7 @@
       "id": "cursor",
       "name": "Cursor",
       "region": "global",
-      "cli_names": ["cursor"],
+      "cli_names": ["cursor-agent", "cursor"],
       "config_dirs": ["~/.cursor"],
       "rule_bridge_path": ".cursor/rules/wpmmcc-dev.mdc",
       "mcp": {

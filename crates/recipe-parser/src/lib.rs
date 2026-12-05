@@ -102,6 +102,9 @@ pub fn is_compose_provider(provider: &str) -> bool {
 }
 
 /// Canonical provider id, or error if unsupported.
+/// All OCI Compose providers (`compose`, `docker-compose`, `podman-compose`) normalize
+/// to the unified Docker Compose backend slot (2026-12-05 Q20; `"podman-compose"` is
+/// kept as a backwards-compatible internal token and workspace alias).
 pub fn normalize_provider_name(provider: &str) -> Result<&'static str, RecipeError> {
     match provider.trim() {
         "mise" | "local-process" | "native" => Ok("mise"),
@@ -114,7 +117,7 @@ pub fn normalize_provider_name(provider: &str) -> Result<&'static str, RecipeErr
         "platformio" | "pio" | "embedded-hw" => Ok("platformio"),
         "arduino-cli" | "arduino" => Ok("arduino-cli"),
         other => Err(RecipeError::new(format!(
-            "不支持或未实现的环境引擎 `{other}`；仅支持 mise / uv / podman-compose / docker-compose / compose / caddy / ollama / flutter / gradle-android / platformio / arduino-cli"
+            "不支持或未实现的环境引擎 `{other}`；仅支持 compose (推荐) / docker-compose / podman-compose (兼容别名) / mise / uv / caddy / ollama / flutter / gradle-android / platformio / arduino-cli"
         ))),
     }
 }

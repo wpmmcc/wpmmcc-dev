@@ -79,7 +79,7 @@
 
 | 层 | 资源 | 权威存储 | 生命周期 |
 |---|---|---|---|
-| **机器层**（本机共享） | 容器引擎（Docker/Podman）、镜像缓存、托管运行时（uv/mise/node…）、Ollama 模型、镜像源/签名源、**外部 Agent 工具本体**（Claude Code、Cursor、Codex…）、全局 MCP 配置 | 引擎存储、`runtimes_dir`、各 Agent 的全局配置文件 | 跟随机器；多个项目共享；项目只引用，不拥有 |
+| **机器层**（本机共享） | 容器引擎（统一标准 Docker Engine/Compose v2，见 [16](./16-unified-docker-and-smart-image-rules.md)；`recipe-parser` 保留 `"podman-compose"` 别名兼容）、镜像缓存、托管运行时（uv/mise/node…）、Ollama 模型、镜像源/签名源、**外部 Agent 工具本体**（Claude Code、Cursor、Codex…）、全局 MCP 配置 | 引擎存储、`runtimes_dir`、各 Agent 的全局配置文件 | 跟随机器；多个项目共享；项目只引用，不拥有 |
 | **账号层** | 登录态、会员权益、付费/指定模板授权、插件暂存 | 云端 + 本地 membership 目录 | 跟随账号；切换账号时切换 |
 | **项目层**（主治理维度） | `wpmmcc.json`、代码、配方副本（`workspace.toml`/compose/`run.json`）、`.template-lock.json`、治理文件（`AGENTS.md`/skills/constitution）、项目级 MCP 配置文件、compose 栈 `wpmmcc-{id}` + 卷 + 端口租约、Issue/看板/Agent runs、checkpoint、Git | 项目目录 + 本地索引库 + 引擎里带 `com.wpmmcc.project_id` 标签的对象 | 跟随项目；删除项目时按 Q6/Q9 处理卷 |
 | **模板**（不属于以上任何运行层） | `template.json` + `wizard.schema.json` + `scaffold/**` | `.tplpkg` 文件 / 云端对象存储 / 内嵌官方目录 | 只在「建项 / 采纳 / 升级」时被读取，**之后不参与运行** |

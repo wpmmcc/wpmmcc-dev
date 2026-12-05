@@ -33,6 +33,7 @@
 | **`<project>/wpmmcc.json`** | `"1.0"` | `crates/protocol`<br/>`crates/core-bus` | 加载时校验版本；遇到未知未来版本（如 `"99.0"`）直接 Fail-Closed 拒绝，严禁降级覆盖 |
 | **`<project>/run.json`** | `"1.0"` | `crates/protocol`<br/>`crates/pm-engine`<br/>`crates/preview-proxy` | 共用严格解析器 `parse_and_validate_run_manifest`；仅接受白名单字段 + 可选 `extensions`，拒绝旧废弃字段（如 `kind`）与未知未来版本 |
 | **`<project>/workspace.toml`** | `"1.0"` | `crates/env-providers` | 严格白名单解析；拒绝未知顶级键、非法 `provider` 及不支持的 `schema_version` |
+| **`<profile>/host-admission.json`** | `"1.0"` | `crates/core-bus` | 可选宿主启动门槛；已存在但损坏、版本不符或为符号链接时拒绝重型启动，不覆盖文件 |
 | **`<project>/.wpmmcc-dev/env-schema.json`** | `"1.0"` | `crates/pm-engine/src/secrets.rs` | 仅存密钥**键名与修订元信息**（永不存明文值）；原子写入 |
 | **`<profile>/secrets-vault.json`** *(及历史 `secrets-fallback.json`)* | `"1.0"` | `crates/pm-engine/src/secrets.rs` | 受 Profile 级 `fs2` 串行锁与 `0600` 权限保护；兼容读取旧版扁平键值映射并在写入时无损升级为版本化信封；**文件损坏时严格 Fail-Closed，绝不视为空表 `{}` 静默覆写（`K16`）** |
 | **`<profile>/trusted-template-registries.json`** | `"1.0"` | `crates/core-bus/src/lib.rs` | 模板注册表 Ed25519 公钥固定存储；非普通文件/符号链接/空文件/JSON 损坏/空条目均立即返回 **`ErrorCode::CorruptTrustStore`** 并阻断安装，绝不回退静默 TOFU；仅允许人类 L3 执行 `wpmmcc-dev template trust-reset` 先备份 `.corrupt-*` 再重置 |

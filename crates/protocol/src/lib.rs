@@ -389,7 +389,35 @@ pub struct HardwareReport {
     pub gpus: Vec<GpuSummary>,
     #[serde(default)]
     pub wsl2_status: Option<String>,
+    #[serde(default)]
+    pub docker_status: Option<DockerEngineStatus>,
     pub recommendations: Vec<String>,
+}
+
+/// Two-stage cross-platform Docker Engine CLI & Daemon readiness snapshot (`hw-advisor`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DockerEngineStatus {
+    /// `"ready" | "stopped_vm" | "missing_daemon" | "missing_cli"`
+    pub state: String,
+    pub cli_available: bool,
+    pub cli_path: Option<String>,
+    pub compose_available: bool,
+    pub compose_path: Option<String>,
+    pub compose_version: Option<String>,
+    pub daemon_reachable: bool,
+    pub active_context: Option<String>,
+    pub endpoint: Option<String>,
+    pub server_version: Option<String>,
+    #[serde(default)]
+    pub detected_providers: Vec<String>,
+    pub recommended_oss_plan: String,
+    pub recommended_vm_memory_mb: u32,
+    pub recommended_vm_cpus: u32,
+    #[serde(default)]
+    pub cn_registry_mirrors: Vec<String>,
+    #[serde(default)]
+    pub native_os_boundaries: Vec<String>,
+    pub summary: String,
 }
 
 /// Resolved runtime profile & isolated path summary (`--profile <name>`).
@@ -1062,6 +1090,9 @@ pub struct TemplatePendingRename {
     pub local_modified: bool,
 }
 
+/// Maximum compressed `.tplpkg` size for local import and cloud publication.
+pub const MAX_TPLPKG_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Metadata stored inside `.tplpkg` (`template.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplateManifest {
@@ -1166,6 +1197,18 @@ impl TemplateValidationLevel {
     }
 }
 
+/// Observed identity of one real Compose container inside an L-C smoke project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateContainerEvidence {
+    /// Full container ID returned by the engine, not a Compose service alias.
+    pub container_id: String,
+    pub compose_service: String,
+    /// Image reference recorded by the actual container configuration.
+    pub image_ref: String,
+    /// OCI image content ID observed on the actual container (for example sha256:...).
+    pub image_digest: String,
+}
+
 /// One service smoke/pull result inside a Validation Bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplateSmokeResult {
@@ -1173,10 +1216,18 @@ pub struct TemplateSmokeResult {
     pub passed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Primary target container's image reference, retained for bundle compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_ref: Option<String>,
+    /// Primary target container's image content ID, never inferred from the first YAML image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_digest: Option<String>,
+    /// Target and dependency containers observed in this isolated Compose project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<TemplateContainerEvidence>,
+    /// Concrete readiness proof used for the target (loopback HTTP or container health).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<String>,
 }
 
 /// Client/CI attestation that a `.tplpkg` was validated (architecture 04).
@@ -1196,11 +1247,48 @@ pub struct ValidationBundle {
     #[serde(default)]
     pub smoke_results: Vec<TemplateSmokeResult>,
     pub created_at: String,
-    /// Opaque client attestation token / signature placeholder (strengthened in later W2).
+    /// Unsigned local marker or a domain-separated Ed25519 attestation from a pinned verifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_attestation: Option<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+pub const VALIDATION_ATTESTATION_ALGORITHM: &str = "wpmmcc-validation-ed25519-v1";
+const VALIDATION_ATTESTATION_DOMAIN: &[u8] =
+    b"wpmmcc-template-validation-ed25519-v1\npassed=true\n";
+
+/// Canonical signed bytes for a successful Validation Bundle. The attestation itself is excluded,
+/// while package identity, host, targets, readiness, dependency images and warnings are signed.
+pub fn validation_attestation_message(
+    bundle: &ValidationBundle,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut unsigned = bundle.clone();
+    unsigned.client_attestation = None;
+    let value = canonical_validation_json(serde_json::to_value(unsigned)?);
+    let mut message = VALIDATION_ATTESTATION_DOMAIN.to_vec();
+    serde_json::to_writer(&mut message, &value)?;
+    Ok(message)
+}
+
+fn canonical_validation_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(object) => {
+            let sorted: std::collections::BTreeMap<String, serde_json::Value> = object
+                .into_iter()
+                .map(|(key, value)| (key, canonical_validation_json(value)))
+                .collect();
+            serde_json::Value::Object(sorted.into_iter().collect())
+        }
+        serde_json::Value::Array(values) => serde_json::Value::Array(
+            values.into_iter().map(canonical_validation_json).collect(),
+        ),
+        scalar => scalar,
+    }
+}
+
+pub fn format_validation_attestation(key_id: &str, signature_b64: &str) -> String {
+    format!("{VALIDATION_ATTESTATION_ALGORITHM};key_id={key_id};signature={signature_b64}")
 }
 
 /// Result of `template.validate`.
@@ -1602,6 +1690,241 @@ pub struct WslAssistReport {
     pub output_summary: String,
 }
 
+/// Guided / OSS-default Docker Engine installation, wake-up, or mirror configuration report (L3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DockerAssistReport {
+    pub os: String,
+    pub action: String,
+    pub plan_id: String,
+    pub executed: bool,
+    pub ok: bool,
+    #[serde(default)]
+    pub commands_to_run: Vec<String>,
+    #[serde(default)]
+    pub external_download_urls: Vec<String>,
+    #[serde(default)]
+    pub managed_tools_installed: Vec<String>,
+    pub mirror_config_path: Option<String>,
+    pub summary: String,
+}
+
+/// Default per-container resource caps required by `compose_residency`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CapabilityResources {
+    pub mem_limit_mb: u32,
+    pub cpus: String,
+    pub min_host_ram_mb: u32,
+    #[serde(default)]
+    pub min_vram_mb: Option<u32>,
+}
+
+/// Container readiness probe definition inside `registry/capability-catalog.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CapabilityHealthcheck {
+    /// `"http" | "cmd" | "tcp"`
+    pub kind: String,
+    pub target: String,
+    pub interval_s: u32,
+    pub retries: u32,
+    pub start_period_s: u32,
+}
+
+/// Single curated OCI capability image entry in `registry/capability-catalog.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CapabilityAtom {
+    pub capability_id: String,
+    pub category: String,
+    pub display_name: String,
+    pub description: String,
+    pub image: String,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    pub default_resources: CapabilityResources,
+    /// `"exposed_http" | "internal_dep" | "ephemeral_worker"`
+    pub service_role: String,
+    #[serde(default)]
+    pub container_port: Option<u32>,
+    pub protocol: String,
+    #[serde(default)]
+    pub healthcheck: Option<CapabilityHealthcheck>,
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    #[serde(default)]
+    pub secrets_contract: Vec<String>,
+    #[serde(default)]
+    pub native_host_preferred: bool,
+    #[serde(default)]
+    pub native_fallback: Option<String>,
+}
+
+/// Built-in business sub-archetype preset paired with a top-level `ProjectProfile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ArchetypePresetDto {
+    pub archetype_id: String,
+    pub profile: ProjectProfile,
+    pub display_name: String,
+    pub description: String,
+    #[serde(default)]
+    pub default_capabilities: Vec<String>,
+    #[serde(default)]
+    pub optional_capabilities: Vec<String>,
+    pub supports_containers: bool,
+    #[serde(default)]
+    pub host_native_note: Option<String>,
+}
+
+/// Response returned by `container.capabilities.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CapabilityCatalogReport {
+    pub schema_version: String,
+    pub updated_at: String,
+    pub capabilities: Vec<CapabilityAtom>,
+    pub archetypes: Vec<ArchetypePresetDto>,
+}
+
+/// Inputs consumed by `SmartContainerRuleEngine::synthesize` for both new projects and templates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ContainerSynthesisInput {
+    pub project_name: String,
+    pub profile: ProjectProfile,
+    #[serde(default)]
+    pub archetype: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub scan_dir: Option<String>,
+    #[serde(default)]
+    pub runtime_preference: Option<String>,
+    #[serde(default)]
+    pub include_compose: Option<bool>,
+}
+
+/// Hardware/OS boundary advisory emitted during smart container rule synthesis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ContainerRuleAdvisory {
+    /// `"info" | "warn" | "blocked_os"`
+    pub severity: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// Synthesized isolation- and residency-compliant workspace & Compose blueprint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ContainerSynthesisPlan {
+    pub profile: ProjectProfile,
+    pub archetype: String,
+    #[serde(default)]
+    pub detected_frameworks: Vec<String>,
+    #[serde(default)]
+    pub selected_capabilities: Vec<String>,
+    #[serde(default)]
+    pub advisories: Vec<ContainerRuleAdvisory>,
+    pub workspace_toml: String,
+    pub compose_yml: Option<String>,
+    pub compose_file_rel: Option<String>,
+    pub env_prod_example: String,
+    pub run_json: String,
+    pub estimated_memory_mb: u32,
+    pub estimated_cpu_millis: u32,
+    pub uses_containers: bool,
+}
+
+/// Single verification row inside post-install / first-launch `hw.setup_check` report (`W6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct SetupCheckItem {
+    pub id: String,
+    pub label: String,
+    /// `"pass" | "warn" | "fail"`
+    pub status: String,
+    pub summary: String,
+    #[serde(default)]
+    pub target_action: Option<String>,
+}
+
+/// Aggregated non-blocking first-launch & post-install readiness report (`W6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct SetupCheckReport {
+    /// `"ready" | "needs_attention"`
+    pub overall_status: String,
+    pub runtimes_dir: String,
+    #[specta(type = f64)]
+    pub runtimes_disk_free_mb: u64,
+    pub disk_low_warning: bool,
+    pub storage_override_configured: bool,
+    #[serde(default)]
+    pub wsl2_status: Option<String>,
+    pub docker_status: DockerEngineStatus,
+    pub daemon_mirrors_configured: bool,
+    #[serde(default)]
+    pub daemon_mirrors_path: Option<String>,
+    pub mirror_probe_checked: bool,
+    #[serde(default)]
+    pub mirror_reachable: Option<bool>,
+    #[serde(default)]
+    pub mirror_best_url: Option<String>,
+    #[serde(default)]
+    pub installed_agents: Vec<String>,
+    #[serde(default)]
+    pub checks: Vec<SetupCheckItem>,
+}
+
+/// Cached local Docker image summary entry (`W7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DockerImageInfo {
+    pub repository: String,
+    pub tag: String,
+    pub image_id: String,
+    #[specta(type = f64)]
+    pub size_bytes: u64,
+    pub size_human: String,
+    pub dangling: bool,
+    pub created_since: String,
+}
+
+/// Local Docker image cache inventory returned by `container.images.list` (`W7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DockerImagesListReport {
+    pub engine_reachable: bool,
+    #[specta(type = f64)]
+    pub total_size_bytes: u64,
+    pub dangling_count: u32,
+    #[specta(type = f64)]
+    pub dangling_size_bytes: u64,
+    #[serde(default)]
+    pub images: Vec<DockerImageInfo>,
+    pub summary: String,
+}
+
+/// Result of previewing or pruning dangling Docker image layers (`W7`, L3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DockerImagesPruneReport {
+    pub executed: bool,
+    pub ok: bool,
+    #[specta(type = f64)]
+    pub reclaimed_bytes: u64,
+    pub deleted_count: u32,
+    pub summary: String,
+}
+
+/// Collaborator environment alignment & key-name readiness report (`W8`, zero plaintext secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct P2pEnvCheckReport {
+    pub project_id: String,
+    #[serde(default)]
+    pub missing_secret_keys: Vec<String>,
+    #[serde(default)]
+    pub present_secret_keys: Vec<String>,
+    #[serde(default)]
+    pub required_compose_images: Vec<String>,
+    #[serde(default)]
+    pub missing_compose_images: Vec<String>,
+    pub docker_ready: bool,
+    pub ready_for_collab: bool,
+    #[serde(default)]
+    pub advisories: Vec<String>,
+    pub summary: String,
+}
+
 /// Catalog entry describing an optional managed runtime/container engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct RuntimeCatalogItem {
@@ -1775,6 +2098,35 @@ pub struct RunningServiceSummary {
     pub pid: Option<u32>,
     pub port: Option<u32>,
     pub preview_proxy_url: Option<String>,
+    #[serde(default)]
+    pub compose: Option<ComposeServiceObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceRuntimeState {
+    Ready,
+    Running,
+    Starting,
+    Restarting,
+    Paused,
+    Unhealthy,
+    Degraded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Type, JsonSchema)]
+pub struct PublishedPort {
+    pub host: String,
+    pub host_port: u32,
+    pub container_port: u32,
+    pub protocol: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ComposeServiceObservation {
+    pub engine: String,
+    pub state: ServiceRuntimeState,
+    pub published_ports: Vec<PublishedPort>,
 }
 
 /// Pre-restore conflict entry surfaced before checkpoint restore overwrites diverged files (`A7`).
@@ -1828,6 +2180,9 @@ pub struct ProjectBriefData {
     /// Recent agent runs for this project (W4.3 read-only ledger).
     #[serde(default)]
     pub agent_runs: Vec<AgentRunRecord>,
+    /// Lightweight Docker engine readiness hint (`"ready" | "stopped_vm" | "missing_daemon" | "missing_cli"`, W8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_readiness: Option<String>,
 }
 
 /// Strongly-typed command union routed through `CommandBus::dispatch`.
@@ -2088,11 +2443,14 @@ pub enum CommandRequest {
         /// Optional destination for clone (kept for bootstrap). When None, uses temp + cleanup.
         #[serde(default)]
         dest_dir: Option<String>,
-        /// When true, write missing governance files only (C-13). Needs local_path or dest_dir.
+        /// When true, bootstrap and index a project. Needs local_path or an empty dest_dir.
         #[serde(default)]
         ensure_governance: bool,
         #[serde(default)]
         project_name: Option<String>,
+        /// Project profile for new metadata. Defaults to Web for older callers.
+        #[serde(default)]
+        project_profile: Option<ProjectProfile>,
     },
     TemplateTrustReset {
         #[serde(default)]
@@ -2297,6 +2655,50 @@ pub enum CommandRequest {
     },
     ReleaseExportManifest,
     SchemasExport,
+    HwDockerAssist {
+        execute: bool,
+        #[serde(default = "default_docker_assist_action")]
+        action: String,
+        #[serde(default = "default_auto_preset")]
+        preset: String,
+        #[serde(default)]
+        memory_mb: Option<u32>,
+        #[serde(default)]
+        cpus: Option<u32>,
+    },
+    ContainerCapabilitiesList,
+    ContainerRulesSynthesize {
+        input: ContainerSynthesisInput,
+    },
+    ProjectSmartInit {
+        dir: String,
+        input: ContainerSynthesisInput,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    TemplateSmartConfigure {
+        input: ContainerSynthesisInput,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    HwSetupCheck {
+        #[serde(default)]
+        probe_mirrors: bool,
+    },
+    ContainerImagesList,
+    ContainerImagesPrune {
+        #[serde(default)]
+        execute: bool,
+    },
+    P2pEnvCheck,
+}
+
+fn default_docker_assist_action() -> String {
+    "oss_default".to_string()
+}
+
+fn default_auto_preset() -> String {
+    "auto".to_string()
 }
 
 /// Idempotency classification for runtime operation deduplication (`A-01` / `A-02`).
@@ -2488,6 +2890,15 @@ const DESC_RUNNING_SERVICES_STOP_ALL: CommandDescriptor = desc("env.services.sto
 const DESC_ADAPTER_PREVIEW: CommandDescriptor = desc("agent.adapter.preview", PermissionLevel::L0Read, None, "wpmmcc.cmd.agent_adapter_preview.v2", "wpmmcc.res.adapter_change_preview.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_RELEASE_EXPORT_MANIFEST: CommandDescriptor = desc("release.export.manifest", PermissionLevel::L0Read, None, "wpmmcc.cmd.release_export_manifest.v2", "wpmmcc.res.release_export_manifest.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_SCHEMAS_EXPORT: CommandDescriptor = desc("schemas.export", PermissionLevel::L0Read, None, "wpmmcc.cmd.schemas_export.v2", "wpmmcc.res.schemas_export.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_HW_DOCKER_ASSIST: CommandDescriptor = desc("hw.docker.assist", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.hw_docker_assist.v2", "wpmmcc.res.docker_assist.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_CONTAINER_CAPABILITIES_LIST: CommandDescriptor = desc("container.capabilities.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.container_capabilities_list.v2", "wpmmcc.res.container_capabilities_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CONTAINER_RULES_SYNTHESIZE: CommandDescriptor = desc("container.rules.synthesize", PermissionLevel::L0Read, None, "wpmmcc.cmd.container_rules_synthesize.v2", "wpmmcc.res.container_rules_synthesize.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_PROJECT_SMART_INIT: CommandDescriptor = desc("project.smart_init", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.project_smart_init.v2", "wpmmcc.res.project_init.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_SMART_CONFIGURE: CommandDescriptor = desc("template.smart_configure", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.template_smart_configure.v2", "wpmmcc.res.template_smart_configure.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_HW_SETUP_CHECK: CommandDescriptor = desc("hw.setup_check", PermissionLevel::L0Read, None, "wpmmcc.cmd.hw_setup_check.v2", "wpmmcc.res.setup_check.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CONTAINER_IMAGES_LIST: CommandDescriptor = desc("container.images.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.container_images_list.v2", "wpmmcc.res.container_images_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CONTAINER_IMAGES_PRUNE: CommandDescriptor = desc("container.images.prune", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.container_images_prune.v2", "wpmmcc.res.container_images_prune.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_P2P_ENV_CHECK: CommandDescriptor = desc("p2p.env_check", PermissionLevel::L0Read, None, "wpmmcc.cmd.p2p_env_check.v2", "wpmmcc.res.p2p_env_check.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -2589,6 +3000,15 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_ADAPTER_PREVIEW,
     DESC_RELEASE_EXPORT_MANIFEST,
     DESC_SCHEMAS_EXPORT,
+    DESC_HW_DOCKER_ASSIST,
+    DESC_CONTAINER_CAPABILITIES_LIST,
+    DESC_CONTAINER_RULES_SYNTHESIZE,
+    DESC_PROJECT_SMART_INIT,
+    DESC_TEMPLATE_SMART_CONFIGURE,
+    DESC_HW_SETUP_CHECK,
+    DESC_CONTAINER_IMAGES_LIST,
+    DESC_CONTAINER_IMAGES_PRUNE,
+    DESC_P2P_ENV_CHECK,
 ];
 
 impl CommandRequest {
@@ -2693,6 +3113,15 @@ impl CommandRequest {
             Self::AdapterPreview { .. } => &DESC_ADAPTER_PREVIEW,
             Self::ReleaseExportManifest => &DESC_RELEASE_EXPORT_MANIFEST,
             Self::SchemasExport => &DESC_SCHEMAS_EXPORT,
+            Self::HwDockerAssist { .. } => &DESC_HW_DOCKER_ASSIST,
+            Self::ContainerCapabilitiesList => &DESC_CONTAINER_CAPABILITIES_LIST,
+            Self::ContainerRulesSynthesize { .. } => &DESC_CONTAINER_RULES_SYNTHESIZE,
+            Self::ProjectSmartInit { .. } => &DESC_PROJECT_SMART_INIT,
+            Self::TemplateSmartConfigure { .. } => &DESC_TEMPLATE_SMART_CONFIGURE,
+            Self::HwSetupCheck { .. } => &DESC_HW_SETUP_CHECK,
+            Self::ContainerImagesList => &DESC_CONTAINER_IMAGES_LIST,
+            Self::ContainerImagesPrune { .. } => &DESC_CONTAINER_IMAGES_PRUNE,
+            Self::P2pEnvCheck => &DESC_P2P_ENV_CHECK,
         }
     }
 
@@ -2740,7 +3169,12 @@ impl CommandRequest {
             | Self::RunningServicesList
             | Self::AdapterPreview { .. }
             | Self::ReleaseExportManifest
-            | Self::SchemasExport => PermissionLevel::L0Read,
+            | Self::SchemasExport
+            | Self::ContainerCapabilitiesList
+            | Self::ContainerRulesSynthesize { .. }
+            | Self::HwSetupCheck { .. }
+            | Self::ContainerImagesList
+            | Self::P2pEnvCheck => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
@@ -2760,10 +3194,12 @@ impl CommandRequest {
             | Self::DiagnosticsExport { .. }
             | Self::BoardReleaseLease { .. } => PermissionLevel::L1LocalSoftWrite,
             Self::ProjectInit { .. }
+            | Self::ProjectSmartInit { .. }
+            | Self::TemplateSmartConfigure { .. }
             | Self::EnvControl { .. }
             | Self::TestRun { .. }
             | Self::ReleasePrepare { .. }
-            |             Self::TemplatePack { .. }
+            | Self::TemplatePack { .. }
             | Self::TemplateValidate { .. }
             | Self::GithubSoftScan { .. }
             | Self::P2pAssistPropose { .. }
@@ -2800,6 +3236,8 @@ impl CommandRequest {
             | Self::P2pNetPull { .. }
             | Self::HwMigrateStorage { .. }
             | Self::HwWslAssist { .. }
+            | Self::HwDockerAssist { .. }
+            | Self::ContainerImagesPrune { .. }
             | Self::RuntimeInstall { .. }
             | Self::TemplateInstantiateOfficial { .. }
             | Self::RegistryRefresh { .. }
@@ -3063,7 +3501,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 98);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 107);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -3261,6 +3699,7 @@ mod tests {
                 dest_dir: None,
                 ensure_governance: false,
                 project_name: None,
+                project_profile: None,
             },
             CommandRequest::TemplateTrustReset { registry_url: None },
             CommandRequest::CloudSessionStatus,
@@ -3399,6 +3838,56 @@ mod tests {
             },
             CommandRequest::ReleaseExportManifest,
             CommandRequest::SchemasExport,
+            CommandRequest::HwDockerAssist {
+                execute: false,
+                action: "oss_default".into(),
+                preset: "auto".into(),
+                memory_mb: Some(4096),
+                cpus: Some(4),
+            },
+            CommandRequest::ContainerCapabilitiesList,
+            CommandRequest::ContainerRulesSynthesize {
+                input: ContainerSynthesisInput {
+                    project_name: "Demo".into(),
+                    profile: ProjectProfile::Web,
+                    archetype: Some("web.fullstack".into()),
+                    capabilities: vec![],
+                    scan_dir: None,
+                    runtime_preference: None,
+                    include_compose: None,
+                },
+            },
+            CommandRequest::ProjectSmartInit {
+                dir: ".".into(),
+                input: ContainerSynthesisInput {
+                    project_name: "Demo".into(),
+                    profile: ProjectProfile::Web,
+                    archetype: Some("web.fullstack".into()),
+                    capabilities: vec![],
+                    scan_dir: None,
+                    runtime_preference: None,
+                    include_compose: None,
+                },
+                overwrite: false,
+            },
+            CommandRequest::TemplateSmartConfigure {
+                input: ContainerSynthesisInput {
+                    project_name: "Demo".into(),
+                    profile: ProjectProfile::Web,
+                    archetype: Some("web.fullstack".into()),
+                    capabilities: vec![],
+                    scan_dir: None,
+                    runtime_preference: None,
+                    include_compose: None,
+                },
+                overwrite: false,
+            },
+            CommandRequest::HwSetupCheck {
+                probe_mirrors: false,
+            },
+            CommandRequest::ContainerImagesList,
+            CommandRequest::ContainerImagesPrune { execute: false },
+            CommandRequest::P2pEnvCheck,
         ];
 
         assert_eq!(all_requests.len(), ALL_COMMAND_DESCRIPTORS.len());

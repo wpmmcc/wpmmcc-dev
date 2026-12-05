@@ -251,6 +251,20 @@ impl LocalIndex {
     /// local-only `origin` and `exec_trusted_by_human` (`B3`).
     /// Never touches `control.sqlite` (`port_leases`, `l3_ui_tickets`, `command_audit_logs`, etc.).
     pub fn reindex_project_from_fs(&self, root: &Path) -> Result<IndexedProject, PmError> {
+        self.reindex_project_with_initial_origin(root, "created", true)
+    }
+
+    /// Register an external checkout without ever inserting a trusted row for a new project.
+    pub fn reindex_external_project_from_fs(&self, root: &Path) -> Result<IndexedProject, PmError> {
+        self.reindex_project_with_initial_origin(root, "opened_existing", false)
+    }
+
+    fn reindex_project_with_initial_origin(
+        &self,
+        root: &Path,
+        origin: &str,
+        trusted: bool,
+    ) -> Result<IndexedProject, PmError> {
         let proj_path = root.join("wpmmcc.json");
         let raw = fs::read_to_string(&proj_path).map_err(|e| {
             PmError::NotFound(format!("无法读取项目文件 {}: {e}", proj_path.display()))
@@ -279,8 +293,8 @@ impl LocalIndex {
                 params![root_str, project.project_id],
             )?;
             tx.execute(
-                "INSERT INTO projects (project_id, slug, name, profile, mode, root_path, spec_frozen, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "INSERT INTO projects (project_id, slug, name, profile, mode, root_path, spec_frozen, created_at, updated_at, origin, exec_trusted_by_human)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(project_id) DO UPDATE SET
                    slug = excluded.slug,
                    name = excluded.name,
@@ -298,7 +312,9 @@ impl LocalIndex {
                     root_str,
                     i32::from(project.spec_frozen),
                     project.created_at,
-                    now
+                    now,
+                    origin,
+                    i32::from(trusted)
                 ],
             )?;
             tx.execute(
@@ -1327,6 +1343,32 @@ impl LocalIndex {
             params![env_project_id],
         )?;
         Ok(changed)
+    }
+
+    /// Retire only the target project's environment and lease rows in one control transaction.
+    pub fn remove_project_runtime_bindings(&self, project_id: &str) -> Result<(), PmError> {
+        let mut conn = self.control_conn.lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prefix = format!("{project_id}::wt::");
+        tx.execute(
+            "DELETE FROM port_leases WHERE project_id = ?1 OR substr(project_id, 1, length(?2)) = ?2",
+            params![project_id, prefix],
+        )?;
+        tx.execute("DELETE FROM environment_instances WHERE project_id = ?1", params![project_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn has_compose_start_record(&self, env_id: &str, compose_name: &str) -> Result<bool, PmError> {
+        let conn = self.control_conn.lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM executions WHERE env_project_id = ?1
+                           AND compose_project_name = ?2 AND command_label = 'env.up')",
+            params![env_id, compose_name],
+            |row| row.get(0),
+        )?)
     }
 
     /// Record or update an observed external-agent run in `control.sqlite` (`agent_runs`),

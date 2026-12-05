@@ -12,7 +12,7 @@ when Docker is inactive, and stopping Colima cleanly on exit if started by this 
            - Admin TOTP MFA (RFC 6238), membership grant, template suspend & user ban enforcement
            - Email verification & password reset lifecycle
   Phase 3: Real populated database backup (`scripts/backup-postgres.sh`), tampered checksum rejection,
-           restore drill (`scripts/restore-drill.sh`), and exact cross-database row count parity.
+           restore drill (`scripts/restore-drill.sh`), and cross-database row count/content parity.
 """
 
 from __future__ import annotations
@@ -21,16 +21,15 @@ import argparse
 import base64
 import hashlib
 import hmac
-import io
 import json
 import os
+import runpy
 import secrets
 import shutil
 import socket
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 import urllib.error
@@ -39,10 +38,16 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-try:
-    from compression import zstd as stdlib_zstd  # Python 3.14+
-except ImportError:
-    stdlib_zstd = None
+from validation_attestation_fixture import (
+    generate_keypair,
+    isolated_fixture_env,
+    local_docker_host,
+    public_key_b64,
+    stop_fixture_owners,
+    validate_package,
+    validation_header,
+    write_live_probe,
+)
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -59,6 +64,7 @@ CDN_HMAC_SECRET = "pg-e2e-cdn-hmac-secret"
 ADMIN_SECRET = "pg-e2e-admin-secret"
 ADMIN_TOTP_SECRET = "JBSWY3DPEHPK3PXP"
 ONE_TB_BYTES = 1_099_511_627_776
+LOCAL_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def log(msg: str) -> None:
@@ -93,36 +99,23 @@ def compute_totp(secret_b32: str, unix_secs: int | None = None) -> str:
     return f"{code:06d}"
 
 
-def build_tar_zst_bytes(entries: dict[str, bytes]) -> bytes:
-    tar_buf = io.BytesIO()
-    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
-        for rel_path, content in entries.items():
-            info = tarfile.TarInfo(name=rel_path)
-            info.size = len(content)
-            info.mode = 0o644
-            tf.addfile(info, io.BytesIO(content))
-    raw_tar = tar_buf.getvalue()
-    if stdlib_zstd is not None:
-        return stdlib_zstd.compress(raw_tar)
-    zstd_bin = shutil.which("zstd")
-    if not zstd_bin:
-        raise RuntimeError("Neither Python compression.zstd nor zstd CLI is available")
-    proc = subprocess.run([zstd_bin, "-q", "-c"], input=raw_tar, capture_output=True, check=True)
-    return proc.stdout
-
-
-def make_valid_web_tplpkg(template_id: str, version: str = "1.0.0", extra_note: str = "") -> bytes:
-    return build_tar_zst_bytes(
-        {
-            "template.json": json.dumps(
-                {"profile": "web", "template_id": template_id, "version": version}
-            ).encode("utf-8"),
-            "scaffold/wpmmcc.json": json.dumps({"schema_version": "1.0", "name": template_id, "profile": "web"}).encode("utf-8"),
-            "scaffold/workspace.toml": b'schema_version = "1.0"\nprofile = "web"\n',
-            "scaffold/AGENTS.md": f"# AGENTS ({template_id} {version})\n{extra_note}\n".encode("utf-8"),
-            "scaffold/standards/constitution.md": b"# Constitution\nKeep secrets out of git.\n",
-        }
+def pack_web_fixture(cli: Path, root: Path, template_id: str, level: str, keypair: tuple) -> tuple[bytes, dict]:
+    project = root / template_id
+    package = root / f"{template_id}.tplpkg"
+    env = isolated_fixture_env(root / "packer-home")
+    base = [str(cli), "--json", "--profile", "pg-packer"]
+    subprocess.run(
+        [*base, "init", "--dir", str(project), "--name", template_id, "--project-type", "web"],
+        env=env, cwd=root, stdout=subprocess.DEVNULL, check=True, timeout=30,
     )
+    if level == "env_live":
+        write_live_probe(project, "web")
+    subprocess.run(
+        [*base, "--project-dir", str(project), "template", "pack", "--output", str(package),
+         "--id", template_id, "--name", template_id, "--version", "1.0.0"],
+        env=env, cwd=root, stdout=subprocess.DEVNULL, check=True, timeout=30,
+    )
+    return package.read_bytes(), validation_header(validate_package(cli, package, level, keypair))
 
 
 def http_req(
@@ -143,7 +136,7 @@ def http_req(
 
     req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with LOCAL_HTTP.open(req, timeout=20) as resp:
             return resp.status, dict(resp.headers), resp.read()
     except urllib.error.HTTPError as err:
         return err.code, dict(err.headers), err.read()
@@ -223,13 +216,15 @@ def ensure_docker_ready() -> bool:
     return True
 
 
-def start_postgres_container(container_name: str, host_port: int) -> None:
+def start_postgres_container(container_name: str, host_port: int, cidfile: Path) -> None:
     log(f"[INFO] Starting ephemeral PostgreSQL 16 container '{container_name}' on 127.0.0.1:{host_port}...")
     subprocess.run(
         [
             "docker",
             "run",
             "-d",
+            "--cidfile",
+            str(cidfile),
             "--name",
             container_name,
             "-e",
@@ -245,8 +240,11 @@ def start_postgres_container(container_name: str, host_port: int) -> None:
         check=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=90,
     )
 
+
+def wait_for_postgres(container_name: str) -> None:
     deadline = time.monotonic() + 60.0
     consecutive_ok = 0
     while time.monotonic() < deadline:
@@ -269,12 +267,12 @@ def start_postgres_container(container_name: str, host_port: int) -> None:
                     "-t",
                     "-A",
                     "-c",
-                    "SELECT 1;",
+                    "SELECT current_setting('server_version_num')::int / 10000;",
                 ],
                 capture_output=True,
                 text=True,
             )
-            if probe_sql.returncode == 0 and probe_sql.stdout.strip() == "1":
+            if probe_sql.returncode == 0 and probe_sql.stdout.strip() == "16":
                 consecutive_ok += 1
                 # Require two consecutive checks 0.5s apart so postgres initdb restart has completed
                 if consecutive_ok >= 2:
@@ -292,7 +290,7 @@ def start_postgres_container(container_name: str, host_port: int) -> None:
     )
 
 
-def run_phase2_governance_and_security(cloud_url: str) -> int:
+def run_phase2_governance_and_security(cloud_url: str, cli: Path, root: Path, keypair: tuple) -> int:
     log("\n=====================================================================")
     log("[Phase 2] Governance, TOTP MFA, Webhook Grants, CDN & Ban Enforcement")
     log("=====================================================================")
@@ -431,13 +429,14 @@ def run_phase2_governance_and_security(cloud_url: str) -> int:
     # -------------------------------------------------------------------------
     # 2.3: Third-Party Auto-Grant Webhook + Signed CDN Download & Tamper Guard
     # -------------------------------------------------------------------------
-    paid_tpl_bytes = make_valid_web_tplpkg("pg-webhook-paid", "1.0.0", "Webhook designated_paid test")
+    paid_tpl_bytes, paid_evidence = pack_web_fixture(cli, root, "pg-webhook-paid", "env_live", keypair)
     st, up_resp = http_json(
         f"{cloud_url}/v1/templates/upload",
         method="POST",
         token=creator_tok,
         raw_body=paid_tpl_bytes,
         headers={
+            **paid_evidence,
             "Content-Type": "application/octet-stream",
             "X-Template-Slug": "pg-webhook-paid",
             "X-Template-Name": "PG Webhook Paid Template",
@@ -542,10 +541,10 @@ def run_phase2_governance_and_security(cloud_url: str) -> int:
 
     # Tampered signature -> 401/403
     parsed_dl = urllib.parse.urlsplit(dl_path)
-    qs = urllib.parse.parse_qs(parsed_dl.query, keep_blank_values=True)
-    orig_sig = qs["sig"][0]
+    qs = urllib.parse.parse_qsl(parsed_dl.query, keep_blank_values=True)
+    orig_sig = dict(qs)["sig"]
     tampered_sig = ("A" if orig_sig[0] != "A" else "B") + orig_sig[1:]
-    tampered_query = urllib.parse.urlencode({"exp": qs["exp"][0], "sig": tampered_sig})
+    tampered_query = urllib.parse.urlencode([(k, tampered_sig if k == "sig" else v) for k, v in qs])
     tampered_url = f"{cloud_url}{parsed_dl.path}?{tampered_query}"
     st_tamp, _, _ = http_req(tampered_url)
     assert_true(st_tamp in (401, 403), f"Expected 401/403 for tampered CDN sig, got {st_tamp}")
@@ -618,13 +617,14 @@ def run_phase2_governance_and_security(cloud_url: str) -> int:
     pass_check("Admin membership-grant (365d) activated paid membership & provisioned 1TB relay quota")
 
     # Admin template suspend -> removed from public GET /v1/templates
-    pub_tpl_bytes = make_valid_web_tplpkg("pg-public-suspend", "1.0.0", "Suspend test")
+    pub_tpl_bytes, pub_evidence = pack_web_fixture(cli, root, "pg-public-suspend", "instantiate", keypair)
     st_pub, pub_resp = http_json(
         f"{cloud_url}/v1/templates/upload",
         method="POST",
         token=creator_tok,
         raw_body=pub_tpl_bytes,
         headers={
+            **pub_evidence,
             "Content-Type": "application/octet-stream",
             "X-Template-Slug": "pg-public-suspend",
             "X-Template-Name": "PG Public Suspendable Template",
@@ -750,9 +750,20 @@ def run_phase2_governance_and_security(cloud_url: str) -> int:
     st_q, q_resp = http_json(
         f"{cloud_url}/v1/templates?q=WordPress&category=cms&visibility=free_public&source=official"
     )
+    wordpress = next((t for t in q_resp.get("templates", []) if t.get("slug") == "official-cloud-wp-cms"), None)
     assert_true(
-        st_q == 200 and len(q_resp.get("templates", [])) >= 1,
+        st_q == 200 and wordpress is not None,
         f"ILIKE/category/visibility template search failed on PG: {st_q} {q_resp}",
+    )
+    # Phase 2 restarted Cloud with the same storage; metadata alone is not enough.
+    st_wp, wp = http_json(f"{cloud_url}/v1/templates/{wordpress['id']}/acquire", method="POST")
+    assert_true(st_wp == 200 and wp.get("version") == "1.1.0", "official template not acquirable after restart")
+    wp_path = wp.get("download_url", "")
+    assert_true(wp_path.startswith("/v1/cdn/templates/"), "official download must stay on loopback")
+    st_wp_download, _, wp_bytes = http_req(f"{cloud_url}{wp_path}")
+    assert_true(
+        st_wp_download == 200 and hashlib.sha256(wp_bytes).hexdigest() == wp.get("package_sha256"),
+        "official archive missing or changed after restart",
     )
 
     st_ao, ao_resp = http_json(
@@ -898,7 +909,9 @@ def run_phase2_governance_and_security(cloud_url: str) -> int:
     return passed
 
 
-def query_table_count(container_name: str, db_name: str, table: str) -> int:
+def query_row_hashes(container_name: str, db_name: str, table: str) -> list[str]:
+    # Compare full rows irrespective of physical order, preserving duplicates.
+    # Only hashes are returned by psql; never emit row contents or hashes in logs.
     proc = subprocess.run(
         [
             "docker",
@@ -909,18 +922,20 @@ def query_table_count(container_name: str, db_name: str, table: str) -> int:
             PG_USER,
             "-d",
             db_name,
-            "-t",
-            "-A",
+            "-XqAt",
             "-v",
             "ON_ERROR_STOP=1",
             "-c",
-            f"SELECT COUNT(*) FROM {table};",
+            "SET TIME ZONE 'UTC'; "
+            f"SELECT encode(sha256(convert_to(to_jsonb(row_data)::text, 'UTF8')), 'hex') "
+            f"FROM {table} AS row_data ORDER BY 1;",
         ],
         capture_output=True,
         text=True,
         check=True,
+        timeout=30,
     )
-    return int(proc.stdout.strip())
+    return proc.stdout.splitlines()
 
 
 def run_phase3_backup_and_restore_drill(
@@ -932,7 +947,8 @@ def run_phase3_backup_and_restore_drill(
     log("[Phase 3] Real Populated PostgreSQL Backup & Restore Drill")
     log("=====================================================================")
 
-    env = os.environ.copy()
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG", "DOCKER_HOST", "DOCKER_CONTEXT")
+           if key in os.environ}
     env["POSTGRES_IMAGE"] = POSTGRES_IMAGE
 
     # 3.1: Backup
@@ -980,8 +996,8 @@ def run_phase3_backup_and_restore_drill(
         text=True,
     )
     assert_true(
-        tampered_proc.returncode != 0,
-        f"Expected restore-drill.sh to reject tampered .sha256, but got rc=0:\n{tampered_proc.stdout}",
+        tampered_proc.returncode != 0 and "SHA-256 checksum mismatch" in tampered_proc.stderr,
+        f"Expected explicit checksum mismatch, got rc={tampered_proc.returncode}:\n{tampered_proc.stderr}",
     )
     log("  [PASS P3-#02] restore-drill.sh rejected tampered .sha256 checksum (non-zero exit)")
 
@@ -1004,9 +1020,12 @@ def run_phase3_backup_and_restore_drill(
     )
     log(f"  [PASS P3-#03] restore-drill.sh passed (RESTORE_DRILL_OK) into '{DRILL_DB}'")
 
-    # 3.4: Exact row count comparison across populated tables (including 0005 migration tables)
+    # 3.4: Full row comparison across populated tables (including 0005 migration tables)
     tables = [
         "users",
+        "sessions",
+        "memberships",
+        "relay_quotas",
         "billing_orders",
         "membership_grants",
         "quota_topup_batches",
@@ -1018,15 +1037,17 @@ def run_phase3_backup_and_restore_drill(
     ]
     counts: dict[str, int] = {}
     for tbl in tables:
-        src_count = query_table_count(container_name, PG_DB, tbl)
-        dst_count = query_table_count(container_name, DRILL_DB, tbl)
+        source = query_row_hashes(container_name, PG_DB, tbl)
+        restored = query_row_hashes(container_name, DRILL_DB, tbl)
+        src_count, dst_count = len(source), len(restored)
         assert_true(
             src_count > 0 and src_count == dst_count,
             f"Row count mismatch or empty table '{tbl}': {PG_DB}={src_count}, {DRILL_DB}={dst_count}",
         )
+        assert_true(source == restored, f"Restored row contents differ for '{tbl}'")
         counts[tbl] = src_count
     counts_str = ", ".join(f"{k}={v}" for k, v in counts.items())
-    log(f"  [PASS P3-#04] Exact row count parity verified between {PG_DB} & {DRILL_DB}: {counts_str}")
+    log(f"  [PASS P3-#04] Row counts and full-row SHA-256 fingerprints match: {counts_str}")
     return counts
 
 
@@ -1036,6 +1057,10 @@ def main() -> int:
         "--build",
         action="store_true",
         help="Run cargo build for cloud-api, relay-server & app-cli before tests",
+    )
+    parser.add_argument(
+        "--portal-restore", action="store_true",
+        help="Populate disposable PostgreSQL via the Chromium Portal suite, then run the 12-table restore drill",
     )
     args = parser.parse_args()
 
@@ -1069,39 +1094,60 @@ def main() -> int:
 
     started_colima = False
     container_name = f"wpmmcc-pg-e2e-{secrets.token_hex(4)}"
-    container_started = False
     cloud_proc: subprocess.Popen[bytes] | None = None
     tmp_root = Path(tempfile.mkdtemp(prefix="wpmmcc-pg-prod-e2e-"))
+    cidfile = tmp_root / "postgres.cid"
 
     try:
+        local_docker_host()
         started_colima = ensure_docker_ready()
+        local_docker_host()
         pg_port = reserve_loopback_port()
-        start_postgres_container(container_name, pg_port)
-        container_started = True
+        start_postgres_container(container_name, pg_port, cidfile)
+        wait_for_postgres(container_name)
         database_url = f"postgres://{PG_USER}:{PG_PASS}@127.0.0.1:{pg_port}/{PG_DB}"
+
+        if args.portal_restore:
+            portal_class = runpy.run_path(str(ROOT / "scripts/run-web-portal-browser-e2e.py"))["PortalBrowserE2E"]
+            portal = portal_class(
+                target_dir=target_dir, dist_dir=ROOT / "apps/web-portal/dist",
+                fixture_database_url=database_url,
+            )
+            try:
+                portal.start()
+                portal.run_all_panels()
+                log(f"[PASS] PostgreSQL-backed Portal: {portal.checks_passed} live browser assertions")
+            finally:
+                portal.cleanup()
+            backup_dir = tmp_root / "portal-restore-backups"
+            backup_dir.mkdir(mode=0o700)
+            counts = run_phase3_backup_and_restore_drill(container_name, database_url, backup_dir)
+            log(f"POSTGRESQL PORTAL RESTORE PASSED: {len(counts)} populated tables match by count and row content")
+            return 0
 
         # Phase 1: Full 5-Scenario Commercial E2E on Real PostgreSQL 16
         log("\n=====================================================================")
         log("[Phase 1] Full 5-Scenario (16-Checkpoint) Commercial E2E on Postgres 16")
         log("=====================================================================")
-        subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "scripts" / "run-local-mock-e2e.py"),
-                "--skip-build",
-                "--database-url",
-                database_url,
-            ],
-            cwd=ROOT,
-            check=True,
+        commercial = runpy.run_path(str(ROOT / "scripts/run-local-mock-e2e.py"))
+        cloud_data = tmp_root / "cloud-data"
+        harness = commercial["LocalMockHarness"](
+            target_dir=target_dir, database_url=database_url, cloud_data_dir=cloud_data,
         )
+        try:
+            harness.start_servers()
+            commercial["run_all_scenarios"](harness)
+            p1_passed = harness.checks_passed
+            assert_true(p1_passed == 16, f"Expected 16 commercial checkpoints, got {p1_passed}")
+        finally:
+            harness.stop_servers()
 
         # Phase 2: Governance & Security Routes with TOTP MFA on Real PostgreSQL 16
         cloud_port = reserve_loopback_port()
         cloud_url = f"http://127.0.0.1:{cloud_port}"
-        cloud_data = tmp_root / "phase2-cloud-data"
-        cloud_data.mkdir(parents=True, exist_ok=True)
-        cloud_env = os.environ.copy()
+        keypair = generate_keypair()
+        cloud_env = isolated_fixture_env(tmp_root / "cloud-home")
+        cloud_env["WPMMCC_TEMPLATE_VALIDATION_PUBLIC_KEYS_B64"] = public_key_b64(keypair[2])
         cloud_env["WPMMCC_ADMIN_TOTP_SECRET"] = ADMIN_TOTP_SECRET
         cloud_env["WPMMCC_GRANT_WEBHOOK_HMAC_SECRET"] = GRANT_WEBHOOK_HMAC_SECRET
         cloud_env["WPMMCC_EXPOSE_DEV_TOKENS"] = "1"
@@ -1126,11 +1172,12 @@ def main() -> int:
                 ADMIN_SECRET,
             ],
             env=cloud_env,
+            cwd=tmp_root,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
         wait_for_cloud_health(cloud_url, cloud_proc)
-        p2_passed = run_phase2_governance_and_security(cloud_url)
+        p2_passed = run_phase2_governance_and_security(cloud_url, cli_bin, tmp_root, keypair)
 
         # Stop Phase 2 cloud-api cleanly before Phase 3 backup & restore drill
         cloud_proc.terminate()
@@ -1138,6 +1185,7 @@ def main() -> int:
             cloud_proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             cloud_proc.kill()
+            cloud_proc.wait(timeout=5)
         cloud_proc = None
 
         # Phase 3: Real Populated Database Backup & Restore Drill
@@ -1147,8 +1195,8 @@ def main() -> int:
 
         log("\n=====================================================================")
         log(
-            f"ALL POSTGRESQL 16 PRODUCTION E2E PHASES PASSED! "
-            f"(Phase 1: 16/16 checks, Phase 2: {p2_passed}/{p2_passed} checks, "
+            f"ALL LOCAL POSTGRESQL 16 E2E PHASES PASSED! "
+            f"(Phase 1: {p1_passed} checks, Phase 2: {p2_passed} checks, "
             f"Phase 3: 4/4 checks, restored tables={counts})"
         )
         log("=====================================================================")
@@ -1160,13 +1208,18 @@ def main() -> int:
                 cloud_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 cloud_proc.kill()
-        if container_started:
-            log(f"[CLEANUP] Removing temporary PostgreSQL container '{container_name}'...")
-            subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
-        shutil.rmtree(tmp_root, ignore_errors=True)
-        if started_colima:
-            log("[CLEANUP] Stopping Colima (started by this script)...")
-            subprocess.run(["colima", "stop"], capture_output=True)
+                cloud_proc.wait(timeout=5)
+        try:
+            stop_fixture_owners(tmp_root / "packer-home")
+        finally:
+            if cidfile.is_file():
+                log(f"[CLEANUP] Removing temporary PostgreSQL container '{container_name}'...")
+                container_id = cidfile.read_text(encoding="ascii").strip()
+                subprocess.run(["docker", "rm", "-fv", container_id], capture_output=True, check=True, timeout=30)
+            shutil.rmtree(tmp_root)
+            if started_colima:
+                log("[CLEANUP] Stopping Colima (started by this script)...")
+                subprocess.run(["colima", "stop"], capture_output=True, check=True)
 
 
 if __name__ == "__main__":

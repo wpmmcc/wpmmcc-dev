@@ -44,6 +44,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from validation_attestation_fixture import (
+    generate_keypair,
+    isolated_fixture_env,
+    public_key_b64,
+    stop_fixture_owners,
+    validate_package,
+    validation_header,
+    write_live_probe,
+)
+
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1331,6 +1341,7 @@ class ExternalMockE2EHarness:
         self.alipay_platform_priv_pem: Path | None = None
         self.wechat_platform_priv_pem: Path | None = None
         self.checks_passed = 0
+        self.validation_keypair = generate_keypair()
 
     def assert_true(self, cond: bool, msg: str) -> None:
         if not cond:
@@ -1341,19 +1352,7 @@ class ExternalMockE2EHarness:
         log(f"  [PASS #{self.checks_passed:02d}] {label}")
 
     def _clean_env(self) -> dict[str, str]:
-        env = os.environ.copy()
-        for proxy_var in (
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ):
-            env.pop(proxy_var, None)
-        env["NO_PROXY"] = "127.0.0.1,localhost"
-        env["HOME"] = str(self.home_dir)
-        env["WPMMCC_SECRET_BACKEND"] = "file"
+        env = isolated_fixture_env(self.home_dir)
         env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
         return env
 
@@ -1565,6 +1564,7 @@ class ExternalMockE2EHarness:
                 "WPMMCC_S3_REGION": S3_REGION,
                 "WPMMCC_S3_ACCESS_KEY": S3_ACCESS_KEY,
                 "WPMMCC_S3_SECRET_KEY": S3_SECRET_KEY,
+                "WPMMCC_TEMPLATE_VALIDATION_PUBLIC_KEYS_B64": public_key_b64(self.validation_keypair[2]),
             }
         )
         self.cloud_proc = subprocess.Popen(
@@ -1584,6 +1584,7 @@ class ExternalMockE2EHarness:
                 ADMIN_SECRET,
             ],
             env=cloud_env,
+            cwd=self.tmp_root,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -2539,6 +2540,7 @@ class ExternalMockE2EHarness:
         src_proj = self.tmp_root / "tpl-source-proj"
         self.run_cli(["init", "--dir", str(src_proj), "--name", "S3 Official Kit", "--project-type", "web"])
         (src_proj / "README.md").write_text("# S3 SigV4 Verified Starter\n", encoding="utf-8")
+        write_live_probe(src_proj, "web")
 
         tpl_path = self.tmp_root / "s3-official-kit.tplpkg"
         self.run_cli(
@@ -2560,12 +2562,14 @@ class ExternalMockE2EHarness:
         )
         tpl_bytes = tpl_path.read_bytes()
         self.assert_true(len(tpl_bytes) > 64, "Packed .tplpkg unexpectedly small")
+        evidence = validate_package(self.cli_bin, tpl_path, "env_live", self.validation_keypair)
 
         st, pub = http_json(
             f"{self.cloud_url}/v1/admin/templates/upload",
             method="POST",
             raw_body=tpl_bytes,
             headers={
+                **validation_header(evidence),
                 "X-Admin-Secret": ADMIN_SECRET,
                 "X-Admin-Actor": "ext-e2e-bot",
                 "X-Template-Slug": "s3-official-kit",
@@ -3278,8 +3282,9 @@ class ExternalMockE2EHarness:
                 pass
             self.mock_server = None
 
+        stop_fixture_owners(self.home_dir)
         if not self.keep_temp and self.tmp_root.exists():
-            shutil.rmtree(self.tmp_root, ignore_errors=True)
+            shutil.rmtree(self.tmp_root)
 
 
 def main() -> int:

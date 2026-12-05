@@ -57,7 +57,14 @@ api.wpmmcc.dev {
 	import security_headers
 	encode zstd gzip
 
-	request_body {
+	# Template publication has separate binary and JSON limits in Cloud API.
+	@other_requests {
+		not {
+			method POST
+			path /v1/templates /v1/templates/upload /v1/templates/*/versions /v1/admin/templates /v1/admin/templates/upload /v1/admin/templates/*/versions
+		}
+	}
+	request_body @other_requests {
 		max_size 64MB
 	}
 

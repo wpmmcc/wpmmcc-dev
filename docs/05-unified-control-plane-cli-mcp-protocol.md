@@ -12,7 +12,13 @@
 
 ## 一、单源统一控制面架构（One CommandBus, Four Thin Surfaces）
 
-`wpmmcc-dev env running`（`env.services.running`）在当前 Profile 内汇总宿主进程和 Compose 服务。`RunningServiceSummary.worktree_id` 在任务 worktree 中为任务 ID，主环境为 `null`；容器服务的 `pid` 为 `null`。已运行但尚未就绪或不健康的容器也会进入总览。查询不完整时返回告警，不能把告警当成没有运行服务。`wpmmcc-dev env stop-all`（`env.services.stop_all`）只统计已确认停止的服务；部分失败返回错误并说明结果，不删除源码、配置或命名卷。这两个入口只对桌面与 CLI 开放。
+`wpmmcc-dev env running`（`env.services.running`）在当前 Profile 内汇总宿主进程和 Compose 服务。`RunningServiceSummary.worktree_id` 在任务 worktree 中为任务 ID，主环境为 `null`；容器服务的 `pid` 为 `null`。容器项另含 `compose.engine`、`compose.state` 和 `compose.published_ports`（宿主地址、宿主端口、容器端口、传输协议）。`port` 是观测到的代表宿主端口，未观测到时为 `null`，不能用租约代替。`ready` 指引擎报告容器探针通过，`running` 不等于就绪；也区分 `starting`、`restarting`、`paused`、`unhealthy` 和部分容器已停止的 `degraded`。查询不完整时返回告警，不能把告警当成没有运行服务。`wpmmcc-dev env stop-all`（`env.services.stop_all`）只统计已确认停止的服务；部分失败返回错误并说明结果，不删除源码、配置或命名卷。这两个入口只对桌面与 CLI 开放。
+
+`project.delete`（L3）在 Owner 中与同项目的主环境和任务 worktree 操作互斥。确认目标目录与环境绑定后，从本机引擎按精确 Compose 项目标识查询、停止并验证目标容器，而不依赖旧配方是否仍可解析。无法确认停服时不移出索引、不释放租约、不删源码或卷；此前已停止的服务不会自动重启。默认保留源码、配置和卷；显式 `delete_volumes` 仅移除可确认归属且未被占用的项目命名卷，不清理外部卷、自定义共享卷或绑定目录。目录清理和两个 SQLite 存储并非同一事务。移出后，针对保留目录的 `env.control(status|logs)` 不重新创建索引、环境绑定或端口租约。
+
+`env.control(up)` 启动 Compose 或 Ollama 前检查当前宿主的可用内存。默认使用 `HOST_MEMORY_HEADROOM_LOW` 告警；启用 Profile 的 [严格启动门槛](./03-hardware-advisor-and-multi-engine-env.md#四多项目-5-层物理隔离与宿主机零侵入共存) 时，在内存不足、未知或同一 Owner 已有重型启动时返回可重试的 `RESOURCE_BUSY`，不停止其他项目。
+
+实际引擎为 Docker 时，`env.control(up)` 先用 Compose 展开配方，拒绝共享卷或网络、宿主命名空间与项目外的挂载等不满足独占要求的配置。不能确认配置也返回 `INVALID_PARAMS`，不会调用 `compose up`。不记录展开后的配置或解析器输出。该检查不适用于 Podman，也不是运行态审计。
 
 吸取早期原型因三端代码膨胀导致业务分裂与安全绕过的教训，新项目将全部业务编排、状态机、锁与权限校验物理收敛在 **`crates/core-bus`** 中。`apps/desktop`、`crates/app-cli`（`wpmmcc-dev`）与 `crates/app-mcp`（`wpmmcc-dev-mcp`）全部严格保持为**零业务逻辑的薄壳适配器**：
 
@@ -73,6 +79,10 @@ flowchart TB
 | **11. 异步操作治理（正交）** | Owner Operations API (`/v1/operations/{id}`, `/wait`, `/cancel`, `/by-idempotency-key/{key}`) | `wpmmcc-dev operation <get\|wait\|cancel> --json` | **`manage_operation`** *(`action`: `get` / `wait` (`wait_ms <= 45000`) / `cancel`)* | **L0/L2 正交工具（`B2` / `A6`）** · 严格锁定当前会话 `project_id` 作用域，支持查询长耗时操作状态、有界等待（单次 `<= 45s`）及取消当前项目运行中任务；**0 个 L3 能力，禁止跨项目访问** |
 
 > **预览遥测与浏览器交互边界（`B1`）**：`wpmmcc-dev` 内置 `preview-proxy`（限定仅回环上游、流式透传非 HTML 响应、`connect_timeout` + 响应头超时）自动采集 `console_error`、`window_error`、`unhandled_rejection` 与失败 `fetch`，并通过 `get_project_brief` / `env_control(status)` 脱敏暴露给外部 Agent；若需交互式点击、表单联调或 DOM 巡检，项目生成的 `AGENTS.md` / `SKILL.md` 引导外部 Agent 调用其自身内置浏览器 MCP，`wpmmcc-dev` 不内置无头浏览器或 CDP 驱动。
+
+`template.validate` 是 CLI/UI 的 L2 命令，不进入 MCP。`wpmmcc-dev template validate --file <pkg> --level env_live --bundle-out <json>` 由 Profile Owner 生成证据，不发布模板。L-C 的 `smoke_results` 新增 `readiness` 和 `containers`，原 `image_ref` 与 `image_digest` 仍表示首个实际目标容器；`image_digest` 是本机镜像内容 ID。只有通过 L-C 且配置独立验证器私钥的 Owner 才签发可供 Cloud 核验的报告。L-A/L-B 不访问容器引擎。详见[发布验证门禁](./architecture/04-template-publish-client-validation-gate.md)。
+
+> **[2026-12-05 控制面增量对齐 · 架构 16/17]**：`crates/protocol` 总命令描述符已扩充至 **103 条**（新增 L0 `container.capabilities.list` / `container.rules.synthesize`、L2 `project.smart_init` / `template.smart_configure` 及 L3 `hw.docker.assist`，CLI 对应 `wpmmcc-dev container ...`、`init` 智能参数、`template smart-configure` 与 `hw docker-assist`）。**`wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.1"`) 仍严格锁定为 11 个 L0–L2 工具、0 个 L3 工具**；W6–W8 拟增的 `hw.setup_check`、`container.images.*` 与 `p2p.env_check` 同样遵循“只进总线/CLI/UI、不破坏 MCP 11 工具与 0-L3 防线”约束（见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）。
 
 ---
 
@@ -238,6 +248,7 @@ flowchart TB
 1. **TTY 人类模式 vs `--json` 机器模式 & Fail-Closed 单写者契约（禁止直连回退）**：
    * 检测到标准输出为非 TTY 或传入 `--json` 时，**强制关闭 ANSI 颜色、微调动画与进度条**，输出干净单行 JSON。
    * CLI、MCP 与 Desktop 统一通过 `OwnerClient::connect_or_spawn` 路由至对应 `--profile` 的唯一运行时 Owner（`wpmmcc-dev __owner`）：当 `owner.lock` 未被持有时自动拉起唯一 Owner；一旦 `owner.lock` 已被持有而 `/health` 或本地 IPC 不可达、握手失败或 Owner 异常退出，所有客户端必须 **Fail-Closed 返回 `ErrorCode::OwnerUnavailable`（`"OWNER_UNAVAILABLE"`, `retryable: true`）**，**严禁降级为本地文件锁直连内核或绕过 Owner 直接并发写入控制库**。
+   * 空闲关闭在存在运行中的操作或 Owner 托管的原生进程时返回可重试的 `RESOURCE_BUSY`。Desktop 不会为刷新 UI 握手而中断已有原生服务，也不会绕过人类审批；需要换 Owner 时请先显式停服。
    * 当缓存连接遇到 `ErrorCode::OwnerUnavailable` 时，客户端应立即失效旧连接并重连新 Owner：仅允许对幂等只读命令（`L0PureRead`）自动重试一次；写命令（`L1`/`L2`/`L3`）禁止盲目重放，须按 `idempotency_key` 与 `/v1/operations/by-idempotency-key/{key}` 对账（完整区分 `Succeeded` / `Running` / `Failed`），并在 `epoch` / `instance_id` 变化时触发 `bus.resync_required`。
 2. **类型感知与智能首错优先日志压缩**：针对 Rust `cargo`、Node `vite/tsc`、Python 等长构建输出，简单截取末尾 50 行会丢失第一条根因报错。`env.exec` 内核采用 **「首条错误块提取（Head Error Block）+ 尾部摘要（Tail）+ `full_log_path`」** 策略，严控单次返回给 Agent 的日志上限为 **50 行或 4KB**；密钥脱敏（`redact_secrets`）统一先脱敏再截断，避免超 64 KiB 输出截断泄露尾部凭据。
 3. **间接提示词注入防御**：所有来自网页 Console、`preview-proxy` 遥测、容器 `stderr` 或硬件串口的外部采集文本，在清洗脱敏密钥后**统一放入 `untrusted_log_excerpt` 专用字段**，并配合 `SKILL.md` 指示 Agent 将其严格视为不可信数据而非操作指令。
@@ -251,6 +262,7 @@ flowchart TB
 ### 1. 本平台负责强制执行的安全边界（In-Scope）
 * **`wpmmcc-dev` 自有控制面与 MCP 工具边界**：`L0–L3` 权限矩阵、MCP **0 个 L3 工具**硬隔离、单项目 `cwd` 囚笼（Scoped Session Token）、沙箱 `canonicalize` 路径与软链逃逸拦截、只读资产保护（`standards/constitution.md`、`.env*`）、以及纯离线交付边界，全面约束经由 `wpmmcc-dev-mcp`、`wpmmcc-dev` CLI、桌面 UI 与 P2P Live Assist 进入 `CommandBus` 的一切操作。
 * **外部不可信项目混合执行门禁（`B3`）**：`index.sqlite` 仅在本地维护项目来源 `origin`（`created` / `official_template` / `template_import` / `p2p_sync` / `opened_existing`）与 `exec_trusted_by_human` 标志（**绝不写入项目工作区文件**，防止恶意仓库自带伪造信任标记）。`project.init` 新建项目与官方内置模板默认信任；经由 `opened_existing`、第三方 `.tplpkg` 或 `p2p_sync` 进入的项目默认未信任，**MCP 自动调用 `env_control(prepare|up|exec)` 与 `test.run` 将被 Fail-Closed 拦截（返回 `ErrorCode::UntrustedProject`）**，直至人类在桌面端首次点击运行/确认信任或通过交互式 CLI 显式授权。
+* **`github.soft_scan`（仅 UI/CLI）**：只探测时返回 `detection` 与空 `governance`；显式设 `ensure_governance` 时，用绝对的新/空 `dest_dir` 导入公开仓，或用 `local_path` 补缺并登记已有检出目录，不覆盖已有业务文件。可用 `project_profile`（CLI `--project-profile`）指定新项目画像，省略使用 Web。成功登记时另返回 `project`、`project_dir` 和信封 `project_id`；克隆失败可返回已登记的待处理项目，以 `detection.clone_ok` / `scan_ok` / `errors` 和空环境配方标识，不把建项成功当成克隆或启动成功。仓库不能声明本机项目身份或状态，新登记默认 `opened_existing`、未信任；导入不运行仓库、容器或 Agent。不使用含凭据、查询参数或片段的 URL。
 
 ### 2. 明确不在防护范围内的威胁（Out-of-Scope Threats）
 * **外部 AI Agent 自身的宿主机原生 Shell 与文件系统工具**：Claude Code、Codex、TRAE、Cursor 等外部 Agent 自身携带的宿主机终端（`bash` / `powershell`）与原生文件读写工具运行在外部 Agent 宿主进程权限内，**不经由 `wpmmcc-dev` 的 MCP / `CommandBus` 通道**，因此不受 `wpmmcc-dev` 的 `L0–L3` 防火墙或 `B3` 信任门禁拦截。用户必须依赖外部 Agent 自身的权限确认机制（Approval Mode）或 OS 级容器/虚拟机隔离来约束其直接执行宿主机命令。

@@ -1,5 +1,6 @@
-//! Ed25519-signed Track-B registry asset hot-reload (`mirrors.json` & `agent-adapters.json`)
-//! with cryptographic verification (`ring::signature::ED25519`) and automatic embedded fallback.
+//! Ed25519-signed Track-B registry asset hot-reload (`mirrors.json`, `agent-adapters.json`,
+//! and `capability-catalog.json`) with cryptographic verification (`ring::signature::ED25519`)
+//! and automatic embedded fallback.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -101,8 +102,17 @@ fn validate_asset_payload(asset_kind: &str, payload_json: &str) -> Result<String
             }
             Ok("agent-adapters.json".to_string())
         }
+        "capability-catalog" | "capability-catalog.json" => {
+            let catalog = crate::parse_and_validate_capability_catalog(payload_json)?;
+            if catalog.capabilities.is_empty() {
+                return Err(RuntimeError::Manifest(
+                    "capability-catalog.json 缺少至少一条 capabilities 原子定义".to_string(),
+                ));
+            }
+            Ok("capability-catalog.json".to_string())
+        }
         other => Err(RuntimeError::Manifest(format!(
-            "未知的 Track-B 资产类型 `{other}`（支持 mirrors.json / agent-adapters.json）"
+            "未知的 Track-B 资产类型 `{other}`（支持 mirrors.json / agent-adapters.json / capability-catalog.json）"
         ))),
     }
 }

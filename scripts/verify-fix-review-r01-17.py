@@ -48,6 +48,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from validation_attestation_fixture import (
+    isolated_fixture_env,
+    stop_fixture_owners,
+    validate_package,
+    validation_header,
+)
+
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -128,13 +135,7 @@ def discover_non_loopback_ipv4() -> str | None:
 
 
 def clean_env(home_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-        env.pop(k, None)
-    env["NO_PROXY"] = "127.0.0.1,localhost"
-    env["HOME"] = str(home_dir)
-    env["USERPROFILE"] = str(home_dir)
-    env["WPMMCC_SECRET_BACKEND"] = "file"
+    env = isolated_fixture_env(home_dir)
     env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
     if extra:
         env.update(extra)
@@ -2070,8 +2071,9 @@ class ReviewHarness:
             assert_true(
                 st_m2 == 200
                 and m2.get("is_paid_member") is True
-                and int(m2.get("relay_topup_bytes", 0)) == ONE_TB_BYTES,
-                f"R-10 ({label}) refunding new order wiped legacy membership/top-up! {m2}",
+                and int(m2.get("relay_topup_bytes", 0)) == ONE_TB_BYTES
+                and int(m2.get("relay_included_bytes", 0)) == FIVE_HUNDRED_GB_BYTES,
+                f"R-10 ({label}) refunding new order changed legacy membership/quota! {m2}",
             )
 
             # R-10-LEGACY-REFUND: Refunding the original pre-migration legacy paid orders MUST revoke mgr_legacy_* & bat_legacy_*!
@@ -2132,7 +2134,7 @@ class ReviewHarness:
         pg_detail = "SQLite verified (PG skipped via --skip-pg)"
         if not self.skip_pg:
             ext_pg_url = os.environ.get("WPMMCC_TEST_DATABASE_URL", "").strip()
-            pg_container_name = f"wpmmcc-r10-pg-{os.getpid()}"
+            pg_container_name = f"wpmmcc-r10-pg-{run_sfx}"
             use_docker_psql = False
 
             if ext_pg_url:
@@ -2146,7 +2148,6 @@ class ReviewHarness:
                         subprocess.run(["colima", "start"], check=True, capture_output=True, text=True, timeout=180)
                         self.started_colima = True
                 pg_port = reserve_port()
-                subprocess.run(["docker", "rm", "-f", pg_container_name], capture_output=True)
                 subprocess.run(
                     [
                         "docker",
@@ -3148,6 +3149,7 @@ class ReviewHarness:
         )
         assert_true(rc_p == 0 and env_p.get("ok") and pkg_path.is_file(), f"P0-04 template pack failed: {env_p}")
         pkg_bytes = pkg_path.read_bytes()
+        evidence = validate_package(self.cli_bin, pkg_path, "instantiate")
 
         _, pub_tok = self.register_user(cloud_url, "p004-author@example.com")
         pub_ord = self.checkout(cloud_url, pub_tok, "membership_annual_15usd", "sandbox")["order_id"]
@@ -3158,6 +3160,7 @@ class ReviewHarness:
             token=pub_tok,
             raw_body=pkg_bytes,
             headers={
+                **validation_header(evidence),
                 "Content-Type": "application/octet-stream",
                 "X-Template-Slug": "p004-signed-web",
                 "X-Template-Name": "P004 Signed Web",
@@ -3463,9 +3466,10 @@ class ReviewHarness:
                 pass
         self.servers.clear()
         for cname in self.pg_containers:
-            subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
+            subprocess.run(["docker", "rm", "-fv", cname], capture_output=True)
         if self.started_colima and not self.keep_colima:
             subprocess.run(["colima", "stop"], capture_output=True)
+        stop_fixture_owners(self.home_dir)
         if not self.keep_temp and self.tmp_root.exists():
             shutil.rmtree(self.tmp_root, ignore_errors=True)
         elif self.keep_temp:

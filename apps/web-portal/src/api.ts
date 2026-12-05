@@ -22,6 +22,9 @@ export type RefundChannelStatus =
 export type TemplateVisibility = "free_public" | "designated_paid";
 export type TemplateReviewAction = "approve" | "reject" | "suspend";
 
+export const TEMPLATE_PACKAGE_MAX_MIB = 64;
+export const TEMPLATE_PACKAGE_MAX_BYTES = TEMPLATE_PACKAGE_MAX_MIB * 1024 * 1024;
+
 export const TEMPLATE_PROFILES = [
   "web",
   "script",
@@ -427,6 +430,7 @@ export interface UploadBinaryTemplateParams {
   tags?: string[] | string;
   license?: string;
   upstream_url?: string;
+  validationBundle?: Record<string, unknown>;
   data: File | ArrayBuffer | Uint8Array;
 }
 
@@ -833,12 +837,51 @@ export function normalizeTemplateTags(tags?: string[] | string): string {
     .join(",");
 }
 
+export async function readTemplateValidationBundle(
+  file: Pick<File, "size" | "text"> | null,
+  version: string,
+  required: "instantiate" | "env_live"
+): Promise<Record<string, unknown>> {
+  const level = required === "env_live" ? "L-C" : "L-B";
+  if (!file) {
+    throw new Error(`请选择 CLI 导出的 ${level} 验证 JSON（template validate --bundle-out）。`);
+  }
+  if (file.size > 1024 * 1024) {
+    throw new Error("验证文件超过 1 MiB，请重新生成验证 JSON。");
+  }
+  let evidence: unknown;
+  try {
+    evidence = JSON.parse(await file.text());
+  } catch {
+    throw new Error("无法读取验证 JSON，请选择 template validate --bundle-out 导出的文件。");
+  }
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) {
+    throw new Error("验证 JSON 格式无效。");
+  }
+  const bundle = evidence as Record<string, unknown>;
+  if (typeof bundle.version !== "string" || bundle.version.trim() !== version.trim()) {
+    throw new Error("验证文件的版本与发布版本不一致。");
+  }
+  if (bundle.recipe_valid !== true ||
+      typeof bundle.package_sha256 !== "string" ||
+      !/^[0-9a-f]{64}$/i.test(bundle.package_sha256) ||
+      (bundle.level !== "env_live" && !(required === "instantiate" && bundle.level === "instantiate"))) {
+    throw new Error(`验证文件无效或未达到 ${level}。`);
+  }
+  return bundle;
+}
+
+function templateValidationHeaders(bundle?: Record<string, unknown>): Record<string, string> {
+  return bundle ? { "X-Validation-Bundle": encodeURIComponent(JSON.stringify(bundle)) } : {};
+}
+
 function buildTemplateMetadataHeaders(
   params: Omit<UploadBinaryTemplateParams, "data" | "visibility"> & {
     visibility?: string;
   }
 ): Record<string, string> {
   const headers: Record<string, string> = {
+    ...templateValidationHeaders(params.validationBundle),
     "Content-Type": "application/octet-stream",
     "X-Template-Slug": encodeHeaderValue(params.slug),
     "X-Template-Name": encodeHeaderValue(params.name),
@@ -889,16 +932,16 @@ export async function uploadBinaryTemplate(
 
 export async function adminUploadOfficialTemplate(
   apiBase: string,
-  creds: AdminCredentials,
+  creds: AdminCredentials | string,
   params: Omit<UploadBinaryTemplateParams, "visibility">
 ): Promise<PublishTemplateResp> {
-  if (!creds.secret || !creds.secret.trim()) {
+  if (typeof creds === "string" ? !creds.trim() : !creds.secret.trim()) {
     throw new Error("请先输入 X-Admin-Secret 管理员密钥");
   }
   const bodyBuffer = await toBinaryBody(params.data);
   const headers: Record<string, string> = {
     ...buildTemplateMetadataHeaders(params),
-    ...buildAdminHeaders(creds),
+    ...(typeof creds === "string" ? { Authorization: `Bearer ${creds.trim()}` } : buildAdminHeaders(creds)),
   };
 
   const resp = await fetch(
@@ -919,6 +962,7 @@ export async function publishTemplateVersion(
   params: {
     version: string;
     changelog?: string;
+    validationBundle?: Record<string, unknown>;
     data: File | ArrayBuffer | Uint8Array;
   }
 ): Promise<PublishTemplateVersionResp> {
@@ -934,6 +978,7 @@ export async function publishTemplateVersion(
   }
   const bodyBuffer = await toBinaryBody(params.data);
   const headers: Record<string, string> = {
+    ...templateValidationHeaders(params.validationBundle),
     "Content-Type": "application/octet-stream",
     Authorization: `Bearer ${token.trim()}`,
     "X-Template-Version": encodeHeaderValue(params.version),
@@ -1374,7 +1419,8 @@ export async function inviteSharedProjectMember(
 
 export async function fetchMyInvitations(
   apiBase: string,
-  token: string
+  token: string,
+  signal?: AbortSignal
 ): Promise<SharedProjectInvitationItem[]> {
   if (!token || !token.trim()) {
     return [];
@@ -1382,7 +1428,7 @@ export async function fetchMyInvitations(
   const resp = await apiRequest<{
     ok: boolean;
     invitations?: SharedProjectInvitationItem[];
-  }>(apiBase, "/v1/shared-projects/invitations", token, { method: "GET" });
+  }>(apiBase, "/v1/shared-projects/invitations", token, { method: "GET", signal });
   return Array.isArray(resp.invitations) ? resp.invitations : [];
 }
 

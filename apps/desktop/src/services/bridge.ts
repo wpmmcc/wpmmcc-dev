@@ -4,14 +4,25 @@ import {
   type AdvisoryWarning,
   type AgentRunRecord_Serialize,
   type AgentRunStatus,
+  type ArchetypePresetDto_Serialize,
   type BusEvent_Serialize,
+  type CapabilityAtom_Serialize,
+  type CapabilityCatalogReport_Serialize,
   type CloudAuthCallbackPayload,
   type CommandDescriptorDto_Serialize,
   type CommandError,
   type CommandRequest_Deserialize,
   type CommandSurface,
+  type ContainerRuleAdvisory,
+  type ContainerSynthesisInput_Deserialize,
+  type ContainerSynthesisPlan_Serialize,
   type DeeplinkAuthPayload_Serialize,
   type DesktopCloudAuthStartDto,
+  type DockerAssistReport_Serialize,
+  type DockerEngineStatus_Serialize,
+  type DockerImageInfo,
+  type DockerImagesListReport_Serialize,
+  type DockerImagesPruneReport,
   type DynamicCommandResponse_Serialize,
   type ErrorCode,
   type EventsPollResponse_Serialize,
@@ -26,11 +37,14 @@ import {
   type OperationState,
   type OwnerStatusDto_Serialize,
   type OwnerSupervisorPhase,
+  type P2pEnvCheckReport_Serialize,
   type PreviewProxyInfo_Serialize,
   type PreviewTelemetryEvent_Serialize,
   type ProfileRuntimeInfo_Serialize,
   type ProtocolHandshake_Serialize,
   type RunTargetDef_Serialize,
+  type SetupCheckItem_Serialize,
+  type SetupCheckReport_Serialize,
   type UpdateCheckDto_Serialize,
   type UpdateInstallDto_Serialize,
   type WorkspaceServiceBrief_Serialize,
@@ -48,13 +62,24 @@ export type {
   AdvisoryWarning,
   AgentRunRecord_Serialize as AgentRunRecordDto,
   AgentRunStatus,
+  ArchetypePresetDto_Serialize as ArchetypePresetDto,
   BusEvent_Serialize as BusEvent,
+  CapabilityAtom_Serialize as CapabilityAtomDto,
+  CapabilityCatalogReport_Serialize as CapabilityCatalogReportDto,
   CloudAuthCallbackPayload,
   CommandDescriptorDto_Serialize as CommandDescriptorDto,
   CommandError,
   CommandSurface,
+  ContainerRuleAdvisory,
+  ContainerSynthesisInput_Deserialize as ContainerSynthesisInputDto,
+  ContainerSynthesisPlan_Serialize as ContainerSynthesisPlanDto,
   DeeplinkAuthPayload_Serialize as DeeplinkAuthPayload,
   DesktopCloudAuthStartDto,
+  DockerAssistReport_Serialize as DockerAssistReportDto,
+  DockerEngineStatus_Serialize as DockerEngineStatusDto,
+  DockerImageInfo as DockerImageInfoDto,
+  DockerImagesListReport_Serialize as DockerImagesListReportDto,
+  DockerImagesPruneReport as DockerImagesPruneReportDto,
   ErrorCode,
   EventsPollResponse_Serialize as EventsPollResponse,
   ExecutionRecord_Serialize as ExecutionRecord,
@@ -66,8 +91,11 @@ export type {
   OperationState,
   OwnerStatusDto_Serialize as OwnerStatusDto,
   OwnerSupervisorPhase,
+  P2pEnvCheckReport_Serialize as P2pEnvCheckReportDto,
   ProfileRuntimeInfo_Serialize as ProfileRuntimeInfo,
   ProtocolHandshake_Serialize as ProtocolHandshake,
+  SetupCheckItem_Serialize as SetupCheckItemDto,
+  SetupCheckReport_Serialize as SetupCheckReportDto,
   UpdateCheckDto_Serialize as UpdateCheckDto,
   UpdateInstallDto_Serialize as UpdateInstallDto,
   WorkspaceServiceBrief_Serialize,
@@ -513,6 +541,11 @@ export interface RunningServiceSummaryDto {
   pid: number | null;
   port: number | null;
   preview_proxy_url: string | null;
+  compose?: {
+    engine: string;
+    state: "ready" | "running" | "starting" | "restarting" | "paused" | "unhealthy" | "degraded";
+    published_ports: Array<{ host: string; host_port: number; container_port: number; protocol: string }>;
+  } | null;
 }
 
 export interface ReleaseExportManifestDto {
@@ -585,6 +618,18 @@ export interface SpecDocumentDto {
   updated_at: string;
 }
 
+export interface GitDetectionDto {
+  clone_ok: boolean;
+  scan_ok: boolean;
+  compose_file?: string | null;
+  dockerfile?: string | null;
+  candidates: { kind: string; path: string }[];
+  env_templates: string[];
+  suggested_port?: number | null;
+  warnings: string[];
+  errors: string[];
+}
+
 export interface ProjectBriefDto {
   project: {
     project_id: string;
@@ -606,6 +651,7 @@ export interface ProjectBriefDto {
   active_changes_count: number;
   constitution_markdown?: string | null;
   charter_markdown?: string | null;
+  github_detection?: GitDetectionDto | null;
 }
 
 export interface CloudTemplateItemDto {
@@ -930,12 +976,14 @@ export async function runHardwareDoctor(): Promise<HardwareReport_Serialize | nu
     proxy: { http_proxy: null, https_proxy: null, no_proxy: null },
     gpus: [],
     wsl2_status: null,
+    docker_status: null,
     recommendations: [translate(getCurrentLocale(), "bridgePreviewRecommend")],
   };
 }
 
 const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "hw_doctor",
+  "hw_setup_check",
   "mirror_race",
   "agent_scan",
   "brief_get",
@@ -958,6 +1006,7 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "cloud_shared_projects_list",
   "cloud_invitation_list",
   "p2p_identity",
+  "p2p_env_check",
   "p2p_sync_diff",
   "p2p_sync_inbox",
   "runtime_catalog_list",
@@ -970,6 +1019,9 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "running_services_list",
   "adapter_preview",
   "schemas_export",
+  "container_capabilities_list",
+  "container_images_list",
+  "container_rules_synthesize",
 ]);
 
 export function createUserIntentIdempotencyKey(prefix = "ui"): string {

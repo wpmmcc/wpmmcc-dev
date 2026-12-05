@@ -56,9 +56,10 @@ jobs:
           node-version: "22"
           cache: pnpm
 
-      - name: Install frontend dependencies & build
+      - name: Install frontend dependencies, test & build
         run: |
           pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop test
           pnpm --filter wpmmcc-desktop build
           pnpm --filter wpmmcc-web-portal build
 

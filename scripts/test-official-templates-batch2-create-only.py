@@ -181,8 +181,8 @@ def validate_project(dest: Path, template_id: str) -> None:
         if not (dest / rel).is_file():
             raise AssertionError(f"missing {rel}")
     ws = (dest / "workspace.toml").read_text(encoding="utf-8")
-    if 'provider = "podman-compose"' not in ws:
-        raise AssertionError("workspace.toml lacks podman-compose")
+    if 'provider = "podman-compose"' not in ws and 'provider = "docker-compose"' not in ws:
+        raise AssertionError("workspace.toml lacks compose provider (docker-compose / podman-compose)")
     if 'compose_file = "deploy/docker-compose.yml"' not in ws:
         raise AssertionError("workspace.toml lacks compose_file")
     compose = (dest / "deploy/docker-compose.yml").read_text(encoding="utf-8")

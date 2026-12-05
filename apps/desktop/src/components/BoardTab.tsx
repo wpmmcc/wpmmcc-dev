@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardCopy,
   CloudCog,
   GitBranch,
   History,
@@ -18,6 +20,7 @@ import {
   formatBoardErrorMessage,
   isStaleRevisionError,
 } from "../controllers/boardController";
+import { buildCollabAgentPrompt } from "../utils/capabilityCompat";
 import {
   dispatch,
   listAgentRuns,
@@ -32,6 +35,7 @@ import ConfirmL3Modal from "./ConfirmL3Modal";
 
 interface Props {
   projectDir: string;
+  projectId?: string | null;
   refreshToken?: number;
   initialCards?: BoardCardDto[];
   initialAgentRuns?: AgentRunRecordDto[];
@@ -106,6 +110,7 @@ const AUDIT_COMMAND_LABEL_KEYS: Record<string, MessageKey> = {
   "p2p.net.push": "boardAuditCmdP2pNetPush",
   "p2p.net.pull": "boardAuditCmdP2pNetPull",
   "hw.storage.migrate": "boardAuditCmdHwStorageMigrate",
+  "container.images.prune": "boardAuditCmdContainerImagesPrune",
   "hw.wsl.assist": "boardAuditCmdHwWslAssist",
   "runtime.install": "boardAuditCmdRuntimeInstall",
   "registry.refresh": "boardAuditCmdRegistryRefresh",
@@ -241,7 +246,8 @@ function formatElapsedDuration(
 
 export default function BoardTab({
   projectDir,
-  refreshToken,
+  projectId,
+  refreshToken = 0,
   initialCards,
   initialAgentRuns,
 }: Props) {
@@ -258,6 +264,7 @@ export default function BoardTab({
   const [togglingKey, setTogglingKey] = useState<string | null>(null);
   const [releasingLeaseId, setReleasingLeaseId] = useState<string | null>(null);
   const [pendingCompleteCard, setPendingCompleteCard] = useState<BoardCardDto | null>(null);
+  const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [pendingCompleteForce, setPendingCompleteForce] = useState(false);
   const [forceCompleteChecked, setForceCompleteChecked] = useState(false);
   const [completeBusy, setCompleteBusy] = useState(false);
@@ -950,6 +957,42 @@ export default function BoardTab({
                           })}
                         </div>
                       )}
+
+                      <div className="mt-2 flex justify-end">
+                        <button
+                          type="button"
+                          data-testid={`copy-collab-prompt-btn-${card.card_id}`}
+                          onClick={() => {
+                            const matchedWt = worktrees.find((w) => w.card_id === card.card_id);
+                            const prompt = buildCollabAgentPrompt({
+                              projectId: projectId || projectDir.split(/[\\/]/).filter(Boolean).pop(),
+                              card,
+                              worktreeId: matchedWt ? matchedWt.card_id : null,
+                              instructionText: t("boardCopyCollabPromptInstruction"),
+                            });
+                            if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                              void navigator.clipboard.writeText(prompt);
+                            }
+                            setCopiedCardId(card.card_id);
+                            window.setTimeout(() => {
+                              setCopiedCardId((cur) => (cur === card.card_id ? null : cur));
+                            }, 2000);
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-100"
+                        >
+                          {copiedCardId === card.card_id ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-600" />
+                              <span>{t("boardCopyCollabPromptDone", { card: card.card_id })}</span>
+                            </>
+                          ) : (
+                            <>
+                              <ClipboardCopy className="h-3 w-3" />
+                              <span>{t("boardCopyCollabPromptBtn")}</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
 
                       {col.key === "testing" && (
                         <div className="mt-2 space-y-1.5">

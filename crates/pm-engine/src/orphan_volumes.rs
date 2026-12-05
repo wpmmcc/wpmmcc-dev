@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,7 @@ use uuid::Uuid;
 use crate::{PmError, atomic_write_bytes};
 
 const TOMBSTONE_FILE: &str = "orphan-volume-tombstones.json";
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrphanVolumeTombstone {
@@ -35,12 +37,13 @@ fn tombstone_path(data_dir: &Path) -> PathBuf {
     data_dir.join(TOMBSTONE_FILE)
 }
 
-fn load(data_dir: &Path) -> TombstoneFile {
+fn load(data_dir: &Path) -> Result<TombstoneFile, PmError> {
     let path = tombstone_path(data_dir);
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(serde_json::from_str(&raw)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TombstoneFile::default()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn save(data_dir: &Path, file: &TombstoneFile) -> Result<(), PmError> {
@@ -60,28 +63,49 @@ pub fn record_orphan_volume_tombstone(
     project_id: &str,
     root_path: Option<&Path>,
 ) -> Result<OrphanVolumeTombstone, PmError> {
-    let mut file = load(data_dir);
-    // Replace any prior tombstone for the same project_id.
-    file.tombstones.retain(|t| t.project_id != project_id);
-    let entry = OrphanVolumeTombstone {
-        id: format!("ovt_{}", &Uuid::new_v4().simple().to_string()[..12]),
-        project_id: project_id.to_string(),
-        compose_project: compose_project_name(project_id),
-        root_path: root_path.map(|p| p.display().to_string()),
-        created_at: Utc::now().to_rfc3339(),
-        note: "项目已删除但默认保留命名卷；可用 docker/podman volume 清理（L3）".to_string(),
-    };
-    file.tombstones.push(entry.clone());
-    save(data_dir, &file)?;
-    Ok(entry)
+    let mut entries = record_project_volume_tombstones(data_dir, project_id, &[(project_id, root_path)])?;
+    Ok(entries.remove(0))
 }
 
-pub fn list_orphan_volume_tombstones(data_dir: &Path) -> Vec<OrphanVolumeTombstone> {
-    load(data_dir).tombstones
+pub fn record_project_volume_tombstones(
+    data_dir: &Path,
+    project_id: &str,
+    environments: &[(&str, Option<&Path>)],
+) -> Result<Vec<OrphanVolumeTombstone>, PmError> {
+    let _guard = WRITE_LOCK.lock().map_err(|_| PmError::LockBusy("卷保留记录锁损坏".into()))?;
+    let mut file = load(data_dir)?;
+    let mut recorded = Vec::new();
+    for (env_id, root_path) in environments {
+        let compose_project = compose_project_name(env_id);
+        if let Some(existing) = file.tombstones.iter().find(|t| t.compose_project == compose_project) {
+            if existing.project_id != project_id {
+                return Err(PmError::LockBusy("卷保留记录的项目不匹配".into()));
+            }
+            recorded.push(existing.clone());
+            continue;
+        }
+        let entry = OrphanVolumeTombstone {
+            id: format!("ovt_{}", &Uuid::new_v4().simple().to_string()[..12]),
+            project_id: project_id.to_string(),
+            compose_project,
+            root_path: root_path.map(|p| p.display().to_string()),
+            created_at: Utc::now().to_rfc3339(),
+            note: "项目移出前保留命名卷；可用对应引擎手动清理（L3）".to_string(),
+        };
+        file.tombstones.push(entry.clone());
+        recorded.push(entry);
+    }
+    save(data_dir, &file)?;
+    Ok(recorded)
+}
+
+pub fn list_orphan_volume_tombstones(data_dir: &Path) -> Result<Vec<OrphanVolumeTombstone>, PmError> {
+    Ok(load(data_dir)?.tombstones)
 }
 
 pub fn remove_orphan_volume_tombstone(data_dir: &Path, tombstone_id: &str) -> Result<bool, PmError> {
-    let mut file = load(data_dir);
+    let _guard = WRITE_LOCK.lock().map_err(|_| PmError::LockBusy("卷保留记录锁损坏".into()))?;
+    let mut file = load(data_dir)?;
     let before = file.tombstones.len();
     file.tombstones.retain(|t| t.id != tombstone_id);
     if file.tombstones.len() == before {
@@ -117,9 +141,9 @@ mod tests {
         let g = Guard::new("basic");
         let t = record_orphan_volume_tombstone(&g.0, "proj_abc", Some(Path::new("/tmp/p"))).unwrap();
         assert_eq!(t.compose_project, "wpmmcc-proj_abc");
-        let list = list_orphan_volume_tombstones(&g.0);
+        let list = list_orphan_volume_tombstones(&g.0).unwrap();
         assert_eq!(list.len(), 1);
         assert!(remove_orphan_volume_tombstone(&g.0, &t.id).unwrap());
-        assert!(list_orphan_volume_tombstones(&g.0).is_empty());
+        assert!(list_orphan_volume_tombstones(&g.0).unwrap().is_empty());
     }
 }

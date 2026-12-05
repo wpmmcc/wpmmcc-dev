@@ -58,7 +58,7 @@ flowchart LR
 |---|---|---|---|
 | **D1** | **核心许可合规边界** | 核心可闭源商用；仅用 MIT / Apache-2.0 / BSD-3 依赖，GPLv3/AGPLv3 仅走外部 API | [DOC-02](./02-technical-architecture-and-oss-compliance.md) |
 | **D2** | **Agent 集成模式** | 纯外接工作台（CLI + MCP + Skills），绝不接管 Agent 会话 | [DOC-06](./06-agent-integration-skills-and-plugins.md) |
-| **D3** | **环境底座策略** | 多引擎动态组合（Podman / Mise / uv / Pixi / Caddy / Ollama 等），不锁死单一容器 | [DOC-03](./03-hardware-advisor-and-multi-engine-env.md) |
+| **D3** | **环境底座策略** | 容器与原生运行时混合编排（标准 Docker Engine/Compose v2 单一容器底座 + Mise / uv / Caddy / Ollama 等原生引擎）；*注：早期草案中的 Podman 默认选型已按 [Q20](./architecture/00-open-questions.md) 与 [架构文档 16](./architecture/16-unified-docker-and-smart-image-rules.md) 收敛为统一 Docker 协议* | [DOC-03](./03-hardware-advisor-and-multi-engine-env.md) |
 | **D4** | **本机硬件系统协助** | 内置 `hw-advisor` 探测 GPU/RAM/WSL2/磁盘/代理/串口，支持 C 盘搬家与性能匹配 | [DOC-03](./03-hardware-advisor-and-multi-engine-env.md) |
 | **D5** | **技术栈选型** | Rust 统一内核/CLI/MCP（`rmcp` + `clap`）+ Tauri 2 桌面壳（React + TS + `tauri-specta`） | [DOC-02](./02-technical-architecture-and-oss-compliance.md), [DOC-05](./05-unified-control-plane-cli-mcp-protocol.md) |
 | **D6** | **六大目标平台** | `win-x64`、`win-arm64`、`darwin-x64`、`darwin-arm64`、`linux-x64`、`linux-arm64` 全覆盖 | [DOC-02](./02-technical-architecture-and-oss-compliance.md), [DOC-10](./10-qa-sre-dogfooding-and-roadmap.md) |

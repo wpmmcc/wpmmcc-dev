@@ -1225,28 +1225,17 @@ async fn handle_dispatch(
             .into_response();
     }
 
-    // K22: Release any active file watcher before purging a project's directory on disk.
-    if let CommandRequest::ProjectDelete {
-        project_id: ref del_pid,
-        purge_files: true,
-        delete_volumes: false,
-    } = payload.request
-        && let Ok(Some(proj)) = state.bus.index().get_project(del_pid)
-    {
-        let _ = stop_watcher_for_project_dir(&state.watchers, Path::new(&proj.root_path));
-    }
-
     let is_pure_read = payload.request.permission_level() == PermissionLevel::L0Read
         && payload.request.descriptor().idempotency_mode == IdempotencyMode::PureRead;
     let is_manage_op = matches!(payload.request, CommandRequest::ManageOperation { .. });
-    let is_checkpoint_restore = command_id == "vcs.checkpoint.restore";
-    let project_drain_key = project_id
-        .clone()
-        .unwrap_or_else(|| canonical_project_scope(project_path.as_deref()));
+    let project_exclusive = matches!(command_id, "vcs.checkpoint.restore" | "project.delete");
+    let project_drain_key = match &payload.request {
+        CommandRequest::ProjectDelete { project_id, .. } => project_id.trim().to_string(),
+        _ => project_id.clone().unwrap_or_else(|| canonical_project_scope(project_path.as_deref())),
+    };
 
-    // A7: vcs.checkpoint.restore is project-exclusive: fail immediately with ResourceBusy if ANY
-    // active operation holds ANY scope for the same project, and block new operations until restore completes!
-    let exclusive_project_guard = if is_checkpoint_restore {
+    // Restore and delete are exclusive across the main environment and its worktrees.
+    let exclusive_project_guard = if project_exclusive {
         let proj_rw = state.bus.acquire_project_drain_lock(&project_drain_key).await;
         match proj_rw.try_write_owned() {
             Ok(guard) => Some(guard),
@@ -1254,9 +1243,9 @@ async fn handle_dispatch(
                 let busy_err = CommandError {
                     code: ErrorCode::ResourceBusy,
                     message: format!(
-                        "项目 `{project_drain_key}` 当前存在运行中的其他操作，拒绝并发执行检查点恢复"
+                        "项目 `{project_drain_key}` 当前存在运行中的其他操作，无法执行 {command_id}"
                     ),
-                    hint: "请等待或取消该项目当前活跃操作后再重试检查点恢复。".to_string(),
+                    hint: "请等待或取消该项目当前活跃操作后重试。".to_string(),
                     retryable: true,
                 };
                 let env = CommandEnvelope::<serde_json::Value>::failure(
@@ -1318,7 +1307,7 @@ async fn handle_dispatch(
         let mut cancel_rx = cancel_rx;
         let _exclusive_guard = exclusive_project_guard;
 
-        let (_proj_read_guard, _write_guard) = if is_pure_read || is_manage_op || is_checkpoint_restore
+        let (_proj_read_guard, _write_guard) = if is_pure_read || is_manage_op || project_exclusive
         {
             (None, None)
         } else {
@@ -1465,6 +1454,12 @@ async fn handle_dispatch(
             );
         }
 
+        // K22: Release the watcher only after taking exclusive ownership of the project.
+        if let CommandRequest::ProjectDelete { project_id, purge_files: true, .. } = &bg_request
+            && let Ok(Some(project)) = bg_state.bus.index().get_project(project_id.trim())
+        {
+            stop_watcher_for_project_dir(&bg_state.watchers, Path::new(&project.root_path));
+        }
         let mut env = bg_state
             .bus
             .dispatch_with_cancel(
@@ -2407,11 +2402,28 @@ async fn handle_owner_shutdown(State(state): State<OwnerState>, headers: HeaderM
     if let Err(err) = check_bearer_auth(&state, &headers) {
         return err.into_response();
     }
-    let active = state
-        .bus
-        .index()
-        .list_active_operations()
-        .unwrap_or_default();
+    if state.bus.orchestrator.has_live_native_services().await {
+        return (
+            StatusCode::CONFLICT,
+            Json(CommandError {
+                code: ErrorCode::ResourceBusy,
+                message: "当前仍有运行中的原生服务，拒绝关闭 runtime owner".into(),
+                hint: "请先显式停服，再关闭或更换 Owner。".into(),
+                retryable: true,
+            }),
+        )
+            .into_response();
+    }
+    let active = match state.bus.index().list_active_operations() {
+        Ok(active) => active,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(owner_unavailable("无法确认 runtime owner 是否空闲")),
+            )
+                .into_response();
+        }
+    };
     if !active.is_empty() {
         return (
             StatusCode::CONFLICT,
@@ -4530,6 +4542,7 @@ mod tests {
         assert!(init.ok);
 
         // Create a checkpoint for A7 restore drain test
+        let project_id = init.project_id.expect("new project ID");
         let cp = client
             .dispatch(
                 &CallerContext::HumanUi,
@@ -4576,6 +4589,21 @@ mod tests {
         if let OwnerDispatchOutcome::Pending(pending) = outcome {
             assert!(pending.pending);
             assert_eq!(pending.state, OperationState::Running);
+
+            let conflict_delete = client
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::ProjectDelete {
+                        project_id: project_id.clone(),
+                        purge_files: false,
+                        delete_volumes: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(conflict_delete.error.unwrap().code, ErrorCode::ResourceBusy);
+            assert!(proj.join("wpmmcc.json").is_file());
 
             // A7: Attempting VcsCheckpointRestore while Exec is running on the same project MUST return ResourceBusy!
             let conflict_restore = client

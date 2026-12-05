@@ -52,6 +52,8 @@ pub enum CloudError {
     Db(#[from] rusqlite::Error),
     #[error("请求参数错误: {0}")]
     BadRequest(String),
+    #[error("模板上传超出大小限制：模板包上限为 64 MiB，JSON 请求另有编码后请求体上限")]
+    TemplateUploadTooLarge,
     #[error("认证或权限校验失败: {0}")]
     Unauthorized(String),
     #[error("权限不足: {0}")]
@@ -80,6 +82,7 @@ impl IntoResponse for CloudError {
     fn into_response(self) -> Response {
         let (status, code) = match &self {
             Self::BadRequest(_) | Self::Json(_) => (StatusCode::BAD_REQUEST, "BAD_REQUEST"),
+            Self::TemplateUploadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"),
             Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED"),
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "FORBIDDEN"),
             Self::PaymentRequired(_) => (StatusCode::PAYMENT_REQUIRED, "PAYMENT_REQUIRED"),
@@ -112,6 +115,7 @@ pub struct CloudState {
     pub storage_dir: PathBuf,
     pub object_store: TemplateObjectStore,
     pub relay_signing_key: Arc<Ed25519KeyPair>,
+    pub template_validation_public_keys: Arc<BTreeMap<String, Vec<u8>>>,
     pub billing_hmac_secret: String,
     pub grant_hmac_secret: String,
     pub internal_hmac_secret: String,
@@ -151,6 +155,35 @@ pub struct CloudState {
     pub allow_mock_checkout_fallback: bool,
     pub reservation_reclaim_grace_secs: i64,
     pub metrics: Arc<CloudMetrics>,
+}
+
+fn load_template_validation_public_keys() -> Result<Arc<BTreeMap<String, Vec<u8>>>, CloudError> {
+    let configured = env_first_nonempty(&["WPMMCC_TEMPLATE_VALIDATION_PUBLIC_KEYS_B64"]);
+    #[cfg(test)]
+    if configured.is_none() {
+        return Ok(Arc::new(templates::test_validation_public_keys()));
+    }
+    let Some(raw) = configured else {
+        return Ok(Arc::new(BTreeMap::new()));
+    };
+    let mut keys = BTreeMap::new();
+    for encoded in raw.split(',').map(str::trim) {
+        let key = B64.decode(encoded).map_err(|_| {
+            CloudError::Internal("模板验证公钥配置不是有效 Base64".to_string())
+        })?;
+        if key.len() != 32 || keys.len() >= 16 {
+            return Err(CloudError::Internal(
+                "模板验证公钥必须为 Ed25519 32 字节，且最多配置 16 个".to_string(),
+            ));
+        }
+        let key_id = crate::storage::sha256_hex(&key);
+        if keys.insert(key_id, key).is_some() {
+            return Err(CloudError::Internal(
+                "模板验证公钥配置包含重复密钥".to_string(),
+            ));
+        }
+    }
+    Ok(Arc::new(keys))
 }
 
 fn env_first_nonempty(keys: &[&str]) -> Option<String> {
@@ -197,6 +230,7 @@ impl CloudState {
     ) -> Result<Self, CloudError> {
         fs::create_dir_all(&storage_dir)?;
         let kp = load_or_create_relay_signing_key(&storage_dir)?;
+        let template_validation_public_keys = load_template_validation_public_keys()?;
         let admin_totp_secret = env_first_nonempty(&["WPMMCC_ADMIN_TOTP_SECRET"]);
         let stripe_secret_key =
             env_first_nonempty(&["WPMMCC_STRIPE_SECRET_KEY", "STRIPE_SECRET_KEY"]);
@@ -293,6 +327,7 @@ impl CloudState {
             storage_dir,
             object_store,
             relay_signing_key: Arc::new(kp),
+            template_validation_public_keys,
             billing_hmac_secret,
             grant_hmac_secret,
             internal_hmac_secret,
@@ -710,7 +745,46 @@ pub fn build_router(state: CloudState) -> Router {
         trust_proxy_headers: state.trust_proxy_headers,
     };
     let cors_layer = build_cors_layer(&state.cors_origins);
-    let large_upload_limit = DefaultBodyLimit::max(36 * 1024 * 1024);
+    let binary_upload = middleware::from_fn_with_state(
+        templates::TemplateUploadEncoding::Binary,
+        templates::check_template_upload_request,
+    );
+    let json_upload = middleware::from_fn_with_state(
+        templates::TemplateUploadEncoding::Json,
+        templates::check_template_upload_request,
+    );
+    let version_upload = middleware::from_fn_with_state(
+        templates::TemplateUploadEncoding::ByContentType,
+        templates::check_template_upload_request,
+    );
+    let template_uploads = Router::new()
+        .route(
+            "/v1/templates",
+            get(templates::list_templates)
+                .merge(post(templates::publish_template).layer(json_upload.clone())),
+        )
+        .route(
+            "/v1/templates/upload",
+            post(templates::upload_template).layer(binary_upload.clone()),
+        )
+        .route(
+            "/v1/templates/{id}/versions",
+            post(templates::publish_template_version).layer(version_upload.clone()),
+        )
+        .route(
+            "/v1/admin/templates",
+            get(admin::list_templates)
+                .merge(post(templates::admin_publish_official_template).layer(json_upload)),
+        )
+        .route(
+            "/v1/admin/templates/upload",
+            post(templates::admin_upload_official_template).layer(binary_upload),
+        )
+        .route(
+            "/v1/admin/templates/{id}/versions",
+            post(templates::admin_publish_official_version).layer(version_upload),
+        )
+        .layer(DefaultBodyLimit::disable()); // The upload middleware bounds the stream instead.
 
     Router::new()
         .route("/health", get(health))
@@ -767,20 +841,7 @@ pub fn build_router(state: CloudState) -> Router {
             post(collab::claim_relay_reservation),
         )
         // Template Marketplace, Security Scan, Binary Upload & 10,000+ ACL
-        .route(
-            "/v1/templates",
-            get(templates::list_templates)
-                .post(templates::publish_template)
-                .layer(large_upload_limit),
-        )
-        .route(
-            "/v1/templates/upload",
-            post(templates::upload_template).layer(large_upload_limit),
-        )
-        .route(
-            "/v1/templates/{id}/versions",
-            post(templates::publish_template_version).layer(large_upload_limit),
-        )
+        .merge(template_uploads)
         .route("/v1/templates/redeem", post(templates::redeem_invite_code))
         .route("/v1/templates/{id}/grants/csv", post(templates::grant_csv))
         .route(
@@ -834,20 +895,6 @@ pub fn build_router(state: CloudState) -> Router {
             post(admin::unsuspend_template),
         )
         .route("/v1/admin/overview", get(admin::overview))
-        .route(
-            "/v1/admin/templates",
-            get(admin::list_templates)
-                .post(templates::admin_publish_official_template)
-                .layer(large_upload_limit),
-        )
-        .route(
-            "/v1/admin/templates/upload",
-            post(templates::admin_upload_official_template).layer(large_upload_limit),
-        )
-        .route(
-            "/v1/admin/templates/{id}/versions",
-            post(templates::admin_publish_official_version).layer(large_upload_limit),
-        )
         .route(
             "/v1/admin/templates/{id}/review",
             post(admin::review_template),
@@ -2519,19 +2566,126 @@ mod tests {
             .unwrap();
         assert_eq!(legacy_susp["status"], "suspended");
 
-        // Oversized (>25MB) upload returns 400 BadRequest (not 413 Payload Too Large)
-        let huge = vec![b'z'; template_scan::MAX_TPLPKG_BYTES + 1];
-        let huge_resp = client
-            .post(format!("{base}/v1/templates/upload"))
-            .bearer_auth(&tok)
-            .header("X-Template-Slug", "too-big")
-            .header("X-Template-Name", "Too Big")
-            .body(huge)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(huge_resp.status(), StatusCode::BAD_REQUEST);
+        handle.abort();
+    }
 
+    #[tokio::test]
+    async fn template_upload_limits_reject_oversized_declared_bodies() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (_dir, _state, base, handle) = spawn_cloud("tpl-size-declared").await;
+        let addr = base.trim_start_matches("http://");
+        let binary = template_scan::MAX_TPLPKG_BYTES;
+        let json = templates::MAX_TEMPLATE_JSON_BYTES;
+        for (path, content_type, limit) in [
+            ("/v1/templates/upload", "application/octet-stream", binary),
+            ("/v1/admin/templates/upload", "application/octet-stream", binary),
+            ("/v1/templates/tpl_test/versions", "application/octet-stream", binary),
+            ("/v1/admin/templates/tpl_test/versions", "application/octet-stream", binary),
+            ("/v1/templates", "application/json", json),
+            ("/v1/admin/templates", "application/json", json),
+            ("/v1/templates/tpl_test/versions", "application/json", json),
+            ("/v1/admin/templates/tpl_test/versions", "application/json", json),
+        ] {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut socket = BufReader::new(stream);
+            let headers = format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\n\
+                 Content-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+                limit + 1
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            let mut status = String::new();
+            tokio::time::timeout(StdDuration::from_secs(5), socket.read_line(&mut status))
+                .await
+                .expect("server must reject the request without reading its body")
+                .unwrap();
+            assert!(status.starts_with("HTTP/1.1 413 "), "{path}: {status:?}");
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn template_upload_limits_accept_binary_boundary_and_reject_larger_stream() {
+        let (_dir, _state, base, handle) = spawn_cloud("tpl-size-binary").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, tok) = register_and_pay(&client, &base, "limits@upload.test", true).await;
+        let upload = || {
+            client
+                .post(format!("{base}/v1/templates/upload"))
+                .bearer_auth(&tok)
+                .header("X-Template-Slug", "size-fixture")
+        };
+        let limit = template_scan::MAX_TPLPKG_BYTES;
+        for size in [limit - 1, limit] {
+            let resp = upload().body(vec![b'z'; size]).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert!(body["error"].as_str().unwrap().contains("ZSTD (.tplpkg)"), "{body}");
+        }
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = base.trim_start_matches("http://");
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let headers = format!(
+            "POST /v1/templates/tpl_test/versions HTTP/1.1\r\nHost: {addr}\r\n\
+             Content-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+             {limit:x}\r\n",
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        let chunk = vec![b'z'; 1024 * 1024];
+        for _ in 0..limit / chunk.len() {
+            stream.write_all(&chunk).await.unwrap();
+        }
+        // The response must say 413 before the client terminates the chunked message.
+        stream.write_all(b"\r\n1\r\nz\r\n").await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(StdDuration::from_secs(5), stream.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
+        assert!(response.contains(r#""code":"PAYLOAD_TOO_LARGE""#), "{response}");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn template_upload_limits_count_decoded_base64_bytes() {
+        let (_dir, _state, base, handle) = spawn_cloud("tpl-size-json").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, tok) = register_and_pay(&client, &base, "base64@upload.test", true).await;
+        let encoded_len = template_scan::MAX_TPLPKG_BYTES.div_ceil(3) * 4;
+        let prefix = r#"{"slug":"size-fixture","name":"Size Fixture","profile":"web","visibility":"free_public","version":"1.0.0","tplpkg_b64":""#;
+        for (wire_len, padding, expected) in [
+            (encoded_len - 4, 0, StatusCode::BAD_REQUEST),
+            (encoded_len, 2, StatusCode::BAD_REQUEST),
+            (encoded_len, 1, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            // The exact-limit and over-limit wire lengths match; only their padding differs.
+            let mut body = Vec::with_capacity(prefix.len() + wire_len + 2);
+            body.extend_from_slice(prefix.as_bytes());
+            body.resize(prefix.len() + wire_len - padding, b'A');
+            body.resize(prefix.len() + wire_len, b'=');
+            body.extend_from_slice(b"\"}");
+            let resp = client
+                .post(format!("{base}/v1/templates"))
+                .bearer_auth(&tok)
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected);
+            let payload: serde_json::Value = resp.json().await.unwrap();
+            if expected == StatusCode::PAYLOAD_TOO_LARGE {
+                assert_eq!(payload["code"], "PAYLOAD_TOO_LARGE");
+            } else {
+                assert!(
+                    payload["error"].as_str().unwrap().contains("ZSTD (.tplpkg)"),
+                    "{payload}"
+                );
+            }
+        }
         handle.abort();
     }
 
@@ -14580,7 +14734,7 @@ mod tests {
 
         // Verify 1:1 parity of emitted error codes against components.schemas.ErrorCode.enum.
         let actual_error_codes = extract_emitted_error_codes(lib_src, sec_src);
-        assert_eq!(actual_error_codes.len(), 12, "expected 12 emitted error codes");
+        assert_eq!(actual_error_codes.len(), 13, "expected 13 emitted error codes");
 
         let schemas = doc
             .get("components")

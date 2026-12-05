@@ -429,7 +429,7 @@ impl PgMirrorStore {
         .await
         .map_err(|e| map_pg_err("统计会员授权批次失败", e))?;
         let included_bytes = if grant_count > 0 {
-            let now = Utc::now();
+            let now = membership_now(&self.pool).await?;
             let g_rows = sqlx::query(
                 "SELECT grant_id,
                         to_char(granted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
@@ -1769,8 +1769,6 @@ impl PgMirrorStore {
         expected_amount_cents: Option<i64>,
         expected_currency: Option<&str>,
     ) -> Result<bool, CloudError> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
         let clean_trade_no = provider_trade_no.map(str::trim).filter(|s| !s.is_empty());
 
         let mut tx = self.begin_tx().await?;
@@ -1877,6 +1875,7 @@ impl PgMirrorStore {
         }
 
         if sku == "membership_annual_15usd" {
+            let now = membership_now(&mut *tx).await?;
             Self::ensure_legacy_membership_backfilled_tx(&mut tx, &user_id, now).await?;
             let grant_id = next_ledger_id("mgr");
             sqlx::query(
@@ -1888,13 +1887,14 @@ impl PgMirrorStore {
             .bind(&user_id)
             .bind(order_id)
             .bind(ONE_TB_BYTES)
-            .bind(&now_str)
+            .bind(now.to_rfc3339())
             .execute(&mut *tx)
             .await
             .map_err(|e| map_pg_err("写入订单级会员授权批次失败", e))?;
 
             Self::recompute_membership_from_grants_tx(&mut tx, &user_id, now).await?;
         } else if sku == "relay_topup_1tb_3usd" {
+            let now_str = Utc::now().to_rfc3339();
             Self::ensure_legacy_topup_backfilled_tx(&mut tx, &user_id, &now_str).await?;
             let batch_id = next_ledger_id("bat");
             sqlx::query(
@@ -2099,7 +2099,6 @@ impl PgMirrorStore {
         refund_channel_status: Option<&str>,
         refund_provider_id: Option<&str>,
     ) -> Result<bool, CloudError> {
-        let now = Utc::now();
         let clean_req_id = refund_request_id.map(str::trim).filter(|s| !s.is_empty());
         let clean_chan_status = refund_channel_status
             .map(str::trim)
@@ -2263,6 +2262,7 @@ impl PgMirrorStore {
                 .map_err(|e| map_pg_err("检查会员授权台账失败", e))?;
 
                 if ledger_count > 0 {
+                    let now = membership_now(&mut **tx).await?;
                     Self::recompute_membership_from_grants_tx(tx, &user_id, now).await?;
                 } else {
                     sqlx::query(
@@ -2484,6 +2484,7 @@ impl PgMirrorStore {
             Self::lock_user_ledger_tx(&mut tx, uid).await?;
         }
 
+        let now = membership_now(&mut *tx).await?;
         for rep in reports {
             if rep.bytes < 0 || (rep.bytes == 0 && !rep.finalize) {
                 continue;
@@ -2539,7 +2540,6 @@ impl PgMirrorStore {
                 .map_err(|e| map_pg_err("查询会员授权批次数量失败", e))?;
 
                 let (from_inc, new_inc) = if grant_count > 0 {
-                    let now = Utc::now();
                     let g_rows = sqlx::query(
                         "SELECT grant_id,
                                 to_char(granted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
@@ -4600,7 +4600,8 @@ impl PgMirrorStore {
         .await
         .map_err(|e| map_pg_err("统计会员授权批次失败", e))?;
         if has_grants > 0 {
-            Self::recompute_membership_from_grants_tx(&mut tx, user_id, now).await?;
+            let membership_time = membership_now(&mut *tx).await?;
+            Self::recompute_membership_from_grants_tx(&mut tx, user_id, membership_time).await?;
         }
         if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
             return Err(CloudError::ForbiddenQuota(
@@ -5264,8 +5265,6 @@ impl PgMirrorStore {
         reason: &str,
         actor: &str,
     ) -> Result<String, CloudError> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
         let mut tx = self.begin_tx().await?;
         Self::lock_user_ledger_tx(&mut tx, user_id).await?;
 
@@ -5278,6 +5277,7 @@ impl PgMirrorStore {
             return Err(CloudError::NotFound("用户不存在".to_string()));
         }
 
+        let now = membership_now(&mut *tx).await?;
         Self::ensure_legacy_membership_backfilled_tx(&mut tx, user_id, now).await?;
         let days_i32 = i32::try_from(days)
             .map_err(|_| CloudError::BadRequest("赠送会员天数超出允许范围".to_string()))?;
@@ -5290,7 +5290,7 @@ impl PgMirrorStore {
         .bind(user_id)
         .bind(days_i32)
         .bind(ONE_TB_BYTES)
-        .bind(&now_str)
+        .bind(now.to_rfc3339())
         .execute(&mut *tx)
         .await
         .map_err(|e| map_pg_err("写入管理员人工补偿会员授权批次失败", e))?;
@@ -6508,6 +6508,19 @@ fn map_pg_admin_template_row(
         category: r.try_get::<String, _>(16).map_err(map_row_err)?,
         tags,
     })
+}
+
+// Compare grant windows against the clock that timestamps PostgreSQL backfills.
+async fn membership_now<'e>(
+    executor: impl sqlx::Executor<'e, Database = Postgres>,
+) -> Result<DateTime<Utc>, CloudError> {
+    let micros: i64 =
+        sqlx::query_scalar("SELECT (EXTRACT(EPOCH FROM statement_timestamp()) * 1000000)::BIGINT")
+            .fetch_one(executor)
+            .await
+            .map_err(|e| map_pg_err("读取会员授权时钟失败", e))?;
+    DateTime::from_timestamp_micros(micros)
+        .ok_or_else(|| CloudError::Internal("会员授权时钟超出时间戳范围".to_string()))
 }
 
 fn map_pg_err(context: &str, err: sqlx::Error) -> CloudError {

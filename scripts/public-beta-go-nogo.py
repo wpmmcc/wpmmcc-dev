@@ -391,7 +391,9 @@ def check_gate_02_free_tier_desktop_ux(root: pathlib.Path) -> GateResult:
 
     mirrors_path = root / "registry" / "mirrors.json"
     adapters_path = root / "registry" / "agent-adapters.json"
-    mirrors_data = json.loads(_read_text(mirrors_path)) if mirrors_path.is_file() else {}
+    cap_catalog_path = root / "registry" / "capability-catalog.json"
+    mirrors_raw = _read_text(mirrors_path) if mirrors_path.is_file() else ""
+    mirrors_data = json.loads(mirrors_raw) if mirrors_raw else {}
     catalog = mirrors_data.get("catalog", []) if isinstance(mirrors_data, dict) else []
     mirrors_ok = mirrors_path.is_file() and len(catalog) >= 4
     adapters_ok = adapters_path.is_file() and len(json.loads(_read_text(adapters_path)).get("adapters", [])) >= 4
@@ -400,6 +402,35 @@ def check_gate_02_free_tier_desktop_ux(root: pathlib.Path) -> GateResult:
             "Official runtime mirrors & agent adapters registry",
             mirrors_ok and adapters_ok,
             f"mirrors_ok={mirrors_ok}, adapters_ok={adapters_ok}",
+        )
+    )
+
+    cap_data = json.loads(_read_text(cap_catalog_path)) if cap_catalog_path.is_file() else {}
+    cap_items = cap_data.get("capabilities", []) if isinstance(cap_data, dict) else []
+    latest_tag_imgs: list[str] = []
+    unpinned_imgs: list[str] = []
+    for cap in cap_items:
+        img = str(cap.get("image") or "").strip()
+        if not img:
+            continue
+        last_seg = img.rsplit("/", 1)[-1]
+        if img.endswith(":latest") or last_seg == "latest":
+            latest_tag_imgs.append(f"{cap.get('capability_id')}:{img}")
+        elif ":" not in last_seg and "@" not in img:
+            unpinned_imgs.append(f"{cap.get('capability_id')}:{img}")
+    mirrors_lower = mirrors_raw.lower()
+    closed_engine_bundle = any(
+        bad in mirrors_lower
+        for bad in ("desktop.docker.com", "orbstack.dev", "docker-desktop")
+    )
+    checks.append(
+        CheckItem(
+            "Capability catalog zero-:latest pinning & zero closed-source engine bundling",
+            len(cap_items) >= 30 and not latest_tag_imgs and not unpinned_imgs and not closed_engine_bundle,
+            (
+                f"capabilities={len(cap_items)}, latest_hits={latest_tag_imgs}, "
+                f"unpinned={unpinned_imgs}, closed_engine_bundle={closed_engine_bundle}"
+            ),
         )
     )
 

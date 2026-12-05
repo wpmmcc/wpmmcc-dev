@@ -84,6 +84,33 @@ export type AgentRunRecord_Serialize = {
 /**  Lifecycle status of an observed external-agent run (`agent_runs` table). */
 export type AgentRunStatus = "active" | "completed" | "abandoned" | "unknown";
 
+/**  Built-in business sub-archetype preset paired with a top-level `ProjectProfile`. */
+export type ArchetypePresetDto = ArchetypePresetDto_Serialize | ArchetypePresetDto_Deserialize;
+
+/**  Built-in business sub-archetype preset paired with a top-level `ProjectProfile`. */
+export type ArchetypePresetDto_Deserialize = {
+	archetype_id: string,
+	profile: ProjectProfile,
+	display_name: string,
+	description: string,
+	default_capabilities?: string[],
+	optional_capabilities?: string[],
+	supports_containers: boolean,
+	host_native_note?: string | null,
+};
+
+/**  Built-in business sub-archetype preset paired with a top-level `ProjectProfile`. */
+export type ArchetypePresetDto_Serialize = {
+	archetype_id: string,
+	profile: ProjectProfile,
+	display_name: string,
+	description: string,
+	default_capabilities: string[],
+	optional_capabilities: string[],
+	supports_containers: boolean,
+	host_native_note: string | null,
+};
+
 /**  Asset categories editable via `asset.upsert` (never includes `constitution.md` or `.env*`). */
 export type AssetType = "requirement" | "doc" | "knowledge" | "run_manifest";
 
@@ -120,6 +147,97 @@ export type BusEvent_Serialize = {
 	execution_id: string | null,
 	detail: unknown,
 	resync_required: boolean,
+};
+
+/**  Single curated OCI capability image entry in `registry/capability-catalog.json`. */
+export type CapabilityAtom = CapabilityAtom_Serialize | CapabilityAtom_Deserialize;
+
+/**  Single curated OCI capability image entry in `registry/capability-catalog.json`. */
+export type CapabilityAtom_Deserialize = {
+	capability_id: string,
+	category: string,
+	display_name: string,
+	description: string,
+	image: string,
+	platforms?: string[],
+	default_resources: CapabilityResources_Deserialize,
+	/**  `"exposed_http" | "internal_dep" | "ephemeral_worker"` */
+	service_role: string,
+	container_port?: number | null,
+	protocol: string,
+	healthcheck?: CapabilityHealthcheck | null,
+	volumes?: string[],
+	secrets_contract?: string[],
+	native_host_preferred?: boolean,
+	native_fallback?: string | null,
+};
+
+/**  Single curated OCI capability image entry in `registry/capability-catalog.json`. */
+export type CapabilityAtom_Serialize = {
+	capability_id: string,
+	category: string,
+	display_name: string,
+	description: string,
+	image: string,
+	platforms: string[],
+	default_resources: CapabilityResources_Serialize,
+	/**  `"exposed_http" | "internal_dep" | "ephemeral_worker"` */
+	service_role: string,
+	container_port: number | null,
+	protocol: string,
+	healthcheck: CapabilityHealthcheck | null,
+	volumes: string[],
+	secrets_contract: string[],
+	native_host_preferred: boolean,
+	native_fallback: string | null,
+};
+
+/**  Response returned by `container.capabilities.list`. */
+export type CapabilityCatalogReport = CapabilityCatalogReport_Serialize | CapabilityCatalogReport_Deserialize;
+
+/**  Response returned by `container.capabilities.list`. */
+export type CapabilityCatalogReport_Deserialize = {
+	schema_version: string,
+	updated_at: string,
+	capabilities: CapabilityAtom_Deserialize[],
+	archetypes: ArchetypePresetDto_Deserialize[],
+};
+
+/**  Response returned by `container.capabilities.list`. */
+export type CapabilityCatalogReport_Serialize = {
+	schema_version: string,
+	updated_at: string,
+	capabilities: CapabilityAtom_Serialize[],
+	archetypes: ArchetypePresetDto_Serialize[],
+};
+
+/**  Container readiness probe definition inside `registry/capability-catalog.json`. */
+export type CapabilityHealthcheck = {
+	/**  `"http" | "cmd" | "tcp"` */
+	kind: string,
+	target: string,
+	interval_s: number,
+	retries: number,
+	start_period_s: number,
+};
+
+/**  Default per-container resource caps required by `compose_residency`. */
+export type CapabilityResources = CapabilityResources_Serialize | CapabilityResources_Deserialize;
+
+/**  Default per-container resource caps required by `compose_residency`. */
+export type CapabilityResources_Deserialize = {
+	mem_limit_mb: number,
+	cpus: string,
+	min_host_ram_mb: number,
+	min_vram_mb?: number | null,
+};
+
+/**  Default per-container resource caps required by `compose_residency`. */
+export type CapabilityResources_Serialize = {
+	mem_limit_mb: number,
+	cpus: string,
+	min_host_ram_mb: number,
+	min_vram_mb: number | null,
 };
 
 /**  Plain acceptance step attached to a testing submission. */
@@ -354,9 +472,11 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	local_path?: string | null,
 	/**  Optional destination for clone (kept for bootstrap). When None, uses temp + cleanup. */
 	dest_dir?: string | null,
-	/**  When true, write missing governance files only (C-13). Needs local_path or dest_dir. */
+	/**  When true, bootstrap and index a project. Needs local_path or an empty dest_dir. */
 	ensure_governance?: boolean,
 	project_name?: string | null,
+	/**  Project profile for new metadata. Defaults to Web for older callers. */
+	project_profile?: ProjectProfile | null,
 } } | { command: "template_trust_reset"; params: {
 	registry_url?: string | null,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
@@ -484,7 +604,26 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	agent_id: string,
 	scope: string,
 	uninstall?: boolean,
-} } | { command: "release_export_manifest" } | { command: "schemas_export" };
+} } | { command: "release_export_manifest" } | { command: "schemas_export" } | { command: "hw_docker_assist"; params: {
+	execute: boolean,
+	action?: string,
+	preset?: string,
+	memory_mb?: number | null,
+	cpus?: number | null,
+} } | { command: "container_capabilities_list" } | { command: "container_rules_synthesize"; params: {
+	input: ContainerSynthesisInput_Deserialize,
+} } | { command: "project_smart_init"; params: {
+	dir: string,
+	input: ContainerSynthesisInput_Deserialize,
+	overwrite?: boolean,
+} } | { command: "template_smart_configure"; params: {
+	input: ContainerSynthesisInput_Deserialize,
+	overwrite?: boolean,
+} } | { command: "hw_setup_check"; params: {
+	probe_mirrors?: boolean,
+} } | { command: "container_images_list" } | { command: "container_images_prune"; params: {
+	execute?: boolean,
+} } | { command: "p2p_env_check" };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
 export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mirror_race"; params: {
@@ -660,9 +799,11 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	local_path: string | null,
 	/**  Optional destination for clone (kept for bootstrap). When None, uses temp + cleanup. */
 	dest_dir: string | null,
-	/**  When true, write missing governance files only (C-13). Needs local_path or dest_dir. */
+	/**  When true, bootstrap and index a project. Needs local_path or an empty dest_dir. */
 	ensure_governance: boolean,
 	project_name: string | null,
+	/**  Project profile for new metadata. Defaults to Web for older callers. */
+	project_profile: ProjectProfile | null,
 } } | { command: "template_trust_reset"; params: {
 	registry_url: string | null,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
@@ -790,10 +931,99 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	agent_id: string,
 	scope: string,
 	uninstall: boolean,
-} } | { command: "release_export_manifest" } | { command: "schemas_export" };
+} } | { command: "release_export_manifest" } | { command: "schemas_export" } | { command: "hw_docker_assist"; params: {
+	execute: boolean,
+	action: string,
+	preset: string,
+	memory_mb: number | null,
+	cpus: number | null,
+} } | { command: "container_capabilities_list" } | { command: "container_rules_synthesize"; params: {
+	input: ContainerSynthesisInput_Serialize,
+} } | { command: "project_smart_init"; params: {
+	dir: string,
+	input: ContainerSynthesisInput_Serialize,
+	overwrite: boolean,
+} } | { command: "template_smart_configure"; params: {
+	input: ContainerSynthesisInput_Serialize,
+	overwrite: boolean,
+} } | { command: "hw_setup_check"; params: {
+	probe_mirrors: boolean,
+} } | { command: "container_images_list" } | { command: "container_images_prune"; params: {
+	execute: boolean,
+} } | { command: "p2p_env_check" };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */
 export type CommandSurface = "ui" | "cli" | "mcp";
+
+/**  Hardware/OS boundary advisory emitted during smart container rule synthesis. */
+export type ContainerRuleAdvisory = {
+	/**  `"info" | "warn" | "blocked_os"` */
+	severity: string,
+	code: string,
+	message: string,
+};
+
+/**  Inputs consumed by `SmartContainerRuleEngine::synthesize` for both new projects and templates. */
+export type ContainerSynthesisInput = ContainerSynthesisInput_Serialize | ContainerSynthesisInput_Deserialize;
+
+/**  Inputs consumed by `SmartContainerRuleEngine::synthesize` for both new projects and templates. */
+export type ContainerSynthesisInput_Deserialize = {
+	project_name: string,
+	profile: ProjectProfile,
+	archetype?: string | null,
+	capabilities?: string[],
+	scan_dir?: string | null,
+	runtime_preference?: string | null,
+	include_compose?: boolean | null,
+};
+
+/**  Inputs consumed by `SmartContainerRuleEngine::synthesize` for both new projects and templates. */
+export type ContainerSynthesisInput_Serialize = {
+	project_name: string,
+	profile: ProjectProfile,
+	archetype: string | null,
+	capabilities: string[],
+	scan_dir: string | null,
+	runtime_preference: string | null,
+	include_compose: boolean | null,
+};
+
+/**  Synthesized isolation- and residency-compliant workspace & Compose blueprint. */
+export type ContainerSynthesisPlan = ContainerSynthesisPlan_Serialize | ContainerSynthesisPlan_Deserialize;
+
+/**  Synthesized isolation- and residency-compliant workspace & Compose blueprint. */
+export type ContainerSynthesisPlan_Deserialize = {
+	profile: ProjectProfile,
+	archetype: string,
+	detected_frameworks?: string[],
+	selected_capabilities?: string[],
+	advisories?: ContainerRuleAdvisory[],
+	workspace_toml: string,
+	compose_yml?: string | null,
+	compose_file_rel?: string | null,
+	env_prod_example: string,
+	run_json: string,
+	estimated_memory_mb: number,
+	estimated_cpu_millis: number,
+	uses_containers: boolean,
+};
+
+/**  Synthesized isolation- and residency-compliant workspace & Compose blueprint. */
+export type ContainerSynthesisPlan_Serialize = {
+	profile: ProjectProfile,
+	archetype: string,
+	detected_frameworks: string[],
+	selected_capabilities: string[],
+	advisories: ContainerRuleAdvisory[],
+	workspace_toml: string,
+	compose_yml: string | null,
+	compose_file_rel: string | null,
+	env_prod_example: string,
+	run_json: string,
+	estimated_memory_mb: number,
+	estimated_cpu_millis: number,
+	uses_containers: boolean,
+};
 
 /**  Human-in-the-loop clarification or architecture choice option. */
 export type DecisionOption = DecisionOption_Serialize | DecisionOption_Deserialize;
@@ -845,6 +1075,127 @@ export type DiskSummary = {
 	total_gb: number | null,
 	available_gb: number | null,
 	low_space_warning: boolean,
+};
+
+/**  Guided / OSS-default Docker Engine installation, wake-up, or mirror configuration report (L3). */
+export type DockerAssistReport = DockerAssistReport_Serialize | DockerAssistReport_Deserialize;
+
+/**  Guided / OSS-default Docker Engine installation, wake-up, or mirror configuration report (L3). */
+export type DockerAssistReport_Deserialize = {
+	os: string,
+	action: string,
+	plan_id: string,
+	executed: boolean,
+	ok: boolean,
+	commands_to_run?: string[],
+	external_download_urls?: string[],
+	managed_tools_installed?: string[],
+	mirror_config_path?: string | null,
+	summary: string,
+};
+
+/**  Guided / OSS-default Docker Engine installation, wake-up, or mirror configuration report (L3). */
+export type DockerAssistReport_Serialize = {
+	os: string,
+	action: string,
+	plan_id: string,
+	executed: boolean,
+	ok: boolean,
+	commands_to_run: string[],
+	external_download_urls: string[],
+	managed_tools_installed: string[],
+	mirror_config_path: string | null,
+	summary: string,
+};
+
+/**  Two-stage cross-platform Docker Engine CLI & Daemon readiness snapshot (`hw-advisor`). */
+export type DockerEngineStatus = DockerEngineStatus_Serialize | DockerEngineStatus_Deserialize;
+
+/**  Two-stage cross-platform Docker Engine CLI & Daemon readiness snapshot (`hw-advisor`). */
+export type DockerEngineStatus_Deserialize = {
+	/**  `"ready" | "stopped_vm" | "missing_daemon" | "missing_cli"` */
+	state: string,
+	cli_available: boolean,
+	cli_path?: string | null,
+	compose_available: boolean,
+	compose_path?: string | null,
+	compose_version?: string | null,
+	daemon_reachable: boolean,
+	active_context?: string | null,
+	endpoint?: string | null,
+	server_version?: string | null,
+	detected_providers?: string[],
+	recommended_oss_plan: string,
+	recommended_vm_memory_mb: number,
+	recommended_vm_cpus: number,
+	cn_registry_mirrors?: string[],
+	native_os_boundaries?: string[],
+	summary: string,
+};
+
+/**  Two-stage cross-platform Docker Engine CLI & Daemon readiness snapshot (`hw-advisor`). */
+export type DockerEngineStatus_Serialize = {
+	/**  `"ready" | "stopped_vm" | "missing_daemon" | "missing_cli"` */
+	state: string,
+	cli_available: boolean,
+	cli_path: string | null,
+	compose_available: boolean,
+	compose_path: string | null,
+	compose_version: string | null,
+	daemon_reachable: boolean,
+	active_context: string | null,
+	endpoint: string | null,
+	server_version: string | null,
+	detected_providers: string[],
+	recommended_oss_plan: string,
+	recommended_vm_memory_mb: number,
+	recommended_vm_cpus: number,
+	cn_registry_mirrors: string[],
+	native_os_boundaries: string[],
+	summary: string,
+};
+
+/**  Cached local Docker image summary entry (`W7`). */
+export type DockerImageInfo = {
+	repository: string,
+	tag: string,
+	image_id: string,
+	size_bytes: number | null,
+	size_human: string,
+	dangling: boolean,
+	created_since: string,
+};
+
+/**  Local Docker image cache inventory returned by `container.images.list` (`W7`). */
+export type DockerImagesListReport = DockerImagesListReport_Serialize | DockerImagesListReport_Deserialize;
+
+/**  Local Docker image cache inventory returned by `container.images.list` (`W7`). */
+export type DockerImagesListReport_Deserialize = {
+	engine_reachable: boolean,
+	total_size_bytes: number | null,
+	dangling_count: number,
+	dangling_size_bytes: number | null,
+	images?: DockerImageInfo[],
+	summary: string,
+};
+
+/**  Local Docker image cache inventory returned by `container.images.list` (`W7`). */
+export type DockerImagesListReport_Serialize = {
+	engine_reachable: boolean,
+	total_size_bytes: number | null,
+	dangling_count: number,
+	dangling_size_bytes: number | null,
+	images: DockerImageInfo[],
+	summary: string,
+};
+
+/**  Result of previewing or pruning dangling Docker image layers (`W7`, L3). */
+export type DockerImagesPruneReport = {
+	executed: boolean,
+	ok: boolean,
+	reclaimed_bytes: number | null,
+	deleted_count: number,
+	summary: string,
 };
 
 /**  Concrete non-generic envelope for `dispatch_command` so `tauri-specta` emits exact TS types. */
@@ -986,6 +1337,7 @@ export type HardwareReport_Deserialize = {
 	proxy: ProxySummary_Deserialize,
 	gpus?: GpuSummary[],
 	wsl2_status?: string | null,
+	docker_status?: DockerEngineStatus_Deserialize | null,
 	recommendations: string[],
 };
 
@@ -1005,6 +1357,7 @@ export type HardwareReport_Serialize = {
 	proxy: ProxySummary_Serialize,
 	gpus: GpuSummary[],
 	wsl2_status: string | null,
+	docker_status: DockerEngineStatus_Serialize | null,
 	recommendations: string[],
 };
 
@@ -1127,6 +1480,35 @@ export type OwnerStatusDto_Serialize = {
 };
 
 export type OwnerSupervisorPhase = "starting" | "recovering" | "ready" | "error" | "stopped";
+
+/**  Collaborator environment alignment & key-name readiness report (`W8`, zero plaintext secrets). */
+export type P2pEnvCheckReport = P2pEnvCheckReport_Serialize | P2pEnvCheckReport_Deserialize;
+
+/**  Collaborator environment alignment & key-name readiness report (`W8`, zero plaintext secrets). */
+export type P2pEnvCheckReport_Deserialize = {
+	project_id: string,
+	missing_secret_keys?: string[],
+	present_secret_keys?: string[],
+	required_compose_images?: string[],
+	missing_compose_images?: string[],
+	docker_ready: boolean,
+	ready_for_collab: boolean,
+	advisories?: string[],
+	summary: string,
+};
+
+/**  Collaborator environment alignment & key-name readiness report (`W8`, zero plaintext secrets). */
+export type P2pEnvCheckReport_Serialize = {
+	project_id: string,
+	missing_secret_keys: string[],
+	present_secret_keys: string[],
+	required_compose_images: string[],
+	missing_compose_images: string[],
+	docker_ready: boolean,
+	ready_for_collab: boolean,
+	advisories: string[],
+	summary: string,
+};
 
 /**  L0-L3 access control tier enforced uniformly by `CommandBus`. */
 export type PermissionLevel = 
@@ -1339,6 +1721,70 @@ export type RunTargetInputDef_Serialize = {
 	required: boolean,
 	default: string | null,
 	options: string[],
+};
+
+/**  Single verification row inside post-install / first-launch `hw.setup_check` report (`W6`). */
+export type SetupCheckItem = SetupCheckItem_Serialize | SetupCheckItem_Deserialize;
+
+/**  Single verification row inside post-install / first-launch `hw.setup_check` report (`W6`). */
+export type SetupCheckItem_Deserialize = {
+	id: string,
+	label: string,
+	/**  `"pass" | "warn" | "fail"` */
+	status: string,
+	summary: string,
+	target_action?: string | null,
+};
+
+/**  Single verification row inside post-install / first-launch `hw.setup_check` report (`W6`). */
+export type SetupCheckItem_Serialize = {
+	id: string,
+	label: string,
+	/**  `"pass" | "warn" | "fail"` */
+	status: string,
+	summary: string,
+	target_action: string | null,
+};
+
+/**  Aggregated non-blocking first-launch & post-install readiness report (`W6`). */
+export type SetupCheckReport = SetupCheckReport_Serialize | SetupCheckReport_Deserialize;
+
+/**  Aggregated non-blocking first-launch & post-install readiness report (`W6`). */
+export type SetupCheckReport_Deserialize = {
+	/**  `"ready" | "needs_attention"` */
+	overall_status: string,
+	runtimes_dir: string,
+	runtimes_disk_free_mb: number | null,
+	disk_low_warning: boolean,
+	storage_override_configured: boolean,
+	wsl2_status?: string | null,
+	docker_status: DockerEngineStatus_Deserialize,
+	daemon_mirrors_configured: boolean,
+	daemon_mirrors_path?: string | null,
+	mirror_probe_checked: boolean,
+	mirror_reachable?: boolean | null,
+	mirror_best_url?: string | null,
+	installed_agents?: string[],
+	checks?: SetupCheckItem_Deserialize[],
+};
+
+/**  Aggregated non-blocking first-launch & post-install readiness report (`W6`). */
+export type SetupCheckReport_Serialize = {
+	/**  `"ready" | "needs_attention"` */
+	overall_status: string,
+	runtimes_dir: string,
+	runtimes_disk_free_mb: number | null,
+	disk_low_warning: boolean,
+	storage_override_configured: boolean,
+	wsl2_status: string | null,
+	docker_status: DockerEngineStatus_Serialize,
+	daemon_mirrors_configured: boolean,
+	daemon_mirrors_path: string | null,
+	mirror_probe_checked: boolean,
+	mirror_reachable: boolean | null,
+	mirror_best_url: string | null,
+	installed_agents: string[],
+	checks: SetupCheckItem_Serialize[],
 };
 
 /**  Optional declarative migration rules stored inside `.tplpkg` (`template.json`). */

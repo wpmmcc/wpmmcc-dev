@@ -6785,6 +6785,7 @@ dependencies = [
  "blake3",
  "chrono",
  "clap",
+ "http-body-util",
  "regex",
  "reqwest 0.12.28",
  "ring",
@@ -6965,7 +6966,9 @@ dependencies = [
  "uuid",
  "walkdir",
  "wpmmcc-env-providers",
+ "wpmmcc-hw-advisor",
  "wpmmcc-protocol",
+ "wpmmcc-runtime-mgr",
  "zstd",
 ]
 

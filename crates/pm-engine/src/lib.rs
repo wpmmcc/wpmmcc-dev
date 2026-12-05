@@ -15,6 +15,7 @@ pub mod issue_sync;
 pub mod lock;
 pub mod official_templates;
 pub mod secrets;
+pub mod smart_container;
 pub mod template;
 pub mod watcher;
 pub mod worktree;

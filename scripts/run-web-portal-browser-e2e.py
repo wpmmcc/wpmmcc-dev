@@ -36,17 +36,16 @@ import argparse
 import base64
 import hashlib
 import hmac
-import io
 import json
 import mimetypes
 import os
 import re
+import runpy
 import shutil
 import socket
 import struct
 import subprocess
 import sys
-import tarfile
 import tempfile
 import threading
 import time
@@ -57,14 +56,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-try:
-    from compression import zstd as stdlib_zstd  # Python 3.14+
-except ImportError:
-    stdlib_zstd = None
-
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent.parent
+ATTESTATION = runpy.run_path(str(ROOT / "scripts/validation_attestation_fixture.py"))
 
 ADMIN_SECRET = "portal-e2e-admin"
 ADMIN_TOTP_SECRET = "JBSWY3DPEHPK3PXP"
@@ -179,60 +174,6 @@ def http_json(
         raise AssertionError(
             f"Expected JSON from {method} {url} (HTTP {status}), got: {data[:300]!r}"
         ) from exc
-
-
-def build_tar_zst_bytes(entries: dict[str, bytes]) -> bytes:
-    tar_buf = io.BytesIO()
-    with tarfile.open(fileobj=tar_buf, mode="w") as tf:
-        for rel_path, content in entries.items():
-            info = tarfile.TarInfo(name=rel_path)
-            info.size = len(content)
-            info.mode = 0o644
-            tf.addfile(info, io.BytesIO(content))
-    raw_tar = tar_buf.getvalue()
-    if stdlib_zstd is not None:
-        return stdlib_zstd.compress(raw_tar)
-    zstd_bin = shutil.which("zstd")
-    if not zstd_bin:
-        raise RuntimeError(
-            "Neither Python compression.zstd nor `zstd` CLI is available to build .tplpkg archives"
-        )
-    proc = subprocess.run([zstd_bin, "-q", "-c"], input=raw_tar, capture_output=True, check=True)
-    return proc.stdout
-
-
-def create_valid_tplpkg(
-    dest: Path, *, slug: str, name: str, profile: str, version: str = "1.0.0"
-) -> Path:
-    """Create a spec-compliant `.tplpkg` tar.zst archive matching cloud-api scanner rules."""
-    entries = {
-        "template.json": json.dumps(
-            {
-                "id": slug,
-                "slug": slug,
-                "name": name,
-                "profile": profile,
-                "version": version,
-                "license": "Apache-2.0",
-            },
-            indent=2,
-        ).encode("utf-8"),
-        "scaffold/wpmmcc.json": json.dumps(
-            {"schema_version": "1.0", "name": slug, "profile": profile, "version": version}, indent=2
-        ).encode("utf-8"),
-        "scaffold/workspace.toml": (
-            f'schema_version = "1.0"\nprofile = "{profile}"\n\n[workspace]\nname = "{slug}"\nprofile = "{profile}"\nversion = "{version}"\n'
-        ).encode("utf-8"),
-        "scaffold/AGENTS.md": (
-            f"# {name}\n\nClean zero-secret template archive for browser E2E verification.\n"
-        ).encode("utf-8"),
-        "scaffold/standards/constitution.md": (
-            "# Constitution\n\nFollow Apache-2.0 and zero-OpenSSL compliance baselines.\n"
-        ).encode("utf-8"),
-        "scaffold/README.md": f"# {name}\n".encode("utf-8"),
-    }
-    dest.write_bytes(build_tar_zst_bytes(entries))
-    return dest
 
 
 def find_chrome_binary(explicit: str | None = None) -> str:
@@ -850,12 +791,18 @@ class PortalBrowserE2E:
         chrome_bin: str | None = None,
         keep_temp: bool = False,
         verbose: bool = False,
+        fixture_database_url: str | None = None,
     ) -> None:
         self.target_dir = target_dir.resolve()
         self.dist_dir = dist_dir.resolve()
         self.chrome_bin = find_chrome_binary(chrome_bin)
         self.keep_temp = keep_temp
         self.verbose = verbose
+        self.fixture_database_url = fixture_database_url
+        if fixture_database_url is not None:
+            db = urllib.parse.urlsplit(fixture_database_url)
+            if db.scheme != "postgres" or db.hostname != "127.0.0.1" or db.path != "/wpmmcc_cloud" or not db.port:
+                raise ValueError("Portal E2E requires its disposable loopback PostgreSQL fixture")
 
         ext = ".exe" if os.name == "nt" else ""
         self.cloud_bin = self.target_dir / f"wpmmcc-cloud-api{ext}"
@@ -880,7 +827,9 @@ class PortalBrowserE2E:
         self.chrome_proc: subprocess.Popen[bytes] | None = None
         self.cdp: CDPClient | None = None
         self.collab_order_id: str | None = None
+        self.restore_topup_order_id: str | None = None
         self.checks_passed = 0
+        self.validation_seed, self.validation_pkcs8, self.validation_public = ATTESTATION["generate_keypair"]()
 
     def assert_true(self, cond: bool, msg: str) -> None:
         if not cond:
@@ -900,11 +849,17 @@ class PortalBrowserE2E:
         log(f"Static SPA server listening at {self.spa_server.base_url}")
 
         # 2. Start live wpmmcc-cloud-api (fail-closed live providers; BillingPanel uses explicit sandbox provider)
-        cloud_env = clean_no_proxy_env()
+        cloud_env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR")
+                     if key in os.environ}
+        cloud_env.update(HOME=str(self.tmp_root), USERPROFILE=str(self.tmp_root), NO_PROXY="127.0.0.1,localhost")
         cloud_env["WPMMCC_EXPOSE_DEV_TOKENS"] = "1"
         cloud_env["WPMMCC_ADMIN_TOTP_SECRET"] = ADMIN_TOTP_SECRET
         cloud_env["WPMMCC_CORS_ORIGINS"] = self.spa_server.base_url
         cloud_env["WPMMCC_RATE_LIMIT_PER_MIN"] = "600"
+        cloud_env["WPMMCC_TEMPLATE_VALIDATION_PUBLIC_KEYS_B64"] = ATTESTATION["public_key_b64"](self.validation_public)
+        if self.fixture_database_url is not None:
+            cloud_env["WPMMCC_DATABASE_URL"] = self.fixture_database_url
+            cloud_env["WPMMCC_STRIPE_WEBHOOK_SECRET"] = BILLING_HMAC_SECRET
 
         self.cloud_proc = subprocess.Popen(
             [
@@ -923,6 +878,9 @@ class PortalBrowserE2E:
             stderr=subprocess.PIPE,
         )
         wait_for_health(self.cloud_url, self.cloud_proc, "wpmmcc-cloud-api")
+        if self.fixture_database_url is not None:
+            status, health = http_json(f"{self.cloud_url}/health")
+            assert status == 200 and health["storage_backend"] == "postgres", "Cloud did not use PostgreSQL"
         log(f"Live wpmmcc-cloud-api healthy at {self.cloud_url}")
 
         # 3. Launch Headless Chrome with Remote Debugging
@@ -1020,6 +978,162 @@ class PortalBrowserE2E:
         self._settle_order_webhook(str(co["order_id"]))
         return user_id, token
 
+    def _validation_fixture(
+        self, slug: str, name: str, profile: str, version: str, level: str
+    ) -> tuple[Path, Path]:
+        """Pack and validate an actual fixture via the CLI and an isolated Owner."""
+        ext = ".exe" if os.name == "nt" else ""
+        cli = self.target_dir / f"wpmmcc-dev{ext}"
+        root = self.tmp_root / f"{slug}-{version}"
+        home, project = root / "home", root / "project"
+        home.mkdir(parents=True)
+        env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(home), "USERPROFILE": str(home),
+               "WPMMCC_SECRET_BACKEND": "file", "WPMMCC_VALIDATE_LC_SMOKE": "1",
+               "NO_PROXY": "localhost,127.0.0.1"}
+        for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "PATHEXT"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        host = (os.environ.get("DOCKER_HOST") if not os.environ.get("DOCKER_CONTEXT") else None)
+        host = host or subprocess.check_output(
+            ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+            text=True, timeout=12,
+        ).strip()
+        if not host.startswith(("unix://", "npipe://")):
+            raise RuntimeError("Portal L-C fixture requires a local Docker engine")
+        env["DOCKER_HOST"] = host
+        base = [str(cli), "--json", "--profile", "portal-fixture"]
+        owner = subprocess.Popen(
+            [*base, "__owner"],
+            env={**env, "WPMMCC_TEMPLATE_VALIDATION_SIGNING_KEY_PKCS8_B64": self.validation_pkcs8},
+            stdout=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 12
+            while not (home / ".wpmmcc-dev-portal-fixture" / "daemon.json").is_file():
+                if owner.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError("Isolated CLI Owner did not start")
+                time.sleep(0.08)
+
+            def cli_call(*args: str) -> dict:
+                proc = subprocess.run([*base, *args], env=env, capture_output=True, text=True, timeout=120)
+                response = json.loads(proc.stdout)
+                assert proc.returncode == 0 and response["ok"], response.get("error")
+                return response["data"]
+
+            cli_call("init", "--dir", str(project), "--name", name, "--project-type", profile)
+            if level == "env_live":
+                port = reserve_loopback_port()
+                (project / "compose.yaml").write_text(
+                    "services:\n  nginx:\n    image: nginx:1.27-alpine\n"
+                    f'    ports:\n      - "127.0.0.1:{port}:80"\n', encoding="utf-8")
+                (project / "workspace.toml").write_text(
+                    f'schema_version = "1.0"\nprofile = "{profile}"\n'
+                    '[[services]]\nid = "nginx"\nlabel = "Nginx probe"\nprovider = "docker-compose"\n'
+                    'compose_file = "compose.yaml"\ncompose_service = "nginx"\n'
+                    f'health_url = "http://127.0.0.1:{port}/"\nport = {port}\n', encoding="utf-8")
+            package = root / f"{slug}.tplpkg"
+            evidence = root / "validation.json"
+            cli_call("--project-dir", str(project), "template", "pack", "--output", str(package),
+                     "--id", slug, "--name", name, "--version", version)
+            report = cli_call("template", "validate", "--file", str(package), "--level", level,
+                              "--bundle-out", str(evidence))
+            bundle = json.loads(evidence.read_text(encoding="utf-8"))
+            assert report["passed"] and bundle["level"] == level, report.get("errors")
+            assert bundle["package_sha256"] == hashlib.sha256(package.read_bytes()).hexdigest()
+            if level == "env_live":
+                assert bundle["host"]["engine"] == "docker", bundle["host"]
+                assert ATTESTATION["verify_bundle"](bundle, self.validation_public), "invalid Owner attestation"
+                assert [row["service_id"] for row in bundle["smoke_results"] if row["passed"]] == ["nginx"]
+                assert bundle["smoke_results"][0].get("image_digest")
+            else:
+                denied = cli_call("template", "validate", "--file", str(package),
+                                  "--level", "env_live")
+                assert not denied["passed"] and any(
+                    "当前验证器不支持必需服务 `worker`" in e for e in denied["errors"]
+                ), denied["errors"]
+                assert not any(row["passed"] for row in denied["bundle"]["smoke_results"])
+            return package, evidence
+        finally:
+            owner.terminate()
+            owner.wait(timeout=15)
+
+    def _verify_reinstall(self, template_id: str, slug: str, version: str, advertised_key: str) -> None:
+        harness = runpy.run_path(str(ROOT / "scripts/verify-beginner-workflow-e2e.py"))
+        ext = ".exe" if os.name == "nt" else ""
+        cli = self.target_dir / f"wpmmcc-dev{ext}"
+        desktop = self.target_dir / f"wpmmcc-desktop{ext}"
+
+        # The harness owns this loopback Cloud and its fresh data dir. Pin its
+        # fixture key only in the disposable installer, never in a user profile.
+        status, metadata = http_json(f"{self.cloud_url}/v1/meta/template-public-key")
+        assert status == 200 and metadata["ok"] and metadata["algorithm"] == "ed25519"
+        fixture_key = metadata["public_key_b64"]
+        assert len(base64.b64decode(fixture_key, validate=True)) == 32 and fixture_key == advertised_key
+
+        for mode in ("unpinned", "pinned"):
+            home = self.tmp_root / f"installer-{mode}-home"
+            home.mkdir()
+            profile = f"portal-installer-{mode}"
+            profile_dir = home / f".wpmmcc-dev-{profile}"
+            profile_dir.mkdir(mode=0o700)
+            pin_file = profile_dir / "trusted-template-registries.json"
+            if mode == "pinned":
+                fd = os.open(pin_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as out:
+                    json.dump({self.cloud_url: fixture_key}, out)
+            bridge = harness["DesktopUiBridge"](desktop, home, profile)
+            owner = subprocess.Popen([str(cli), "--profile", profile, "__owner"],
+                                     env=harness["clean_env"](home), stdout=subprocess.DEVNULL)
+
+            def install(dest: Path) -> dict[str, Any]:
+                return bridge.dispatch(None, {"command": "cloud_template_install", "params": {
+                    "api_base_url": self.cloud_url, "template_id": template_id,
+                    "dest_dir": str(dest), "project_name": f"Portal {dest.name}", "overwrite": False,
+                }})
+
+            try:
+                deadline = time.monotonic() + 12
+                while not (profile_dir / "daemon.json").is_file():
+                    if owner.poll() is not None or time.monotonic() > deadline:
+                        raise RuntimeError("Isolated install Owner did not start")
+                    time.sleep(0.08)
+                bridge.start()
+                assert Path(bridge.profile_info()["data_dir"]).resolve() == profile_dir.resolve()
+                if mode == "unpinned":
+                    dest = self.tmp_root / "install-unpinned"
+                    response = install(dest)
+                    assert not response["ok"] and response["error"]["code"] == "AUTH_SCOPE_VIOLATION", response
+                    assert not dest.exists() and not pin_file.exists()
+                    self.pass_check("Desktop refuses an unpinned local registry without writing project files or trusting its key")
+                    continue
+
+                first = self.tmp_root / "install-first"
+                second = self.tmp_root / "install-second"
+                sentinel = first / "local-data.txt"
+                projects = []
+                for dest in (first, second):
+                    response = install(dest)
+                    assert response["ok"], response.get("error")
+                    lock = json.loads((dest / ".template-lock.json").read_text(encoding="utf-8"))
+                    assert lock["template_id"] == slug and lock["template_version"] == version, lock
+                    projects.append(json.loads((dest / "wpmmcc.json").read_text(encoding="utf-8"))["project_id"])
+                    if dest == first:
+                        sentinel.write_text("retain local data\n", encoding="utf-8")
+                response = install(first)
+                assert not response["ok"] and "目标目录非空" in response["error"]["message"], response
+                assert len(set(projects)) == 2 and sentinel.read_text(encoding="utf-8") == "retain local data\n"
+                assert json.loads((first / "wpmmcc.json").read_text(encoding="utf-8"))["project_id"] == projects[0]
+                listed = bridge.dispatch(None, {"command": "project_list"})
+                assert listed["ok"], listed.get("error")
+                rows = {p["project_id"]: p for p in listed["data"]["projects"]}
+                assert all(rows[p]["origin"] == "template_import" and not rows[p]["exec_trusted_by_human"]
+                           for p in projects)
+                self.pass_check("Desktop installs twice from a pinned signed local registry, refuses overwrite, and leaves execution untrusted")
+            finally:
+                bridge.stop()
+                owner.terminate()
+                owner.wait(timeout=15)
+
     def _ui_click_portal_tab(self, label: str) -> None:
         assert self.cdp is not None
         cdp = self.cdp
@@ -1082,9 +1196,8 @@ class PortalBrowserE2E:
         cdp.set_input_value('input[placeholder="设备标识 (device_id)"]', device_id)
         cdp.click_button_text("登录官网", exact=True)
         cdp.wait_for(
-            f'(document.querySelector("header")?.innerText || "").includes({json.dumps(email)}) || '
-            f'document.body.innerText.includes({json.dumps(email)})',
-            desc=f"logged-in as {email} on {device_id}",
+            f'(document.querySelector("header")?.innerText || "").includes({json.dumps(email)})',
+            desc=f"account status loaded for {email} on {device_id}",
         )
 
     def _ui_sandbox_subscribe(self) -> str:
@@ -1152,7 +1265,7 @@ class PortalBrowserE2E:
             ("《服务条款》", ["免费端永久免登录原则", "$15/年 Pro 会员"]),
             ("《隐私政策》", ["本地代码与密钥绝不上云", "iroh"]),
             ("《退款与计费政策》", ["$15.00 / 年", "原路退款与权益原子回收"]),
-            ("《创作者模板安全规范》", ["25 MB", "Zip-Slip"]),
+            ("《创作者模板安全规范》", ["64 MiB", "Zip-Slip"]),
             ("《开源许可合规声明 (零 OpenSSL)》", ["零 OpenSSL 强制约束", "rustls"]),
         ]
         for tab_title, expected_phrases in tab_expectations:
@@ -1480,12 +1593,8 @@ class PortalBrowserE2E:
         log("\n[Panel 4/6] TemplateMarketPanel")
         paid_slug = "portal-e2e-rag"
         paid_name = "Portal E2E Paid Kit"
-        paid_pkg = create_valid_tplpkg(
-            self.tmp_root / "portal-e2e-paid.tplpkg",
-            slug=paid_slug,
-            name=paid_name,
-            profile="ai-llm",
-            version="1.0.0",
+        paid_pkg, paid_evidence = self._validation_fixture(
+            paid_slug, paid_name, "ai-llm", "1.0.0", "env_live",
         )
 
         cdp.set_input_value('input[placeholder="模板 Slug (如 ai-rag-pro)"]', paid_slug)
@@ -1526,8 +1635,9 @@ class PortalBrowserE2E:
         # Attach real `.tplpkg` archive via CDP DOM.setFileInputFiles
         # Note: first `input[type="file"][accept=".tplpkg,.tar.zst"]` in DOM is creator upload input.
         cdp.set_file_input('input[type="file"][accept=".tplpkg,.tar.zst"]', paid_pkg)
+        cdp.set_file_input('input[type="file"][accept=".json,application/json"]', paid_evidence)
         cdp.wait_for(
-            'document.body.innerText.includes("portal-e2e-paid.tplpkg") && '
+            f'document.body.innerText.includes({json.dumps(paid_pkg.name)}) && '
             'Array.from(document.querySelectorAll("button")).some((b) => (b.innerText || "").trim() === "上传 .tplpkg 并发布")',
             desc="CDP file input attached portal-e2e-paid.tplpkg",
         )
@@ -1559,6 +1669,102 @@ class PortalBrowserE2E:
         self.pass_check(
             f"Uploaded binary .tplpkg `{paid_slug}` ({tpl_id}) via CDP file input & generated invite `{invite_text}`"
         )
+
+        next_pkg, next_evidence = self._validation_fixture(paid_slug, paid_name, "ai-llm", "1.1.0", "env_live")
+        bundle = json.loads(next_evidence.read_text(encoding="utf-8"))
+        token = cdp.eval_js('sessionStorage.getItem("wpmmcc_portal_token")')
+        mismatch_status, mismatch = http_json(
+            f"{self.cloud_url}/v1/templates/{tpl_id}/versions",
+            method="POST", token=token, raw_body=paid_pkg.read_bytes(),
+            headers={"Content-Type": "application/octet-stream", "X-Template-Version": "1.1.0",
+                     "X-Validation-Bundle": urllib.parse.quote(json.dumps(bundle))},
+        )
+        assert mismatch_status == 400 and "package_sha256" in mismatch.get("error", ""), mismatch
+        for patch, diagnostic in (
+            ({"smoke_results": [{**bundle["smoke_results"][0], "service_id": "wrong-service"}]}, "smoke_results"),
+            ({"template_id": "wrong-template"}, "template_id"),
+        ):
+            invalid = {**bundle, **patch}
+            invalid["client_attestation"] = ATTESTATION["sign_bundle"](invalid, self.validation_seed)
+            status, denied = http_json(
+                f"{self.cloud_url}/v1/templates/{tpl_id}/versions", method="POST", token=token,
+                json_body={"version": "1.1.0", "tplpkg_b64": base64.b64encode(next_pkg.read_bytes()).decode(),
+                           "validation_bundle": invalid},
+            )
+            assert status == 400 and diagnostic in denied.get("error", ""), (
+                f"Expected HTTP 400 for mismatched {diagnostic}, got HTTP {status}"
+            )
+        unsigned = dict(bundle)
+        unsigned.pop("client_attestation", None)
+        changed_host = {**bundle, "host": {**bundle["host"], "engine_version": "tampered"}}
+        changed_container_digest = f"sha256:{'4' * 64}"
+        changed_container = {
+            **bundle,
+            "smoke_results": [{
+                **bundle["smoke_results"][0],
+                "image_digest": changed_container_digest,
+                "containers": [{**bundle["smoke_results"][0]["containers"][0],
+                                "image_digest": changed_container_digest}],
+            }],
+        }
+        for invalid in (
+            unsigned,
+            {**bundle, "warnings": [*bundle.get("warnings", []), "tampered"]},
+            changed_host,
+            changed_container,
+            {**bundle, "smoke_results": [
+                {**bundle["smoke_results"][0], "readiness": "docker_container_healthy"},
+            ]},
+        ):
+            status, denied = http_json(
+                f"{self.cloud_url}/v1/templates/{tpl_id}/versions", method="POST", token=token,
+                json_body={"version": "1.1.0", "tplpkg_b64": base64.b64encode(next_pkg.read_bytes()).decode(),
+                           "validation_bundle": invalid},
+            )
+            assert status == 400 and "client_attestation" in denied.get("error", ""), (status, denied)
+        untrusted_seed, _, untrusted_public = ATTESTATION["generate_keypair"]()
+        self_signed = {**bundle, "client_attestation": ATTESTATION["sign_bundle"](bundle, untrusted_seed)}
+        assert ATTESTATION["verify_bundle"](self_signed, untrusted_public)
+        status, denied = http_json(
+            f"{self.cloud_url}/v1/templates/{tpl_id}/versions", method="POST", token=token,
+            json_body={"version": "1.1.0", "tplpkg_b64": base64.b64encode(next_pkg.read_bytes()).decode(),
+                       "validation_bundle": self_signed},
+        )
+        assert status == 400 and "client_attestation" in denied.get("error", ""), (status, denied)
+        self.pass_check("Cloud rejects unsigned, host/warnings/container/readiness-tampered and caller-self-signed L-C evidence")
+        version_evidence_input = 'input[aria-label="新版验证 JSON（社区 L-B+，付费 L-C）"]'
+        cdp.set_file_input('input[aria-label="选择新版本模板包"]', next_pkg)
+        cdp.set_file_input(version_evidence_input, paid_evidence)
+        cdp.click_button_text("发布新版本", exact=True)
+        cdp.wait_for('document.querySelector(\'[aria-live="polite"]\')?.innerText.includes("版本不一致")',
+                     desc="browser refuses a previous-version evidence file")
+        cdp.set_file_input(version_evidence_input, next_evidence)
+        cdp.click_button_text("发布新版本", exact=True)
+        cdp.wait_for('document.querySelector(\'[aria-live="polite"]\')?.innerText.includes("已发布新版本 v1.1.0")',
+                     desc="new version published with its fresh L-C evidence")
+        st, catalog = http_json(f"{self.cloud_url}/v1/templates", token=token)
+        assert st == 200 and any(t["id"] == tpl_id and t["latest_version"] == "1.1.0"
+                                 for t in catalog["templates"]), st
+        self.pass_check("Paid upgrade checks version, package hash, manifest identity and L-C service coverage")
+
+        public_slug = "portal-e2e-community"
+        public_name = "Portal E2E Community"
+        public_pkg, public_evidence = self._validation_fixture(
+            public_slug, public_name, "script", "1.0.0", "instantiate"
+        )
+        cdp.click_button_text("Base64 JSON 回退", exact=True)
+        cdp.set_input_value('input[placeholder="模板 Slug (如 ai-rag-pro)"]', public_slug)
+        cdp.set_input_value('input[placeholder="模板展示名称"]', public_name)
+        cdp.set_select_value('select:has(option[value="designated_paid"]):not([aria-label])', "free_public")
+        cdp.set_select_value('select:has(option[value="ai-llm"]):not([aria-label])', "script")
+        cdp.set_input_value('input[placeholder^="Base64 载荷"]', base64.b64encode(public_pkg.read_bytes()).decode("ascii"))
+        cdp.set_file_input('input[aria-label="首发验证 JSON（L-B+）"]', public_evidence)
+        cdp.click_button_text("Base64 发布模板", exact=True)
+        cdp.wait_for('document.querySelector(\'[aria-live="polite"]\')?.innerText.includes("模板发布成功")',
+                     desc="community Base64 published with a genuine L-B bundle")
+        st, catalog = http_json(f"{self.cloud_url}/v1/templates")
+        assert st == 200 and any(t["slug"] == public_slug for t in catalog["templates"]), st
+        self.pass_check("Community Base64 publishes with real L-B evidence; non-Compose fixture cannot claim L-C")
 
         # =====================================================================
         # Panel 5: SharedProjectsPanel — full frontend path (no API invite accept)
@@ -1595,6 +1801,22 @@ class PortalBrowserE2E:
         self.pass_check(
             f"Collaborator `{COLLAB_EMAIL}` registered+subscribed via UI forms (order `{collab_order_id}`)"
         )
+        if self.fixture_database_url is not None:
+            # Populate two additional restore tables through real business routes.
+            collab_token = cdp.eval_js('sessionStorage.getItem("wpmmcc_portal_token")')
+            status, grant = http_json(
+                f"{self.cloud_url}/v1/templates/redeem", method="POST", token=collab_token,
+                json_body={"code": invite_text},
+            )
+            assert status == 200 and grant.get("template_id") == tpl_id, f"Redeem failed: HTTP {status}"
+            status, topup = http_json(
+                f"{self.cloud_url}/v1/billing/checkout", method="POST", token=collab_token,
+                json_body={"sku": "relay_topup_1tb_3usd", "provider": "sandbox"},
+            )
+            assert status == 200 and topup.get("ok"), f"Top-up failed: HTTP {status}"
+            self.restore_topup_order_id = topup["order_id"]
+            self._settle_order_webhook(self.restore_topup_order_id)
+            self.pass_check("PostgreSQL persisted a real template redemption and sandbox quota top-up")
 
         # Back to creator → send invite via UI (re-fill shr_ id after re-login)
         self._ui_logout_if_needed()
@@ -1669,15 +1891,14 @@ class PortalBrowserE2E:
         self._ui_logout_if_needed()
         self._ui_login(CREATOR_EMAIL, CREATOR_PASS, CREATOR_DEVICE_B)
         self._ui_click_portal_tab("共享项目 100×5")
-        cdp.click_button_text("刷新状态", exact=False, container_selector="header")
-        opened_mgr = cdp.eval_js(
+        cdp.wait_for(
             f"""(() => {{
                 const cards = Array.from(document.querySelectorAll("div")).filter(
                     (el) => (el.innerText || "").includes({json.dumps(shared_id)})
                 );
                 for (const card of cards.reverse()) {{
                     const btn = Array.from(card.querySelectorAll("button"))
-                        .find((b) => (b.innerText || "").includes("成员管理"));
+                        .find((b) => !b.disabled && (b.innerText || "").includes("成员管理"));
                     if (btn) {{
                         btn.scrollIntoView({{ block: "center" }});
                         btn.click();
@@ -1685,9 +1906,9 @@ class PortalBrowserE2E:
                     }}
                 }}
                 return false;
-            }})()"""
+            }})()""",
+            desc=f"opened 成员管理 for {shared_id} after account switch",
         )
-        self.assert_true(bool(opened_mgr), f"Failed to open 成员管理 for {shared_id}")
 
         cdp.wait_for(
             f"""(() => {{
@@ -1884,11 +2105,13 @@ class PortalBrowserE2E:
         cdp.set_input_value('input[placeholder="X-Admin-Totp（可选 6 位 MFA 验证码）"]', totp_code)
         cdp.click_button_text("验证并进入管理后台", exact=True)
 
+        expected_revenue_cents = 3300 if self.fixture_database_url is not None else 3000
+        expected_paid_orders = 3 if self.fixture_database_url is not None else 2
         cdp.wait_for(
             'document.body.innerText.includes("已验证解锁") && '
             'document.querySelector(\'[data-testid="admin-identity-badge"]\')?.innerText?.includes("bootstrap:root-admin") && '
             'document.querySelector(\'[data-testid="admin-role-badge"]\')?.innerText?.includes("super_admin") && '
-            'document.body.innerText.includes("$30.00") && '
+            f'document.body.innerText.includes("${expected_revenue_cents / 100:.2f}") && '
             'document.body.innerText.includes("¥0.00") && '
             'Boolean(document.querySelector("pre"))',
             desc="Admin Console unlocked with server-derived identity/role and USD/CNY KPI cards rendered",
@@ -1899,9 +2122,9 @@ class PortalBrowserE2E:
             int(overview_data.get("users_total", 0)) >= 2
             and int(overview_data.get("active_paid_memberships", 0)) >= 2
             and int(overview_data.get("templates_total", 0)) >= 1
-            and int(overview_data.get("orders_paid", 0)) >= 2
-            and int(overview_data.get("total_revenue_cents", 0)) >= 3000
-            and int(overview_data.get("total_revenue_usd_cents", 0)) >= 3000
+            and int(overview_data.get("orders_paid", 0)) == expected_paid_orders
+            and int(overview_data.get("total_revenue_cents", 0)) == expected_revenue_cents
+            and int(overview_data.get("total_revenue_usd_cents", 0)) == expected_revenue_cents
             and int(overview_data.get("total_revenue_cny_fen", -1)) == 0
             and isinstance(overview_data.get("revenue_by_currency"), dict),
             f"Unexpected Admin Overview metrics: {overview_data}",
@@ -1921,12 +2144,8 @@ class PortalBrowserE2E:
 
         official_slug = "official-portal-e2e-web"
         official_name = "Official Portal E2E Web Starter"
-        official_pkg = create_valid_tplpkg(
-            self.tmp_root / "official-e2e-web.tplpkg",
-            slug=official_slug,
-            name=official_name,
-            profile="web",
-            version="1.0.0",
+        official_pkg, official_evidence = self._validation_fixture(
+            official_slug, official_name, "web", "1.0.0", "env_live",
         )
         # Refresh TOTP in case we crossed a 30-second boundary
         cdp.set_input_value(
@@ -1945,8 +2164,9 @@ class PortalBrowserE2E:
         )
 
         cdp.set_file_input('input[type="file"][accept=".tplpkg,.tar.zst"]', official_pkg)
+        cdp.set_file_input('input[type="file"][accept=".json,application/json"]', official_evidence)
         cdp.wait_for(
-            'document.body.innerText.includes("official-e2e-web.tplpkg")',
+            f'document.body.innerText.includes({json.dumps(official_pkg.name)})',
             desc="official .tplpkg file attached via CDP",
         )
         cdp.click_button_text("发布官方免费系统模板", exact=True)
@@ -1956,6 +2176,65 @@ class PortalBrowserE2E:
             desc="uploaded official system template listed in Admin review queue",
         )
         self.pass_check(f"Uploaded Official System Template `{official_slug}` via Admin Console file input")
+
+        # Select the row by its catalog ID, which is also the acquisition key.
+        st, catalog = http_json(f"{self.cloud_url}/v1/templates?source=official")
+        assert st == 200, st
+        official_id = next(t["id"] for t in catalog["templates"] if t["slug"] == official_slug)
+        row_action = """({slug, label}) => {
+            const row = Array.from(document.querySelectorAll("table tbody tr"))
+              .find((node) => node.innerText.includes(slug));
+            const button = Array.from(row?.querySelectorAll("button") ?? [])
+              .find((node) => node.innerText.trim() === label);
+            if (!button) return false;
+            button.click();
+            return true;
+        }"""
+        reason = "Local review fixture"
+        cdp.set_input_value('input[placeholder="可选审核意见 / 驳回或下架原因"]', reason)
+        assert cdp.eval_js(f"({row_action})({json.dumps({'slug': official_slug, 'label': '驳回'})})")
+        cdp.wait_for('document.querySelector(\'[aria-live="polite"]\')?.innerText.includes("审核动作：reject")',
+                     desc="Admin rejects local official fixture")
+        assert cdp.eval_js(f"document.body.innerText.includes({json.dumps(reason)})")
+        acquire = f"{self.cloud_url}/v1/templates/{official_id}/acquire"
+        st, _ = http_json(acquire, method="POST")
+        assert st == 403, st
+        assert cdp.eval_js(f"({row_action})({json.dumps({'slug': official_slug, 'label': '通过'})})")
+        cdp.wait_for('document.querySelector(\'[aria-live="polite"]\')?.innerText.includes("审核动作：approve")',
+                     desc="Admin approves local official fixture")
+        st, acquired = http_json(acquire, method="POST")
+        assert st == 200 and acquired["package_signature_b64"], st
+        download = acquired["download_url"]
+        assert download.startswith("/v1/cdn/templates/"), "Expected the isolated local artifact store"
+        st, _, package_bytes = http_req(f"{self.cloud_url}{download}")
+        assert st == 200 and package_bytes == official_pkg.read_bytes(), st
+        assert acquired["package_sha256"] == hashlib.sha256(package_bytes).hexdigest()
+        self.pass_check("Admin review rejects distribution, then approve restores signed local download")
+
+        official_version = "1.1.0"
+        next_pkg, next_evidence = self._validation_fixture(
+            official_slug, official_name, "web", official_version, "env_live",
+        )
+        version_bytes = next_pkg.read_bytes()
+        status, published = http_json(
+            f"{self.cloud_url}/v1/admin/templates/{official_id}/versions",
+            method="POST", raw_body=version_bytes,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "X-Admin-Secret": ADMIN_SECRET, "X-Admin-Totp": compute_totp(ADMIN_TOTP_SECRET),
+                "X-Template-Version": official_version, "X-Template-Changelog": "Local signed upgrade",
+                "X-Validation-Bundle": urllib.parse.quote(next_evidence.read_text(encoding="utf-8")),
+            },
+        )
+        assert status == 200 and published.get("latest_version") == official_version, published
+        st, latest = http_json(acquire, method="POST")
+        assert st == 200 and latest["version"] == official_version and latest["package_signature_b64"], st
+        assert latest["package_sha256"] == hashlib.sha256(version_bytes).hexdigest()
+        assert latest["registry_public_key_b64"] == acquired["registry_public_key_b64"]
+        st, _, previous = http_req(f"{self.cloud_url}{download}")
+        assert st == 200 and previous == package_bytes, st
+        self.pass_check("Official version API publishes fresh L-C evidence, retaining the previous version's signed download")
+        self._verify_reinstall(official_id, official_slug, official_version, latest["registry_public_key_b64"])
 
         # Switch to Audit Logs tab and verify table renders server-derived bootstrap actor
         cdp.click_button_text("审计日志", exact=False)
@@ -2357,7 +2636,49 @@ class PortalBrowserE2E:
             desc="user portal visible after leaving admin",
             timeout=15,
         )
+        # Hold an inbox request and an authenticated catalog response until logout.
+        cdp.eval_js("""(() => {
+          const original = window.fetch;
+          let release;
+          const hold = new Promise((resolve) => { release = resolve; });
+          const gate = window.portalRefreshGate = {
+            release, waiting: false, inboxWaiting: false, inboxReleased: false,
+            inboxAborted: false, staleCalls: 0, released: false
+          };
+          window.fetch = async (input, init) => {
+            const authorization = new Headers(init?.headers).get("Authorization");
+            const path = new URL(input, location.href).pathname;
+            if (!gate.inboxWaiting && authorization && path === "/v1/shared-projects/invitations") {
+              gate.inboxWaiting = true;
+              await hold;
+              gate.inboxAborted = init?.signal?.aborted === true;
+              gate.inboxReleased = true;
+            }
+            if (gate.released && authorization === gate.authorization && ["/v1/me", "/v1/shared-projects"].includes(path)) {
+              gate.staleCalls++;
+            }
+            const response = await original(input, init);
+            if (!gate.waiting && authorization && path === "/v1/templates") {
+              gate.authorization = authorization;
+              gate.waiting = true;
+              await hold;
+            }
+            return response;
+          };
+          gate.restore = () => { window.fetch = original; delete window.portalRefreshGate; };
+        })()""")
+        self._ui_click_portal_tab("共享项目 100×5")
+        cdp.wait_for("window.portalRefreshGate.inboxWaiting", desc="authenticated inbox request held")
+        cdp.click_button_text("刷新状态", exact=False, container_selector="header")
+        cdp.wait_for("window.portalRefreshGate.waiting", desc="authenticated refresh response held")
         self._ui_logout_if_needed()
+        cdp.eval_js("""(() => {
+          const gate = window.portalRefreshGate;
+          gate.released = true;
+          gate.release();
+        })()""")
+        cdp.wait_for("window.portalRefreshGate.inboxReleased", desc="inbox request released")
+        assert cdp.eval_js("window.portalRefreshGate.inboxAborted"), "Old inbox request not aborted after logout"
         self._ui_click_portal_tab("账号与设备会话")
         reset_tab = cdp.eval_js(
             """(() => {
@@ -2407,6 +2728,35 @@ class PortalBrowserE2E:
         self.pass_check(
             f"Password reset UI: `{COLLAB_EMAIL}` reset via forms and re-logged in with new password"
         )
+        if self.restore_topup_order_id is not None:
+            raw_body = json.dumps({
+                "id": "evt_portal_restore_topup",
+                "type": "charge.refunded",
+                "data": {"object": {
+                    "id": "ch_portal_restore_topup", "amount": 300, "amount_refunded": 300,
+                    "currency": "usd", "refunded": True,
+                    "metadata": {"order_id": self.restore_topup_order_id},
+                }},
+            }).encode("utf-8")
+            ts = int(time.time())
+            signature = hmac.new(BILLING_HMAC_SECRET.encode(), f"{ts}.".encode() + raw_body,
+                                 hashlib.sha256).hexdigest()
+            status, refund = http_json(
+                f"{self.cloud_url}/v1/billing/webhook/stripe", method="POST", raw_body=raw_body,
+                headers={"Content-Type": "application/json", "Stripe-Signature": f"t={ts},v1={signature}"},
+            )
+            assert status == 200 and refund.get("action") == "refunded", f"Fixture refund failed: HTTP {status}"
+            collab_token = cdp.eval_js('sessionStorage.getItem("wpmmcc_portal_token")')
+            status, account = http_json(f"{self.cloud_url}/v1/me", token=collab_token)
+            assert status == 200 and account["relay_topup_bytes"] == 0, "Refund did not revoke the top-up"
+            self.pass_check("Signed local refund webhook populated the PostgreSQL refund ledger")
+        stale_calls = cdp.eval_js("""(() => {
+          const gate = window.portalRefreshGate;
+          gate.restore();
+          return gate.staleCalls;
+        })()""")
+        assert stale_calls == 0, f"refresh sent {stale_calls} requests after logout"
+        self.pass_check("Delayed catalog refresh and invitation inbox cannot reuse the logged-out session")
 
         # Final zero-error assertions
         self.assert_true(

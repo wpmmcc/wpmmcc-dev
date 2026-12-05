@@ -55,6 +55,8 @@ python = "3.12"
 "#,
         env_example: r#"# Ghost 博客 CMS（MySQL） — secrets via OS Keyring / env (do not commit real values)
 APP_ENV=development
+# 独立运行时填写完整访问地址；桌面本机运行使用当前端口租约。
+PUBLIC_URL=
 GHOST_DB_PASS=""
 GHOST_DB_ROOT_PASS=""
 "#,
@@ -69,7 +71,7 @@ GHOST_DB_ROOT_PASS=""
       db:
         condition: service_healthy
     environment:
-      url: http://127.0.0.1:${WPMMCC_PORT_STACK:-18400}
+      url: ${PUBLIC_URL:?configure PUBLIC_URL}
       database__client: mysql
       database__connection__host: db
       database__connection__user: ghost
@@ -140,6 +142,7 @@ if __name__ == "__main__":
 - 完整 Ghost 管理后台与主题
 - MySQL 持久化
 - 适合内容站 / 博客
+- 独立运行 Compose 时必须提供 `PUBLIC_URL` 完整站点地址；不沿用桌面预览地址。
 
 ## 启动（模板规则 / 容器配方，无需 Agent）
 1. 桌面或 CLI：`env prepare` → `env up`（读取 `workspace.toml` + `deploy/docker-compose.yml`）
@@ -493,6 +496,8 @@ python = "3.12"
 "#,
         env_example: r#"# BookStack 文档 CMS（MariaDB） — secrets via OS Keyring / env (do not commit real values)
 APP_ENV=development
+# 独立运行时填写完整访问地址；桌面本机运行使用当前端口租约。
+PUBLIC_URL=
 BOOKSTACK_DB_PASS=""
 BOOKSTACK_DB_ROOT_PASS=""
 BOOKSTACK_APP_KEY=""
@@ -510,7 +515,7 @@ BOOKSTACK_APP_KEY=""
     environment:
       PUID: 1000
       PGID: 1000
-      APP_URL: http://127.0.0.1:${WPMMCC_PORT_STACK:-18430}
+      APP_URL: ${PUBLIC_URL:?configure PUBLIC_URL}
       APP_KEY: ${BOOKSTACK_APP_KEY:?configure BOOKSTACK_APP_KEY}
       DB_HOST: db
       DB_PORT: 3306
@@ -585,6 +590,7 @@ if __name__ == "__main__":
 - 书籍/章节结构
 - 权限与搜索
 - 企业文档站
+- 独立运行 Compose 时必须提供 `PUBLIC_URL` 完整站点地址；不沿用桌面预览地址。
 
 ## 启动（模板规则 / 容器配方，无需 Agent）
 1. 桌面或 CLI：`env prepare` → `env up`（读取 `workspace.toml` + `deploy/docker-compose.yml`）
@@ -1348,6 +1354,8 @@ python = "3.12"
 "#,
         env_example: r#"# n8n 工作流自动化 — secrets via OS Keyring / env (do not commit real values)
 APP_ENV=development
+# 独立运行时填写完整访问地址；桌面本机运行使用当前端口租约。
+PUBLIC_URL=
 "#,
         files: &[
             (
@@ -1358,13 +1366,14 @@ APP_ENV=development
     restart: unless-stopped
     environment:
       # N8N_HOST is the public hostname (not bind addr). Listen on all interfaces separately.
-      N8N_HOST: localhost
+      N8N_HOST: ${N8N_HOST:-localhost}
       N8N_PORT: 5678
       N8N_LISTEN_ADDRESS: 0.0.0.0
-      N8N_PROTOCOL: http
-      WEBHOOK_URL: http://127.0.0.1:${WPMMCC_PORT_STACK:-18470}/
+      N8N_PROTOCOL: ${N8N_PROTOCOL:-http}
+      N8N_EDITOR_BASE_URL: ${PUBLIC_URL:?configure PUBLIC_URL}
+      WEBHOOK_URL: ${PUBLIC_URL:?configure PUBLIC_URL}
       GENERIC_TIMEZONE: Asia/Shanghai
-      # Use a non-/home data dir so pack secret-firewall (/home/ ban) stays clean.
+      # Keep workflow state in the project-owned named volume.
       N8N_USER_FOLDER: /files
     ports:
       - "${WPMMCC_PORT_STACK:-18470}:5678"
@@ -1420,6 +1429,7 @@ if __name__ == "__main__":
 - 可视化工作流
 - Webhook
 - 适合集成批跑
+- 独立运行 Compose 时必须提供 `PUBLIC_URL` 完整访问地址；如通过反向代理访问，也请核对 `N8N_HOST` 和 `N8N_PROTOCOL`。
 
 ## 启动（模板规则 / 容器配方，无需 Agent）
 1. 桌面或 CLI：`env prepare` → `env up`（读取 `workspace.toml` + `deploy/docker-compose.yml`）

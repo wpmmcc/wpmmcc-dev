@@ -21,10 +21,74 @@ use tar::{Archive, Header};
 use thiserror::Error;
 use tokio::task::JoinSet;
 use wpmmcc_protocol::{
-    MirrorProbe, MirrorRaceResult, RuntimeCatalogItem, RuntimeInstallReport,
+    CapabilityAtom, MirrorProbe, MirrorRaceResult, RuntimeCatalogItem, RuntimeInstallReport,
 };
 
 const EMBEDDED_MIRRORS_JSON: &str = include_str!("../../../registry/mirrors.json");
+const EMBEDDED_CAPABILITY_CATALOG_JSON: &str =
+    include_str!("../../../registry/capability-catalog.json");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityCatalogManifest {
+    pub schema_version: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub capabilities: Vec<CapabilityAtom>,
+}
+
+/// Parse and enforce strict invariants on `registry/capability-catalog.json`:
+/// - Non-empty unique `capability_id`
+/// - Pinned immutable/explicit image tag (strictly forbids `:latest` or bare untagged names)
+/// - Positive `default_resources.mem_limit_mb` & non-empty `cpus`
+pub fn parse_and_validate_capability_catalog(
+    raw: &str,
+) -> Result<CapabilityCatalogManifest, RuntimeError> {
+    let manifest: CapabilityCatalogManifest = serde_json::from_str(raw)
+        .map_err(|e| RuntimeError::Manifest(format!("capability-catalog.json 解析失败: {e}")))?;
+    let mut seen = std::collections::BTreeSet::new();
+    for atom in &manifest.capabilities {
+        let id = atom.capability_id.trim();
+        if id.is_empty() {
+            return Err(RuntimeError::Manifest(
+                "capability-catalog.json 存在空的 capability_id".to_string(),
+            ));
+        }
+        if !seen.insert(id.to_string()) {
+            return Err(RuntimeError::Manifest(format!(
+                "capability-catalog.json 存在重复能力 ID `{id}`"
+            )));
+        }
+        let img = atom.image.trim();
+        if img.is_empty() || img.ends_with(":latest") {
+            return Err(RuntimeError::Manifest(format!(
+                "能力 `{id}` 镜像 `{img}` 禁止使用空镜像名或 :latest 浮动 tag"
+            )));
+        }
+        let last_seg = img.rsplit('/').next().unwrap_or(img);
+        if !last_seg.contains(':') {
+            return Err(RuntimeError::Manifest(format!(
+                "能力 `{id}` 镜像 `{img}` 必须显式锁定版本 tag"
+            )));
+        }
+        if atom.default_resources.mem_limit_mb == 0 || atom.default_resources.cpus.trim().is_empty() {
+            return Err(RuntimeError::Manifest(format!(
+                "能力 `{id}` 缺少正数 mem_limit_mb 或 cpus 默认预算"
+            )));
+        }
+    }
+    Ok(manifest)
+}
+
+/// Load `registry/capability-catalog.json` from optional override path, falling back to embedded defaults.
+pub fn load_capability_catalog(
+    override_path: Option<&Path>,
+) -> Result<CapabilityCatalogManifest, RuntimeError> {
+    let raw = match override_path {
+        Some(p) if p.is_file() => fs::read_to_string(p)?,
+        _ => EMBEDDED_CAPABILITY_CATALOG_JSON.to_string(),
+    };
+    parse_and_validate_capability_catalog(&raw)
+}
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -962,6 +1026,10 @@ pub fn build_scoped_env(
         "127.0.0.1,localhost,*.localhost,host.docker.internal".to_string(),
     );
     env_map.insert(
+        "no_proxy".to_string(),
+        "127.0.0.1,localhost,*.localhost,host.docker.internal".to_string(),
+    );
+    env_map.insert(
         "WPMMCC_RUNTIMES_DIR".to_string(),
         runtimes_dir.to_string_lossy().to_string(),
     );
@@ -1002,8 +1070,67 @@ pub fn build_scoped_env(
             conf_path.to_string_lossy().to_string(),
         );
     }
+    let _ = ensure_docker_daemon_mirrors_hint(runtimes_dir, region_preset);
 
     env_map
+}
+
+/// Return HTTPS registry mirror URLs derived from `registry/mirrors.json -> layers.containers`.
+pub fn docker_registry_mirrors_urls(manifest: &MirrorsManifest) -> Vec<String> {
+    let mut urls = Vec::new();
+    for raw in &manifest.layers.containers.registries_cn {
+        if let Some(host) = normalize_registry_host(raw) {
+            let full = if host.starts_with("http://") || host.starts_with("https://") {
+                host
+            } else {
+                format!("https://{host}")
+            };
+            if !urls.contains(&full) {
+                urls.push(full);
+            }
+        }
+    }
+    urls
+}
+
+/// Render standard Docker Engine `daemon.json` (`registry-mirrors`) snippet from `mirrors.json`.
+pub fn render_docker_daemon_json(manifest: &MirrorsManifest) -> String {
+    let mirrors = docker_registry_mirrors_urls(manifest);
+    if mirrors.is_empty() {
+        return String::new();
+    }
+    serde_json::to_string_pretty(&serde_json::json!({
+        "registry-mirrors": mirrors,
+    }))
+    .unwrap_or_default()
+        + "\n"
+}
+
+/// Persist `<runtimes_dir>/docker/daemon-mirrors.json` when preset is `"cn"` / `"china_mainland"`
+/// or `"auto"` on a China mainland host (safe read-only template for Colima / WSL2 Docker CE setup).
+pub fn ensure_docker_daemon_mirrors_hint(
+    runtimes_dir: &Path,
+    region_preset: &str,
+) -> Option<PathBuf> {
+    let preset = region_preset.trim().to_ascii_lowercase();
+    let apply = match preset.as_str() {
+        "cn" | "china_mainland" => true,
+        "auto" => host_indicates_china_mainland(),
+        _ => false,
+    };
+    if !apply {
+        return None;
+    }
+    let manifest = load_mirrors_manifest(None).ok()?;
+    let rendered = render_docker_daemon_json(&manifest);
+    if rendered.trim().is_empty() {
+        return None;
+    }
+    let dest = runtimes_dir.join("docker").join("daemon-mirrors.json");
+    if fs::read_to_string(&dest).ok().as_deref() != Some(rendered.as_str()) {
+        write_file_atomic(&dest, rendered.as_bytes()).ok()?;
+    }
+    Some(dest)
 }
 
 /// Resolve OS/arch platform tokens inside mirror download URLs.
@@ -2203,7 +2330,10 @@ mod tests {
         fs::write(&fake_uv, b"uv-bin").unwrap();
 
         let catalog = list_runtime_catalog(&runtimes_dir, &bin_dir, None);
-        assert_eq!(catalog.len(), 6);
+        assert_eq!(catalog.len(), 9);
+        assert!(catalog.iter().any(|c| c.tool_id == "docker"));
+        assert!(catalog.iter().any(|c| c.tool_id == "docker-compose"));
+        assert!(catalog.iter().any(|c| c.tool_id == "colima"));
         let uv = catalog.iter().find(|c| c.tool_id == "uv").unwrap();
         assert!(uv.installed);
         assert_eq!(
@@ -3820,5 +3950,35 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn capability_catalog_embedded_validates_pinned_images_and_budgets() {
+        let cat = load_capability_catalog(None).expect("embedded capability catalog");
+        assert!(cat.capabilities.len() >= 25);
+        assert!(cat.capabilities.iter().any(|c| c.capability_id == "db.postgres"));
+        assert!(cat.capabilities.iter().any(|c| c.capability_id == "iot.mqtt"));
+        assert!(cat.capabilities.iter().any(|c| c.capability_id == "vector.qdrant"));
+        assert!(cat.capabilities.iter().any(|c| c.capability_id == "ai.ollama" && c.native_host_preferred));
+
+        let bad_latest = r#"{"schema_version":"1.0","updated_at":"2026-12-05","capabilities":[{"capability_id":"x","category":"data","display_name":"X","description":"x","image":"postgres:latest","platforms":["linux/amd64"],"default_resources":{"mem_limit_mb":256,"cpus":"0.5","min_host_ram_mb":2048},"service_role":"internal_dep","protocol":"tcp"}]}"#;
+        assert!(parse_and_validate_capability_catalog(bad_latest).is_err());
+
+        let manifest = load_mirrors_manifest(None).unwrap();
+        for oss_tool in ["docker", "docker-compose", "colima"] {
+            let entry = manifest
+                .catalog
+                .iter()
+                .find(|e| e.tool_id == oss_tool)
+                .unwrap_or_else(|| panic!("missing docker stack tool {oss_tool}"));
+            assert_eq!(entry.effective_install_kind(), "managed_archive");
+            assert!(!entry.platforms.is_empty());
+            for (plat, asset) in &entry.platforms {
+                assert!(is_valid_sha256_hex(&asset.sha256), "{oss_tool}/{plat}");
+            }
+        }
+        let daemon_json = render_docker_daemon_json(&manifest);
+        assert!(daemon_json.contains("https://docker.m.daocloud.io"));
+        assert!(daemon_json.contains("https://mirror.ccs.tencentyun.com"));
     }
 }

@@ -11,8 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::CloudError;
 
-/// Aligned with local `DEFAULT_MAX_TPLPKG_ARCHIVE_BYTES` (64 MiB; C-11 / W5.2).
-pub const MAX_TPLPKG_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_TPLPKG_BYTES: usize = wpmmcc_protocol::MAX_TPLPKG_ARCHIVE_BYTES;
 const MAX_UNCOMPRESSED_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_ENTRIES: usize = 10_000;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
@@ -64,6 +63,23 @@ pub struct ScanReport {
     /// Floating OCI tags (`:latest`, `*-latest`, untagged, …). Paid/official publish Fail-Closed.
     #[serde(default)]
     pub floating_image_refs: Vec<String>,
+    #[serde(skip)]
+    pub(crate) evidence: ArchiveEvidence,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ArchiveEvidence {
+    pub(crate) template_id: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) content_blake3: Option<String>,
+    pub(crate) services: Option<Vec<ArchiveService>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ArchiveService {
+    pub(crate) id: String,
+    pub(crate) optional: bool,
+    pub(crate) compose: bool,
 }
 
 /// Validate that a template `profile` matches one of the 6 canonical domain slugs.
@@ -87,11 +103,7 @@ pub fn scan_tplpkg_bytes_with_spec(
     expected_profile: Option<&str>,
     strict_spec: bool,
 ) -> Result<ScanReport, CloudError> {
-    if bytes.is_empty() || bytes.len() > MAX_TPLPKG_BYTES {
-        return Err(CloudError::BadRequest(
-            "模板包体积须在 1B~64MB 之间".to_string(),
-        ));
-    }
+    check_tplpkg_size(bytes.len())?;
 
     let mut warnings = Vec::new();
     let mut floating_image_refs = Vec::new();
@@ -178,6 +190,11 @@ pub fn scan_tplpkg_bytes_with_spec(
                 collect_floating_image_refs(&text, &raw_path, &mut floating_image_refs);
 
                 let norm_path = normalize_archive_path(&raw_path);
+                if !archived_files.insert(norm_path.clone()) && strict_spec {
+                    return Err(CloudError::BadRequest(format!(
+                        "模板包不允许重复归档路径: {norm_path}"
+                    )));
+                }
                 match norm_path.as_str() {
                     "template.json" => template_json_bytes = Some(entry_buf.clone()),
                     "scaffold/wpmmcc.json" => wpmmcc_json_bytes = Some(entry_buf.clone()),
@@ -186,7 +203,6 @@ pub fn scan_tplpkg_bytes_with_spec(
                     "wizard.schema.json" => wizard_schema_bytes = Some(entry_buf.clone()),
                     _ => {}
                 }
-                archived_files.insert(norm_path);
             }
         }
         total_uncompressed_bytes = scanned_uncompressed;
@@ -203,6 +219,7 @@ pub fn scan_tplpkg_bytes_with_spec(
     };
 
     let has_wizard_schema = archived_files.contains("wizard.schema.json");
+    let mut evidence = ArchiveEvidence::default();
     let mut template_json_err: Option<String> = None;
     let detected_profile: Option<String> = if let Some(ref tj_bytes) = template_json_bytes {
         match serde_json::from_slice::<serde_json::Value>(tj_bytes) {
@@ -211,6 +228,10 @@ pub fn scan_tplpkg_bytes_with_spec(
                     template_json_err = Some("根值必须为 JSON 对象".to_string());
                     None
                 } else {
+                    let string_field = |key| val.get(key).and_then(|v| v.as_str()).map(str::to_owned);
+                    evidence.template_id = string_field("template_id");
+                    evidence.version = string_field("version");
+                    evidence.content_blake3 = string_field("content_blake3");
                     val.get("profile")
                         .and_then(|v| v.as_str())
                         .map(str::trim)
@@ -234,6 +255,22 @@ pub fn scan_tplpkg_bytes_with_spec(
         }
         if let Some(ref bytes) = workspace_toml_bytes {
             validate_workspace_toml(bytes, &mut recipe_errors);
+            if strict_spec {
+                evidence.services = std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|raw| wpmmcc_recipe_parser::parse_and_validate_workspace_recipe(raw).ok())
+                    .map(|recipe| {
+                        recipe
+                            .services
+                            .into_iter()
+                            .map(|svc| ArchiveService {
+                                id: svc.id,
+                                optional: svc.optional,
+                                compose: wpmmcc_recipe_parser::is_compose_provider(&svc.provider),
+                            })
+                            .collect()
+                    });
+            }
         }
         if let Some(ref bytes) = run_json_bytes {
             validate_run_json(bytes, &mut recipe_errors);
@@ -298,7 +335,18 @@ pub fn scan_tplpkg_bytes_with_spec(
         has_wizard_schema,
         missing_required_files,
         floating_image_refs,
+        evidence,
     })
+}
+
+pub(crate) fn check_tplpkg_size(bytes: usize) -> Result<(), CloudError> {
+    if bytes > MAX_TPLPKG_BYTES {
+        return Err(CloudError::TemplateUploadTooLarge);
+    }
+    if bytes == 0 {
+        return Err(CloudError::BadRequest("模板包不能为空".to_string()));
+    }
+    Ok(())
 }
 
 fn validate_wpmmcc_json(bytes: &[u8], errors: &mut Vec<String>) {

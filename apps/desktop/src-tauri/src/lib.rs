@@ -39,11 +39,13 @@ use wpmmcc_core_bus::{
     owner::{OwnerClient, is_owner_lock_held},
 };
 use wpmmcc_protocol::{
-    AdvisoryWarning, AgentRunRecord, AgentRunStatus, BusEvent, CommandDescriptorDto,
-    CommandEnvelope, CommandError, CommandRequest, CommandSurface, ErrorCode, EventsPollResponse,
+    AdvisoryWarning, AgentRunRecord, AgentRunStatus, ArchetypePresetDto, BusEvent, CapabilityAtom,
+    CapabilityCatalogReport, CommandDescriptorDto, CommandEnvelope, CommandError, CommandRequest,
+    CommandSurface, ContainerRuleAdvisory, ContainerSynthesisPlan, DockerAssistReport,
+    DockerImageInfo, DockerImagesListReport, DockerImagesPruneReport, ErrorCode, EventsPollResponse,
     ExecutionRecord, HardwareReport, IdempotencyMode, OperationRecord, OperationState,
-    PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent, ProfileRuntimeInfo,
-    ProtocolHandshake, ResponseMeta, RunTargetDef, WpmmccProject,
+    P2pEnvCheckReport, PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent, ProfileRuntimeInfo,
+    ProtocolHandshake, ResponseMeta, RunTargetDef, SetupCheckItem, SetupCheckReport, WpmmccProject,
 };
 
 pub const OFFICIAL_CLOUD_API_BASE_URL: &str = "https://api.wpmmcc.dev";
@@ -505,28 +507,31 @@ impl OwnerManager {
 
     /// Explicit user-triggered restart resetting automatic restart budget and optionally enabling `--safe-mode` (`A5`).
     pub async fn restart(&self, safe_mode: bool) -> Result<OwnerStatusDto, CommandError> {
+        let prev_client = self.client.read().await.clone();
+        if let Some(prev) = &prev_client {
+            let shutdown = tokio::time::timeout(Duration::from_secs(2), async {
+                prev.shutdown_if_idle().await?;
+                for _ in 0..40 {
+                    if !is_owner_lock_held(&self.profile_cfg.owner_lock_file) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Ok::<(), CommandError>(())
+            })
+            .await;
+            if let Ok(Err(err)) = shutdown
+                && err.code == ErrorCode::ResourceBusy
+            {
+                return Err(err);
+            }
+            self.invalidate_cached_client(prev).await;
+        }
+
         if let Ok(mut sup) = self.supervisor.lock() {
             sup.reset_for_manual_restart(safe_mode);
         }
         self.publish_status();
-
-        let prev_client = {
-            let mut guard = self.client.write().await;
-            guard.take()
-        };
-        if let Some(prev) = prev_client {
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                if prev.shutdown_if_idle().await.is_ok() {
-                    for _ in 0..40 {
-                        if !is_owner_lock_held(&self.profile_cfg.owner_lock_file) {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                }
-            })
-            .await;
-        }
 
         match self.connect_with_options(safe_mode).await {
             Ok(_) => Ok(self.get_status()),
@@ -2558,6 +2563,18 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         .typ::<OwnerStatusDto>()
         .typ::<CloudAuthCallbackPayload>()
         .typ::<DesktopCloudAuthStartDto>()
+        .typ::<DockerAssistReport>()
+        .typ::<CapabilityCatalogReport>()
+        .typ::<CapabilityAtom>()
+        .typ::<ArchetypePresetDto>()
+        .typ::<ContainerSynthesisPlan>()
+        .typ::<ContainerRuleAdvisory>()
+        .typ::<SetupCheckItem>()
+        .typ::<SetupCheckReport>()
+        .typ::<DockerImageInfo>()
+        .typ::<DockerImagesListReport>()
+        .typ::<DockerImagesPruneReport>()
+        .typ::<P2pEnvCheckReport>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
                 |_| specta_typescript::define("unknown").into(),
@@ -2614,6 +2631,18 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         .typ::<OwnerStatusDto>()
         .typ::<CloudAuthCallbackPayload>()
         .typ::<DesktopCloudAuthStartDto>()
+        .typ::<DockerAssistReport>()
+        .typ::<CapabilityCatalogReport>()
+        .typ::<CapabilityAtom>()
+        .typ::<ArchetypePresetDto>()
+        .typ::<ContainerSynthesisPlan>()
+        .typ::<ContainerRuleAdvisory>()
+        .typ::<SetupCheckItem>()
+        .typ::<SetupCheckReport>()
+        .typ::<DockerImageInfo>()
+        .typ::<DockerImagesListReport>()
+        .typ::<DockerImagesPruneReport>()
+        .typ::<P2pEnvCheckReport>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
                 |_| specta_typescript::define("unknown").into(),
@@ -4510,6 +4539,14 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       throw new Error("Machine activity button not found");
     }
     machineBtn.click();
+    const dockerTabBtn = await waitUntil(
+      () => document.querySelector('[data-testid="machine-tab-docker"]'),
+      3000,
+      80
+    );
+    if (dockerTabBtn) {
+      dockerTabBtn.click();
+    }
     const regSectionReady = await waitUntil(
       () => document.querySelector('[data-testid="registry-refresh-btn"]'),
       4000,

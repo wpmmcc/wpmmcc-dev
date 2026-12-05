@@ -28,6 +28,7 @@ import {
   normalizeTemplateTags,
   parseDesktopConnectParams,
   publishTemplateVersion,
+  readTemplateValidationBundle,
   removeSharedProjectMember,
   requestDesktopCode,
   resolveDownloadUrl,
@@ -35,6 +36,42 @@ import {
   uploadBinaryTemplate,
   validateDesktopLoopbackCallback,
 } from "../src/api.ts";
+
+test("CLI evidence is version- and level-checked and sent on each binary upload path", async () => {
+  const bundle = {
+    version: "2.0.0", level: "instantiate", package_sha256: "a".repeat(64), recipe_valid: true,
+    warnings: ["模型进度 10%"],
+  };
+  const evidence = new Blob([JSON.stringify(bundle)]);
+  assert.deepEqual(await readTemplateValidationBundle(evidence, "2.0.0", "instantiate"), bundle);
+  await assert.rejects(readTemplateValidationBundle(null, "2.0.0", "instantiate"), /请选择/);
+  await assert.rejects(readTemplateValidationBundle(evidence, "2.0.1", "instantiate"), /版本不一致/);
+  await assert.rejects(readTemplateValidationBundle(evidence, "2.0.0", "env_live"), /L-C/);
+  await assert.rejects(readTemplateValidationBundle(new Blob(["{}{" ]), "2.0.0", "instantiate"), /无法读取/);
+  const metadata = { slug: "fixture", name: "Fixture", profile: "web", version: "2.0.0",
+    validationBundle: bundle, data: new Uint8Array([1, 2, 3]) };
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return Response.json({ ok: true });
+  };
+  try {
+    const base = "http://127.0.0.1:8787";
+    await uploadBinaryTemplate(base, "creator", { ...metadata, visibility: "free_public" });
+    await publishTemplateVersion(base, "creator", "tpl_1", metadata);
+    await adminUploadOfficialTemplate(base, "admin-session", metadata);
+    await adminUploadOfficialTemplate(base, { secret: "bootstrap" }, metadata);
+    assert.equal(calls[2].init.headers.Authorization, "Bearer admin-session");
+    assert.equal(calls[3].init.headers["X-Admin-Secret"], "bootstrap");
+    for (const { init } of calls) {
+      assert.deepEqual(JSON.parse(decodeURIComponent(init.headers["X-Validation-Bundle"])), bundle);
+      assert.deepEqual(new Uint8Array(init.body), metadata.data);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test("resolveDownloadUrl handles S3 presigned URLs and relative CDN paths", () => {
   const s3Url =

@@ -23,6 +23,18 @@
       "caddy": {
         "official": "https://github.com/caddyserver/caddy/releases/download",
         "cn_mirror": "https://mirrors.wpmmcc.dev/github/caddyserver/caddy/releases/download"
+      },
+      "docker": {
+        "official": "https://download.docker.com",
+        "cn_mirror": "https://mirrors.wpmmcc.dev/docker-static"
+      },
+      "docker-compose": {
+        "official": "https://github.com/docker/compose/releases/download",
+        "cn_mirror": "https://mirrors.wpmmcc.dev/github/docker/compose/releases/download"
+      },
+      "colima": {
+        "official": "https://github.com/abiosoft/colima/releases/download",
+        "cn_mirror": "https://mirrors.wpmmcc.dev/github/abiosoft/colima/releases/download"
       }
     },
     "containers": {
@@ -281,8 +293,152 @@
       }
     },
     {
+      "tool_id": "docker",
+      "display_name": "Docker CLI (标准开源容器客户端)",
+      "version": "29.9.3",
+      "binary_name": "docker",
+      "archive_format": "tar.gz",
+      "install_strategy": "managed_archive",
+      "install_kind": "managed_archive",
+      "official": "https://download.docker.com/mac/static/stable/{arch}/docker-29.9.3.tgz",
+      "cn_mirror": "https://mirrors.wpmmcc.dev/docker-static/mac/static/stable/{arch}/docker-29.9.3.tgz",
+      "platforms": {
+        "macos-aarch64": {
+          "url": "https://download.docker.com/mac/static/stable/aarch64/docker-29.9.3.tgz",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/docker-static/mac/static/stable/aarch64/docker-29.9.3.tgz",
+          "archive_format": "tar.gz",
+          "sha256": "79145e169bca0b9571d02de8e1cd311a36e0e8fdb4599b6661a87b1bb3afbe13",
+          "executable": "docker"
+        },
+        "macos-x86_64": {
+          "url": "https://download.docker.com/mac/static/stable/x86_64/docker-29.9.3.tgz",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/docker-static/mac/static/stable/x86_64/docker-29.9.3.tgz",
+          "archive_format": "tar.gz",
+          "sha256": "f7d8f835391cd0a8c676d9a8d2547f909da6a2d029595943b0ce8d5f169abe47",
+          "executable": "docker"
+        },
+        "linux-x86_64": {
+          "url": "https://download.docker.com/linux/static/stable/x86_64/docker-29.9.3.tgz",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/docker-static/linux/static/stable/x86_64/docker-29.9.3.tgz",
+          "archive_format": "tar.gz",
+          "sha256": "3fb5d1f13014c18cc54945bc177c58a9056a482dada031e17d12cf2e6922c973",
+          "executable": "docker"
+        },
+        "linux-aarch64": {
+          "url": "https://download.docker.com/linux/static/stable/aarch64/docker-29.9.3.tgz",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/docker-static/linux/static/stable/aarch64/docker-29.9.3.tgz",
+          "archive_format": "tar.gz",
+          "sha256": "1b27fd739378ef938401e81ce5afb73b7ad7432d4f598814a9ff5f826bb464d2",
+          "executable": "docker"
+        },
+        "windows-x86_64": {
+          "url": "https://download.docker.com/win/static/stable/x86_64/docker-29.9.3.zip",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/docker-static/win/static/stable/x86_64/docker-29.9.3.zip",
+          "archive_format": "zip",
+          "sha256": "7c4ff7bbb31579046cd34dd8b91f7cbd3ab3482a1a85330170be726ef792d751",
+          "executable": "docker.exe"
+        }
+      }
+    },
+    {
+      "tool_id": "docker-compose",
+      "display_name": "Docker Compose v2 插件/CLI",
+      "version": "v5.8.1",
+      "binary_name": "docker-compose",
+      "archive_format": "binary",
+      "install_strategy": "managed_archive",
+      "install_kind": "managed_archive",
+      "official": "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-{os}-{arch}",
+      "cn_mirror": "https://mirrors.wpmmcc.dev/github/docker/compose/releases/download/v5.8.1/docker-compose-{os}-{arch}",
+      "platforms": {
+        "macos-aarch64": {
+          "url": "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-darwin-aarch64",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/github/docker/compose/releases/download/v5.8.1/docker-compose-darwin-aarch64",
+          "archive_format": "binary",
+          "sha256": "775ddf9cfad37b21a29dd83707481d3806c2a83ed2139bc5f19543857d341d81",
+          "executable": "docker-compose"
+        },
+        "macos-x86_64": {
+          "url": "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-darwin-x86_64",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/github/docker/compose/releases/download/v5.8.1/docker-compose-darwin-x86_64",
+          "archive_format": "binary",
+          "sha256": "59ddcb7f6a077b2b11b361fca4c62a1de20fd44054ec6c98188c9bb993db4fbb",
+          "executable": "docker-compose"
+        },
+        "linux-x86_64": {
+          "url": "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-x86_64",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/github/docker/compose/releases/download/v5.8.1/docker-compose-linux-x86_64",
+          "archive_format": "binary",
+          "sha256": "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359",
+          "executable": "docker-compose"
+        },
+        "linux-aarch64": {
+          "url": "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-aarch64",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/github/docker/compose/releases/download/v5.8.1/docker-compose-linux-aarch64",
+          "archive_format": "binary",
+          "sha256": "e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce",
+          "executable": "docker-compose"
+        },
+        "windows-x86_64": {
+          "url": "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-windows-x86_64.exe",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/github/docker/compose/releases/download/v5.8.1/docker-compose-windows-x86_64.exe",
+          "archive_format": "binary",
+          "sha256": "7a0e8c884521adfb5dbf7c6250f89172cd7f5cb68ce284c401cc3fe1a116f988",
+          "executable": "docker-compose.exe"
+        },
+        "windows-aarch64": {
+          "url": "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-windows-aarch64.exe",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/github/docker/compose/releases/download/v5.8.1/docker-compose-windows-aarch64.exe",
+          "archive_format": "binary",
+          "sha256": "b20430bda14878cee26410c1aadd6e0282a44c26f81bad540d7c8c101b4b9139",
+          "executable": "docker-compose.exe"
+        }
+      }
+    },
+    {
+      "tool_id": "colima",
+      "display_name": "Colima (macOS/Linux MIT 开源容器底座)",
+      "version": "v0.10.3",
+      "binary_name": "colima",
+      "archive_format": "binary",
+      "install_strategy": "managed_archive",
+      "install_kind": "managed_archive",
+      "official": "https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-{os}-{arch}",
+      "cn_mirror": "https://mirrors.wpmmcc.dev/github/abiosoft/colima/releases/download/v0.10.3/colima-{os}-{arch}",
+      "platforms": {
+        "macos-aarch64": {
+          "url": "https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-arm64",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/github/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-arm64",
+          "archive_format": "binary",
+          "sha256": "980ad8bf61a4ca370243f4cb41401a61276dcd2c2502bee7b9b86f9250169f34",
+          "executable": "colima"
+        },
+        "macos-x86_64": {
+          "url": "https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-x86_64",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/github/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-x86_64",
+          "archive_format": "binary",
+          "sha256": "3082737fe8a98afda11cba7d9a20b6e56fe80c6153464beda04bec630758770b",
+          "executable": "colima"
+        },
+        "linux-x86_64": {
+          "url": "https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Linux-x86_64",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/github/abiosoft/colima/releases/download/v0.10.3/colima-Linux-x86_64",
+          "archive_format": "binary",
+          "sha256": "54ea35f4847815d0a1445dbc2bc3dd6469518a38a9e960449e96b044d248d00d",
+          "executable": "colima"
+        },
+        "linux-aarch64": {
+          "url": "https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Linux-aarch64",
+          "cn_mirror": "https://mirrors.wpmmcc.dev/github/abiosoft/colima/releases/download/v0.10.3/colima-Linux-aarch64",
+          "archive_format": "binary",
+          "sha256": "ebb69208007484ac36b8a6ba72a797189b0daa88f8b31bc2b563e82b9c91cb70",
+          "executable": "colima"
+        }
+      }
+    },
+    {
       "tool_id": "podman",
-      "display_name": "Podman (免 Root 开源 OCI 容器引擎)",
+      "display_name": "Podman (历史兼容引擎 · 推荐优先使用标准 Docker)",
       "version": "5.4.0",
       "binary_name": "podman",
       "archive_format": "system_pkg",

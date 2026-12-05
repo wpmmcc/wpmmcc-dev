@@ -134,6 +134,11 @@ impl ProfileConfig {
             .clone()
     }
 
+    /// Return `true` when the user has configured an explicit storage override (`storage-override.json`).
+    pub fn has_storage_override(&self) -> bool {
+        self.data_dir.join(STORAGE_OVERRIDE_FILE).is_file()
+    }
+
     /// Update the live effective runtimes directory shared across all cloned handles of this profile (`K26`).
     pub fn set_effective_runtimes_dir(&self, new_dir: PathBuf) {
         let mut guard = self

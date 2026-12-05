@@ -100,3 +100,11 @@ flowchart LR
   4. **极轻 P2P 信令目录（Rendezvous）与双轨资产调度**：
      * 仅帮同一共享项目内已认证的最多 5 名在线成员交换当前 `NodeId` 地址向量，**永不持久化用户业务源码**。
      * 提供 Ed25519 签名的 `mirrors.json`、`agent-adapters.json` 与桌面端更新清单分发；依据区域网络策略优先调度低成本高性价比亚太/欧美中转边缘节点，结合 IPv6 高直连率严格守住单位经济模型健康度。
+
+---
+
+## 六、现行协议实现口径说明与独立合作体验演进（2026-12-05）
+
+> **现行网络实现诚实校准**：截至当前工程基线，`crates/p2p-sync` 与 `apps/relay-server` 实际采用**自研纯 Rust Ed25519 身份签名 + ChaCha20-Poly1305 E2EE + TCP/UDP 直连与自建分片中继协议**（非上文早先立项阶段表述的第三方 `iroh` 栈），核心 E2EE 与 10Mbps / 1TB 计量边界保持一致，详见 [DOC-10](./10-qa-sre-dogfooding-and-roadmap.md) 与 [DOC-11](./11-public-beta-readiness-and-iteration-plan.md)。
+
+* **面向小白独立合作用户的 W8 协同增强规划（详见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）**：针对“甲方小白 + 乙方外部协作者/导师（各自独立机器、付费共享）”的常见卡点，规划新增 `p2p.env_check`（对比本地缺失 Keyring 密钥键名与 Docker 镜像就绪度，零明文传递）、「业务代码 / 容器配方 / 规范单据」分组同步变更阅览室，以及任务看板指派指纹复制，打通“拉下来就能跑、改完推回去敢点应用、不满意一键还原”的独立合作闭环。

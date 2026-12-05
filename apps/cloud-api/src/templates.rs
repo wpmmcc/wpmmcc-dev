@@ -1,5 +1,6 @@
 //! Cloud template registry (max 100 per paid member), official templates, multi-version history, security & spec scanning, binary upload, 10,000+ ACL grants & signed CDN download.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -7,13 +8,15 @@ use std::sync::OnceLock;
 
 use axum::{
     Json,
-    body::Bytes,
-    extract::{Path as AxumPath, Query, State},
-    http::{HeaderMap, StatusCode},
+    body::{Body, Bytes},
+    extract::{Path as AxumPath, Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::{Duration, Utc};
+use http_body_util::Limited;
 use regex::Regex;
 use rusqlite::{ErrorCode, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -29,13 +32,61 @@ use crate::{
     },
     sign_hmac_b64,
     storage::normalize_clean_object_key,
-    template_scan::{scan_tplpkg_bytes_with_spec, validate_profile_slug},
+    template_scan::{
+        ArchiveEvidence, MAX_TPLPKG_BYTES, ScanReport, check_tplpkg_size, scan_tplpkg_bytes_with_spec,
+        validate_profile_slug,
+    },
     verify_hmac_b64,
 };
 use wpmmcc_protocol::{TemplateValidationLevel, ValidationBundle};
 
 #[cfg(test)]
 use wpmmcc_protocol::TemplateSmokeResult;
+
+const MAX_TPLPKG_BASE64_BYTES: usize = MAX_TPLPKG_BYTES.div_ceil(3) * 4;
+// Leave space for JSON envelope fields and the Validation Bundle.
+pub(crate) const MAX_TEMPLATE_JSON_BYTES: usize = MAX_TPLPKG_BASE64_BYTES + 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) enum TemplateUploadEncoding {
+    Binary,
+    Json,
+    ByContentType,
+}
+
+pub(crate) async fn check_template_upload_request(
+    State(encoding): State<TemplateUploadEncoding>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let is_json = match encoding {
+        TemplateUploadEncoding::Binary => false,
+        TemplateUploadEncoding::Json => true,
+        TemplateUploadEncoding::ByContentType => is_json_upload(req.headers()),
+    };
+    let limit = if is_json {
+        MAX_TEMPLATE_JSON_BYTES
+    } else {
+        MAX_TPLPKG_BYTES
+    };
+    // Reject a declared oversized body before asking the client to send it.
+    if req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .is_some_and(|len| len > limit as u64)
+    {
+        return CloudError::TemplateUploadTooLarge.into_response();
+    }
+    let (parts, body) = req.into_parts();
+    let bounded = Body::new(Limited::new(body, limit));
+    let response = next.run(Request::from_parts(parts, bounded)).await;
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        CloudError::TemplateUploadTooLarge.into_response()
+    } else {
+        response
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TemplateCatalogItem {
@@ -307,9 +358,7 @@ pub async fn publish_template(
     Json(req): Json<PublishTemplateReq>,
 ) -> Result<impl IntoResponse, CloudError> {
     let authed = auth::authenticate_required(&state, &headers).await?;
-    let pkg_bytes = B64
-        .decode(req.tplpkg_b64.as_bytes())
-        .map_err(|e| CloudError::BadRequest(format!("tplpkg_b64 Base64 解码失败: {e}")))?;
+    let pkg_bytes = decode_template_package(&req.tplpkg_b64)?;
 
     let meta = normalize_template_meta(
         req.category.as_deref(),
@@ -381,9 +430,7 @@ pub async fn admin_publish_official_template(
     .await?
     .actor;
     let _ = req.visibility;
-    let pkg_bytes = B64
-        .decode(req.tplpkg_b64.as_bytes())
-        .map_err(|e| CloudError::BadRequest(format!("tplpkg_b64 Base64 解码失败: {e}")))?;
+    let pkg_bytes = decode_template_package(&req.tplpkg_b64)?;
 
     let meta = normalize_template_meta(
         req.category.as_deref(),
@@ -475,20 +522,15 @@ pub async fn admin_publish_official_version(
     ensure_version_not_duplicate(&state, &tpl_id, version, &target.latest_version).await?;
 
     let pkg_sha = sha256_hex_bytes(&pkg_bytes);
-    enforce_validation_bundle(
+    enforce_trusted_validation_bundle(
+        &state,
         validation_bundle.as_ref(),
         TemplateValidationLevel::EnvLive,
         &pkg_sha,
         version,
     )?;
 
-    let scan_report = scan_tplpkg_bytes_with_spec(&pkg_bytes, Some(&target.profile), true)?;
-    if !scan_report.is_zstd_archive || !scan_report.spec_compliant {
-        return Err(CloudError::BadRequest(
-            "严格发布模式下必须上传通过结构与配方规范校验的有效 ZSTD (.tplpkg) 归档包"
-                .to_string(),
-        ));
-    }
+    let scan_report = scan_for_publication(&pkg_bytes, &target.profile, validation_bundle.as_ref())?;
     if !scan_report.floating_image_refs.is_empty() {
         return Err(CloudError::BadRequest(format!(
             "官方模板禁止浮动镜像标签（S1-12）: {}",
@@ -597,20 +639,15 @@ pub async fn publish_template_version(
     let pkg_sha = sha256_hex_bytes(&pkg_bytes);
     let required_level =
         required_validation_level(&target.visibility, target.is_official);
-    enforce_validation_bundle(
+    enforce_trusted_validation_bundle(
+        &state,
         validation_bundle.as_ref(),
         required_level,
         &pkg_sha,
         version,
     )?;
 
-    let scan_report = scan_tplpkg_bytes_with_spec(&pkg_bytes, Some(&target.profile), true)?;
-    if !scan_report.is_zstd_archive || !scan_report.spec_compliant {
-        return Err(CloudError::BadRequest(
-            "严格发布模式下必须上传通过结构与配方规范校验的有效 ZSTD (.tplpkg) 归档包"
-                .to_string(),
-        ));
-    }
+    let scan_report = scan_for_publication(&pkg_bytes, &target.profile, validation_bundle.as_ref())?;
     if (target.is_official || target.visibility == "designated_paid")
         && !scan_report.floating_image_refs.is_empty()
     {
@@ -711,15 +748,15 @@ async fn publish_template_bytes(
 
     let pkg_sha = sha256_hex_bytes(pkg_bytes);
     let required_level = required_validation_level(visibility, false);
-    enforce_validation_bundle(validation_bundle, required_level, &pkg_sha, version)?;
+    enforce_trusted_validation_bundle(
+        state,
+        validation_bundle,
+        required_level,
+        &pkg_sha,
+        version,
+    )?;
 
-    let scan_report = scan_tplpkg_bytes_with_spec(pkg_bytes, Some(profile), true)?;
-    if !scan_report.is_zstd_archive || !scan_report.spec_compliant {
-        return Err(CloudError::BadRequest(
-            "严格发布模式下必须上传通过结构与配方规范校验的有效 ZSTD (.tplpkg) 归档包"
-                .to_string(),
-        ));
-    }
+    let scan_report = scan_for_publication(pkg_bytes, profile, validation_bundle)?;
     if visibility == "designated_paid" && !scan_report.floating_image_refs.is_empty() {
         return Err(CloudError::BadRequest(format!(
             "付费模板禁止浮动镜像标签（S1-12）: {}",
@@ -846,20 +883,15 @@ async fn publish_official_template_bytes(
     validate_profile_slug(profile)?;
 
     let pkg_sha = sha256_hex_bytes(pkg_bytes);
-    enforce_validation_bundle(
+    enforce_trusted_validation_bundle(
+        state,
         validation_bundle,
         TemplateValidationLevel::EnvLive,
         &pkg_sha,
         version,
     )?;
 
-    let scan_report = scan_tplpkg_bytes_with_spec(pkg_bytes, Some(profile), true)?;
-    if !scan_report.is_zstd_archive || !scan_report.spec_compliant {
-        return Err(CloudError::BadRequest(
-            "严格发布模式下必须上传通过结构与配方规范校验的有效 ZSTD (.tplpkg) 归档包"
-                .to_string(),
-        ));
-    }
+    let scan_report = scan_for_publication(pkg_bytes, profile, validation_bundle)?;
     if !scan_report.floating_image_refs.is_empty() {
         return Err(CloudError::BadRequest(format!(
             "官方模板禁止浮动镜像标签（S1-12）: {}",
@@ -1843,23 +1875,65 @@ fn required_validation_level(visibility: &str, is_official: bool) -> TemplateVal
 }
 
 #[cfg(test)]
+fn test_validation_keypair() -> ring::signature::Ed25519KeyPair {
+    static PKCS8: OnceLock<Vec<u8>> = OnceLock::new();
+    let bytes = PKCS8.get_or_init(|| {
+        ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+            .unwrap()
+            .as_ref()
+            .to_vec()
+    });
+    ring::signature::Ed25519KeyPair::from_pkcs8(bytes).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn test_validation_public_keys() -> std::collections::BTreeMap<String, Vec<u8>> {
+    use ring::signature::KeyPair;
+    let keypair = test_validation_keypair();
+    let public_key = keypair.public_key().as_ref().to_vec();
+    std::collections::BTreeMap::from([(sha256_hex_bytes(&public_key), public_key)])
+}
+
+#[cfg(test)]
+fn sign_test_validation_bundle(bundle: &mut ValidationBundle) {
+    use ring::signature::KeyPair;
+    let keypair = test_validation_keypair();
+    let key_id = sha256_hex_bytes(keypair.public_key().as_ref());
+    let message = wpmmcc_protocol::validation_attestation_message(bundle).unwrap();
+    let signature = keypair.sign(&message);
+    bundle.client_attestation = Some(wpmmcc_protocol::format_validation_attestation(
+        &key_id,
+        &B64.encode(signature.as_ref()),
+    ));
+}
+
+#[cfg(test)]
 fn synthesize_test_validation_bundle(
     package_sha256: &str,
     version: &str,
     required: TemplateValidationLevel,
 ) -> ValidationBundle {
     let smoke_results = if required == TemplateValidationLevel::EnvLive {
+        let image_ref = "nginx:1.27-alpine".to_string();
+        let image_digest = format!("sha256:{}", "2".repeat(64));
         vec![TemplateSmokeResult {
             service_id: "_test".to_string(),
             passed: true,
-            detail: Some("cfg(test) synthesized L-C evidence".to_string()),
-            image_ref: None,
-            image_digest: None,
+            detail: Some("cfg(test) signed concrete L-C evidence".to_string()),
+            image_ref: Some(image_ref.clone()),
+            image_digest: Some(image_digest.clone()),
+            containers: vec![wpmmcc_protocol::TemplateContainerEvidence {
+                container_id: "1".repeat(64),
+                compose_service: "web".to_string(),
+                image_ref,
+                image_digest,
+            }],
+            readiness: Some("docker_container_healthy".to_string()),
         }]
     } else {
         Vec::new()
     };
-    ValidationBundle {
+    let mut bundle = ValidationBundle {
         schema_version: "1.0".to_string(),
         template_id: "test-tpl".to_string(),
         version: version.to_string(),
@@ -1867,16 +1941,26 @@ fn synthesize_test_validation_bundle(
         package_blake3: None,
         level: required,
         recipe_valid: true,
-        parser_contract_version: "1.0".to_string(),
-        host: std::collections::BTreeMap::from([("os".to_string(), "test".to_string())]),
+        parser_contract_version: "1.1".to_string(),
+        host: std::collections::BTreeMap::from([
+            ("os".to_string(), "test".to_string()),
+            ("arch".to_string(), "test".to_string()),
+            ("engine".to_string(), "docker".to_string()),
+            ("engine_version".to_string(), "test".to_string()),
+        ]),
         smoke_results,
         created_at: "2026-01-01T00:00:00Z".to_string(),
         client_attestation: Some("cfg(test)-attestation".to_string()),
         warnings: Vec::new(),
+    };
+    if required == TemplateValidationLevel::EnvLive {
+        sign_test_validation_bundle(&mut bundle);
     }
+    bundle
 }
 
-fn enforce_validation_bundle(
+fn enforce_trusted_validation_bundle(
+    state: &CloudState,
     bundle: Option<&ValidationBundle>,
     required: TemplateValidationLevel,
     package_sha256: &str,
@@ -1892,7 +1976,61 @@ fn enforce_validation_bundle(
             Some(&synthesized)
         }
     };
+    let lc_evidence = bundle.is_some_and(|b| b.level == TemplateValidationLevel::EnvLive);
+    enforce_validation_bundle(bundle, required, package_sha256, version)?;
+    if lc_evidence {
+        let bundle = bundle.ok_or_else(|| {
+            CloudError::BadRequest("L-C 缺少可验证的 Validation Bundle".to_string())
+        })?;
+        verify_validation_attestation(bundle, &state.template_validation_public_keys)?;
+    }
+    Ok(())
+}
 
+fn verify_validation_attestation(
+    bundle: &ValidationBundle,
+    trusted_keys: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<(), CloudError> {
+    let invalid = || {
+        CloudError::BadRequest(
+            "L-C client_attestation 验签失败或验证公钥不受信任".to_string(),
+        )
+    };
+    let raw = bundle.client_attestation.as_deref().ok_or_else(invalid)?;
+    let mut parts = raw.split(';');
+    if parts.next() != Some(wpmmcc_protocol::VALIDATION_ATTESTATION_ALGORITHM) {
+        return Err(invalid());
+    }
+    let key_id = parts
+        .next()
+        .and_then(|part| part.strip_prefix("key_id="))
+        .filter(|id| id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(invalid)?;
+    let signature = parts
+        .next()
+        .and_then(|part| part.strip_prefix("signature="))
+        .ok_or_else(invalid)?;
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    let signature = B64.decode(signature).map_err(|_| invalid())?;
+    if signature.len() != 64 {
+        return Err(invalid());
+    }
+    let public_key = trusted_keys.get(key_id).ok_or_else(invalid)?;
+    let message = wpmmcc_protocol::validation_attestation_message(bundle)
+        .map_err(|_| invalid())?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+        .verify(&message, &signature)
+        .map_err(|_| invalid())
+}
+
+fn enforce_validation_bundle(
+    bundle: Option<&ValidationBundle>,
+    required: TemplateValidationLevel,
+    package_sha256: &str,
+    version: &str,
+) -> Result<(), CloudError> {
     let Some(bundle) = bundle else {
         return Err(CloudError::BadRequest(format!(
             "缺少 Validation Bundle：{} 发布至少需要 level={}",
@@ -1932,13 +2070,53 @@ fn enforce_validation_bundle(
             bundle.version
         )));
     }
-    if required == TemplateValidationLevel::EnvLive {
+    if bundle.level == TemplateValidationLevel::EnvLive {
+        if bundle.parser_contract_version != "1.1"
+            || ["os", "arch", "engine_version"]
+                .iter()
+                .any(|key| bundle.host.get(*key).is_none_or(|v| v.trim().is_empty()))
+            || bundle.host.get("engine").map(String::as_str) != Some("docker")
+        {
+            return Err(CloudError::BadRequest(
+                "L-C 需要 parser_contract_version=1.1 及完整本机 Docker 宿主证据".to_string(),
+            ));
+        }
+        let mut services = HashSet::new();
+        let mut containers = HashSet::new();
         let smoke_ok = !bundle.smoke_results.is_empty()
-            && bundle.smoke_results.iter().all(|s| s.passed);
+            && bundle.smoke_results.iter().all(|s| {
+                let id = s.service_id.trim();
+                let primary_matches = s.image_ref.as_ref().is_some_and(|image_ref| {
+                    s.image_digest.as_ref().is_some_and(|image_digest| {
+                        s.containers.iter().any(|container| {
+                            &container.image_ref == image_ref
+                                && &container.image_digest == image_digest
+                        })
+                    })
+                });
+                let containers_ok = !s.containers.is_empty()
+                    && s.containers.iter().all(|container| {
+                        container.container_id.len() == 64
+                            && container.container_id.chars().all(|c| c.is_ascii_hexdigit())
+                            && valid_lc_image_digest(&container.image_digest)
+                            && !container.compose_service.trim().is_empty()
+                            && !container.image_ref.trim().is_empty()
+                            && containers.insert(&container.container_id)
+                    });
+                s.passed
+                    && !id.is_empty()
+                    && !matches!(id, "_noop" | "_engine" | "_harness" | "_cleanup")
+                    && matches!(
+                        s.readiness.as_deref(),
+                        Some("loopback_http+actual_publish" | "docker_container_healthy")
+                    )
+                    && primary_matches
+                    && containers_ok
+                    && services.insert(id)
+            });
         if !smoke_ok {
             return Err(CloudError::BadRequest(
-                "L-C Validation Bundle 需要全部通过的 smoke_results（官方/付费 Fail-Closed）"
-                    .to_string(),
+                "L-C smoke_results 需要全部通过、目标绑定、逐容器镜像身份及明确就绪证据".to_string(),
             ));
         }
     }
@@ -1952,6 +2130,80 @@ fn enforce_validation_bundle(
         return Err(CloudError::BadRequest(
             "Validation Bundle 缺少 client_attestation".to_string(),
         ));
+    }
+    Ok(())
+}
+
+fn valid_lc_image_digest(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())
+    })
+}
+
+// The SHA/level check runs first. Use the same bounded archive scan used for publication
+// so facts about the manifest and services come from the stored bytes, not the caller.
+fn scan_for_publication(
+    pkg_bytes: &[u8],
+    profile: &str,
+    bundle: Option<&ValidationBundle>,
+) -> Result<ScanReport, CloudError> {
+    let report = scan_tplpkg_bytes_with_spec(pkg_bytes, Some(profile), true)?;
+    if let Some(bundle) = bundle {
+        validate_archive_evidence(&report.evidence, bundle)?;
+    }
+    Ok(report)
+}
+
+fn validate_archive_evidence(
+    archive: &ArchiveEvidence,
+    bundle: &ValidationBundle,
+) -> Result<(), CloudError> {
+    if bundle.template_id.trim().is_empty()
+        || archive.template_id.as_deref() != Some(bundle.template_id.as_str())
+    {
+        return Err(CloudError::BadRequest(
+            "Validation Bundle template_id 与 template.json 不一致".to_string(),
+        ));
+    }
+    if archive.version.as_deref() != Some(bundle.version.as_str()) {
+        return Err(CloudError::BadRequest(
+            "Validation Bundle version 与 template.json 不一致".to_string(),
+        ));
+    }
+    if bundle.package_blake3.is_some() && bundle.package_blake3 != archive.content_blake3 {
+        return Err(CloudError::BadRequest(
+            "Validation Bundle package_blake3 与 template.json 不一致".to_string(),
+        ));
+    }
+    if bundle.level != TemplateValidationLevel::EnvLive {
+        return Ok(());
+    }
+
+    let invalid = || {
+        CloudError::BadRequest(
+            "L-C smoke_results 必须对应归档中的 Compose 服务，并覆盖所有必需服务".to_string(),
+        )
+    };
+    let services = archive.services.as_deref().ok_or_else(invalid)?;
+    let mut all_ids = HashSet::new();
+    let mut compose_ids = HashSet::new();
+    let reported: HashSet<&str> = bundle
+        .smoke_results
+        .iter()
+        .map(|smoke| smoke.service_id.as_str())
+        .collect();
+    for svc in services {
+        let id = svc.id.as_str();
+        if !all_ids.insert(id.trim()) || (!svc.optional && (!svc.compose || !reported.contains(id)))
+        {
+            return Err(invalid());
+        }
+        if svc.compose {
+            compose_ids.insert(id);
+        }
+    }
+    if reported.is_empty() || !reported.is_subset(&compose_ids) {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -1989,6 +2241,8 @@ mod validation_bundle_tests {
             detail: None,
             image_ref: None,
             image_digest: None,
+            containers: Vec::new(),
+            readiness: None,
         }];
         bundle.package_sha256 = "deadbeef".into();
         let err = enforce_validation_bundle(
@@ -2002,6 +2256,108 @@ mod validation_bundle_tests {
             matches!(err, CloudError::BadRequest(ref m) if m.contains("package_sha256")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn rejects_empty_placeholder_and_duplicate_lc_smoke_reports() {
+        let pkg_sha = "abc123";
+        let level = TemplateValidationLevel::EnvLive;
+        let mut bundle = synthesize_test_validation_bundle(pkg_sha, "1.0.0", level);
+        let mut service = bundle.smoke_results[0].clone();
+        service.service_id = "web".into();
+        for reports in [
+            vec![],
+            vec![TemplateSmokeResult {
+                service_id: "_noop".into(),
+                ..service.clone()
+            }],
+            vec![service.clone(), service.clone()],
+        ] {
+            bundle.smoke_results = reports;
+            let error = enforce_validation_bundle(Some(&bundle), level, pkg_sha, "1.0.0")
+                .unwrap_err();
+            assert!(matches!(error, CloudError::BadRequest(message) if message.contains("smoke_results")));
+        }
+        bundle.smoke_results = vec![service];
+        enforce_validation_bundle(Some(&bundle), level, pkg_sha, "1.0.0").unwrap();
+    }
+
+    #[test]
+    fn lc_attestation_requires_a_pinned_key_and_detects_all_evidence_tampering() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let trusted = test_validation_public_keys();
+        let valid = synthesize_test_validation_bundle("abc123", "1.0.0", TemplateValidationLevel::EnvLive);
+        verify_validation_attestation(&valid, &trusted).unwrap();
+
+        let mut tampered = valid.clone();
+        tampered.smoke_results[0].containers[0].image_digest = format!("sha256:{}", "3".repeat(64));
+        assert!(verify_validation_attestation(&tampered, &trusted).is_err());
+
+        let mut unsigned = valid.clone();
+        unsigned.client_attestation = Some("wpmmcc-local-validate;signed=false".to_string());
+        assert!(verify_validation_attestation(&unsigned, &trusted).is_err());
+        assert!(verify_validation_attestation(&valid, &std::collections::BTreeMap::new()).is_err());
+
+        let caller_key = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let caller_key = Ed25519KeyPair::from_pkcs8(caller_key.as_ref()).unwrap();
+        let caller_public = caller_key.public_key().as_ref().to_vec();
+        let message = wpmmcc_protocol::validation_attestation_message(&valid).unwrap();
+        let signature = caller_key.sign(&message);
+        let mut self_signed = valid.clone();
+        self_signed.client_attestation = Some(wpmmcc_protocol::format_validation_attestation(
+            &sha256_hex_bytes(&caller_public),
+            &B64.encode(signature.as_ref()),
+        ));
+        let caller_only = std::collections::BTreeMap::from([(
+            sha256_hex_bytes(&caller_public),
+            caller_public,
+        )]);
+        verify_validation_attestation(&self_signed, &caller_only).unwrap();
+        assert!(verify_validation_attestation(&self_signed, &trusted).is_err());
+    }
+
+    #[test]
+    fn archive_binding_requires_all_required_services_and_no_unrelated_results() {
+        use crate::template_scan::ArchiveService;
+
+        let mut bundle =
+            synthesize_test_validation_bundle("abc", "1.0.0", TemplateValidationLevel::EnvLive);
+        let evidence = |id: &str| TemplateSmokeResult {
+            service_id: id.into(),
+            ..bundle.smoke_results[0].clone()
+        };
+        let (web, db, native) = (evidence("web"), evidence("db"), evidence("native"));
+        let service = |id: &str, optional, compose| ArchiveService {
+            id: id.into(),
+            optional,
+            compose,
+        };
+        let mut archive = ArchiveEvidence {
+            template_id: Some(bundle.template_id.clone()),
+            version: Some("1.0.0".into()),
+            content_blake3: None,
+            services: Some(vec![
+                service("web", false, true),
+                service("db", false, true),
+                service("native", true, false),
+            ]),
+        };
+        bundle.smoke_results = vec![web.clone(), db.clone()];
+        validate_archive_evidence(&archive, &bundle).unwrap();
+        for results in [vec![web.clone()], vec![web.clone(), db.clone(), native]] {
+            bundle.smoke_results = results;
+            assert!(validate_archive_evidence(&archive, &bundle).is_err());
+        }
+        bundle.smoke_results = vec![web, db];
+        archive.services.as_mut().unwrap()[2].optional = false;
+        assert!(validate_archive_evidence(&archive, &bundle).is_err());
+        archive.services.as_mut().unwrap()[2].optional = true;
+        archive.version = Some("1.2.0".into());
+        assert!(matches!(
+            validate_archive_evidence(&archive, &bundle),
+            Err(CloudError::BadRequest(message)) if message.contains("version")
+        ));
     }
 }
 
@@ -2130,28 +2486,47 @@ fn extract_meta_from_headers(headers: &HeaderMap) -> Result<NormalizedTemplateMe
     )
 }
 
-fn extract_version_upload_payload(
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<(String, String, Vec<u8>, Option<ValidationBundle>), CloudError> {
-    let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+fn decode_template_package(encoded: &str) -> Result<Vec<u8>, CloudError> {
+    if encoded.len() > MAX_TPLPKG_BASE64_BYTES {
+        return Err(CloudError::TemplateUploadTooLarge);
+    }
+    let decoded = B64
+        .decode(encoded.as_bytes())
+        .map_err(|e| CloudError::BadRequest(format!("tplpkg_b64 Base64 解码失败: {e}")))?;
+    // A padded value at the encoded limit can still decode to 1–2 bytes above the cap.
+    check_tplpkg_size(decoded.len())?;
+    Ok(decoded)
+}
 
-    if content_type.contains("application/json") {
+type TemplateVersionUpload<'a> = (String, String, Cow<'a, [u8]>, Option<ValidationBundle>);
+
+fn is_json_upload(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("application/json"))
+}
+
+fn extract_version_upload_payload<'a>(
+    headers: &HeaderMap,
+    body: &'a [u8],
+) -> Result<TemplateVersionUpload<'a>, CloudError> {
+    if is_json_upload(headers) {
         let req: PublishVersionReq = serde_json::from_slice(body)?;
-        let pkg_bytes = B64
-            .decode(req.tplpkg_b64.as_bytes())
-            .map_err(|e| CloudError::BadRequest(format!("tplpkg_b64 Base64 解码失败: {e}")))?;
-        Ok((req.version, req.changelog, pkg_bytes, req.validation_bundle))
+        let pkg_bytes = decode_template_package(&req.tplpkg_b64)?;
+        Ok((
+            req.version,
+            req.changelog,
+            Cow::Owned(pkg_bytes),
+            req.validation_bundle,
+        ))
     } else {
+        check_tplpkg_size(body.len())?;
         let version = header_decoded(headers, "X-Template-Version")
             .ok_or_else(|| CloudError::BadRequest("缺少 X-Template-Version 请求头".to_string()))?;
         let changelog = header_decoded(headers, "X-Template-Changelog").unwrap_or_default();
         let validation_bundle = parse_validation_bundle_header(headers)?;
-        Ok((version, changelog, body.to_vec(), validation_bundle))
+        Ok((version, changelog, Cow::Borrowed(body), validation_bundle))
     }
 }
 

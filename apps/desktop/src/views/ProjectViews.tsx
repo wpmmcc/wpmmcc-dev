@@ -26,6 +26,7 @@ interface Props {
   profileInfo: ProfileRuntimeInfo | null;
   hwReport: HardwareReport_Serialize | null;
   runningServices: readonly RunningServiceSummaryDto[];
+  servicesError: string | null;
   onSelectProjectDir: (dir: string) => void;
   onProjectsChanged: () => void;
   onProfileChanged: () => void;
@@ -55,6 +56,7 @@ export default function ProjectViews({
   profileInfo,
   hwReport,
   runningServices,
+  servicesError,
   onSelectProjectDir,
   onProjectsChanged,
   onProfileChanged,
@@ -114,13 +116,20 @@ export default function ProjectViews({
           activeProject={activeProject}
           refreshToken={refreshToken}
           runningServices={runningServices}
+          servicesError={servicesError}
+          hwReport={hwReport}
+          onProjectsChanged={onProjectsChanged}
           onNavigateView={onNavigateView}
           onGoMachine={onGoMachine}
         />
       )}
 
       {view === "board" && (
-        <BoardTab projectDir={projectDir} refreshToken={refreshToken} />
+        <BoardTab
+          projectDir={projectDir}
+          projectId={activeProject?.project_id}
+          refreshToken={refreshToken}
+        />
       )}
 
       {view === "preview" && (
@@ -191,6 +200,7 @@ export default function ProjectViews({
           refreshToken={refreshToken}
           profileInfo={profileInfo}
           onProjectsChanged={onProjectsChanged}
+          onNavigateProjectView={onNavigateView}
         />
       )}
 
