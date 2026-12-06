@@ -36,6 +36,12 @@ import {
   uploadBinaryTemplate,
   validateDesktopLoopbackCallback,
 } from "../src/api.ts";
+import {
+  formatCategoryDisplay,
+  getPrimaryGroup,
+  inferPrimaryCategory,
+  TEMPLATE_CATEGORY_TAXONOMY,
+} from "../src/templateTaxonomy.ts";
 
 test("CLI evidence is version- and level-checked and sent on each binary upload path", async () => {
   const bundle = {
@@ -1318,4 +1324,67 @@ test("K28/K29/K30 UI contract checks for apiBase token isolation, logout revocat
   assert.match(sharedSrc, /我的协作邀请/);
   assert.match(sharedSrc, /acceptSharedProjectInvitation/);
   assert.match(sharedSrc, /declineSharedProjectInvitation/);
+});
+
+test("Two-tier template taxonomy and X-Template-Primary-Category / X-Template-Category headers", async () => {
+  assert.equal(TEMPLATE_CATEGORY_TAXONOMY.length, 8);
+  const totalSubs = TEMPLATE_CATEGORY_TAXONOMY.reduce(
+    (sum, group) => sum + group.subcategories.length,
+    0
+  );
+  assert.equal(totalSubs, 33);
+  assert.equal(inferPrimaryCategory("mcp-agent"), "ai-agents");
+  assert.equal(inferPrimaryCategory("embedded-esp32"), "hardware-iot");
+  assert.equal(getPrimaryGroup("ai-agents").subcategories[0].id, "rag");
+  assert.equal(formatCategoryDisplay("ai-agents", "mcp-agent").primaryId, "ai-agents");
+
+  const bundle = {
+    version: "1.0.0",
+    level: "env_live",
+    package_sha256: "b".repeat(64),
+    recipe_valid: true,
+    warnings: [],
+  };
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return Response.json({ ok: true, template_id: "tpl_cat", latest_version: "1.0.0" });
+  };
+  try {
+    await uploadBinaryTemplate("http://127.0.0.1:8787", "tok_u", {
+      slug: "cat-demo",
+      name: "Cat Demo",
+      profile: "web",
+      visibility: "free_public",
+      version: "1.0.0",
+      primary_category: "ai-agents",
+      category: "mcp-agent",
+      validationBundle: bundle,
+      data: new Uint8Array([1, 2, 3]),
+    });
+    await adminUploadOfficialTemplate("http://127.0.0.1:8787", "admin_tok", {
+      slug: "off-cat",
+      name: "Official Cat",
+      profile: "web",
+      version: "1.0.0",
+      primary_category: "data-bi",
+      category: "data-etl",
+      validationBundle: bundle,
+      data: new Uint8Array([4, 5]),
+    });
+    assert.equal(decodeURIComponent(calls[0].init.headers["X-Template-Primary-Category"]), "ai-agents");
+    assert.equal(decodeURIComponent(calls[0].init.headers["X-Template-Category"]), "mcp-agent");
+    assert.equal(decodeURIComponent(calls[1].init.headers["X-Template-Primary-Category"]), "data-bi");
+    assert.equal(decodeURIComponent(calls[1].init.headers["X-Template-Category"]), "data-etl");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  const marketSrc = readFileSync(new URL("../src/components/TemplateMarketPanel.tsx", import.meta.url), "utf8");
+  const adminSrc = readFileSync(new URL("../src/components/AdminConsolePanel.tsx", import.meta.url), "utf8");
+  assert.match(marketSrc, /TEMPLATE_CATEGORY_TAXONOMY/);
+  assert.match(marketSrc, /primaryCategoryFilter/);
+  assert.match(adminSrc, /TEMPLATE_CATEGORY_TAXONOMY/);
+  assert.match(adminSrc, /officialPrimaryCategory/);
 });

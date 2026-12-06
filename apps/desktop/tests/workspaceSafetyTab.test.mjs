@@ -1101,3 +1101,130 @@ test("R-10 & M-04: template pack parses optional migrations JSON and trust-reset
     true
   );
 });
+
+test("Lineage brief_get prefill, two-tier categories, wizard fields, validate, publish & full upgrade review", async () => {
+  const bridge = createFakeBridge();
+  bridge.handlers.dispatch = async (_dir, req) => {
+    if (req.command === "vcs_checkpoint_status") {
+      return okResponse("vcs_checkpoint_status", { checkpoints: [] });
+    }
+    if (req.command === "secret_list_keys") {
+      return okResponse("secret_list_keys", { keys: [] });
+    }
+    if (req.command === "brief_get") {
+      return okResponse("brief_get", {
+        project: {
+          project_id: "proj_lin",
+          slug: "agent-app",
+          name: "Agent App",
+          profile: "ai-llm",
+          mode: "dev_local",
+          governance_level: "soft_advisory",
+          created_at: "2026-12-06T00:00:00Z",
+          spec_frozen: false,
+        },
+        template_lock: {
+          template_id: "mcp-starter",
+          template_version: "2.3.1",
+          origin_kind: "cloud_market",
+          logical_source: "cloud://tpl_mcp@2.3.1",
+          source_path: "/cache/tpl_mcp.tplpkg",
+          managed_files_count: 5,
+          signer_public_key_b64: "SignerPubKeyBase64Value",
+        },
+      });
+    }
+    if (req.command === "template_validate") {
+      return okResponse("template_validate", {
+        passed: true,
+        errors: [],
+        bundle: {
+          schema_version: "1.0",
+          template_id: "mcp-starter",
+          version: "2.3.1",
+          package_sha256: "f".repeat(64),
+          level: "instantiate",
+          recipe_valid: true,
+        },
+      });
+    }
+    if (req.command === "template_cloud_publish") {
+      return okResponse("template_cloud_publish", {
+        template_id: "tpl_pub_1",
+        slug: "mcp-starter",
+        version: "2.3.1",
+        primary_category: "ai-agents",
+        category: "mcp-agent",
+        visibility: "free_public",
+        status: "active",
+        review_status: "approved",
+        is_new_version: false,
+      });
+    }
+    return okResponse(req.command, {});
+  };
+
+  const ctrl = createWorkspaceSafetyController(bridge, { initialProjectDir: "/proj/lineage" });
+  ctrl.mount();
+  ctrl.syncProps("/proj/lineage", 0);
+  await flushMicrotasks();
+
+  // 1. Lineage card & untouched smart prefill from brief_get
+  let snap = ctrl.getSnapshot();
+  assert.equal(snap.templateLock?.template_id, "mcp-starter");
+  assert.equal(snap.templateLock?.origin_kind, "cloud_market");
+  assert.equal(snap.packId, "mcp-starter");
+  assert.equal(snap.packName, "Agent App");
+  assert.equal(snap.packVersion, "2.3.1");
+
+  // 2. Pack sends L1/L2 categories + custom wizard fields + description
+  ctrl.setPackPrimaryCategory("ai-agents");
+  ctrl.setPackCategory("mcp-agent");
+  ctrl.setPackDescription("Custom MCP template");
+  ctrl.setPackWizardFields([
+    {
+      key: "model",
+      title: "LLM Model",
+      field_type: "string",
+      default_value: "gpt-4o",
+      options_csv: "gpt-4o, claude-3.7",
+      required: true,
+    },
+  ]);
+  await ctrl.handlePackTemplate();
+  const packCall = bridge.calls.findLast((c) => c.request.command === "template_pack");
+  assert.equal(packCall.request.params.primary_category, "ai-agents");
+  assert.equal(packCall.request.params.category, "mcp-agent");
+  assert.equal(packCall.request.params.description, "Custom MCP template");
+  assert.equal(packCall.request.params.wizard_fields.length, 1);
+  assert.deepStrictEqual(packCall.request.params.wizard_fields[0].options, ["gpt-4o", "claude-3.7"]);
+
+  // 3. Validate populates inline validation bundle for cloud publish
+  await ctrl.handleValidatePackage();
+  snap = ctrl.getSnapshot();
+  assert.equal(snap.validateReport?.passed, true);
+  assert.ok(snap.publishValidationPath.startsWith("{"));
+
+  // 4. Publish requires L3 confirmation and dispatches template_cloud_publish
+  ctrl.handlePublishToCloud();
+  assert.ok(ctrl.getSnapshot().pendingL3 !== null);
+  await ctrl.runL3Confirmed();
+  const pubCall = bridge.calls.findLast((c) => c.request.command === "template_cloud_publish");
+  assert.equal(pubCall.request.params.primary_category, "ai-agents");
+  assert.equal(pubCall.request.params.category, "mcp-agent");
+  assert.equal(ctrl.getSnapshot().publishResult?.template_id, "tpl_pub_1");
+
+  // 5. Upgrade review forwards accept_delete_paths, accept_renames, and allow_signer_change
+  ctrl.requestTemplateUpgrade(
+    ["workspace.toml"],
+    ["scripts/check.sh"],
+    ["deploy/deprecated.yml"],
+    ["old.yml->new.yml"],
+    true
+  );
+  await ctrl.runL3Confirmed();
+  const upgCall = bridge.calls.findLast((c) => c.request.command === "template_upgrade_with_migrations");
+  assert.deepStrictEqual(upgCall.request.params.accept_delete_paths, ["deploy/deprecated.yml"]);
+  assert.deepStrictEqual(upgCall.request.params.accept_renames, ["old.yml->new.yml"]);
+  assert.equal(upgCall.request.params.allow_signer_change, true);
+});

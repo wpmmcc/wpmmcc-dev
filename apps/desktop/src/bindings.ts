@@ -261,6 +261,35 @@ export type CloudAuthCallbackPayload = {
 	allow_custom_api_url: boolean,
 };
 
+/**  Result returned when publishing a `.tplpkg` or new version directly from Desktop/CLI to Cloud Marketplace. */
+export type CloudTemplatePublishReport = CloudTemplatePublishReport_Serialize | CloudTemplatePublishReport_Deserialize;
+
+/**  Result returned when publishing a `.tplpkg` or new version directly from Desktop/CLI to Cloud Marketplace. */
+export type CloudTemplatePublishReport_Deserialize = {
+	template_id: string,
+	slug?: string,
+	version: string,
+	primary_category?: string,
+	category?: string,
+	visibility?: string,
+	status?: string,
+	review_status?: string,
+	is_new_version?: boolean,
+};
+
+/**  Result returned when publishing a `.tplpkg` or new version directly from Desktop/CLI to Cloud Marketplace. */
+export type CloudTemplatePublishReport_Serialize = {
+	template_id: string,
+	slug: string,
+	version: string,
+	primary_category: string,
+	category: string,
+	visibility: string,
+	status: string,
+	review_status: string,
+	is_new_version: boolean,
+};
+
 /**  Serializable / `tauri-specta` TypeScript DTO view of `CommandDescriptor`. */
 export type CommandDescriptorDto = CommandDescriptorDto_Serialize | CommandDescriptorDto_Deserialize;
 
@@ -427,6 +456,9 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	clean_skeleton?: boolean,
 	extra_managed_paths?: string[],
 	migrations?: TemplateMigrations_Deserialize | null,
+	primary_category?: string | null,
+	category?: string | null,
+	wizard_fields?: TemplateWizardField_Deserialize[],
 } } | { command: "template_preview"; params: {
 	template_path: string,
 } } | { command: "template_import"; params: {
@@ -448,6 +480,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	accept_delete_paths?: string[],
 	accept_renames?: string[],
 	wizard_answers?: { [key in string]: string },
+	allow_signer_change?: boolean,
 } } | 
 /**  Adopt a template into a lockless existing project (managed paths only; Q19). */
 { command: "template_adopt"; params: {
@@ -538,14 +571,35 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "cloud_templates_list"; params: {
 	api_base_url?: string | null,
 	profile?: string | null,
+	primary_category?: string | null,
 	category?: string | null,
 	source?: string | null,
+} } | { command: "cloud_template_preview"; params: {
+	api_base_url?: string | null,
+	template_id: string,
 } } | { command: "cloud_template_install"; params: {
 	api_base_url?: string | null,
 	template_id: string,
 	dest_dir: string,
 	project_name: string,
 	overwrite?: boolean,
+	wizard_answers?: { [key in string]: string },
+} } | { command: "template_cloud_publish"; params: {
+	api_base_url?: string | null,
+	template_path: string,
+	validation_bundle_path?: string | null,
+	target_template_id?: string | null,
+	slug?: string | null,
+	name?: string | null,
+	version?: string | null,
+	description?: string | null,
+	primary_category?: string | null,
+	category?: string | null,
+	visibility?: string | null,
+	changelog?: string | null,
+	tags?: string[],
+	license?: string | null,
+	upstream_url?: string | null,
 } } | { command: "cloud_shared_projects_list" } | { command: "p2p_net_push"; params: {
 	shared_project_id: string,
 	relay_url: string,
@@ -754,6 +808,9 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	clean_skeleton: boolean,
 	extra_managed_paths: string[],
 	migrations: TemplateMigrations_Serialize | null,
+	primary_category: string | null,
+	category: string | null,
+	wizard_fields: TemplateWizardField_Serialize[],
 } } | { command: "template_preview"; params: {
 	template_path: string,
 } } | { command: "template_import"; params: {
@@ -775,6 +832,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	accept_delete_paths: string[],
 	accept_renames: string[],
 	wizard_answers: { [key in string]: string },
+	allow_signer_change: boolean,
 } } | 
 /**  Adopt a template into a lockless existing project (managed paths only; Q19). */
 { command: "template_adopt"; params: {
@@ -865,14 +923,35 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "cloud_templates_list"; params: {
 	api_base_url: string | null,
 	profile: string | null,
+	primary_category: string | null,
 	category: string | null,
 	source: string | null,
+} } | { command: "cloud_template_preview"; params: {
+	api_base_url: string | null,
+	template_id: string,
 } } | { command: "cloud_template_install"; params: {
 	api_base_url: string | null,
 	template_id: string,
 	dest_dir: string,
 	project_name: string,
 	overwrite: boolean,
+	wizard_answers: { [key in string]: string },
+} } | { command: "template_cloud_publish"; params: {
+	api_base_url: string | null,
+	template_path: string,
+	validation_bundle_path: string | null,
+	target_template_id: string | null,
+	slug: string | null,
+	name: string | null,
+	version: string | null,
+	description: string | null,
+	primary_category: string | null,
+	category: string | null,
+	visibility: string | null,
+	changelog: string | null,
+	tags: string[],
+	license: string | null,
+	upstream_url: string | null,
 } } | { command: "cloud_shared_projects_list" } | { command: "p2p_net_push"; params: {
 	shared_project_id: string,
 	relay_url: string,
@@ -1832,6 +1911,33 @@ export type SetupCheckReport_Serialize = {
 	checks: SetupCheckItem_Serialize[],
 };
 
+/**  Summary of the workspace `.template-lock.json` provenance & managed-file binding. */
+export type TemplateLockSummary = TemplateLockSummary_Serialize | TemplateLockSummary_Deserialize;
+
+/**  Summary of the workspace `.template-lock.json` provenance & managed-file binding. */
+export type TemplateLockSummary_Deserialize = {
+	template_id: string,
+	template_version: string,
+	origin_kind?: string | null,
+	logical_source?: string | null,
+	source_path: string,
+	managed_files_count: number,
+	signer_public_key_b64?: string | null,
+	pending_target_version?: string | null,
+};
+
+/**  Summary of the workspace `.template-lock.json` provenance & managed-file binding. */
+export type TemplateLockSummary_Serialize = {
+	template_id: string,
+	template_version: string,
+	origin_kind?: string,
+	logical_source?: string,
+	source_path: string,
+	managed_files_count: number,
+	signer_public_key_b64?: string,
+	pending_target_version?: string,
+};
+
 /**  Optional declarative migration rules stored inside `.tplpkg` (`template.json`). */
 export type TemplateMigrations = TemplateMigrations_Serialize | TemplateMigrations_Deserialize;
 
@@ -1849,6 +1955,41 @@ export type TemplateMigrations_Serialize = {
 export type TemplateRenameRule = {
 	from: string,
 	to: string,
+};
+
+/**  Parameter definition extracted from a template's `wizard.schema.json`. */
+export type TemplateWizardField = TemplateWizardField_Serialize | TemplateWizardField_Deserialize;
+
+/**  Parameter definition extracted from a template's `wizard.schema.json`. */
+export type TemplateWizardField_Deserialize = {
+	key: string,
+	title: string,
+	field_type?: string,
+	default_value?: string | null,
+	options?: string[],
+	required?: boolean,
+	pattern?: string | null,
+	min_length?: number | null,
+	max_length?: number | null,
+	minimum?: number | null,
+	maximum?: number | null,
+	visible_when?: WizardVisibleWhen | null,
+};
+
+/**  Parameter definition extracted from a template's `wizard.schema.json`. */
+export type TemplateWizardField_Serialize = {
+	key: string,
+	title: string,
+	field_type: string,
+	default_value: string | null,
+	options: string[],
+	required: boolean,
+	pattern: string | null,
+	min_length: number | null,
+	max_length: number | null,
+	minimum: number | null,
+	maximum: number | null,
+	visible_when: WizardVisibleWhen | null,
 };
 
 /**  Presence probe result for a host tool or container runtime. */
@@ -1901,6 +2042,12 @@ export type UpdateInstallDto_Serialize = {
 };
 
 export type Value = unknown;
+
+/**  Equality condition controlling whether a wizard field is shown and validated. */
+export type WizardVisibleWhen = {
+	key: string,
+	equals: string,
+};
 
 export type WorkspaceServiceBrief = WorkspaceServiceBrief_Serialize | WorkspaceServiceBrief_Deserialize;
 

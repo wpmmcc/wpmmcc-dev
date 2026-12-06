@@ -84,6 +84,7 @@ pub fn build_cors_layer(origins: &[String]) -> CorsLayer {
             HeaderName::from_static("x-template-visibility"),
             HeaderName::from_static("x-template-version"),
             HeaderName::from_static("x-template-description"),
+            HeaderName::from_static("x-template-primary-category"),
             HeaderName::from_static("x-template-category"),
             HeaderName::from_static("x-template-tags"),
             HeaderName::from_static("x-template-license"),

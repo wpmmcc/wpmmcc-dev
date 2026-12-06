@@ -124,6 +124,7 @@ pub(super) fn run_env_live_smoke_harness(
             overwrite: false,
             require_signature: false,
             wizard_answers: wizard_answers.clone(),
+            ..Default::default()
         };
         crate::template::import_template_with_wizard(
             tplpkg_path,

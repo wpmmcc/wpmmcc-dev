@@ -69,8 +69,8 @@ use wpmmcc_pm_engine::{
     smart_container::{SmartContainerRuleEngine, list_archetype_presets},
     template::{
         TemplateImportOptions, TemplatePackOptions, TemplateUpgradeOptions,
-        adopt_template_with_options, import_template_with_options, import_template_with_wizard,
-        pack_template_with_options, preview_template, upgrade_template_with_options,
+        adopt_template_with_options, import_template_with_wizard, pack_template_with_options,
+        preview_template, read_template_lock_summary, upgrade_template_with_options,
         validate_template,
     },
     github_scan::{
@@ -83,13 +83,15 @@ use wpmmcc_preview_proxy::PreviewProxyServer;
 use wpmmcc_protocol::{
     AdvisoryWarning, AgentAdapterStatus, AgentRunStatus, AssetType, BoardCard, BoardColumn,
     CapabilityCatalogReport, ChangeDeltaCard, ChecklistItem, CloudInvitationItem, CloudP2pSyncReport,
-    CloudSessionInfo, CloudSharedProjectItem, CloudTemplateItem, CommandEnvelope, CommandError,
-    CommandRequest, ContainerRuleAdvisory, ContainerSynthesisInput, DecisionCard, DecisionOption,
-    DiagnosticBundleReport, EnvAction, ErrorCode, EventsPollResponse, ExecutionRecord, IssueRecord,
-    IssueStatus, OperationState, P2pEnvCheckReport, P2pInboxItem, PermissionLevel, PreviewProxyInfo,
-    PreviewTelemetryEvent, PreviewTelemetrySummary, ProjectBriefData, ProjectMode, ProjectProfile,
-    ResponseMeta, RunTargetDef, RunningServiceSummary, SpecDocument, TemplateImportReport,
-    TemplateMigrationManifest, TemplateTrustResetReport, WpmmccProject,
+    CloudSessionInfo, CloudSharedProjectItem, CloudTemplateItem, CloudTemplatePublishReport,
+    CommandEnvelope, CommandError, CommandRequest, ContainerRuleAdvisory,
+    ContainerSynthesisInput, DecisionCard, DecisionOption, DiagnosticBundleReport, EnvAction,
+    ErrorCode, EventsPollResponse, ExecutionRecord, IssueRecord, IssueStatus,
+    MAX_TPLPKG_ARCHIVE_BYTES, OperationState, P2pEnvCheckReport, P2pInboxItem, PermissionLevel,
+    PreviewProxyInfo, PreviewTelemetryEvent, PreviewTelemetrySummary, ProjectBriefData,
+    ProjectMode, ProjectProfile, ResponseMeta, RunTargetDef, RunningServiceSummary, SpecDocument,
+    TemplateImportReport, TemplateMigrationManifest, TemplateTrustResetReport, ValidationBundle,
+    WpmmccProject, normalize_template_category_pair,
 };
 
 pub use profile::{
@@ -737,7 +739,9 @@ impl CommandBus {
                     | CommandRequest::CloudLogin { .. }
                     | CommandRequest::CloudLogout
                     | CommandRequest::CloudTemplatesList { .. }
+                    | CommandRequest::CloudTemplatePreview { .. }
                     | CommandRequest::CloudTemplateInstall { .. }
+                    | CommandRequest::TemplateCloudPublish { .. }
                     | CommandRequest::CloudSharedProjectsList
                     | CommandRequest::P2pIdentity
                     | CommandRequest::P2pSyncInbox { .. }
@@ -1897,6 +1901,8 @@ impl CommandBus {
                     overwrite: *overwrite,
                     require_signature: false,
                     wizard_answers: wizard_answers.clone(),
+                    origin_kind: Some("local_tplpkg".to_string()),
+                    logical_source: None,
                 };
                 return match import_template_with_wizard(
                     Path::new(template_path),
@@ -2100,6 +2106,7 @@ impl CommandBus {
             CommandRequest::CloudTemplatesList {
                 api_base_url,
                 profile,
+                primary_category,
                 category,
                 source,
             } => {
@@ -2107,6 +2114,7 @@ impl CommandBus {
                     .handle_cloud_templates_list(
                         api_base_url.as_deref(),
                         profile.as_deref(),
+                        primary_category.as_deref(),
                         category.as_deref(),
                         source.as_deref(),
                     )
@@ -2116,12 +2124,25 @@ impl CommandBus {
                     Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
                 };
             }
+            CommandRequest::CloudTemplatePreview {
+                api_base_url,
+                template_id,
+            } => {
+                return match self
+                    .handle_cloud_template_preview(api_base_url.as_deref(), template_id)
+                    .await
+                {
+                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
             CommandRequest::CloudTemplateInstall {
                 api_base_url,
                 template_id,
                 dest_dir,
                 project_name,
                 overwrite,
+                wizard_answers,
             } => {
                 return match self
                     .handle_cloud_template_install(
@@ -2130,6 +2151,7 @@ impl CommandBus {
                         dest_dir,
                         project_name,
                         *overwrite,
+                        wizard_answers,
                     )
                     .await
                 {
@@ -2140,6 +2162,47 @@ impl CommandBus {
                         vec![],
                         started,
                     ),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::TemplateCloudPublish {
+                api_base_url,
+                template_path,
+                validation_bundle_path,
+                target_template_id,
+                slug,
+                name,
+                version,
+                description,
+                primary_category,
+                category,
+                visibility,
+                changelog,
+                tags,
+                license,
+                upstream_url,
+            } => {
+                return match self
+                    .handle_template_cloud_publish(
+                        api_base_url.as_deref(),
+                        template_path,
+                        validation_bundle_path.as_deref(),
+                        target_template_id.as_deref(),
+                        slug.as_deref(),
+                        name.as_deref(),
+                        version.as_deref(),
+                        description.as_deref(),
+                        primary_category.as_deref(),
+                        category.as_deref(),
+                        visibility.as_deref(),
+                        changelog.as_deref(),
+                        tags,
+                        license.as_deref(),
+                        upstream_url.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
                     Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
                 };
             }
@@ -3347,6 +3410,9 @@ impl CommandBus {
                 clean_skeleton,
                 extra_managed_paths,
                 migrations,
+                primary_category,
+                category,
+                wizard_fields,
             } => match validate_template_migrations(migrations) {
                 Err(e) => Err(e),
                 Ok(validated_migrations) => {
@@ -3359,6 +3425,9 @@ impl CommandBus {
                                 extra_managed_paths,
                                 include_deploy_managed: true,
                                 migrations: validated_migrations,
+                                primary_category,
+                                category,
+                                custom_wizard_fields: wizard_fields,
                             };
                             match pack_template_with_options(
                                 &project_root,
@@ -3392,6 +3461,7 @@ impl CommandBus {
                     accept_conflicts,
                     accept_new_managed_paths,
                     wizard_answers,
+                    enforce_same_signer: true,
                     ..Default::default()
                 };
                 self.handle_template_upgrade_inner(
@@ -3408,6 +3478,7 @@ impl CommandBus {
                 accept_delete_paths,
                 accept_renames,
                 wizard_answers,
+                allow_signer_change,
             } => {
                 let upg_opts = TemplateUpgradeOptions {
                     accept_conflicts,
@@ -3415,6 +3486,8 @@ impl CommandBus {
                     accept_delete_paths,
                     accept_renames,
                     wizard_answers,
+                    enforce_same_signer: true,
+                    allow_signer_change,
                 };
                 self.handle_template_upgrade_inner(
                     &project_root,
@@ -3666,7 +3739,9 @@ impl CommandBus {
             | CommandRequest::CloudLogin { .. }
             | CommandRequest::CloudLogout
             | CommandRequest::CloudTemplatesList { .. }
+            | CommandRequest::CloudTemplatePreview { .. }
             | CommandRequest::CloudTemplateInstall { .. }
+            | CommandRequest::TemplateCloudPublish { .. }
             | CommandRequest::CloudSharedProjectsList
             | CommandRequest::P2pIdentity
             | CommandRequest::P2pSyncInbox { .. }
@@ -4816,6 +4891,7 @@ impl CommandBus {
 
         let hw_summary = self.get_cached_hardware_report();
         let docker_readiness = hw_summary.docker_status.as_ref().map(|d| d.state.clone());
+        let template_lock = read_template_lock_summary(root);
         let brief = ProjectBriefData {
             project: project.clone(),
             spec,
@@ -4824,6 +4900,7 @@ impl CommandBus {
             board_cards_count: cards.len() as u32,
             hardware_summary: Some(hw_summary),
             docker_readiness,
+            template_lock,
             advisory_notes,
             secret_keys,
             port_leases,
@@ -8235,6 +8312,7 @@ impl CommandBus {
         &self,
         api_base_url: Option<&str>,
         profile: Option<&str>,
+        primary_category: Option<&str>,
         category: Option<&str>,
         source: Option<&str>,
     ) -> Result<serde_json::Value, CommandError> {
@@ -8243,6 +8321,9 @@ impl CommandBus {
         let mut query_params: Vec<(&str, &str)> = Vec::new();
         if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
             query_params.push(("profile", p));
+        }
+        if let Some(pc) = primary_category.map(str::trim).filter(|s| !s.is_empty()) {
+            query_params.push(("primary_category", pc));
         }
         if let Some(c) = category.map(str::trim).filter(|s| !s.is_empty()) {
             query_params.push(("category", c));
@@ -8284,21 +8365,12 @@ impl CommandBus {
         }))
     }
 
-    async fn handle_cloud_template_install(
+    async fn fetch_and_verify_cloud_tplpkg(
         &self,
         api_base_url: Option<&str>,
         template_id: &str,
-        dest_dir: &str,
-        project_name: &str,
-        overwrite: bool,
-    ) -> Result<TemplateImportReport, CommandError> {
+    ) -> Result<(String, String, PathBuf, String, bool), CommandError> {
         let clean_tpl_id = validate_safe_remote_id(template_id, "template_id")?;
-        let clean_dest = dest_dir.trim();
-        let clean_name = project_name.trim();
-        if clean_dest.is_empty() || clean_name.is_empty() {
-            return Err(invalid_params("安装目标目录与项目名称均不能为空"));
-        }
-
         let base = self.resolve_cloud_api_base_url(api_base_url);
         let acquire_url = format!("{base}/v1/templates/{clean_tpl_id}/acquire");
         let client = build_http_client(60)?;
@@ -8478,30 +8550,76 @@ impl CommandBus {
             self.pin_template_registry_pubkey(&base, &trusted_pub)?;
         }
 
-        let tmp_pkg = std::env::temp_dir().join(format!(
-            "wpmmcc-cloud-tpl-{}.tplpkg",
-            Uuid::new_v4().simple()
-        ));
+        let cache_dir = self.profile.data_dir.join("cache").join("cloud-templates");
+        fs::create_dir_all(&cache_dir)
+            .map_err(|e| internal_err(&format!("创建云端模板缓存目录失败: {e}")))?;
+        let cached_pkg = cache_dir.join(format!("{actual_sha256}.tplpkg"));
+        let tmp_pkg = cache_dir.join(format!(".dl-{}.tmp", Uuid::new_v4().simple()));
         let guard = TempFileGuard::new(tmp_pkg.clone());
         fs::write(&tmp_pkg, &pkg_bytes)
             .map_err(|e| internal_err(&format!("写入临时模板包失败: {e}")))?;
+        fs::rename(&tmp_pkg, &cached_pkg)
+            .map_err(|e| internal_err(&format!("提交云端模板缓存文件失败: {e}")))?;
+        drop(guard);
 
-        let rep = import_template_with_options(
-            &tmp_pkg,
+        let is_official_trusted = is_official_cloud_api_base(&base) && acquired.is_official;
+        Ok((clean_tpl_id, base, cached_pkg, version, is_official_trusted))
+    }
+
+    async fn handle_cloud_template_preview(
+        &self,
+        api_base_url: Option<&str>,
+        template_id: &str,
+    ) -> Result<wpmmcc_protocol::TemplatePreviewReport, CommandError> {
+        let (_, _, cached_pkg, _, _) = self
+            .fetch_and_verify_cloud_tplpkg(api_base_url, template_id)
+            .await?;
+        let path_clone = cached_pkg.clone();
+        tokio::task::spawn_blocking(move || preview_template(&path_clone))
+            .await
+            .map_err(|e| internal_err(&format!("云端模板预览任务异常: {e}")))?
+            .map_err(pm_err_to_cmd_err)
+    }
+
+    async fn handle_cloud_template_install(
+        &self,
+        api_base_url: Option<&str>,
+        template_id: &str,
+        dest_dir: &str,
+        project_name: &str,
+        overwrite: bool,
+        wizard_answers: &BTreeMap<String, String>,
+    ) -> Result<TemplateImportReport, CommandError> {
+        let clean_dest = dest_dir.trim();
+        let clean_name = project_name.trim();
+        if clean_dest.is_empty() || clean_name.is_empty() {
+            return Err(invalid_params("安装目标目录与项目名称均不能为空"));
+        }
+
+        let (clean_tpl_id, _base, cached_pkg, version, is_official_trusted) = self
+            .fetch_and_verify_cloud_tplpkg(api_base_url, template_id)
+            .await?;
+
+        let imp_opts = TemplateImportOptions {
+            overwrite,
+            require_signature: false,
+            wizard_answers: wizard_answers.clone(),
+            origin_kind: Some("cloud_market".to_string()),
+            logical_source: Some(format!("cloud://{clean_tpl_id}@{version}")),
+        };
+        let rep = import_template_with_wizard(
+            &cached_pkg,
             Path::new(clean_dest),
             clean_name,
-            false,
             &[],
-            overwrite,
+            &imp_opts,
         )
         .map_err(pm_err_to_cmd_err)?;
-        drop(guard);
 
         let dest = PathBuf::from(&rep.project_dir);
         let _ = ensure_wpmmcc_dev_gitignore(&dest);
         self.echo_suppressor.mark_self_write(&dest);
         let _ = self.index.reindex_project_from_fs(&dest);
-        let is_official_trusted = is_official_cloud_api_base(&base) && acquired.is_official;
         let _ = self.index.set_project_origin_and_trust(
             &rep.project.project_id,
             if is_official_trusted {
@@ -8518,6 +8636,231 @@ impl CommandBus {
         );
 
         Ok(rep)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_template_cloud_publish(
+        &self,
+        api_base_url: Option<&str>,
+        template_path: &str,
+        validation_bundle_path: Option<&str>,
+        target_template_id: Option<&str>,
+        slug: Option<&str>,
+        name: Option<&str>,
+        version: Option<&str>,
+        description: Option<&str>,
+        primary_category: Option<&str>,
+        category: Option<&str>,
+        visibility: Option<&str>,
+        changelog: Option<&str>,
+        tags: &[String],
+        license: Option<&str>,
+        upstream_url: Option<&str>,
+    ) -> Result<CloudTemplatePublishReport, CommandError> {
+        let base = self.resolve_cloud_api_base_url(api_base_url);
+        let Some(token) = self.optional_cloud_token(&base) else {
+            return Err(CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: "发布模板到云端市场需要先登录账号（含会员发布权限校验）".to_string(),
+                hint: "请先在账号页完成云端登录（`wpmmcc-dev cloud login` / PKCE 授权）。"
+                    .to_string(),
+                retryable: false,
+            });
+        };
+
+        let pkg_path = Path::new(template_path.trim());
+        if !pkg_path.is_file() {
+            return Err(invalid_params(&format!(
+                "找不到待发布的 .tplpkg 模板包: {}",
+                pkg_path.display()
+            )));
+        }
+        let preview = preview_template(pkg_path).map_err(pm_err_to_cmd_err)?;
+        if !preview.safe_to_import || !preview.recipe_valid {
+            return Err(CommandError {
+                code: ErrorCode::ValidationFailed,
+                message: "模板安全扫描或工程配方校验未通过，禁止上传云端市场".to_string(),
+                hint: preview.safety_warnings.join("; "),
+                retryable: false,
+            });
+        }
+        let pkg_bytes = fs::read(pkg_path)
+            .map_err(|e| internal_err(&format!("读取模板包文件失败: {e}")))?;
+        if pkg_bytes.len() > MAX_TPLPKG_ARCHIVE_BYTES {
+            return Err(invalid_params("模板包超过 64 MiB 发布上限，请精简后再试"));
+        }
+
+        let bundle_json_str: Option<String> = match validation_bundle_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(path_str) => {
+                let raw = if path_str.starts_with('{') {
+                    path_str.to_string()
+                } else {
+                    fs::read_to_string(path_str).map_err(|e| {
+                        invalid_params(&format!("读取验证凭据 validation_bundle 失败 ({path_str}): {e}"))
+                    })?
+                };
+                let parsed: ValidationBundle = serde_json::from_str(&raw).map_err(|e| {
+                    invalid_params(&format!("validation_bundle JSON 格式无效: {e}"))
+                })?;
+                Some(serde_json::to_string(&parsed).map_err(|e| internal_err(&e.to_string()))?)
+            }
+            None => None,
+        };
+
+        let resolved_ver = version
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(preview.manifest.version.as_str())
+            .to_string();
+
+        let client = build_http_client(90)?;
+        let (resp, is_new_version, fallback_primary, fallback_leaf, fallback_vis) =
+            if let Some(target_id) = target_template_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let clean_id = validate_safe_remote_id(target_id, "target_template_id")?;
+                let url = format!("{base}/v1/templates/{clean_id}/versions");
+                let mut req = client
+                    .post(&url)
+                    .bearer_auth(&token)
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-Template-Version", encode_header_component(&resolved_ver));
+                if let Some(cl) = changelog.map(str::trim).filter(|s| !s.is_empty()) {
+                    req = req.header("X-Template-Changelog", encode_header_component(cl));
+                }
+                if let Some(ref b) = bundle_json_str {
+                    req = req.header("X-Validation-Bundle", encode_header_component(b));
+                }
+                let r = req
+                    .body(pkg_bytes)
+                    .send()
+                    .await
+                    .map_err(|e| cloud_transport_err("上传云端模板新版本", &e))?;
+                (r, true, String::new(), String::new(), String::new())
+            } else {
+                let resolved_slug = slug
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(preview.manifest.template_id.as_str())
+                    .to_string();
+                let resolved_name = name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(preview.manifest.name.as_str())
+                    .to_string();
+                let resolved_desc = description
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(preview.manifest.description.as_str())
+                    .to_string();
+                let resolved_vis = visibility
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("free_public")
+                    .to_string();
+                let (resolved_primary, resolved_leaf) = normalize_template_category_pair(
+                    primary_category.or(preview.manifest.primary_category.as_deref()),
+                    category.or(preview.manifest.category.as_deref()),
+                );
+                let url = format!("{base}/v1/templates/upload");
+                let mut req = client
+                    .post(&url)
+                    .bearer_auth(&token)
+                    .header("Content-Type", "application/octet-stream")
+                    .header("X-Template-Slug", encode_header_component(&resolved_slug))
+                    .header("X-Template-Name", encode_header_component(&resolved_name))
+                    .header(
+                        "X-Template-Profile",
+                        encode_header_component(preview.manifest.profile.as_str()),
+                    )
+                    .header("X-Template-Visibility", encode_header_component(&resolved_vis))
+                    .header("X-Template-Version", encode_header_component(&resolved_ver))
+                    .header(
+                        "X-Template-Primary-Category",
+                        encode_header_component(&resolved_primary),
+                    )
+                    .header("X-Template-Category", encode_header_component(&resolved_leaf));
+                if !resolved_desc.is_empty() {
+                    req = req.header("X-Template-Description", encode_header_component(&resolved_desc));
+                }
+                let joined_tags: Vec<String> = tags
+                    .iter()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                if !joined_tags.is_empty() {
+                    req = req.header(
+                        "X-Template-Tags",
+                        encode_header_component(&joined_tags.join(",")),
+                    );
+                }
+                if let Some(lic) = license.map(str::trim).filter(|s| !s.is_empty()) {
+                    req = req.header("X-Template-License", encode_header_component(lic));
+                }
+                if let Some(up) = upstream_url.map(str::trim).filter(|s| !s.is_empty()) {
+                    req = req.header("X-Template-Upstream-Url", encode_header_component(up));
+                }
+                if let Some(ref b) = bundle_json_str {
+                    req = req.header("X-Validation-Bundle", encode_header_component(b));
+                }
+                let r = req
+                    .body(pkg_bytes)
+                    .send()
+                    .await
+                    .map_err(|e| cloud_transport_err("发布模板到云端市场", &e))?;
+                (r, false, resolved_primary, resolved_leaf, resolved_vis)
+            };
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_cloud_http_error(status, &body, "发布云端模板失败"));
+        }
+
+        let val: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| internal_err(&format!("解析云端模板发布响应失败: {e}")))?;
+
+        let report = CloudTemplatePublishReport {
+            template_id: val["template_id"].as_str().unwrap_or_default().to_string(),
+            slug: slug
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(preview.manifest.template_id.as_str())
+                .to_string(),
+            version: val["latest_version"]
+                .as_str()
+                .or_else(|| val["version"].as_str())
+                .unwrap_or(&resolved_ver)
+                .to_string(),
+            primary_category: val["primary_category"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&fallback_primary)
+                .to_string(),
+            category: val["category"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&fallback_leaf)
+                .to_string(),
+            visibility: val["visibility"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&fallback_vis)
+                .to_string(),
+            status: val["status"].as_str().unwrap_or_default().to_string(),
+            review_status: val["review_status"].as_str().unwrap_or_default().to_string(),
+            is_new_version,
+        };
+
+        self.emit(
+            "template.cloud_published",
+            None,
+            format!("{}@{}", report.template_id, report.version),
+        );
+        Ok(report)
     }
 
     fn trusted_template_registries_path(&self) -> PathBuf {
@@ -11285,6 +11628,18 @@ fn l3_ticket_signing_payload(
     expires_at_ms: i64,
 ) -> String {
     format!("{ticket_id}|{command_id}|{project_scope}|{params_sha256}|{expires_at_ms}")
+}
+
+fn encode_header_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn validate_template_migrations(
@@ -14951,6 +15306,24 @@ mod tests {
                 dest_dir: home.join("cloud-tpl-dest").to_string_lossy().to_string(),
                 project_name: "Cloud Demo".into(),
                 overwrite: false,
+                wizard_answers: BTreeMap::new(),
+            },
+            CommandRequest::TemplateCloudPublish {
+                api_base_url: Some("http://127.0.0.1:8787".into()),
+                template_path: home.join("missing.tplpkg").to_string_lossy().to_string(),
+                validation_bundle_path: None,
+                target_template_id: None,
+                slug: Some("demo".into()),
+                name: Some("Demo".into()),
+                version: Some("1.0.0".into()),
+                description: None,
+                primary_category: None,
+                category: None,
+                visibility: None,
+                changelog: None,
+                tags: vec![],
+                license: None,
+                upstream_url: None,
             },
             CommandRequest::P2pNetPull {
                 shared_project_id: "shr_1".into(),
@@ -14969,6 +15342,7 @@ mod tests {
                 accept_delete_paths: vec![],
                 accept_renames: vec![],
                 wizard_answers: BTreeMap::new(),
+                allow_signer_change: false,
             },
             CommandRequest::TemplateTrustReset { registry_url: None },
             CommandRequest::CloudAuthExchangeCode {
@@ -15393,6 +15767,9 @@ mod tests {
                     clean_skeleton: true,
                     extra_managed_paths: vec![],
                     migrations: None,
+                    primary_category: None,
+                    category: None,
+                    wizard_fields: vec![],
                 },
             )
             .await;
@@ -15927,6 +16304,7 @@ mod tests {
                 CommandRequest::CloudTemplatesList {
                     api_base_url: Some(api_url.clone()),
                     profile: None,
+                    primary_category: None,
                     category: None,
                     source: None,
                 },
@@ -15946,6 +16324,7 @@ mod tests {
                 CommandRequest::CloudTemplatesList {
                     api_base_url: Some(api_url.clone()),
                     profile: Some("web".into()),
+                    primary_category: None,
                     category: Some("cms & docs".into()),
                     source: Some("official".into()),
                 },
@@ -15973,6 +16352,7 @@ mod tests {
                     dest_dir: dest_rel.to_string_lossy().to_string(),
                     project_name: "Rel App".into(),
                 overwrite: false,
+                    wizard_answers: BTreeMap::new(),
                 },
             )
             .await;
@@ -16015,6 +16395,7 @@ mod tests {
                 CommandRequest::CloudTemplatesList {
                     api_base_url: None,
                     profile: None,
+                    primary_category: None,
                     category: None,
                     source: None,
                 },
@@ -16048,6 +16429,7 @@ mod tests {
                     dest_dir: dest_s3.to_string_lossy().to_string(),
                     project_name: "S3 App".into(),
                 overwrite: false,
+                    wizard_answers: BTreeMap::new(),
                 },
             )
             .await;
@@ -19424,6 +19806,7 @@ echo "mock-compose-ok"
                     dest_dir: home.join("dest-missing").to_string_lossy().to_string(),
                     project_name: "Missing Sig".into(),
                 overwrite: false,
+                    wizard_answers: BTreeMap::new(),
                 },
             )
             .await;
@@ -19442,6 +19825,7 @@ echo "mock-compose-ok"
                     dest_dir: home.join("dest-tampered").to_string_lossy().to_string(),
                     project_name: "Tampered".into(),
                 overwrite: false,
+                    wizard_answers: BTreeMap::new(),
                 },
             )
             .await;
@@ -19461,6 +19845,7 @@ echo "mock-compose-ok"
                     dest_dir: home.join("dest-unpinned").to_string_lossy().to_string(),
                     project_name: "Unpinned".into(),
                     overwrite: false,
+                    wizard_answers: BTreeMap::new(),
                 },
             )
             .await;
@@ -19481,6 +19866,7 @@ echo "mock-compose-ok"
                     dest_dir: home.join("dest-ok").to_string_lossy().to_string(),
                     project_name: "Valid Signed".into(),
                     overwrite: false,
+                    wizard_answers: BTreeMap::new(),
                 },
             )
             .await;
@@ -19499,6 +19885,7 @@ echo "mock-compose-ok"
                     dest_dir: home.join("dest-swap").to_string_lossy().to_string(),
                     project_name: "Key Swap".into(),
                 overwrite: false,
+                    wizard_answers: BTreeMap::new(),
                 },
             )
             .await;
@@ -19517,6 +19904,7 @@ echo "mock-compose-ok"
                     dest_dir: home.join("dest-hdr").to_string_lossy().to_string(),
                     project_name: "Header Sig".into(),
                 overwrite: false,
+                    wizard_answers: BTreeMap::new(),
                 },
             )
             .await;
@@ -22995,6 +23383,9 @@ echo "mock-compose-ok"
                     clean_skeleton: true,
                     extra_managed_paths: vec!["deploy/Caddyfile".into()],
                     migrations: None,
+                    primary_category: None,
+                    category: None,
+                    wizard_fields: vec![],
                 },
             )
             .await;
@@ -23034,6 +23425,9 @@ echo "mock-compose-ok"
                     clean_skeleton: true,
                     extra_managed_paths: vec!["deploy/Caddyfile".into()],
                     migrations: None,
+                    primary_category: None,
+                    category: None,
+                    wizard_fields: vec![],
                 },
             )
             .await;
@@ -24670,6 +25064,9 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                             to: "deploy/old.yml".into(),
                         }],
                     }),
+                    primary_category: None,
+                    category: None,
+                    wizard_fields: vec![],
                 },
             )
             .await;
@@ -24694,6 +25091,9 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                             to: "deploy/new.yml".into(),
                         }],
                     }),
+                    primary_category: None,
+                    category: None,
+                    wizard_fields: vec![],
                 },
             )
             .await;
@@ -24713,6 +25113,9 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                     clean_skeleton: true,
                     extra_managed_paths: vec!["deploy/old.yml".into()],
                     migrations: None,
+                    primary_category: None,
+                    category: None,
+                    wizard_fields: vec![],
                 },
             )
             .await
@@ -24754,6 +25157,9 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                             to: "deploy/new.yml".into(),
                         }],
                     }),
+                    primary_category: None,
+                    category: None,
+                    wizard_fields: vec![],
                 },
             )
             .await;
@@ -24773,6 +25179,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                     accept_delete_paths: vec![],
                     accept_renames: vec!["deploy/old.yml->deploy/new.yml".into()],
                     wizard_answers: BTreeMap::new(),
+                    allow_signer_change: false,
                 },
             )
             .await;
@@ -26411,6 +26818,342 @@ compose_service = "db"
             vec!["postgres:16.4-alpine".to_string(), "redis:7.4-alpine".to_string()]
         );
 
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn cloud_publish_preview_install_with_answers_and_brief_lineage() {
+        use axum::{
+            Json, Router,
+            body::Bytes,
+            extract::{Path as AxumPath, State},
+            http::{HeaderMap, StatusCode},
+            routing::{get, post},
+        };
+        use std::sync::Mutex;
+        use tokio::net::TcpListener;
+
+        let home = temp_dir("bus-cloud-pub-prev-inst");
+        let author = home.join("author");
+        let dest = home.join("consumer");
+        let pkg_path = home.join("agent-starter.tplpkg");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("cloudpub")));
+
+        // 1. Initialize author repo with a parameterized AGENTS.md and pack with L1/L2 + custom wizard_fields
+        assert!(
+            bus.dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: author.to_string_lossy().to_string(),
+                    name: "AgentStarter".into(),
+                    profile: ProjectProfile::AiLlm,
+                    overwrite: false,
+                },
+            )
+            .await
+            .ok
+        );
+        fs::write(
+            author.join("AGENTS.md"),
+            "# {{PROJECT_NAME}} Vector={{vector_db}}\n",
+        )
+        .unwrap();
+
+        let pack_rep = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&author),
+                CommandRequest::TemplatePack {
+                    output_path: pkg_path.to_string_lossy().to_string(),
+                    template_id: "agent-starter".into(),
+                    name: "Agent Starter".into(),
+                    version: "1.0.0".into(),
+                    description: "MCP + Vector DB starter".into(),
+                    clean_skeleton: true,
+                    extra_managed_paths: vec![],
+                    migrations: None,
+                    primary_category: Some("ai-agents".into()),
+                    category: Some("mcp-agent".into()),
+                    wizard_fields: vec![wpmmcc_protocol::TemplateWizardField {
+                        key: "vector_db".into(),
+                        title: "Vector DB".into(),
+                        field_type: "string".into(),
+                        default_value: Some("pgvector".into()),
+                        options: vec!["pgvector".into(), "qdrant".into()],
+                        required: true,
+                        pattern: None,
+                        min_length: None,
+                        max_length: None,
+                        minimum: None,
+                        maximum: None,
+                        visible_when: None,
+                    }],
+                },
+            )
+            .await;
+        assert!(pack_rep.ok, "template_pack failed: {:?}", pack_rep.error);
+
+        // 2. Validate package (instantiate) and capture inline ValidationBundle JSON
+        let val_rep = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateValidate {
+                    template_path: pkg_path.to_string_lossy().to_string(),
+                    level: "instantiate".into(),
+                    wizard_answers: BTreeMap::from([("vector_db".to_string(), "pgvector".to_string())]),
+                },
+            )
+            .await;
+        assert!(val_rep.ok, "template_validate failed: {:?}", val_rep.error);
+        let val_parsed: wpmmcc_protocol::TemplateValidateReport =
+            serde_json::from_value(val_rep.data.unwrap()).unwrap();
+        assert!(val_parsed.passed);
+        let inline_bundle_json = serde_json::to_string(&val_parsed.bundle).unwrap();
+
+        // 3. Spin up local mock Cloud API recording uploads and serving signed CDN downloads
+        #[derive(Clone)]
+        struct MockState {
+            signer: Arc<DeviceIdentity>,
+            uploaded_pkg: Arc<Mutex<Option<Vec<u8>>>>,
+            uploaded_headers: Arc<Mutex<Vec<(String, String)>>>,
+            version_hits: Arc<Mutex<u32>>,
+        }
+        let st = MockState {
+            signer: Arc::new(DeviceIdentity::generate_ephemeral().unwrap()),
+            uploaded_pkg: Arc::new(Mutex::new(None)),
+            uploaded_headers: Arc::new(Mutex::new(Vec::new())),
+            version_hits: Arc::new(Mutex::new(0)),
+        };
+        let pub_b64 = st.signer.public_key_b64.clone();
+        let headers_cap = st.uploaded_headers.clone();
+        let ver_hits_cap = st.version_hits.clone();
+
+        let app = Router::new()
+            .route(
+                "/v1/me",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "user_id": "u_author",
+                        "email": "author@test.local",
+                        "is_paid_member": true
+                    }))
+                }),
+            )
+            .route(
+                "/v1/templates/upload",
+                post(|State(s): State<MockState>, hdrs: HeaderMap, body: Bytes| async move {
+                    let mut rec = s.uploaded_headers.lock().unwrap();
+                    for (k, v) in hdrs.iter() {
+                        if let Ok(vs) = v.to_str() {
+                            rec.push((k.as_str().to_ascii_lowercase(), vs.to_string()));
+                        }
+                    }
+                    *s.uploaded_pkg.lock().unwrap() = Some(body.to_vec());
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "template_id": "tpl_bus_cloud",
+                        "latest_version": "1.0.0",
+                        "primary_category": "ai-agents",
+                        "category": "mcp-agent",
+                        "visibility": "free_public",
+                        "status": "active",
+                        "review_status": "approved"
+                    }))
+                }),
+            )
+            .route(
+                "/v1/templates/{id}/versions",
+                post(
+                    |State(s): State<MockState>, AxumPath(id): AxumPath<String>, _body: Bytes| async move {
+                        *s.version_hits.lock().unwrap() += 1;
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "template_id": id,
+                            "latest_version": "1.0.1",
+                            "status": "active",
+                            "review_status": "approved"
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/v1/templates/{id}/acquire",
+                post(|State(s): State<MockState>, AxumPath(id): AxumPath<String>| async move {
+                    let bytes = s.uploaded_pkg.lock().unwrap().clone().unwrap_or_default();
+                    let sha = sha256_hex_bytes(&bytes);
+                    let msg = format!("wpmmcc-cloud-tpl-v1\n{id}\n1.0.0\n{sha}");
+                    let sig = s.signer.sign(msg.as_bytes());
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "version": "1.0.0",
+                        "package_sha256": sha,
+                        "package_signature_b64": test_b64_encode(&sig),
+                        "registry_public_key_b64": s.signer.public_key_b64,
+                        "download_url": format!("/v1/cdn/{id}")
+                    }))
+                }),
+            )
+            .route(
+                "/v1/cdn/{id}",
+                get(|State(s): State<MockState>| async move {
+                    let bytes = s.uploaded_pkg.lock().unwrap().clone().unwrap_or_default();
+                    (StatusCode::OK, bytes)
+                }),
+            )
+            .with_state(st);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let login = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudLogin {
+                    api_base_url: api_url.clone(),
+                    email: "author@test.local".into(),
+                    access_token: "tok_demo".into(),
+                },
+            )
+            .await;
+        assert!(login.ok, "cloud_login failed: {:?}", login.error);
+
+        // 4. Publish new template with inline validation bundle & L1/L2 categories
+        let pub1 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateCloudPublish {
+                    api_base_url: Some(api_url.clone()),
+                    template_path: pkg_path.to_string_lossy().to_string(),
+                    validation_bundle_path: Some(inline_bundle_json),
+                    target_template_id: None,
+                    slug: Some("agent-starter".into()),
+                    name: Some("Agent Starter".into()),
+                    version: Some("1.0.0".into()),
+                    description: Some("MCP + Vector DB starter".into()),
+                    primary_category: Some("ai-agents".into()),
+                    category: Some("mcp-agent".into()),
+                    visibility: Some("free_public".into()),
+                    changelog: None,
+                    tags: vec!["ai".into(), "mcp".into()],
+                    license: Some("Apache-2.0".into()),
+                    upstream_url: None,
+                },
+            )
+            .await;
+        assert!(pub1.ok, "template_cloud_publish failed: {:?}", pub1.error);
+        let pub1_rep: wpmmcc_protocol::CloudTemplatePublishReport =
+            serde_json::from_value(pub1.data.unwrap()).unwrap();
+        assert_eq!(pub1_rep.template_id, "tpl_bus_cloud");
+        assert_eq!(pub1_rep.primary_category, "ai-agents");
+        assert_eq!(pub1_rep.category, "mcp-agent");
+        assert!(!pub1_rep.is_new_version);
+
+        {
+            let h = headers_cap.lock().unwrap();
+            assert!(h.iter().any(|(k, v)| k == "x-template-primary-category" && v == "ai-agents"));
+            assert!(h.iter().any(|(k, v)| k == "x-template-category" && v == "mcp-agent"));
+            assert!(h.iter().any(|(k, _)| k == "x-validation-bundle"));
+        }
+
+        // Publish incremental version update
+        let pub2 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateCloudPublish {
+                    api_base_url: Some(api_url.clone()),
+                    template_path: pkg_path.to_string_lossy().to_string(),
+                    validation_bundle_path: None,
+                    target_template_id: Some("tpl_bus_cloud".into()),
+                    slug: None,
+                    name: None,
+                    version: Some("1.0.1".into()),
+                    description: None,
+                    primary_category: None,
+                    category: None,
+                    visibility: None,
+                    changelog: Some("hotfix".into()),
+                    tags: vec![],
+                    license: None,
+                    upstream_url: None,
+                },
+            )
+            .await;
+        assert!(pub2.ok, "template_cloud_publish new version failed: {:?}", pub2.error);
+        let pub2_rep: wpmmcc_protocol::CloudTemplatePublishReport =
+            serde_json::from_value(pub2.data.unwrap()).unwrap();
+        assert!(pub2_rep.is_new_version);
+        assert_eq!(*ver_hits_cap.lock().unwrap(), 1);
+
+        // 5. Preview cloud template (PureRead) after pinning registry pubkey -> returns custom wizard_fields
+        bus.pin_template_registry_pubkey(&api_url, &pub_b64).unwrap();
+        let prev = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudTemplatePreview {
+                    api_base_url: Some(api_url.clone()),
+                    template_id: "tpl_bus_cloud".into(),
+                },
+            )
+            .await;
+        assert!(prev.ok, "cloud_template_preview failed: {:?}", prev.error);
+        let prev_rep: wpmmcc_protocol::TemplatePreviewReport =
+            serde_json::from_value(prev.data.unwrap()).unwrap();
+        assert_eq!(prev_rep.manifest.primary_category.as_deref(), Some("ai-agents"));
+        assert!(prev_rep.wizard_fields.iter().any(|f| f.key == "vector_db" && f.required));
+
+        // 6. Install cloud template WITH wizard_answers -> verify rendered AGENTS.md & BriefGet template_lock lineage
+        let inst = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudTemplateInstall {
+                    api_base_url: Some(api_url.clone()),
+                    template_id: "tpl_bus_cloud".into(),
+                    dest_dir: dest.to_string_lossy().to_string(),
+                    project_name: "CloudConsumer".into(),
+                    overwrite: false,
+                    wizard_answers: BTreeMap::from([("vector_db".to_string(), "qdrant".to_string())]),
+                },
+            )
+            .await;
+        assert!(inst.ok, "cloud_template_install failed: {:?}", inst.error);
+        let agents_md = fs::read_to_string(dest.join("AGENTS.md")).unwrap();
+        assert!(
+            agents_md.contains("Vector=qdrant"),
+            "wizard_answers must substitute into scaffold files: {agents_md}"
+        );
+
+        let brief = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&dest),
+                CommandRequest::BriefGet {
+                    include_standards: false,
+                    include_open_issues: false,
+                },
+            )
+            .await;
+        assert!(brief.ok, "brief_get failed: {:?}", brief.error);
+        let brief_data: ProjectBriefData = serde_json::from_value(brief.data.unwrap()).unwrap();
+        let lock = brief_data.template_lock.expect("brief_get must include template_lock");
+        assert_eq!(lock.template_id, "agent-starter");
+        assert_eq!(lock.origin_kind.as_deref(), Some("cloud_market"));
+        assert_eq!(
+            lock.logical_source.as_deref(),
+            Some("cloud://tpl_bus_cloud@1.0.0")
+        );
+
+        srv.abort();
         let _ = fs::remove_dir_all(home);
     }
 }

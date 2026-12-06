@@ -32,12 +32,14 @@ import {
   installDesktopUpdate,
   listPendingL3CliRequests,
   pickDirectory,
+  pickFile,
   type CapabilityAtomDto,
   type CapabilityCatalogReportDto,
   type ContainerSynthesisPlanDto,
   type GitRemoteInfoDto,
 } from "../services/bridge";
 import { isNonEmptyDirError, signatureTrustBadge } from "../utils/templateHelpers";
+import { getPrimaryCategoryGroup, TEMPLATE_CATEGORY_TAXONOMY } from "../utils/templateTaxonomy";
 import ConfirmL3Modal from "./ConfirmL3Modal";
 
 export type SafetySection =
@@ -66,6 +68,7 @@ const defaultWorkspaceSafetyBridge: WorkspaceSafetyBridge = {
   checkDesktopUpdate,
   installDesktopUpdate,
   pickDirectory,
+  pickFile,
 };
 
 export default function WorkspaceSafetyTab({
@@ -847,6 +850,52 @@ export default function WorkspaceSafetyTab({
           <h2 className="text-base font-semibold">{t("safetyTplTitle")}</h2>
         </div>
 
+        {/* Project Template Lineage Banner (.template-lock.json) */}
+        <div
+          data-testid="project-template-lineage-card"
+          className={`rounded-xl border p-3 text-xs ${
+            state.templateLock
+              ? "border-emerald-200 bg-emerald-50/70 text-emerald-950"
+              : "border-slate-200 bg-slate-50 text-slate-700"
+          }`}
+        >
+          <div className="font-semibold">{t("safetyTplLineageTitle")}</div>
+          {state.templateLock ? (
+            <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="font-medium">
+                {t("safetyTplLineageBound", {
+                  id: state.templateLock.template_id,
+                  version: state.templateLock.template_version,
+                })}
+              </span>
+              {state.templateLock.origin_kind && (
+                <span className="rounded bg-white px-1.5 py-0.5 font-mono text-slate-700">
+                  {t("safetyTplOriginLabel", { origin: state.templateLock.origin_kind })}
+                </span>
+              )}
+              {state.templateLock.logical_source && (
+                <span className="rounded bg-white px-1.5 py-0.5 font-mono text-slate-700">
+                  {t("safetyTplSourceLabel", { source: state.templateLock.logical_source })}
+                </span>
+              )}
+              <span className="rounded bg-white px-1.5 py-0.5 font-mono text-slate-700">
+                {t("safetyTplSignerLabel", {
+                  signer: state.templateLock.signer_public_key_b64
+                    ? `${state.templateLock.signer_public_key_b64.slice(0, 12)}...`
+                    : t("safetyTplUnsignedLabel"),
+                })}
+              </span>
+              <span className="rounded bg-white px-1.5 py-0.5 text-slate-700">
+                {t("safetyTplManagedCount", {
+                  count: state.templateLock.managed_files_count,
+                })}
+              </span>
+            </div>
+          ) : (
+            <p className="mt-1 text-[11px]">{t("safetyTplLineageUnbound")}</p>
+          )}
+        </div>
+
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <div className="space-y-2.5 text-xs">
             <div className="font-semibold text-slate-700">{t("safetyTplPackHeading")}</div>
@@ -953,6 +1002,9 @@ export default function WorkspaceSafetyTab({
                       })}
                     </div>
                   )}
+                  <div className="rounded-lg border border-amber-200 bg-amber-50/90 px-2.5 py-1.5 text-[10px] text-amber-900">
+                    {t("safetyTplSmartConfigureWarn")}
+                  </div>
                   <div className="flex items-center justify-between gap-2">
                     <button
                       type="button"
@@ -992,6 +1044,148 @@ export default function WorkspaceSafetyTab({
               placeholder={t("safetyTplNamePlaceholder")}
               className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5"
             />
+            <input
+              value={state.packDescription}
+              onChange={(e) => controller.setPackDescription(e.target.value)}
+              placeholder={t("safetyTplDescriptionLabel")}
+              className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5"
+            />
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <select
+                data-testid="template-pack-primary-category"
+                value={state.packPrimaryCategory}
+                onChange={(e) => {
+                  const nextPrimary = e.target.value;
+                  controller.setPackPrimaryCategory(nextPrimary);
+                  const subs = getPrimaryCategoryGroup(nextPrimary).subcategories;
+                  if (!subs.some((s) => s.id === state.packCategory)) {
+                    controller.setPackCategory(subs[0]?.id ?? "general");
+                  }
+                }}
+                aria-label={t("safetyTplPrimaryCategoryLabel")}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+              >
+                {TEMPLATE_CATEGORY_TAXONOMY.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {t(g.labelKey)}
+                  </option>
+                ))}
+              </select>
+              <select
+                data-testid="template-pack-subcategory"
+                value={state.packCategory}
+                onChange={(e) => controller.setPackCategory(e.target.value)}
+                aria-label={t("safetyTplSubCategoryLabel")}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+              >
+                {getPrimaryCategoryGroup(state.packPrimaryCategory).subcategories.map((sub) => (
+                  <option key={sub.id} value={sub.id}>
+                    {t(sub.labelKey)} ({sub.id})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Lightweight Custom Wizard Fields Builder */}
+            <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50/80 p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-slate-700">
+                  {t("safetyTplWizardFieldsHeading")}
+                </span>
+                <button
+                  type="button"
+                  data-testid="template-pack-add-wizard-field-btn"
+                  onClick={() =>
+                    controller.setPackWizardFields([
+                      ...state.packWizardFields,
+                      {
+                        key: "",
+                        title: "",
+                        field_type: "string",
+                        default_value: "",
+                        options_csv: "",
+                        required: false,
+                      },
+                    ])
+                  }
+                  className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                >
+                  {t("safetyTplAddWizardFieldBtn")}
+                </button>
+              </div>
+              {state.packWizardFields.map((field, idx) => (
+                <div
+                  key={idx}
+                  className="grid grid-cols-1 gap-1.5 rounded border border-slate-200 bg-white p-2 sm:grid-cols-5"
+                >
+                  <input
+                    value={field.key}
+                    onChange={(e) => {
+                      const next = [...state.packWizardFields];
+                      next[idx] = { ...field, key: e.target.value };
+                      controller.setPackWizardFields(next);
+                    }}
+                    placeholder={t("safetyTplFieldKeyPlaceholder")}
+                    className="rounded border border-slate-200 px-2 py-1 font-mono text-[11px]"
+                  />
+                  <input
+                    value={field.title}
+                    onChange={(e) => {
+                      const next = [...state.packWizardFields];
+                      next[idx] = { ...field, title: e.target.value };
+                      controller.setPackWizardFields(next);
+                    }}
+                    placeholder={t("safetyTplFieldTitlePlaceholder")}
+                    className="rounded border border-slate-200 px-2 py-1 text-[11px]"
+                  />
+                  <input
+                    value={field.default_value}
+                    onChange={(e) => {
+                      const next = [...state.packWizardFields];
+                      next[idx] = { ...field, default_value: e.target.value };
+                      controller.setPackWizardFields(next);
+                    }}
+                    placeholder={t("safetyTplFieldDefaultPlaceholder")}
+                    className="rounded border border-slate-200 px-2 py-1 text-[11px]"
+                  />
+                  <input
+                    value={field.options_csv}
+                    onChange={(e) => {
+                      const next = [...state.packWizardFields];
+                      next[idx] = { ...field, options_csv: e.target.value };
+                      controller.setPackWizardFields(next);
+                    }}
+                    placeholder={t("safetyTplFieldOptionsPlaceholder")}
+                    className="rounded border border-slate-200 px-2 py-1 text-[11px]"
+                  />
+                  <div className="flex items-center justify-between gap-1">
+                    <label className="flex items-center gap-1 text-[11px]">
+                      <input
+                        type="checkbox"
+                        checked={field.required}
+                        onChange={(e) => {
+                          const next = [...state.packWizardFields];
+                          next[idx] = { ...field, required: e.target.checked };
+                          controller.setPackWizardFields(next);
+                        }}
+                      />
+                      <span>{t("safetyTplFieldRequiredLabel")}</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        controller.setPackWizardFields(
+                          state.packWizardFields.filter((_, i) => i !== idx)
+                        )
+                      }
+                      className="rounded px-1.5 py-0.5 text-[10px] text-rose-600 hover:bg-rose-50"
+                    >
+                      {t("safetyTplRemoveWizardFieldBtn")}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
             <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[11px] text-slate-700">
               <input
                 type="checkbox"
@@ -1031,17 +1225,68 @@ export default function WorkspaceSafetyTab({
                 {t("safetyTplPackBtn")}
               </button>
             </div>
+
+            {/* Step 1.5 Validate Package */}
+            <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+              <div className="text-[11px] font-semibold text-slate-700">
+                {t("safetyTplValidateHeading")}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <select
+                  value={state.validateLevel}
+                  onChange={(e) =>
+                    controller.setValidateLevel(
+                      e.target.value as "static" | "instantiate" | "env_live"
+                    )
+                  }
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px]"
+                >
+                  <option value="static">{t("safetyTplValidateLevelStatic")}</option>
+                  <option value="instantiate">{t("safetyTplValidateLevelInstantiate")}</option>
+                  <option value="env_live">{t("safetyTplValidateLevelEnvLive")}</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={state.validating}
+                  onClick={() => void controller.handleValidatePackage()}
+                  data-testid="template-validate-btn"
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  {state.validating ? t("safetyTplValidatingBtn") : t("safetyTplValidateBtn")}
+                </button>
+              </div>
+              {state.validateReport && state.validateReport.passed && (
+                <div className="rounded border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] text-emerald-900">
+                  {t("safetyTplValidatePass", {
+                    level: state.validateReport.bundle.level,
+                    sha: state.validateReport.bundle.package_sha256.slice(0, 12),
+                  })}
+                </div>
+              )}
+              {state.validateError && (
+                <div className="rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] text-rose-800">
+                  {t("safetyTplValidateFail", { message: state.validateError })}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="space-y-2.5 text-xs">
             <div className="font-semibold text-slate-700">{t("safetyTplPreviewHeading")}</div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <input
                 value={state.templateFile}
                 onChange={(e) => controller.setTemplateFile(e.target.value)}
                 placeholder={t("safetyTplFilePlaceholder")}
-                className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
+                className="min-w-[180px] flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
               />
+              <button
+                type="button"
+                onClick={() => void controller.handlePickTemplateFile()}
+                className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-medium hover:bg-slate-50"
+              >
+                {t("wizardBrowseFileBtn")}
+              </button>
               <button
                 onClick={() => void controller.handlePreviewTemplate()}
                 className="rounded-lg border border-slate-200 px-3 py-1.5 font-medium hover:bg-slate-50"
@@ -1070,6 +1315,16 @@ export default function WorkspaceSafetyTab({
                 className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
               />
               <span>{t("safetyTplUpgradeWithMigrationsToggle")}</span>
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-600">
+              <input
+                type="checkbox"
+                data-testid="template-upgrade-allow-signer-change"
+                checked={state.allowSignerChange}
+                onChange={(e) => controller.setAllowSignerChange(e.target.checked)}
+                className="rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+              />
+              <span>{t("safetyTplAllowSignerChangeLabel")}</span>
             </label>
             <div className="grid grid-cols-3 gap-2">
               <input
@@ -1242,17 +1497,35 @@ export default function WorkspaceSafetyTab({
           const pendingManagedPaths = Array.isArray(upgrade.pending_managed_paths)
             ? upgrade.pending_managed_paths
             : [];
+          const removedManagedPaths = Array.isArray(upgrade.removed_managed_paths)
+            ? upgrade.removed_managed_paths
+            : [];
+          const pendingRenames = Array.isArray(upgrade.pending_renames)
+            ? upgrade.pending_renames
+            : [];
           const fullyApplied =
             upgrade.fully_applied !== false &&
             conflictedFiles.length === 0 &&
-            pendingManagedPaths.length === 0;
-          const hasReviewItems = conflictedFiles.length > 0 || pendingManagedPaths.length > 0;
+            pendingManagedPaths.length === 0 &&
+            removedManagedPaths.length === 0 &&
+            pendingRenames.length === 0;
+          const hasReviewItems =
+            conflictedFiles.length > 0 ||
+            pendingManagedPaths.length > 0 ||
+            removedManagedPaths.length > 0 ||
+            pendingRenames.length > 0;
           const totalSelected =
-            state.selectedAcceptConflicts.length + state.selectedAcceptNewManaged.length;
+            state.selectedAcceptConflicts.length +
+            state.selectedAcceptNewManaged.length +
+            state.selectedAcceptDeletes.length +
+            state.selectedAcceptRenames.length +
+            (state.allowSignerChange ? 1 : 0);
           const allSelected =
             hasReviewItems &&
             state.selectedAcceptConflicts.length === conflictedFiles.length &&
-            state.selectedAcceptNewManaged.length === pendingManagedPaths.length;
+            state.selectedAcceptNewManaged.length === pendingManagedPaths.length &&
+            state.selectedAcceptDeletes.length === removedManagedPaths.length &&
+            state.selectedAcceptRenames.length === pendingRenames.length;
 
           return (
             <div
@@ -1383,6 +1656,89 @@ export default function WorkspaceSafetyTab({
                 </div>
               )}
 
+              {removedManagedPaths.length > 0 && (
+                <div
+                  data-testid="template-upgrade-removed-paths"
+                  className="space-y-2 rounded-lg border border-rose-300 bg-white p-3 text-slate-800"
+                >
+                  <div className="font-semibold text-rose-900">
+                    {t("safetyTplRemovedPathsTitle", {
+                      count: removedManagedPaths.length,
+                    })}
+                  </div>
+                  <div className="space-y-1.5">
+                    {removedManagedPaths.map((path) => {
+                      const checked = state.selectedAcceptDeletes.includes(path);
+                      return (
+                        <label
+                          key={path}
+                          className="flex cursor-pointer items-center gap-2 rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const next = e.target.checked;
+                              controller.setSelectedAcceptDeletes((prev) =>
+                                next
+                                  ? prev.includes(path)
+                                    ? prev
+                                    : [...prev, path]
+                                  : prev.filter((p) => p !== path)
+                              );
+                            }}
+                          />
+                          <code className="font-mono text-[11px]">{path}</code>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {pendingRenames.length > 0 && (
+                <div
+                  data-testid="template-upgrade-pending-renames"
+                  className="space-y-2 rounded-lg border border-indigo-300 bg-white p-3 text-slate-800"
+                >
+                  <div className="font-semibold text-indigo-900">
+                    {t("safetyTplRenamesTitle", {
+                      count: pendingRenames.length,
+                    })}
+                  </div>
+                  <div className="space-y-1.5">
+                    {pendingRenames.map((rename) => {
+                      const token = `${rename.from}->${rename.to}`;
+                      const checked = state.selectedAcceptRenames.includes(token);
+                      return (
+                        <label
+                          key={token}
+                          className="flex cursor-pointer items-center gap-2 rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const next = e.target.checked;
+                              controller.setSelectedAcceptRenames((prev) =>
+                                next
+                                  ? prev.includes(token)
+                                    ? prev
+                                    : [...prev, token]
+                                  : prev.filter((p) => p !== token)
+                              );
+                            }}
+                          />
+                          <code className="font-mono text-[11px]">
+                            {rename.from} {"->"} {rename.to}
+                          </code>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {hasReviewItems && (
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <button
@@ -1391,9 +1747,15 @@ export default function WorkspaceSafetyTab({
                       if (allSelected) {
                         controller.setSelectedAcceptConflicts([]);
                         controller.setSelectedAcceptNewManaged([]);
+                        controller.setSelectedAcceptDeletes([]);
+                        controller.setSelectedAcceptRenames([]);
                       } else {
                         controller.setSelectedAcceptConflicts(conflictedFiles.map((c) => c.path));
                         controller.setSelectedAcceptNewManaged([...pendingManagedPaths]);
+                        controller.setSelectedAcceptDeletes([...removedManagedPaths]);
+                        controller.setSelectedAcceptRenames(
+                          pendingRenames.map((r) => `${r.from}->${r.to}`)
+                        );
                       }
                     }}
                     className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100"
@@ -1409,7 +1771,10 @@ export default function WorkspaceSafetyTab({
                     onClick={() =>
                       controller.requestTemplateUpgrade(
                         state.selectedAcceptConflicts,
-                        state.selectedAcceptNewManaged
+                        state.selectedAcceptNewManaged,
+                        state.selectedAcceptDeletes,
+                        state.selectedAcceptRenames,
+                        state.allowSignerChange
                       )
                     }
                     className="rounded-md bg-slate-900 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
@@ -1453,6 +1818,90 @@ export default function WorkspaceSafetyTab({
             </div>
           );
         })()}
+
+        {/* Step 3 Publish to Cloud Marketplace */}
+        <div
+          data-testid="template-cloud-publish-panel"
+          className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs"
+        >
+          <div className="font-semibold text-slate-700">{t("safetyTplPublishHeading")}</div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <input
+              value={state.publishSlug}
+              onChange={(e) => controller.setPublishSlug(e.target.value)}
+              placeholder={t("safetyTplPublishSlugPlaceholder")}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
+            />
+            <select
+              value={state.publishVisibility}
+              onChange={(e) =>
+                controller.setPublishVisibility(e.target.value as "free_public" | "private")
+              }
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+            >
+              <option value="free_public">{t("safetyTplPublishVisibilityFree")}</option>
+              <option value="private">{t("safetyTplPublishVisibilityPrivate")}</option>
+            </select>
+            <input
+              value={state.publishTags}
+              onChange={(e) => controller.setPublishTags(e.target.value)}
+              placeholder={t("safetyTplPublishTagsPlaceholder")}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+            />
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <input
+              value={state.publishTargetId}
+              onChange={(e) => controller.setPublishTargetId(e.target.value)}
+              placeholder={t("safetyTplPublishExistingIdPlaceholder")}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
+            />
+            <input
+              value={state.publishChangelog}
+              onChange={(e) => controller.setPublishChangelog(e.target.value)}
+              placeholder={t("safetyTplPublishChangelogPlaceholder")}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+            />
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <input
+              value={state.publishValidationPath}
+              onChange={(e) => controller.setPublishValidationPath(e.target.value)}
+              placeholder={t("safetyTplPublishValidationPathPlaceholder")}
+              className="min-w-[200px] flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px]"
+            />
+            <button
+              type="button"
+              onClick={() => void controller.handlePickValidationFile()}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium hover:bg-slate-100"
+            >
+              {t("wizardBrowseFileBtn")}
+            </button>
+            <button
+              type="button"
+              disabled={state.publishing}
+              onClick={() => controller.handlePublishToCloud()}
+              data-testid="template-cloud-publish-btn"
+              className="rounded-lg bg-indigo-600 px-3 py-1.5 font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              {state.publishing ? t("safetyTplPublishingBtn") : t("safetyTplPublishBtn")}
+            </button>
+          </div>
+          {state.publishResult && (
+            <div className="rounded border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-900">
+              {t("safetyTplPublishDone", {
+                id: state.publishResult.template_id,
+                version: state.publishResult.version,
+                status: state.publishResult.status,
+              })}
+            </div>
+          )}
+          {state.publishError && (
+            <div className="rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800">
+              {t("safetyTplPublishFail", { message: state.publishError })}
+            </div>
+          )}
+        </div>
       </section>
       )}
 

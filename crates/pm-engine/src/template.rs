@@ -19,10 +19,10 @@ use walkdir::WalkDir;
 use wpmmcc_env_providers::redact_secrets;
 use wpmmcc_protocol::{
     ProjectMode, ProjectProfile, TemplateConflictItem, TemplateImportReport, TemplateManifest,
-    TemplateMigrations, TemplatePendingRename, TemplatePreviewReport, TemplateRenameRule,
-    TemplateSmokeResult, TemplateUpgradeReport, TemplateValidateReport, TemplateValidationLevel,
-    TemplateWizardField, ValidationBundle, WizardVisibleWhen, WpmmccProject,
-    parse_and_validate_run_manifest,
+    TemplateLockSummary, TemplateMigrations, TemplatePendingRename, TemplatePreviewReport,
+    TemplateRenameRule, TemplateSmokeResult, TemplateUpgradeReport, TemplateValidateReport,
+    TemplateValidationLevel, TemplateWizardField, ValidationBundle, WizardVisibleWhen, WpmmccProject,
+    normalize_template_category_pair, parse_and_validate_run_manifest,
 };
 
 #[path = "template_lc.rs"]
@@ -99,6 +99,12 @@ pub struct TemplateLock {
     pub template_id: String,
     pub template_version: String,
     pub source_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_public_key_b64: Option<String>,
     pub managed_files: BTreeMap<String, String>,
     pub updated_at: String,
     #[serde(default)]
@@ -113,6 +119,22 @@ pub struct TemplateLock {
     pub pending_renames: Vec<TemplateRenameRule>,
 }
 
+/// Read `.template-lock.json` provenance summary for `project_root` if present and valid.
+pub fn read_template_lock_summary(project_root: &Path) -> Option<TemplateLockSummary> {
+    let raw = fs::read_to_string(project_root.join(TEMPLATE_LOCK_FILE)).ok()?;
+    let lock: TemplateLock = serde_json::from_str(&raw).ok()?;
+    Some(TemplateLockSummary {
+        template_id: lock.template_id,
+        template_version: lock.template_version,
+        origin_kind: lock.origin_kind,
+        logical_source: lock.logical_source,
+        source_path: lock.source_path,
+        managed_files_count: lock.managed_files.len().min(u32::MAX as usize) as u32,
+        signer_public_key_b64: lock.signer_public_key_b64,
+        pending_target_version: lock.pending_target_version,
+    })
+}
+
 /// Options controlling `.tplpkg` packing (clean skeleton stripping & managed path extension).
 #[derive(Debug, Clone)]
 pub struct TemplatePackOptions {
@@ -120,6 +142,9 @@ pub struct TemplatePackOptions {
     pub extra_managed_paths: Vec<String>,
     pub include_deploy_managed: bool,
     pub migrations: Option<TemplateMigrations>,
+    pub primary_category: Option<String>,
+    pub category: Option<String>,
+    pub custom_wizard_fields: Vec<TemplateWizardField>,
 }
 
 impl Default for TemplatePackOptions {
@@ -129,16 +154,21 @@ impl Default for TemplatePackOptions {
             extra_managed_paths: Vec::new(),
             include_deploy_managed: true,
             migrations: None,
+            primary_category: None,
+            category: None,
+            custom_wizard_fields: Vec::new(),
         }
     }
 }
 
-/// Options controlling `.tplpkg` import (overwrite, signature enforcement, wizard answers).
+/// Options controlling `.tplpkg` import (overwrite, signature enforcement, wizard answers, provenance).
 #[derive(Debug, Clone, Default)]
 pub struct TemplateImportOptions {
     pub overwrite: bool,
     pub require_signature: bool,
     pub wizard_answers: BTreeMap<String, String>,
+    pub origin_kind: Option<String>,
+    pub logical_source: Option<String>,
 }
 
 /// Options controlling living `.tplpkg` upgrade (conflict acceptance, opt-in managed paths, deletions, renames, wizard overrides).
@@ -149,6 +179,8 @@ pub struct TemplateUpgradeOptions {
     pub accept_delete_paths: Vec<String>,
     pub accept_renames: Vec<String>,
     pub wizard_answers: BTreeMap<String, String>,
+    pub enforce_same_signer: bool,
+    pub allow_signer_change: bool,
 }
 
 /// Default scaffold files owned by living template upgrades (never user business code).
@@ -454,12 +486,26 @@ pub fn pack_template_with_options(
         }
     }
 
+    let (manifest_primary_cat, manifest_cat) = if opts.primary_category.is_some()
+        || opts.category.is_some()
+    {
+        let (p, c) = normalize_template_category_pair(
+            opts.primary_category.as_deref(),
+            opts.category.as_deref(),
+        );
+        (Some(p), Some(c))
+    } else {
+        (None, None)
+    };
+
     let mut manifest = TemplateManifest {
         schema_version: "1.0".to_string(),
         template_id: clean_id,
         name: clean_name.to_string(),
         version: clean_ver.to_string(),
         profile,
+        primary_category: manifest_primary_cat,
+        category: manifest_cat,
         description: description.trim().to_string(),
         author: "local-author".to_string(),
         managed_paths,
@@ -473,23 +519,69 @@ pub fn pack_template_with_options(
     let wizard_bytes = match custom_wizard_bytes {
         Some(wb) => wb,
         None => {
+            let mut required_keys = vec!["project_name".to_string()];
+            let mut props = serde_json::Map::new();
+            props.insert(
+                "project_name".to_string(),
+                serde_json::json!({
+                    "type": "string",
+                    "title": "项目名称",
+                    "default": manifest.name
+                }),
+            );
+            props.insert(
+                "profile".to_string(),
+                serde_json::json!({
+                    "type": "string",
+                    "title": "项目领域类型",
+                    "default": manifest.profile.as_str()
+                }),
+            );
+            for wf in &opts.custom_wizard_fields {
+                let key = wf.key.trim();
+                if key.is_empty() || key == "project_name" || key == "profile" {
+                    continue;
+                }
+                let clean_type = match wf.field_type.trim() {
+                    "integer" | "number" | "boolean" => wf.field_type.trim(),
+                    _ => "string",
+                };
+                let mut schema_obj = serde_json::Map::new();
+                schema_obj.insert("type".to_string(), serde_json::Value::String(clean_type.to_string()));
+                let title = if wf.title.trim().is_empty() { key } else { wf.title.trim() };
+                schema_obj.insert("title".to_string(), serde_json::Value::String(title.to_string()));
+                if let Some(ref def) = wf.default_value
+                    && !def.trim().is_empty()
+                {
+                    schema_obj.insert("default".to_string(), serde_json::Value::String(def.trim().to_string()));
+                }
+                if !wf.options.is_empty() {
+                    schema_obj.insert(
+                        "enum".to_string(),
+                        serde_json::Value::Array(
+                            wf.options.iter().map(|s| serde_json::Value::String(s.clone())).collect(),
+                        ),
+                    );
+                }
+                if let Some(ref pat) = wf.pattern
+                    && !pat.trim().is_empty()
+                {
+                    schema_obj.insert("pattern".to_string(), serde_json::Value::String(pat.trim().to_string()));
+                }
+                if let Some(min_len) = wf.min_length {
+                    schema_obj.insert("minLength".to_string(), serde_json::Value::from(min_len));
+                }
+                props.insert(key.to_string(), serde_json::Value::Object(schema_obj));
+                if wf.required && !required_keys.iter().any(|k| k == key) {
+                    required_keys.push(key.to_string());
+                }
+            }
             let wizard_schema = serde_json::json!({
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "title": manifest.name,
                 "type": "object",
-                "required": ["project_name"],
-                "properties": {
-                    "project_name": {
-                        "type": "string",
-                        "title": "项目名称",
-                        "default": manifest.name
-                    },
-                    "profile": {
-                        "type": "string",
-                        "title": "项目领域类型",
-                        "default": manifest.profile.as_str()
-                    }
-                }
+                "required": required_keys,
+                "properties": props
             });
             serde_json::to_vec_pretty(&wizard_schema)?
         }
@@ -773,6 +865,7 @@ fn run_instantiate_harness(
             overwrite: false,
             require_signature: false,
             wizard_answers: wizard_answers.clone(),
+            ..Default::default()
         };
         import_template_with_wizard(
             tplpkg_path,
@@ -930,6 +1023,7 @@ pub fn import_template_verified(
             overwrite: false,
             require_signature,
             wizard_answers: BTreeMap::new(),
+            ..Default::default()
         },
     )
 }
@@ -952,6 +1046,7 @@ pub fn import_template_with_options(
             overwrite: allow_overwrite,
             require_signature,
             wizard_answers: BTreeMap::new(),
+            ..Default::default()
         },
     )
 }
@@ -1247,6 +1342,12 @@ pub fn import_template_with_wizard(
         template_id: parsed.report.manifest.template_id.clone(),
         template_version: parsed.report.manifest.version.clone(),
         source_path: tplpkg_path.to_string_lossy().to_string(),
+        origin_kind: opts
+            .origin_kind
+            .clone()
+            .or_else(|| Some("local_tplpkg".to_string())),
+        logical_source: opts.logical_source.clone(),
+        signer_public_key_b64: parsed.report.signer_public_key_b64.clone(),
         managed_files: managed_hashes,
         updated_at: Utc::now().to_rfc3339(),
         wizard_answers: effective_answers,
@@ -1435,6 +1536,9 @@ pub fn adopt_template_with_options(
         template_id: parsed.report.manifest.template_id.clone(),
         template_version: parsed.report.manifest.version.clone(),
         source_path: tplpkg_path.display().to_string(),
+        origin_kind: Some("adopted".to_string()),
+        logical_source: None,
+        signer_public_key_b64: parsed.report.signer_public_key_b64.clone(),
         managed_files: BTreeMap::new(),
         updated_at: Utc::now().to_rfc3339(),
         wizard_answers: effective_answers.clone(),
@@ -1578,6 +1682,17 @@ pub fn upgrade_template_with_options(
             "模板来源不匹配：当前项目源自 `{}`，禁止使用不同模板 `{}` 升级",
             lock.template_id, parsed.report.manifest.template_id
         )));
+    }
+    if opts.enforce_same_signer
+        && !opts.allow_signer_change
+        && lock.origin_kind.as_deref() != Some("official_builtin")
+        && let Some(ref locked_pk) = lock.signer_public_key_b64
+        && parsed.report.signer_public_key_b64.as_deref() != Some(locked_pk.as_str())
+    {
+        return Err(PmError::SecurityBlocked(
+            "升级模板包的签名公钥与当前项目锁定的作者公钥不一致（如确认作者更换密钥请开启允许换签后重试）"
+                .to_string(),
+        ));
     }
 
     let mut merged_answers = lock.wizard_answers.clone();
@@ -2064,6 +2179,9 @@ pub fn upgrade_template_with_options(
     lock.wizard_answers = effective_answers;
     if fully_applied {
         lock.template_version = to_version.clone();
+        if let Some(ref next_pk) = parsed.report.signer_public_key_b64 {
+            lock.signer_public_key_b64 = Some(next_pk.clone());
+        }
         lock.pending_target_version = None;
         lock.pending_managed_paths.clear();
         lock.removed_managed_paths.clear();
@@ -4610,6 +4728,7 @@ provider = "ollama"
             extra_managed_paths: vec![],
             include_deploy_managed: true,
             migrations: None,
+            ..Default::default()
         };
         let m1 = pack_template_with_options(
             &author_dir,
@@ -4652,6 +4771,7 @@ provider = "ollama"
                     overwrite: false,
                     require_signature: false,
                     wizard_answers: bad_ans,
+                    ..Default::default()
                 }
             ),
             Err(PmError::InvalidParam(_))
@@ -4671,6 +4791,7 @@ provider = "ollama"
                 overwrite: false,
                 require_signature: false,
                 wizard_answers: ans,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4829,6 +4950,7 @@ provider = "ollama"
             extra_managed_paths: vec![],
             include_deploy_managed: false,
             migrations: None,
+            ..Default::default()
         };
         pack_template_with_options(
             &author_v1,
@@ -4859,6 +4981,7 @@ provider = "ollama"
                 overwrite: false,
                 require_signature: false,
                 wizard_answers: ans,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4959,6 +5082,7 @@ provider = "ollama"
             extra_managed_paths: vec![],
             include_deploy_managed: false,
             migrations: None,
+            ..Default::default()
         };
         pack_template_with_options(
             &author_v1,
@@ -4988,6 +5112,7 @@ provider = "ollama"
                 overwrite: false,
                 require_signature: false,
                 wizard_answers: bad_ans,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -5010,6 +5135,7 @@ provider = "ollama"
                 overwrite: false,
                 require_signature: false,
                 wizard_answers: good_ans,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5086,6 +5212,7 @@ provider = "ollama"
                 extra_managed_paths: vec![],
                 include_deploy_managed: false,
                 migrations: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5155,6 +5282,7 @@ provider = "ollama"
                 extra_managed_paths: vec![],
                 include_deploy_managed: false,
                 migrations: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5175,6 +5303,7 @@ provider = "ollama"
                 overwrite: false,
                 require_signature: false,
                 wizard_answers: answers,
+                ..Default::default()
             },
         )
         .expect("multiline literal quote boundary escaping must produce valid TOML");
@@ -5246,6 +5375,7 @@ provider = "ollama"
                 extra_managed_paths: vec![],
                 include_deploy_managed: false,
                 migrations: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5265,6 +5395,7 @@ provider = "ollama"
                 overwrite: false,
                 require_signature: false,
                 wizard_answers: answers,
+                ..Default::default()
             },
         )
         .expect("multiline basic trailing-quote escaping must produce valid TOML");
@@ -5413,6 +5544,7 @@ provider = "ollama"
                 overwrite: false,
                 require_signature: false,
                 wizard_answers: ans_local,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5431,6 +5563,7 @@ provider = "ollama"
                     overwrite: false,
                     require_signature: false,
                     wizard_answers: ans_cloud_missing,
+                    ..Default::default()
                 },
             )
             .is_err()
@@ -5449,6 +5582,7 @@ provider = "ollama"
                     overwrite: false,
                     require_signature: false,
                     wizard_answers: ans_bad_bounds,
+                    ..Default::default()
                 },
             )
             .is_err()
@@ -5466,6 +5600,7 @@ provider = "ollama"
                     overwrite: false,
                     require_signature: false,
                     wizard_answers: ans_bad_num,
+                    ..Default::default()
                 },
             )
             .is_err()
@@ -5500,6 +5635,7 @@ provider = "ollama"
                 extra_managed_paths: vec![],
                 include_deploy_managed: true,
                 migrations: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5538,6 +5674,7 @@ provider = "ollama"
                         to: "deploy/new-name.yml".into(),
                     }],
                 }),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5569,6 +5706,7 @@ provider = "ollama"
                 ],
                 accept_renames: vec!["deploy/old-name.yml->deploy/new-name.yml".into()],
                 wizard_answers: BTreeMap::new(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5600,6 +5738,7 @@ provider = "ollama"
                 accept_delete_paths: vec!["deploy/obsolete-dirty.yml".into()],
                 accept_renames: vec![],
                 wizard_answers: BTreeMap::new(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5678,6 +5817,7 @@ provider = "ollama"
             extra_managed_paths: vec![],
             include_deploy_managed: true,
             migrations: None,
+            ..Default::default()
         };
         pack_template_with_options(
             &author,
@@ -5708,6 +5848,7 @@ provider = "ollama"
                     overwrite: false,
                     require_signature: false,
                     wizard_answers: ans,
+                    ..Default::default()
                 },
             )
             .unwrap_err();
@@ -5733,6 +5874,7 @@ provider = "ollama"
                     overwrite: false,
                     require_signature: false,
                     wizard_answers: ans,
+                    ..Default::default()
                 },
             )
             .unwrap_err();
@@ -5762,6 +5904,7 @@ provider = "ollama"
                 overwrite: false,
                 require_signature: false,
                 wizard_answers: ans_local_stale,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5809,6 +5952,7 @@ provider = "ollama"
                 overwrite: false,
                 require_signature: false,
                 wizard_answers: ans_cloud,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -6067,6 +6211,7 @@ provider = "ollama"
             extra_managed_paths: vec![],
             include_deploy_managed: true,
             migrations: None,
+            ..Default::default()
         };
         let pkg_ok_v1 = g.0.join("ok-v1.tplpkg");
         pack_template_with_options(
@@ -6101,6 +6246,7 @@ provider = "ollama"
                 overwrite: false,
                 require_signature: false,
                 wizard_answers: ans_ok,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -6175,6 +6321,7 @@ provider = "ollama"
                     overwrite: false,
                     require_signature: false,
                     wizard_answers: bad_ans,
+                    ..Default::default()
                 },
             )
             .unwrap_err();
@@ -6204,6 +6351,7 @@ provider = "ollama"
                 overwrite: true,
                 require_signature: false,
                 wizard_answers: BTreeMap::new(),
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -6332,6 +6480,8 @@ provider = "ollama"
                 name: "Bounds".into(),
                 version: ver.into(),
                 profile: ProjectProfile::Web,
+                primary_category: None,
+                category: None,
                 description: "bounds test".into(),
                 author: "tester".into(),
                 managed_paths: default_managed_paths(),
@@ -6552,6 +6702,7 @@ provider = "ollama"
                 extra_managed_paths: vec![],
                 include_deploy_managed: true,
                 migrations: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -6612,6 +6763,7 @@ provider = "ollama"
                         to: "deploy/new.cfg".into(),
                     }],
                 }),
+                ..Default::default()
             },
         )
         .unwrap();

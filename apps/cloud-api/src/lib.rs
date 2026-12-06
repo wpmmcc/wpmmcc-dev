@@ -16660,4 +16660,109 @@ mod tests {
 
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn two_tier_template_categories_persist_and_filter_with_backward_compat() {
+        let (_dir, _state, base, handle) = spawn_cloud("two-tier-cat").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, tok) = register_and_pay(&client, &base, "cats@tpl.test", true).await;
+
+        // 1. Binary upload with explicit L1 (`ai-agents`) + L2 (`mcp-agent`)
+        let pkg_bytes = make_spec_tplpkg("web", vec![]);
+        let up_bin = client
+            .post(format!("{base}/v1/templates/upload"))
+            .bearer_auth(&tok)
+            .header("X-Template-Slug", "mcp-agent-starter")
+            .header("X-Template-Name", "MCP Agent Starter")
+            .header("X-Template-Profile", "web")
+            .header("X-Template-Visibility", "free_public")
+            .header("X-Template-Version", "1.0.0")
+            .header("X-Template-Primary-Category", "ai-agents")
+            .header("X-Template-Category", "mcp-agent")
+            .body(pkg_bytes.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up_bin.status(), StatusCode::OK);
+        let up_bin_json: serde_json::Value = up_bin.json().await.unwrap();
+        assert_eq!(up_bin_json["primary_category"], "ai-agents");
+        assert_eq!(up_bin_json["category"], "mcp-agent");
+
+        // 2. JSON upload omitting primary_category while sending category=`rag` -> auto-infers `ai-agents`
+        let up_json: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "slug": "rag-inferred-tpl",
+                "name": "RAG Inferred",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "category": "rag",
+                "tplpkg_b64": B64.encode(&pkg_bytes)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(up_json["primary_category"], "ai-agents");
+        assert_eq!(up_json["category"], "rag");
+
+        // Filter by primary_category=ai-agents -> returns both
+        let by_l1: serde_json::Value = client
+            .get(format!("{base}/v1/templates?primary_category=ai-agents"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let slugs_l1: Vec<&str> = by_l1["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["slug"].as_str())
+            .collect();
+        assert!(slugs_l1.contains(&"mcp-agent-starter"));
+        assert!(slugs_l1.contains(&"rag-inferred-tpl"));
+
+        // Filter by primary_category + category=mcp-agent -> returns strictly mcp-agent-starter
+        let by_l1_l2: serde_json::Value = client
+            .get(format!("{base}/v1/templates?primary_category=ai-agents&category=mcp-agent"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let slugs_l1_l2: Vec<&str> = by_l1_l2["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["slug"].as_str())
+            .collect();
+        assert_eq!(slugs_l1_l2, vec!["mcp-agent-starter"]);
+
+        // Backward-compat: legacy `?category=ai-agents` matches primary_category OR category
+        let legacy_cat: serde_json::Value = client
+            .get(format!("{base}/v1/templates?category=ai-agents"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let slugs_legacy: Vec<&str> = legacy_cat["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["slug"].as_str())
+            .collect();
+        assert!(slugs_legacy.contains(&"mcp-agent-starter"));
+        assert!(slugs_legacy.contains(&"rag-inferred-tpl"));
+
+        handle.abort();
+    }
 }

@@ -1094,6 +1094,173 @@ pub struct TemplatePendingRename {
     pub local_modified: bool,
 }
 
+/// Two-tier canonical template taxonomy leaf (level-2 category).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TemplateCategorySubSpec {
+    pub id: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+}
+
+/// Two-tier canonical template taxonomy primary group (level-1 category).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TemplateCategoryPrimarySpec {
+    pub id: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+    pub subcategories: &'static [TemplateCategorySubSpec],
+}
+
+/// Canonical two-tier template marketplace taxonomy (8 primary groups x 33 leaf categories).
+pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
+    TemplateCategoryPrimarySpec {
+        id: "web-content",
+        label_zh: "建站与内容管理",
+        label_en: "Websites & CMS",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "cms", label_zh: "官网与 CMS 建站", label_en: "CMS & Site Builders" },
+            TemplateCategorySubSpec { id: "commerce-cms", label_zh: "电商与支付商城", label_en: "E-Commerce & Stores" },
+            TemplateCategorySubSpec { id: "docs-blog", label_zh: "文档站与技术博客", label_en: "Docs & Blogs" },
+            TemplateCategorySubSpec { id: "docs", label_zh: "知识库与维基站点", label_en: "Knowledge Base & Wikis" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "app-backend",
+        label_zh: "全栈应用与 API 服务",
+        label_en: "Fullstack, SaaS & APIs",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "fullstack", label_zh: "全栈 Web 起步应用", label_en: "Fullstack Web Apps" },
+            TemplateCategorySubSpec { id: "fullstack-monorepo", label_zh: "Monorepo 多端工程", label_en: "Monorepo Fullstack" },
+            TemplateCategorySubSpec { id: "admin-saas", label_zh: "SaaS 与管理后台", label_en: "SaaS & Admin Dashboards" },
+            TemplateCategorySubSpec { id: "baas", label_zh: "BaaS 与身份认证平台", label_en: "BaaS & Auth" },
+            TemplateCategorySubSpec { id: "api", label_zh: "后端微服务 API", label_en: "Backend APIs & Services" },
+            TemplateCategorySubSpec { id: "lowcode", label_zh: "低代码与表单平台", label_en: "Low-Code Platforms" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "ai-agents",
+        label_zh: "AI 大模型、RAG 与智能体",
+        label_en: "AI, LLMs & Agents",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "rag", label_zh: "RAG 知识库问答", label_en: "RAG & Knowledge QA" },
+            TemplateCategorySubSpec { id: "search-rag", label_zh: "混合检索与 GraphRAG", label_en: "Hybrid Search & GraphRAG" },
+            TemplateCategorySubSpec { id: "mcp-agent", label_zh: "MCP 与多智能体工作流", label_en: "MCP & Agent Workflows" },
+            TemplateCategorySubSpec { id: "vector-db", label_zh: "向量数据库与语义索引", label_en: "Vector Databases" },
+            TemplateCategorySubSpec { id: "llm-ops", label_zh: "模型网关与 LLMOps", label_en: "LLM Gateway & Ops" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "data-bi",
+        label_zh: "数据管道、数据库与 BI",
+        label_en: "Data, Databases & BI",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "database", label_zh: "数据库与缓存底座", label_en: "Databases & Caches" },
+            TemplateCategorySubSpec { id: "data-etl", label_zh: "数据采集与 ETL 管道", label_en: "Data Pipelines & ETL" },
+            TemplateCategorySubSpec { id: "bi", label_zh: "BI 报表与自助看板", label_en: "BI & Reporting" },
+            TemplateCategorySubSpec { id: "analytics", label_zh: "产品埋点与流量分析", label_en: "Analytics & Telemetry" },
+            TemplateCategorySubSpec { id: "data-app", label_zh: "交互式数据与 Notebook", label_en: "Data Apps & Notebooks" },
+            TemplateCategorySubSpec { id: "storage", label_zh: "对象存储与私有云盘", label_en: "Object Storage & Drives" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "automation-ops",
+        label_zh: "自动化、消息与运维监控",
+        label_en: "Automation, Messaging & Ops",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "automation", label_zh: "工作流与定时自动化", label_en: "Workflow Automation" },
+            TemplateCategorySubSpec { id: "messaging", label_zh: "消息队列、邮件与客服", label_en: "Messaging & Support" },
+            TemplateCategorySubSpec { id: "observability", label_zh: "日志监控与可观测告警", label_en: "Observability & Alerts" },
+            TemplateCategorySubSpec { id: "search", label_zh: "站内全文检索引擎", label_en: "Full-Text Search" },
+            TemplateCategorySubSpec { id: "growth", label_zh: "增长短链与表单收集", label_en: "Growth, Links & Forms" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "client-apps",
+        label_zh: "桌面端与跨平台客户端",
+        label_en: "Desktop & Mobile Clients",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "desktop-app", label_zh: "桌面端 GUI 应用", label_en: "Desktop GUI Apps" },
+            TemplateCategorySubSpec { id: "mobile-cross", label_zh: "跨平台移动应用", label_en: "Cross-Platform Mobile" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "hardware-iot",
+        label_zh: "硬件固件与物联网遥测",
+        label_en: "Hardware, Embedded & IoT",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "embedded-esp32", label_zh: "ESP32 / MCU 嵌入式固件", label_en: "Embedded & Firmware" },
+            TemplateCategorySubSpec { id: "iot", label_zh: "物联网网关与设备控制", label_en: "IoT Gateways & Home" },
+            TemplateCategorySubSpec { id: "telemetry", label_zh: "设备遥测与工业时序", label_en: "Industrial Telemetry" },
+            TemplateCategorySubSpec { id: "iot-logger", label_zh: "串口日志与采数脚本", label_en: "Serial Loggers & Collectors" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "general",
+        label_zh: "通用脚本与自定义模板",
+        label_en: "General & Custom",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "general", label_zh: "通用工具与脚本起步", label_en: "General Starters & Scripts" },
+        ],
+    },
+];
+
+/// Infer the canonical level-1 (`primary_category`) ID from a level-2 slug, legacy slug, or L1 ID.
+pub fn infer_primary_category(raw: &str) -> &'static str {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return "general";
+    }
+    for group in TEMPLATE_CATEGORY_TAXONOMY {
+        if group.id == clean {
+            return group.id;
+        }
+        if group.subcategories.iter().any(|sub| sub.id == clean) {
+            return group.id;
+        }
+    }
+    match clean.as_str() {
+        "frontend" | "backend" | "web" | "starter" | "saas" | "monorepo" => "app-backend",
+        "site" | "blog" | "ecommerce" | "wiki" => "web-content",
+        "ai" | "llm" | "agent" | "agents" => "ai-agents",
+        "data" | "etl" | "db" => "data-bi",
+        "devops" | "ops" | "monitoring" | "workflow" => "automation-ops",
+        "desktop" | "mobile" | "app" | "client" => "client-apps",
+        "hardware" | "embedded" | "firmware" | "serial" => "hardware-iot",
+        _ => "general",
+    }
+}
+
+/// Resolve normalized `(primary_category, category)` metadata while preserving legacy explicit leaf slugs.
+pub fn normalize_template_category_pair(
+    primary: Option<&str>,
+    leaf: Option<&str>,
+) -> (String, String) {
+    let clean_leaf = leaf
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let clean_primary = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .filter(|p| TEMPLATE_CATEGORY_TAXONOMY.iter().any(|g| g.id == p));
+
+    match (clean_primary, clean_leaf) {
+        (Some(p), Some(c)) => (p, c),
+        (Some(p), None) => {
+            let default_sub = TEMPLATE_CATEGORY_TAXONOMY
+                .iter()
+                .find(|g| g.id == p)
+                .and_then(|g| g.subcategories.first())
+                .map(|s| s.id.to_string())
+                .unwrap_or_else(|| p.clone());
+            (p, default_sub)
+        }
+        (None, Some(c)) => (infer_primary_category(&c).to_string(), c),
+        (None, None) => ("general".to_string(), "general".to_string()),
+    }
+}
+
 /// Maximum compressed `.tplpkg` size for local import and cloud publication.
 pub const MAX_TPLPKG_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -1105,6 +1272,10 @@ pub struct TemplateManifest {
     pub name: String,
     pub version: String,
     pub profile: ProjectProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     pub description: String,
     pub author: String,
     pub managed_paths: Vec<String>,
@@ -1117,6 +1288,44 @@ pub struct TemplateManifest {
     pub signature_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrations: Option<TemplateMigrations>,
+}
+
+/// Summary of the workspace `.template-lock.json` provenance & managed-file binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateLockSummary {
+    pub template_id: String,
+    pub template_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_source: Option<String>,
+    pub source_path: String,
+    pub managed_files_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_public_key_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_target_version: Option<String>,
+}
+
+/// Result returned when publishing a `.tplpkg` or new version directly from Desktop/CLI to Cloud Marketplace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CloudTemplatePublishReport {
+    pub template_id: String,
+    #[serde(default)]
+    pub slug: String,
+    pub version: String,
+    #[serde(default)]
+    pub primary_category: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub visibility: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub review_status: String,
+    #[serde(default)]
+    pub is_new_version: bool,
 }
 
 /// Equality condition controlling whether a wizard field is shown and validated.
@@ -1482,6 +1691,8 @@ pub struct CloudTemplateItem {
     pub created_at: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub is_official: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub primary_category: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub category: String,
     #[serde(default, deserialize_with = "de_null_default")]
@@ -1964,6 +2175,8 @@ pub struct OfficialTemplateSummary {
     pub version: String,
     pub profile: ProjectProfile,
     #[serde(default)]
+    pub primary_category: String,
+    #[serde(default)]
     pub category: String,
     pub description: String,
     pub tags: Vec<String>,
@@ -2187,6 +2400,9 @@ pub struct ProjectBriefData {
     /// Lightweight Docker engine readiness hint (`"ready" | "stopped_vm" | "missing_daemon" | "missing_cli"`, W8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker_readiness: Option<String>,
+    /// Active `.template-lock.json` provenance summary when created from or adopted by a template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_lock: Option<TemplateLockSummary>,
 }
 
 /// Strongly-typed command union routed through `CommandBus::dispatch`.
@@ -2378,6 +2594,12 @@ pub enum CommandRequest {
         extra_managed_paths: Vec<String>,
         #[serde(default)]
         migrations: Option<TemplateMigrationManifest>,
+        #[serde(default)]
+        primary_category: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        wizard_fields: Vec<TemplateWizardField>,
     },
     TemplatePreview {
         template_path: String,
@@ -2414,6 +2636,8 @@ pub enum CommandRequest {
         accept_renames: Vec<String>,
         #[serde(default)]
         wizard_answers: BTreeMap<String, String>,
+        #[serde(default)]
+        allow_signer_change: bool,
     },
     /// Adopt a template into a lockless existing project (managed paths only; Q19).
     TemplateAdopt {
@@ -2549,9 +2773,16 @@ pub enum CommandRequest {
         #[serde(default)]
         profile: Option<String>,
         #[serde(default)]
+        primary_category: Option<String>,
+        #[serde(default)]
         category: Option<String>,
         #[serde(default)]
         source: Option<String>,
+    },
+    CloudTemplatePreview {
+        #[serde(default)]
+        api_base_url: Option<String>,
+        template_id: String,
     },
     CloudTemplateInstall {
         #[serde(default)]
@@ -2561,6 +2792,39 @@ pub enum CommandRequest {
         project_name: String,
         #[serde(default)]
         overwrite: bool,
+        #[serde(default)]
+        wizard_answers: BTreeMap<String, String>,
+    },
+    TemplateCloudPublish {
+        #[serde(default)]
+        api_base_url: Option<String>,
+        template_path: String,
+        #[serde(default)]
+        validation_bundle_path: Option<String>,
+        #[serde(default)]
+        target_template_id: Option<String>,
+        #[serde(default)]
+        slug: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        primary_category: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        visibility: Option<String>,
+        #[serde(default)]
+        changelog: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        license: Option<String>,
+        #[serde(default)]
+        upstream_url: Option<String>,
     },
     CloudSharedProjectsList,
     P2pNetPush {
@@ -2871,7 +3135,9 @@ const DESC_WORKTREE_LIST: CommandDescriptor = desc("worktree.list", PermissionLe
 const DESC_WORKTREE_CREATE: CommandDescriptor = desc("worktree.create", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.worktree_create.v2", "wpmmcc.res.worktree_info.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_WORKTREE_REMOVE: CommandDescriptor = desc("worktree.remove", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.worktree_remove.v2", "wpmmcc.res.worktree_remove.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_CLOUD_TEMPLATES_LIST: CommandDescriptor = desc("cloud.templates.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_templates_list.v2", "wpmmcc.res.cloud_template_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CLOUD_TEMPLATE_PREVIEW: CommandDescriptor = desc("cloud.template.preview", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_template_preview.v2", "wpmmcc.res.template_preview.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_CLOUD_TEMPLATE_INSTALL: CommandDescriptor = desc("cloud.template.install", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_template_install.v2", "wpmmcc.res.template_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_CLOUD_PUBLISH: CommandDescriptor = desc("template.cloud_publish", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_cloud_publish.v2", "wpmmcc.res.template_cloud_publish.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_CLOUD_SHARED_PROJECTS_LIST: CommandDescriptor = desc("cloud.shared_projects.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_shared_projects_list.v2", "wpmmcc.res.cloud_shared_project_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_P2P_NET_PUSH: CommandDescriptor = desc("p2p.net.push", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.p2p_net_push.v2", "wpmmcc.res.cloud_p2p_sync.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_P2P_NET_PULL: CommandDescriptor = desc("p2p.net.pull", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.p2p_net_pull.v2", "wpmmcc.res.cloud_p2p_sync.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
@@ -2982,7 +3248,9 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_WORKTREE_CREATE,
     DESC_WORKTREE_REMOVE,
     DESC_CLOUD_TEMPLATES_LIST,
+    DESC_CLOUD_TEMPLATE_PREVIEW,
     DESC_CLOUD_TEMPLATE_INSTALL,
+    DESC_TEMPLATE_CLOUD_PUBLISH,
     DESC_CLOUD_SHARED_PROJECTS_LIST,
     DESC_P2P_NET_PUSH,
     DESC_P2P_NET_PULL,
@@ -3095,7 +3363,9 @@ impl CommandRequest {
             Self::WorktreeCreate { .. } => &DESC_WORKTREE_CREATE,
             Self::WorktreeRemove { .. } => &DESC_WORKTREE_REMOVE,
             Self::CloudTemplatesList { .. } => &DESC_CLOUD_TEMPLATES_LIST,
+            Self::CloudTemplatePreview { .. } => &DESC_CLOUD_TEMPLATE_PREVIEW,
             Self::CloudTemplateInstall { .. } => &DESC_CLOUD_TEMPLATE_INSTALL,
+            Self::TemplateCloudPublish { .. } => &DESC_TEMPLATE_CLOUD_PUBLISH,
             Self::CloudSharedProjectsList => &DESC_CLOUD_SHARED_PROJECTS_LIST,
             Self::P2pNetPush { .. } => &DESC_P2P_NET_PUSH,
             Self::P2pNetPull { .. } => &DESC_P2P_NET_PULL,
@@ -3155,6 +3425,7 @@ impl CommandRequest {
             | Self::TemplatePreview { .. }
             | Self::CloudSessionStatus
             | Self::CloudTemplatesList { .. }
+            | Self::CloudTemplatePreview { .. }
             | Self::CloudSharedProjectsList
             | Self::P2pIdentity
             | Self::P2pSyncInbox { .. }
@@ -3235,6 +3506,7 @@ impl CommandRequest {
             | Self::CloudSharedProjectInvite { .. }
             | Self::ProjectSetExecTrusted { .. }
             | Self::CloudTemplateInstall { .. }
+            | Self::TemplateCloudPublish { .. }
             | Self::P2pSyncApply { .. }
             | Self::P2pAssistApprove { .. }
             | Self::P2pNetPull { .. }
@@ -3285,8 +3557,13 @@ mod tests {
             CommandRequest::CloudTemplatesList {
                 api_base_url: None,
                 profile: None,
+                primary_category: None,
                 category: None,
                 source: None,
+            },
+            CommandRequest::CloudTemplatePreview {
+                api_base_url: None,
+                template_id: "tpl_1".into(),
             },
             CommandRequest::CloudTemplateInstall {
                 api_base_url: None,
@@ -3294,6 +3571,24 @@ mod tests {
                 dest_dir: "/tmp/demo".into(),
                 project_name: "Demo".into(),
                 overwrite: false,
+                wizard_answers: BTreeMap::new(),
+            },
+            CommandRequest::TemplateCloudPublish {
+                api_base_url: None,
+                template_path: "demo.tplpkg".into(),
+                validation_bundle_path: None,
+                target_template_id: None,
+                slug: Some("demo".into()),
+                name: Some("Demo".into()),
+                version: Some("1.0.0".into()),
+                description: None,
+                primary_category: Some("app-backend".into()),
+                category: Some("fullstack".into()),
+                visibility: Some("free_public".into()),
+                changelog: None,
+                tags: vec![],
+                license: None,
+                upstream_url: None,
             },
             CommandRequest::CloudSharedProjectsList,
             CommandRequest::P2pNetPush {
@@ -3345,6 +3640,7 @@ mod tests {
             CommandRequest::CloudTemplatesList {
                 api_base_url: None,
                 profile: None,
+                primary_category: None,
                 category: None,
                 source: None,
             }
@@ -3359,6 +3655,7 @@ mod tests {
             CommandRequest::CloudTemplatesList {
                 api_base_url: Some("https://api.wpmmcc.dev".into()),
                 profile: Some("web".into()),
+                primary_category: None,
                 category: Some("cms".into()),
                 source: Some("official".into()),
             }
@@ -3505,7 +3802,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 107);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 109);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -3661,6 +3958,9 @@ mod tests {
                 clean_skeleton: true,
                 extra_managed_paths: vec![],
                 migrations: None,
+                primary_category: None,
+                category: None,
+                wizard_fields: vec![],
             },
             CommandRequest::TemplatePreview { template_path: "p".into() },
             CommandRequest::TemplateImport {
@@ -3684,6 +3984,7 @@ mod tests {
                 accept_delete_paths: vec![],
                 accept_renames: vec![],
                 wizard_answers: BTreeMap::new(),
+                allow_signer_change: false,
             },
             CommandRequest::TemplateAdopt {
                 template_path: "p".into(),
@@ -3762,8 +4063,13 @@ mod tests {
             CommandRequest::CloudTemplatesList {
                 api_base_url: None,
                 profile: None,
+                primary_category: None,
                 category: None,
                 source: None,
+            },
+            CommandRequest::CloudTemplatePreview {
+                api_base_url: None,
+                template_id: "t".into(),
             },
             CommandRequest::CloudTemplateInstall {
                 api_base_url: None,
@@ -3771,6 +4077,24 @@ mod tests {
                 dest_dir: "d".into(),
                 project_name: "n".into(),
                 overwrite: false,
+                wizard_answers: BTreeMap::new(),
+            },
+            CommandRequest::TemplateCloudPublish {
+                api_base_url: None,
+                template_path: "p".into(),
+                validation_bundle_path: None,
+                target_template_id: None,
+                slug: None,
+                name: None,
+                version: None,
+                description: None,
+                primary_category: None,
+                category: None,
+                visibility: None,
+                changelog: None,
+                tags: vec![],
+                license: None,
+                upstream_url: None,
             },
             CommandRequest::CloudSharedProjectsList,
             CommandRequest::P2pNetPush {
@@ -4037,6 +4361,7 @@ mod tests {
             accept_delete_paths: vec!["deploy/old.yml".into()],
             accept_renames: vec!["deploy/a.yml->deploy/b.yml".into()],
             wizard_answers: BTreeMap::new(),
+            allow_signer_change: false,
         };
         assert_eq!(upg_mig.permission_level(), PermissionLevel::L3HumanOnly);
         assert!(!upg_mig.is_mcp_exposed());

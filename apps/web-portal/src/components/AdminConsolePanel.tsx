@@ -31,7 +31,6 @@ import {
   formatMoney,
   normalizeApiBase,
   readTemplateValidationBundle,
-  TEMPLATE_CATEGORIES,
   TEMPLATE_PACKAGE_MAX_BYTES,
   TEMPLATE_PACKAGE_MAX_MIB,
   TEMPLATE_PROFILES,
@@ -46,6 +45,7 @@ import {
   type AdminUserItem,
   type TemplateReviewAction,
 } from "../api";
+import { getPrimaryGroup, TEMPLATE_CATEGORY_TAXONOMY } from "../templateTaxonomy";
 import { TemplateValidationFile } from "./TemplateValidationFile";
 
 interface Props {
@@ -257,6 +257,7 @@ export default function AdminConsolePanel({
 
   // Official template upload form
   const [officialProfile, setOfficialProfile] = useState<string>("web");
+  const [officialPrimaryCategory, setOfficialPrimaryCategory] = useState<string>("app-backend");
   const [officialCategory, setOfficialCategory] = useState<string>("fullstack");
   const [officialSlug, setOfficialSlug] = useState("");
   const [officialName, setOfficialName] = useState("");
@@ -552,6 +553,7 @@ export default function AdminConsolePanel({
           profile: officialProfile,
           version: officialVersion.trim(),
           description: officialDescription.trim() || undefined,
+          primary_category: officialPrimaryCategory,
           category: officialCategory,
           tags: officialTags.trim() || undefined,
           license: officialLicense.trim() || undefined,
@@ -1152,14 +1154,33 @@ export default function AdminConsolePanel({
                     ))}
                   </select>
                   <select
+                    value={officialPrimaryCategory}
+                    onChange={(e) => {
+                      const nextPrimary = e.target.value;
+                      setOfficialPrimaryCategory(nextPrimary);
+                      const subs = getPrimaryGroup(nextPrimary).subcategories;
+                      if (!subs.some((s) => s.id === officialCategory)) {
+                        setOfficialCategory(subs[0]?.id ?? "general");
+                      }
+                    }}
+                    aria-label="官方模板一级分类"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+                  >
+                    {TEMPLATE_CATEGORY_TAXONOMY.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        一级：{g.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
                     value={officialCategory}
                     onChange={(e) => setOfficialCategory(e.target.value)}
                     aria-label="官方模板分类 Category"
                     className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
                   >
-                    {TEMPLATE_CATEGORIES.map((c) => (
-                      <option key={c} value={c}>
-                        分类：{c}
+                    {getPrimaryGroup(officialPrimaryCategory).subcategories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        子类：{c.label}
                       </option>
                     ))}
                   </select>

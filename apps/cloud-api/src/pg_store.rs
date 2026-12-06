@@ -65,6 +65,8 @@ pub const PG_MIGRATION_0012: &str =
     include_str!("../migrations/0012_relay_reservation_instance_claim.sql");
 pub const PG_MIGRATION_0013: &str =
     include_str!("../migrations/0013_security_collab_and_relay_fencing.sql");
+pub const PG_MIGRATION_0014: &str =
+    include_str!("../migrations/0014_template_two_tier_categories.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -80,6 +82,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0011", PG_MIGRATION_0011),
     ("0012", PG_MIGRATION_0012),
     ("0013", PG_MIGRATION_0013),
+    ("0014", PG_MIGRATION_0014),
 ];
 
 /// PostgreSQL transactional advisory lock SQL statements (ISS-17 / N-41).
@@ -2748,7 +2751,7 @@ impl PgMirrorStore {
             "SELECT t.id, t.owner_user_id, t.slug, t.name, t.profile, t.visibility,
                     t.latest_version, t.status, t.description,
                     to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                    t.is_official, t.category, t.tags_json, t.license, t.upstream_url
+                    t.is_official, t.primary_category, t.category, t.tags_json, t.license, t.upstream_url
              FROM templates t
              WHERE t.status = 'active'
                AND (
@@ -2762,19 +2765,21 @@ impl PgMirrorStore {
                  ))
                )
                AND ($2::text IS NULL OR t.profile = $2)
-               AND ($3::text IS NULL OR t.category = $3)
-               AND ($4::boolean IS NULL OR t.is_official = $4)
-               AND ($5::text IS NULL OR t.visibility = $5)
-               AND ($6::text IS NULL OR (
-                    t.name ILIKE $6 ESCAPE '\\'
-                    OR t.slug ILIKE $6 ESCAPE '\\'
-                    OR t.description ILIKE $6 ESCAPE '\\'
-                    OR t.tags_json ILIKE $6 ESCAPE '\\'
+               AND ($3::text IS NULL OR t.primary_category = $3)
+               AND ($4::text IS NULL OR t.category = $4 OR t.primary_category = $4)
+               AND ($5::boolean IS NULL OR t.is_official = $5)
+               AND ($6::text IS NULL OR t.visibility = $6)
+               AND ($7::text IS NULL OR (
+                    t.name ILIKE $7 ESCAPE '\\'
+                    OR t.slug ILIKE $7 ESCAPE '\\'
+                    OR t.description ILIKE $7 ESCAPE '\\'
+                    OR t.tags_json ILIKE $7 ESCAPE '\\'
                ))
              ORDER BY t.is_official DESC, t.created_at DESC",
         )
         .bind(user_id)
         .bind(filters.profile.as_deref())
+        .bind(filters.primary_category.as_deref())
         .bind(filters.category.as_deref())
         .bind(filters.is_official)
         .bind(filters.visibility.as_deref())
@@ -2785,8 +2790,15 @@ impl PgMirrorStore {
 
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            let tags_json = r.try_get::<String, _>(12).map_err(map_row_err)?;
+            let tags_json = r.try_get::<String, _>(13).map_err(map_row_err)?;
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            let category = r.try_get::<String, _>(12).map_err(map_row_err)?;
+            let raw_primary = r.try_get::<String, _>(11).map_err(map_row_err)?;
+            let primary_category = if raw_primary.trim().is_empty() || raw_primary == "general" {
+                wpmmcc_protocol::infer_primary_category(&category).to_string()
+            } else {
+                raw_primary
+            };
             out.push(TemplateCatalogItem {
                 id: r.try_get::<String, _>(0).map_err(map_row_err)?,
                 owner_user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
@@ -2799,10 +2811,11 @@ impl PgMirrorStore {
                 description: r.try_get::<String, _>(8).map_err(map_row_err)?,
                 created_at: r.try_get::<String, _>(9).map_err(map_row_err)?,
                 is_official: r.try_get::<bool, _>(10).map_err(map_row_err)?,
-                category: r.try_get::<String, _>(11).map_err(map_row_err)?,
+                primary_category,
+                category,
                 tags,
-                license: r.try_get::<String, _>(13).map_err(map_row_err)?,
-                upstream_url: r.try_get::<String, _>(14).map_err(map_row_err)?,
+                license: r.try_get::<String, _>(14).map_err(map_row_err)?,
+                upstream_url: r.try_get::<String, _>(15).map_err(map_row_err)?,
             });
         }
         Ok(out)
@@ -2858,8 +2871,8 @@ impl PgMirrorStore {
             }
         }
         sqlx::query(
-            "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, category, tags_json, license, upstream_url, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '', $14, $15, $16, $17, $18, $19::timestamptz)",
+            "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, primary_category, category, tags_json, license, upstream_url, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '', $14, $15, $16, $17, $18, $19, $20::timestamptz)",
         )
         .bind(rec.tpl_id)
         .bind(rec.owner_user_id)
@@ -2875,6 +2888,7 @@ impl PgMirrorStore {
         .bind(rec.review_status)
         .bind(rec.security_scan_json)
         .bind(rec.is_official)
+        .bind(rec.primary_category)
         .bind(rec.category)
         .bind(rec.tags_json)
         .bind(rec.license)
@@ -2914,6 +2928,7 @@ impl PgMirrorStore {
                     "slug": rec.slug,
                     "profile": rec.profile,
                     "version": rec.version,
+                    "primary_category": rec.primary_category,
                     "category": rec.category,
                     "license": rec.license,
                     "upstream_url": rec.upstream_url,
@@ -2934,7 +2949,7 @@ impl PgMirrorStore {
         tpl_id: &str,
     ) -> Result<Option<TemplateVersionTarget>, CloudError> {
         let row = sqlx::query(
-            "SELECT id, owner_user_id, profile, visibility, is_official, category, tags_json, latest_version, status
+            "SELECT id, owner_user_id, profile, visibility, is_official, primary_category, category, tags_json, latest_version, status
              FROM templates
              WHERE id = $1 AND status != 'deleted'",
         )
@@ -2946,18 +2961,26 @@ impl PgMirrorStore {
         let Some(r) = row else {
             return Ok(None);
         };
-        let tags_json = r.try_get::<String, _>(6).map_err(map_row_err)?;
+        let tags_json = r.try_get::<String, _>(7).map_err(map_row_err)?;
         let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        let category = r.try_get::<String, _>(6).map_err(map_row_err)?;
+        let raw_primary = r.try_get::<String, _>(5).map_err(map_row_err)?;
+        let primary_category = if raw_primary.trim().is_empty() || raw_primary == "general" {
+            wpmmcc_protocol::infer_primary_category(&category).to_string()
+        } else {
+            raw_primary
+        };
         Ok(Some(TemplateVersionTarget {
             id: r.try_get::<String, _>(0).map_err(map_row_err)?,
             owner_user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
             profile: r.try_get::<String, _>(2).map_err(map_row_err)?,
             visibility: r.try_get::<String, _>(3).map_err(map_row_err)?,
             is_official: r.try_get::<bool, _>(4).map_err(map_row_err)?,
-            category: r.try_get::<String, _>(5).map_err(map_row_err)?,
+            primary_category,
+            category,
             tags,
-            latest_version: r.try_get::<String, _>(7).map_err(map_row_err)?,
-            status: r.try_get::<String, _>(8).map_err(map_row_err)?,
+            latest_version: r.try_get::<String, _>(8).map_err(map_row_err)?,
+            status: r.try_get::<String, _>(9).map_err(map_row_err)?,
         }))
     }
 
@@ -5047,7 +5070,7 @@ impl PgMirrorStore {
                         t.latest_version, t.status, t.review_status, t.security_scan_json,
                         t.rejection_reason, t.package_sha256, t.description,
                         to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                        t.is_official, t.category, t.tags_json
+                        t.is_official, t.primary_category, t.category, t.tags_json
                  FROM templates t
                  JOIN users u ON u.id = t.owner_user_id
                  WHERE t.status = $1 OR t.review_status = $1
@@ -5063,7 +5086,7 @@ impl PgMirrorStore {
                         t.latest_version, t.status, t.review_status, t.security_scan_json,
                         t.rejection_reason, t.package_sha256, t.description,
                         to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                        t.is_official, t.category, t.tags_json
+                        t.is_official, t.primary_category, t.category, t.tags_json
                  FROM templates t
                  JOIN users u ON u.id = t.owner_user_id
                  ORDER BY t.created_at DESC",
@@ -5125,7 +5148,7 @@ impl PgMirrorStore {
                     t.latest_version, t.status, t.review_status, t.security_scan_json,
                     t.rejection_reason, t.package_sha256, t.description,
                     to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                    t.is_official, t.category, t.tags_json
+                    t.is_official, t.primary_category, t.category, t.tags_json
              FROM templates t
              JOIN users u ON u.id = t.owner_user_id
              WHERE t.id = $1",
@@ -6486,8 +6509,15 @@ fn map_pg_invitation_rows(
 fn map_pg_admin_template_row(
     r: &sqlx::postgres::PgRow,
 ) -> Result<AdminTemplateItem, CloudError> {
-    let tags_json = r.try_get::<String, _>(17).map_err(map_row_err)?;
+    let tags_json = r.try_get::<String, _>(18).map_err(map_row_err)?;
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let category = r.try_get::<String, _>(17).map_err(map_row_err)?;
+    let raw_primary = r.try_get::<String, _>(16).map_err(map_row_err)?;
+    let primary_category = if raw_primary.trim().is_empty() || raw_primary == "general" {
+        wpmmcc_protocol::infer_primary_category(&category).to_string()
+    } else {
+        raw_primary
+    };
     Ok(AdminTemplateItem {
         id: r.try_get::<String, _>(0).map_err(map_row_err)?,
         owner_user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
@@ -6505,7 +6535,8 @@ fn map_pg_admin_template_row(
         description: r.try_get::<String, _>(13).map_err(map_row_err)?,
         created_at: r.try_get::<String, _>(14).map_err(map_row_err)?,
         is_official: r.try_get::<bool, _>(15).map_err(map_row_err)?,
-        category: r.try_get::<String, _>(16).map_err(map_row_err)?,
+        primary_category,
+        category,
         tags,
     })
 }
@@ -6779,7 +6810,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 13);
+        assert_eq!(MIGRATIONS.len(), 14);
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

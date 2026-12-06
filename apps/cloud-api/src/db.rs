@@ -346,6 +346,7 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             security_scan_json TEXT NOT NULL DEFAULT '{}',
             rejection_reason TEXT NOT NULL DEFAULT '',
             is_official INTEGER NOT NULL DEFAULT 0,
+            primary_category TEXT NOT NULL DEFAULT 'general',
             category TEXT NOT NULL DEFAULT 'general',
             tags_json TEXT NOT NULL DEFAULT '[]',
             license TEXT NOT NULL DEFAULT 'MIT',
@@ -565,6 +566,7 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
     ensure_sqlite_column(conn, "templates", "security_scan_json", "TEXT NOT NULL DEFAULT '{}'")?;
     ensure_sqlite_column(conn, "templates", "rejection_reason", "TEXT NOT NULL DEFAULT ''")?;
     ensure_sqlite_column(conn, "templates", "is_official", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_sqlite_column(conn, "templates", "primary_category", "TEXT NOT NULL DEFAULT 'general'")?;
     ensure_sqlite_column(conn, "templates", "category", "TEXT NOT NULL DEFAULT 'general'")?;
     ensure_sqlite_column(conn, "templates", "tags_json", "TEXT NOT NULL DEFAULT '[]'")?;
     ensure_sqlite_column(conn, "templates", "license", "TEXT NOT NULL DEFAULT 'MIT'")?;

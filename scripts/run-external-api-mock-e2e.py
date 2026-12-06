@@ -2565,6 +2565,10 @@ class ExternalMockE2EHarness:
                 "1.0.0",
                 "--description",
                 "SigV4 E2E verified template",
+                "--primary-category",
+                "app-backend",
+                "--category",
+                "fullstack",
             ],
             project_dir=src_proj,
         )
@@ -2584,7 +2588,8 @@ class ExternalMockE2EHarness:
                 "X-Template-Name": "S3 Official Kit",
                 "X-Template-Profile": "web",
                 "X-Template-Version": "1.0.0",
-                "X-Template-Category": "starter",
+                "X-Template-Primary-Category": "app-backend",
+                "X-Template-Category": "fullstack",
                 "X-Template-Tags": "s3,sigv4",
                 "Content-Type": "application/zstd",
             },
@@ -2654,6 +2659,32 @@ class ExternalMockE2EHarness:
         (prof_dir / "trusted-template-registries.json").write_text(
             json.dumps({self.cloud_url.rstrip("/"): tpk_resp["public_key_b64"]}, indent=2) + "\n",
             encoding="utf-8",
+        )
+
+        st_list, list_resp = http_json(
+            f"{self.cloud_url}/v1/templates?primary_category=app-backend&category=fullstack"
+        )
+        self.assert_true(
+            st_list == 200
+            and any(t.get("id") == tpl_id and t.get("primary_category") == "app-backend" for t in list_resp.get("templates", [])),
+            f"Two-tier category filter missed uploaded template {tpl_id}: {list_resp}",
+        )
+
+        # PureRead preview-template BEFORE install-template
+        _, prev_env = self.run_cli(
+            [
+                "cloud",
+                "preview-template",
+                "--api-base-url",
+                self.cloud_url,
+                "--template-id",
+                tpl_id,
+            ]
+        )
+        self.assert_true(
+            prev_env.get("ok") is True
+            and (prev_env.get("data") or {}).get("manifest", {}).get("primary_category") == "app-backend",
+            f"cloud preview-template failed or missed primary_category: {prev_env}",
         )
 
         # Positive: real PTY interactive L3 `wpmmcc-dev cloud install-template` downloads presigned S3 URL & imports cleanly

@@ -56,8 +56,10 @@ import {
   type StorageMigrationReportDto,
   type TemplatePreviewDto,
   type TemplateWizardFieldDto,
+  type WizardTemplatePrefill,
   type WslAssistReportDto,
 } from "../services/bridge";
+import { buildInitialWizardAnswers } from "../controllers/workspaceSafetyController";
 import { defaultBaseDir, joinOsPath } from "../utils/paths";
 import { checkCapabilityHostCompat } from "../utils/capabilityCompat";
 import {
@@ -65,6 +67,11 @@ import {
   isUnsignedTemplateError,
   signatureTrustBadge,
 } from "../utils/templateHelpers";
+import {
+  getPrimaryCategoryGroup,
+  resolveCategoryLabelKeys,
+  TEMPLATE_CATEGORY_TAXONOMY,
+} from "../utils/templateTaxonomy";
 import ConfirmL3Modal from "./ConfirmL3Modal";
 
 export type OverviewSection =
@@ -75,6 +82,134 @@ export type OverviewSection =
   | "runtimes"
   | "wizard"
   | "spec";
+
+interface CloudTemplateCardProps {
+  tpl: CloudTemplateItemDto;
+  isOfficial?: boolean;
+  preview: TemplatePreviewDto | null;
+  previewLoading: boolean;
+  answers: Record<string, string>;
+  onChangeAnswer: (key: string, value: string) => void;
+  onPreview: (tpl: CloudTemplateItemDto) => void;
+  onInstall: (tpl: CloudTemplateItemDto) => void;
+}
+
+function CloudTemplateWizardCard({
+  tpl,
+  isOfficial,
+  preview,
+  previewLoading,
+  answers,
+  onChangeAnswer,
+  onPreview,
+  onInstall,
+}: CloudTemplateCardProps) {
+  const { t } = useI18n();
+  const cat = resolveCategoryLabelKeys(tpl.primary_category, tpl.category);
+  const fields = Array.isArray(preview?.wizard_fields) ? preview.wizard_fields : [];
+  const blockedByRecipe = preview !== null && (preview.recipe_valid === false || !preview.safe_to_import);
+  return (
+    <div
+      className={`space-y-2 rounded-xl border bg-white p-3 ${
+        isOfficial ? "border-indigo-200" : "border-slate-200"
+      }`}
+    >
+      <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-semibold text-slate-900">{tpl.name}</span>
+            <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
+              {t(cat.primaryKey)}
+              {cat.subKey ? ` · ${t(cat.subKey)}` : ` · ${cat.subId}`}
+            </span>
+            <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800">
+              {isOfficial
+                ? t("wizardCloudOfficialBadge")
+                : tpl.visibility === "free_public"
+                  ? t("wizardFreePublicBadge")
+                  : t("wizardPaidLicensedBadge")}{" "}
+              · v{tpl.latest_version}
+            </span>
+          </div>
+          <p className="mt-1 text-[11px] text-slate-600">{tpl.description || tpl.slug}</p>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            disabled={previewLoading}
+            onClick={() => onPreview(tpl)}
+            data-testid={`wizard-cloud-preview-${tpl.id}`}
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            {previewLoading ? t("wizardCloudPreviewing") : t("wizardCloudPreviewBtn")}
+          </button>
+          <button
+            type="button"
+            disabled={blockedByRecipe}
+            onClick={() => onInstall(tpl)}
+            data-testid={`wizard-cloud-install-${tpl.id}`}
+            className="rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+          >
+            {t("wizardInstallCloudBtn")}
+          </button>
+        </div>
+      </div>
+
+      {preview && (
+        <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-[11px]">
+          <div className="font-medium text-slate-700">
+            {t("wizardCloudPreviewReady", {
+              count: fields.length,
+              files: preview.file_count,
+            })}
+          </div>
+          {blockedByRecipe && (
+            <div className="rounded border border-rose-200 bg-rose-50 px-2 py-1 text-rose-800">
+              {t("wizardRecipeInvalidBanner")}
+            </div>
+          )}
+          {fields.length > 0 && (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {fields.map((field) => {
+                const value = answers[field.key] ?? "";
+                const opts = Array.isArray(field.options) ? field.options : [];
+                return (
+                  <label key={field.key} className="block space-y-1">
+                    <span className="font-medium text-slate-700">
+                      {field.title || field.key}
+                      {field.required ? <span className="ml-0.5 text-rose-600">*</span> : null}
+                    </span>
+                    {opts.length > 0 ? (
+                      <select
+                        value={value}
+                        onChange={(e) => onChangeAnswer(field.key, e.target.value)}
+                        className="w-full rounded border border-slate-200 bg-white px-2 py-1"
+                      >
+                        {!field.required && <option value="">{t("wizardSelectEmptyOption")}</option>}
+                        {opts.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {opt}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        value={value}
+                        onChange={(e) => onChangeAnswer(field.key, e.target.value)}
+                        placeholder={field.default_value ?? field.key}
+                        className="w-full rounded border border-slate-200 bg-white px-2 py-1"
+                      />
+                    )}
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
 
 interface Props {
   projectDir: string;
@@ -87,6 +222,7 @@ interface Props {
   hwReport: HardwareReport_Serialize | null;
   sections?: readonly OverviewSection[];
   onOpenWizard?: () => void;
+  wizardPrefill?: WizardTemplatePrefill | null;
 }
 
 interface PendingL3Action {
@@ -158,6 +294,7 @@ export default function OverviewTab({
   hwReport,
   sections,
   onOpenWizard,
+  wizardPrefill,
 }: Props) {
   const { t } = useI18n();
   const show = (sec: OverviewSection) => !sections || sections.includes(sec);
@@ -188,12 +325,19 @@ export default function OverviewTab({
   );
   const [templateMode, setTemplateMode] = useState<TemplateMode>("official");
   const [officialTpls, setOfficialTpls] = useState<OfficialTemplateSummaryDto[]>([]);
+  const [officialPrimaryFilter, setOfficialPrimaryFilter] = useState<string>("all");
   const [officialCategoryFilter, setOfficialCategoryFilter] = useState<string>("all");
   const [cloudApiUrl, setCloudApiUrl] = useState("https://api.wpmmcc.dev");
   const [cloudOfficialTpls, setCloudOfficialTpls] = useState<CloudTemplateItemDto[]>([]);
   const [cloudCommunityTpls, setCloudCommunityTpls] = useState<CloudTemplateItemDto[]>([]);
-  const [cloudCategoryFilter, setCloudCategoryFilter] = useState("");
+  const [cloudPrimaryFilter, setCloudPrimaryFilter] = useState<string>("all");
+  const [cloudCategoryFilter, setCloudCategoryFilter] = useState<string>("all");
   const [cloudLoading, setCloudLoading] = useState(false);
+  const [cloudPreviewById, setCloudPreviewById] = useState<Record<string, TemplatePreviewDto>>({});
+  const [cloudPreviewLoadingId, setCloudPreviewLoadingId] = useState<string | null>(null);
+  const [cloudWizardAnswersById, setCloudWizardAnswersById] = useState<
+    Record<string, Record<string, string>>
+  >({});
   const [localTplPath, setLocalTplPath] = useState(() =>
     joinOsPath(defaultBaseDir(profileInfo), "my-starter.tplpkg")
   );
@@ -377,35 +521,35 @@ export default function OverviewTab({
     [officialTpls, initProfile]
   );
 
-  const officialCategories = useMemo(() => {
-    const cats = new Set<string>();
-    for (const tpl of filteredBuiltinOfficial) {
-      if (tpl.category?.trim()) cats.add(tpl.category.trim());
-    }
-    for (const tpl of cloudOfficialTpls) {
-      if (tpl.profile === initProfile && tpl.category?.trim()) {
-        cats.add(tpl.category.trim());
-      }
-    }
-    return Array.from(cats);
-  }, [filteredBuiltinOfficial, cloudOfficialTpls, initProfile]);
-
   const visibleBuiltinOfficial = useMemo(
     () =>
-      filteredBuiltinOfficial.filter(
-        (tpl) => officialCategoryFilter === "all" || tpl.category === officialCategoryFilter
-      ),
-    [filteredBuiltinOfficial, officialCategoryFilter]
+      filteredBuiltinOfficial.filter((tpl) => {
+        const cat = resolveCategoryLabelKeys(tpl.primary_category, tpl.category);
+        if (officialPrimaryFilter !== "all" && cat.primaryId !== officialPrimaryFilter) {
+          return false;
+        }
+        if (officialCategoryFilter !== "all" && cat.subId !== officialCategoryFilter) {
+          return false;
+        }
+        return true;
+      }),
+    [filteredBuiltinOfficial, officialPrimaryFilter, officialCategoryFilter]
   );
 
   const visibleCloudOfficial = useMemo(
     () =>
-      cloudOfficialTpls.filter(
-        (tpl) =>
-          tpl.profile === initProfile &&
-          (officialCategoryFilter === "all" || tpl.category === officialCategoryFilter)
-      ),
-    [cloudOfficialTpls, initProfile, officialCategoryFilter]
+      cloudOfficialTpls.filter((tpl) => {
+        if (tpl.profile !== initProfile) return false;
+        const cat = resolveCategoryLabelKeys(tpl.primary_category, tpl.category);
+        if (officialPrimaryFilter !== "all" && cat.primaryId !== officialPrimaryFilter) {
+          return false;
+        }
+        if (officialCategoryFilter !== "all" && cat.subId !== officialCategoryFilter) {
+          return false;
+        }
+        return true;
+      }),
+    [cloudOfficialTpls, initProfile, officialPrimaryFilter, officialCategoryFilter]
   );
 
   const visibleCloudCommunity = useMemo(
@@ -413,11 +557,16 @@ export default function OverviewTab({
       cloudCommunityTpls.filter((tpl) => {
         if (tpl.profile !== initProfile) return false;
         if (tpl.is_official) return false;
-        const cat = cloudCategoryFilter.trim().toLowerCase();
-        if (cat && !(tpl.category ?? "").toLowerCase().includes(cat)) return false;
+        const cat = resolveCategoryLabelKeys(tpl.primary_category, tpl.category);
+        if (cloudPrimaryFilter !== "all" && cat.primaryId !== cloudPrimaryFilter) {
+          return false;
+        }
+        if (cloudCategoryFilter !== "all" && cat.subId !== cloudCategoryFilter) {
+          return false;
+        }
         return true;
       }),
-    [cloudCommunityTpls, initProfile, cloudCategoryFilter]
+    [cloudCommunityTpls, initProfile, cloudPrimaryFilter, cloudCategoryFilter]
   );
 
   const loadRuntimes = async () => {
@@ -1005,17 +1154,28 @@ export default function OverviewTab({
     setCloudLoading(true);
     setStatusMsg(null);
     try {
+      const primaryArg =
+        sourceKind === "official"
+          ? officialPrimaryFilter === "all"
+            ? null
+            : officialPrimaryFilter
+          : cloudPrimaryFilter === "all"
+            ? null
+            : cloudPrimaryFilter;
       const categoryArg =
         sourceKind === "official"
           ? officialCategoryFilter === "all"
             ? null
             : officialCategoryFilter
-          : cloudCategoryFilter.trim() || null;
+          : cloudCategoryFilter === "all"
+            ? null
+            : cloudCategoryFilter;
       const res = await dispatch(null, {
         command: "cloud_templates_list",
         params: {
           api_base_url: cloudApiUrl.trim() || null,
           profile: initProfile,
+          primary_category: primaryArg,
           category: categoryArg,
           source: sourceKind,
         },
@@ -1043,10 +1203,100 @@ export default function OverviewTab({
     }
   };
 
+  const handlePreviewCloudTemplate = async (tpl: CloudTemplateItemDto) => {
+    setCloudPreviewLoadingId(tpl.id);
+    setStatusMsg(null);
+    try {
+      const res = await dispatch(null, {
+        command: "cloud_template_preview",
+        params: {
+          api_base_url: cloudApiUrl.trim() || null,
+          template_id: tpl.id,
+        },
+      });
+      if (res.ok && res.data) {
+        const preview = res.data as TemplatePreviewDto;
+        setCloudPreviewById((prev) => ({ ...prev, [tpl.id]: preview }));
+        setCloudWizardAnswersById((prev) => ({
+          ...prev,
+          [tpl.id]: buildInitialWizardAnswers(preview.wizard_fields),
+        }));
+      } else {
+        setStatusMsg(
+          t("wizardCloudPreviewFailed", { message: res.error?.message ?? "" })
+        );
+      }
+    } catch (err) {
+      setStatusMsg(
+        t("wizardCloudPreviewFailed", {
+          message: err instanceof Error ? err.message : String(err),
+        })
+      );
+    } finally {
+      setCloudPreviewLoadingId(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!wizardPrefill) return;
+    if (
+      wizardPrefill.profile === "web" ||
+      wizardPrefill.profile === "script" ||
+      wizardPrefill.profile === "ai-llm" ||
+      wizardPrefill.profile === "monorepo" ||
+      wizardPrefill.profile === "app" ||
+      wizardPrefill.profile === "hardware"
+    ) {
+      setInitProfile(wizardPrefill.profile);
+    }
+    setTemplateMode(wizardPrefill.mode);
+    if (wizardPrefill.mode === "official") {
+      setOfficialPrimaryFilter(wizardPrefill.primaryCategory ?? "all");
+      setOfficialCategoryFilter(wizardPrefill.category ?? "all");
+    } else if (wizardPrefill.mode === "cloud") {
+      if (wizardPrefill.cloudApiUrl) {
+        setCloudApiUrl(wizardPrefill.cloudApiUrl);
+      }
+      setCloudPrimaryFilter(wizardPrefill.primaryCategory ?? "all");
+      setCloudCategoryFilter(wizardPrefill.category ?? "all");
+      if (wizardPrefill.cloudTemplateItem) {
+        const item = wizardPrefill.cloudTemplateItem;
+        if (item.is_official) {
+          setCloudOfficialTpls((prev) =>
+            prev.some((x) => x.id === item.id) ? prev : [item, ...prev]
+          );
+        } else {
+          setCloudCommunityTpls((prev) =>
+            prev.some((x) => x.id === item.id) ? prev : [item, ...prev]
+          );
+        }
+        void handlePreviewCloudTemplate(item);
+      }
+    }
+    setWizardStep(wizardPrefill.mode === "none" ? 1 : 3);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wizardPrefill]);
+
   const handleInstallCloudTemplate = (tpl: CloudTemplateItemDto) => {
     const dest = initDir.trim();
     const projName = initName.trim() || tpl.name;
     if (!dest) return;
+    const preview = cloudPreviewById[tpl.id] ?? null;
+    if (preview && (preview.recipe_valid === false || !preview.safe_to_import)) {
+      setStatusMsg(t("wizardRecipeInvalidBanner"));
+      return;
+    }
+    const answers = cloudWizardAnswersById[tpl.id] ?? {};
+    const fields = Array.isArray(preview?.wizard_fields) ? preview.wizard_fields : [];
+    const missingRequired = fields
+      .filter((f) => f.required && !(answers[f.key] ?? "").trim())
+      .map((f) => f.title || f.key);
+    if (missingRequired.length > 0) {
+      setStatusMsg(
+        t("wizardMissingRequiredParams", { fields: missingRequired.join(", ") })
+      );
+      return;
+    }
     setPendingL3({
       title: t("wizardCloudInstallTitle", { name: tpl.name }),
       description: t("wizardCloudInstallDesc", { version: tpl.latest_version }),
@@ -1060,6 +1310,7 @@ export default function OverviewTab({
             dest_dir: dest,
             project_name: projName,
             overwrite: false,
+            wizard_answers: answers,
           },
         });
         if (res.ok) {
@@ -1082,6 +1333,7 @@ export default function OverviewTab({
                   dest_dir: dest,
                   project_name: projName,
                   overwrite: true,
+                  wizard_answers: answers,
                 },
               });
               if (retry.ok) {
@@ -2130,6 +2382,7 @@ export default function OverviewTab({
                   <div className="font-semibold text-slate-800">
                     {t("wizardArchetypeLabel")}
                   </div>
+                  <p className="text-[11px] text-slate-500">{t("wizardArchetypeBlankOnlyHint")}</p>
                   <div className="flex flex-wrap gap-1.5">
                     <button
                       type="button"
@@ -2513,6 +2766,9 @@ export default function OverviewTab({
               {templateMode === "git" && (
                 <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
                   <p className="text-slate-600">{t("wizardGitHint")}</p>
+                  <p className="rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-900">
+                    {t("wizardSourceOverridesNote")}
+                  </p>
                   {([
                     ["wizardGitUrl", gitUrl, setGitUrl],
                     ["wizardGitBranch", gitBranch, setGitBranch],
@@ -2556,32 +2812,69 @@ export default function OverviewTab({
 
                   {/* Category Filter Pills + Optional Cloud Official Refresh */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setOfficialCategoryFilter("all")}
-                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                          officialCategoryFilter === "all"
-                            ? "bg-emerald-600 text-white"
-                            : "bg-white text-slate-600 hover:bg-slate-100"
-                        }`}
-                      >
-                        {t("wizardCategoryAll")}
-                      </button>
-                      {officialCategories.map((cat) => (
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap gap-1.5">
                         <button
-                          key={cat}
                           type="button"
-                          onClick={() => setOfficialCategoryFilter(cat)}
+                          onClick={() => {
+                            setOfficialPrimaryFilter("all");
+                            setOfficialCategoryFilter("all");
+                          }}
                           className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                            officialCategoryFilter === cat
+                            officialPrimaryFilter === "all"
                               ? "bg-emerald-600 text-white"
                               : "bg-white text-slate-600 hover:bg-slate-100"
                           }`}
                         >
-                          {cat}
+                          {t("wizardCategoryAll")}
                         </button>
-                      ))}
+                        {TEMPLATE_CATEGORY_TAXONOMY.map((group) => (
+                          <button
+                            key={group.id}
+                            type="button"
+                            onClick={() => {
+                              setOfficialPrimaryFilter(group.id);
+                              setOfficialCategoryFilter("all");
+                            }}
+                            className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                              officialPrimaryFilter === group.id
+                                ? "bg-emerald-600 text-white"
+                                : "bg-white text-slate-600 hover:bg-slate-100"
+                            }`}
+                          >
+                            {t(group.labelKey)}
+                          </button>
+                        ))}
+                      </div>
+                      {officialPrimaryFilter !== "all" && (
+                        <div className="flex flex-wrap gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setOfficialCategoryFilter("all")}
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              officialCategoryFilter === "all"
+                                ? "bg-slate-900 text-white"
+                                : "bg-white text-slate-600 hover:bg-slate-100"
+                            }`}
+                          >
+                            {t("templatesSubCategoryAll")}
+                          </button>
+                          {getPrimaryCategoryGroup(officialPrimaryFilter).subcategories.map((sub) => (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              onClick={() => setOfficialCategoryFilter(sub.id)}
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                officialCategoryFilter === sub.id
+                                  ? "bg-slate-900 text-white"
+                                  : "bg-white text-slate-600 hover:bg-slate-100"
+                              }`}
+                            >
+                              {t(sub.labelKey)}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -2630,32 +2923,22 @@ export default function OverviewTab({
                       ))}
 
                       {visibleCloudOfficial.map((tpl) => (
-                        <div
+                        <CloudTemplateWizardCard
                           key={tpl.id}
-                          className="flex flex-col justify-between gap-2 rounded-xl border border-indigo-200 bg-white p-3 sm:flex-row sm:items-center"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-semibold text-slate-900">{tpl.name}</span>
-                              {tpl.category && (
-                                <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
-                                  {tpl.category}
-                                </span>
-                              )}
-                              <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800">
-                                {t("wizardCloudOfficialBadge")} · v{tpl.latest_version}
-                              </span>
-                            </div>
-                            <p className="mt-1 text-[11px] text-slate-600">{tpl.description}</p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleInstallCloudTemplate(tpl)}
-                            className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-700"
-                          >
-                            {t("wizardInstallCloudBtn")}
-                          </button>
-                        </div>
+                          tpl={tpl}
+                          isOfficial
+                          preview={cloudPreviewById[tpl.id] ?? null}
+                          previewLoading={cloudPreviewLoadingId === tpl.id}
+                          answers={cloudWizardAnswersById[tpl.id] ?? {}}
+                          onChangeAnswer={(k, v) =>
+                            setCloudWizardAnswersById((prev) => ({
+                              ...prev,
+                              [tpl.id]: { ...(prev[tpl.id] ?? {}), [k]: v },
+                            }))
+                          }
+                          onPreview={(item) => void handlePreviewCloudTemplate(item)}
+                          onInstall={handleInstallCloudTemplate}
+                        />
                       ))}
                     </div>
                   )}
@@ -2673,12 +2956,38 @@ export default function OverviewTab({
                       placeholder={t("wizardCloudApiPlaceholder")}
                       className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
                     />
-                    <input
+                    <select
+                      value={cloudPrimaryFilter}
+                      onChange={(e) => {
+                        setCloudPrimaryFilter(e.target.value);
+                        setCloudCategoryFilter("all");
+                      }}
+                      aria-label={t("templatesPrimaryFilterLabel")}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+                    >
+                      <option value="all">{t("wizardCategoryAll")}</option>
+                      {TEMPLATE_CATEGORY_TAXONOMY.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {t(g.labelKey)}
+                        </option>
+                      ))}
+                    </select>
+                    <select
                       value={cloudCategoryFilter}
                       onChange={(e) => setCloudCategoryFilter(e.target.value)}
-                      placeholder={t("wizardCategoryFilterPlaceholder")}
-                      className="w-40 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
-                    />
+                      aria-label={t("templatesSubFilterLabel")}
+                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+                    >
+                      <option value="all">{t("templatesSubCategoryAll")}</option>
+                      {(cloudPrimaryFilter === "all"
+                        ? TEMPLATE_CATEGORY_TAXONOMY.flatMap((g) => g.subcategories)
+                        : getPrimaryCategoryGroup(cloudPrimaryFilter).subcategories
+                      ).map((sub) => (
+                        <option key={sub.id} value={sub.id}>
+                          {t(sub.labelKey)}
+                        </option>
+                      ))}
+                    </select>
                     <button
                       type="button"
                       disabled={cloudLoading}
@@ -2695,37 +3004,21 @@ export default function OverviewTab({
                   ) : (
                     <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
                       {visibleCloudCommunity.map((tpl) => (
-                        <div
+                        <CloudTemplateWizardCard
                           key={tpl.id}
-                          className="flex flex-col justify-between gap-2 rounded-xl border border-slate-200 bg-white p-3 sm:flex-row sm:items-center"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-semibold text-slate-900">{tpl.name}</span>
-                              {tpl.category && (
-                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-700">
-                                  {tpl.category}
-                                </span>
-                              )}
-                              <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800">
-                                {tpl.visibility === "free_public"
-                                  ? t("wizardFreePublicBadge")
-                                  : t("wizardPaidLicensedBadge")}{" "}
-                                · v{tpl.latest_version}
-                              </span>
-                            </div>
-                            <p className="mt-1 text-[11px] text-slate-600">
-                              {tpl.description || tpl.slug}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleInstallCloudTemplate(tpl)}
-                            className="shrink-0 rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-700"
-                          >
-                            {t("wizardInstallCloudBtn")}
-                          </button>
-                        </div>
+                          tpl={tpl}
+                          preview={cloudPreviewById[tpl.id] ?? null}
+                          previewLoading={cloudPreviewLoadingId === tpl.id}
+                          answers={cloudWizardAnswersById[tpl.id] ?? {}}
+                          onChangeAnswer={(k, v) =>
+                            setCloudWizardAnswersById((prev) => ({
+                              ...prev,
+                              [tpl.id]: { ...(prev[tpl.id] ?? {}), [k]: v },
+                            }))
+                          }
+                          onPreview={(item) => void handlePreviewCloudTemplate(item)}
+                          onInstall={handleInstallCloudTemplate}
+                        />
                       ))}
                     </div>
                   )}
@@ -2736,6 +3029,9 @@ export default function OverviewTab({
               {templateMode === "local" && (
                 <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
                   <p className="text-slate-600">{t("wizardModeLocalDesc")}</p>
+                  <p className="rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-900">
+                    {t("wizardSourceOverridesNote")}
+                  </p>
                   <div>
                     <label className="mb-1 block font-medium text-slate-700">
                       {t("wizardLocalPathLabel")}
@@ -2750,6 +3046,21 @@ export default function OverviewTab({
                         }}
                         className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
                       />
+                      <button
+                        type="button"
+                        data-testid="wizard-local-browse-btn"
+                        onClick={async () => {
+                          const picked = await pickFile();
+                          if (picked) {
+                            setLocalTplPath(picked);
+                            setLocalTplPreview(null);
+                            setLocalWizardAnswers({});
+                          }
+                        }}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium hover:bg-slate-100"
+                      >
+                        {t("wizardBrowseFileBtn")}
+                      </button>
                       <button
                         type="button"
                         onClick={() => void handlePreviewLocalTemplate()}

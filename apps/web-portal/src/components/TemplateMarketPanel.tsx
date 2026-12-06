@@ -30,6 +30,12 @@ import {
   type PortalTemplateItem,
   type PublishTemplateResp,
 } from "../api";
+import {
+  formatCategoryDisplay,
+  getPrimaryGroup,
+  inferPrimaryCategory,
+  TEMPLATE_CATEGORY_TAXONOMY,
+} from "../templateTaxonomy";
 import { TemplateValidationFile } from "./TemplateValidationFile";
 
 interface Props {
@@ -101,6 +107,7 @@ export default function TemplateMarketPanel({
   const [sourceFilter, setSourceFilter] = useState<"all" | "official" | "community">(
     "all"
   );
+  const [primaryCategoryFilter, setPrimaryCategoryFilter] = useState<string>("all");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [visibilityFilter, setVisibilityFilter] = useState<string>("all");
   const [profileFilter, setProfileFilter] = useState<string>("all");
@@ -122,6 +129,7 @@ export default function TemplateMarketPanel({
   const [tplSlug, setTplSlug] = useState("ai-rag-pro");
   const [tplName, setTplName] = useState("AI RAG Pro Starter");
   const [tplProfile, setTplProfile] = useState<string>("web");
+  const [tplPrimaryCategory, setTplPrimaryCategory] = useState<string>("ai-agents");
   const [tplCategory, setTplCategory] = useState<string>("rag");
   const [tplVisibility, setTplVisibility] = useState("free_public");
   const [tplVersion, setTplVersion] = useState("1.0.0");
@@ -187,6 +195,10 @@ export default function TemplateMarketPanel({
       if (sourceFilter === "community" && tpl.is_official) {
         return false;
       }
+      const effPrimary = tpl.primary_category || inferPrimaryCategory(tpl.category);
+      if (primaryCategoryFilter !== "all" && effPrimary !== primaryCategoryFilter) {
+        return false;
+      }
       if (categoryFilter !== "all" && (tpl.category || "") !== categoryFilter) {
         return false;
       }
@@ -203,6 +215,7 @@ export default function TemplateMarketPanel({
         tpl.slug.toLowerCase().includes(q) ||
         tpl.id.toLowerCase().includes(q) ||
         tpl.description.toLowerCase().includes(q) ||
+        effPrimary.toLowerCase().includes(q) ||
         (tpl.category || "").toLowerCase().includes(q) ||
         tagsText.toLowerCase().includes(q)
       );
@@ -211,6 +224,7 @@ export default function TemplateMarketPanel({
     templates,
     query,
     sourceFilter,
+    primaryCategoryFilter,
     categoryFilter,
     visibilityFilter,
     profileFilter,
@@ -301,6 +315,7 @@ export default function TemplateMarketPanel({
           visibility: tplVisibility,
           version: tplVersion.trim(),
           description: tplDescription.trim(),
+          primary_category: tplPrimaryCategory || undefined,
           category: tplCategory || undefined,
           tags: parsedTags,
           license: tplLicense.trim() || undefined,
@@ -327,6 +342,7 @@ export default function TemplateMarketPanel({
               visibility: tplVisibility,
               version: tplVersion.trim(),
               description: tplDescription.trim(),
+              primary_category: tplPrimaryCategory || undefined,
               category: tplCategory || undefined,
               tags: parsedTags,
               license: tplLicense.trim() || undefined,
@@ -599,15 +615,35 @@ export default function TemplateMarketPanel({
               <option value="community">社区创作者模板</option>
             </select>
             <select
-              value={categoryFilter}
-              onChange={(e) => setCategoryFilter(e.target.value)}
-              aria-label="模板分类筛选"
+              value={primaryCategoryFilter}
+              onChange={(e) => {
+                const nextPrimary = e.target.value;
+                setPrimaryCategoryFilter(nextPrimary);
+                setCategoryFilter("all");
+              }}
+              aria-label="模板一级分类筛选"
               className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
             >
-              <option value="all">全部分类 (Category)</option>
-              {TEMPLATE_CATEGORIES.map((c) => (
-                <option key={c} value={c}>
-                  {c}
+              <option value="all">全部一级分类</option>
+              {TEMPLATE_CATEGORY_TAXONOMY.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.label}
+                </option>
+              ))}
+            </select>
+            <select
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              aria-label="模板二级子类筛选"
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+            >
+              <option value="all">全部二级子类</option>
+              {(primaryCategoryFilter === "all"
+                ? TEMPLATE_CATEGORIES.map((id) => ({ id, label: id }))
+                : getPrimaryGroup(primaryCategoryFilter).subcategories
+              ).map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.label}
                 </option>
               ))}
             </select>
@@ -699,11 +735,14 @@ export default function TemplateMarketPanel({
                           <Sparkles className="h-2.5 w-2.5" /> 官方免费
                         </span>
                       )}
-                      {tpl.category && (
-                        <span className="rounded-full bg-violet-100 px-2 py-0.5 font-mono text-[10px] font-medium text-violet-800">
-                          {tpl.category}
-                        </span>
-                      )}
+                      {(tpl.primary_category || tpl.category) && (() => {
+                        const catMeta = formatCategoryDisplay(tpl.primary_category, tpl.category);
+                        return (
+                          <span className="rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-medium text-violet-800">
+                            {catMeta.primaryLabel} · {catMeta.subLabel}
+                          </span>
+                        );
+                      })()}
                       {isFree ? (
                         <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
                           公开免费 · 免登录
@@ -845,14 +884,33 @@ export default function TemplateMarketPanel({
             ))}
           </select>
           <select
+            value={tplPrimaryCategory}
+            onChange={(e) => {
+              const nextPrimary = e.target.value;
+              setTplPrimaryCategory(nextPrimary);
+              const subs = getPrimaryGroup(nextPrimary).subcategories;
+              if (!subs.some((s) => s.id === tplCategory)) {
+                setTplCategory(subs[0]?.id ?? "general");
+              }
+            }}
+            aria-label="创作者模板一级分类"
+            className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+          >
+            {TEMPLATE_CATEGORY_TAXONOMY.map((g) => (
+              <option key={g.id} value={g.id}>
+                一级：{g.label}
+              </option>
+            ))}
+          </select>
+          <select
             value={tplCategory}
             onChange={(e) => setTplCategory(e.target.value)}
             aria-label="创作者模板分类 Category"
             className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
           >
-            {TEMPLATE_CATEGORIES.map((c) => (
-              <option key={c} value={c}>
-                分类：{c}
+            {getPrimaryGroup(tplPrimaryCategory).subcategories.map((c) => (
+              <option key={c.id} value={c.id}>
+                子类：{c.label}
               </option>
             ))}
           </select>

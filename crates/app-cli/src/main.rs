@@ -684,6 +684,43 @@ enum TemplateSub {
         /// Optional JSON file declaring template migration rules (`{"renames":[{"from":"...","to":"..."}]}`).
         #[arg(long = "migrations-file")]
         migrations_file: Option<String>,
+        #[arg(long = "primary-category")]
+        primary_category: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
+    },
+    /// Publish a local `.tplpkg` (and optional validation bundle) directly to Cloud Marketplace (L3).
+    Publish {
+        #[arg(long)]
+        file: String,
+        #[arg(long = "validation-bundle")]
+        validation_bundle: Option<String>,
+        #[arg(long = "target-template-id")]
+        target_template_id: Option<String>,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long = "primary-category")]
+        primary_category: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        visibility: Option<String>,
+        #[arg(long)]
+        changelog: Option<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        license: Option<String>,
+        #[arg(long = "upstream-url")]
+        upstream_url: Option<String>,
+        #[arg(long)]
+        api_base_url: Option<String>,
     },
     Preview {
         #[arg(long)]
@@ -949,10 +986,18 @@ enum CloudSub {
         api_base_url: Option<String>,
         #[arg(long = "project-type")]
         project_type: Option<String>,
+        #[arg(long = "primary-category")]
+        primary_category: Option<String>,
         #[arg(long)]
         category: Option<String>,
         #[arg(long)]
         source: Option<String>,
+    },
+    PreviewTemplate {
+        #[arg(long)]
+        api_base_url: Option<String>,
+        #[arg(long)]
+        template_id: String,
     },
     InstallTemplate {
         #[arg(long)]
@@ -965,6 +1010,8 @@ enum CloudSub {
         name: String,
         #[arg(long, default_value_t = false)]
         overwrite: bool,
+        #[arg(long = "answer")]
+        answers: Vec<String>,
     },
     SharedProjects,
     Invitations,
@@ -1650,6 +1697,8 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 clean_skeleton,
                 managed_paths,
                 migrations_file,
+                primary_category,
+                category,
             } => {
                 let migrations = match migrations_file.as_deref() {
                     Some(path) => Some(load_migrations_file(path).map_err(|e| ("template.pack", e))?),
@@ -1664,8 +1713,44 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                     clean_skeleton,
                     extra_managed_paths: managed_paths,
                     migrations,
+                    primary_category,
+                    category,
+                    wizard_fields: vec![],
                 }
             }
+            TemplateSub::Publish {
+                file,
+                validation_bundle,
+                target_template_id,
+                slug,
+                name,
+                version,
+                description,
+                primary_category,
+                category,
+                visibility,
+                changelog,
+                tags,
+                license,
+                upstream_url,
+                api_base_url,
+            } => CommandRequest::TemplateCloudPublish {
+                api_base_url,
+                template_path: file,
+                validation_bundle_path: validation_bundle,
+                target_template_id,
+                slug,
+                name,
+                version,
+                description,
+                primary_category,
+                category,
+                visibility,
+                changelog,
+                tags,
+                license,
+                upstream_url,
+            },
             TemplateSub::Preview { file } => CommandRequest::TemplatePreview { template_path: file },
             TemplateSub::Import {
                 file,
@@ -1705,6 +1790,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                         accept_delete_paths,
                         accept_renames,
                         wizard_answers: parse_kv_params(&answers),
+                        allow_signer_change: false,
                     }
                 }
             }
@@ -1899,13 +1985,22 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             CloudSub::Templates {
                 api_base_url,
                 project_type,
+                primary_category,
                 category,
                 source,
             } => CommandRequest::CloudTemplatesList {
                 api_base_url,
                 profile: project_type,
+                primary_category,
                 category,
                 source,
+            },
+            CloudSub::PreviewTemplate {
+                api_base_url,
+                template_id,
+            } => CommandRequest::CloudTemplatePreview {
+                api_base_url,
+                template_id,
             },
             CloudSub::InstallTemplate {
                 api_base_url,
@@ -1913,12 +2008,14 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 dest,
                 name,
                 overwrite,
+                answers,
             } => CommandRequest::CloudTemplateInstall {
                 api_base_url,
                 template_id,
                 dest_dir: dest,
                 project_name: name,
                 overwrite,
+                wizard_answers: parse_kv_params(&answers),
             },
             CloudSub::SharedProjects => CommandRequest::CloudSharedProjectsList,
             CloudSub::Invitations => CommandRequest::CloudInvitationList,
@@ -2180,10 +2277,30 @@ mod tests {
                 action: CloudSub::Templates {
                     api_base_url: Some(_),
                     project_type: Some(_),
+                    primary_category: None,
                     category: Some(_),
                     source: Some(_),
                 }
             }
+        ));
+
+        let c1_l1 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "cloud",
+            "templates",
+            "--primary-category",
+            "ai_llm",
+            "--category",
+            "rag_app",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(c1_l1.command).unwrap(),
+            CommandRequest::CloudTemplatesList {
+                primary_category: Some(ref p),
+                category: Some(ref c),
+                ..
+            } if p == "ai_llm" && c == "rag_app"
         ));
 
         let c1_min = Cli::try_parse_from(["wpmmcc-dev", "cloud", "templates"]).unwrap();
@@ -2193,6 +2310,7 @@ mod tests {
                 action: CloudSub::Templates {
                     api_base_url: None,
                     project_type: None,
+                    primary_category: None,
                     category: None,
                     source: None,
                 }
@@ -3347,6 +3465,113 @@ mod tests {
         assert!(matches!(
             build_command_request(p2p_env.command).unwrap(),
             CommandRequest::P2pEnvCheck
+        ));
+
+        let preview = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "cloud",
+            "preview-template",
+            "--template-id",
+            "tpl_abc",
+            "--api-base-url",
+            "http://127.0.0.1:8080",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(preview.command).unwrap(),
+            CommandRequest::CloudTemplatePreview {
+                template_id,
+                api_base_url: Some(url),
+            } if template_id == "tpl_abc" && url == "http://127.0.0.1:8080"
+        ));
+
+        let install_ans = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "cloud",
+            "install-template",
+            "--template-id",
+            "tpl_abc",
+            "--dest",
+            "/tmp/dest",
+            "--name",
+            "MyApp",
+            "--overwrite",
+            "--answer",
+            "db=postgres",
+            "--answer",
+            "port=5432",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(install_ans.command).unwrap(),
+            CommandRequest::CloudTemplateInstall {
+                template_id,
+                overwrite: true,
+                ref wizard_answers,
+                ..
+            } if template_id == "tpl_abc"
+                && wizard_answers.get("db").map(String::as_str) == Some("postgres")
+                && wizard_answers.get("port").map(String::as_str) == Some("5432")
+        ));
+
+        let pack_cat = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "pack",
+            "--output",
+            "/tmp/cat.tplpkg",
+            "--id",
+            "cat-demo",
+            "--name",
+            "Cat Demo",
+            "--primary-category",
+            "ai-agents",
+            "--category",
+            "mcp-agent",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(pack_cat.command).unwrap(),
+            CommandRequest::TemplatePack {
+                primary_category: Some(ref p),
+                category: Some(ref c),
+                ..
+            } if p == "ai-agents" && c == "mcp-agent"
+        ));
+
+        let publish_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "publish",
+            "--file",
+            "/tmp/cat.tplpkg",
+            "--slug",
+            "cat-demo",
+            "--name",
+            "Cat Demo",
+            "--version",
+            "1.0.0",
+            "--primary-category",
+            "ai-agents",
+            "--category",
+            "mcp-agent",
+            "--visibility",
+            "free_public",
+            "--tag",
+            "ai",
+            "--tag",
+            "mcp",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(publish_cli.command).unwrap(),
+            CommandRequest::TemplateCloudPublish {
+                primary_category: Some(ref p),
+                category: Some(ref c),
+                visibility: Some(ref v),
+                ref tags,
+                ..
+            } if p == "ai-agents" && c == "mcp-agent" && v == "free_public" && tags == &vec!["ai".to_string(), "mcp".to_string()]
         ));
     }
 }

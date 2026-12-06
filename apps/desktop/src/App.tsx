@@ -30,6 +30,7 @@ import {
   type RunningServiceSummaryDto,
   type SearchHitDto,
   type SetupCheckReportDto,
+  type WizardTemplatePrefill,
 } from "./services/bridge";
 import OverviewTab from "./components/OverviewTab";
 import ConfirmL3Modal from "./components/ConfirmL3Modal";
@@ -83,6 +84,7 @@ const PURE_READ_COMMAND_IDS = new Set([
   "hw.serial.read",
   "worktree.list",
   "cloud.templates.list",
+  "cloud.template.preview",
   "cloud.shared_projects.list",
   "p2p.sync.inbox",
   "audit.log.list",
@@ -216,6 +218,7 @@ export default function App() {
   const { toggleLocale, t } = useI18n();
   const [location, setLocation] = useState<ShellLocation>({ kind: "global", view: "home" });
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardPrefill, setWizardPrefill] = useState<WizardTemplatePrefill | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [l3PendingCount, setL3PendingCount] = useState(0);
   const [projectL3PendingCount, setProjectL3PendingCount] = useState(0);
@@ -1114,7 +1117,19 @@ export default function App() {
                 profileInfo={profileInfo}
                 onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
                 onProjectsChanged={() => void loadProjects()}
-                onOpenWizard={() => setWizardOpen(true)}
+                onOpenWizard={() => {
+                  setWizardPrefill(null);
+                  setWizardOpen(true);
+                }}
+                onUseTemplateInWizard={(prefill) => {
+                  setWizardPrefill(prefill);
+                  setWizardOpen(true);
+                }}
+                onNavigateToSafety={() => {
+                  if (projectDir.trim()) {
+                    setLocation({ kind: "project", view: "safety" });
+                  }
+                }}
               />
             )}
 
@@ -1201,7 +1216,10 @@ export default function App() {
           data-testid="wizard-modal"
           className="fixed inset-0 z-40 flex items-center justify-center bg-ink-950/50 p-4 backdrop-blur-[1px]"
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setWizardOpen(false);
+            if (e.target === e.currentTarget) {
+              setWizardOpen(false);
+              setWizardPrefill(null);
+            }
           }}
         >
           <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-ink-200 bg-white shadow-2xl animate-soft-in">
@@ -1214,7 +1232,10 @@ export default function App() {
               </div>
               <button
                 type="button"
-                onClick={() => setWizardOpen(false)}
+                onClick={() => {
+                  setWizardOpen(false);
+                  setWizardPrefill(null);
+                }}
                 aria-label={t("close")}
                 className="rounded-lg p-1.5 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
               >
@@ -1228,8 +1249,10 @@ export default function App() {
                 refreshToken={refreshToken}
                 profileInfo={profileInfo}
                 hwReport={hwReport}
+                wizardPrefill={wizardPrefill}
                 onSelectProjectDir={(dir) => {
                   setWizardOpen(false);
+                  setWizardPrefill(null);
                   openProjectDir(dir, "overview");
                 }}
                 onProjectsChanged={() => void loadProjects()}

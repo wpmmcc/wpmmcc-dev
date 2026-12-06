@@ -7,16 +7,21 @@ import { interpolate, translate, type MessageKey, type TranslateFn } from "../i1
 import type {
   CheckpointDto,
   CloudTemplateItemDto,
+  CloudTemplatePublishReportDto,
   L3ApprovalTicketDto,
   L3PendingRequestDto,
   OfficialTemplateSummaryDto,
+  ProjectBriefDto,
   SecretKeyStatusDto,
+  TemplateLockSummaryDto,
   TemplatePreviewDto,
   TemplateUpgradeDto,
+  TemplateValidateReportDto,
   TemplateWizardFieldDto,
   UpdateCheckDto,
   UpdateInstallDto,
 } from "../services/bridge";
+import { inferPrimaryCategory } from "../utils/templateTaxonomy";
 import { defaultBaseDir, joinOsPath } from "../utils/paths";
 import { isNonEmptyDirError, isUnsignedTemplateError } from "../utils/templateHelpers";
 
@@ -52,7 +57,17 @@ export interface WorkspaceSafetyBridge {
   checkDesktopUpdate(): Promise<UpdateCheckDto>;
   installDesktopUpdate(): Promise<UpdateInstallDto>;
   pickDirectory(): Promise<string | null>;
+  pickFile?(): Promise<string | null>;
   copyToClipboard?(text: string): Promise<void>;
+}
+
+export interface PackWizardFieldDraft {
+  key: string;
+  title: string;
+  field_type: string;
+  default_value: string;
+  options_csv: string;
+  required: boolean;
 }
 
 export interface WorkspaceSafetyControllerOptions {
@@ -85,9 +100,27 @@ export interface WorkspaceSafetyState {
   packId: string;
   packName: string;
   packVersion: string;
+  packDescription: string;
+  packPrimaryCategory: string;
+  packCategory: string;
+  packWizardFields: PackWizardFieldDraft[];
   packCleanSkeleton: boolean;
   packExtraManagedPaths: string;
   packMigrationsJson: string;
+  templateLock: TemplateLockSummaryDto | null;
+  validateLevel: "static" | "instantiate" | "env_live";
+  validating: boolean;
+  validateReport: TemplateValidateReportDto | null;
+  validateError: string | null;
+  publishSlug: string;
+  publishVisibility: "free_public" | "private";
+  publishTags: string;
+  publishTargetId: string;
+  publishChangelog: string;
+  publishValidationPath: string;
+  publishing: boolean;
+  publishResult: CloudTemplatePublishReportDto | null;
+  publishError: string | null;
   templateFile: string;
   importDestDir: string;
   importProjName: string;
@@ -97,6 +130,9 @@ export interface WorkspaceSafetyState {
   upgradeWithMigrations: boolean;
   selectedAcceptConflicts: string[];
   selectedAcceptNewManaged: string[];
+  selectedAcceptDeletes: string[];
+  selectedAcceptRenames: string[];
+  allowSignerChange: boolean;
   tplFeedback: string | null;
   updateCheck: UpdateCheckDto | null;
   updateInstall: UpdateInstallDto | null;
@@ -177,6 +213,15 @@ export function createWorkspaceSafetyController(
   let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
 
   let lastRefreshToken: number | undefined = options.initialRefreshToken;
+  const packTouched = {
+    id: false,
+    name: false,
+    version: false,
+    output: false,
+    primaryCategory: false,
+    category: false,
+    publishSlug: false,
+  };
   let syncedInCurrentMount = false;
   let lastProfileInfo: ProfileRuntimeInfo | null = initialProfile;
 
@@ -200,9 +245,27 @@ export function createWorkspaceSafetyController(
     packId: "my-starter",
     packName: tr("safetyCtrlDefaultPackName"),
     packVersion: "1.0.0",
+    packDescription: "",
+    packPrimaryCategory: "app-backend",
+    packCategory: "fullstack",
+    packWizardFields: [],
     packCleanSkeleton: true,
     packExtraManagedPaths: "",
     packMigrationsJson: "",
+    templateLock: null,
+    validateLevel: "instantiate",
+    validating: false,
+    validateReport: null,
+    validateError: null,
+    publishSlug: "my-starter",
+    publishVisibility: "free_public",
+    publishTags: "",
+    publishTargetId: "",
+    publishChangelog: "",
+    publishValidationPath: "",
+    publishing: false,
+    publishResult: null,
+    publishError: null,
     templateFile: joinOsPath(defaultBaseDir(initialProfile), "my-starter.tplpkg"),
     importDestDir: defaultBaseDir(initialProfile, "from-tpl"),
     importProjName: tr("safetyCtrlDefaultImportName"),
@@ -212,6 +275,9 @@ export function createWorkspaceSafetyController(
     upgradeWithMigrations: false,
     selectedAcceptConflicts: [],
     selectedAcceptNewManaged: [],
+    selectedAcceptDeletes: [],
+    selectedAcceptRenames: [],
+    allowSignerChange: false,
     tplFeedback: null,
     updateCheck: null,
     updateInstall: null,
@@ -331,6 +397,52 @@ export function createWorkspaceSafetyController(
         secretLoadError: nextSecretLoadError,
         secretKeyringUnavailable: nextKeyringUnavailable,
       });
+
+      // Best-effort template lineage & smart prefill fetch (never blocks or fails checkpoints/secrets).
+      void bridge
+        .dispatch(targetDir, {
+          command: "brief_get",
+          params: { include_standards: false, include_open_issues: false },
+        })
+        .then((briefRes) => {
+          if (
+            !mounted ||
+            seq !== safetyLoadSeq ||
+            sessSeq !== projectSessionSeq ||
+            activeProjectDir !== targetDir
+          ) {
+            return;
+          }
+          if (!briefRes?.ok || !briefRes.data || typeof briefRes.data !== "object") {
+            return;
+          }
+          const brief = briefRes.data as Partial<ProjectBriefDto>;
+          const lock = brief.template_lock ?? null;
+          const proj = brief.project;
+          if (!lock && !proj) return;
+
+          const patch: Partial<WorkspaceSafetyState> = { templateLock: lock };
+          const suggestedId = lock?.template_id || proj?.slug;
+          const suggestedName = proj?.name || lock?.template_id;
+          if (suggestedId && !packTouched.id) {
+            patch.packId = suggestedId;
+            if (!packTouched.publishSlug) patch.publishSlug = suggestedId;
+          }
+          if (suggestedName && !packTouched.name) {
+            patch.packName = suggestedName;
+          }
+          if (lock?.template_version && !packTouched.version) {
+            patch.packVersion = lock.template_version;
+          }
+          if (suggestedId && !packTouched.output) {
+            patch.packOutput = joinOsPath(
+              defaultBaseDir(lastProfileInfo),
+              `${suggestedId}.tplpkg`
+            );
+          }
+          updateState(patch);
+        })
+        .catch(() => {});
     } catch (err) {
       if (
         !mounted ||
@@ -430,12 +542,27 @@ export function createWorkspaceSafetyController(
         secretKeyringUnavailable: false,
         secretValueInput: "",
         tplUpgrade: null,
+        templateLock: null,
+        validateReport: null,
+        validateError: null,
+        publishResult: null,
+        publishError: null,
         selectedAcceptConflicts: [],
         selectedAcceptNewManaged: [],
+        selectedAcceptDeletes: [],
+        selectedAcceptRenames: [],
+        allowSignerChange: false,
         tplFeedback: null,
         pendingL3: null,
         l3Busy: false,
       });
+      packTouched.id = false;
+      packTouched.name = false;
+      packTouched.version = false;
+      packTouched.output = false;
+      packTouched.primaryCategory = false;
+      packTouched.category = false;
+      packTouched.publishSlug = false;
     }
 
     void loadSafetyData();
@@ -833,6 +960,22 @@ export function createWorkspaceSafetyController(
       }
     }
     const outPath = state.packOutput.trim();
+    const wizardFields = state.packWizardFields
+      .map((f) => ({
+        key: f.key.trim(),
+        title: f.title.trim() || f.key.trim(),
+        field_type: f.field_type || "string",
+        default_value: f.default_value.trim() ? f.default_value.trim() : null,
+        options: f.options_csv
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        required: f.required,
+      }))
+      .filter((f) => f.key.length > 0);
+    const primaryCat =
+      state.packPrimaryCategory.trim() || inferPrimaryCategory(state.packCategory);
+    const leafCat = state.packCategory.trim() || "general";
     try {
       const res = await bridge.dispatch(targetDir, {
         command: "template_pack",
@@ -841,10 +984,13 @@ export function createWorkspaceSafetyController(
           template_id: state.packId.trim(),
           name: state.packName.trim(),
           version: state.packVersion.trim(),
-          description: tr("safetyCtrlPackDesc"),
+          description: state.packDescription.trim() || tr("safetyCtrlPackDesc"),
           clean_skeleton: state.packCleanSkeleton,
           extra_managed_paths: extraManaged,
           migrations: parsedMigrations,
+          primary_category: primaryCat,
+          category: leafCat,
+          wizard_fields: wizardFields,
         },
       });
       if (!isCurrentProjectSession(targetDir, sessSeq)) return;
@@ -868,6 +1014,120 @@ export function createWorkspaceSafetyController(
         }),
       });
     }
+  };
+
+  const handleValidatePackage = async () => {
+    const sessSeq = projectSessionSeq;
+    const pkgPath = state.templateFile.trim() || state.packOutput.trim();
+    if (!pkgPath) return;
+    updateState({ validating: true, validateError: null, validateReport: null });
+    try {
+      const res = await bridge.dispatch(null, {
+        command: "template_validate",
+        params: {
+          template_path: pkgPath,
+          level: state.validateLevel,
+          wizard_answers: {},
+        },
+      });
+      if (!mounted || sessSeq !== projectSessionSeq) return;
+      if (res.ok && res.data) {
+        const report = res.data as TemplateValidateReportDto;
+        const patch: Partial<WorkspaceSafetyState> = {
+          validating: false,
+          validateReport: report,
+          validateError: report.passed ? null : (report.errors ?? []).join("; "),
+        };
+        if (report.passed && report.bundle && !state.publishValidationPath.trim()) {
+          patch.publishValidationPath = JSON.stringify(report.bundle);
+        }
+        updateState(patch);
+      } else {
+        updateState({
+          validating: false,
+          validateReport: null,
+          validateError: res.error?.message ?? "",
+        });
+      }
+    } catch (err) {
+      if (!mounted || sessSeq !== projectSessionSeq) return;
+      updateState({
+        validating: false,
+        validateReport: null,
+        validateError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handlePublishToCloud = () => {
+    const pkgPath = state.templateFile.trim() || state.packOutput.trim();
+    if (!pkgPath) return;
+    const sessSeq = projectSessionSeq;
+    const slugVal = state.publishSlug.trim() || state.packId.trim();
+    const nameVal = state.packName.trim() || slugVal;
+    const verVal = state.packVersion.trim();
+    const targetId = state.publishTargetId.trim() || null;
+    const validationVal = state.publishValidationPath.trim() || null;
+    const tags = state.publishTags
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+    updateState({
+      pendingL3: {
+        title: tr("safetyTplPublishConfirmTitle"),
+        description: tr("safetyTplPublishConfirmDesc"),
+        targetSummary: targetId ? `${targetId} <= ${pkgPath}` : `${slugVal} <= ${pkgPath}`,
+        confirmLabel: tr("safetyTplPublishBtn"),
+        danger: false,
+        targetProjectDir: activeProjectDir,
+        sessionSeq: sessSeq,
+        onConfirm: async () => {
+          updateState({ publishing: true, publishError: null, publishResult: null });
+          try {
+            const res = await bridge.dispatch(null, {
+              command: "template_cloud_publish",
+              params: {
+                api_base_url: state.cloudApiUrl.trim() || null,
+                template_path: pkgPath,
+                validation_bundle_path: validationVal,
+                target_template_id: targetId,
+                slug: slugVal || null,
+                name: nameVal || null,
+                version: verVal || null,
+                description: state.packDescription.trim() || null,
+                primary_category: state.packPrimaryCategory || null,
+                category: state.packCategory || null,
+                visibility: state.publishVisibility,
+                changelog: state.publishChangelog.trim() || null,
+                tags,
+                license: null,
+                upstream_url: null,
+              },
+            });
+            if (!mounted || sessSeq !== projectSessionSeq) return;
+            if (res.ok && res.data) {
+              const rep = res.data as CloudTemplatePublishReportDto;
+              updateState({
+                publishing: false,
+                publishResult: rep,
+                publishTargetId: rep.template_id || state.publishTargetId,
+              });
+            } else {
+              updateState({
+                publishing: false,
+                publishError: res.error?.message ?? "",
+              });
+            }
+          } catch (err) {
+            if (!mounted || sessSeq !== projectSessionSeq) return;
+            updateState({
+              publishing: false,
+              publishError: err instanceof Error ? err.message : String(err),
+            });
+          }
+        },
+      },
+    });
   };
 
   const handlePreviewTemplate = async () => {
@@ -1083,14 +1343,29 @@ export function createWorkspaceSafetyController(
     });
   };
 
-  const requestTemplateUpgrade = (acceptConflicts: string[], acceptNewManaged: string[]) => {
+  const requestTemplateUpgrade = (
+    acceptConflicts: string[],
+    acceptNewManaged: string[],
+    acceptDeletes: string[] = [],
+    acceptRenames: string[] = [],
+    allowSignerChange = false
+  ) => {
     const targetDir = activeProjectDir;
     const sessSeq = projectSessionSeq;
     if (!targetDir.trim()) return;
     const tplPath = state.templateFile.trim();
     const answersSnapshot = { ...state.wizardAnswers };
-    const useMigrations = state.upgradeWithMigrations;
-    const isFollowUpReview = acceptConflicts.length > 0 || acceptNewManaged.length > 0;
+    const useMigrations =
+      state.upgradeWithMigrations ||
+      acceptDeletes.length > 0 ||
+      acceptRenames.length > 0 ||
+      allowSignerChange;
+    const isFollowUpReview =
+      acceptConflicts.length > 0 ||
+      acceptNewManaged.length > 0 ||
+      acceptDeletes.length > 0 ||
+      acceptRenames.length > 0 ||
+      allowSignerChange;
     updateState({
       pendingL3: {
         title: isFollowUpReview
@@ -1099,7 +1374,7 @@ export function createWorkspaceSafetyController(
         description: isFollowUpReview
           ? tr("safetyCtrlUpgradeReviewDesc", {
               conflicts: acceptConflicts.length,
-              newManaged: acceptNewManaged.length,
+              newManaged: acceptNewManaged.length + acceptDeletes.length + acceptRenames.length,
             })
           : tr("safetyCtrlUpgradeDesc"),
         targetSummary: `${targetDir} <= ${tplPath}`,
@@ -1118,9 +1393,10 @@ export function createWorkspaceSafetyController(
                       template_path: tplPath,
                       accept_conflicts: acceptConflicts,
                       accept_new_managed_paths: acceptNewManaged,
-                      accept_delete_paths: [],
-                      accept_renames: [],
+                      accept_delete_paths: acceptDeletes,
+                      accept_renames: acceptRenames,
                       wizard_answers: answersSnapshot,
+                      allow_signer_change: allowSignerChange,
                     },
                   }
                 : {
@@ -1139,11 +1415,16 @@ export function createWorkspaceSafetyController(
               const fullyApplied =
                 rep.fully_applied !== false &&
                 (rep.conflicted_files?.length ?? 0) === 0 &&
-                (rep.pending_managed_paths?.length ?? 0) === 0;
+                (rep.pending_managed_paths?.length ?? 0) === 0 &&
+                (rep.removed_managed_paths?.length ?? 0) === 0 &&
+                (rep.pending_renames?.length ?? 0) === 0;
               updateState({
                 tplUpgrade: rep,
                 selectedAcceptConflicts: [],
                 selectedAcceptNewManaged: [],
+                selectedAcceptDeletes: [],
+                selectedAcceptRenames: [],
+                allowSignerChange: false,
                 tplFeedback: fullyApplied
                   ? tr("safetyCtrlUpgradeFullOk")
                   : tr("safetyCtrlUpgradePendingOk"),
@@ -1168,7 +1449,7 @@ export function createWorkspaceSafetyController(
   };
 
   const handleUpgradeTemplate = () => {
-    requestTemplateUpgrade([], []);
+    requestTemplateUpgrade([], [], [], [], state.allowSignerChange);
   };
 
   const handleAdoptTemplate = () => {
@@ -1544,16 +1825,77 @@ export function createWorkspaceSafetyController(
       updateState({ secretValueInput: v });
     },
     clearIssuedL3Ticket: () => updateState({ issuedL3Ticket: null }),
-    setPackId: (v: string) => updateState({ packId: v }),
-    setPackVersion: (v: string) => updateState({ packVersion: v }),
-    setPackName: (v: string) => updateState({ packName: v }),
+    setPackId: (v: string) => {
+      packTouched.id = true;
+      const patch: Partial<WorkspaceSafetyState> = { packId: v };
+      if (!packTouched.publishSlug) patch.publishSlug = v;
+      updateState(patch);
+    },
+    setPackVersion: (v: string) => {
+      packTouched.version = true;
+      updateState({ packVersion: v });
+    },
+    setPackName: (v: string) => {
+      packTouched.name = true;
+      updateState({ packName: v });
+    },
+    setPackDescription: (v: string) => updateState({ packDescription: v }),
+    setPackPrimaryCategory: (v: string) => {
+      packTouched.primaryCategory = true;
+      updateState({ packPrimaryCategory: v });
+    },
+    setPackCategory: (v: string) => {
+      packTouched.category = true;
+      updateState({ packCategory: v });
+    },
+    setPackWizardFields: (fields: PackWizardFieldDraft[]) => updateState({ packWizardFields: fields }),
     setPackCleanSkeleton: (v: boolean) => updateState({ packCleanSkeleton: v }),
     setPackExtraManagedPaths: (v: string) => updateState({ packExtraManagedPaths: v }),
     setPackMigrationsJson: (v: string) => updateState({ packMigrationsJson: v }),
-    setPackOutput: (v: string) => updateState({ packOutput: v }),
+    setPackOutput: (v: string) => {
+      packTouched.output = true;
+      updateState({ packOutput: v });
+    },
+    setValidateLevel: (v: "static" | "instantiate" | "env_live") => updateState({ validateLevel: v }),
+    setPublishSlug: (v: string) => {
+      packTouched.publishSlug = true;
+      updateState({ publishSlug: v });
+    },
+    setPublishVisibility: (v: "free_public" | "private") => updateState({ publishVisibility: v }),
+    setPublishTags: (v: string) => updateState({ publishTags: v }),
+    setPublishTargetId: (v: string) => updateState({ publishTargetId: v }),
+    setPublishChangelog: (v: string) => updateState({ publishChangelog: v }),
+    setPublishValidationPath: (v: string) => updateState({ publishValidationPath: v }),
+    handleValidatePackage,
+    handlePublishToCloud,
+    handlePickTemplateFile: async () => {
+      if (typeof bridge.pickFile !== "function") return null;
+      try {
+        const picked = await bridge.pickFile();
+        if (picked && mounted) {
+          updateState({ templateFile: picked, tplPreview: null, wizardAnswers: {} });
+        }
+        return picked;
+      } catch {
+        return null;
+      }
+    },
+    handlePickValidationFile: async () => {
+      if (typeof bridge.pickFile !== "function") return null;
+      try {
+        const picked = await bridge.pickFile();
+        if (picked && mounted) {
+          updateState({ publishValidationPath: picked });
+        }
+        return picked;
+      } catch {
+        return null;
+      }
+    },
     setTemplateFile: (v: string) =>
       updateState({ templateFile: v, tplPreview: null, wizardAnswers: {} }),
     setUpgradeWithMigrations: (v: boolean) => updateState({ upgradeWithMigrations: v }),
+    setAllowSignerChange: (v: boolean) => updateState({ allowSignerChange: v }),
     setImportProjName: (v: string) => updateState({ importProjName: v }),
     setImportDestDir: (v: string) => updateState({ importDestDir: v }),
     setWizardAnswer: (key: string, value: string) =>
@@ -1576,6 +1918,22 @@ export function createWorkspaceSafetyController(
         ...prev,
         selectedAcceptNewManaged:
           typeof updater === "function" ? updater(prev.selectedAcceptNewManaged) : updater,
+      })),
+    setSelectedAcceptDeletes: (
+      updater: string[] | ((prev: string[]) => string[])
+    ) =>
+      updateState((prev) => ({
+        ...prev,
+        selectedAcceptDeletes:
+          typeof updater === "function" ? updater(prev.selectedAcceptDeletes) : updater,
+      })),
+    setSelectedAcceptRenames: (
+      updater: string[] | ((prev: string[]) => string[])
+    ) =>
+      updateState((prev) => ({
+        ...prev,
+        selectedAcceptRenames:
+          typeof updater === "function" ? updater(prev.selectedAcceptRenames) : updater,
       })),
     cancelPendingL3: () => {
       l3RunSeq += 1;

@@ -12,7 +12,6 @@ use wpmmcc_protocol::{
 use crate::{
     PmError, atomic_write_bytes, atomic_write_json, render_agents_md, render_charter_md,
     render_constitution_md, render_default_skill_md,
-    template::{import_template_with_options, pack_template},
 };
 
 #[path = "official_templates_batch2.rs"]
@@ -2478,6 +2477,7 @@ pub fn list_official_templates() -> Vec<OfficialTemplateSummary> {
             name: spec.name.to_string(),
             version: spec.version.to_string(),
             profile: spec.profile,
+            primary_category: wpmmcc_protocol::infer_primary_category(spec.category).to_string(),
             category: spec.category.to_string(),
             description: spec.description.to_string(),
             tags: spec.tags.iter().map(|s| (*s).to_string()).collect(),
@@ -2601,15 +2601,29 @@ fn stage_and_import(
         atomic_write_bytes(&stage_dir.join(rel), body.as_bytes())?;
     }
 
-    pack_template(
+    let pack_opts = crate::template::TemplatePackOptions {
+        primary_category: Some(wpmmcc_protocol::infer_primary_category(spec.category).to_string()),
+        category: Some(spec.category.to_string()),
+        ..Default::default()
+    };
+    crate::template::pack_template_with_options(
         stage_dir,
         pkg_path,
         spec.id,
         spec.name,
         spec.version,
         spec.description,
+        None,
+        &pack_opts,
     )?;
-    import_template_with_options(pkg_path, dest_dir, clean_name, false, &[], allow_overwrite)
+    let imp_opts = crate::template::TemplateImportOptions {
+        overwrite: allow_overwrite,
+        require_signature: false,
+        wizard_answers: std::collections::BTreeMap::new(),
+        origin_kind: Some("official_builtin".to_string()),
+        logical_source: Some(format!("builtin://official/{}@{}", spec.id, spec.version)),
+    };
+    crate::template::import_template_with_wizard(pkg_path, dest_dir, clean_name, &[], &imp_opts)
 }
 
 #[cfg(test)]

@@ -61,6 +61,7 @@ export interface PortalTemplateItem {
   latest_version: string;
   status: string;
   is_official?: boolean;
+  primary_category?: string;
   category?: string;
   tags?: string[];
   license?: string;
@@ -402,6 +403,7 @@ export interface PublishTemplateResp {
   visibility: string;
   latest_version: string;
   is_official?: boolean;
+  primary_category?: string;
   category?: string;
   package_sha256?: string;
   review_status?: string;
@@ -426,6 +428,7 @@ export interface UploadBinaryTemplateParams {
   visibility: string;
   version: string;
   description?: string;
+  primary_category?: string;
   category?: string;
   tags?: string[] | string;
   license?: string;
@@ -891,6 +894,9 @@ function buildTemplateMetadataHeaders(
   };
   if (params.visibility?.trim()) {
     headers["X-Template-Visibility"] = encodeHeaderValue(params.visibility);
+  }
+  if (params.primary_category?.trim()) {
+    headers["X-Template-Primary-Category"] = encodeHeaderValue(params.primary_category);
   }
   if (params.category?.trim()) {
     headers["X-Template-Category"] = encodeHeaderValue(params.category);

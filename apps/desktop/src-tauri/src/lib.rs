@@ -40,13 +40,13 @@ use wpmmcc_core_bus::{
 };
 use wpmmcc_protocol::{
     AdvisoryWarning, AgentRunRecord, AgentRunStatus, ArchetypePresetDto, BusEvent, CapabilityAtom,
-    CapabilityCatalogReport, CommandDescriptorDto, CommandEnvelope, CommandError, CommandRequest,
-    CommandSurface, ContainerRuleAdvisory, ContainerSynthesisPlan, DockerAssistReport,
-    DockerImageInfo, DockerImagesListReport, DockerImagesPruneReport, ErrorCode, EventsPollResponse,
-    ExecutionRecord, HardwareReport, IdempotencyMode, MirrorProbe, MirrorRaceResult, OperationRecord,
-    OperationState, P2pEnvCheckReport, PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent,
-    ProfileRuntimeInfo, ProtocolHandshake, ResponseMeta, RunTargetDef, SetupCheckItem,
-    SetupCheckReport, WpmmccProject,
+    CapabilityCatalogReport, CloudTemplatePublishReport, CommandDescriptorDto, CommandEnvelope,
+    CommandError, CommandRequest, CommandSurface, ContainerRuleAdvisory, ContainerSynthesisPlan,
+    DockerAssistReport, DockerImageInfo, DockerImagesListReport, DockerImagesPruneReport,
+    ErrorCode, EventsPollResponse, ExecutionRecord, HardwareReport, IdempotencyMode, MirrorProbe,
+    MirrorRaceResult, OperationRecord, OperationState, P2pEnvCheckReport, PermissionLevel,
+    PreviewProxyInfo, PreviewTelemetryEvent, ProfileRuntimeInfo, ProtocolHandshake, ResponseMeta,
+    RunTargetDef, SetupCheckItem, SetupCheckReport, TemplateLockSummary, WpmmccProject,
 };
 
 pub const OFFICIAL_CLOUD_API_BASE_URL: &str = "https://api.wpmmcc.dev";
@@ -2594,6 +2594,8 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         .typ::<MirrorProbe>()
         .typ::<MirrorRaceResult>()
         .typ::<P2pEnvCheckReport>()
+        .typ::<TemplateLockSummary>()
+        .typ::<CloudTemplatePublishReport>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
                 |_| specta_typescript::define("unknown").into(),
@@ -2665,6 +2667,8 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         .typ::<MirrorProbe>()
         .typ::<MirrorRaceResult>()
         .typ::<P2pEnvCheckReport>()
+        .typ::<TemplateLockSummary>()
+        .typ::<CloudTemplatePublishReport>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
                 |_| specta_typescript::define("unknown").into(),
@@ -4481,9 +4485,19 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
 
     const safetyScopeOk = await waitUntil(() => {
       const gitBox = document.querySelector('[data-testid="safety-git-remote-box"]');
+      const lineageBox = document.querySelector('[data-testid="project-template-lineage-card"]');
+      const primaryCatSel = document.querySelector('[data-testid="template-pack-primary-category"]');
+      const subCatSel = document.querySelector('[data-testid="template-pack-subcategory"]');
+      const publishBox = document.querySelector('[data-testid="template-cloud-publish-panel"]');
       const txt = document.body.innerText || "";
+      const lineageTxt = lineageBox ? lineageBox.innerText || "" : "";
       return (
         Boolean(gitBox) &&
+        Boolean(lineageBox) &&
+        Boolean(primaryCatSel) &&
+        Boolean(subCatSel) &&
+        Boolean(publishBox) &&
+        lineageTxt.includes("official-web-vite-api") &&
         txt.includes("接管绑定模板基线") &&
         txt.includes("活体项目模板包")
       );
@@ -4700,9 +4714,40 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     const templatesGlobalOk = await waitUntil(() => {
       const txt = document.body.innerText || "";
-      return txt.includes("当前未选中本地项目") && !txt.includes("活体项目模板包");
+      const l1Ai = document.querySelector('[data-testid="tpl-l1-filter-ai-agents"]');
+      return (
+        Boolean(l1Ai) &&
+        txt.includes("当前未选中本地项目") &&
+        !txt.includes("活体项目模板包")
+      );
     }, 4000, 100);
-    report.templates_global_scoped = Boolean(templatesGlobalOk);
+    let twoTierAndHandoffOk = false;
+    if (templatesGlobalOk) {
+      const l1Ai = document.querySelector('[data-testid="tpl-l1-filter-ai-agents"]');
+      l1Ai?.click();
+      const l2Mcp = await waitUntil(
+        () => document.querySelector('[data-testid="tpl-l2-filter-mcp-agent"]'),
+        2000,
+        60
+      );
+      const l1All = document.querySelector('[data-testid="tpl-l1-filter-all"]');
+      l1All?.click();
+      const useBtn = await waitUntil(
+        () => document.querySelector('[data-testid="use-template-wizard-official-web-vite-api"]'),
+        2000,
+        60
+      );
+      if (l2Mcp && useBtn) {
+        useBtn.click();
+        const wizModal = await waitUntil(
+          () => document.querySelector('[data-testid="wizard-modal"]'),
+          2500,
+          60
+        );
+        twoTierAndHandoffOk = Boolean(wizModal);
+      }
+    }
+    report.templates_global_scoped = Boolean(templatesGlobalOk && twoTierAndHandoffOk);
 
     report.ok = Boolean(
       report.is_tauri_runtime &&

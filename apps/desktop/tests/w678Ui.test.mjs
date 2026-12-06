@@ -15,6 +15,11 @@ const {
   checkCapabilityHostCompat,
   groupP2pDiffEntries,
 } = await import("../src/utils/capabilityCompat.ts");
+const {
+  TEMPLATE_CATEGORY_TAXONOMY,
+  inferPrimaryCategory,
+  resolveCategoryLabelKeys,
+} = await import("../src/utils/templateTaxonomy.ts");
 
 function renderWithLocale(locale, element) {
   return renderToStaticMarkup(createElement(I18nProvider, { initialLocale: locale }, element));
@@ -241,4 +246,44 @@ test("W7/W8 helpers: capability host compat, P2P 3-bucket diff grouping, and col
     })
   );
   assert.ok(boardHtml.includes('data-testid="copy-collab-prompt-btn-TASK-7"'));
+});
+
+test("Two-tier template taxonomy parity & TemplatesView unified marketplace + creator controls", () => {
+  assert.equal(TEMPLATE_CATEGORY_TAXONOMY.length, 8);
+  const subIds = new Set();
+  for (const group of TEMPLATE_CATEGORY_TAXONOMY) {
+    assert.ok(group.labelKey in MESSAGES.zh, `Missing ZH key ${group.labelKey}`);
+    assert.ok(group.labelKey in MESSAGES.en, `Missing EN key ${group.labelKey}`);
+    for (const sub of group.subcategories) {
+      assert.ok(!subIds.has(sub.id), `Duplicate sub id ${sub.id}`);
+      subIds.add(sub.id);
+      assert.ok(sub.labelKey in MESSAGES.zh, `Missing ZH sub key ${sub.labelKey}`);
+      assert.ok(sub.labelKey in MESSAGES.en, `Missing EN sub key ${sub.labelKey}`);
+    }
+  }
+  assert.equal(subIds.size, 33);
+  assert.equal(inferPrimaryCategory("mcp-agent"), "ai-agents");
+  assert.equal(inferPrimaryCategory("llm"), "ai-agents");
+  assert.equal(resolveCategoryLabelKeys(null, "embedded-esp32").primaryId, "hardware-iot");
+
+  const marketHtml = renderWithLocale(
+    "en",
+    createElement(TemplatesView, {
+      projectDir: "/tmp/demo",
+      refreshToken: 0,
+      profileInfo: null,
+      onSelectProjectDir: () => {},
+      onProjectsChanged: () => {},
+      onOpenWizard: () => {},
+      onUseTemplateInWizard: () => {},
+    })
+  );
+  assert.ok(marketHtml.includes('data-testid="tpl-l1-filter-all"'));
+  assert.ok(marketHtml.includes('data-testid="tpl-l1-filter-ai-agents"'));
+  assert.ok(marketHtml.includes('data-testid="templates-import-local-btn"'));
+  assert.ok(marketHtml.includes('data-testid="templates-import-git-btn"'));
+  assert.ok(marketHtml.includes('data-testid="project-template-lineage-card"'));
+  assert.ok(marketHtml.includes('data-testid="template-pack-primary-category"'));
+  assert.ok(marketHtml.includes('data-testid="template-pack-subcategory"'));
+  assert.ok(marketHtml.includes('data-testid="template-cloud-publish-panel"'));
 });

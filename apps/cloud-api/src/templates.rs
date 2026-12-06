@@ -101,6 +101,7 @@ pub struct TemplateCatalogItem {
     pub description: String,
     pub created_at: String,
     pub is_official: bool,
+    pub primary_category: String,
     pub category: String,
     pub tags: Vec<String>,
     pub license: String,
@@ -110,6 +111,7 @@ pub struct TemplateCatalogItem {
 #[derive(Debug, Default, Deserialize)]
 pub struct TemplateListQuery {
     pub profile: Option<String>,
+    pub primary_category: Option<String>,
     pub category: Option<String>,
     pub source: Option<String>,
     pub visibility: Option<String>,
@@ -119,6 +121,7 @@ pub struct TemplateListQuery {
 #[derive(Debug, Clone, Default)]
 pub struct TemplateListFilters {
     pub profile: Option<String>,
+    pub primary_category: Option<String>,
     pub category: Option<String>,
     pub is_official: Option<bool>,
     pub visibility: Option<String>,
@@ -135,9 +138,11 @@ pub struct PublishTemplateReq {
     #[serde(default)]
     pub description: String,
     pub tplpkg_b64: String,
-    /// Required Validation Bundle JSON (community ≥ L-B; paid ≥ L-C).
+    /// Required Validation Bundle JSON (community >= L-B; paid >= L-C).
     #[serde(default)]
     pub validation_bundle: Option<ValidationBundle>,
+    #[serde(default)]
+    pub primary_category: Option<String>,
     #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
@@ -162,6 +167,8 @@ pub struct AdminPublishOfficialReq {
     /// Official publishes require L-C Validation Bundle (Q12/Q16).
     #[serde(default)]
     pub validation_bundle: Option<ValidationBundle>,
+    #[serde(default)]
+    pub primary_category: Option<String>,
     #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
@@ -189,6 +196,7 @@ pub struct TemplateVersionTarget {
     pub profile: String,
     pub visibility: String,
     pub is_official: bool,
+    pub primary_category: String,
     pub category: String,
     pub tags: Vec<String>,
     pub latest_version: String,
@@ -211,6 +219,7 @@ pub struct NewTemplateRecord<'a> {
     pub review_status: &'a str,
     pub security_scan_json: &'a str,
     pub is_official: bool,
+    pub primary_category: &'a str,
     pub category: &'a str,
     pub tags_json: &'a str,
     pub license: &'a str,
@@ -244,6 +253,7 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
 }
 
 struct NormalizedTemplateMeta {
+    primary_category: String,
     category: String,
     tags: Vec<String>,
     tags_json: String,
@@ -306,7 +316,7 @@ pub async fn list_templates(
         let mut stmt = conn.prepare(
             "SELECT t.id, t.owner_user_id, t.slug, t.name, t.profile, t.visibility,
                     t.latest_version, t.status, t.description, t.created_at,
-                    t.is_official, t.category, t.tags_json, t.license, t.upstream_url
+                    t.is_official, t.primary_category, t.category, t.tags_json, t.license, t.upstream_url
              FROM templates t
              WHERE t.status = 'active'
                AND (
@@ -320,14 +330,15 @@ pub async fn list_templates(
                  ))
                )
                AND (?2 IS NULL OR t.profile = ?2)
-               AND (?3 IS NULL OR t.category = ?3)
-               AND (?4 IS NULL OR t.is_official = ?4)
-               AND (?5 IS NULL OR t.visibility = ?5)
-               AND (?6 IS NULL OR (
-                    LOWER(t.name) LIKE ?6 ESCAPE '\\'
-                    OR LOWER(t.slug) LIKE ?6 ESCAPE '\\'
-                    OR LOWER(t.description) LIKE ?6 ESCAPE '\\'
-                    OR LOWER(t.tags_json) LIKE ?6 ESCAPE '\\'
+               AND (?3 IS NULL OR t.primary_category = ?3)
+               AND (?4 IS NULL OR t.category = ?4 OR t.primary_category = ?4)
+               AND (?5 IS NULL OR t.is_official = ?5)
+               AND (?6 IS NULL OR t.visibility = ?6)
+               AND (?7 IS NULL OR (
+                    LOWER(t.name) LIKE ?7 ESCAPE '\\'
+                    OR LOWER(t.slug) LIKE ?7 ESCAPE '\\'
+                    OR LOWER(t.description) LIKE ?7 ESCAPE '\\'
+                    OR LOWER(t.tags_json) LIKE ?7 ESCAPE '\\'
                ))
              ORDER BY t.is_official DESC, t.created_at DESC",
         )?;
@@ -335,6 +346,7 @@ pub async fn list_templates(
             params![
                 uid_param,
                 filters.profile.as_deref(),
+                filters.primary_category.as_deref(),
                 filters.category.as_deref(),
                 is_official_param,
                 filters.visibility.as_deref(),
@@ -361,6 +373,7 @@ pub async fn publish_template(
     let pkg_bytes = decode_template_package(&req.tplpkg_b64)?;
 
     let meta = normalize_template_meta(
+        req.primary_category.as_deref(),
         req.category.as_deref(),
         req.tags,
         req.license.as_deref(),
@@ -433,6 +446,7 @@ pub async fn admin_publish_official_template(
     let pkg_bytes = decode_template_package(&req.tplpkg_b64)?;
 
     let meta = normalize_template_meta(
+        req.primary_category.as_deref(),
         req.category.as_deref(),
         req.tags,
         req.license.as_deref(),
@@ -582,6 +596,7 @@ pub async fn admin_publish_official_version(
         "template_id": tpl_id,
         "is_official": true,
         "visibility": target.visibility,
+        "primary_category": target.primary_category,
         "category": target.category,
         "tags": target.tags,
         "latest_version": version,
@@ -702,6 +717,9 @@ pub async fn publish_template_version(
     Ok(Json(serde_json::json!({
         "ok": true,
         "template_id": tpl_id,
+        "primary_category": target.primary_category,
+        "category": target.category,
+        "visibility": target.visibility,
         "version": version,
         "latest_version": version,
         "changelog": changelog,
@@ -810,6 +828,7 @@ async fn publish_template_bytes(
         review_status,
         security_scan_json: &scan_json,
         is_official: false,
+        primary_category: &meta.primary_category,
         category: &meta.category,
         tags_json: &meta.tags_json,
         license: &meta.license,
@@ -842,6 +861,7 @@ async fn publish_template_bytes(
         "template_id": tpl_id,
         "is_official": false,
         "visibility": visibility,
+        "primary_category": meta.primary_category,
         "category": meta.category,
         "tags": meta.tags,
         "license": meta.license,
@@ -928,6 +948,7 @@ async fn publish_official_template_bytes(
         review_status: "approved",
         security_scan_json: &scan_json,
         is_official: true,
+        primary_category: &meta.primary_category,
         category: &meta.category,
         tags_json: &meta.tags_json,
         license: &meta.license,
@@ -956,6 +977,7 @@ async fn publish_official_template_bytes(
         "template_id": tpl_id,
         "is_official": true,
         "visibility": "free_public",
+        "primary_category": meta.primary_category,
         "category": meta.category,
         "tags": meta.tags,
         "license": meta.license,
@@ -993,8 +1015,8 @@ async fn insert_template_and_version(
     }
     let is_official_int: i64 = if rec.is_official { 1 } else { 0 };
     tx.execute(
-        "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, category, tags_json, license, upstream_url, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '', ?14, ?15, ?16, ?17, ?18, ?19)",
+        "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, primary_category, category, tags_json, license, upstream_url, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '', ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             rec.tpl_id,
             rec.owner_user_id,
@@ -1010,6 +1032,7 @@ async fn insert_template_and_version(
             rec.review_status,
             rec.security_scan_json,
             is_official_int,
+            rec.primary_category,
             rec.category,
             rec.tags_json,
             rec.license,
@@ -1047,6 +1070,7 @@ async fn insert_template_and_version(
                 "slug": rec.slug,
                 "profile": rec.profile,
                 "version": rec.version,
+                "primary_category": rec.primary_category,
                 "category": rec.category,
                 "license": rec.license,
                 "upstream_url": rec.upstream_url,
@@ -1073,23 +1097,32 @@ async fn load_template_for_version(
     let conn = state.db.conn.lock().expect("db lock");
     let row: Option<TemplateVersionTarget> = conn
         .query_row(
-            "SELECT id, owner_user_id, profile, visibility, is_official, category, tags_json, latest_version, status
+            "SELECT id, owner_user_id, profile, visibility, is_official, primary_category, category, tags_json, latest_version, status
              FROM templates
              WHERE id = ?1 AND status != 'deleted'",
             params![tpl_id],
             |r| {
-                let tags_json: String = r.get(6)?;
+                let tags_json: String = r.get(7)?;
                 let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+                let category: String = r.get(6)?;
+                let raw_primary: String = r.get(5)?;
+                let primary_category =
+                    if raw_primary.trim().is_empty() || raw_primary == "general" {
+                        wpmmcc_protocol::infer_primary_category(&category).to_string()
+                    } else {
+                        raw_primary
+                    };
                 Ok(TemplateVersionTarget {
                     id: r.get(0)?,
                     owner_user_id: r.get(1)?,
                     profile: r.get(2)?,
                     visibility: r.get(3)?,
                     is_official: r.get::<_, i64>(4)? != 0,
-                    category: r.get(5)?,
+                    primary_category,
+                    category,
                     tags,
-                    latest_version: r.get(7)?,
-                    status: r.get(8)?,
+                    latest_version: r.get(8)?,
+                    status: r.get(9)?,
                 })
             },
         )
@@ -2363,6 +2396,7 @@ mod validation_bundle_tests {
 
 fn build_list_filters(q: &TemplateListQuery) -> Result<TemplateListFilters, CloudError> {
     let profile = clean_filter(q.profile.as_deref());
+    let primary_category = clean_filter(q.primary_category.as_deref());
     let category = clean_filter(q.category.as_deref());
     let visibility = clean_filter(q.visibility.as_deref());
     let is_official = match q
@@ -2389,6 +2423,7 @@ fn build_list_filters(q: &TemplateListQuery) -> Result<TemplateListFilters, Clou
 
     Ok(TemplateListFilters {
         profile,
+        primary_category,
         category,
         is_official,
         visibility,
@@ -2417,16 +2452,14 @@ fn escape_like_pattern(raw: &str) -> String {
 }
 
 fn normalize_template_meta(
+    primary_category: Option<&str>,
     category: Option<&str>,
     tags: Option<Vec<String>>,
     license: Option<&str>,
     upstream_url: Option<&str>,
 ) -> Result<NormalizedTemplateMeta, CloudError> {
-    let clean_category = category
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("general")
-        .to_string();
+    let (clean_primary, clean_category) =
+        wpmmcc_protocol::normalize_template_category_pair(primary_category, category);
     let clean_tags = normalize_tags(tags);
     let tags_json = serde_json::to_string(&clean_tags)?;
     let clean_license = license
@@ -2437,6 +2470,7 @@ fn normalize_template_meta(
     let clean_upstream = upstream_url.map(str::trim).unwrap_or("").to_string();
 
     Ok(NormalizedTemplateMeta {
+        primary_category: clean_primary,
         category: clean_category,
         tags: clean_tags,
         tags_json,
@@ -2474,11 +2508,13 @@ fn parse_tags_header(raw: &str) -> Vec<String> {
 }
 
 fn extract_meta_from_headers(headers: &HeaderMap) -> Result<NormalizedTemplateMeta, CloudError> {
+    let primary_category = header_decoded(headers, "X-Template-Primary-Category");
     let category = header_decoded(headers, "X-Template-Category");
     let tags = header_decoded(headers, "X-Template-Tags").map(|s| parse_tags_header(&s));
     let license = header_decoded(headers, "X-Template-License");
     let upstream_url = header_decoded(headers, "X-Template-Upstream-Url");
     normalize_template_meta(
+        primary_category.as_deref(),
         category.as_deref(),
         tags,
         license.as_deref(),
@@ -2623,8 +2659,15 @@ fn ensure_template_owner(
 }
 
 fn map_template_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TemplateCatalogItem> {
-    let tags_json: String = row.get(12)?;
+    let tags_json: String = row.get(13)?;
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let category: String = row.get(12)?;
+    let raw_primary: String = row.get(11)?;
+    let primary_category = if raw_primary.trim().is_empty() || raw_primary == "general" {
+        wpmmcc_protocol::infer_primary_category(&category).to_string()
+    } else {
+        raw_primary
+    };
     Ok(TemplateCatalogItem {
         id: row.get(0)?,
         owner_user_id: row.get(1)?,
@@ -2637,10 +2680,11 @@ fn map_template_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TemplateCatalog
         description: row.get(8)?,
         created_at: row.get(9)?,
         is_official: row.get::<_, i64>(10)? != 0,
-        category: row.get(11)?,
+        primary_category,
+        category,
         tags,
-        license: row.get(13)?,
-        upstream_url: row.get(14)?,
+        license: row.get(14)?,
+        upstream_url: row.get(15)?,
     })
 }
 

@@ -9,6 +9,7 @@ import {
   type CapabilityAtom_Serialize,
   type CapabilityCatalogReport_Serialize,
   type CloudAuthCallbackPayload,
+  type CloudTemplatePublishReport_Serialize,
   type CommandDescriptorDto_Serialize,
   type CommandError,
   type CommandRequest_Deserialize,
@@ -45,6 +46,7 @@ import {
   type RunTargetDef_Serialize,
   type SetupCheckItem_Serialize,
   type SetupCheckReport_Serialize,
+  type TemplateLockSummary_Serialize,
   type UpdateCheckDto_Serialize,
   type UpdateInstallDto_Serialize,
   type WorkspaceServiceBrief_Serialize,
@@ -67,6 +69,7 @@ export type {
   CapabilityAtom_Serialize as CapabilityAtomDto,
   CapabilityCatalogReport_Serialize as CapabilityCatalogReportDto,
   CloudAuthCallbackPayload,
+  CloudTemplatePublishReport_Serialize as CloudTemplatePublishReportDto,
   CommandDescriptorDto_Serialize as CommandDescriptorDto,
   CommandError,
   CommandSurface,
@@ -96,6 +99,7 @@ export type {
   ProtocolHandshake_Serialize as ProtocolHandshake,
   SetupCheckItem_Serialize as SetupCheckItemDto,
   SetupCheckReport_Serialize as SetupCheckReportDto,
+  TemplateLockSummary_Serialize as TemplateLockSummaryDto,
   UpdateCheckDto_Serialize as UpdateCheckDto,
   UpdateInstallDto_Serialize as UpdateInstallDto,
   WorkspaceServiceBrief_Serialize,
@@ -338,12 +342,20 @@ export interface TemplateConflictItemDto {
   diff_preview: string;
 }
 
+export interface TemplateRenameItemDto {
+  from: string;
+  to: string;
+  local_modified?: boolean;
+}
+
 export interface TemplatePreviewDto {
   manifest: {
     template_id: string;
     name: string;
     version: string;
     profile: string;
+    primary_category?: string;
+    category?: string;
     description: string;
   };
   file_count: number;
@@ -360,6 +372,23 @@ export interface TemplatePreviewDto {
 
 export type TemplatePreviewReportDto = TemplatePreviewDto;
 
+export interface TemplateValidationBundleDto {
+  schema_version: string;
+  template_id: string;
+  version: string;
+  package_sha256: string;
+  package_blake3?: string | null;
+  level: string;
+  recipe_valid: boolean;
+  warnings?: string[];
+}
+
+export interface TemplateValidateReportDto {
+  bundle: TemplateValidationBundleDto;
+  passed: boolean;
+  errors?: string[];
+}
+
 export interface TemplateUpgradeDto {
   template_id: string;
   from_version: string;
@@ -370,6 +399,11 @@ export interface TemplateUpgradeDto {
   conflict_warnings: string[];
   conflicted_files?: TemplateConflictItemDto[];
   pending_managed_paths?: string[];
+  removed_managed_paths?: string[];
+  pending_renames?: TemplateRenameItemDto[];
+  signer_changed?: boolean;
+  previous_signer_public_key_b64?: string | null;
+  new_signer_public_key_b64?: string | null;
   fully_applied?: boolean;
 }
 
@@ -526,11 +560,23 @@ export interface RuntimeInstallReportDto {
   reused_existing: boolean;
 }
 
+export interface WizardTemplatePrefill {
+  mode: "none" | "official" | "cloud" | "local" | "git";
+  profile?: string | null;
+  primaryCategory?: string | null;
+  category?: string | null;
+  officialTemplateId?: string | null;
+  cloudTemplateId?: string | null;
+  cloudApiUrl?: string | null;
+  cloudTemplateItem?: CloudTemplateItemDto | null;
+}
+
 export interface OfficialTemplateSummaryDto {
   template_id: string;
   name: string;
   version: string;
   profile: string;
+  primary_category?: string;
   category?: string;
   description: string;
   tags: string[];
@@ -710,6 +756,7 @@ export interface ProjectBriefDto {
   constitution_markdown?: string | null;
   charter_markdown?: string | null;
   github_detection?: GitDetectionDto | null;
+  template_lock?: TemplateLockSummary_Serialize | null;
 }
 
 export interface CloudTemplateItemDto {
@@ -724,6 +771,7 @@ export interface CloudTemplateItemDto {
   description: string;
   created_at: string;
   is_official?: boolean;
+  primary_category?: string;
   category?: string;
   tags?: string[];
   license?: string;
@@ -1063,6 +1111,7 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "template_preview",
   "cloud_session_status",
   "cloud_templates_list",
+  "cloud_template_preview",
   "cloud_shared_projects_list",
   "cloud_invitation_list",
   "p2p_identity",
