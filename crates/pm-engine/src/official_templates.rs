@@ -2622,6 +2622,8 @@ fn stage_and_import(
         wizard_answers: std::collections::BTreeMap::new(),
         origin_kind: Some("official_builtin".to_string()),
         logical_source: Some(format!("builtin://official/{}@{}", spec.id, spec.version)),
+        primary_category: Some(wpmmcc_protocol::infer_primary_category(spec.category).to_string()),
+        category: Some(spec.category.to_string()),
     };
     crate::template::import_template_with_wizard(pkg_path, dest_dir, clean_name, &[], &imp_opts)
 }
@@ -2878,6 +2880,105 @@ mod tests {
         let env_ex = fs::read_to_string(wp_dir.join(".env.prod.example")).unwrap();
         assert!(env_ex.contains("WP_DB_PASS="));
         assert!(env_ex.contains("WP_DB_ROOT_PASS="));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_45_official_templates_pass_pack_preview_validate_instantiate_and_category_mapping() {
+        let summaries = list_official_templates();
+        assert_eq!(summaries.len(), 45);
+        for item in &summaries {
+            let group = wpmmcc_protocol::TEMPLATE_CATEGORY_TAXONOMY
+                .iter()
+                .find(|g| g.id == item.primary_category)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "template {} primary_category `{}` missing from taxonomy",
+                        item.template_id, item.primary_category
+                    )
+                });
+            assert_ne!(
+                item.primary_category, "general",
+                "template {} fell back to general primary_category (leaf={})",
+                item.template_id, item.category
+            );
+            assert!(
+                group.subcategories.iter().any(|s| s.id == item.category),
+                "template {} leaf `{}` not found under primary `{}`",
+                item.template_id,
+                item.category,
+                item.primary_category
+            );
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-official-validate-45-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let answers = std::collections::BTreeMap::new();
+
+        for spec in iter_official_templates() {
+            let proj_dir = root.join("inst").join(spec.id);
+            let pkg_path = root.join("pkgs").join(format!("{}.tplpkg", spec.id));
+            instantiate_official_template(spec.id, &proj_dir, spec.name)
+                .unwrap_or_else(|e| panic!("instantiate {} failed: {e}", spec.id));
+
+            let lock = crate::template::read_template_lock_summary(&proj_dir)
+                .unwrap_or_else(|| panic!("missing .template-lock.json for {}", spec.id));
+            let expected_primary = wpmmcc_protocol::infer_primary_category(spec.category);
+            assert_eq!(lock.primary_category.as_deref(), Some(expected_primary));
+            assert_eq!(lock.category.as_deref(), Some(spec.category));
+
+            let pack_opts = crate::template::TemplatePackOptions {
+                primary_category: Some(expected_primary.to_string()),
+                category: Some(spec.category.to_string()),
+                ..Default::default()
+            };
+            crate::template::pack_template_with_options(
+                &proj_dir,
+                &pkg_path,
+                spec.id,
+                spec.name,
+                spec.version,
+                spec.description,
+                None,
+                &pack_opts,
+            )
+            .unwrap_or_else(|e| panic!("repack {} failed: {e}", spec.id));
+
+            let preview = crate::template::preview_template(&pkg_path)
+                .unwrap_or_else(|e| panic!("preview {} failed: {e}", spec.id));
+            assert!(
+                preview.safe_to_import,
+                "preview safe_to_import=false for {} (warnings={:?})",
+                spec.id, preview.safety_warnings
+            );
+            assert!(preview.recipe_valid, "preview recipe_valid=false for {}", spec.id);
+            assert!(
+                !preview
+                    .safety_warnings
+                    .iter()
+                    .any(|w| w.contains("浮动镜像标签")),
+                "floating image tag warning on {}: {:?}",
+                spec.id,
+                preview.safety_warnings
+            );
+
+            let report = crate::template::validate_template(
+                &pkg_path,
+                wpmmcc_protocol::TemplateValidationLevel::Instantiate,
+                &answers,
+            )
+            .unwrap_or_else(|e| panic!("validate_template {} failed: {e}", spec.id));
+            assert!(
+                report.passed && report.errors.is_empty(),
+                "validate_template failed for {}: {:?}",
+                spec.id,
+                report.errors
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

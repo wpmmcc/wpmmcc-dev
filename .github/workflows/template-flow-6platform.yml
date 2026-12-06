@@ -74,7 +74,7 @@ jobs:
       - name: Build CLI
         run: cargo build --release --target ${{ matrix.target }} -p wpmmcc-app-cli
 
-      - name: Run L-B template.validate harness
+      - name: Run L-B template.validate + 45 official catalog harness
         shell: bash
         run: |
           set -euo pipefail

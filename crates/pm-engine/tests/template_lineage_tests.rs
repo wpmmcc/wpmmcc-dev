@@ -133,6 +133,7 @@ fn pack_custom_wizard_fields_categories_lineage_and_signer_continuity() {
             wizard_answers: answers,
             origin_kind: Some("cloud_market".into()),
             logical_source: Some("cloud://tpl_agent_kit@1.0.0".into()),
+            ..Default::default()
         },
     )
     .unwrap();

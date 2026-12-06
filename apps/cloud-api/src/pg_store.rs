@@ -3372,9 +3372,10 @@ impl PgMirrorStore {
         &self,
         tpl_id: &str,
         user_id: Option<&str>,
-    ) -> Result<(String, String, String), CloudError> {
+    ) -> Result<(String, String, String, bool, String, String), CloudError> {
         let row = sqlx::query(
-            "SELECT owner_user_id, visibility, latest_version, status, package_sha256, file_path
+            "SELECT owner_user_id, visibility, latest_version, status, package_sha256, file_path,
+                    is_official, primary_category, category
              FROM templates WHERE id = $1",
         )
         .bind(tpl_id)
@@ -3391,6 +3392,14 @@ impl PgMirrorStore {
         let status = r.try_get::<String, _>(3).map_err(map_row_err)?;
         let pkg_sha = r.try_get::<String, _>(4).map_err(map_row_err)?;
         let file_path = r.try_get::<String, _>(5).map_err(map_row_err)?;
+        let is_official = r.try_get::<bool, _>(6).map_err(map_row_err)?;
+        let raw_primary = r.try_get::<String, _>(7).map_err(map_row_err)?;
+        let category = r.try_get::<String, _>(8).map_err(map_row_err)?;
+        let primary_category = if raw_primary.trim().is_empty() || raw_primary == "general" {
+            wpmmcc_protocol::infer_primary_category(&category).to_string()
+        } else {
+            raw_primary
+        };
 
         if status != "active" {
             return Err(CloudError::ForbiddenQuota(
@@ -3424,7 +3433,7 @@ impl PgMirrorStore {
             }
         }
 
-        Ok((version, pkg_sha, file_path))
+        Ok((version, pkg_sha, file_path, is_official, primary_category, category))
     }
 
     pub async fn get_template_download_info(

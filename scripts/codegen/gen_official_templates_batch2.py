@@ -271,7 +271,7 @@ volumes:
 [],
 ),
 (
-"official-web-bookstack", "BookStack 文档 CMS（MariaDB）", "web", "cms",
+"official-web-bookstack", "BookStack 文档 CMS（MariaDB）", "web", "docs",
 "BookStack + MariaDB，书籍式文档 CMS。",
 ["web", "cms", "bookstack", "mariadb", "free"],
 18430, "http://127.0.0.1:{{port}}/",

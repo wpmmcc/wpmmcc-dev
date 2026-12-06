@@ -1126,6 +1126,8 @@ test("Lineage brief_get prefill, two-tier categories, wizard fields, validate, p
         template_lock: {
           template_id: "mcp-starter",
           template_version: "2.3.1",
+          primary_category: "ai-agents",
+          category: "mcp-agent",
           origin_kind: "cloud_market",
           logical_source: "cloud://tpl_mcp@2.3.1",
           source_path: "/cache/tpl_mcp.tplpkg",
@@ -1163,21 +1165,26 @@ test("Lineage brief_get prefill, two-tier categories, wizard fields, validate, p
     }
     return okResponse(req.command, {});
   };
+  bridge.handlers.pickDirectory = async () => "/tmp/picked-out";
 
   const ctrl = createWorkspaceSafetyController(bridge, { initialProjectDir: "/proj/lineage" });
   ctrl.mount();
   ctrl.syncProps("/proj/lineage", 0);
   await flushMicrotasks();
 
-  // 1. Lineage card & untouched smart prefill from brief_get
+  // 1. Lineage card & untouched smart prefill from brief_get (including L1/L2 categories)
   let snap = ctrl.getSnapshot();
   assert.equal(snap.templateLock?.template_id, "mcp-starter");
   assert.equal(snap.templateLock?.origin_kind, "cloud_market");
   assert.equal(snap.packId, "mcp-starter");
   assert.equal(snap.packName, "Agent App");
   assert.equal(snap.packVersion, "2.3.1");
+  assert.equal(snap.packPrimaryCategory, "ai-agents");
+  assert.equal(snap.packCategory, "mcp-agent");
 
-  // 2. Pack sends L1/L2 categories + custom wizard fields + description
+  // 2. Pack directory picker, L1/L2 categories, custom wizard fields & description
+  await ctrl.handlePickPackOutputDir();
+  assert.match(ctrl.getSnapshot().packOutput, /picked-out[\/\\]mcp-starter\.tplpkg$/);
   ctrl.setPackPrimaryCategory("ai-agents");
   ctrl.setPackCategory("mcp-agent");
   ctrl.setPackDescription("Custom MCP template");
@@ -1199,19 +1206,25 @@ test("Lineage brief_get prefill, two-tier categories, wizard fields, validate, p
   assert.equal(packCall.request.params.wizard_fields.length, 1);
   assert.deepStrictEqual(packCall.request.params.wizard_fields[0].options, ["gpt-4o", "claude-3.7"]);
 
-  // 3. Validate populates inline validation bundle for cloud publish
+  // 3. Validate forwards wizard default answers and populates inline validation bundle
   await ctrl.handleValidatePackage();
+  const valCall = bridge.calls.findLast((c) => c.request.command === "template_validate");
+  assert.deepStrictEqual(valCall.request.params.wizard_answers, { model: "gpt-4o" });
   snap = ctrl.getSnapshot();
   assert.equal(snap.validateReport?.passed, true);
   assert.ok(snap.publishValidationPath.startsWith("{"));
 
-  // 4. Publish requires L3 confirmation and dispatches template_cloud_publish
+  // 4. Publish forwards license + upstream_url and dispatches template_cloud_publish after L3 confirmation
+  ctrl.setPublishLicense("Apache-2.0");
+  ctrl.setPublishUpstreamUrl("https://github.com/wpmmcc/mcp-starter");
   ctrl.handlePublishToCloud();
   assert.ok(ctrl.getSnapshot().pendingL3 !== null);
   await ctrl.runL3Confirmed();
   const pubCall = bridge.calls.findLast((c) => c.request.command === "template_cloud_publish");
   assert.equal(pubCall.request.params.primary_category, "ai-agents");
   assert.equal(pubCall.request.params.category, "mcp-agent");
+  assert.equal(pubCall.request.params.license, "Apache-2.0");
+  assert.equal(pubCall.request.params.upstream_url, "https://github.com/wpmmcc/mcp-starter");
   assert.equal(ctrl.getSnapshot().publishResult?.template_id, "tpl_pub_1");
 
   // 5. Upgrade review forwards accept_delete_paths, accept_renames, and allow_signer_change

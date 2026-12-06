@@ -1107,6 +1107,15 @@ class PortalBrowserE2E:
                     self.pass_check("Desktop refuses an unpinned local registry without writing project files or trusting its key")
                     continue
 
+                prev_res = bridge.dispatch(None, {"command": "cloud_template_preview", "params": {
+                    "api_base_url": self.cloud_url, "template_id": template_id,
+                }})
+                assert prev_res["ok"], prev_res.get("error")
+                prev_data = prev_res["data"]
+                assert prev_data["safe_to_import"] and prev_data["recipe_valid"], prev_data
+                assert prev_data["manifest"]["primary_category"] == "app-backend", prev_data["manifest"]
+                assert prev_data["manifest"]["category"] == "fullstack", prev_data["manifest"]
+
                 first = self.tmp_root / "install-first"
                 second = self.tmp_root / "install-second"
                 sentinel = first / "local-data.txt"
@@ -1116,6 +1125,8 @@ class PortalBrowserE2E:
                     assert response["ok"], response.get("error")
                     lock = json.loads((dest / ".template-lock.json").read_text(encoding="utf-8"))
                     assert lock["template_id"] == slug and lock["template_version"] == version, lock
+                    assert lock.get("primary_category") == "app-backend", lock
+                    assert lock.get("category") == "fullstack", lock
                     projects.append(json.loads((dest / "wpmmcc.json").read_text(encoding="utf-8"))["project_id"])
                     if dest == first:
                         sentinel.write_text("retain local data\n", encoding="utf-8")
@@ -1128,7 +1139,114 @@ class PortalBrowserE2E:
                 rows = {p["project_id"]: p for p in listed["data"]["projects"]}
                 assert all(rows[p]["origin"] == "template_import" and not rows[p]["exec_trusted_by_human"]
                            for p in projects)
-                self.pass_check("Desktop installs twice from a pinned signed local registry, refuses overwrite, and leaves execution untrusted")
+                self.pass_check("Desktop previews, installs twice from pinned signed registry, preserves L1/L2 lock metadata, and leaves execution untrusted")
+
+                # Combined Template + Project Lifecycle workflow via Desktop UI Bridge
+                brief_res = bridge.dispatch(first, {"command": "brief_get", "params": {
+                    "include_standards": True, "include_open_issues": True,
+                }})
+                assert brief_res["ok"], brief_res.get("error")
+                assert brief_res["data"]["template_lock"]["primary_category"] == "app-backend"
+                spec_res = bridge.dispatch(first, {"command": "spec_propose", "params": {
+                    "title": "Portal Cloud Starter Spec",
+                    "summary_plain": "Fullstack web portal verified template project",
+                    "acceptance_criteria": ["Compose service declared", "Delivery preflight clean"],
+                }})
+                assert spec_res["ok"], spec_res.get("error")
+                card_res = bridge.dispatch(first, {"command": "board_upsert", "params": {
+                    "title": "Verify template project workflow", "column": "todo",
+                }})
+                assert card_res["ok"], card_res.get("error")
+                board_res = bridge.dispatch(first, {"command": "board_list"})
+                assert board_res["ok"] and any(
+                    c["title"] == "Verify template project workflow" for c in board_res["data"]["cards"]
+                ), board_res
+                cp_res = bridge.dispatch(first, {"command": "vcs_checkpoint_create", "params": {
+                    "note": "portal-project-lifecycle-checkpoint",
+                }})
+                assert cp_res["ok"], cp_res.get("error")
+                trust_res = bridge.dispatch(None, {"command": "project_set_exec_trusted", "params": {
+                    "project_id": projects[0], "trusted": True,
+                }})
+                assert trust_res["ok"] and trust_res["data"]["exec_trusted_by_human"] is True, trust_res
+                test_res = bridge.dispatch(first, {"command": "test_run", "params": {
+                    "target_id": "smoke_demo", "inputs": {},
+                }})
+                assert test_res["ok"], test_res.get("error")
+                env_res = bridge.dispatch(first, {"command": "env_control", "params": {
+                    "action": "status",
+                }})
+                assert env_res["ok"], env_res.get("error")
+                pre_res = bridge.dispatch(first, {"command": "release_preflight"})
+                assert pre_res["ok"], pre_res.get("error")
+                self.pass_check("Executed full Project lifecycle (brief/spec/board/checkpoint/trust/test_run/env_status/release_preflight) on Portal-installed template project")
+
+                # Desktop Built-in Template -> Pack with L1/L2 & Wizard Field -> Validate -> Cloud Auth Code -> Cloud Publish -> Portal Verify
+                st_login, login_body = http_json(
+                    f"{self.cloud_url}/v1/auth/login",
+                    method="POST",
+                    json_body={"email": CREATOR_EMAIL, "password": CREATOR_PASS, "device_id": "portal-e2e-bridge"},
+                )
+                assert st_login == 200 and login_body.get("access_token"), (st_login, login_body)
+                st_dcode, dcode_body = http_json(
+                    f"{self.cloud_url}/v1/auth/desktop-code",
+                    method="POST",
+                    token=login_body["access_token"],
+                    json_body={"manual_mode": True, "device_name": "portal-e2e-bridge"},
+                )
+                assert st_dcode == 200 and str(dcode_body.get("code", "")).startswith("wpc_"), (st_dcode, dcode_body)
+                ex_res = bridge.dispatch(None, {"command": "cloud_auth_exchange_code", "params": {
+                    "api_base_url": self.cloud_url, "code": dcode_body["code"], "allow_custom_api_url": True,
+                }})
+                assert ex_res["ok"], ex_res.get("error")
+
+                studio_dir = self.tmp_root / "desktop-studio-builtin"
+                studio_pkg = self.tmp_root / "desktop-studio-bi.tplpkg"
+                inst_off = bridge.dispatch(None, {"command": "template_instantiate_official", "params": {
+                    "template_id": "official-web-vite-api", "dest_dir": str(studio_dir),
+                    "project_name": "Desktop Studio BI", "overwrite": False,
+                }})
+                assert inst_off["ok"], inst_off.get("error")
+                off_lock = json.loads((studio_dir / ".template-lock.json").read_text(encoding="utf-8"))
+                assert off_lock.get("primary_category") == "app-backend" and off_lock.get("category") == "fullstack", off_lock
+
+                desktop_pub_slug = f"desktop-bi-studio-{int(time.time()) % 100000}"
+                pack_res = bridge.dispatch(studio_dir, {"command": "template_pack", "params": {
+                    "output_path": str(studio_pkg), "template_id": desktop_pub_slug,
+                    "name": "Desktop Studio BI Starter", "version": "1.0.0",
+                    "description": "Packed via Desktop UI Bridge from official template",
+                    "clean_skeleton": True, "primary_category": "data-bi", "category": "bi",
+                    "wizard_fields": [{
+                        "key": "bi_mode", "title": "BI Mode", "field_type": "string",
+                        "default_value": "prod", "options": ["dev", "prod"], "required": True,
+                    }],
+                }})
+                assert pack_res["ok"], pack_res.get("error")
+                val_res = bridge.dispatch(None, {"command": "template_validate", "params": {
+                    "template_path": str(studio_pkg), "level": "instantiate",
+                    "wizard_answers": {"bi_mode": "prod"},
+                }})
+                assert val_res["ok"] and val_res["data"]["passed"], val_res
+                pub_res = bridge.dispatch(None, {"command": "template_cloud_publish", "params": {
+                    "api_base_url": self.cloud_url,
+                    "template_path": str(studio_pkg),
+                    "validation_bundle_path": json.dumps(val_res["data"]["bundle"]),
+                    "slug": desktop_pub_slug, "name": "Desktop Studio BI Starter", "version": "1.0.0",
+                    "description": "Published by Desktop Bridge into Web Portal",
+                    "primary_category": "data-bi", "category": "bi", "visibility": "free_public",
+                    "tags": ["desktop", "bi"], "license": "MIT",
+                    "upstream_url": "https://github.com/wpmmcc/bi-studio",
+                }})
+                assert pub_res["ok"], pub_res.get("error")
+                assert pub_res["data"]["primary_category"] == "data-bi" and pub_res["data"]["category"] == "bi"
+                cat_list = bridge.dispatch(None, {"command": "cloud_templates_list", "params": {
+                    "api_base_url": self.cloud_url, "primary_category": "data-bi", "category": "bi",
+                }})
+                assert cat_list["ok"] and any(
+                    t["slug"] == desktop_pub_slug for t in cat_list["data"]["templates"]
+                ), cat_list
+                self.desktop_published_slug = desktop_pub_slug
+                self.pass_check(f"Desktop instantiated built-in official template, packed L1/L2 + wizard field, validated, exchanged auth code, and published `{desktop_pub_slug}`")
             finally:
                 bridge.stop()
                 owner.terminate()
@@ -1628,8 +1746,32 @@ class PortalBrowserE2E:
             and sel_res.get("visibility") == "designated_paid",
             f"Failed to configure TemplateMarketPanel selects: {sel_res}",
         )
+        l2_localized = cdp.eval_js(
+            """(() => {
+                const sub = document.querySelector('select[aria-label="模板二级子类筛选"]');
+                if (!sub) return "";
+                const opt = Array.from(sub.options).find((o) => o.value === "rag");
+                return opt ? opt.text : "";
+            })()"""
+        )
+        self.assert_true(
+            isinstance(l2_localized, str) and "RAG" in l2_localized and l2_localized.strip() != "rag",
+            f"Expected localized subcategory label when L1=all, got: {l2_localized!r}",
+        )
+        cdp.set_select_value('select[aria-label="创作者模板一级分类"]', "data-bi")
+        cascaded_has_bi = cdp.eval_js(
+            """(() => {
+                const sub = document.querySelector('select[aria-label="创作者模板分类 Category"]');
+                const vals = Array.from(sub?.options || []).map((o) => o.value);
+                return vals.includes("bi") && !vals.includes("rag");
+            })()"""
+        )
+        self.assert_true(bool(cascaded_has_bi), "Creator L1->L2 category dropdown did not cascade")
+        cdp.set_select_value('select[aria-label="创作者模板一级分类"]', "ai-agents")
         cdp.set_select_value('select[aria-label="创作者模板分类 Category"]', "rag")
         cdp.set_input_value('input[placeholder="标签（逗号分隔，如 rag,llm）"]', "rag,browser,e2e")
+        cdp.set_input_value('input[placeholder="开源协议 (如 Apache-2.0 / MIT)"]', "Apache-2.0")
+        cdp.set_input_value('input[placeholder="上游参考仓库 URL (可选)"]', "https://github.com/wpmmcc/portal-e2e-rag")
         cdp.set_input_value('input[placeholder="模板简介"]', "Chrome CDP E2E designated_paid .tplpkg")
 
         # Attach real `.tplpkg` archive via CDP DOM.setFileInputFiles
@@ -1745,7 +1887,15 @@ class PortalBrowserE2E:
         st, catalog = http_json(f"{self.cloud_url}/v1/templates", token=token)
         assert st == 200 and any(t["id"] == tpl_id and t["latest_version"] == "1.1.0"
                                  for t in catalog["templates"]), st
-        self.pass_check("Paid upgrade checks version, package hash, manifest identity and L-C service coverage")
+        cdp.set_select_value('select[aria-label="模板一级分类筛选"]', "ai-agents")
+        cdp.set_select_value('select[aria-label="模板二级子类筛选"]', "rag")
+        cdp.wait_for(
+            f'document.body.innerText.includes({json.dumps(paid_name)}) && document.body.innerText.includes("RAG 知识库问答")',
+            desc="marketplace L1/L2 filter displays designated_paid RAG template",
+        )
+        cdp.set_select_value('select[aria-label="模板一级分类筛选"]', "all")
+        cdp.set_select_value('select[aria-label="模板二级子类筛选"]', "all")
+        self.pass_check("Paid upgrade checks version, package hash, manifest identity and L-C service coverage + L1/L2 filtering")
 
         public_slug = "portal-e2e-community"
         public_name = "Portal E2E Community"
@@ -1757,6 +1907,8 @@ class PortalBrowserE2E:
         cdp.set_input_value('input[placeholder="模板展示名称"]', public_name)
         cdp.set_select_value('select:has(option[value="designated_paid"]):not([aria-label])', "free_public")
         cdp.set_select_value('select:has(option[value="ai-llm"]):not([aria-label])', "script")
+        cdp.set_select_value('select[aria-label="创作者模板一级分类"]', "automation-ops")
+        cdp.set_select_value('select[aria-label="创作者模板分类 Category"]', "automation")
         cdp.set_input_value('input[placeholder^="Base64 载荷"]', base64.b64encode(public_pkg.read_bytes()).decode("ascii"))
         cdp.set_file_input('input[aria-label="首发验证 JSON（L-B+）"]', public_evidence)
         cdp.click_button_text("Base64 发布模板", exact=True)
@@ -2153,6 +2305,16 @@ class PortalBrowserE2E:
             compute_totp(ADMIN_TOTP_SECRET),
         )
         cdp.set_select_value('select[aria-label="官方模板领域 Profile"]', "web")
+        cdp.set_select_value('select[aria-label="官方模板一级分类"]', "web-content")
+        admin_cascaded = cdp.eval_js(
+            """(() => {
+                const sub = document.querySelector('select[aria-label="官方模板分类 Category"]');
+                const vals = Array.from(sub?.options || []).map((o) => o.value);
+                return vals.includes("cms") && vals.includes("docs");
+            })()"""
+        )
+        self.assert_true(bool(admin_cascaded), "Admin L1->L2 category dropdown did not cascade")
+        cdp.set_select_value('select[aria-label="官方模板一级分类"]', "app-backend")
         cdp.set_select_value('select[aria-label="官方模板分类 Category"]', "fullstack")
         cdp.set_input_value('input[placeholder="模板 Slug (如 official-rag-kit)"]', official_slug)
         cdp.set_input_value('input[placeholder="官方模板展示名称"]', official_name)
@@ -2636,6 +2798,23 @@ class PortalBrowserE2E:
             desc="user portal visible after leaving admin",
             timeout=15,
         )
+        desktop_pub_slug = getattr(self, "desktop_published_slug", None)
+        if desktop_pub_slug:
+            self._ui_click_portal_tab("模板市场与万级 ACL")
+            cdp.click_button_text("刷新状态", exact=False, container_selector="header")
+            cdp.set_select_value('select[aria-label="模板一级分类筛选"]', "data-bi")
+            cdp.set_select_value('select[aria-label="模板二级子类筛选"]', "bi")
+            cdp.wait_for(
+                f'document.body.innerText.includes({json.dumps(desktop_pub_slug)}) && '
+                'document.body.innerText.includes("Desktop Studio BI Starter") && '
+                'document.body.innerText.includes("BI 报表与看板") && '
+                'document.body.innerText.includes("MIT")',
+                desc="Desktop-published BI template rendered in Chrome Web Portal under L1/L2 filter",
+                timeout=15,
+            )
+            cdp.set_select_value('select[aria-label="模板一级分类筛选"]', "all")
+            cdp.set_select_value('select[aria-label="模板二级子类筛选"]', "all")
+            self.pass_check(f"Chrome Web Portal verified Desktop-published `{desktop_pub_slug}` under data-bi/bi filter")
         # Hold an inbox request and an authenticated catalog response until logout.
         cdp.eval_js("""(() => {
           const original = window.fetch;

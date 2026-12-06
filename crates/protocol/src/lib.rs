@@ -1296,6 +1296,10 @@ pub struct TemplateLockSummary {
     pub template_id: String,
     pub template_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logical_source: Option<String>,

@@ -1219,6 +1219,14 @@ export default function WorkspaceSafetyTab({
                 className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
               />
               <button
+                type="button"
+                data-testid="template-pack-browse-dir-btn"
+                onClick={() => void controller.handlePickPackOutputDir()}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium hover:bg-slate-50"
+              >
+                {t("safetyTplPickOutDirBtn")}
+              </button>
+              <button
                 onClick={() => void controller.handlePackTemplate()}
                 className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
               >
@@ -1861,6 +1869,22 @@ export default function WorkspaceSafetyTab({
               onChange={(e) => controller.setPublishChangelog(e.target.value)}
               placeholder={t("safetyTplPublishChangelogPlaceholder")}
               className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+            />
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <input
+              data-testid="template-publish-license-input"
+              value={state.publishLicense}
+              onChange={(e) => controller.setPublishLicense(e.target.value)}
+              placeholder={t("safetyTplPublishLicensePlaceholder")}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
+            />
+            <input
+              data-testid="template-publish-upstream-input"
+              value={state.publishUpstreamUrl}
+              onChange={(e) => controller.setPublishUpstreamUrl(e.target.value)}
+              placeholder={t("safetyTplPublishUpstreamPlaceholder")}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
             />
           </div>
           <div className="flex flex-wrap gap-2">

@@ -98,6 +98,10 @@ pub struct TemplateLock {
     pub schema_version: String,
     pub template_id: String,
     pub template_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     pub source_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_kind: Option<String>,
@@ -123,9 +127,20 @@ pub struct TemplateLock {
 pub fn read_template_lock_summary(project_root: &Path) -> Option<TemplateLockSummary> {
     let raw = fs::read_to_string(project_root.join(TEMPLATE_LOCK_FILE)).ok()?;
     let lock: TemplateLock = serde_json::from_str(&raw).ok()?;
+    let (resolved_primary, resolved_cat) = if lock.primary_category.is_some() || lock.category.is_some() {
+        let (p, c) = normalize_template_category_pair(
+            lock.primary_category.as_deref(),
+            lock.category.as_deref(),
+        );
+        (Some(p), Some(c))
+    } else {
+        (None, None)
+    };
     Some(TemplateLockSummary {
         template_id: lock.template_id,
         template_version: lock.template_version,
+        primary_category: resolved_primary,
+        category: resolved_cat,
         origin_kind: lock.origin_kind,
         logical_source: lock.logical_source,
         source_path: lock.source_path,
@@ -169,6 +184,8 @@ pub struct TemplateImportOptions {
     pub wizard_answers: BTreeMap<String, String>,
     pub origin_kind: Option<String>,
     pub logical_source: Option<String>,
+    pub primary_category: Option<String>,
+    pub category: Option<String>,
 }
 
 /// Options controlling living `.tplpkg` upgrade (conflict acceptance, opt-in managed paths, deletions, renames, wizard overrides).
@@ -1337,10 +1354,31 @@ pub fn import_template_with_wizard(
         }
     }
 
+    let raw_primary = parsed
+        .report
+        .manifest
+        .primary_category
+        .as_deref()
+        .or(opts.primary_category.as_deref());
+    let raw_leaf = parsed
+        .report
+        .manifest
+        .category
+        .as_deref()
+        .or(opts.category.as_deref());
+    let (lock_primary_cat, lock_cat) = if raw_primary.is_some() || raw_leaf.is_some() {
+        let (p, c) = normalize_template_category_pair(raw_primary, raw_leaf);
+        (Some(p), Some(c))
+    } else {
+        (None, None)
+    };
+
     let lock = TemplateLock {
         schema_version: "1.0".to_string(),
         template_id: parsed.report.manifest.template_id.clone(),
         template_version: parsed.report.manifest.version.clone(),
+        primary_category: lock_primary_cat,
+        category: lock_cat,
         source_path: tplpkg_path.to_string_lossy().to_string(),
         origin_kind: opts
             .origin_kind
@@ -1531,10 +1569,21 @@ pub fn adopt_template_with_options(
         ),
     )?;
 
+    let raw_primary = parsed.report.manifest.primary_category.as_deref();
+    let raw_leaf = parsed.report.manifest.category.as_deref();
+    let (lock_primary_cat, lock_cat) = if raw_primary.is_some() || raw_leaf.is_some() {
+        let (p, c) = normalize_template_category_pair(raw_primary, raw_leaf);
+        (Some(p), Some(c))
+    } else {
+        (None, None)
+    };
+
     let mut lock = TemplateLock {
         schema_version: "1.0".to_string(),
         template_id: parsed.report.manifest.template_id.clone(),
         template_version: parsed.report.manifest.version.clone(),
+        primary_category: lock_primary_cat,
+        category: lock_cat,
         source_path: tplpkg_path.display().to_string(),
         origin_kind: Some("adopted".to_string()),
         logical_source: None,
@@ -2177,6 +2226,14 @@ pub fn upgrade_template_with_options(
 
     lock.template_id = parsed.report.manifest.template_id;
     lock.wizard_answers = effective_answers;
+    if parsed.report.manifest.primary_category.is_some() || parsed.report.manifest.category.is_some() {
+        let (p, c) = normalize_template_category_pair(
+            parsed.report.manifest.primary_category.as_deref(),
+            parsed.report.manifest.category.as_deref(),
+        );
+        lock.primary_category = Some(p);
+        lock.category = Some(c);
+    }
     if fully_applied {
         lock.template_version = to_version.clone();
         if let Some(ref next_pk) = parsed.report.signer_public_key_b64 {

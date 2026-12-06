@@ -285,5 +285,13 @@ test("Two-tier template taxonomy parity & TemplatesView unified marketplace + cr
   assert.ok(marketHtml.includes('data-testid="project-template-lineage-card"'));
   assert.ok(marketHtml.includes('data-testid="template-pack-primary-category"'));
   assert.ok(marketHtml.includes('data-testid="template-pack-subcategory"'));
+  assert.ok(marketHtml.includes('data-testid="template-pack-browse-dir-btn"'));
+  assert.ok(marketHtml.includes('data-testid="template-publish-license-input"'));
+  assert.ok(marketHtml.includes('data-testid="template-publish-upstream-input"'));
   assert.ok(marketHtml.includes('data-testid="template-cloud-publish-panel"'));
+  assert.equal(
+    /[\u4E00-\u9FFF]/.test(marketHtml),
+    false,
+    `EN TemplatesView leaked CJK: ${marketHtml}`
+  );
 });

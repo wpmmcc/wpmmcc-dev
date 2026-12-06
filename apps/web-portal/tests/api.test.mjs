@@ -1383,7 +1383,8 @@ test("Two-tier template taxonomy and X-Template-Primary-Category / X-Template-Ca
 
   const marketSrc = readFileSync(new URL("../src/components/TemplateMarketPanel.tsx", import.meta.url), "utf8");
   const adminSrc = readFileSync(new URL("../src/components/AdminConsolePanel.tsx", import.meta.url), "utf8");
-  assert.match(marketSrc, /TEMPLATE_CATEGORY_TAXONOMY/);
+  assert.match(marketSrc, /TEMPLATE_CATEGORY_TAXONOMY\.flatMap/);
+  assert.doesNotMatch(marketSrc, /TEMPLATE_CATEGORIES\.map/);
   assert.match(marketSrc, /primaryCategoryFilter/);
   assert.match(adminSrc, /TEMPLATE_CATEGORY_TAXONOMY/);
   assert.match(adminSrc, /officialPrimaryCategory/);

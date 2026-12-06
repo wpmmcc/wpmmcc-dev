@@ -127,6 +127,11 @@ jobs:
       - name: Run Beginner Workflow & Hardening E2E suite (containerless)
         run: python3 scripts/verify-beginner-workflow-e2e.py --bin-dir target/debug --no-containers
 
+      - name: Run Chrome Headless CDP Web Portal + Full-Stack Template & Project Lifecycle Browser E2E
+        run: |
+          google-chrome --version || chromium --version || chromium-browser --version
+          python3 scripts/run-web-portal-browser-e2e.py
+
   live-compose-inventory:
     runs-on: ubuntu-22.04
     permissions:

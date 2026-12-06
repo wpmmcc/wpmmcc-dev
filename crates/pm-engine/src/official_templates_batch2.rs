@@ -452,7 +452,7 @@ if __name__ == "__main__":
         name: "BookStack 文档 CMS（MariaDB）",
         version: "1.0.0",
         profile: ProjectProfile::Web,
-        category: "cms",
+        category: "docs",
         description: "BookStack + MariaDB，书籍式文档 CMS。",
         tags: &["web", "cms", "bookstack", "mariadb", "free"],
         workspace_toml: r#"schema_version = "1.0"

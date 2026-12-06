@@ -21,7 +21,6 @@ import {
   publishTemplateVersion,
   readTemplateValidationBundle,
   resolveDownloadUrl,
-  TEMPLATE_CATEGORIES,
   TEMPLATE_PACKAGE_MAX_BYTES,
   TEMPLATE_PACKAGE_MAX_MIB,
   TEMPLATE_PROFILES,
@@ -639,7 +638,7 @@ export default function TemplateMarketPanel({
             >
               <option value="all">全部二级子类</option>
               {(primaryCategoryFilter === "all"
-                ? TEMPLATE_CATEGORIES.map((id) => ({ id, label: id }))
+                ? TEMPLATE_CATEGORY_TAXONOMY.flatMap((g) => g.subcategories)
                 : getPrimaryGroup(primaryCategoryFilter).subcategories
               ).map((c) => (
                 <option key={c.id} value={c.id}>

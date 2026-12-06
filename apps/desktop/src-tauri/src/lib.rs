@@ -4725,26 +4725,27 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     if (templatesGlobalOk) {
       const l1Ai = document.querySelector('[data-testid="tpl-l1-filter-ai-agents"]');
       l1Ai?.click();
-      const l2Mcp = await waitUntil(
-        () => document.querySelector('[data-testid="tpl-l2-filter-mcp-agent"]'),
+      const l2Rag = await waitUntil(
+        () => document.querySelector('[data-testid="tpl-l2-filter-rag"]'),
         2000,
         60
       );
-      const l1All = document.querySelector('[data-testid="tpl-l1-filter-all"]');
-      l1All?.click();
+      l2Rag?.click();
       const useBtn = await waitUntil(
-        () => document.querySelector('[data-testid="use-template-wizard-official-web-vite-api"]'),
-        2000,
+        () => document.querySelector('[data-testid="use-template-wizard-official-ai-llm-rag"]'),
+        2500,
         60
       );
-      if (l2Mcp && useBtn) {
+      if (l2Rag && useBtn) {
         useBtn.click();
-        const wizModal = await waitUntil(
-          () => document.querySelector('[data-testid="wizard-modal"]'),
-          2500,
-          60
-        );
-        twoTierAndHandoffOk = Boolean(wizModal);
+        const handoffOk = await waitUntil(() => {
+          const modal = document.querySelector('[data-testid="wizard-modal"]');
+          const pinnedCard = document.querySelector('[data-testid="wizard-pinned-card-official-ai-llm-rag"]');
+          const nameInp = document.querySelector('[data-testid="wizard-step3-name-input"]');
+          const dirInp = document.querySelector('[data-testid="wizard-step3-dir-input"]');
+          return Boolean(modal && pinnedCard && nameInp && dirInp);
+        }, 3000, 60);
+        twoTierAndHandoffOk = Boolean(handoffOk);
       }
     }
     report.templates_global_scoped = Boolean(templatesGlobalOk && twoTierAndHandoffOk);

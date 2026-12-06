@@ -1610,29 +1610,54 @@ pub async fn acquire_template(
 ) -> Result<impl IntoResponse, CloudError> {
     let authed = auth::authenticate_optional(&state, &headers).await?;
 
-    let (version, pkg_sha, file_path) = if let Some(pg) = &state.pg_store {
+    struct AcquiredTemplateRow {
+        owner_id: String,
+        visibility: String,
+        version: String,
+        status: String,
+        pkg_sha: String,
+        file_path: String,
+        is_official_i: i64,
+        raw_primary: String,
+        category: String,
+    }
+    let (version, pkg_sha, file_path, is_official, primary_category, category) = if let Some(pg) = &state.pg_store {
         pg.acquire_template(&tpl_id, authed.as_ref().map(|u| u.user_id.as_str()))
             .await?
     } else {
         let conn = state.db.conn.lock().expect("db lock");
-        let row: Option<(String, String, String, String, String, String)> = conn
+        let row: Option<AcquiredTemplateRow> = conn
             .query_row(
-                "SELECT owner_user_id, visibility, latest_version, status, package_sha256, file_path
+                "SELECT owner_user_id, visibility, latest_version, status, package_sha256, file_path,
+                        is_official, primary_category, category
                  FROM templates WHERE id = ?1",
                 params![tpl_id],
                 |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
+                    Ok(AcquiredTemplateRow {
+                        owner_id: r.get(0)?,
+                        visibility: r.get(1)?,
+                        version: r.get(2)?,
+                        status: r.get(3)?,
+                        pkg_sha: r.get(4)?,
+                        file_path: r.get(5)?,
+                        is_official_i: r.get(6)?,
+                        raw_primary: r.get(7)?,
+                        category: r.get(8)?,
+                    })
                 },
             )
             .optional()?;
-        let Some((owner_id, visibility, version, status, pkg_sha, file_path)) = row else {
+        let Some(AcquiredTemplateRow {
+            owner_id,
+            visibility,
+            version,
+            status,
+            pkg_sha,
+            file_path,
+            is_official_i,
+            raw_primary,
+            category,
+        }) = row else {
             return Err(CloudError::NotFound("模板不存在".to_string()));
         };
         if status != "active" {
@@ -1665,7 +1690,12 @@ pub async fn acquire_template(
                 }
             }
         }
-        (version, pkg_sha, file_path)
+        let primary_category = if raw_primary.trim().is_empty() || raw_primary == "general" {
+            wpmmcc_protocol::infer_primary_category(&category).to_string()
+        } else {
+            raw_primary
+        };
+        (version, pkg_sha, file_path, is_official_i != 0, primary_category, category)
     };
 
     let exp = (Utc::now() + Duration::minutes(5)).timestamp();
@@ -1691,6 +1721,9 @@ pub async fn acquire_template(
         "ok": true,
         "template_id": tpl_id,
         "version": version,
+        "is_official": is_official,
+        "primary_category": primary_category,
+        "category": category,
         "package_sha256": pkg_sha,
         "package_signature_b64": pkg_signature_b64,
         "registry_public_key_b64": registry_public_key_b64,

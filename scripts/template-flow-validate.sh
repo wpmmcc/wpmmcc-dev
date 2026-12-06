@@ -42,6 +42,19 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 2
 fi
 
+OFFICIAL_OUT="$WORK/official-list.json"
+"$BIN" --json --profile "$PROFILE" template official-list >"$OFFICIAL_OUT"
+python3 - "$(native_path "$OFFICIAL_OUT")" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    env = json.load(f)
+assert env.get("ok"), f"official-list failed: {env}"
+tpls = (env.get("data") or {}).get("templates") or []
+assert len(tpls) == 45, f"expected 45 built-in official templates, got {len(tpls)}"
+assert all(t.get("primary_category") and t["primary_category"] != "general" and t.get("category") for t in tpls), "invalid L1/L2 metadata in official-list"
+print(f"Verified 45 built-in official templates with two-tier categories ({len(tpls)} items)")
+PY
+
 SRC="$WORK/project"
 mkdir -p "$SRC"
 SRC_NATIVE="$(native_path "$SRC")"
@@ -72,6 +85,8 @@ BUNDLE_NATIVE="$(native_path "$BUNDLE_OUT")"
   --id "ci-flow-demo" \
   --name "CI Flow Demo" \
   --version "1.0.0" \
+  --primary-category "app-backend" \
+  --category "fullstack" \
   --description "template-flow-6platform fixture" >/dev/null
 
 RAW_OUT="$WORK/validate.json"

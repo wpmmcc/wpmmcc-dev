@@ -1918,6 +1918,8 @@ export type TemplateLockSummary = TemplateLockSummary_Serialize | TemplateLockSu
 export type TemplateLockSummary_Deserialize = {
 	template_id: string,
 	template_version: string,
+	primary_category?: string | null,
+	category?: string | null,
 	origin_kind?: string | null,
 	logical_source?: string | null,
 	source_path: string,
@@ -1930,6 +1932,8 @@ export type TemplateLockSummary_Deserialize = {
 export type TemplateLockSummary_Serialize = {
 	template_id: string,
 	template_version: string,
+	primary_category?: string,
+	category?: string,
 	origin_kind?: string,
 	logical_source?: string,
 	source_path: string,

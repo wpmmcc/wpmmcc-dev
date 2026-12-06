@@ -1903,6 +1903,7 @@ impl CommandBus {
                     wizard_answers: wizard_answers.clone(),
                     origin_kind: Some("local_tplpkg".to_string()),
                     logical_source: None,
+                    ..Default::default()
                 };
                 return match import_template_with_wizard(
                     Path::new(template_path),
@@ -8369,7 +8370,7 @@ impl CommandBus {
         &self,
         api_base_url: Option<&str>,
         template_id: &str,
-    ) -> Result<(String, String, PathBuf, String, bool), CommandError> {
+    ) -> Result<(String, String, PathBuf, String, bool, Option<String>, Option<String>), CommandError> {
         let clean_tpl_id = validate_safe_remote_id(template_id, "template_id")?;
         let base = self.resolve_cloud_api_base_url(api_base_url);
         let acquire_url = format!("{base}/v1/templates/{clean_tpl_id}/acquire");
@@ -8406,6 +8407,10 @@ impl CommandBus {
             registry_public_key_b64: Option<String>,
             #[serde(default)]
             is_official: bool,
+            #[serde(default)]
+            primary_category: Option<String>,
+            #[serde(default)]
+            category: Option<String>,
         }
         let acquired: AcquireApiResp = acquire_resp
             .json()
@@ -8563,7 +8568,15 @@ impl CommandBus {
         drop(guard);
 
         let is_official_trusted = is_official_cloud_api_base(&base) && acquired.is_official;
-        Ok((clean_tpl_id, base, cached_pkg, version, is_official_trusted))
+        Ok((
+            clean_tpl_id,
+            base,
+            cached_pkg,
+            version,
+            is_official_trusted,
+            acquired.primary_category,
+            acquired.category,
+        ))
     }
 
     async fn handle_cloud_template_preview(
@@ -8571,14 +8584,24 @@ impl CommandBus {
         api_base_url: Option<&str>,
         template_id: &str,
     ) -> Result<wpmmcc_protocol::TemplatePreviewReport, CommandError> {
-        let (_, _, cached_pkg, _, _) = self
+        let (_, _, cached_pkg, _, _, cloud_primary, cloud_cat) = self
             .fetch_and_verify_cloud_tplpkg(api_base_url, template_id)
             .await?;
         let path_clone = cached_pkg.clone();
-        tokio::task::spawn_blocking(move || preview_template(&path_clone))
+        let mut rep = tokio::task::spawn_blocking(move || preview_template(&path_clone))
             .await
             .map_err(|e| internal_err(&format!("云端模板预览任务异常: {e}")))?
-            .map_err(pm_err_to_cmd_err)
+            .map_err(pm_err_to_cmd_err)?;
+        if rep.manifest.primary_category.is_none() || rep.manifest.category.is_none() {
+            let raw_p = rep.manifest.primary_category.as_deref().or(cloud_primary.as_deref());
+            let raw_c = rep.manifest.category.as_deref().or(cloud_cat.as_deref());
+            if raw_p.is_some() || raw_c.is_some() {
+                let (p, c) = wpmmcc_protocol::normalize_template_category_pair(raw_p, raw_c);
+                rep.manifest.primary_category = Some(p);
+                rep.manifest.category = Some(c);
+            }
+        }
+        Ok(rep)
     }
 
     async fn handle_cloud_template_install(
@@ -8596,9 +8619,9 @@ impl CommandBus {
             return Err(invalid_params("安装目标目录与项目名称均不能为空"));
         }
 
-        let (clean_tpl_id, _base, cached_pkg, version, is_official_trusted) = self
-            .fetch_and_verify_cloud_tplpkg(api_base_url, template_id)
-            .await?;
+        let (clean_tpl_id, _base, cached_pkg, version, is_official_trusted, cloud_primary, cloud_cat) =
+            self.fetch_and_verify_cloud_tplpkg(api_base_url, template_id)
+                .await?;
 
         let imp_opts = TemplateImportOptions {
             overwrite,
@@ -8606,6 +8629,8 @@ impl CommandBus {
             wizard_answers: wizard_answers.clone(),
             origin_kind: Some("cloud_market".to_string()),
             logical_source: Some(format!("cloud://{clean_tpl_id}@{version}")),
+            primary_category: cloud_primary,
+            category: cloud_cat,
         };
         let rep = import_template_with_wizard(
             &cached_pkg,

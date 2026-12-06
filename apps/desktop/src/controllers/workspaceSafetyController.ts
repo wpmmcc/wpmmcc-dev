@@ -117,6 +117,8 @@ export interface WorkspaceSafetyState {
   publishTags: string;
   publishTargetId: string;
   publishChangelog: string;
+  publishLicense: string;
+  publishUpstreamUrl: string;
   publishValidationPath: string;
   publishing: boolean;
   publishResult: CloudTemplatePublishReportDto | null;
@@ -262,6 +264,8 @@ export function createWorkspaceSafetyController(
     publishTags: "",
     publishTargetId: "",
     publishChangelog: "",
+    publishLicense: "",
+    publishUpstreamUrl: "",
     publishValidationPath: "",
     publishing: false,
     publishResult: null,
@@ -433,6 +437,12 @@ export function createWorkspaceSafetyController(
           }
           if (lock?.template_version && !packTouched.version) {
             patch.packVersion = lock.template_version;
+          }
+          if (lock?.primary_category && !packTouched.primaryCategory) {
+            patch.packPrimaryCategory = lock.primary_category;
+          }
+          if (lock?.category && !packTouched.category) {
+            patch.packCategory = lock.category;
           }
           if (suggestedId && !packTouched.output) {
             patch.packOutput = joinOsPath(
@@ -1021,13 +1031,22 @@ export function createWorkspaceSafetyController(
     const pkgPath = state.templateFile.trim() || state.packOutput.trim();
     if (!pkgPath) return;
     updateState({ validating: true, validateError: null, validateReport: null });
+    const defaultAnswers: Record<string, string> = {};
+    for (const f of state.packWizardFields) {
+      const k = f.key.trim();
+      if (!k) continue;
+      const v = f.default_value.trim() || f.options_csv.split(",")[0]?.trim() || "";
+      if (v) {
+        defaultAnswers[k] = v;
+      }
+    }
     try {
       const res = await bridge.dispatch(null, {
         command: "template_validate",
         params: {
           template_path: pkgPath,
           level: state.validateLevel,
-          wizard_answers: {},
+          wizard_answers: defaultAnswers,
         },
       });
       if (!mounted || sessSeq !== projectSessionSeq) return;
@@ -1100,8 +1119,8 @@ export function createWorkspaceSafetyController(
                 visibility: state.publishVisibility,
                 changelog: state.publishChangelog.trim() || null,
                 tags,
-                license: null,
-                upstream_url: null,
+                license: state.publishLicense.trim() || null,
+                upstream_url: state.publishUpstreamUrl.trim() || null,
               },
             });
             if (!mounted || sessSeq !== projectSessionSeq) return;
@@ -1865,9 +1884,24 @@ export function createWorkspaceSafetyController(
     setPublishTags: (v: string) => updateState({ publishTags: v }),
     setPublishTargetId: (v: string) => updateState({ publishTargetId: v }),
     setPublishChangelog: (v: string) => updateState({ publishChangelog: v }),
+    setPublishLicense: (v: string) => updateState({ publishLicense: v }),
+    setPublishUpstreamUrl: (v: string) => updateState({ publishUpstreamUrl: v }),
     setPublishValidationPath: (v: string) => updateState({ publishValidationPath: v }),
     handleValidatePackage,
     handlePublishToCloud,
+    handlePickPackOutputDir: async () => {
+      try {
+        const picked = await bridge.pickDirectory();
+        if (picked && mounted) {
+          packTouched.output = true;
+          const fileSlug = (state.packId.trim() || "my-starter").replace(/\.tplpkg$/i, "");
+          updateState({ packOutput: joinOsPath(picked, `${fileSlug}.tplpkg`) });
+        }
+        return picked;
+      } catch {
+        return null;
+      }
+    },
     handlePickTemplateFile: async () => {
       if (typeof bridge.pickFile !== "function") return null;
       try {
