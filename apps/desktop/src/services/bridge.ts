@@ -185,6 +185,62 @@ export interface PreflightReportDto {
   }>;
 }
 
+export type MirrorPreset = "auto" | "china_mainland" | "global";
+
+const MIRROR_PRESET_STORAGE_KEY = "wpmmcc.mirror_preset";
+const MIRROR_PRESET_EVENT = "wpmmcc:mirror-preset-changed";
+
+export function readMirrorPreset(): MirrorPreset {
+  if (typeof window === "undefined") return "auto";
+  try {
+    const raw = window.localStorage.getItem(MIRROR_PRESET_STORAGE_KEY);
+    if (raw === "china_mainland" || raw === "global" || raw === "auto") {
+      return raw;
+    }
+  } catch {
+    // Ignore storage access restriction in restricted webviews.
+  }
+  return "auto";
+}
+
+export function writeMirrorPreset(preset: MirrorPreset): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(MIRROR_PRESET_STORAGE_KEY, preset);
+    window.dispatchEvent(new CustomEvent(MIRROR_PRESET_EVENT, { detail: preset }));
+  } catch {
+    // Ignore storage access restriction.
+  }
+}
+
+export function subscribeMirrorPreset(onChange: (preset: MirrorPreset) => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const handler = (ev: Event) => {
+    const val = (ev as CustomEvent<MirrorPreset>).detail;
+    if (val === "auto" || val === "china_mainland" || val === "global") {
+      onChange(val);
+    }
+  };
+  window.addEventListener(MIRROR_PRESET_EVENT, handler);
+  return () => window.removeEventListener(MIRROR_PRESET_EVENT, handler);
+}
+
+export interface OrphanVolumeTombstoneDto {
+  id: string;
+  project_id: string;
+  compose_project: string;
+  root_path: string | null;
+  created_at: string;
+  note: string;
+}
+
+export interface GitRemoteInfoDto {
+  name: string;
+  url: string | null;
+  configured: boolean;
+  detail?: string;
+}
+
 export interface MirrorRaceDto {
   preset: string;
   winner_url: string | null;
@@ -1000,6 +1056,8 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "deploy_history_list",
   "project_list",
   "project_search",
+  "project_git_remote_get",
+  "project_orphan_volumes_list",
   "change_delta_list",
   "secret_list_keys",
   "template_preview",
@@ -1261,6 +1319,12 @@ export async function listWorkspaceServices(
 export async function pickDirectory(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   return commands.pickDirectory();
+}
+
+export async function pickFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const pickFn = (commands as { pickFile?: () => Promise<string | null> }).pickFile;
+  return typeof pickFn === "function" ? pickFn() : null;
 }
 
 export async function parseDeeplinkAuth(

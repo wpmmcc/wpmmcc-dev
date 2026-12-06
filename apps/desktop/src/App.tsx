@@ -386,10 +386,8 @@ export default function App() {
     if (action === "agents") {
       if (projectDir.trim()) {
         setLocation({ kind: "project", view: "issues" });
-      } else if (projects.length > 0) {
-        openProjectDir(projects[0].root_path, "issues");
       } else {
-        setMachineTab("hardware");
+        setMachineTab("runtimes");
         setLocation({ kind: "global", view: "machine" });
       }
       return;

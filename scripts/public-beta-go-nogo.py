@@ -434,6 +434,116 @@ def check_gate_02_free_tier_desktop_ux(root: pathlib.Path) -> GateResult:
         )
     )
 
+    layers = mirrors_data.get("layers", {}) if isinstance(mirrors_data, dict) else {}
+    containers = layers.get("containers", {}) if isinstance(layers, dict) else {}
+    prefix_mirrors_cn = containers.get("prefix_mirrors_cn", {}) if isinstance(containers, dict) else {}
+    registries_cn = containers.get("registries_cn", []) if isinstance(containers, dict) else []
+    pm_cn = (layers.get("package_managers") or {}).get("cn", {}) if isinstance(layers, dict) else {}
+    models_cn = (layers.get("models") or {}).get("cn", {}) if isinstance(layers, dict) else {}
+
+    required_prefix_hosts = {
+        "ghcr.io",
+        "mcr.microsoft.com",
+        "lscr.io",
+        "quay.io",
+        "registry.k8s.io",
+    }
+    missing_prefixes = sorted(required_prefix_hosts - set(prefix_mirrors_cn.keys()))
+    required_pm_keys = {
+        "NPM_CONFIG_REGISTRY",
+        "PIP_INDEX_URL",
+        "UV_INDEX_URL",
+        "UV_PYTHON_INSTALL_MIRROR",
+        "GOPROXY",
+        "MISE_NODE_MIRROR_URL",
+        "CARGO_REGISTRIES_CRATES_IO_INDEX",
+        "RUSTUP_DIST_SERVER",
+        "COMPOSER_MIRROR_URL",
+        "NUGET_MIRROR_URL",
+        "PIXI_CONDA_FORGE_MIRROR",
+    }
+    missing_pm_keys = sorted(required_pm_keys - set(pm_cn.keys()))
+    missing_model_keys = sorted({"HF_ENDPOINT", "MODELSCOPE_MIRROR"} - set(models_cn.keys()))
+    public_docker_mirrors = [
+        i for i, url in enumerate(registries_cn) if "docker.m.daocloud.io" in url or "docker.1ms.run" in url
+    ]
+    tencent_idx = next(
+        (i for i, url in enumerate(registries_cn) if "mirror.ccs.tencentyun.com" in url),
+        None,
+    )
+    registry_priority_ok = (
+        len(public_docker_mirrors) >= 2
+        and (tencent_idx is None or max(public_docker_mirrors) < tencent_idx)
+    )
+    weaviate_hits: list[str] = []
+    for rel_path in (
+        root / "registry" / "capability-catalog.json",
+        root / "crates" / "pm-engine" / "src" / "official_templates_batch2.rs",
+        root / "scripts" / "codegen" / "gen_official_templates_batch2.py",
+    ):
+        if rel_path.is_file() and "cr.weaviate.io" in _read_text(rel_path):
+            weaviate_hits.append(str(rel_path.relative_to(root)))
+
+    checks.append(
+        CheckItem(
+            "Multi-layer CN mirror coverage, public Docker Hub priority & zero cr.weaviate.io",
+            not missing_prefixes
+            and not missing_pm_keys
+            and not missing_model_keys
+            and registry_priority_ok
+            and not weaviate_hits,
+            (
+                f"missing_prefixes={missing_prefixes}, missing_pm={missing_pm_keys}, "
+                f"missing_models={missing_model_keys}, registry_priority_ok={registry_priority_ok}, "
+                f"cr_weaviate_hits={weaviate_hits}"
+            ),
+        )
+    )
+
+    proto_path = root / "crates" / "protocol" / "src" / "lib.rs"
+    bridge_path = root / "apps" / "desktop" / "src" / "services" / "bridge.ts"
+    pure_read_parity_ok = False
+    pure_read_detail = "missing protocol/bridge files"
+    if proto_path.is_file() and bridge_path.is_file():
+        proto_txt = _read_text(proto_path)
+        bridge_txt = _read_text(bridge_path)
+        desc_modes = {
+            name: mode
+            for name, body in re.findall(
+                r"const\s+(DESC_[A-Z0-9_]+)\s*:\s*CommandDescriptor\s*=\s*desc\(([^;]+)\);",
+                proto_txt,
+            )
+            for mode in re.findall(r"IdempotencyMode::(PureRead|IdempotentWithKey|NonIdempotent)", body)
+        }
+        impl_block = proto_txt.split("pub fn descriptor(&self)", 1)[-1].split("pub fn command_id(&self)", 1)[0]
+        rust_pure_reads = {
+            re.sub(r"(?<!^)(?=[A-Z])", "_", variant).lower()
+            for variant, desc_name in re.findall(
+                r"Self::([A-Za-z0-9_]+)(?:\s*\{[^}]*\})?\s*=>\s*&(DESC_[A-Z0-9_]+)",
+                impl_block,
+            )
+            if desc_modes.get(desc_name) == "PureRead"
+        }
+        ts_match = re.search(
+            r"const\s+PURE_READ_REQUEST_COMMANDS\s*=\s*new\s+Set<string>\(\[(.*?)\]\);",
+            bridge_txt,
+            re.DOTALL,
+        )
+        ts_pure_reads = set(re.findall(r'"([a-z0-9_]+)"', ts_match.group(1))) if ts_match else set()
+        missing_in_ts = sorted(rust_pure_reads - ts_pure_reads)
+        extra_in_ts = sorted(ts_pure_reads - rust_pure_reads)
+        pure_read_parity_ok = bool(rust_pure_reads) and not missing_in_ts and not extra_in_ts
+        pure_read_detail = (
+            f"count={len(rust_pure_reads)}, missing_in_ts={missing_in_ts}, extra_in_ts={extra_in_ts}"
+        )
+    checks.append(
+        CheckItem(
+            "Protocol PureRead vs bridge.ts PURE_READ_REQUEST_COMMANDS strict parity",
+            pure_read_parity_ok,
+            pure_read_detail,
+        )
+    )
+
     sha256_re = re.compile(r"^[0-9a-fA-F]{64}$")
     managed_tools = [
         item

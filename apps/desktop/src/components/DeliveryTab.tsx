@@ -17,8 +17,12 @@ import {
 } from "../controllers/deliveryController";
 import {
   dispatch,
+  readMirrorPreset,
+  subscribeMirrorPreset,
+  writeMirrorPreset,
   type DeployHistoryRecordDto,
   type DeployHistoryReportDto,
+  type MirrorPreset,
   type MirrorRaceDto,
   type PreflightReportDto,
 } from "../services/bridge";
@@ -93,6 +97,8 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
   const [lastExportedVersion, setLastExportedVersion] = useState<string | null>(null);
   const [preparedComposeProjectName, setPreparedComposeProjectName] = useState<string | null>(null);
   const [bundleOutput, setBundleOutput] = useState<string | null>(null);
+  const [mirrorPreset, setMirrorPreset] = useState<MirrorPreset>(() => readMirrorPreset());
+  const [mirrorRacing, setMirrorRacing] = useState(false);
   const [mirrorResult, setMirrorResult] = useState<MirrorRaceDto | null>(null);
   const [registryUrl, setRegistryUrl] = useState("");
   const [registryPubkey, setRegistryPubkey] = useState("");
@@ -261,13 +267,22 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
     }
   };
 
+  useEffect(() => {
+    return subscribeMirrorPreset(setMirrorPreset);
+  }, []);
+
   const handleRaceMirrors = async () => {
-    const res = await dispatch(null, {
-      command: "mirror_race",
-      params: { preset: "auto" },
-    });
-    if (res.ok && res.data) {
-      setMirrorResult(res.data as MirrorRaceDto);
+    setMirrorRacing(true);
+    try {
+      const res = await dispatch(null, {
+        command: "mirror_race",
+        params: { preset: mirrorPreset },
+      });
+      if (res.ok && res.data) {
+        setMirrorResult(res.data as MirrorRaceDto);
+      }
+    } finally {
+      setMirrorRacing(false);
     }
   };
 
@@ -541,12 +556,29 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
             </div>
             <p className="mt-0.5 text-xs text-slate-500">{t("deliveryMirrorSubtitle")}</p>
           </div>
-          <button
-            onClick={() => void handleRaceMirrors()}
-            className="shrink-0 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
-          >
-            {t("deliveryMirrorRaceBtn")}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label={t("mirrorPresetLabel")}
+              value={mirrorPreset}
+              onChange={(e) => {
+                const next = e.target.value as MirrorPreset;
+                setMirrorPreset(next);
+                writeMirrorPreset(next);
+              }}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs font-medium text-slate-800"
+            >
+              <option value="auto">{t("mirrorPresetAuto")}</option>
+              <option value="china_mainland">{t("mirrorPresetCn")}</option>
+              <option value="global">{t("mirrorPresetGlobal")}</option>
+            </select>
+            <button
+              onClick={() => void handleRaceMirrors()}
+              disabled={mirrorRacing}
+              className="shrink-0 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              {mirrorRacing ? t("deliveryMirrorRacingBtn") : t("deliveryMirrorRaceBtn")}
+            </button>
+          </div>
         </div>
         {mirrorResult ? (
           <div className="space-y-2 text-xs">
@@ -581,24 +613,41 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
                 })}
               </div>
             )}
-            {mirrorResult.tested.map((m) => (
-              <div
-                key={`${m.layer ?? "all"}:${m.name}:${m.url}`}
-                className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2"
-              >
-                <div className="flex items-center gap-2 truncate">
-                  {m.layer && (
-                    <span className="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
-                      {m.layer}
-                    </span>
-                  )}
-                  <span className="truncate font-medium">{m.name}</span>
+            {mirrorResult.tested.map((m) => {
+              const rowLayerKey =
+                m.layer === "binaries"
+                  ? "deliveryMirrorLayerBinaries"
+                  : m.layer === "containers"
+                    ? "deliveryMirrorLayerContainers"
+                    : m.layer === "package_managers"
+                      ? "deliveryMirrorLayerPackageManagers"
+                      : m.layer === "models"
+                        ? "deliveryMirrorLayerModels"
+                        : null;
+              return (
+                <div
+                  key={`${m.layer ?? "all"}:${m.name}:${m.url}`}
+                  className="flex items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      {m.layer && (
+                        <span className="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
+                          {rowLayerKey ? t(rowLayerKey) : m.layer}
+                        </span>
+                      )}
+                      <span className="truncate font-medium">{m.name}</span>
+                    </div>
+                    <div className="truncate font-mono text-[10px] text-slate-500" title={m.url}>
+                      {m.url}
+                    </div>
+                  </div>
+                  <span className={`shrink-0 ${m.ok ? "text-emerald-700" : "text-rose-600"}`}>
+                    {m.ok ? `${m.latency_ms} ms` : m.error ?? t("deliveryMirrorFailed")}
+                  </span>
                 </div>
-                <span className={`shrink-0 ${m.ok ? "text-emerald-700" : "text-rose-600"}`}>
-                  {m.ok ? `${m.latency_ms} ms` : m.error ?? t("deliveryMirrorFailed")}
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         ) : (
           <p className="text-xs text-slate-500">{t("deliveryMirrorIdleHint")}</p>

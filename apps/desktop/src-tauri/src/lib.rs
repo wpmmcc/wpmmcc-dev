@@ -43,9 +43,10 @@ use wpmmcc_protocol::{
     CapabilityCatalogReport, CommandDescriptorDto, CommandEnvelope, CommandError, CommandRequest,
     CommandSurface, ContainerRuleAdvisory, ContainerSynthesisPlan, DockerAssistReport,
     DockerImageInfo, DockerImagesListReport, DockerImagesPruneReport, ErrorCode, EventsPollResponse,
-    ExecutionRecord, HardwareReport, IdempotencyMode, OperationRecord, OperationState,
-    P2pEnvCheckReport, PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent, ProfileRuntimeInfo,
-    ProtocolHandshake, ResponseMeta, RunTargetDef, SetupCheckItem, SetupCheckReport, WpmmccProject,
+    ExecutionRecord, HardwareReport, IdempotencyMode, MirrorProbe, MirrorRaceResult, OperationRecord,
+    OperationState, P2pEnvCheckReport, PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent,
+    ProfileRuntimeInfo, ProtocolHandshake, ResponseMeta, RunTargetDef, SetupCheckItem,
+    SetupCheckReport, WpmmccProject,
 };
 
 pub const OFFICIAL_CLOUD_API_BASE_URL: &str = "https://api.wpmmcc.dev";
@@ -1685,6 +1686,21 @@ async fn pick_directory(app: tauri::AppHandle) -> Result<Option<String>, String>
 
 #[tauri::command]
 #[specta::specta]
+async fn pick_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .blocking_pick_file()
+            .and_then(|fp| fp.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("打开文件选择框失败: {e}"))?;
+    Ok(picked)
+}
+
+#[tauri::command]
+#[specta::specta]
 fn parse_deeplink_auth(url: String) -> Option<DeeplinkAuthPayload> {
     parse_deeplink_auth_url(&url)
 }
@@ -2530,6 +2546,7 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
             list_run_targets,
             list_workspace_services,
             pick_directory,
+            pick_file,
             parse_deeplink_auth,
             start_desktop_cloud_auth,
             start_preview_proxy,
@@ -2574,6 +2591,8 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         .typ::<DockerImageInfo>()
         .typ::<DockerImagesListReport>()
         .typ::<DockerImagesPruneReport>()
+        .typ::<MirrorProbe>()
+        .typ::<MirrorRaceResult>()
         .typ::<P2pEnvCheckReport>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
@@ -2600,6 +2619,7 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
             list_run_targets,
             list_workspace_services,
             pick_directory,
+            pick_file,
             parse_deeplink_auth,
             start_desktop_cloud_auth,
             start_preview_proxy,
@@ -2642,6 +2662,8 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         .typ::<DockerImageInfo>()
         .typ::<DockerImagesListReport>()
         .typ::<DockerImagesPruneReport>()
+        .typ::<MirrorProbe>()
+        .typ::<MirrorRaceResult>()
         .typ::<P2pEnvCheckReport>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
@@ -3959,6 +3981,9 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     tarball_exported: false,
     exported_tarball_path: null,
     registry_refreshed: false,
+    safety_scope_aligned: false,
+    machine_ui_aligned: false,
+    templates_global_scoped: false,
     project_reindexed: false,
     project_deleted_safe: false,
     js_errors: jsErrors,
@@ -4454,6 +4479,17 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     );
     report.checkpoint_restored = Boolean(restoredOk);
 
+    const safetyScopeOk = await waitUntil(() => {
+      const gitBox = document.querySelector('[data-testid="safety-git-remote-box"]');
+      const txt = document.body.innerText || "";
+      return (
+        Boolean(gitBox) &&
+        txt.includes("接管绑定模板基线") &&
+        txt.includes("活体项目模板包")
+      );
+    }, 3000, 100);
+    report.safety_scope_aligned = Boolean(safetyScopeOk);
+
     // 9. Deep Interactive Flow #3: DeliveryTab Preflight + Prepare + L3 Export .tar.gz + registry_refresh
     clickNavTab("交付导出");
     const deliverySection = await waitUntil(
@@ -4547,6 +4583,12 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     if (dockerTabBtn) {
       dockerTabBtn.click();
     }
+    const dockerCardOk = await waitUntil(() => {
+      const card = document.querySelector('[data-testid="docker-engine-status-card"]');
+      if (!card) return false;
+      const txt = card.innerText || "";
+      return txt.includes("docker.m.daocloud.io") && Boolean(card.querySelector("select"));
+    }, 6000, 120);
     const regSectionReady = await waitUntil(
       () => document.querySelector('[data-testid="registry-refresh-btn"]'),
       4000,
@@ -4571,6 +4613,28 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       return txt.includes("mirrors.json") && txt.includes("verified_ed25519") && txt.includes("true");
     }, 6000, 120);
     report.registry_refreshed = Boolean(regVerified);
+
+    const catalogTabBtn = document.querySelector('[data-testid="machine-tab-catalog"]');
+    if (catalogTabBtn) {
+      catalogTabBtn.click();
+    }
+    const orphanPanelOk = await waitUntil(
+      () => Boolean(document.querySelector('[data-testid="machine-orphan-volumes-panel"]')),
+      3000,
+      100
+    );
+    const runtimesTabBtn = document.querySelector('[data-testid="machine-tab-runtimes"]');
+    if (runtimesTabBtn) {
+      runtimesTabBtn.click();
+    }
+    const runtimesPanelOk = await waitUntil(
+      () =>
+        Boolean(document.querySelector('[data-testid="runtime-offline-toggle-btn"]')) &&
+        Boolean(document.querySelector('[data-testid="agent-adapters-section"]')),
+      4000,
+      100
+    );
+    report.machine_ui_aligned = Boolean(dockerCardOk && orphanPanelOk && runtimesPanelOk);
 
     // 10. Deep Interactive Flow #4: ProjectRail project_reindex + safe project_delete (purge_files=false)
     const homeCleanupBtn = document.querySelector('[data-testid="activity-btn-home"]');
@@ -4630,6 +4694,16 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }, 6000, 120);
     report.project_deleted_safe = Boolean(purgeDefaultUnchecked && deletedSafeOk);
 
+    const templatesGlobalBtn = document.querySelector('[data-testid="activity-btn-templates"]');
+    if (templatesGlobalBtn) {
+      templatesGlobalBtn.click();
+    }
+    const templatesGlobalOk = await waitUntil(() => {
+      const txt = document.body.innerText || "";
+      return txt.includes("当前未选中本地项目") && !txt.includes("活体项目模板包");
+    }, 4000, 100);
+    report.templates_global_scoped = Boolean(templatesGlobalOk);
+
     report.ok = Boolean(
       report.is_tauri_runtime &&
         Boolean(report.profile_name) &&
@@ -4644,10 +4718,13 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         report.issue_created_from_preview &&
         report.l3_cancel_worked &&
         report.checkpoint_restored &&
+        report.safety_scope_aligned &&
         report.tarball_exported &&
         report.registry_refreshed &&
+        report.machine_ui_aligned &&
         report.project_reindexed &&
         report.project_deleted_safe &&
+        report.templates_global_scoped &&
         report.js_errors.length === 0
     );
   } catch (err) {

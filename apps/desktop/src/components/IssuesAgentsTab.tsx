@@ -20,15 +20,19 @@ import {
   listAgentRuns,
   listRunTargets,
   type AgentAdapterDto,
+  type AgentRunListResult,
   type AgentRunRecordDto,
   type AgentRunStatus,
   type IssueRecordDto,
   type RunExecutionDto,
 } from "../services/bridge";
 
+export type IssuesAgentsSection = "issues" | "agents" | "runs";
+
 interface Props {
   projectDir: string;
   refreshToken?: number;
+  sections?: readonly IssuesAgentsSection[];
   initialIssues?: IssueRecordDto[];
   initialAdapters?: AgentAdapterDto[];
   initialAgentRuns?: AgentRunRecordDto[];
@@ -73,11 +77,17 @@ function formatEpochMs(ms: number | null | undefined): string {
 export default function IssuesAgentsTab({
   projectDir,
   refreshToken,
+  sections,
   initialIssues,
   initialAdapters,
   initialAgentRuns,
 }: Props) {
   const { t } = useI18n();
+  const show = (sec: IssuesAgentsSection) => !sections || sections.includes(sec);
+  const showIssues = show("issues");
+  const showAgents = show("agents");
+  const showRuns = show("runs");
+  const singleCol = [showIssues, showAgents].filter(Boolean).length === 1 && !showRuns;
   const reqSeqRef = useRef(0);
   const runsSeqRef = useRef(0);
   const activeProjectRef = useRef(projectDir);
@@ -223,15 +233,19 @@ export default function IssuesAgentsTab({
     setAgentRunsError(null);
     try {
       const [issRes, adpRes, targetsList, runsRes] = await Promise.all([
-        dirOrNull
+        dirOrNull && showIssues
           ? dispatch(dirOrNull, { command: "issue_list", params: { status: null } })
           : Promise.resolve(null),
-        dispatch(dirOrNull, { command: "agent_scan" }),
-        dirOrNull ? listRunTargets(dirOrNull) : Promise.resolve([]),
-        listAgentRuns(dirOrNull, {
-          status: runStatusFilter === "all" ? null : runStatusFilter,
-          limit: 50,
-        }),
+        showAgents
+          ? dispatch(dirOrNull, { command: "agent_scan" })
+          : Promise.resolve({ ok: false, data: null }),
+        dirOrNull && showIssues ? listRunTargets(dirOrNull) : Promise.resolve([]),
+        showRuns
+          ? listAgentRuns(dirOrNull, {
+              status: runStatusFilter === "all" ? null : runStatusFilter,
+              limit: 50,
+            })
+          : Promise.resolve({ ok: true, runs: [] } as AgentRunListResult),
       ]);
       if (seq !== reqSeqRef.current || activeProjectRef.current !== targetDir) {
         return;
@@ -727,8 +741,9 @@ export default function IssuesAgentsTab({
   };
 
   return (
-    <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+    <div className={singleCol ? "space-y-6" : "grid grid-cols-1 gap-6 lg:grid-cols-2"}>
       {/* Issues Center */}
+      {showIssues && (
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -1081,9 +1096,14 @@ export default function IssuesAgentsTab({
           </div>
         )}
       </section>
+      )}
 
       {/* External Agent Scanner & Surgical MCP Config (Static Installation Detection) */}
-      <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+      {showAgents && (
+      <section
+        data-testid="agent-adapters-section"
+        className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="flex items-center gap-2">
@@ -1102,6 +1122,12 @@ export default function IssuesAgentsTab({
             {t("agentsRefreshScanBtn")}
           </button>
         </div>
+
+        {!hasProjectDir && (
+          <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
+            {t("agentsGlobalTabHint")}
+          </div>
+        )}
 
         {feedbackMsg && (
           <div className="rounded-lg bg-emerald-50 p-2.5 text-xs text-emerald-900">
@@ -1138,8 +1164,10 @@ export default function IssuesAgentsTab({
           )}
         </div>
       </section>
+      )}
 
       {/* External-Agent Run Observability Panel (Separate from static adapter installation cards) */}
+      {showRuns && (
       <section
         data-testid="agent-runs-section"
         className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2"
@@ -1287,6 +1315,7 @@ export default function IssuesAgentsTab({
           </div>
         )}
       </section>
+      )}
     </div>
   );
 }

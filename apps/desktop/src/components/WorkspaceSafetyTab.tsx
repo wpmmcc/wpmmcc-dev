@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   FolderOpen,
+  GitBranch,
   History,
   KeyRound,
   PackagePlus,
@@ -34,6 +35,7 @@ import {
   type CapabilityAtomDto,
   type CapabilityCatalogReportDto,
   type ContainerSynthesisPlanDto,
+  type GitRemoteInfoDto,
 } from "../services/bridge";
 import { isNonEmptyDirError, signatureTrustBadge } from "../utils/templateHelpers";
 import ConfirmL3Modal from "./ConfirmL3Modal";
@@ -111,6 +113,60 @@ export default function WorkspaceSafetyTab({
   const [smartBusy, setSmartBusy] = useState(false);
   const [smartFeedback, setSmartFeedback] = useState<string | null>(null);
   const [smartOverwriteModal, setSmartOverwriteModal] = useState(false);
+  const [gitRemoteInfo, setGitRemoteInfo] = useState<GitRemoteInfoDto | null>(null);
+  const [gitRemoteInput, setGitRemoteInput] = useState("");
+  const [gitRemoteBusy, setGitRemoteBusy] = useState(false);
+  const [gitRemoteMsg, setGitRemoteMsg] = useState<string | null>(null);
+  const [gitRemoteConfirmOpen, setGitRemoteConfirmOpen] = useState(false);
+
+  const loadGitRemote = async () => {
+    const cleanDir = projectDir.trim();
+    if (!showCheckpoints || !cleanDir) return;
+    try {
+      const res = await dispatch(cleanDir, {
+        command: "project_git_remote_get",
+        params: { name: "origin" },
+      });
+      if (res.ok && res.data && typeof res.data === "object") {
+        const info = res.data as GitRemoteInfoDto;
+        setGitRemoteInfo(info);
+        setGitRemoteInput(info.url ?? "");
+      }
+    } catch {
+      // Ignore if test mock omits project_git_remote_get.
+    }
+  };
+
+  useEffect(() => {
+    setGitRemoteMsg(null);
+    void loadGitRemote();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectDir, refreshToken, showCheckpoints]);
+
+  const confirmSaveGitRemote = async () => {
+    const cleanDir = projectDir.trim();
+    const cleanUrl = gitRemoteInput.trim();
+    if (!cleanDir || !cleanUrl) return;
+    setGitRemoteBusy(true);
+    setGitRemoteMsg(null);
+    try {
+      const res = await dispatch(cleanDir, {
+        command: "project_git_remote_set",
+        params: { name: "origin", url: cleanUrl },
+      });
+      setGitRemoteConfirmOpen(false);
+      if (res.ok) {
+        setGitRemoteMsg(t("safetyGitRemoteSaved", { url: cleanUrl }));
+        await loadGitRemote();
+      } else {
+        setGitRemoteMsg(
+          t("safetyGitRemoteFailed", { message: res.error?.message ?? t("issuesUnknownError") })
+        );
+      }
+    } finally {
+      setGitRemoteBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!showTemplates || !smartOpen || smartCatalog) return;
@@ -471,6 +527,47 @@ export default function WorkspaceSafetyTab({
                 </div>
               ))
             )}
+          </div>
+
+          <div
+            data-testid="safety-git-remote-box"
+            className="mt-3 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                <GitBranch className="h-3.5 w-3.5 text-emerald-600" />
+                <span>{t("safetyGitRemoteTitle")}</span>
+              </div>
+              <span className="font-mono text-[10px] text-slate-500">
+                {gitRemoteInfo?.configured && gitRemoteInfo.url
+                  ? gitRemoteInfo.url
+                  : t("safetyGitRemoteUnconfigured")}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-600">{t("safetyGitRemoteDesc")}</p>
+            <div className="flex gap-2">
+              <input
+                value={gitRemoteInput}
+                onChange={(e) => setGitRemoteInput(e.target.value)}
+                placeholder={t("safetyGitRemotePlaceholder")}
+                className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+              />
+              <button
+                type="button"
+                disabled={gitRemoteBusy || !projectDir.trim()}
+                onClick={() => {
+                  if (!gitRemoteInput.trim()) {
+                    setGitRemoteMsg(t("safetyGitRemoteNeedUrl"));
+                    return;
+                  }
+                  setGitRemoteConfirmOpen(true);
+                }}
+                className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {t("safetyGitRemoteSaveBtn")}
+              </button>
+            </div>
+            {gitRemoteMsg && <p className="text-[11px] text-emerald-900">{gitRemoteMsg}</p>}
           </div>
         </section>
         )}
@@ -957,7 +1054,23 @@ export default function WorkspaceSafetyTab({
               >
                 {t("safetyTplUpgradeBtn")}
               </button>
+              <button
+                type="button"
+                onClick={() => controller.handleAdoptTemplate()}
+                className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 font-medium text-emerald-800 hover:bg-emerald-100"
+              >
+                {t("safetyTplAdoptBtn")}
+              </button>
             </div>
+            <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-600">
+              <input
+                type="checkbox"
+                checked={state.upgradeWithMigrations}
+                onChange={(e) => controller.setUpgradeWithMigrations(e.target.checked)}
+                className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+              />
+              <span>{t("safetyTplUpgradeWithMigrationsToggle")}</span>
+            </label>
             <div className="grid grid-cols-3 gap-2">
               <input
                 value={state.importProjName}
@@ -1430,6 +1543,16 @@ export default function WorkspaceSafetyTab({
         busy={smartBusy}
         onCancel={() => setSmartOverwriteModal(false)}
         onConfirm={() => void applySmartConfigure(true)}
+      />
+      <ConfirmL3Modal
+        open={gitRemoteConfirmOpen}
+        title={t("safetyGitRemoteConfirmTitle")}
+        description={t("safetyGitRemoteConfirmDesc")}
+        targetSummary={`origin => ${gitRemoteInput.trim()}`}
+        danger={false}
+        busy={gitRemoteBusy}
+        onCancel={() => setGitRemoteConfirmOpen(false)}
+        onConfirm={() => void confirmSaveGitRemote()}
       />
     </div>
   );

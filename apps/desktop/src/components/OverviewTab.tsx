@@ -32,6 +32,10 @@ import { useI18n, type MessageKey } from "../i18n";
 import {
   dispatch,
   pickDirectory,
+  pickFile,
+  readMirrorPreset,
+  subscribeMirrorPreset,
+  writeMirrorPreset,
   type AgentAdapterDto,
   type ArchetypePresetDto,
   type BoardCardDto,
@@ -43,6 +47,7 @@ import {
   type DecisionCardDto,
   type DockerAssistReportDto,
   type GitDetectionDto,
+  type MirrorPreset,
   type OfficialTemplateSummaryDto,
   type ProfileRuntimeInfo,
   type ProjectBriefDto,
@@ -236,8 +241,22 @@ export default function OverviewTab({
   const [wslReport, setWslReport] = useState<WslAssistReportDto | null>(null);
   const [dockerReport, setDockerReport] = useState<DockerAssistReportDto | null>(null);
   const [dockerBusy, setDockerBusy] = useState(false);
+  const [mirrorPreset, setMirrorPreset] = useState<MirrorPreset>(() => readMirrorPreset());
+  const [offlineOpen, setOfflineOpen] = useState(false);
+  const [offlineToolId, setOfflineToolId] = useState("uv");
+  const [offlineArchivePath, setOfflineArchivePath] = useState("");
+  const [offlineExpectedSha, setOfflineExpectedSha] = useState("");
   const [pendingL3, setPendingL3] = useState<PendingL3Action | null>(null);
   const [l3Busy, setL3Busy] = useState(false);
+
+  useEffect(() => {
+    return subscribeMirrorPreset(setMirrorPreset);
+  }, []);
+
+  const handleMirrorPresetSelect = (preset: MirrorPreset) => {
+    setMirrorPreset(preset);
+    writeMirrorPreset(preset);
+  };
 
   const computedSlug = useMemo(
     () => slugifyProjectName(initName, initProfile),
@@ -558,7 +577,7 @@ export default function OverviewTab({
             command: "runtime_install",
             params: {
               tool_id: rt.tool_id,
-              preset: "auto",
+              preset: mirrorPreset,
               source_url: null,
               expected_sha256: verifiedSha256,
               offline_archive: null,
@@ -572,6 +591,49 @@ export default function OverviewTab({
             await loadRuntimes();
           } else {
             setRuntimeFeedback(`${rt.tool_id}: ${res.error?.message ?? t("runtimeInstallFailed")}`);
+          }
+        } finally {
+          setInstallingTool(null);
+        }
+      },
+    });
+  };
+
+  const handleOfflineRuntimeImport = () => {
+    const cleanPath = offlineArchivePath.trim();
+    if (!cleanPath) {
+      setRuntimeFeedback(t("runtimeOfflineNeedPath"));
+      return;
+    }
+    const cleanSha = offlineExpectedSha.trim();
+    const targetTool = offlineToolId.trim() || "uv";
+    setPendingL3({
+      title: t("runtimeOfflineConfirmTitle", { tool: targetTool }),
+      description: t("runtimeOfflineConfirmDesc"),
+      targetSummary: `${targetTool} <= ${cleanPath}`,
+      onConfirm: async () => {
+        setInstallingTool(targetTool);
+        try {
+          const res = await dispatch(null, {
+            command: "runtime_install",
+            params: {
+              tool_id: targetTool,
+              preset: mirrorPreset,
+              source_url: null,
+              expected_sha256: cleanSha || null,
+              offline_archive: cleanPath,
+            },
+          });
+          if (res.ok && res.data) {
+            const rep = res.data as RuntimeInstallReportDto;
+            setRuntimeFeedback(
+              `${rep.tool_id} (${rep.version}) -> ${rep.installed_path} (SHA256: ${rep.sha256.slice(0, 12)}...)`
+            );
+            setOfflineArchivePath("");
+            setOfflineExpectedSha("");
+            await loadRuntimes();
+          } else {
+            setRuntimeFeedback(`${targetTool}: ${res.error?.message ?? t("runtimeInstallFailed")}`);
           }
         } finally {
           setInstallingTool(null);
@@ -655,7 +717,7 @@ export default function OverviewTab({
         params: {
           execute,
           action,
-          preset: "auto",
+          preset: mirrorPreset,
           memory_mb: hwReport?.docker_status?.recommended_vm_memory_mb ?? null,
           cpus: hwReport?.docker_status?.recommended_vm_cpus ?? null,
         },
@@ -1636,6 +1698,34 @@ export default function OverviewTab({
               </div>
             </div>
 
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2">
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="text-[11px] font-medium text-slate-600">
+                  {t("dockerMirrorsListLabel")}
+                </div>
+                <div className="flex flex-wrap gap-1 font-mono text-[10px] text-slate-700">
+                  {hwReport.docker_status.cn_registry_mirrors.map((mirror) => (
+                    <span key={mirror} className="rounded bg-slate-100 px-1.5 py-0.5">
+                      {mirror}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <span className="text-[11px] text-slate-500">{t("mirrorPresetLabel")}:</span>
+                <select
+                  aria-label={t("mirrorPresetLabel")}
+                  value={mirrorPreset}
+                  onChange={(e) => handleMirrorPresetSelect(e.target.value as MirrorPreset)}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-800"
+                >
+                  <option value="auto">{t("mirrorPresetAuto")}</option>
+                  <option value="china_mainland">{t("mirrorPresetCn")}</option>
+                  <option value="global">{t("mirrorPresetGlobal")}</option>
+                </select>
+              </div>
+            </div>
+
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
@@ -1750,10 +1840,93 @@ export default function OverviewTab({
             </div>
             <p className="mt-0.5 text-xs text-slate-500">{t("managedRuntimesSubtitle")}</p>
           </div>
-          {runtimeFeedback && (
-            <span className="max-w-md truncate text-xs text-emerald-800">{runtimeFeedback}</span>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label={t("mirrorPresetLabel")}
+              value={mirrorPreset}
+              onChange={(e) => handleMirrorPresetSelect(e.target.value as MirrorPreset)}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-800"
+            >
+              <option value="auto">{t("mirrorPresetAuto")}</option>
+              <option value="china_mainland">{t("mirrorPresetCn")}</option>
+              <option value="global">{t("mirrorPresetGlobal")}</option>
+            </select>
+            <button
+              type="button"
+              data-testid="runtime-offline-toggle-btn"
+              onClick={() => setOfflineOpen((v) => !v)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              {t("runtimeOfflineToggle")}
+            </button>
+          </div>
         </div>
+        {runtimeFeedback && (
+          <p className="mb-3 rounded-lg bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+            {runtimeFeedback}
+          </p>
+        )}
+        {offlineOpen && (
+          <div
+            data-testid="runtime-offline-panel"
+            className="mb-4 space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="text-[11px] font-medium text-slate-600">
+                {t("runtimeOfflineToolLabel")}
+              </label>
+              <select
+                value={offlineToolId}
+                onChange={(e) => setOfflineToolId(e.target.value)}
+                className="rounded-lg border border-slate-200 bg-white px-2 py-1 font-mono text-xs"
+              >
+                {(runtimes.length > 0
+                  ? runtimes.map((r) => r.tool_id)
+                  : ["uv", "mise", "pixi", "caddy", "docker", "docker-compose", "colima"]
+                ).map((id) => (
+                  <option key={id} value={id}>
+                    {id}
+                  </option>
+                ))}
+              </select>
+              <input
+                value={offlineArchivePath}
+                onChange={(e) => setOfflineArchivePath(e.target.value)}
+                placeholder={t("runtimeOfflinePathPlaceholder")}
+                className="min-w-[220px] flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  void pickFile().then((p) => {
+                    if (p) setOfflineArchivePath(p);
+                  })
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-medium hover:bg-slate-100"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                {t("runtimeOfflinePickBtn")}
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                value={offlineExpectedSha}
+                onChange={(e) => setOfflineExpectedSha(e.target.value)}
+                placeholder={t("runtimeOfflineShaPlaceholder")}
+                className="min-w-[220px] flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+              />
+              <button
+                type="button"
+                data-testid="runtime-offline-import-btn"
+                disabled={installingTool !== null}
+                onClick={handleOfflineRuntimeImport}
+                className="rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {t("runtimeOfflineImportBtn")}
+              </button>
+            </div>
+          </div>
+        )}
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
           {runtimes.map((rt) => {
             const guided = isGuidedSystemPkg(rt);

@@ -24,11 +24,18 @@ export default function TemplatesView({
 }: Props) {
   const { t } = useI18n();
 
+  const hasProjectDir = projectDir.trim().length > 0;
+
   return (
     <div className="mx-auto max-w-6xl space-y-4">
       <TipBanner id="templates">{t("tipTemplates")}</TipBanner>
 
-      <div className="flex justify-end">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {!hasProjectDir ? (
+          <p className="text-xs text-slate-600">{t("templatesProjectHint")}</p>
+        ) : (
+          <span />
+        )}
         <Button size="sm" onClick={onOpenWizard}>
           <FolderPlus className="h-3.5 w-3.5" />
           <span>{t("shellCtaOpenWizard")}</span>
@@ -36,7 +43,11 @@ export default function TemplatesView({
       </div>
 
       <WorkspaceSafetyTab
-        sections={["official", "cloudMarket", "templates"]}
+        sections={
+          hasProjectDir
+            ? ["official", "cloudMarket", "templates"]
+            : ["official", "cloudMarket"]
+        }
         projectDir={projectDir}
         refreshToken={refreshToken}
         profileInfo={profileInfo}

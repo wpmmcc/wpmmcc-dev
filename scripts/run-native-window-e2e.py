@@ -592,6 +592,21 @@ def main() -> int:
                     f"project_deleted_safe={report.get('project_deleted_safe')}, dir_on_disk={project_dir_still_on_disk}",
                 ),
                 (
+                    "safety_scope_aligned == True (Git Remote + .tplpkg/adopt inside Safety)",
+                    report.get("safety_scope_aligned") is True,
+                    f"safety_scope_aligned={report.get('safety_scope_aligned')}",
+                ),
+                (
+                    "machine_ui_aligned == True (Docker mirrors, Orphan Volumes, Offline Runtime & Agent Adapters)",
+                    report.get("machine_ui_aligned") is True,
+                    f"machine_ui_aligned={report.get('machine_ui_aligned')}",
+                ),
+                (
+                    "templates_global_scoped == True (empty-project hides .tplpkg pack)",
+                    report.get("templates_global_scoped") is True,
+                    f"templates_global_scoped={report.get('templates_global_scoped')}",
+                ),
+                (
                     "js_errors == []",
                     report.get("js_errors") == [],
                     f"js_errors={report.get('js_errors')}",

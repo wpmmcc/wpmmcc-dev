@@ -8,6 +8,7 @@ const { renderToStaticMarkup } = await import("react-dom/server");
 const { I18nProvider, MESSAGES } = await import("../src/i18n.tsx");
 const { default: SetupHealthBanner } = await import("../src/components/SetupHealthBanner.tsx");
 const { default: MachineView } = await import("../src/views/MachineView.tsx");
+const { default: TemplatesView } = await import("../src/views/TemplatesView.tsx");
 const { default: BoardTab } = await import("../src/components/BoardTab.tsx");
 const {
   buildCollabAgentPrompt,
@@ -90,6 +91,7 @@ test("W7 MachineView isolates 4 mutually-exclusive SubTabs cleanly", () => {
   );
   assert.ok(tabCatalog.includes('data-testid="machine-panel-catalog"'));
   assert.ok(tabCatalog.includes('data-testid="machine-images-prune-btn"'));
+  assert.ok(tabCatalog.includes('data-testid="machine-orphan-volumes-panel"'));
   assert.ok(tabCatalog.includes('data-testid="machine-catalog-search"'));
   assert.equal(tabCatalog.includes('data-testid="machine-panel-runtimes"'), false);
 
@@ -98,7 +100,81 @@ test("W7 MachineView isolates 4 mutually-exclusive SubTabs cleanly", () => {
     createElement(MachineView, { ...baseProps, activeTab: "runtimes" })
   );
   assert.ok(tabRuntimes.includes('data-testid="machine-panel-runtimes"'));
+  assert.ok(tabRuntimes.includes('data-testid="runtime-offline-toggle-btn"'));
+  assert.ok(tabRuntimes.includes('data-testid="agent-adapters-section"'));
   assert.equal(tabRuntimes.includes('data-testid="machine-panel-catalog"'), false);
+
+  const enRuntimes = renderWithLocale(
+    "en",
+    createElement(MachineView, { ...baseProps, activeTab: "runtimes" })
+  );
+  assert.equal(/[\u4E00-\u9FFF]/.test(enRuntimes), false, `EN MachineView runtimes leaked CJK: ${enRuntimes}`);
+
+  const tabDockerWithHw = renderWithLocale(
+    "en",
+    createElement(MachineView, {
+      ...baseProps,
+      activeTab: "docker",
+      hwReport: {
+        os: "macos",
+        arch: "aarch64",
+        hostname: "mac",
+        cpu_brand: "M3",
+        cpu_physical_cores: 8,
+        cpu_logical_cores: 8,
+        ram_total_mb: 16384,
+        ram_available_mb: 8192,
+        disks: [],
+        tools: [],
+        proxy: { http_proxy: null, https_proxy: null, no_proxy: null },
+        gpus: [],
+        wsl2_status: null,
+        recommendations: [],
+        docker_status: {
+          cli_available: true,
+          daemon_reachable: true,
+          compose_available: true,
+          context_name: "colima",
+          detected_providers: ["colima"],
+          recommended_oss_plan: "colima_lima",
+          recommended_vm_memory_mb: 4096,
+          recommended_vm_cpus: 4,
+          cn_registry_mirrors: ["https://docker.m.daocloud.io", "https://docker.1ms.run"],
+          native_os_boundaries: [],
+          summary: "Colima ready",
+        },
+      },
+    })
+  );
+  assert.ok(tabDockerWithHw.includes("https://docker.m.daocloud.io"));
+  assert.ok(tabDockerWithHw.includes("https://docker.1ms.run"));
+
+  const tplGlobalEmpty = renderWithLocale(
+    "en",
+    createElement(TemplatesView, {
+      projectDir: "",
+      refreshToken: 0,
+      profileInfo: null,
+      onSelectProjectDir: () => {},
+      onProjectsChanged: () => {},
+      onOpenWizard: () => {},
+    })
+  );
+  assert.ok(tplGlobalEmpty.includes("No active project selected"));
+  assert.equal(tplGlobalEmpty.includes(MESSAGES.en.safetyTplTitle), false);
+
+  const tplWithProj = renderWithLocale(
+    "en",
+    createElement(TemplatesView, {
+      projectDir: "/tmp/demo",
+      refreshToken: 0,
+      profileInfo: null,
+      onSelectProjectDir: () => {},
+      onProjectsChanged: () => {},
+      onOpenWizard: () => {},
+    })
+  );
+  assert.ok(tplWithProj.includes(MESSAGES.en.safetyTplTitle));
 });
 
 test("W7/W8 helpers: capability host compat, P2P 3-bucket diff grouping, and collab prompt copy", () => {

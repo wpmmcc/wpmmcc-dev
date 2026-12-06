@@ -94,6 +94,7 @@ export interface WorkspaceSafetyState {
   tplPreview: TemplatePreviewDto | null;
   wizardAnswers: Record<string, string>;
   tplUpgrade: TemplateUpgradeDto | null;
+  upgradeWithMigrations: boolean;
   selectedAcceptConflicts: string[];
   selectedAcceptNewManaged: string[];
   tplFeedback: string | null;
@@ -208,6 +209,7 @@ export function createWorkspaceSafetyController(
     tplPreview: null,
     wizardAnswers: {},
     tplUpgrade: null,
+    upgradeWithMigrations: false,
     selectedAcceptConflicts: [],
     selectedAcceptNewManaged: [],
     tplFeedback: null,
@@ -1087,6 +1089,7 @@ export function createWorkspaceSafetyController(
     if (!targetDir.trim()) return;
     const tplPath = state.templateFile.trim();
     const answersSnapshot = { ...state.wizardAnswers };
+    const useMigrations = state.upgradeWithMigrations;
     const isFollowUpReview = acceptConflicts.length > 0 || acceptNewManaged.length > 0;
     updateState({
       pendingL3: {
@@ -1106,15 +1109,30 @@ export function createWorkspaceSafetyController(
         onConfirm: async () => {
           if (!isCurrentProjectSession(targetDir, sessSeq)) return;
           try {
-            const res = await bridge.dispatch(targetDir, {
-              command: "template_upgrade",
-              params: {
-                template_path: tplPath,
-                accept_conflicts: acceptConflicts,
-                accept_new_managed_paths: acceptNewManaged,
-                wizard_answers: answersSnapshot,
-              },
-            });
+            const res = await bridge.dispatch(
+              targetDir,
+              useMigrations
+                ? {
+                    command: "template_upgrade_with_migrations",
+                    params: {
+                      template_path: tplPath,
+                      accept_conflicts: acceptConflicts,
+                      accept_new_managed_paths: acceptNewManaged,
+                      accept_delete_paths: [],
+                      accept_renames: [],
+                      wizard_answers: answersSnapshot,
+                    },
+                  }
+                : {
+                    command: "template_upgrade",
+                    params: {
+                      template_path: tplPath,
+                      accept_conflicts: acceptConflicts,
+                      accept_new_managed_paths: acceptNewManaged,
+                      wizard_answers: answersSnapshot,
+                    },
+                  }
+            );
             if (!isCurrentProjectSession(targetDir, sessSeq)) return;
             if (res.ok && res.data) {
               const rep = res.data as TemplateUpgradeDto;
@@ -1151,6 +1169,53 @@ export function createWorkspaceSafetyController(
 
   const handleUpgradeTemplate = () => {
     requestTemplateUpgrade([], []);
+  };
+
+  const handleAdoptTemplate = () => {
+    const targetDir = activeProjectDir;
+    const sessSeq = projectSessionSeq;
+    if (!targetDir.trim()) return;
+    const tplPath = state.templateFile.trim();
+    const answersSnapshot = { ...state.wizardAnswers };
+    updateState({
+      pendingL3: {
+        title: tr("safetyTplAdoptConfirmTitle"),
+        description: tr("safetyTplAdoptConfirmDesc"),
+        targetSummary: `${targetDir} <= ${tplPath}`,
+        targetProjectDir: targetDir,
+        sessionSeq: sessSeq,
+        onConfirm: async () => {
+          if (!isCurrentProjectSession(targetDir, sessSeq)) return;
+          try {
+            const res = await bridge.dispatch(targetDir, {
+              command: "template_adopt",
+              params: {
+                template_path: tplPath,
+                accept_conflicts: [],
+                wizard_answers: answersSnapshot,
+              },
+            });
+            if (!isCurrentProjectSession(targetDir, sessSeq)) return;
+            if (res.ok && res.data) {
+              updateState({ tplFeedback: tr("safetyTplAdoptOk") });
+              await loadSafetyData();
+              onProjectsChanged();
+            } else {
+              updateState({
+                tplFeedback: tr("safetyTplAdoptFail", { message: res.error?.message ?? "" }),
+              });
+            }
+          } catch (err) {
+            if (!isCurrentProjectSession(targetDir, sessSeq)) return;
+            updateState({
+              tplFeedback: tr("safetyTplAdoptFail", {
+                message: err instanceof Error ? err.message : String(err),
+              }),
+            });
+          }
+        },
+      },
+    });
   };
 
   const handleLoadCloudTemplates = async () => {
@@ -1488,6 +1553,7 @@ export function createWorkspaceSafetyController(
     setPackOutput: (v: string) => updateState({ packOutput: v }),
     setTemplateFile: (v: string) =>
       updateState({ templateFile: v, tplPreview: null, wizardAnswers: {} }),
+    setUpgradeWithMigrations: (v: boolean) => updateState({ upgradeWithMigrations: v }),
     setImportProjName: (v: string) => updateState({ importProjName: v }),
     setImportDestDir: (v: string) => updateState({ importDestDir: v }),
     setWizardAnswer: (key: string, value: string) =>
@@ -1527,6 +1593,7 @@ export function createWorkspaceSafetyController(
     handleImportTemplate,
     requestTemplateUpgrade,
     handleUpgradeTemplate,
+    handleAdoptTemplate,
     handleLoadCloudTemplates,
     handleInstallCloudTemplate,
     handleResetTemplateTrust,

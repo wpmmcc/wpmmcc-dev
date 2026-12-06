@@ -682,6 +682,14 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
                     state.mirror_heads.append(parsed.path)
                 if "/official/" in parsed.path:
                     time.sleep(0.06)
+                if parsed.path.rstrip("/").endswith("/v2"):
+                    self._send_bytes(
+                        401,
+                        b"",
+                        content_type="application/json",
+                        extra_headers={"Docker-Distribution-Api-Version": "registry/2.0"},
+                    )
+                    return
                 self._send_bytes(
                     200,
                     b"",
@@ -3257,6 +3265,84 @@ class ExternalMockE2EHarness:
         )
         self.pass_check(
             f"runtime install resumed via Range: bytes={partial_len}- (HTTP 206), verified SHA256 & executed mock-uv-0.9.9"
+        )
+
+        # Multi-layer mirror-test across binaries, containers (HTTP 401 /v2/), package_managers & models
+        multi_mirrors_payload = json.dumps(
+            {
+                "schema_version": "1.1",
+                "layers": {
+                    "binaries": {
+                        "caddy": {
+                            "official": f"{self.mock_base}/mirrors/official/caddy.tar.gz",
+                            "cn_mirror": f"{self.mock_base}/mirrors/cn/caddy.tar.gz",
+                        }
+                    },
+                    "containers": {
+                        "registries_cn": [f"{self.mock_base}/mirrors/cn/registry"],
+                        "registries_official": [],
+                        "prefix_mirrors_cn": {
+                            "ghcr.io": f"{self.mock_base}/mirrors/cn/ghcr",
+                        },
+                    },
+                    "package_managers": {
+                        "cn": {
+                            "NPM_CONFIG_REGISTRY": f"{self.mock_base}/mirrors/cn/npm",
+                            "PIP_INDEX_URL": f"{self.mock_base}/mirrors/cn/pypi",
+                            "GOPROXY": f"{self.mock_base}/mirrors/cn/goproxy,direct",
+                            "CARGO_REGISTRIES_CRATES_IO_INDEX": f"sparse+{self.mock_base}/mirrors/cn/cargo",
+                        }
+                    },
+                    "models": {
+                        "cn": {
+                            "HF_ENDPOINT": f"{self.mock_base}/mirrors/cn/hf",
+                            "MODELSCOPE_MIRROR": f"{self.mock_base}/mirrors/cn/ms",
+                        }
+                    },
+                },
+                "catalog": [],
+            },
+            separators=(",", ":"),
+        )
+        multi_env = sign_ed25519_registry_envelope(
+            priv_pem, self.tmp_root, "2026.12.06", "mirrors.json", multi_mirrors_payload
+        )
+        with self.mock_state.lock:
+            self.mock_state.registry_valid_envelope = multi_env
+            self.mock_state.mirror_heads.clear()
+
+        _, multi_reg = self.run_cli_interactive_l3(
+            [
+                "registry",
+                "refresh",
+                "--url",
+                f"{self.mock_base}/registry/mirrors-valid.json",
+                "--pubkey",
+                pubkey_b64,
+            ]
+        )
+        self.assert_true(
+            multi_reg["data"]["verified_ed25519"] is True,
+            f"Multi-layer mirrors.json Ed25519 refresh failed: {multi_reg}",
+        )
+        _, multi_race = self.run_cli(["mirror-test", "--preset", "china_mainland"])
+        multi_data = multi_race["data"]
+        layer_summary = multi_data.get("layer_summary", {})
+        container_probes = [p for p in multi_data.get("tested", []) if p.get("layer") == "containers"]
+        with self.mock_state.lock:
+            multi_heads = list(self.mock_state.mirror_heads)
+        self.assert_true(
+            layer_summary.get("binaries") is True
+            and layer_summary.get("containers") is True
+            and layer_summary.get("package_managers") is True
+            and layer_summary.get("models") is True
+            and len(container_probes) >= 2
+            and all(p.get("ok") is True and "/v2/" in p.get("url", "") for p in container_probes)
+            and any(h.endswith("/v2/") for h in multi_heads),
+            f"Unexpected multi-layer mirror-test result: data={multi_data} heads={multi_heads}",
+        )
+        self.pass_check(
+            "wpmmcc-dev mirror-test --preset china_mainland verified all 4 layers (including /v2/ HTTP 401)"
         )
 
     def cleanup(self) -> None:

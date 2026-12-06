@@ -1081,4 +1081,23 @@ test("R-10 & M-04: template pack parses optional migrations JSON and trust-reset
     "https://cloud.example.com"
   );
   assert.match(ctrl.getSnapshot().cloudMsg ?? "", /trusted-template-registries\.json\.bak/);
+
+  // 4. template_adopt + template_upgrade_with_migrations dispatches
+  bridge.calls.length = 0;
+  ctrl.setTemplateFile("/tmp/demo-starter.tplpkg");
+  ctrl.handleAdoptTemplate();
+  assert.ok(ctrl.getSnapshot().pendingL3 !== null);
+  await ctrl.runL3Confirmed();
+  const adoptCalls = bridge.calls.filter((c) => c.method === "dispatch");
+  assert.equal(adoptCalls.some((c) => c.request.command === "template_adopt"), true);
+
+  bridge.calls.length = 0;
+  ctrl.setUpgradeWithMigrations(true);
+  ctrl.handleUpgradeTemplate();
+  await ctrl.runL3Confirmed();
+  const upgradeMigCalls = bridge.calls.filter((c) => c.method === "dispatch");
+  assert.equal(
+    upgradeMigCalls.some((c) => c.request.command === "template_upgrade_with_migrations"),
+    true
+  );
 });

@@ -13,6 +13,7 @@ import {
 import type { HardwareReport_Serialize } from "../bindings";
 import ConfirmL3Modal from "../components/ConfirmL3Modal";
 import DeliveryTab from "../components/DeliveryTab";
+import IssuesAgentsTab from "../components/IssuesAgentsTab";
 import OverviewTab from "../components/OverviewTab";
 import SetupHealthBanner from "../components/SetupHealthBanner";
 import TestingTab from "../components/TestingTab";
@@ -22,6 +23,7 @@ import {
   type CapabilityCatalogReportDto,
   type DockerImagesListReportDto,
   type DockerImagesPruneReportDto,
+  type OrphanVolumeTombstoneDto,
   type ProfileRuntimeInfo,
   type RunningServiceSummaryDto,
   type SetupCheckReportDto,
@@ -100,14 +102,32 @@ export default function MachineView({
   const [pruneBusy, setPruneBusy] = useState(false);
   const [pruneResult, setPruneResult] = useState<DockerImagesPruneReportDto | null>(null);
   const [pruneError, setPruneError] = useState<string | null>(null);
+  const [orphanVolumes, setOrphanVolumes] = useState<OrphanVolumeTombstoneDto[]>([]);
+  const [orphanConfirmTarget, setOrphanConfirmTarget] =
+    useState<OrphanVolumeTombstoneDto | null>(null);
+  const [orphanBusy, setOrphanBusy] = useState(false);
+  const [orphanMsg, setOrphanMsg] = useState<string | null>(null);
 
   const loadImages = async () => {
     setImagesLoading(true);
     setPruneError(null);
     try {
-      const res = await dispatch(null, { command: "container_images_list" });
-      if (res.ok && res.data && typeof res.data === "object") {
-        setImagesReport(res.data as DockerImagesListReportDto);
+      const [imgRes, volRes] = await Promise.all([
+        dispatch(null, { command: "container_images_list" }),
+        dispatch(null, { command: "project_orphan_volumes_list" }),
+      ]);
+      if (imgRes.ok && imgRes.data && typeof imgRes.data === "object") {
+        setImagesReport(imgRes.data as DockerImagesListReportDto);
+      }
+      if (
+        volRes.ok &&
+        volRes.data &&
+        typeof volRes.data === "object" &&
+        Array.isArray((volRes.data as { tombstones?: unknown }).tombstones)
+      ) {
+        setOrphanVolumes(
+          (volRes.data as { tombstones: OrphanVolumeTombstoneDto[] }).tombstones
+        );
       }
     } finally {
       setImagesLoading(false);
@@ -162,6 +182,28 @@ export default function MachineView({
       }
     } finally {
       setPruneBusy(false);
+    }
+  };
+
+  const handleConfirmClearOrphanVolume = async () => {
+    const target = orphanConfirmTarget;
+    if (!target) return;
+    setOrphanBusy(true);
+    setOrphanMsg(null);
+    try {
+      const res = await dispatch(null, {
+        command: "project_orphan_volume_clear",
+        params: { tombstone_id: target.id },
+      });
+      setOrphanConfirmTarget(null);
+      if (res.ok) {
+        setOrphanMsg(t("machineOrphanVolumesCleared", { id: target.id }));
+        await loadImages();
+      } else {
+        setPruneError(res.error?.message ?? t("machineImagesEngineOffline"));
+      }
+    } finally {
+      setOrphanBusy(false);
     }
   };
 
@@ -417,6 +459,54 @@ export default function MachineView({
 
           <Panel>
             <PanelHeader
+              title={t("machineOrphanVolumesTitle")}
+              desc={t("machineOrphanVolumesDesc")}
+              action={<Badge>{orphanVolumes.length}</Badge>}
+            />
+            <div data-testid="machine-orphan-volumes-panel" className="p-4 space-y-2 text-xs">
+              {orphanMsg && (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-emerald-900">
+                  {orphanMsg}
+                </div>
+              )}
+              {orphanVolumes.length === 0 ? (
+                <EmptyHint>{t("machineOrphanVolumesEmpty")}</EmptyHint>
+              ) : (
+                <div className="divide-y divide-ink-100 rounded-xl border border-ink-100">
+                  {orphanVolumes.map((vol) => (
+                    <div
+                      key={vol.id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
+                    >
+                      <div className="space-y-0.5">
+                        <div className="font-mono font-semibold text-slate-800">
+                          {vol.compose_project}{" "}
+                          <span className="font-normal text-slate-500">({vol.project_id})</span>
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {vol.created_at}
+                          {vol.root_path ? ` · ${vol.root_path}` : ""}
+                          {vol.note ? ` · ${vol.note}` : ""}
+                        </div>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={orphanBusy}
+                        onClick={() => setOrphanConfirmTarget(vol)}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>{t("machineOrphanVolumesClearBtn")}</span>
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </Panel>
+
+          <Panel>
+            <PanelHeader
               title={t("machineCatalogTitle")}
               desc={t("machineCatalogDesc")}
               action={
@@ -479,6 +569,12 @@ export default function MachineView({
             projectDir=""
             refreshToken={refreshToken}
           />
+
+          <IssuesAgentsTab
+            sections={["agents"]}
+            projectDir=""
+            refreshToken={refreshToken}
+          />
         </div>
       )}
 
@@ -492,6 +588,19 @@ export default function MachineView({
         busy={pruneBusy}
         onCancel={() => setPruneModalOpen(false)}
         onConfirm={() => void handleConfirmPruneDangling()}
+      />
+      <ConfirmL3Modal
+        open={orphanConfirmTarget !== null}
+        title={t("machineOrphanVolumesClearModalTitle")}
+        description={t("machineOrphanVolumesClearModalDesc", {
+          id: orphanConfirmTarget?.id ?? "",
+        })}
+        targetSummary={orphanConfirmTarget?.compose_project ?? undefined}
+        confirmLabel={t("machineOrphanVolumesClearModalConfirm")}
+        danger
+        busy={orphanBusy}
+        onCancel={() => setOrphanConfirmTarget(null)}
+        onConfirm={() => void handleConfirmClearOrphanVolume()}
       />
     </div>
   );

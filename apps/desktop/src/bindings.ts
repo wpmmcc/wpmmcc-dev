@@ -17,6 +17,7 @@ export const commands = {
 	listRunTargets: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<RunTargetDef_Serialize[]>("list_run_targets", { projectDir }, options),
 	listWorkspaceServices: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceServiceBrief_Serialize[]>("list_workspace_services", { projectDir }, options),
 	pickDirectory: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_directory", undefined, options),
+	pickFile: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_file", undefined, options),
 	parseDeeplinkAuth: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<DeeplinkAuthPayload_Serialize | null>("parse_deeplink_auth", { url }, options),
 	startDesktopCloudAuth: (apiBaseUrl: string, allowCustomApiUrl: boolean, webPortalUrl: string | null, options?: InvokeOptions) => __TAURI_INVOKE<DesktopCloudAuthStartDto>("start_desktop_cloud_auth", { apiBaseUrl, allowCustomApiUrl, webPortalUrl }, options),
 	startPreviewProxy: (upstreamUrl: string, options?: InvokeOptions) => __TAURI_INVOKE<PreviewProxyInfo_Serialize>("start_preview_proxy", { upstreamUrl }, options),
@@ -1409,6 +1410,50 @@ export type L3PendingRequestDto_Serialize = {
 	created_at_ms: number,
 	expires_at_ms: number,
 	status: string,
+};
+
+/**  Probe result for a single mirror candidate (`runtime-mgr`). */
+export type MirrorProbe = MirrorProbe_Serialize | MirrorProbe_Deserialize;
+
+/**  Probe result for a single mirror candidate (`runtime-mgr`). */
+export type MirrorProbe_Deserialize = {
+	name: string,
+	url: string,
+	ok: boolean,
+	latency_ms: number,
+	error?: string | null,
+	layer?: string | null,
+};
+
+/**  Probe result for a single mirror candidate (`runtime-mgr`). */
+export type MirrorProbe_Serialize = {
+	name: string,
+	url: string,
+	ok: boolean,
+	latency_ms: number,
+	error: string | null,
+	layer?: string,
+};
+
+/**  Result of a concurrent mirror race (`runtime-mgr`). */
+export type MirrorRaceResult = MirrorRaceResult_Serialize | MirrorRaceResult_Deserialize;
+
+/**  Result of a concurrent mirror race (`runtime-mgr`). */
+export type MirrorRaceResult_Deserialize = {
+	preset: string,
+	winner_url?: string | null,
+	latency_ms: number,
+	tested: MirrorProbe_Deserialize[],
+	layer_summary?: { [key in string]: boolean },
+};
+
+/**  Result of a concurrent mirror race (`runtime-mgr`). */
+export type MirrorRaceResult_Serialize = {
+	preset: string,
+	winner_url: string | null,
+	latency_ms: number,
+	tested: MirrorProbe_Serialize[],
+	layer_summary: { [key in string]: boolean },
 };
 
 /**  Persistent operation tracking record stored in `control.sqlite` (`A-01`). */
