@@ -428,6 +428,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	id: string,
 	title: string,
 	content: string,
+	/**  When set, refuse overwrite if on-disk content SHA-256 differs (R11 optimistic concurrency). */
 	expected_sha256?: string | null,
 } } | { command: "secret_set"; params: {
 	key: string,
@@ -861,6 +862,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	id: string,
 	title: string,
 	content: string,
+	/**  When set, refuse overwrite if on-disk content SHA-256 differs (R11 optimistic concurrency). */
 	expected_sha256: string | null,
 } } | { command: "secret_set"; params: {
 	key: string,

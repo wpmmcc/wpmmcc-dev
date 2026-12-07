@@ -10,8 +10,8 @@
 | 源码契约套件 | `scripts/verify-release-gates-nonsign.py` 挂 CI Fast；本地 → `21 passed` / `RELEASE_GATES_NONSIGN_OK` |
 | Portal UI 单测 | `apps/web-portal/tests/desktop-download.test.mjs`（R03） |
 | Portal CDP E2E | `run-web-portal-browser-e2e.py` 断言访客下载区 + F06 退出文案 |
-| CI Fast Gates | 重跑 https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47870726351 （`358ed9d`；前次 `47866746219` 止于 cargo deny advisories） |
-| 六平台无签名矩阵 | https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47865128672 （`workflow_dispatch`，非 `v*`） |
+| CI Fast Gates | https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47876936762 （`417c6ee`） |
+| 六平台无签名矩阵 | https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47876945740 （`417c6ee`，`workflow_dispatch`，非 `v*`） |
 
 **下一闸：** CI Fast / 六平台 Runner 结论回写本表 →（正式发布前）签名 Secrets + `v*` tag → 回填 manifest → 真人走通 → 勾销本表 P0。
 
