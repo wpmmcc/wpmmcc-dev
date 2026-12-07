@@ -459,7 +459,9 @@ export default function App() {
           <AdminConsolePanel
             apiBase={apiBase}
             onNotify={notify}
-            onRefreshTemplates={() => refreshPortal(token, apiBase)}
+            onRefreshTemplates={async (): Promise<void> => {
+              await refreshPortal(token, apiBase);
+            }}
           />
         ) : (
           <>
@@ -505,7 +507,9 @@ export default function App() {
                 onClearDesktopConnect={() => setDesktopConnect(null)}
                 onAuthSuccess={handleAuthSuccess}
                 onLogout={handleLogout}
-                onRefreshMe={() => refreshPortal(token, apiBase)}
+                onRefreshMe={async (): Promise<void> => {
+                  await refreshPortal(token, apiBase);
+                }}
                 onNotify={notify}
               />
             )}
@@ -514,7 +518,9 @@ export default function App() {
               <BillingPanel
                 apiBase={apiBase}
                 token={token}
-                onRefreshPortal={() => refreshPortal(token, apiBase)}
+                onRefreshPortal={async (): Promise<boolean | void> =>
+                  refreshPortal(token, apiBase)
+                }
                 onNotify={notify}
               />
             )}
@@ -525,7 +531,9 @@ export default function App() {
                 token={token}
                 currentUserId={me?.user_id}
                 templates={templates}
-                onRefreshTemplates={() => refreshPortal(token, apiBase)}
+                onRefreshTemplates={async (): Promise<void> => {
+                  await refreshPortal(token, apiBase);
+                }}
                 onNotify={notify}
               />
             )}
@@ -535,7 +543,9 @@ export default function App() {
                 bundle={registryBundle}
                 loading={refreshing}
                 officialTemplates={templates.filter((t) => Boolean(t.is_official))}
-                onRefresh={() => void refreshPortal(token, apiBase)}
+                onRefresh={async (): Promise<void> => {
+                  await refreshPortal(token, apiBase);
+                }}
               />
             )}
 
@@ -546,7 +556,9 @@ export default function App() {
                 getSessionSignal={getSessionSignal}
                 me={me}
                 sharedProjects={sharedProjects}
-                onRefreshProjects={() => refreshPortal(token, apiBase)}
+                onRefreshProjects={async (): Promise<void> => {
+                  await refreshPortal(token, apiBase);
+                }}
                 onNotify={notify}
               />
             )}

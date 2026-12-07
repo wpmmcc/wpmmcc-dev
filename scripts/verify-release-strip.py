@@ -186,7 +186,8 @@ def _run_runtime_probes(binary_path: pathlib.Path, probe_timeout_s: float) -> li
         iso_home.mkdir(parents=True, exist_ok=True)
         env = _isolated_env(iso_home)
 
-        # Probe A: `--smoke-test --ui-e2e <fresh_report>` MUST succeed and NEVER create report
+        # Probe A: release builds fail-closed on `--ui-e2e` (GAP-FLOW-02) even with
+        # `--smoke-test`, and must NEVER create a ui-e2e report file.
         prof_a = f"strip-smoke-{os.getpid()}-{secrets.token_hex(4)}"
         fresh_report = tmp_root / "should-not-exist.json"
         try:
@@ -205,43 +206,23 @@ def _run_runtime_probes(binary_path: pathlib.Path, probe_timeout_s: float) -> li
                 text=True,
                 timeout=30,
             )
-            parsed_smoke: dict[str, Any] | None = None
-            for ln in reversed(proc_a.stdout.splitlines()):
-                s = ln.strip()
-                if s.startswith("{") and s.endswith("}"):
-                    try:
-                        parsed_smoke = json.loads(s)
-                        break
-                    except Exception:
-                        continue
-            valid_smoke_json = (
-                isinstance(parsed_smoke, dict)
-                and parsed_smoke.get("command_id") == "hw.doctor"
-                and parsed_smoke.get("profile") == prof_a
+            reject_msg = "does not include the `ui-e2e` feature"
+            smoke_ok = (
+                proc_a.returncode == 2
+                and (not fresh_report.exists())
+                and reject_msg in (proc_a.stderr or "")
             )
-            owner_unavail_only = (
-                proc_a.returncode == 1
-                and valid_smoke_json
-                and (parsed_smoke.get("error") or {}).get("code") == "OWNER_UNAVAILABLE"
-            )
-            smoke_ok = (not fresh_report.exists()) and valid_smoke_json and (
-                proc_a.returncode == 0 or owner_unavail_only
-            )
-            if proc_a.returncode == 0 and smoke_ok:
-                smoke_detail = f"rc=0, ok={parsed_smoke.get('ok')}, report_created=False"
-            elif owner_unavail_only and smoke_ok:
-                smoke_detail = (
-                    "rc=1 (sibling wpmmcc-dev __owner absent/stale), "
-                    "valid hw.doctor JSON emitted, report_created=False"
-                )
-            else:
-                smoke_detail = (
+            smoke_detail = (
+                f"rc=2 fail-closed, report_created=False, stderr mentions missing ui-e2e feature"
+                if smoke_ok
+                else (
                     f"rc={proc_a.returncode}, report_created={fresh_report.exists()}, "
                     f"stdout={proc_a.stdout.strip()[:240]}, stderr={proc_a.stderr.strip()[:240]}"
                 )
+            )
             checks.append(
                 {
-                    "name": "runtime_smoke_ignores_ui_e2e_flag",
+                    "name": "runtime_smoke_rejects_ui_e2e_without_feature",
                     "passed": smoke_ok,
                     "detail": smoke_detail,
                 }
@@ -249,17 +230,17 @@ def _run_runtime_probes(binary_path: pathlib.Path, probe_timeout_s: float) -> li
         finally:
             _shutdown_owner_if_present(iso_home / f".wpmmcc-dev-{prof_a}")
 
-        # Probe B: Launching with `--ui-e2e <sentinel>` (without `--smoke-test`) MUST NOT
-        # remove or overwrite a pre-existing sentinel file (debug/ui-e2e builds call
-        # `std::fs::remove_file(report_path)` immediately at startup before window init!).
+        # Probe B: Launching with `--ui-e2e <sentinel>` MUST exit 2 without deleting or
+        # overwriting a pre-existing sentinel (debug/ui-e2e builds would remove_file first).
         prof_b = f"strip-sentinel-{os.getpid()}-{secrets.token_hex(4)}"
         sentinel_report = tmp_root / "sentinel-ui-e2e.json"
         sentinel_body = json.dumps(
-            {"sentinel": "release_build_must_ignore_ui_e2e_flag", "nonce": secrets.token_hex(8)}
+            {"sentinel": "release_build_must_reject_ui_e2e_flag", "nonce": secrets.token_hex(8)}
         )
         sentinel_report.write_text(sentinel_body, encoding="utf-8")
 
         proc_b: subprocess.Popen[bytes] | None = None
+        stderr_b = b""
         try:
             proc_b = subprocess.Popen(
                 [
@@ -283,6 +264,11 @@ def _run_runtime_probes(binary_path: pathlib.Path, probe_timeout_s: float) -> li
                 if proc_b.poll() is not None:
                     break
                 time.sleep(0.1)
+            if proc_b.stderr is not None:
+                try:
+                    stderr_b = proc_b.stderr.read() or b""
+                except Exception:
+                    stderr_b = b""
         finally:
             if proc_b is not None and proc_b.poll() is None:
                 proc_b.terminate()
@@ -293,19 +279,26 @@ def _run_runtime_probes(binary_path: pathlib.Path, probe_timeout_s: float) -> li
                     proc_b.wait(timeout=5)
             _shutdown_owner_if_present(iso_home / f".wpmmcc-dev-{prof_b}")
 
+        rc_b = proc_b.returncode if proc_b is not None else None
+        stderr_text = stderr_b.decode("utf-8", errors="replace")
         still_intact = (
             not touched_early
             and sentinel_report.is_file()
             and sentinel_report.read_text(encoding="utf-8") == sentinel_body
+            and rc_b == 2
+            and "does not include the `ui-e2e` feature" in stderr_text
         )
         checks.append(
             {
                 "name": "runtime_ui_e2e_sentinel_untouched",
                 "passed": still_intact,
                 "detail": (
-                    f"sentinel file preserved untouched after {probe_timeout_s:.1f}s probe (release ignores --ui-e2e)"
+                    f"rc=2 fail-closed; sentinel preserved (release rejects --ui-e2e)"
                     if still_intact
-                    else "FAIL: binary deleted or overwrote --ui-e2e report path (debug/ui-e2e hook is STILL ACTIVE!)"
+                    else (
+                        f"FAIL: rc={rc_b}, touched={touched_early}, "
+                        f"stderr={stderr_text.strip()[:240]}"
+                    )
                 ),
             }
         )
