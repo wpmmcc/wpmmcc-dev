@@ -1280,6 +1280,15 @@ class PortalBrowserE2E:
                 'Array.from(document.querySelectorAll("button")).some((b) => (b.innerText || "").trim() === "登录官网" || (b.innerText || "").trim() === "注册并登录官网")',
                 desc="logged out — auth submit buttons visible",
             )
+            # F06: online revoke success copy (server logout reachable in this E2E stack).
+            notice = cdp.eval_js(
+                'document.querySelector(\'[aria-live="polite"]\')?.innerText || document.body.innerText || ""'
+            )
+            notice_s = str(notice or "")
+            self.assert_true(
+                ("已吊销当前官网会话" in notice_s) or ("本机已退出登录" in notice_s),
+                f"F06 logout copy missing revoke/local distinction markers: {notice_s[:200]!r}",
+            )
 
     def _ui_register(self, email: str, password: str, device_id: str) -> None:
         assert self.cdp is not None
@@ -1367,6 +1376,31 @@ class PortalBrowserE2E:
             desc="initial Web Portal shell render",
         )
         self.pass_check("Loaded compiled React Web Portal in real Headless Chrome")
+
+        # =====================================================================
+        # Gate R03: guest desktop download panel (no login; not .tplpkg)
+        # =====================================================================
+        log("\n[Gate R03] DesktopDownloadPanel (guest, unsigned placeholders OK)")
+        cdp.wait_for(
+            'Boolean(document.querySelector(\'[data-testid="desktop-download-panel"]\'))',
+            desc="desktop download panel visible without login",
+        )
+        r03 = cdp.eval_js(
+            """(() => {
+                const root = document.querySelector('[data-testid="desktop-download-panel"]');
+                if (!root) return { ok: false, reason: "missing panel" };
+                const t = root.innerText || "";
+                const hasTplpkgWarning = t.includes(".tplpkg") || t.includes("项目模板");
+                const hasPending = t.includes("尚未提供") || t.includes("签名安装包尚未发布");
+                const hasSix = (t.match(/Windows|macOS|Linux/g) || []).length >= 3;
+                return { ok: hasTplpkgWarning && hasPending && hasSix, hasTplpkgWarning, hasPending, hasSix, snippet: t.slice(0, 240) };
+            })()"""
+        )
+        self.assert_true(
+            isinstance(r03, dict) and r03.get("ok"),
+            f"R03 desktop download panel contract failed: {r03!r}",
+        )
+        self.pass_check("R03 guest desktop download panel honest (no signed packs required)")
 
         # =====================================================================
         # Panel 1: LegalComplianceModal

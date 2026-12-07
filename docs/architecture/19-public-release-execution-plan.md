@@ -29,7 +29,7 @@
 | Gate | 范围 | 代码意图（文档看板） | 审计关闭 | 证据 / 产出 |
 |---|---|---|---|---|
 | **G0** | 规则与远程部署合法化（原 R01 → 方案 2） | **已落地**：AGENTS/DOC-00/09/compat/ARCH-18/panorama；`remote-deploy` 工作区切片 + go-nogo MCP/tplpkg/许可证断言 | 待证据回写 06 | Secret-Broker 最小切片；脱敏回归 |
-| **G1** | 数据安全 **R02** + 假回滚 **R07** | **已落地**：双库/单侧未来水位 Fail-Closed 单测；覆盖导入恢复失败文案 | 待证据回写 06 | E05 重跑；抛弃式双失败回归 |
+| **G1** | 数据安全 **R02** + 假回滚 **R07** | **已落地**：双库/单侧未来水位 Fail-Closed 单测；覆盖导入恢复失败文案 | 自动化：`verify-release-gates-nonsign.py` + `cargo test` R02 | 仍须 06 人工勾销 |
 | **G2** | 官网下载 **R03** + 静态冷装 **R09** | **已落地**：访客 DesktopDownloadPanel + `/releases/manifest.json`（本机同域可读，**不依赖 Clash**；`available:false` 属 G3 未签，非网络故障）；ops 空卷冷装 §5 | 待证据回写 06 | 访客安装区；`portal_dist` / releases；N→N+1→N |
 | **G3** | 同一候选六平台签名 **R04** | **文档/清单就绪；签名与公证待密钥** | 待密钥+真机证据 | [ARCH-20](./20-signed-six-platform-matrix.md) |
 | **G4** | UX / 并发 **F01–F06 + R05 + R11 + R06** | **已落地**：QR/同步/可见性/凭据绑定/退出文案；宿主端口；asset SHA；看板步骤「提缺陷」绑定卡+基线并在复验清勾选 | 待证据回写 06 | 支付 QR、刷新、发布、端口、文档冲突、真人验收 |

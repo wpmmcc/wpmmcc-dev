@@ -111,6 +111,9 @@ jobs:
       - name: Run Public Beta Go/No-Go gate checks
         run: python3 scripts/public-beta-go-nogo.py
 
+      - name: Run public-release non-signing gate suite (R01–R03/R05–R07/R09/R11/F01–F06)
+        run: python3 scripts/verify-release-gates-nonsign.py
+
       - name: Run 6-platform cross-OS verification runner (Linux x64)
         run: python3 scripts/verify-6platform-runner.py --bin-dir target/debug
 

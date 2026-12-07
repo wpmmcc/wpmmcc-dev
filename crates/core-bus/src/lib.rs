@@ -16821,6 +16821,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn r11_asset_upsert_baseline_conflict_rejects_stale_sha() {
+        let home = temp_dir("r11-asset");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("r11")));
+        let proj = temp_dir("r11-asset-proj");
+
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "R11 Doc Conflict".to_string(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok, "{:?}", init.error);
+
+        let first = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::AssetUpsert {
+                    asset_type: AssetType::Doc,
+                    id: "rules".into(),
+                    title: "Rules".into(),
+                    content: "alpha-rule".into(),
+                    expected_sha256: None,
+                },
+            )
+            .await;
+        assert!(first.ok, "{:?}", first.error);
+        let baseline = first
+            .data
+            .as_ref()
+            .and_then(|v| v.get("content_sha256"))
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+
+        let second = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::AssetUpsert {
+                    asset_type: AssetType::Doc,
+                    id: "rules".into(),
+                    title: "Rules".into(),
+                    content: "beta-rule".into(),
+                    expected_sha256: Some(baseline.clone()),
+                },
+            )
+            .await;
+        assert!(second.ok, "{:?}", second.error);
+
+        let stale = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::AssetUpsert {
+                    asset_type: AssetType::Doc,
+                    id: "rules".into(),
+                    title: "Rules".into(),
+                    content: "gamma-rule".into(),
+                    expected_sha256: Some(baseline),
+                },
+            )
+            .await;
+        assert!(!stale.ok);
+        assert_eq!(stale.error.unwrap().code, ErrorCode::VersionConflict);
+        let body = fs::read_to_string(proj.join("docs/rules.md")).unwrap();
+        assert!(body.contains("beta-rule"));
+        assert!(!body.contains("gamma-rule"));
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(proj);
+    }
+
+    #[tokio::test]
     async fn end_to_end_soft_governance_flow_and_phase1_engines_work() {
         let home = temp_dir("flow");
         let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("test")));
