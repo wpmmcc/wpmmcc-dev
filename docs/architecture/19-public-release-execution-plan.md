@@ -28,11 +28,11 @@
 
 | Gate | 范围 | 代码意图（文档看板） | 审计关闭 | 证据 / 产出 |
 |---|---|---|---|---|
-| **G0** | 规则与远程部署合法化（原 R01 → 方案 2） | **已落地**：AGENTS/DOC-00/09/compat/ARCH-18/panorama；`remote-deploy` 工作区切片 + go-nogo MCP/tplpkg/许可证断言 | 待证据回写 06 | Secret-Broker 最小切片；脱敏回归 |
-| **G1** | 数据安全 **R02** + 假回滚 **R07** | **已落地**：双库/单侧未来水位 Fail-Closed 单测；覆盖导入恢复失败文案 | 自动化：`verify-release-gates-nonsign.py` + `cargo test` R02 | 仍须 06 人工勾销 |
-| **G2** | 官网下载 **R03** + 静态冷装 **R09** | **已落地**：访客 DesktopDownloadPanel + `/releases/manifest.json`（本机同域可读，**不依赖 Clash**；`available:false` 属 G3 未签，非网络故障）；ops 空卷冷装 §5 | 待证据回写 06 | 访客安装区；`portal_dist` / releases；N→N+1→N |
-| **G3** | 同一候选六平台签名 **R04** | **文档/清单就绪；签名与公证待密钥** | 待密钥+真机证据 | [ARCH-20](./20-signed-six-platform-matrix.md) |
-| **G4** | UX / 并发 **F01–F06 + R05 + R11 + R06** | **已落地**：QR/同步/可见性/凭据绑定/退出文案；宿主端口；asset SHA；看板步骤「提缺陷」绑定卡+基线并在复验清勾选 | 待证据回写 06 | 支付 QR、刷新、发布、端口、文档冲突、真人验收 |
+| **G0** | 规则与远程部署合法化（原 R01 → 方案 2） | **已落地**：AGENTS/DOC-00/09/compat/ARCH-18/panorama；`remote-deploy` 工作区切片 + go-nogo MCP/tplpkg/许可证断言 | 自动化契约绿；06 正式勾销仍待签核 | Secret-Broker 最小切片；脱敏回归 |
+| **G1** | 数据安全 **R02** + 假回滚 **R07** | **已落地**：双库/单侧未来水位 Fail-Closed 单测；覆盖导入恢复失败文案 | 自动化绿（见 §7）；06 正式勾销仍待签核 | `verify-release-gates-nonsign.py` + R02 cargo |
+| **G2** | 官网下载 **R03** + 静态冷装 **R09** | **已落地**：访客 DesktopDownloadPanel + `/releases/manifest.json`（本机同域可读，**不依赖 Clash**；`available:false` 属 G3 未签，非网络故障）；ops 空卷冷装 §5 | 自动化绿（UI/E2E/契约）；签名资产仍属 G3 | 访客安装区；`portal_dist` / releases；N→N+1→N |
+| **G3** | 同一候选六平台签名 **R04** | **文档/清单就绪；签名与公证待密钥** | 待密钥+真机证据（本轮刻意排除） | [ARCH-20](./20-signed-six-platform-matrix.md) |
+| **G4** | UX / 并发 **F01–F06 + R05 + R11 + R06** | **已落地**：QR/同步/可见性/凭据绑定/退出文案；宿主端口；asset SHA；看板步骤「提缺陷」绑定卡+基线并在复验清勾选 | 自动化绿（见 §7）；真人走通仍待 | 支付 QR、刷新、发布、端口、文档冲突、真人验收 |
 | **G5** | 付费 / 协作单独签核 | **与免费桌面分离；不挡本终点** | 单独台账 | [ARCH-21](./21-paid-collab-separate-signoff.md) |
 
 ```mermaid
@@ -107,8 +107,24 @@ flowchart LR
 - 运维交接细节：[ops-dr-runbook.md](../ops-dr-runbook.md)「Portal / releases 空卷冷装交接」。
 - Manifest 示例：[apps/web-portal/public/releases/manifest.example.json](../../apps/web-portal/public/releases/manifest.example.json)。
 
+## 7. 非签名自动化验证（本轮）
+
+**范围：** 除 **R04 生产签名** 与 **真人走通** 外，其余挡免费桌面的 R/F 用模拟 + 现有 Portal UI 架构断言 + GitHub Runner 验证。
+
+| 层 | 入口 | 覆盖 |
+|---|---|---|
+| 源码契约 + 相关 cargo | `python3 scripts/verify-release-gates-nonsign.py`（CI Fast 步骤） | R01–R03、R05–R07、R09、R11、F01–F06、G0/G5 文档锚点 |
+| Portal 单元 | `pnpm --filter wpmmcc-web-portal test`（含 `tests/desktop-download.test.mjs`） | R03 manifest / 面板接线 |
+| Portal CDP E2E | `scripts/run-web-portal-browser-e2e.py`（CI Fast / Nightly） | 访客下载区 R03、退出文案 F06 |
+| core-bus | `cargo test -p core-bus r11_asset_upsert_baseline_conflict_rejects_stale_sha` | R11 旧 SHA 冲突拒写 |
+| Runner 无签名打包 | `Release 6-Platform Matrix` `workflow_dispatch`（非 `v*` 签发表） | 六平台产物链路，**不含**公证/签名 |
+
+**本地一次绿：** `88b7044` 上 `verify-release-gates-nonsign.py --skip-cargo` → `21 passed` / `RELEASE_GATES_NONSIGN_OK`。  
+**Runner：** CI Fast Gates `workflow_dispatch` → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47866746219 （head `88b7044`）；六平台无签名矩阵（前序 commit）→ https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47865128672 。
+
 ## 修订记录
 
 | 日期 | 说明 |
 |---|---|
+| 2026-12-08 | §7：非签名自动化（模拟/UI/Runner）；G0–G4 审计列区分「自动化绿」与正式勾销 |
 | 2026-12-07 | 初稿：公开免费桌面 DoD、G0–G5、R/F 对照、ARCH-14/18 关系与执行顺序 |

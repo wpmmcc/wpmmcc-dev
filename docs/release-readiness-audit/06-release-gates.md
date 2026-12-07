@@ -2,8 +2,18 @@
 
 **结论：当前工作区不放行公开下载或全面公测。** 可以继续内部开发和隔离验证。以下按影响排序，不把没有实测的能力写成产品必然失效。P0 是此次公开承诺的阻断；P1 在启用相应功能/人群前关闭，否则缩小公开范围；P2 是维护或体验债。负责人是建议的责任角色，不是指派给具体个人。E 编号对应[实测记录](05-verification.md)。
 
-**工程修复跟踪（不等于本台账已关闭）：** 公开发布收敛实现见 [ARCH-19](../architecture/19-public-release-execution-plan.md)。截至本回写：R01 上位规则已改为 Secret-Broker 合法化（方案 2）；R02 Fail-Closed 单测已覆盖双库/单侧未来水位；R07 回滚文案区分已恢复/恢复失败；R03/R09 Portal 下载区与空卷冷装手册已落地（`scripts/build-portal-release.sh`）；签名包仍待 G3 密钥，回填用 `scripts/fill-releases-manifest.py`；R05 跨 Profile 宿主端口台账（单测绿）；R11 `expected_sha256`；R06 协议字段 + 看板步骤「提缺陷」绑定 + 复验清勾选；F01–F06 桌面/官网路径已改。**自动化验证（不含生产签名 R04）：** `python3 scripts/verify-release-gates-nonsign.py`（已挂 CI Fast）覆盖 R01–R03/R05–R07/R09/R11/F01–F06 的源码契约 + 关键单测；Portal CDP E2E 增加 R03 访客下载区与 F06 退出文案断言。六平台无签名打包仍走 `workflow_dispatch`。  
-**下一闸：** Runner/本地自动化绿 →（正式发布前）签名 Secrets + `v*` tag → 回填 manifest → 真人走通 → 勾销本表 P0。
+**工程修复跟踪（不等于本台账已关闭）：** 公开发布收敛实现见 [ARCH-19](../architecture/19-public-release-execution-plan.md) §7。截至本回写：R01 上位规则已改为 Secret-Broker 合法化（方案 2）；R02 Fail-Closed 单测已覆盖双库/单侧未来水位；R07 回滚文案区分已恢复/恢复失败；R03/R09 Portal 下载区与空卷冷装手册已落地（`scripts/build-portal-release.sh`）；签名包仍待 G3 密钥，回填用 `scripts/fill-releases-manifest.py`；R05 跨 Profile 宿主端口台账（单测绿）；R11 `expected_sha256` + `r11_asset_upsert_baseline_conflict_rejects_stale_sha`；R06 协议字段 + 看板步骤「提缺陷」绑定 + 复验清勾选；F01–F06 桌面/官网路径已改。  
+**自动化验证（刻意不含生产签名 R04 / 真人走通）：**
+
+| 手段 | 证据 |
+|---|---|
+| 源码契约套件 | `scripts/verify-release-gates-nonsign.py` 挂 CI Fast；本地 `88b7044` → `21 passed` / `RELEASE_GATES_NONSIGN_OK` |
+| Portal UI 单测 | `apps/web-portal/tests/desktop-download.test.mjs`（R03） |
+| Portal CDP E2E | `run-web-portal-browser-e2e.py` 断言访客下载区 + F06 退出文案 |
+| CI Fast Gates | https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47866746219 （`88b7044`） |
+| 六平台无签名矩阵 | https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47865128672 （`workflow_dispatch`，非 `v*`） |
+
+**下一闸：** CI Fast / 六平台 Runner 结论回写本表 →（正式发布前）签名 Secrets + `v*` tag → 回填 manifest → 真人走通 → 勾销本表 P0。
 
 ## P0：先过这四关
 
