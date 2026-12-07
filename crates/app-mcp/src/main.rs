@@ -820,6 +820,9 @@ mod tests {
                 repro_steps: Some("Run cargo build".into()),
                 fix_summary_plain: None,
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let created: serde_json::Value = serde_json::from_str(&created_raw).unwrap();
@@ -843,6 +846,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: None,
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let claim1: serde_json::Value = serde_json::from_str(&claim1_raw).unwrap();
@@ -871,6 +877,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: None,
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let claim2: serde_json::Value = serde_json::from_str(&claim2_raw).unwrap();
@@ -926,6 +935,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: None,
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let created: serde_json::Value = serde_json::from_str(&created_raw).unwrap();
@@ -947,6 +959,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: None,
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let claim_a: serde_json::Value = serde_json::from_str(&claim_a_raw).unwrap();
@@ -970,6 +985,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: Some("Unauthorized fix".into()),
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let hijack_resolve: serde_json::Value = serde_json::from_str(&hijack_resolve_raw).unwrap();
@@ -992,6 +1010,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: Some("Fixed by owner session".into()),
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let ok_resolve: serde_json::Value = serde_json::from_str(&ok_resolve_raw).unwrap();
@@ -1156,6 +1177,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: None,
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let vcs_raw = srv
