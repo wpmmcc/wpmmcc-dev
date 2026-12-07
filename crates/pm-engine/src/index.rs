@@ -90,6 +90,7 @@ where
     let lock_path = dir.join("port_leases.lock");
     let lock_file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)?;
@@ -161,12 +162,12 @@ fn host_register_port(
     with_host_port_registry(|store| {
         // Drop previous lease for this service if port changed.
         store.leases.retain(|_, v| v != &key);
-        if let Some(existing) = store.leases.get(&port) {
-            if existing != &key {
-                return Err(PmError::LockBusy(format!(
-                    "宿主端口 {port} 已被其他 Profile/项目预约（{existing}）"
-                )));
-            }
+        if let Some(existing) = store.leases.get(&port)
+            && existing != &key
+        {
+            return Err(PmError::LockBusy(format!(
+                "宿主端口 {port} 已被其他 Profile/项目预约（{existing}）"
+            )));
         }
         store.leases.insert(port, key.clone());
         store.updated_at.insert(key, now_unix_secs());

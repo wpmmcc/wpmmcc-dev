@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Release Binary IPC & UI-E2E Strip Verifier for `wpmmcc-desktop` (Section 8.4).
 
-Verifies that a release `wpmmcc-desktop` binary has stripped all debug/UI-E2E
-CLI flags and Tauri IPC commands (`--ui-e2e`, `finish_ui_e2e`,
-`emit_e2e_native_probes`, `build_native_ui_e2e_script`, `write_ui_e2e_report`,
-`exit_ui_e2e_with_fallback`), both statically (binary byte scan + `nm`/`objdump`
-symbol inspection when available) and dynamically (runtime probes under an
-isolated temp HOME and ephemeral `--profile`).
+Verifies that a release `wpmmcc-desktop` binary has stripped debug/UI-E2E
+Tauri IPC hooks (`finish_ui_e2e`, `emit_e2e_native_probes`,
+`build_native_ui_e2e_script`, `write_ui_e2e_report`, `exit_ui_e2e_with_fallback`),
+both statically (binary byte scan + `nm`/`objdump` symbol inspection when
+available) and dynamically (runtime probes under an isolated temp HOME and
+ephemeral `--profile`). The CLI flag `--ui-e2e` may remain as a fail-closed
+rejector (GAP-FLOW-02); runtime probes assert exit 2 without touching reports.
 
 Usage:
   python3 scripts/verify-release-strip.py
@@ -38,7 +39,8 @@ sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 FORBIDDEN_BYTE_TOKENS: tuple[bytes, ...] = (
-    b"--ui-e2e",
+    # `--ui-e2e` is intentionally retained for fail-closed rejection on release
+    # builds; runtime probes below assert it never activates E2E hooks.
     b"finish_ui_e2e",
     b"emit_e2e_native_probes",
     b"build_native_ui_e2e_script",
