@@ -85,10 +85,10 @@ fn host_port_registry_armed() -> bool {
     {
         // Unit/integration tests share one process and preferred-port fixtures (e.g. 18332).
         // Cross-profile host registry is only active when an override dir is armed (R05 test).
-        if let Ok(guard) = HOST_PORT_DIR_OVERRIDE.lock() {
-            return guard.is_some();
-        }
-        return false;
+        HOST_PORT_DIR_OVERRIDE
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
     }
     #[cfg(not(test))]
     {
