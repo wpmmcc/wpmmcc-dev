@@ -8052,6 +8052,7 @@ impl CommandBus {
         Ok((serde_json::to_value(&rec).unwrap(), vec![]))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_asset_upsert(
         &self,
         root: &Path,
@@ -8104,23 +8105,23 @@ impl CommandBus {
         };
 
         // R11: optimistic concurrency — refuse silent overwrite of a diverged baseline.
-        if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-            if target.is_file() {
-                let current = fs::read(&target).map_err(|e| {
-                    internal_err(&format!("读取资产 {rel} 以校验基线失败: {e}"))
-                })?;
-                let actual = sha256_hex_bytes(&current);
-                if !actual.eq_ignore_ascii_case(expected) {
-                    return Err(CommandError {
-                        code: ErrorCode::VersionConflict,
-                        message: format!(
-                            "文档冲突：磁盘内容 SHA-256={actual} 与提交基线 {expected} 不一致，拒绝静默覆盖"
-                        ),
-                        hint: "请重新读取文档、合并双方改动后再次保存，并带上最新 expected_sha256。"
-                            .to_string(),
-                        retryable: false,
-                    });
-                }
+        if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty())
+            && target.is_file()
+        {
+            let current = fs::read(&target).map_err(|e| {
+                internal_err(&format!("读取资产 {rel} 以校验基线失败: {e}"))
+            })?;
+            let actual = sha256_hex_bytes(&current);
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(CommandError {
+                    code: ErrorCode::VersionConflict,
+                    message: format!(
+                        "文档冲突：磁盘内容 SHA-256={actual} 与提交基线 {expected} 不一致，拒绝静默覆盖"
+                    ),
+                    hint: "请重新读取文档、合并双方改动后再次保存，并带上最新 expected_sha256。"
+                        .to_string(),
+                    retryable: false,
+                });
             }
         }
 

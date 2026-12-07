@@ -120,7 +120,7 @@ flowchart LR
 | Runner 无签名打包 | `Release 6-Platform Matrix` `workflow_dispatch`（非 `v*` 签发表） | 六平台产物链路，**不含**公证/签名 |
 
 **本地一次绿：** `verify-release-gates-nonsign.py --skip-cargo` → `21 passed` / `RELEASE_GATES_NONSIGN_OK`（`88b7044`+后续）。  
-**Runner：** 当前重跑 head `417c6ee`：CI Fast → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47876936762 ；六平台无签名矩阵 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47876945740 。前序失败：`47866746219` cargo deny advisories；`47870726351`/`47873097703` 桌面 CJK/Portal TS；`47865128672` release-strip 仍按「忽略 --ui-e2e」断言（已改为 fail-closed）。
+**Runner：** 当前重跑 head `52197c9`：CI Fast → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47885189679 ；六平台无签名矩阵 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47885196076 。前序失败链：deny advisories → 桌面 CJK/Portal TS → bindings drift → clippy R05 / strip `--ui-e2e` 字面量（已修）。
 
 ## 修订记录
 

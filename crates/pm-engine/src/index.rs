@@ -40,10 +40,10 @@ struct HostPortLeaseFile {
 fn host_port_registry_dir() -> PathBuf {
     #[cfg(test)]
     {
-        if let Ok(guard) = HOST_PORT_DIR_OVERRIDE.lock() {
-            if let Some(path) = guard.as_ref() {
-                return path.clone();
-            }
+        if let Ok(guard) = HOST_PORT_DIR_OVERRIDE.lock()
+            && let Some(path) = guard.as_ref()
+        {
+            return path.clone();
         }
     }
     if let Some(dir) = std::env::var_os("WPMMCC_HOST_STATE_DIR") {
