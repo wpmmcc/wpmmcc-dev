@@ -120,7 +120,7 @@ flowchart LR
 | Runner 无签名打包 | `Release 6-Platform Matrix` `workflow_dispatch`（非 `v*` 签发表） | 六平台产物链路，**不含**公证/签名 |
 
 **本地一次绿：** `verify-release-gates-nonsign.py --skip-cargo` → `21 passed` / `RELEASE_GATES_NONSIGN_OK`（`88b7044`+后续）。  
-**Runner：** 当前重跑 head `52197c9`：CI Fast → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47885189679 ；六平台无签名矩阵 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47885196076 。前序失败链：deny advisories → 桌面 CJK/Portal TS → bindings drift → clippy R05 / strip `--ui-e2e` 字面量（已修）。
+**Runner：** 六平台无签名矩阵已绿 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47890377186（）；CI Fast 重跑 head  → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47906021717 。
 
 ## 修订记录
 
