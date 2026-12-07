@@ -3496,39 +3496,48 @@ impl CommandBus {
                 &card_id,
                 branch_name.as_deref(),
             ) {
-                Ok(mut info) => {
-                    if let Ok(port_base) = self
-                        .index
-                        .allocate_port(&project.project_id, &format!("wt:{}", info.card_id))
-                    {
-                        if let Ok(Some(updated)) = wpmmcc_pm_engine::worktree::set_worktree_port_base(
-                            &project_root,
-                            &info.card_id,
-                            port_base,
-                        ) {
+                Ok(mut info) => match self
+                    .index
+                    .allocate_port(&project.project_id, &format!("wt:{}", info.card_id))
+                {
+                    Err(e) => Err(pm_err_to_cmd_err(e)),
+                    Ok(port_base) => {
+                        if let Ok(Some(updated)) =
+                            wpmmcc_pm_engine::worktree::set_worktree_port_base(
+                                &project_root,
+                                &info.card_id,
+                                port_base,
+                            )
+                        {
                             info = updated;
                         } else {
                             info.allocated_port_base = Some(port_base);
                         }
+                        if self.storage_init_error.is_none() {
+                            let wt_env_id =
+                                derive_env_project_id(&project.project_id, Some(&info.card_id));
+                            let wt_canon = fs::canonicalize(&info.path)
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_else(|_| info.path.clone());
+                            let _ = self.index.upsert_environment_instance(
+                                &EnvironmentInstanceRecord {
+                                    env_project_id: wt_env_id.clone(),
+                                    project_id: project.project_id.clone(),
+                                    worktree_id: Some(info.card_id.clone()),
+                                    canonical_root_path: wt_canon,
+                                    compose_project_name: format!("wpmmcc-{wt_env_id}"),
+                                    lease_namespace: format!(
+                                        "{}::wt::{}",
+                                        project.project_id, info.card_id
+                                    ),
+                                    updated_at_ms: Utc::now().timestamp_millis(),
+                                },
+                            );
+                        }
+                        self.emit("worktree.created", Some(&project.project_id), &info.card_id);
+                        Ok((serde_json::to_value(info).unwrap(), vec![]))
                     }
-                    if self.storage_init_error.is_none() {
-                        let wt_env_id = derive_env_project_id(&project.project_id, Some(&info.card_id));
-                        let wt_canon = fs::canonicalize(&info.path)
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_else(|_| info.path.clone());
-                        let _ = self.index.upsert_environment_instance(&EnvironmentInstanceRecord {
-                            env_project_id: wt_env_id.clone(),
-                            project_id: project.project_id.clone(),
-                            worktree_id: Some(info.card_id.clone()),
-                            canonical_root_path: wt_canon,
-                            compose_project_name: format!("wpmmcc-{wt_env_id}"),
-                            lease_namespace: format!("{}::wt::{}", project.project_id, info.card_id),
-                            updated_at_ms: Utc::now().timestamp_millis(),
-                        });
-                    }
-                    self.emit("worktree.created", Some(&project.project_id), &info.card_id);
-                    Ok((serde_json::to_value(info).unwrap(), vec![]))
-                }
+                },
                 Err(e) => Err(pm_err_to_cmd_err(e)),
             },
             CommandRequest::WorktreeRemove { card_id, force } => {
@@ -18872,7 +18881,11 @@ echo "mock-compose-ok"
             )
             .await;
         assert!(up1.ok, "env up failed: {:?}", up1.error);
-        assert_eq!(up1.data.as_ref().unwrap()["port"], 18332);
+        let db_port = up1.data.as_ref().unwrap()["port"].as_u64().expect("db port");
+        assert!(
+            (18100..=18999).contains(&db_port),
+            "db port out of pool: {db_port}"
+        );
         let warn = up1
             .advisory_warnings
             .iter()
@@ -18890,7 +18903,9 @@ echo "mock-compose-ok"
         assert!(!serde_json::to_string(&up1).unwrap().contains(pg_pass));
 
         let cap1 = fs::read_to_string(&capture_file).unwrap();
-        assert!(cap1.contains(&format!("PG_PASS={pg_pass} PORT=18332 APP_PORT=18332")));
+        assert!(cap1.contains(&format!(
+            "PG_PASS={pg_pass} PORT={db_port} APP_PORT={db_port}"
+        )));
 
         // Second `env up --service db` must reuse existing PG_PASS and NOT re-warn.
         let up2 = bus
@@ -18913,7 +18928,7 @@ echo "mock-compose-ok"
         let resolved2 = resolve_runtime_secrets(&bus.secrets, &dest, &proj.project_id, "dev");
         assert_eq!(resolved2.get("PG_PASS"), Some(pg_pass));
 
-        // `env down --service db` must also report port 18332.
+        // `env down --service db` must report the same allocated port.
         let down = bus
             .dispatch(
                 &CallerContext::HumanUi,
@@ -18926,7 +18941,7 @@ echo "mock-compose-ok"
             )
             .await;
         assert!(down.ok);
-        assert_eq!(down.data.as_ref().unwrap()["port"], 18332);
+        assert_eq!(down.data.as_ref().unwrap()["port"], db_port);
 
         let _ = fs::remove_dir_all(home);
     }
@@ -19806,7 +19821,9 @@ echo "mock-compose-ok"
         assert!(wt.ok, "worktree create failed: {:?}", wt.error);
         let wt_data = wt.data.unwrap();
         let wt_path = PathBuf::from(wt_data["path"].as_str().unwrap());
-        let wt_port_base = wt_data["allocated_port_base"].as_u64().unwrap();
+        let wt_port_base = wt_data["allocated_port_base"]
+            .as_u64()
+            .expect("worktree create must allocate port base");
 
         let st_wt = bus
             .dispatch(

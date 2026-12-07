@@ -1,6 +1,8 @@
 //! Reconstructible SQLite WAL + FTS5 local query index (`index.sqlite`)
 //! and authoritative runtime control store (`control.sqlite`).
 
+#[cfg(test)]
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -40,10 +42,10 @@ struct HostPortLeaseFile {
 fn host_port_registry_dir() -> PathBuf {
     #[cfg(test)]
     {
-        if let Ok(guard) = HOST_PORT_DIR_OVERRIDE.lock()
-            && let Some(path) = guard.as_ref()
-        {
-            return path.clone();
+        // Thread-local so parallel cargo tests cannot arm each other's host registry.
+        let override_dir = HOST_PORT_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
+        if let Some(path) = override_dir {
+            return path;
         }
     }
     if let Some(dir) = std::env::var_os("WPMMCC_HOST_STATE_DIR") {
@@ -57,7 +59,9 @@ fn host_port_registry_dir() -> PathBuf {
 }
 
 #[cfg(test)]
-static HOST_PORT_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+thread_local! {
+    static HOST_PORT_DIR_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
 
 fn host_lease_key(host_ns: &str, project_id: &str, service_id: &str) -> String {
     format!("{host_ns}::{project_id}::{service_id}")
@@ -83,12 +87,8 @@ fn now_unix_secs() -> u64 {
 fn host_port_registry_armed() -> bool {
     #[cfg(test)]
     {
-        // Unit/integration tests share one process and preferred-port fixtures (e.g. 18332).
-        // Cross-profile host registry is only active when an override dir is armed (R05 test).
-        HOST_PORT_DIR_OVERRIDE
-            .lock()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false)
+        // Cross-profile host registry is only active when this thread armed an override (R05).
+        HOST_PORT_DIR_OVERRIDE.with(|cell| cell.borrow().is_some())
     }
     #[cfg(not(test))]
     {
@@ -3975,10 +3975,9 @@ mod tests {
         let home = Guard::new("r05-host-ports");
         let host_dir = home.0.join("host-state");
         fs::create_dir_all(&host_dir).unwrap();
-        {
-            let mut guard = HOST_PORT_DIR_OVERRIDE.lock().unwrap();
-            *guard = Some(host_dir.clone());
-        }
+        HOST_PORT_DIR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = Some(host_dir.clone());
+        });
         let a_dir = home.0.join(".wpmmcc-dev-profile-a");
         let b_dir = home.0.join(".wpmmcc-dev-profile-b");
         fs::create_dir_all(&a_dir).unwrap();
@@ -4001,9 +4000,8 @@ mod tests {
         );
         a.release_port_leases("proj_a").unwrap();
         b.release_port_leases("proj_b").unwrap();
-        {
-            let mut guard = HOST_PORT_DIR_OVERRIDE.lock().unwrap();
-            *guard = None;
-        }
+        HOST_PORT_DIR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
     }
 }
