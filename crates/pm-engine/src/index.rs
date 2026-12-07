@@ -80,10 +80,30 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn host_port_registry_armed() -> bool {
+    #[cfg(test)]
+    {
+        // Unit/integration tests share one process and preferred-port fixtures (e.g. 18332).
+        // Cross-profile host registry is only active when an override dir is armed (R05 test).
+        if let Ok(guard) = HOST_PORT_DIR_OVERRIDE.lock() {
+            return guard.is_some();
+        }
+        return false;
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
 fn with_host_port_registry<T, F>(f: F) -> Result<T, PmError>
 where
     F: FnOnce(&mut HostPortLeaseFile) -> Result<T, PmError>,
 {
+    if !host_port_registry_armed() {
+        let mut empty = HostPortLeaseFile::default();
+        return f(&mut empty);
+    }
     let dir = host_port_registry_dir();
     fs::create_dir_all(&dir)?;
     let path = dir.join(HOST_PORT_LEASES_FILE);
