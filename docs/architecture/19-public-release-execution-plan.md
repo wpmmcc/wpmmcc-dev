@@ -119,8 +119,8 @@ flowchart LR
 | core-bus | `cargo test -p core-bus r11_asset_upsert_baseline_conflict_rejects_stale_sha` | R11 旧 SHA 冲突拒写 |
 | Runner 无签名打包 | `Release 6-Platform Matrix` `workflow_dispatch`（非 `v*` 签发表） | 六平台产物链路，**不含**公证/签名 |
 
-**本地一次绿：** `88b7044` 上 `verify-release-gates-nonsign.py --skip-cargo` → `21 passed` / `RELEASE_GATES_NONSIGN_OK`。  
-**Runner：** CI Fast Gates `workflow_dispatch` → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47866746219 （head `88b7044`）；六平台无签名矩阵（前序 commit）→ https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47865128672 。
+**本地一次绿：** `verify-release-gates-nonsign.py --skip-cargo` → `21 passed` / `RELEASE_GATES_NONSIGN_OK`（`88b7044`+后续）。  
+**Runner：** CI Fast `47866746219`（`88b7044`）在 `cargo deny` 因 `serde_json` RUSTSEC-2026-0649/0650 与 yanked `pin-project-lite` 失败，未跑到 nonsign 步骤；已在 `358ed9d` 升依赖并重跑 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47870726351 。六平台无签名矩阵 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47865128672 。
 
 ## 修订记录
 

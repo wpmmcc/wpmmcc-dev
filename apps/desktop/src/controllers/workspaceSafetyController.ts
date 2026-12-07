@@ -1138,7 +1138,10 @@ export function createWorkspaceSafetyController(
             ) {
               updateState({
                 publishing: false,
-                publishError: `验证凭据绑定版本 ${state.publishValidationBoundVersion} 与当前包版本 ${verVal} 不一致；请重新验证本包后再发布。`,
+                publishError: tr("safetyTplPublishValidationVersionMismatch", {
+                  bound: state.publishValidationBoundVersion,
+                  current: verVal,
+                }),
               });
               return;
             }

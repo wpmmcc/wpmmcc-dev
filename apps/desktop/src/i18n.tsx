@@ -1558,6 +1558,8 @@ export const MESSAGES = {
   safetyTplPublishConfirmDesc: "将把打包好的 .tplpkg 与（若有）校验报告上传到您当前登录的 Cloud API；绝不上传明文密钥或 Git 私密历史。",
   safetyTplPublishDone: "发布成功：{id}（v{version} · 状态：{status}）",
   safetyTplPublishFail: "发布失败：{message}",
+  safetyTplPublishValidationVersionMismatch:
+    "验证凭据绑定版本 {bound} 与当前包版本 {current} 不一致；请重新验证本包后再发布。",
   safetyTplUpgradeNeedSelection: "请至少勾选一项冲突解决、新增路径、删除路径、重命名迁移或允许更换签名。",
   registrySyncOfficialBtn: "从官网自动同步 (Ed25519 验签)",
   registrySyncingOfficialBtn: "官网同步中...",
@@ -3216,6 +3218,8 @@ export const MESSAGES = {
   safetyTplPublishConfirmDesc: "Uploads your packed .tplpkg and validation bundle (if provided) to your logged-in Cloud API; never uploads plaintext secrets or Git history.",
   safetyTplPublishDone: "Published to Cloud: {id} (v{version} · {status})",
   safetyTplPublishFail: "Cloud publish failed: {message}",
+  safetyTplPublishValidationVersionMismatch:
+    "Validation credentials are bound to version {bound}, but the current package is {current}. Re-validate this package before publishing.",
   safetyTplUpgradeNeedSelection: "Select at least one conflict resolution, pending path, removed path, rename, or signer change confirmation.",
   registrySyncOfficialBtn: "Sync Official Bundle (Ed25519)",
   registrySyncingOfficialBtn: "Syncing Official...",
