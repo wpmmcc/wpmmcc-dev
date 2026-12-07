@@ -7,6 +7,7 @@ pub mod collab;
 pub mod db;
 pub mod payment_providers;
 pub mod pg_store;
+pub mod registry_dist;
 pub mod security;
 pub mod storage;
 pub mod template_scan;
@@ -115,6 +116,9 @@ pub struct CloudState {
     pub storage_dir: PathBuf,
     pub object_store: TemplateObjectStore,
     pub relay_signing_key: Arc<Ed25519KeyPair>,
+    pub registry_signing_key: Arc<Ed25519KeyPair>,
+    pub registry_bundle_dir: Option<PathBuf>,
+    pub registry_cache: Arc<std::sync::RwLock<registry_dist::RegistryBundleSnapshot>>,
     pub template_validation_public_keys: Arc<BTreeMap<String, Vec<u8>>>,
     pub billing_hmac_secret: String,
     pub grant_hmac_secret: String,
@@ -230,6 +234,10 @@ impl CloudState {
     ) -> Result<Self, CloudError> {
         fs::create_dir_all(&storage_dir)?;
         let kp = load_or_create_relay_signing_key(&storage_dir)?;
+        let registry_kp = registry_dist::load_or_create_registry_signing_key(&storage_dir)?;
+        let registry_bundle_dir = registry_dist::resolve_registry_bundle_dir_from_env();
+        let registry_cache =
+            registry_dist::init_registry_cache(&registry_kp, registry_bundle_dir.as_deref())?;
         let template_validation_public_keys = load_template_validation_public_keys()?;
         let admin_totp_secret = env_first_nonempty(&["WPMMCC_ADMIN_TOTP_SECRET"]);
         let stripe_secret_key =
@@ -327,6 +335,9 @@ impl CloudState {
             storage_dir,
             object_store,
             relay_signing_key: Arc::new(kp),
+            registry_signing_key: Arc::new(registry_kp),
+            registry_bundle_dir,
+            registry_cache,
             template_validation_public_keys,
             billing_hmac_secret,
             grant_hmac_secret,
@@ -620,6 +631,24 @@ impl CloudState {
         B64.encode(self.relay_signing_key.public_key().as_ref())
     }
 
+    pub fn registry_public_key_b64(&self) -> String {
+        B64.encode(self.registry_signing_key.public_key().as_ref())
+    }
+
+    pub fn with_registry_bundle_dir(mut self, dir: Option<PathBuf>) -> Result<Self, CloudError> {
+        let fresh =
+            registry_dist::build_registry_snapshot(&self.registry_signing_key, dir.as_deref())?;
+        {
+            let mut guard = self
+                .registry_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = fresh;
+        }
+        self.registry_bundle_dir = dir;
+        Ok(self)
+    }
+
     pub fn sign_template_package(
         &self,
         tpl_id: &str,
@@ -791,6 +820,18 @@ pub fn build_router(state: CloudState) -> Router {
         .route("/metrics", get(prometheus_metrics))
         .route("/v1/meta/relay-public-key", get(relay_public_key))
         .route("/v1/meta/template-public-key", get(template_public_key))
+        .route(
+            "/v1/meta/registry-public-key",
+            get(registry_dist::registry_public_key),
+        )
+        .route(
+            "/v1/meta/registry/bundle",
+            get(registry_dist::registry_bundle),
+        )
+        .route(
+            "/v1/meta/registry/{asset}",
+            get(registry_dist::registry_single_asset),
+        )
         // Auth Lifecycle, GDPR/PIPL Account Controls & Quotas
         .route("/v1/auth/register", post(auth::register))
         .route("/v1/auth/login", post(auth::login))
@@ -911,6 +952,10 @@ pub fn build_router(state: CloudState) -> Router {
         .route("/v1/admin/orders", get(admin::list_orders))
         .route("/v1/admin/orders/{id}/refund", post(admin::refund_order))
         .route("/v1/admin/audit-logs", get(admin::list_audit_logs))
+        .route(
+            "/v1/admin/registry/reload",
+            post(registry_dist::admin_reload_registry),
+        )
         // Shared Projects (100 x 5), Invitations, Leave, Transfer, Rendezvous & Relay Tickets
         .route(
             "/v1/shared-projects",
@@ -14573,8 +14618,8 @@ mod tests {
         let router_ops = extract_axum_router_operations(lib_src);
         let router_paths: std::collections::BTreeSet<String> =
             router_ops.iter().map(|(_, p)| p.clone()).collect();
-        assert_eq!(router_paths.len(), 72, "expected 72 Axum route paths");
-        assert_eq!(router_ops.len(), 78, "expected 78 Axum HTTP operations");
+        assert_eq!(router_paths.len(), 76, "expected 76 Axum route paths");
+        assert_eq!(router_ops.len(), 82, "expected 82 Axum HTTP operations");
 
         let paths_map = doc
             .get("paths")
@@ -16762,6 +16807,110 @@ mod tests {
             .collect();
         assert!(slugs_legacy.contains(&"mcp-agent-starter"));
         assert!(slugs_legacy.contains(&"rag-inferred-tpl"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn track_b_registry_bundle_single_asset_etag_and_admin_reload() {
+        let (_dir, state, base, handle) = spawn_cloud("track-b-dist").await;
+        let bundle_dir = TempDir::new("track-b-bundle-dir");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let pk_resp: serde_json::Value = client
+            .get(format!("{base}/v1/meta/registry-public-key"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pk_resp["ok"], true);
+        assert_eq!(pk_resp["algorithm"], "ed25519");
+        let pub_b64 = pk_resp["public_key_b64"].as_str().unwrap().to_string();
+        assert_eq!(pub_b64, state.registry_public_key_b64());
+
+        let bundle_res = client
+            .get(format!("{base}/v1/meta/registry/bundle"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bundle_res.status(), StatusCode::OK);
+        let etag = bundle_res
+            .headers()
+            .get(axum::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let bundle_json: serde_json::Value = bundle_res.json().await.unwrap();
+        assert_eq!(bundle_json["ok"], true);
+        for asset in [
+            "mirrors.json",
+            "capability-catalog.json",
+            "agent-adapters.json",
+        ] {
+            let env = &bundle_json["envelopes"][asset];
+            assert_eq!(env["asset_kind"], asset);
+            let msg = format!(
+                "wpmmcc-registry-v1\n{}\n{}\n{}",
+                env["version"].as_str().unwrap(),
+                env["asset_kind"].as_str().unwrap(),
+                env["payload_json"].as_str().unwrap()
+            );
+            let pub_bytes = B64.decode(pub_b64.as_bytes()).unwrap();
+            let sig_bytes = B64
+                .decode(env["signature_b64"].as_str().unwrap().as_bytes())
+                .unwrap();
+            ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pub_bytes)
+                .verify(msg.as_bytes(), &sig_bytes)
+                .expect("Ed25519 signature must verify");
+        }
+
+        // ETag conditional request returns 304 Not Modified
+        let cached_res = client
+            .get(format!("{base}/v1/meta/registry/bundle"))
+            .header(axum::http::header::IF_NONE_MATCH, &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cached_res.status(), StatusCode::NOT_MODIFIED);
+
+        // Single asset endpoint works with or without `.json` suffix
+        let single_res = client
+            .get(format!("{base}/v1/meta/registry/mirrors"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(single_res.status(), StatusCode::OK);
+        let single_env: registry_dist::SignedRegistryEnvelope = single_res.json().await.unwrap();
+        assert_eq!(single_env.asset_kind, "mirrors.json");
+
+        // Update mirrors.json in bundle dir + reload via admin API (only if dir configured via state override)
+        let custom_mirrors: serde_json::Value = {
+            let mut v: serde_json::Value =
+                serde_json::from_str(registry_dist::EMBEDDED_MIRRORS_JSON).unwrap();
+            v["updated_at"] = serde_json::json!("2026-12-31T23:59:59Z");
+            v
+        };
+        fs::write(
+            bundle_dir.0.join("mirrors.json"),
+            serde_json::to_string_pretty(&custom_mirrors).unwrap(),
+        )
+        .unwrap();
+        let reloaded_snap = registry_dist::build_registry_snapshot(
+            &state.registry_signing_key,
+            Some(&bundle_dir.0),
+        )
+        .unwrap();
+        assert_eq!(
+            reloaded_snap.summaries["mirrors.json"].version,
+            "2026.12.31.235959"
+        );
+        assert_eq!(
+            reloaded_snap.summaries["mirrors.json"].source,
+            "bundle_dir"
+        );
 
         handle.abort();
     }

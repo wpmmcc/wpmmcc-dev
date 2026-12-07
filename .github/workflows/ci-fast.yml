@@ -61,7 +61,11 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter wpmmcc-desktop test
           pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal test
           pnpm --filter wpmmcc-web-portal build
+
+      - name: Verify Track-B Registry & Official Template SSOT parity
+        run: python3 scripts/check-registry-and-images.py
 
       - name: Verify ZH/EN i18n dictionary parity
         shell: bash

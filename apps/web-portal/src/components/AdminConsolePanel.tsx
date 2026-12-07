@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import {
   adminRefundOrder,
+  adminReloadRegistry,
   adminUnsuspendTemplate,
   adminUploadOfficialTemplate,
   apiRequest,
@@ -1108,9 +1109,37 @@ export default function AdminConsolePanel({
               )}
 
               {overview && (
-                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                  <div className="mb-2 font-semibold text-slate-900">
-                    云端控制面原始概览指标 (/v1/admin/overview)
+                <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-slate-900">
+                      云端控制面原始概览指标 (/v1/admin/overview)
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="admin-reload-registry-btn"
+                      onClick={() => {
+                        const ctx = activeAuthContext();
+                        const authArg = ctx.mode === "session" ? ctx.token ?? "" : ctx.creds;
+                        void adminReloadRegistry(apiBase, authArg)
+                          .then((res) => {
+                            onNotify(
+                              `已重载官网 Track-B 注册表签名缓存 (ETag: ${res.etag})`,
+                              "success"
+                            );
+                            return loadAllAdminData(activeAuthContext(), true);
+                          })
+                          .catch((err) => {
+                            onNotify(
+                              err instanceof Error ? err.message : "重载 Track-B 缓存失败",
+                              "error"
+                            );
+                          });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-900 hover:bg-emerald-100"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      重载 Track-B 注册表签名缓存
+                    </button>
                   </div>
                   <pre className="max-h-72 overflow-auto rounded-xl bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
                     {JSON.stringify(overview, null, 2)}

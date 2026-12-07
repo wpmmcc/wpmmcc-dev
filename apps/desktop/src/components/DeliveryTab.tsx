@@ -6,9 +6,12 @@ import {
   Copy,
   History,
   PackageCheck,
+  RefreshCw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Wifi,
+  Wrench,
 } from "lucide-react";
 import { useI18n } from "../i18n";
 import {
@@ -16,27 +19,32 @@ import {
   resolveComposeProjectName,
 } from "../controllers/deliveryController";
 import {
+  checkMirrorCompat,
   dispatch,
+  fetchMirrorRouteStatus,
+  hasUiBridge,
+  isTauriRuntime,
+  MIRROR_PRESET_I18N_KEYS,
+  persistMirrorPreset,
   readMirrorPreset,
+  resolveMirrorResource,
   subscribeMirrorPreset,
-  writeMirrorPreset,
+  syncOfficialRegistry,
   type DeployHistoryRecordDto,
   type DeployHistoryReportDto,
+  type MirrorCompatReportDto,
   type MirrorPreset,
   type MirrorRaceDto,
+  type MirrorResolveReportDto,
+  type MirrorRouteStatusReportDto,
   type PreflightReportDto,
+  type RegistryOfficialSyncReportDto,
+  type RegistryRefreshReportDto,
 } from "../services/bridge";
 import ConfirmL3Modal from "./ConfirmL3Modal";
+import RemoteDeployPanel from "./RemoteDeployPanel";
 
-interface RegistryRefreshReportDto {
-  asset_kind: string;
-  version: string;
-  installed_path: string;
-  sha256: string;
-  verified_ed25519: boolean;
-}
-
-export type DeliverySection = "delivery" | "mirror" | "registry" | "guides";
+export type DeliverySection = "delivery" | "remote" | "mirror" | "registry" | "guides";
 
 interface Props {
   projectDir: string;
@@ -84,6 +92,7 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
   const { t, locale } = useI18n();
   const show = (sec: DeliverySection) => !sections || sections.includes(sec);
   const showDelivery = show("delivery");
+  const showRemote = show("remote") || show("delivery");
   const showMirror = show("mirror");
   const showRegistry = show("registry");
   const showGuides = show("guides");
@@ -100,10 +109,24 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
   const [mirrorPreset, setMirrorPreset] = useState<MirrorPreset>(() => readMirrorPreset());
   const [mirrorRacing, setMirrorRacing] = useState(false);
   const [mirrorResult, setMirrorResult] = useState<MirrorRaceDto | null>(null);
+  const [routeStatus, setRouteStatus] = useState<MirrorRouteStatusReportDto | null>(null);
+  const [resolveKind, setResolveKind] = useState("runtime");
+  const [resolveQuery, setResolveQuery] = useState("node");
+  const [resolveVersion, setResolveVersion] = useState("");
+  const [resolveCuda, setResolveCuda] = useState("");
+  const [resolvingMirror, setResolvingMirror] = useState(false);
+  const [resolveReport, setResolveReport] = useState<MirrorResolveReportDto | null>(null);
+  const [resolveError, setResolveError] = useState<string | null>(null);
+  const [checkingCompat, setCheckingCompat] = useState(false);
+  const [compatReport, setCompatReport] = useState<MirrorCompatReportDto | null>(null);
   const [registryUrl, setRegistryUrl] = useState("");
   const [registryPubkey, setRegistryPubkey] = useState("");
   const [registryBusy, setRegistryBusy] = useState(false);
   const [registryResult, setRegistryResult] = useState<RegistryRefreshReportDto | null>(null);
+  const [officialSyncBusy, setOfficialSyncBusy] = useState(false);
+  const [officialSyncResult, setOfficialSyncResult] = useState<RegistryOfficialSyncReportDto | null>(
+    null
+  );
   const [registryError, setRegistryError] = useState<string | null>(null);
   const [deployHistory, setDeployHistory] = useState<DeployHistoryRecordDto[]>([]);
   const [corruptHistoryWarning, setCorruptHistoryWarning] = useState<string | null>(null);
@@ -271,6 +294,55 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
     return subscribeMirrorPreset(setMirrorPreset);
   }, []);
 
+  const refreshRouteStatus = async (probe = false) => {
+    const next = await fetchMirrorRouteStatus(probe);
+    if (next) {
+      setRouteStatus(next);
+    }
+  };
+
+  const handleSmartResolve = async () => {
+    if (!resolveQuery.trim()) return;
+    setResolvingMirror(true);
+    setResolveError(null);
+    try {
+      const { report, error } = await resolveMirrorResource({
+        kind: resolveKind,
+        query: resolveQuery.trim(),
+        version: resolveVersion.trim() || null,
+        preset: mirrorPreset,
+        cuda: resolveKind === "pytorch" && resolveCuda.trim() ? resolveCuda.trim() : null,
+      });
+      if (report) {
+        setResolveReport(report);
+      } else if (error) {
+        setResolveError(error);
+      }
+    } finally {
+      setResolvingMirror(false);
+    }
+  };
+
+  const handleCompatCheck = async (checkRemote = false) => {
+    setCheckingCompat(true);
+    try {
+      const report = await checkMirrorCompat(projectDir.trim() ? projectDir : null, {
+        checkRemote,
+        preset: mirrorPreset,
+      });
+      if (report) {
+        setCompatReport(report);
+      }
+    } finally {
+      setCheckingCompat(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!showMirror) return;
+    void refreshRouteStatus(false);
+  }, [showMirror, mirrorPreset]);
+
   const handleRaceMirrors = async () => {
     setMirrorRacing(true);
     try {
@@ -281,6 +353,7 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
       if (res.ok && res.data) {
         setMirrorResult(res.data as MirrorRaceDto);
       }
+      await refreshRouteStatus(false);
     } finally {
       setMirrorRacing(false);
     }
@@ -312,6 +385,27 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
       }
     } finally {
       setRegistryBusy(false);
+    }
+  };
+
+  const handleSyncOfficialRegistry = async () => {
+    setOfficialSyncBusy(true);
+    setRegistryError(null);
+    try {
+      const res = await syncOfficialRegistry(null, true);
+      if (!res) {
+        setRegistryError(t("registrySyncOfficialFailed"));
+        return;
+      }
+      if (res.ok && res.data && typeof res.data === "object") {
+        setOfficialSyncResult(res.data as RegistryOfficialSyncReportDto);
+      } else {
+        setRegistryError(res.error?.message ?? t("registrySyncOfficialFailed"));
+      }
+    } catch (err) {
+      setRegistryError(err instanceof Error ? err.message : t("registrySyncOfficialFailed"));
+    } finally {
+      setOfficialSyncBusy(false);
     }
   };
 
@@ -563,14 +657,33 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
               onChange={(e) => {
                 const next = e.target.value as MirrorPreset;
                 setMirrorPreset(next);
-                writeMirrorPreset(next);
+                void persistMirrorPreset(next).then(() => refreshRouteStatus(false));
               }}
               className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs font-medium text-slate-800"
             >
-              <option value="auto">{t("mirrorPresetAuto")}</option>
-              <option value="china_mainland">{t("mirrorPresetCn")}</option>
-              <option value="global">{t("mirrorPresetGlobal")}</option>
+              {MIRROR_PRESET_I18N_KEYS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {t(opt.key)}
+                </option>
+              ))}
             </select>
+            <button
+              type="button"
+              onClick={() => void refreshRouteStatus(false)}
+              className="shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              {t("mirrorRouteRefreshBtn")}
+            </button>
+            <button
+              type="button"
+              data-testid="mirror-compat-check-btn"
+              onClick={() => void handleCompatCheck(false)}
+              disabled={checkingCompat}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
+            >
+              <Wrench className="h-3.5 w-3.5" />
+              <span>{checkingCompat ? t("mirrorCompatCheckingBtn") : t("mirrorCompatCheckBtn")}</span>
+            </button>
             <button
               onClick={() => void handleRaceMirrors()}
               disabled={mirrorRacing}
@@ -599,7 +712,9 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
                           ? "deliveryMirrorLayerPackageManagers"
                           : layer === "models"
                             ? "deliveryMirrorLayerModels"
-                            : null;
+                            : layer === "os_mirrors"
+                              ? "deliveryMirrorLayerOs"
+                              : null;
                   return (
                     <span
                       key={layer}
@@ -623,7 +738,9 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
                       ? "deliveryMirrorLayerPackageManagers"
                       : m.layer === "models"
                         ? "deliveryMirrorLayerModels"
-                        : null;
+                        : m.layer === "os_mirrors"
+                          ? "deliveryMirrorLayerOs"
+                          : null;
               return (
                 <div
                   key={`${m.layer ?? "all"}:${m.name}:${m.url}`}
@@ -652,6 +769,310 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
         ) : (
           <p className="text-xs text-slate-500">{t("deliveryMirrorIdleHint")}</p>
         )}
+        {routeStatus && (
+          <div
+            data-testid="mirror-route-status-card"
+            className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 font-medium text-slate-800">
+                <span>{t("mirrorRouteActiveTitle")}</span>
+                <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[10px] text-emerald-800">
+                  {t("mirrorRouteEffectiveRegion")}: {routeStatus.effective_region}
+                </span>
+                <span className="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] text-slate-700">
+                  {routeStatus.detection_source === "network_probe"
+                    ? t("mirrorRouteSourceAutoProbe")
+                    : routeStatus.detection_source === "manual_preset"
+                      ? t("mirrorRouteSourceManual")
+                      : t("mirrorRouteSourceLocale")}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-medium text-emerald-800">
+                  {t("mirrorRouteHealthyCount")}:{" "}
+                  {routeStatus.endpoint_health.filter((e) => e.status === "healthy").length}
+                </span>
+                <span className="rounded bg-amber-100 px-1.5 py-0.5 font-medium text-amber-800">
+                  {t("mirrorRouteDegradedCount")}:{" "}
+                  {routeStatus.endpoint_health.filter((e) => e.status === "degraded").length}
+                </span>
+                <span className="rounded bg-rose-100 px-1.5 py-0.5 font-medium text-rose-800">
+                  {t("mirrorRouteTrippedCount")}:{" "}
+                  {routeStatus.endpoint_health.filter((e) => e.status === "tripped").length}
+                </span>
+              </div>
+            </div>
+            {routeStatus.endpoint_health
+              .filter((ep) => ep.status === "tripped")
+              .slice(0, 3)
+              .map((ep) => (
+                <div
+                  key={ep.url}
+                  className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
+                >
+                  <code className="font-mono">{ep.url}</code>{" "}
+                  <span>
+                    ·{" "}
+                    {t("mirrorRouteCooldownHint", {
+                      secs: String(ep.cooldown_remaining_secs ?? 60),
+                    })}
+                  </span>
+                </div>
+              ))}
+            <div className="space-y-1">
+              <div className="text-[11px] font-medium text-slate-600">
+                {t("mirrorRoutePoolsLabel")}
+              </div>
+              <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+                {[
+                  "pm.PIP_INDEX_URL",
+                  "pm.NPM_CONFIG_REGISTRY",
+                  "pm.TORCH_CUDA_INDEX_URL",
+                  "pm.CONDA_MAIN_MIRROR",
+                  "os.apt",
+                  "os.ubuntu",
+                  "os.alpine",
+                  "containers.registry",
+                  "containers.prefix.ghcr.io",
+                ]
+                  .filter((k) => Boolean(routeStatus.active_endpoints[k]))
+                  .map((k) => (
+                    <div
+                      key={k}
+                      className="flex items-center justify-between gap-2 rounded bg-white px-2 py-1 font-mono text-[10px] ring-1 ring-slate-200"
+                    >
+                      <span className="shrink-0 text-slate-500">{k}</span>
+                      <span className="truncate text-slate-800" title={routeStatus.active_endpoints[k]}>
+                        {routeStatus.active_endpoints[k]}
+                      </span>
+                    </div>
+                  ))}
+              </div>
+            </div>
+            {routeStatus.providers && routeStatus.providers.length > 0 && (
+              <div data-testid="mirror-provider-hubs" className="space-y-1 pt-1">
+                <div className="text-[11px] font-medium text-slate-600">
+                  {t("mirrorSmartProviderHubsLabel", { count: routeStatus.providers.length })}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {routeStatus.providers.map((hub) => {
+                    const cls =
+                      hub.health_status === "tripped"
+                        ? "border-rose-200 bg-rose-50 text-rose-800"
+                        : hub.health_status === "degraded"
+                          ? "border-amber-200 bg-amber-50 text-amber-800"
+                          : "border-emerald-200 bg-white text-slate-700";
+                    return (
+                      <span
+                        key={hub.provider_id}
+                        title={`${hub.base_url} (${hub.ecosystems.join(", ")})`}
+                        className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10px] ${cls}`}
+                      >
+                        <span>{hub.display_name || hub.provider_id}</span>
+                        {hub.ewma_latency_ms != null && (
+                          <span className="text-slate-500">{hub.ewma_latency_ms}ms</span>
+                        )}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Smart Mirror Lookup & Cross-Mirror Compatibility Inspector */}
+        <div
+          data-testid="mirror-smart-resolve-panel"
+          className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-medium text-slate-800">
+              <Search className="h-3.5 w-3.5 text-indigo-600" />
+              <span>{t("mirrorSmartResolveTitle")}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleCompatCheck(true)}
+              disabled={checkingCompat}
+              className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+            >
+              {checkingCompat ? t("mirrorCompatCheckingBtn") : t("mirrorCompatRemoteCheckBtn")}
+            </button>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+            <select
+              data-testid="mirror-resolve-kind"
+              value={resolveKind}
+              onChange={(e) => setResolveKind(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-800 sm:col-span-3"
+            >
+              <option value="runtime">{t("mirrorKindRuntime")}</option>
+              <option value="pytorch">{t("mirrorKindPyTorch")}</option>
+              <option value="pypi">{t("mirrorKindPypi")}</option>
+              <option value="npm">{t("mirrorKindNpm")}</option>
+              <option value="ollama">{t("mirrorKindOllama")}</option>
+              <option value="huggingface">{t("mirrorKindHf")}</option>
+            </select>
+            <input
+              data-testid="mirror-resolve-query"
+              value={resolveQuery}
+              onChange={(e) => setResolveQuery(e.target.value)}
+              placeholder={t("mirrorSmartResolveQueryPlaceholder")}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 sm:col-span-4"
+            />
+            <input
+              data-testid="mirror-resolve-version"
+              value={resolveVersion}
+              onChange={(e) => setResolveVersion(e.target.value)}
+              placeholder={t("mirrorSmartResolveVerPlaceholder")}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 sm:col-span-3"
+            />
+            <button
+              type="button"
+              data-testid="mirror-resolve-submit"
+              onClick={() => void handleSmartResolve()}
+              disabled={resolvingMirror || !resolveQuery.trim()}
+              className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50 sm:col-span-2"
+            >
+              {resolvingMirror ? t("mirrorSmartResolvingBtn") : t("mirrorSmartResolveBtn")}
+            </button>
+          </div>
+          {resolveKind === "pytorch" && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              {(["", "cpu", "cu118", "cu121", "cu124", "cu126"] as const).map((tag) => (
+                <button
+                  key={tag || "auto"}
+                  type="button"
+                  onClick={() => setResolveCuda(tag)}
+                  className={`rounded border px-2 py-0.5 font-mono ${
+                    resolveCuda === tag
+                      ? "border-indigo-300 bg-indigo-50 text-indigo-800"
+                      : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                  }`}
+                >
+                  {tag || "auto"}
+                </button>
+              ))}
+            </div>
+          )}
+          {resolveError && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800">
+              {resolveError}
+            </div>
+          )}
+          {resolveReport && (
+            <div
+              data-testid="mirror-resolve-result"
+              className="space-y-1.5 rounded-lg border border-slate-200 bg-white p-2.5 text-[11px]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="font-medium text-slate-700">{t("mirrorSmartResolvedVerLabel")}:</span>
+                  <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono font-semibold text-indigo-800">
+                    {resolveReport.resolved_version ?? "-"}
+                  </span>
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
+                    {resolveReport.source_mode}
+                  </span>
+                </div>
+                {resolveReport.sha256 && (
+                  <span className="font-mono text-[10px] text-emerald-700">
+                    SHA256: {resolveReport.sha256.slice(0, 16)}...
+                  </span>
+                )}
+              </div>
+              {resolveReport.resolved_url && (
+                <div>
+                  <div className="text-[10px] text-slate-500">{t("mirrorSmartResolvedUrlLabel")}</div>
+                  <div className="truncate font-mono text-[11px] text-slate-900" title={resolveReport.resolved_url}>
+                    {resolveReport.resolved_url}
+                  </div>
+                </div>
+              )}
+              {resolveReport.candidates.length > 1 && (
+                <div className="space-y-1 pt-1">
+                  <div className="text-[10px] text-slate-500">{t("mirrorSmartCandidatesLabel")}</div>
+                  <div className="max-h-24 space-y-1 overflow-y-auto">
+                    {resolveReport.candidates.slice(0, 5).map((cand, idx) => (
+                      <div
+                        key={`${cand.url}-${idx}`}
+                        className="flex items-center justify-between gap-2 rounded bg-slate-50 px-2 py-0.5 font-mono text-[10px]"
+                      >
+                        <span className="truncate text-slate-700" title={cand.url}>
+                          [{cand.provider_id}] {cand.url}
+                        </span>
+                        <span className="shrink-0 text-slate-500">{cand.version}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+          {compatReport && (
+            <div
+              data-testid="mirror-compat-panel"
+              className={`space-y-2 rounded-lg border p-2.5 text-[11px] ${
+                compatReport.healthy
+                  ? "border-emerald-200 bg-emerald-50/70"
+                  : "border-amber-200 bg-amber-50/70"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-slate-900">
+                <span>
+                  {compatReport.healthy
+                    ? t("mirrorCompatHealthyTitle")
+                    : t("mirrorCompatIssueTitle", { count: compatReport.issues.length })}
+                </span>
+                <span className="font-mono text-[10px] text-slate-600">
+                  {compatReport.host_os}/{compatReport.host_arch} · {compatReport.recommended_cuda_tag}
+                </span>
+              </div>
+              {compatReport.issues.map((issue, idx) => (
+                <div
+                  key={`${issue.code}-${idx}`}
+                  className="space-y-1 rounded border border-amber-200/80 bg-white p-2 text-[11px]"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                        issue.severity === "error"
+                          ? "bg-rose-100 text-rose-800"
+                          : "bg-amber-100 text-amber-900"
+                      }`}
+                    >
+                      {issue.code}
+                    </span>
+                    <span className="font-medium text-slate-900">{issue.title}</span>
+                  </div>
+                  <p className="text-slate-700">{issue.detail}</p>
+                  {issue.recommended_fix && (
+                    <p className="font-mono text-[10px] text-indigo-800">{issue.recommended_fix}</p>
+                  )}
+                </div>
+              ))}
+              {Object.keys(compatReport.recommended_env_overrides).length > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[10px] font-medium text-slate-600">
+                    {t("mirrorCompatEnvTitle")}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {Object.entries(compatReport.recommended_env_overrides).map(([k, v]) => (
+                      <span
+                        key={k}
+                        className="rounded bg-white px-2 py-0.5 font-mono text-[10px] text-slate-700 ring-1 ring-slate-200"
+                      >
+                        {k}={v}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </section>
       )}
 
@@ -663,14 +1084,31 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
             <ShieldCheck className="h-5 w-5 text-emerald-600" />
             <h2 className="text-base font-semibold">{t("registryRefreshTitle")}</h2>
           </div>
-          <button
-            data-testid="registry-refresh-btn"
-            onClick={() => void handleRegistryRefresh()}
-            disabled={registryBusy}
-            className="rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
-          >
-            {t("registryRefreshBtn")}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {(isTauriRuntime() || hasUiBridge()) && (
+              <button
+                data-testid="registry-sync-official-btn"
+                onClick={() => void handleSyncOfficialRegistry()}
+                disabled={officialSyncBusy || registryBusy}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${officialSyncBusy ? "animate-spin" : ""}`} />
+                <span>
+                  {officialSyncBusy
+                    ? t("registrySyncingOfficialBtn")
+                    : t("registrySyncOfficialBtn")}
+                </span>
+              </button>
+            )}
+            <button
+              data-testid="registry-refresh-btn"
+              onClick={() => void handleRegistryRefresh()}
+              disabled={registryBusy || officialSyncBusy}
+              className="rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              {t("registryRefreshBtn")}
+            </button>
+          </div>
         </div>
 
         <p className="text-xs text-slate-500">{t("registryRefreshDesc")}</p>
@@ -727,6 +1165,34 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
             <span>{t("registryRefreshIdleHint")}</span>
           )}
         </div>
+        {officialSyncResult && (
+          <div
+            data-testid="registry-sync-official-result"
+            className="space-y-1 rounded-xl border border-emerald-200 bg-emerald-50 p-3 font-mono text-[11px] text-emerald-950"
+          >
+            <div className="font-sans text-xs font-semibold text-emerald-800">
+              {officialSyncResult.not_modified
+                ? t("registrySyncOfficialNotModified")
+                : t("registrySyncOfficialSuccess")}
+            </div>
+            <div>
+              synced_at: <strong>{officialSyncResult.synced_at}</strong> · verified_ed25519:{" "}
+              <strong>{String(officialSyncResult.verified_ed25519)}</strong> · not_modified:{" "}
+              <strong>{String(officialSyncResult.not_modified)}</strong>
+            </div>
+            {officialSyncResult.bundle_etag && (
+              <div className="break-all text-slate-700">etag: {officialSyncResult.bundle_etag}</div>
+            )}
+            {officialSyncResult.updated_assets.length > 0 && (
+              <div className="break-all text-slate-700">
+                updated_assets:{" "}
+                {officialSyncResult.updated_assets
+                  .map((item) => `${item.asset_kind}@${item.version}`)
+                  .join(", ")}
+              </div>
+            )}
+          </div>
+        )}
       </section>
       )}
 
@@ -909,6 +1375,8 @@ export default function DeliveryTab({ projectDir, refreshToken, sections }: Prop
         onCancel={() => setConfirmExportOpen(false)}
         onConfirm={() => void executeExportBundle()}
       />
+
+      {showRemote && <RemoteDeployPanel projectDir={projectDir} refreshToken={refreshToken} />}
     </div>
   );
 }

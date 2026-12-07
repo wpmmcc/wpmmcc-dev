@@ -1516,3 +1516,142 @@ export async function revokeSharedProjectInvitation(
     { method: "DELETE" }
   );
 }
+
+export interface PortalRegistryEnvelope {
+  version: string;
+  asset_kind: string;
+  payload_json: string;
+  signature_b64: string;
+}
+
+export interface PortalRegistryAssetSummary {
+  asset_kind: string;
+  version: string;
+  sha256: string;
+  source: string;
+  updated_at?: string | null;
+}
+
+export interface PortalRegistryBundleResp {
+  ok: boolean;
+  schema_version: string;
+  algorithm: string;
+  etag: string;
+  generated_at: string;
+  key_id: string;
+  public_key_b64: string;
+  summaries: Record<string, PortalRegistryAssetSummary>;
+  envelopes: Record<string, PortalRegistryEnvelope>;
+}
+
+export interface PortalEcosystemProviderSpec {
+  display_name?: string;
+  base_url?: string;
+  regions?: string[];
+  ecosystems?: string[];
+  paths?: Record<string, string>;
+}
+
+export interface PortalEcosystemRegionProfile {
+  display_name?: string;
+  probe_anchors?: string[];
+  apt_mirrors?: string[];
+  ubuntu_mirrors?: string[];
+  alpine_mirrors?: string[];
+  container_registries?: string[];
+  github_release_proxies?: string[];
+}
+
+export interface PortalEcosystemMirrorsPayload {
+  schema_version?: string;
+  updated_at?: string;
+  providers?: Record<string, PortalEcosystemProviderSpec>;
+  regions?: Record<string, PortalEcosystemRegionProfile>;
+  layers?: {
+    binaries?: Record<string, { official: string; cn_mirror: string; cn_mirrors?: string[] }>;
+    containers?: {
+      registries_cn?: string[];
+      registries_official?: string[];
+      prefix_mirrors_cn?: Record<string, string>;
+      prefix_mirror_candidates_cn?: Record<string, string[]>;
+      apt_mirror_cn?: string;
+      alpine_mirror_cn?: string;
+      apt_mirrors_cn?: string[];
+      ubuntu_mirrors_cn?: string[];
+      ubuntu_ports_mirrors_cn?: string[];
+      alpine_mirrors_cn?: string[];
+      rocky_mirrors_cn?: string[];
+      fedora_mirrors_cn?: string[];
+    };
+    pytorch_wheels?: Record<string, Record<string, string[]>>;
+    package_managers?: Record<string, Record<string, string>>;
+    package_manager_candidates?: Record<string, Record<string, string[]>>;
+    models?: Record<string, Record<string, string>>;
+    ollama_cn_aliases?: Record<string, string>;
+  };
+  catalog?: Array<{
+    tool_id: string;
+    display_name: string;
+    version: string;
+    install_strategy: string;
+    official: string;
+    cn_mirror: string;
+    cn_mirrors?: string[];
+    platforms?: Record<string, { url: string; sha256: string }>;
+  }>;
+}
+
+export interface PortalEcosystemCapability {
+  capability_id: string;
+  category: string;
+  display_name: string;
+  description: string;
+  image: string;
+  platforms?: string[];
+  default_resources: {
+    mem_limit_mb: number;
+    cpus: string;
+    min_host_ram_mb?: number;
+  };
+  service_role: string;
+  container_port?: number | null;
+  protocol: string;
+  verified_digest?: string | null;
+  profile_affinity?: string[];
+  lightweight_alternative?: string | null;
+  host_arch_verified?: string[];
+}
+
+export interface PortalEcosystemCatalogPayload {
+  schema_version?: string;
+  updated_at?: string;
+  capabilities?: PortalEcosystemCapability[];
+}
+
+export async function fetchRegistryBundle(
+  apiBase: string,
+  signal?: AbortSignal
+): Promise<PortalRegistryBundleResp> {
+  return apiRequest<PortalRegistryBundleResp>(apiBase, "/v1/meta/registry/bundle", null, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function fetchRegistryPublicKey(
+  apiBase: string
+): Promise<{ ok: boolean; algorithm: string; key_id: string; public_key_b64: string }> {
+  return apiRequest(apiBase, "/v1/meta/registry-public-key", null, { method: "GET" });
+}
+
+export async function adminReloadRegistry(
+  apiBase: string,
+  auth: AdminCredentials | string
+): Promise<{ ok: boolean; etag: string; key_id: string; public_key_b64: string }> {
+  const token = typeof auth === "string" ? auth.trim() || null : null;
+  const headers = typeof auth === "string" ? undefined : buildAdminHeaders(auth);
+  return apiRequest(apiBase, "/v1/admin/registry/reload", token, {
+    method: "POST",
+    headers,
+  });
+}

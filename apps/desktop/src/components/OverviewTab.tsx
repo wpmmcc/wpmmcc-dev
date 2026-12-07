@@ -31,11 +31,15 @@ import type { ViewId } from "../App";
 import { useI18n, type MessageKey } from "../i18n";
 import {
   dispatch,
+  findNewerCloudOfficialTemplate,
+  hasUiBridge,
+  isTauriRuntime,
+  MIRROR_PRESET_I18N_KEYS,
+  persistMirrorPreset,
   pickDirectory,
   pickFile,
   readMirrorPreset,
   subscribeMirrorPreset,
-  writeMirrorPreset,
   type AgentAdapterDto,
   type ArchetypePresetDto,
   type BoardCardDto,
@@ -390,6 +394,7 @@ export default function OverviewTab({
 
   // Managed runtimes & host hardware helpers
   const [runtimes, setRuntimes] = useState<RuntimeCatalogItemDto[]>([]);
+  const [customRuntimeVersions, setCustomRuntimeVersions] = useState<Record<string, string>>({});
   const [installingTool, setInstallingTool] = useState<string | null>(null);
   const [runtimeFeedback, setRuntimeFeedback] = useState<string | null>(null);
   const [migrateTarget, setMigrateTarget] = useState(() =>
@@ -414,7 +419,7 @@ export default function OverviewTab({
 
   const handleMirrorPresetSelect = (preset: MirrorPreset) => {
     setMirrorPreset(preset);
-    writeMirrorPreset(preset);
+    void persistMirrorPreset(preset);
   };
 
   const computedSlug = useMemo(
@@ -458,6 +463,28 @@ export default function OverviewTab({
         setContainerCatalog(res.data as CapabilityCatalogReportDto);
       }
     });
+    if (isTauriRuntime() || hasUiBridge()) {
+      void dispatch(null, {
+        command: "cloud_templates_list",
+        params: {
+          api_base_url: cloudApiUrl.trim() || null,
+          profile: null,
+          primary_category: null,
+          category: null,
+          source: "official",
+        },
+      })
+        .then((res) => {
+          if (res.ok && res.data && typeof res.data === "object" && "templates" in res.data) {
+            const list = (res.data as { templates: CloudTemplateItemDto[] }).templates;
+            setCloudOfficialTpls(list.filter((item) => item.is_official));
+          }
+        })
+        .catch(() => {
+          // Best-effort background official cloud catalog sync; offline catalog stays active.
+        });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showWizard]);
 
   useEffect(() => {
@@ -741,11 +768,16 @@ export default function OverviewTab({
       setRuntimeFeedback(`${rt.tool_id}: ${t("runtimePlatformUnsupported")}`);
       return;
     }
-    const verifiedSha256 = rt.expected_sha256;
+    const requestedVer = (customRuntimeVersions[rt.tool_id] ?? "").trim();
+    const useDynamicVer =
+      Boolean(requestedVer) && (rt.tool_id === "node" || rt.tool_id === "go");
+    const verifiedSha256 = useDynamicVer ? null : rt.expected_sha256;
     setPendingL3({
       title: t("runtimeConfirmTitle", { name: rt.display_name }),
       description: t("runtimeConfirmDesc"),
-      targetSummary: `${rt.tool_id} ${rt.version} · SHA256 ${verifiedSha256.slice(0, 16)}...`,
+      targetSummary: useDynamicVer
+        ? `${rt.tool_id} ${requestedVer} · SHASUMS256`
+        : `${rt.tool_id} ${rt.version} · SHA256 ${(verifiedSha256 ?? "").slice(0, 16)}...`,
       onConfirm: async () => {
         setInstallingTool(rt.tool_id);
         try {
@@ -757,6 +789,7 @@ export default function OverviewTab({
               source_url: null,
               expected_sha256: verifiedSha256,
               offline_archive: null,
+              version: useDynamicVer ? requestedVer : null,
             },
           });
           if (res.ok && res.data) {
@@ -798,6 +831,7 @@ export default function OverviewTab({
               source_url: null,
               expected_sha256: cleanSha || null,
               offline_archive: cleanPath,
+              version: null,
             },
           });
           if (res.ok && res.data) {
@@ -1287,37 +1321,40 @@ export default function OverviewTab({
           ? (wizardPrefill.cloudTemplateId ?? null)
           : null;
     setPinnedTemplateId(nextPinnedId);
+    if (wizardPrefill.cloudApiUrl) {
+      setCloudApiUrl(wizardPrefill.cloudApiUrl);
+    }
     if (wizardPrefill.mode === "official") {
       setOfficialPrimaryFilter(wizardPrefill.primaryCategory ?? "all");
       setOfficialCategoryFilter(wizardPrefill.category ?? "all");
-      if (!nameManuallyEdited && nextPinnedId) {
+      if (!nameManuallyEdited && nextPinnedId && !wizardPrefill.cloudTemplateItem) {
         const matched = officialTpls.find((x) => x.template_id === nextPinnedId);
         if (matched?.name) {
           setInitName(matched.name);
         }
       }
     } else if (wizardPrefill.mode === "cloud") {
-      if (wizardPrefill.cloudApiUrl) {
-        setCloudApiUrl(wizardPrefill.cloudApiUrl);
-      }
       setCloudPrimaryFilter(wizardPrefill.primaryCategory ?? "all");
       setCloudCategoryFilter(wizardPrefill.category ?? "all");
-      if (wizardPrefill.cloudTemplateItem) {
-        const item = wizardPrefill.cloudTemplateItem;
-        if (!nameManuallyEdited && item.name) {
-          setInitName(item.name);
-        }
-        if (item.is_official) {
-          setCloudOfficialTpls((prev) =>
-            prev.some((x) => x.id === item.id) ? prev : [item, ...prev]
-          );
-        } else {
-          setCloudCommunityTpls((prev) =>
-            prev.some((x) => x.id === item.id) ? prev : [item, ...prev]
-          );
-        }
-        void handlePreviewCloudTemplate(item);
+    }
+    if (
+      (wizardPrefill.mode === "official" || wizardPrefill.mode === "cloud") &&
+      wizardPrefill.cloudTemplateItem
+    ) {
+      const item = wizardPrefill.cloudTemplateItem;
+      if (!nameManuallyEdited && item.name) {
+        setInitName(item.name);
       }
+      if (item.is_official) {
+        setCloudOfficialTpls((prev) =>
+          prev.some((x) => x.id === item.id) ? prev : [item, ...prev]
+        );
+      } else {
+        setCloudCommunityTpls((prev) =>
+          prev.some((x) => x.id === item.id) ? prev : [item, ...prev]
+        );
+      }
+      void handlePreviewCloudTemplate(item);
     }
     setWizardStep(wizardPrefill.mode === "none" ? 1 : 3);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2017,9 +2054,11 @@ export default function OverviewTab({
                   onChange={(e) => handleMirrorPresetSelect(e.target.value as MirrorPreset)}
                   className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-800"
                 >
-                  <option value="auto">{t("mirrorPresetAuto")}</option>
-                  <option value="china_mainland">{t("mirrorPresetCn")}</option>
-                  <option value="global">{t("mirrorPresetGlobal")}</option>
+                  {MIRROR_PRESET_I18N_KEYS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {t(opt.key)}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
@@ -2145,9 +2184,11 @@ export default function OverviewTab({
               onChange={(e) => handleMirrorPresetSelect(e.target.value as MirrorPreset)}
               className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-800"
             >
-              <option value="auto">{t("mirrorPresetAuto")}</option>
-              <option value="china_mainland">{t("mirrorPresetCn")}</option>
-              <option value="global">{t("mirrorPresetGlobal")}</option>
+              {MIRROR_PRESET_I18N_KEYS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {t(opt.key)}
+                </option>
+              ))}
             </select>
             <button
               type="button"
@@ -2319,15 +2360,32 @@ export default function OverviewTab({
                     </div>
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => handleInstallRuntime(rt)}
-                    disabled={installingTool === rt.tool_id || !canManagedInstall}
-                    title={canManagedInstall ? undefined : t("runtimePlatformUnsupported")}
-                    className="mt-2.5 w-full rounded-lg bg-slate-900 px-2.5 py-1.5 font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {installingTool === rt.tool_id ? "..." : t("installManaged")}
-                  </button>
+                  <div className="mt-2.5 space-y-1.5">
+                    {(rt.tool_id === "node" || rt.tool_id === "go") && canManagedInstall && (
+                      <input
+                        type="text"
+                        data-testid={`runtime-version-input-${rt.tool_id}`}
+                        value={customRuntimeVersions[rt.tool_id] ?? ""}
+                        onChange={(e) =>
+                          setCustomRuntimeVersions((prev) => ({
+                            ...prev,
+                            [rt.tool_id]: e.target.value,
+                          }))
+                        }
+                        placeholder={t("runtimeCustomVerPlaceholder")}
+                        className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-mono text-[11px] text-slate-800"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleInstallRuntime(rt)}
+                      disabled={installingTool === rt.tool_id || !canManagedInstall}
+                      title={canManagedInstall ? undefined : t("runtimePlatformUnsupported")}
+                      className="w-full rounded-lg bg-slate-900 px-2.5 py-1.5 font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {installingTool === rt.tool_id ? "..." : t("installManaged")}
+                    </button>
+                  </div>
                 )}
               </div>
             );
@@ -2753,11 +2811,20 @@ export default function OverviewTab({
                                   : compat.reason === "no_nvidia"
                                     ? t("wizardCapCompatNoGpu")
                                     : null;
+                            const titleParts = [`${cap.image} (${cap.default_resources.mem_limit_mb} MiB)`];
+                            if (cap.verified_digest) {
+                              titleParts.push(t("wizardCapDigestPinnedTip"));
+                            }
+                            if (compat.reason === "low_ram" && cap.lightweight_alternative) {
+                              titleParts.push(
+                                t("wizardCapLowRamTip", { alt: cap.lightweight_alternative })
+                              );
+                            }
                             return (
                               <button
                                 key={cap.capability_id}
                                 type="button"
-                                title={`${cap.image} (${cap.default_resources.mem_limit_mb} MiB)`}
+                                title={titleParts.join(" · ")}
                                 onClick={() => handleToggleCapability(cap.capability_id)}
                                 className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] transition ${
                                   checked
@@ -2766,6 +2833,14 @@ export default function OverviewTab({
                                 }`}
                               >
                                 <span>{cap.display_name}</span>
+                                {cap.verified_digest && (
+                                  <span
+                                    aria-label={t("wizardCapDigestPinnedTip")}
+                                    className={`inline-block h-1.5 w-1.5 rounded-full ${
+                                      checked ? "bg-emerald-200" : "bg-emerald-500"
+                                    }`}
+                                  />
+                                )}
                                 {compatLabel && (
                                   <span
                                     className={`rounded px-1 py-0.2 text-[9px] font-medium ${
@@ -3000,70 +3075,104 @@ export default function OverviewTab({
                     <p className="text-slate-500">{t("wizardNoMatchingOfficial")}</p>
                   ) : (
                     <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
-                      {visibleBuiltinOfficial.map((tpl) => {
-                        const cat = resolveCategoryLabelKeys(tpl.primary_category, tpl.category);
-                        const isPinned = pinnedTemplateId === tpl.template_id;
-                        return (
-                          <div
-                            key={tpl.template_id}
-                            data-testid={
-                              isPinned ? `wizard-pinned-card-${tpl.template_id}` : undefined
+                      {(() => {
+                        const cloudCards = visibleCloudOfficial.map((tpl) => (
+                          <CloudTemplateWizardCard
+                            key={tpl.id}
+                            tpl={tpl}
+                            isOfficial
+                            pinned={pinnedTemplateId === tpl.id}
+                            preview={cloudPreviewById[tpl.id] ?? null}
+                            previewLoading={cloudPreviewLoadingId === tpl.id}
+                            answers={cloudWizardAnswersById[tpl.id] ?? {}}
+                            onChangeAnswer={(k, v) =>
+                              setCloudWizardAnswersById((prev) => ({
+                                ...prev,
+                                [tpl.id]: { ...(prev[tpl.id] ?? {}), [k]: v },
+                              }))
                             }
-                            className={`flex flex-col justify-between gap-2 rounded-xl border bg-white p-3 sm:flex-row sm:items-center ${
-                              isPinned
-                                ? "border-emerald-500 ring-2 ring-emerald-200"
-                                : "border-slate-200"
-                            }`}
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="font-semibold text-slate-900">{tpl.name}</span>
-                                {isPinned && (
-                                  <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-semibold text-white">
-                                    {t("wizardPinnedFromMarketBadge")}
-                                  </span>
-                                )}
-                                <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
-                                  {t(cat.primaryKey)}
-                                  {cat.subKey ? ` · ${t(cat.subKey)}` : ` · ${cat.subId}`}
-                                </span>
-                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
-                                  {t("wizardBuiltinBadge")} · v{tpl.version}
-                                </span>
-                              </div>
-                              <p className="mt-1 text-[11px] text-slate-600">{tpl.description}</p>
-                            </div>
-                            <button
-                              type="button"
-                              disabled={wizardBusy}
-                              onClick={() => void handleUseBuiltinOfficial(tpl)}
-                              className="shrink-0 rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                            onPreview={(item) => void handlePreviewCloudTemplate(item)}
+                            onInstall={handleInstallCloudTemplate}
+                          />
+                        ));
+                        const builtinCards = visibleBuiltinOfficial.map((tpl) => {
+                          const cat = resolveCategoryLabelKeys(tpl.primary_category, tpl.category);
+                          const isPinned = pinnedTemplateId === tpl.template_id;
+                          const cloudNewer = findNewerCloudOfficialTemplate(tpl, cloudOfficialTpls);
+                          return (
+                            <div
+                              key={tpl.template_id}
+                              data-testid={
+                                isPinned ? `wizard-pinned-card-${tpl.template_id}` : undefined
+                              }
+                              className={`flex flex-col justify-between gap-2 rounded-xl border bg-white p-3 sm:flex-row sm:items-center ${
+                                isPinned
+                                  ? "border-emerald-500 ring-2 ring-emerald-200"
+                                  : "border-slate-200"
+                              }`}
                             >
-                              {t("wizardUseOfficialBuiltinBtn")}
-                            </button>
-                          </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-semibold text-slate-900">{tpl.name}</span>
+                                  {isPinned && (
+                                    <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                                      {t("wizardPinnedFromMarketBadge")}
+                                    </span>
+                                  )}
+                                  <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
+                                    {t(cat.primaryKey)}
+                                    {cat.subKey ? ` · ${t(cat.subKey)}` : ` · ${cat.subId}`}
+                                  </span>
+                                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                                    {t("wizardBuiltinBadge")} · v{tpl.version}
+                                  </span>
+                                  {cloudNewer && (
+                                    <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-800">
+                                      {t("cloudOfficialNewerBadge", {
+                                        version: cloudNewer.latest_version,
+                                      })}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="mt-1 text-[11px] text-slate-600">{tpl.description}</p>
+                              </div>
+                              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                                {cloudNewer && (
+                                  <button
+                                    type="button"
+                                    disabled={wizardBusy}
+                                    data-testid={`wizard-use-cloud-official-upgrade-${tpl.template_id}`}
+                                    onClick={() => {
+                                      setPinnedTemplateId(cloudNewer.id);
+                                      if (cloudPreviewById[cloudNewer.id]) {
+                                        handleInstallCloudTemplate(cloudNewer);
+                                      } else {
+                                        void handlePreviewCloudTemplate(cloudNewer);
+                                      }
+                                    }}
+                                    className="rounded-lg bg-sky-700 px-2.5 py-1.5 font-medium text-white hover:bg-sky-800 disabled:opacity-50"
+                                  >
+                                    {t("cloudOfficialUseLatestBtn")}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={wizardBusy}
+                                  onClick={() => void handleUseBuiltinOfficial(tpl)}
+                                  className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
+                                >
+                                  {t("wizardUseOfficialBuiltinBtn")}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        });
+                        const cloudPinned = Boolean(
+                          pinnedTemplateId &&
+                            visibleCloudOfficial.some((item) => item.id === pinnedTemplateId)
                         );
-                      })}
-
-                      {visibleCloudOfficial.map((tpl) => (
-                        <CloudTemplateWizardCard
-                          key={tpl.id}
-                          tpl={tpl}
-                          isOfficial
-                          pinned={pinnedTemplateId === tpl.id}
-                          preview={cloudPreviewById[tpl.id] ?? null}
-                          previewLoading={cloudPreviewLoadingId === tpl.id}
-                          answers={cloudWizardAnswersById[tpl.id] ?? {}}
-                          onChangeAnswer={(k, v) =>
-                            setCloudWizardAnswersById((prev) => ({
-                              ...prev,
-                              [tpl.id]: { ...(prev[tpl.id] ?? {}), [k]: v },
-                            }))
-                          }
-                          onPreview={(item) => void handlePreviewCloudTemplate(item)}
-                          onInstall={handleInstallCloudTemplate}
-                        />
-                      ))}
+                        return cloudPinned ? [...cloudCards, ...builtinCards] : [...builtinCards, ...cloudCards];
+                      })()}
                     </div>
                   )}
                 </div>

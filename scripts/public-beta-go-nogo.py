@@ -748,6 +748,53 @@ def check_gate_03_mcp_zero_l3_firewall(root: pathlib.Path) -> GateResult:
     else:
         checks.append(CheckItem("crates/app-cli/src/main.rs exists", False, f"Missing {cli_main}"))
 
+    # Secret-Broker remote deploy (Q26–Q29): allowed in-kernel, never as MCP L3.
+    if proto_path.is_file():
+        proto_text = _read_text(proto_path)
+        remote_cmds = re.findall(
+            r'CommandId::Remote[A-Za-z]+|"remote\.[a-z_.]+"',
+            proto_text,
+        )
+        remote_l3_mcp = re.findall(
+            r'DESC_REMOTE_[A-Z0-9_]+\s*=\s*desc\([^)]*PermissionLevel::L3HumanOnly[^)]*Some\(',
+            proto_text,
+            re.S,
+        )
+        checks.append(
+            CheckItem(
+                "Remote commands never expose L3 via MCP surfaces",
+                len(remote_l3_mcp) == 0,
+                f"remote_refs≈{len(remote_cmds)}, forbidden_l3_mcp_desc={len(remote_l3_mcp)}",
+            )
+        )
+    agents_md = root / "AGENTS.md"
+    if agents_md.is_file():
+        agents_txt = _read_text(agents_md)
+        checks.append(
+            CheckItem(
+                "AGENTS.md allows Secret-Broker remote (not blanket russh ban)",
+                "Secret-Broker" in agents_txt or "Secret-Brokered" in agents_txt,
+                "Q26–Q29 wording present in AGENTS.md",
+            )
+        )
+        checks.append(
+            CheckItem(
+                "AGENTS.md still forbids release.trigger",
+                "release.trigger" in agents_txt and "forbidden" in agents_txt.lower(),
+                "release.trigger remains forbidden",
+            )
+        )
+    lib_rs = root / "crates" / "pm-engine" / "src" / "lib.rs"
+    if lib_rs.is_file():
+        lib_txt = _read_text(lib_rs)
+        checks.append(
+            CheckItem(
+                "tplpkg pack excludes remote-plan / remote-targets",
+                "remote-plan.json" in lib_txt and "remote-targets.json" in lib_txt,
+                "is_workspace_excluded lists remote-plan.json & remote-targets.json",
+            )
+        )
+
     return _make_gate(
         3,
         "mcp_11_tools_zero_l3_firewall",

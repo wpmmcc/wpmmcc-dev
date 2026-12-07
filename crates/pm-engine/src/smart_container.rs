@@ -236,6 +236,12 @@ pub fn scan_source_signals(root: &Path) -> Result<SourceScanSignals, PmError> {
     if is_contained_regular_file(&canon_root, &canon_root.join("pubspec.yaml")) {
         push_unique(&mut signals.detected_frameworks, "Flutter");
         signals.inferred_archetype.get_or_insert_with(|| "app.mobile".to_string());
+    } else if is_contained_regular_file(&canon_root, &canon_root.join("pom.xml"))
+        || is_contained_regular_file(&canon_root, &canon_root.join("build.gradle"))
+        || is_contained_regular_file(&canon_root, &canon_root.join("build.gradle.kts"))
+    {
+        push_unique(&mut signals.detected_frameworks, "Java / Spring Boot");
+        signals.inferred_runtime_cap.get_or_insert_with(|| "runtime.java".to_string());
     }
 
     // Embedded Hardware (PlatformIO)
@@ -336,6 +342,16 @@ pub fn list_archetype_presets() -> Vec<ArchetypePresetDto> {
             optional_capabilities: vec!["bi.metabase".into(), "storage.minio".into()],
             supports_containers: true,
             host_native_note: None,
+        },
+        ArchetypePresetDto {
+            archetype_id: "web.java".into(),
+            profile: ProjectProfile::Web,
+            display_name: "Java / Spring Boot 企业后端".into(),
+            description: "Eclipse Temurin JDK 21 + Postgres + Redis 标准服务栈。".into(),
+            default_capabilities: vec!["runtime.java".into(), "db.postgres".into(), "cache.redis".into()],
+            optional_capabilities: vec!["mq.rabbitmq".into(), "storage.minio".into()],
+            supports_containers: true,
+            host_native_note: Some("Maven / Gradle 构建自动注入阿里云镜像加速。".into()),
         },
         ArchetypePresetDto {
             archetype_id: "monorepo.saas".into(),
@@ -1468,6 +1484,43 @@ mod tests {
             .iter()
             .any(|a| a.code == "EXISTING_COMPOSE_PRESERVED"));
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scans_maven_pom_xml_and_selects_java_runtime_capability() {
+        let catalog = test_catalog();
+        let host = SmartHostContext {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            ram_total_mb: 16_384,
+            best_vram_mb: 0,
+            unified_memory: true,
+            docker_vm_memory_mb: 6144,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-smart-java-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("pom.xml"), "<project><artifactId>demo</artifactId></project>").unwrap();
+
+        let plan = SmartContainerRuleEngine::synthesize_with_host(
+            &ContainerSynthesisInput {
+                project_name: "Java API".into(),
+                profile: ProjectProfile::Web,
+                archetype: Some("web.java".into()),
+                capabilities: vec![],
+                scan_dir: Some(dir.to_string_lossy().to_string()),
+                runtime_preference: None,
+                include_compose: None,
+            },
+            &host,
+            &catalog,
+        )
+        .unwrap();
+        assert!(plan.detected_frameworks.iter().any(|f| f == "Java / Spring Boot"));
+        assert!(plan.selected_capabilities.iter().any(|c| c == "runtime.java"));
         let _ = fs::remove_dir_all(dir);
     }
 }

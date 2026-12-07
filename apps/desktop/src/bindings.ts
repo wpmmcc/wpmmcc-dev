@@ -171,6 +171,10 @@ export type CapabilityAtom_Deserialize = {
 	secrets_contract?: string[],
 	native_host_preferred?: boolean,
 	native_fallback?: string | null,
+	verified_digest?: string | null,
+	profile_affinity?: string[],
+	lightweight_alternative?: string | null,
+	host_arch_verified?: string[],
 };
 
 /**  Single curated OCI capability image entry in `registry/capability-catalog.json`. */
@@ -191,6 +195,10 @@ export type CapabilityAtom_Serialize = {
 	secrets_contract: string[],
 	native_host_preferred: boolean,
 	native_fallback: string | null,
+	verified_digest: string | null,
+	profile_affinity: string[],
+	lightweight_alternative: string | null,
+	host_arch_verified: string[],
 };
 
 /**  Response returned by `container.capabilities.list`. */
@@ -404,6 +412,9 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	page_url?: string | null,
 	expected_behavior?: string | null,
 	repro_steps?: string | null,
+	source_card_id?: string | null,
+	source_step?: number | null,
+	fix_baseline_commit?: string | null,
 } } | { command: "issue_resolve"; params: {
 	issue_id: string,
 	fix_summary_plain: string,
@@ -417,6 +428,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	id: string,
 	title: string,
 	content: string,
+	expected_sha256?: string | null,
 } } | { command: "secret_set"; params: {
 	key: string,
 	value: string,
@@ -543,6 +555,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	source_url?: string | null,
 	expected_sha256?: string | null,
 	offline_archive?: string | null,
+	version?: string | null,
 } } | { command: "template_catalog_official" } | { command: "template_instantiate_official"; params: {
 	template_id: string,
 	dest_dir: string,
@@ -553,6 +566,26 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "registry_refresh"; params: {
 	url: string,
 	public_key_b64: string,
+} } | { command: "registry_sync_official"; params: {
+	api_base_url?: string | null,
+	force?: boolean,
+} } | { command: "mirror_preset_get" } | { command: "mirror_preset_set"; params: {
+	preset: string,
+} } | { command: "mirror_route_status"; params: {
+	probe?: boolean,
+} } | { command: "mirror_resolve"; params: {
+	kind: string,
+	query: string,
+	version?: string | null,
+	preset?: string | null,
+	target_os?: string | null,
+	target_arch?: string | null,
+	cuda?: string | null,
+} } | { command: "mirror_compat_check"; params: {
+	check_remote?: boolean,
+	target_tool?: string | null,
+	target_version?: string | null,
+	preset?: string | null,
 } } | { command: "hardware_serial_list" } | { command: "hardware_serial_read"; params: {
 	port: string,
 	max_lines?: number | null,
@@ -678,7 +711,63 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	probe_mirrors?: boolean,
 } } | { command: "container_images_list" } | { command: "container_images_prune"; params: {
 	execute?: boolean,
-} } | { command: "p2p_env_check" };
+} } | { command: "p2p_env_check" } | { command: "remote_target_list" } | { command: "remote_target_upsert"; params: {
+	target_id: string,
+	display_name: string,
+	env_tier: string,
+	connection_kind: string,
+	host: string,
+	mesh_ip?: string | null,
+	port: number,
+	os?: string | null,
+	arch?: string | null,
+	ssh_username?: string | null,
+	host_key_sha256?: string | null,
+	ssh_privkey?: string | null,
+	ssh_passphrase?: string | null,
+	ssh_password?: string | null,
+	panel_api_base?: string | null,
+	panel_tls_insecure?: boolean,
+	panel_endpoint_id?: string | null,
+	panel_api_token?: string | null,
+	capabilities?: string[],
+	labels?: string[],
+} } | { command: "remote_target_remove"; params: {
+	target_id: string,
+	purge_credentials?: boolean,
+} } | { command: "remote_plan_get"; params: {
+	profile_name?: string | null,
+} } | { command: "remote_plan_diff"; params: {
+	profile_name?: string | null,
+	proposal_id?: string | null,
+} } | { command: "remote_plan_propose"; params: {
+	expected_revision?: number | null,
+	summary_plain: string,
+	plan_profile: RemotePlanProfileDto_Deserialize,
+} } | { command: "remote_plan_apply"; params: {
+	proposal_id?: string | null,
+	expected_revision?: number | null,
+	plan_profile?: RemotePlanProfileDto_Deserialize | null,
+	activate_profile?: string | null,
+} } | { command: "remote_probe"; params: {
+	profile_name?: string | null,
+} } | { command: "remote_deploy"; params: {
+	profile_name?: string | null,
+	version?: string | null,
+} } | { command: "remote_rollback"; params: {
+	profile_name?: string | null,
+	service_id?: string | null,
+	to_release?: string | null,
+} } | { command: "remote_logs"; params: {
+	profile_name?: string | null,
+	service_id: string,
+	tail?: number | null,
+} } | { command: "remote_staging_lease_grant"; params: {
+	profile_name: string,
+	ttl_minutes?: number | null,
+} } | { command: "remote_staging_lease_revoke"; params: {
+	lease_id?: string | null,
+} };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
 export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mirror_race"; params: {
@@ -756,6 +845,9 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	page_url: string | null,
 	expected_behavior: string | null,
 	repro_steps: string | null,
+	source_card_id: string | null,
+	source_step: number | null,
+	fix_baseline_commit: string | null,
 } } | { command: "issue_resolve"; params: {
 	issue_id: string,
 	fix_summary_plain: string,
@@ -769,6 +861,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	id: string,
 	title: string,
 	content: string,
+	expected_sha256: string | null,
 } } | { command: "secret_set"; params: {
 	key: string,
 	value: string,
@@ -895,6 +988,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	source_url: string | null,
 	expected_sha256: string | null,
 	offline_archive: string | null,
+	version: string | null,
 } } | { command: "template_catalog_official" } | { command: "template_instantiate_official"; params: {
 	template_id: string,
 	dest_dir: string,
@@ -905,6 +999,26 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "registry_refresh"; params: {
 	url: string,
 	public_key_b64: string,
+} } | { command: "registry_sync_official"; params: {
+	api_base_url: string | null,
+	force: boolean,
+} } | { command: "mirror_preset_get" } | { command: "mirror_preset_set"; params: {
+	preset: string,
+} } | { command: "mirror_route_status"; params: {
+	probe: boolean,
+} } | { command: "mirror_resolve"; params: {
+	kind: string,
+	query: string,
+	version: string | null,
+	preset: string | null,
+	target_os: string | null,
+	target_arch: string | null,
+	cuda: string | null,
+} } | { command: "mirror_compat_check"; params: {
+	check_remote: boolean,
+	target_tool: string | null,
+	target_version: string | null,
+	preset: string | null,
 } } | { command: "hardware_serial_list" } | { command: "hardware_serial_read"; params: {
 	port: string,
 	max_lines: number | null,
@@ -1030,7 +1144,63 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	probe_mirrors: boolean,
 } } | { command: "container_images_list" } | { command: "container_images_prune"; params: {
 	execute: boolean,
-} } | { command: "p2p_env_check" };
+} } | { command: "p2p_env_check" } | { command: "remote_target_list" } | { command: "remote_target_upsert"; params: {
+	target_id: string,
+	display_name: string,
+	env_tier: string,
+	connection_kind: string,
+	host: string,
+	mesh_ip: string | null,
+	port: number,
+	os: string | null,
+	arch: string | null,
+	ssh_username: string | null,
+	host_key_sha256: string | null,
+	ssh_privkey: string | null,
+	ssh_passphrase: string | null,
+	ssh_password: string | null,
+	panel_api_base: string | null,
+	panel_tls_insecure: boolean,
+	panel_endpoint_id: string | null,
+	panel_api_token: string | null,
+	capabilities: string[],
+	labels: string[],
+} } | { command: "remote_target_remove"; params: {
+	target_id: string,
+	purge_credentials: boolean,
+} } | { command: "remote_plan_get"; params: {
+	profile_name: string | null,
+} } | { command: "remote_plan_diff"; params: {
+	profile_name: string | null,
+	proposal_id: string | null,
+} } | { command: "remote_plan_propose"; params: {
+	expected_revision: number | null,
+	summary_plain: string,
+	plan_profile: RemotePlanProfileDto_Serialize,
+} } | { command: "remote_plan_apply"; params: {
+	proposal_id: string | null,
+	expected_revision: number | null,
+	plan_profile: RemotePlanProfileDto_Serialize | null,
+	activate_profile: string | null,
+} } | { command: "remote_probe"; params: {
+	profile_name: string | null,
+} } | { command: "remote_deploy"; params: {
+	profile_name: string | null,
+	version: string | null,
+} } | { command: "remote_rollback"; params: {
+	profile_name: string | null,
+	service_id: string | null,
+	to_release: string | null,
+} } | { command: "remote_logs"; params: {
+	profile_name: string | null,
+	service_id: string,
+	tail: number | null,
+} } | { command: "remote_staging_lease_grant"; params: {
+	profile_name: string,
+	ttl_minutes: number | null,
+} } | { command: "remote_staging_lease_revoke"; params: {
+	lease_id: string | null,
+} };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */
 export type CommandSurface = "ui" | "cli" | "mcp";
@@ -1309,7 +1479,7 @@ export type DynamicCommandResponse_Serialize = {
 export type EnvAction = "status" | "prepare" | "up" | "down" | "exec" | "logs";
 
 /**  Standardized machine-readable error codes for frontend i18n and Agent self-healing. */
-export type ErrorCode = "AUTH_SCOPE_VIOLATION" | "AUTH_HUMAN_APPROVAL_REQUIRED" | "GUARDRAIL_PATH_OUT_OF_SANDBOX" | "GUARDRAIL_READ_ONLY_ASSET" | "GUARDRAIL_SECRET_DETECTED" | "PROJECT_NOT_FOUND" | "INVALID_PARAMS" | "ENV_UNAVAILABLE" | "INTERNAL_ERROR" | "VERSION_CONFLICT" | "LEASE_CONFLICT" | "RESOURCE_BUSY" | "OWNER_UNAVAILABLE" | "UNSUPPORTED_PROTOCOL_VERSION" | "CORRUPT_TRUST_STORE" | "VALIDATION_FAILED" | "UNTRUSTED_PROJECT" | "RECOVERY_REQUIRED" | "KEYRING_UNAVAILABLE";
+export type ErrorCode = "AUTH_SCOPE_VIOLATION" | "AUTH_HUMAN_APPROVAL_REQUIRED" | "GUARDRAIL_PATH_OUT_OF_SANDBOX" | "GUARDRAIL_READ_ONLY_ASSET" | "GUARDRAIL_SECRET_DETECTED" | "PROJECT_NOT_FOUND" | "INVALID_PARAMS" | "ENV_UNAVAILABLE" | "INTERNAL_ERROR" | "VERSION_CONFLICT" | "LEASE_CONFLICT" | "RESOURCE_BUSY" | "OWNER_UNAVAILABLE" | "UNSUPPORTED_PROTOCOL_VERSION" | "CORRUPT_TRUST_STORE" | "VALIDATION_FAILED" | "UNTRUSTED_PROJECT" | "RECOVERY_REQUIRED" | "KEYRING_UNAVAILABLE" | "REMOTE_HOST_KEY_MISMATCH" | "REMOTE_AUTH_FAILED" | "REMOTE_DOCKER_MISSING" | "PANEL_IP_WHITELIST_BLOCKED" | "TOPOLOGY_CYCLE_DETECTED";
 
 /**  Cursor-based event polling response returned by `GET /v1/events` and `/api/ui/events`. */
 export type EventsPollResponse = EventsPollResponse_Serialize | EventsPollResponse_Deserialize;
@@ -1491,6 +1661,108 @@ export type L3PendingRequestDto_Serialize = {
 	status: string,
 };
 
+/**  Detected version conflict or cross-mirror compatibility advisory (`mirror.compat.check`). */
+export type MirrorCompatIssueDto = MirrorCompatIssueDto_Serialize | MirrorCompatIssueDto_Deserialize;
+
+/**  Detected version conflict or cross-mirror compatibility advisory (`mirror.compat.check`). */
+export type MirrorCompatIssueDto_Deserialize = {
+	code: string,
+	severity: string,
+	ecosystem: string,
+	title: string,
+	detail: string,
+	conflicting_items?: string[],
+	recommended_fix?: string | null,
+};
+
+/**  Detected version conflict or cross-mirror compatibility advisory (`mirror.compat.check`). */
+export type MirrorCompatIssueDto_Serialize = {
+	code: string,
+	severity: string,
+	ecosystem: string,
+	title: string,
+	detail: string,
+	conflicting_items: string[],
+	recommended_fix: string | null,
+};
+
+/**  Cross-mirror & project runtime version compatibility diagnostics report (`mirror.compat.check`). */
+export type MirrorCompatReport = MirrorCompatReport_Serialize | MirrorCompatReport_Deserialize;
+
+/**  Cross-mirror & project runtime version compatibility diagnostics report (`mirror.compat.check`). */
+export type MirrorCompatReport_Deserialize = {
+	project_dir?: string | null,
+	effective_region: string,
+	host_os: string,
+	host_arch: string,
+	recommended_cuda_tag: string,
+	detected_runtimes?: { [key in string]: string },
+	issues?: MirrorCompatIssueDto_Deserialize[],
+	recommended_env_overrides?: { [key in string]: string },
+	remote_drift_checked?: boolean,
+	healthy: boolean,
+};
+
+/**  Cross-mirror & project runtime version compatibility diagnostics report (`mirror.compat.check`). */
+export type MirrorCompatReport_Serialize = {
+	project_dir: string | null,
+	effective_region: string,
+	host_os: string,
+	host_arch: string,
+	recommended_cuda_tag: string,
+	detected_runtimes: { [key in string]: string },
+	issues: MirrorCompatIssueDto_Serialize[],
+	recommended_env_overrides: { [key in string]: string },
+	remote_drift_checked: boolean,
+	healthy: boolean,
+};
+
+/**  Health & circuit-breaker telemetry for an individual mirror endpoint (`mirror.route.status`). */
+export type MirrorEndpointHealthDto = MirrorEndpointHealthDto_Serialize | MirrorEndpointHealthDto_Deserialize;
+
+/**  Health & circuit-breaker telemetry for an individual mirror endpoint (`mirror.route.status`). */
+export type MirrorEndpointHealthDto_Deserialize = {
+	url: string,
+	layer: string,
+	region: string,
+	status: string,
+	ewma_latency_ms?: number | null,
+	consecutive_failures: number,
+	cooldown_remaining_secs?: number | null,
+	last_error?: string | null,
+	updated_at?: string | null,
+};
+
+/**  Health & circuit-breaker telemetry for an individual mirror endpoint (`mirror.route.status`). */
+export type MirrorEndpointHealthDto_Serialize = {
+	url: string,
+	layer: string,
+	region: string,
+	status: string,
+	ewma_latency_ms: number | null,
+	consecutive_failures: number,
+	cooldown_remaining_secs: number | null,
+	last_error: string | null,
+	updated_at: string | null,
+};
+
+/**  Persisted mirror region preset and effective mainland status (`mirror.preset.get` / `mirror.preset.set`). */
+export type MirrorPresetState = MirrorPresetState_Serialize | MirrorPresetState_Deserialize;
+
+/**  Persisted mirror region preset and effective mainland status (`mirror.preset.get` / `mirror.preset.set`). */
+export type MirrorPresetState_Deserialize = {
+	preset: string,
+	effective_china_mainland: boolean,
+	effective_region?: string | null,
+};
+
+/**  Persisted mirror region preset and effective mainland status (`mirror.preset.get` / `mirror.preset.set`). */
+export type MirrorPresetState_Serialize = {
+	preset: string,
+	effective_china_mainland: boolean,
+	effective_region?: string,
+};
+
 /**  Probe result for a single mirror candidate (`runtime-mgr`). */
 export type MirrorProbe = MirrorProbe_Serialize | MirrorProbe_Deserialize;
 
@@ -1514,6 +1786,31 @@ export type MirrorProbe_Serialize = {
 	layer?: string,
 };
 
+/**  Summary of a smart mirror provider hub (one provider serves many dynamic path/index templates). */
+export type MirrorProviderSummaryDto = MirrorProviderSummaryDto_Serialize | MirrorProviderSummaryDto_Deserialize;
+
+/**  Summary of a smart mirror provider hub (one provider serves many dynamic path/index templates). */
+export type MirrorProviderSummaryDto_Deserialize = {
+	provider_id: string,
+	display_name: string,
+	base_url: string,
+	regions?: string[],
+	ecosystems?: string[],
+	health_status: string,
+	ewma_latency_ms?: number | null,
+};
+
+/**  Summary of a smart mirror provider hub (one provider serves many dynamic path/index templates). */
+export type MirrorProviderSummaryDto_Serialize = {
+	provider_id: string,
+	display_name: string,
+	base_url: string,
+	regions: string[],
+	ecosystems: string[],
+	health_status: string,
+	ewma_latency_ms: number | null,
+};
+
 /**  Result of a concurrent mirror race (`runtime-mgr`). */
 export type MirrorRaceResult = MirrorRaceResult_Serialize | MirrorRaceResult_Deserialize;
 
@@ -1524,6 +1821,7 @@ export type MirrorRaceResult_Deserialize = {
 	latency_ms: number,
 	tested: MirrorProbe_Deserialize[],
 	layer_summary?: { [key in string]: boolean },
+	effective_region?: string | null,
 };
 
 /**  Result of a concurrent mirror race (`runtime-mgr`). */
@@ -1533,6 +1831,102 @@ export type MirrorRaceResult_Serialize = {
 	latency_ms: number,
 	tested: MirrorProbe_Serialize[],
 	layer_summary: { [key in string]: boolean },
+	effective_region?: string,
+};
+
+/**  Resolved candidate artifact returned by `mirror.resolve`. */
+export type MirrorResolveCandidateDto = MirrorResolveCandidateDto_Serialize | MirrorResolveCandidateDto_Deserialize;
+
+/**  Resolved candidate artifact returned by `mirror.resolve`. */
+export type MirrorResolveCandidateDto_Deserialize = {
+	version: string,
+	url: string,
+	provider_id: string,
+	sha256?: string | null,
+	latency_ms?: number | null,
+	verified: boolean,
+	os?: string | null,
+	arch?: string | null,
+	note?: string | null,
+};
+
+/**  Resolved candidate artifact returned by `mirror.resolve`. */
+export type MirrorResolveCandidateDto_Serialize = {
+	version: string,
+	url: string,
+	provider_id: string,
+	sha256: string | null,
+	latency_ms: number | null,
+	verified: boolean,
+	os: string | null,
+	arch: string | null,
+	note: string | null,
+};
+
+/**  Dynamic resource & version resolution report (`mirror.resolve`). */
+export type MirrorResolveReport = MirrorResolveReport_Serialize | MirrorResolveReport_Deserialize;
+
+/**  Dynamic resource & version resolution report (`mirror.resolve`). */
+export type MirrorResolveReport_Deserialize = {
+	kind: string,
+	query: string,
+	requested_version?: string | null,
+	effective_region: string,
+	resolved_version?: string | null,
+	resolved_url?: string | null,
+	sha256?: string | null,
+	provider_id?: string | null,
+	source_mode: string,
+	candidates?: MirrorResolveCandidateDto_Deserialize[],
+	warnings?: string[],
+};
+
+/**  Dynamic resource & version resolution report (`mirror.resolve`). */
+export type MirrorResolveReport_Serialize = {
+	kind: string,
+	query: string,
+	requested_version: string | null,
+	effective_region: string,
+	resolved_version: string | null,
+	resolved_url: string | null,
+	sha256: string | null,
+	provider_id: string | null,
+	source_mode: string,
+	candidates: MirrorResolveCandidateDto_Serialize[],
+	warnings: string[],
+};
+
+/**  Active global mirror routing matrix, selected endpoints, and circuit-breaker state (`mirror.route.status`). */
+export type MirrorRouteStatusReport = MirrorRouteStatusReport_Serialize | MirrorRouteStatusReport_Deserialize;
+
+/**  Active global mirror routing matrix, selected endpoints, and circuit-breaker state (`mirror.route.status`). */
+export type MirrorRouteStatusReport_Deserialize = {
+	preset: string,
+	effective_region: string,
+	detection_source: string,
+	effective_china_mainland: boolean,
+	active_endpoints: { [key in string]: string },
+	candidate_pools: { [key in string]: string[] },
+	endpoint_health: MirrorEndpointHealthDto_Deserialize[],
+	available_regions: string[],
+	providers?: MirrorProviderSummaryDto_Deserialize[],
+	probed?: boolean,
+	updated_at?: string | null,
+};
+
+/**  Active global mirror routing matrix, selected endpoints, and circuit-breaker state (`mirror.route.status`). */
+export type MirrorRouteStatusReport_Serialize = {
+	preset: string,
+	effective_region: string,
+	detection_source: string,
+	effective_china_mainland: boolean,
+	active_endpoints: { [key in string]: string },
+	candidate_pools: { [key in string]: string[] },
+	endpoint_health: MirrorEndpointHealthDto_Serialize[],
+	available_regions: string[],
+	providers: MirrorProviderSummaryDto_Serialize[],
+	probed: boolean,
+	updated_at: string | null,
 };
 
 /**  Persistent operation tracking record stored in `control.sqlite` (`A-01`). */
@@ -1773,6 +2167,449 @@ export type ProxySummary_Serialize = {
 	http_proxy: string | null,
 	https_proxy: string | null,
 	no_proxy: string | null,
+};
+
+/**  Output of syncing official Track-B registry manifests (`mirrors.json`, `capability-catalog.json`, `agent-adapters.json`). */
+export type RegistryOfficialSyncReport = {
+	api_base_url: string,
+	bundle_etag: string,
+	not_modified: boolean,
+	updated_assets: RegistryRefreshReport[],
+	skipped_assets: string[],
+	synced_at: string,
+	verified_ed25519: boolean,
+};
+
+/**  Output of verifying & hot-reloading an Ed25519-signed Track-B registry asset. */
+export type RegistryRefreshReport = {
+	asset_kind: string,
+	version: string,
+	installed_path: string,
+	sha256: string,
+	verified_ed25519: boolean,
+};
+
+/**  Multi-server consolidated cluster profile (`fanout_lb_pool`, `docker_swarm`, `panel_cluster`, `k3s_gitops`). */
+export type RemoteClusterSpecDto = RemoteClusterSpecDto_Serialize | RemoteClusterSpecDto_Deserialize;
+
+/**  Multi-server consolidated cluster profile (`fanout_lb_pool`, `docker_swarm`, `panel_cluster`, `k3s_gitops`). */
+export type RemoteClusterSpecDto_Deserialize = {
+	mode: string,
+	manager_target_id?: string | null,
+	worker_target_ids?: string[],
+	replicas?: number,
+	lb_gateway_target_id?: string | null,
+	overlay_cidr?: string | null,
+};
+
+/**  Multi-server consolidated cluster profile (`fanout_lb_pool`, `docker_swarm`, `panel_cluster`, `k3s_gitops`). */
+export type RemoteClusterSpecDto_Serialize = {
+	mode: string,
+	manager_target_id: string | null,
+	worker_target_ids: string[],
+	replicas: number,
+	lb_gateway_target_id: string | null,
+	overlay_cidr: string | null,
+};
+
+/**  Redacted summary surfaced to AI Agents inside `brief.get` (never carries hosts/IPs/secrets). */
+export type RemoteDeployBriefSummary = {
+	active_profile: string,
+	strategy: string,
+	env_tier: string,
+	target_count: number,
+	binding_count: number,
+	has_pending_proposal: boolean,
+	has_active_staging_lease: boolean,
+};
+
+/**  Summary report emitted after `remote.deploy` or `remote.rollback` (secret-redacted). */
+export type RemoteDeployReportDto = RemoteDeployReportDto_Serialize | RemoteDeployReportDto_Deserialize;
+
+/**  Summary report emitted after `remote.deploy` or `remote.rollback` (secret-redacted). */
+export type RemoteDeployReportDto_Deserialize = {
+	deploy_id: string,
+	profile_name: string,
+	env_tier: string,
+	strategy: string,
+	release_id: string,
+	dry_run: boolean,
+	ok: boolean,
+	rolled_back: boolean,
+	public_urls?: string[],
+	steps?: RemoteDeployStepDto_Deserialize[],
+	redacted_log_excerpt?: string[],
+	error_code?: string | null,
+	summary: string,
+};
+
+/**  Summary report emitted after `remote.deploy` or `remote.rollback` (secret-redacted). */
+export type RemoteDeployReportDto_Serialize = {
+	deploy_id: string,
+	profile_name: string,
+	env_tier: string,
+	strategy: string,
+	release_id: string,
+	dry_run: boolean,
+	ok: boolean,
+	rolled_back: boolean,
+	public_urls: string[],
+	steps: RemoteDeployStepDto_Serialize[],
+	redacted_log_excerpt: string[],
+	error_code: string | null,
+	summary: string,
+};
+
+/**  Execution telemetry for a single service deployment step in a wave. */
+export type RemoteDeployStepDto = RemoteDeployStepDto_Serialize | RemoteDeployStepDto_Deserialize;
+
+/**  Execution telemetry for a single service deployment step in a wave. */
+export type RemoteDeployStepDto_Deserialize = {
+	wave: number,
+	service_id: string,
+	target_id: string,
+	driver_used: string,
+	status: string,
+	release_id?: string | null,
+	endpoint_resolved?: string | null,
+	health_ok: boolean,
+	elapsed_ms: number,
+	message: string,
+};
+
+/**  Execution telemetry for a single service deployment step in a wave. */
+export type RemoteDeployStepDto_Serialize = {
+	wave: number,
+	service_id: string,
+	target_id: string,
+	driver_used: string,
+	status: string,
+	release_id: string | null,
+	endpoint_resolved: string | null,
+	health_ok: boolean,
+	elapsed_ms: number,
+	message: string,
+};
+
+/**  Redacted tail log response from a remote service/panel (`remote.logs`). */
+export type RemoteLogsReportDto = RemoteLogsReportDto_Serialize | RemoteLogsReportDto_Deserialize;
+
+/**  Redacted tail log response from a remote service/panel (`remote.logs`). */
+export type RemoteLogsReportDto_Deserialize = {
+	profile_name: string,
+	service_id: string,
+	target_id: string,
+	driver_used: string,
+	tail: number,
+	lines?: string[],
+};
+
+/**  Redacted tail log response from a remote service/panel (`remote.logs`). */
+export type RemoteLogsReportDto_Serialize = {
+	profile_name: string,
+	service_id: string,
+	target_id: string,
+	driver_used: string,
+	tail: number,
+	lines: string[],
+};
+
+/**  Read-only probe result for a single remote host or server panel (`remote.probe`). */
+export type RemoteNodeProbeDto = RemoteNodeProbeDto_Serialize | RemoteNodeProbeDto_Deserialize;
+
+/**  Read-only probe result for a single remote host or server panel (`remote.probe`). */
+export type RemoteNodeProbeDto_Deserialize = {
+	target_id: string,
+	host: string,
+	reachable: boolean,
+	host_key_sha256?: string | null,
+	host_key_trusted: boolean,
+	os?: string | null,
+	arch?: string | null,
+	distro?: string | null,
+	cpu_cores?: number | null,
+	mem_total_mb?: number | null,
+	disk_free_mb?: number | null,
+	docker_installed: boolean,
+	compose_v2: boolean,
+	systemd_available: boolean,
+	launchd_available: boolean,
+	caddy_installed: boolean,
+	tailscale_ip?: string | null,
+	wireguard_ifaces?: string[],
+	gpu_summary?: string | null,
+	panel_version?: string | null,
+	mirror_compat_warnings?: string[],
+	error_code?: string | null,
+	error_message?: string | null,
+};
+
+/**  Read-only probe result for a single remote host or server panel (`remote.probe`). */
+export type RemoteNodeProbeDto_Serialize = {
+	target_id: string,
+	host: string,
+	reachable: boolean,
+	host_key_sha256: string | null,
+	host_key_trusted: boolean,
+	os: string | null,
+	arch: string | null,
+	distro: string | null,
+	cpu_cores: number | null,
+	mem_total_mb: number | null,
+	disk_free_mb: number | null,
+	docker_installed: boolean,
+	compose_v2: boolean,
+	systemd_available: boolean,
+	launchd_available: boolean,
+	caddy_installed: boolean,
+	tailscale_ip: string | null,
+	wireguard_ifaces: string[],
+	gpu_summary: string | null,
+	panel_version: string | null,
+	mirror_compat_warnings: string[],
+	error_code: string | null,
+	error_message: string | null,
+};
+
+/**  Named deployment profile inside `<project>/.wpmmcc-dev/remote-plan.json`. */
+export type RemotePlanProfileDto = RemotePlanProfileDto_Serialize | RemotePlanProfileDto_Deserialize;
+
+/**  Named deployment profile inside `<project>/.wpmmcc-dev/remote-plan.json`. */
+export type RemotePlanProfileDto_Deserialize = {
+	profile_name: string,
+	env_tier: string,
+	strategy: string,
+	domain?: string | null,
+	tls_mode?: string,
+	preserve_volumes?: boolean,
+	preserve_remote_env?: boolean,
+	interconnect?: string,
+	mirror_preset_override?: string | null,
+	bindings?: RemoteServiceBindingDto_Deserialize[],
+	cluster_spec?: RemoteClusterSpecDto_Deserialize | null,
+};
+
+/**  Named deployment profile inside `<project>/.wpmmcc-dev/remote-plan.json`. */
+export type RemotePlanProfileDto_Serialize = {
+	profile_name: string,
+	env_tier: string,
+	strategy: string,
+	domain: string | null,
+	tls_mode: string,
+	preserve_volumes: boolean,
+	preserve_remote_env: boolean,
+	interconnect: string,
+	mirror_preset_override: string | null,
+	bindings: RemoteServiceBindingDto_Serialize[],
+	cluster_spec: RemoteClusterSpecDto_Serialize | null,
+};
+
+/**  Pending human-review proposal submitted by an external Agent or user CLI (`remote.plan.propose`). */
+export type RemotePlanProposalSummaryDto = RemotePlanProposalSummaryDto_Serialize | RemotePlanProposalSummaryDto_Deserialize;
+
+/**  Pending human-review proposal submitted by an external Agent or user CLI (`remote.plan.propose`). */
+export type RemotePlanProposalSummaryDto_Deserialize = {
+	proposal_id: string,
+	proposed_by: string,
+	created_at: string,
+	base_revision: number,
+	profile_name: string,
+	summary_plain: string,
+	diff_lines?: string[],
+	status: string,
+};
+
+/**  Pending human-review proposal submitted by an external Agent or user CLI (`remote.plan.propose`). */
+export type RemotePlanProposalSummaryDto_Serialize = {
+	proposal_id: string,
+	proposed_by: string,
+	created_at: string,
+	base_revision: number,
+	profile_name: string,
+	summary_plain: string,
+	diff_lines: string[],
+	status: string,
+};
+
+/**  Project deployment plan & approval status report (`remote.plan.get`). */
+export type RemotePlanReportDto = RemotePlanReportDto_Serialize | RemotePlanReportDto_Deserialize;
+
+/**  Project deployment plan & approval status report (`remote.plan.get`). */
+export type RemotePlanReportDto_Deserialize = {
+	project_id: string,
+	revision: number,
+	active_profile: string,
+	profiles?: RemotePlanProfileDto_Deserialize[],
+	pending_proposals?: RemotePlanProposalSummaryDto_Deserialize[],
+	active_staging_lease?: RemoteStagingLeaseDto_Deserialize | null,
+};
+
+/**  Project deployment plan & approval status report (`remote.plan.get`). */
+export type RemotePlanReportDto_Serialize = {
+	project_id: string,
+	revision: number,
+	active_profile: string,
+	profiles: RemotePlanProfileDto_Serialize[],
+	pending_proposals: RemotePlanProposalSummaryDto_Serialize[],
+	active_staging_lease: RemoteStagingLeaseDto_Serialize | null,
+};
+
+/**  Aggregate multi-node & DAG readiness probe report (`remote.probe` / `remote.plan.diff`). */
+export type RemoteProbeReportDto = RemoteProbeReportDto_Serialize | RemoteProbeReportDto_Deserialize;
+
+/**  Aggregate multi-node & DAG readiness probe report (`remote.probe` / `remote.plan.diff`). */
+export type RemoteProbeReportDto_Deserialize = {
+	profile_name: string,
+	nodes?: RemoteNodeProbeDto_Deserialize[],
+	dag_waves?: string[][],
+	topology_warnings?: string[],
+	cross_arch_warnings?: string[],
+	healthy: boolean,
+};
+
+/**  Aggregate multi-node & DAG readiness probe report (`remote.probe` / `remote.plan.diff`). */
+export type RemoteProbeReportDto_Serialize = {
+	profile_name: string,
+	nodes: RemoteNodeProbeDto_Serialize[],
+	dag_waves: string[][],
+	topology_warnings: string[],
+	cross_arch_warnings: string[],
+	healthy: boolean,
+};
+
+/**  Service-to-node topology binding inside a project deployment plan (`remote-plan.json`). */
+export type RemoteServiceBindingDto = RemoteServiceBindingDto_Serialize | RemoteServiceBindingDto_Deserialize;
+
+/**  Service-to-node topology binding inside a project deployment plan (`remote-plan.json`). */
+export type RemoteServiceBindingDto_Deserialize = {
+	service_id: string,
+	target_id: string,
+	runtime_mode: string,
+	panel_driver?: string | null,
+	domain?: string | null,
+	public_route?: string | null,
+	tls_mode?: string | null,
+	expose_policy?: string,
+	depends_on?: string[],
+	cross_node_env_map?: { [key in string]: string },
+};
+
+/**  Service-to-node topology binding inside a project deployment plan (`remote-plan.json`). */
+export type RemoteServiceBindingDto_Serialize = {
+	service_id: string,
+	target_id: string,
+	runtime_mode: string,
+	panel_driver: string | null,
+	domain: string | null,
+	public_route: string | null,
+	tls_mode: string | null,
+	expose_policy: string,
+	depends_on: string[],
+	cross_node_env_map: { [key in string]: string },
+};
+
+/**  Active time-boxed staging lease granted exclusively via Human UI (`remote.lease.grant`). */
+export type RemoteStagingLeaseDto = RemoteStagingLeaseDto_Serialize | RemoteStagingLeaseDto_Deserialize;
+
+/**  Active time-boxed staging lease granted exclusively via Human UI (`remote.lease.grant`). */
+export type RemoteStagingLeaseDto_Deserialize = {
+	lease_id: string,
+	project_id: string,
+	target_profile: string,
+	target_ids?: string[],
+	allowed_commands?: string[],
+	remaining_secs: number,
+	expires_at: string,
+};
+
+/**  Active time-boxed staging lease granted exclusively via Human UI (`remote.lease.grant`). */
+export type RemoteStagingLeaseDto_Serialize = {
+	lease_id: string,
+	project_id: string,
+	target_profile: string,
+	target_ids: string[],
+	allowed_commands: string[],
+	remaining_secs: number,
+	expires_at: string,
+};
+
+/**  Redacted panel connector metadata for a registered remote target (`ARCH-18` · zero secrets). */
+export type RemoteTargetPanelSummary = RemoteTargetPanelSummary_Serialize | RemoteTargetPanelSummary_Deserialize;
+
+/**  Redacted panel connector metadata for a registered remote target (`ARCH-18` · zero secrets). */
+export type RemoteTargetPanelSummary_Deserialize = {
+	api_base: string,
+	tls_insecure: boolean,
+	endpoint_id?: string | null,
+	has_api_token: boolean,
+};
+
+/**  Redacted panel connector metadata for a registered remote target (`ARCH-18` · zero secrets). */
+export type RemoteTargetPanelSummary_Serialize = {
+	api_base: string,
+	tls_insecure: boolean,
+	endpoint_id: string | null,
+	has_api_token: boolean,
+};
+
+/**  Redacted SSH credential readiness metadata for a registered remote target (`ARCH-18` · zero secrets). */
+export type RemoteTargetSshSummary = RemoteTargetSshSummary_Serialize | RemoteTargetSshSummary_Deserialize;
+
+/**  Redacted SSH credential readiness metadata for a registered remote target (`ARCH-18` · zero secrets). */
+export type RemoteTargetSshSummary_Deserialize = {
+	port: number,
+	username: string,
+	host_key_sha256?: string | null,
+	has_privkey: boolean,
+	has_passphrase: boolean,
+	has_password: boolean,
+};
+
+/**  Redacted SSH credential readiness metadata for a registered remote target (`ARCH-18` · zero secrets). */
+export type RemoteTargetSshSummary_Serialize = {
+	port: number,
+	username: string,
+	host_key_sha256: string | null,
+	has_privkey: boolean,
+	has_passphrase: boolean,
+	has_password: boolean,
+};
+
+/**  Registered remote deployment node or server panel target (never embeds raw credentials). */
+export type RemoteTargetSummaryDto = RemoteTargetSummaryDto_Serialize | RemoteTargetSummaryDto_Deserialize;
+
+/**  Registered remote deployment node or server panel target (never embeds raw credentials). */
+export type RemoteTargetSummaryDto_Deserialize = {
+	target_id: string,
+	display_name: string,
+	env_tier: string,
+	connection_kind: string,
+	host: string,
+	mesh_ip?: string | null,
+	port: number,
+	os?: string | null,
+	arch?: string | null,
+	capabilities?: string[],
+	labels?: string[],
+	ssh?: RemoteTargetSshSummary_Deserialize | null,
+	panel?: RemoteTargetPanelSummary_Deserialize | null,
+};
+
+/**  Registered remote deployment node or server panel target (never embeds raw credentials). */
+export type RemoteTargetSummaryDto_Serialize = {
+	target_id: string,
+	display_name: string,
+	env_tier: string,
+	connection_kind: string,
+	host: string,
+	mesh_ip: string | null,
+	port: number,
+	os: string | null,
+	arch: string | null,
+	capabilities: string[],
+	labels: string[],
+	ssh: RemoteTargetSshSummary_Serialize | null,
+	panel: RemoteTargetPanelSummary_Serialize | null,
 };
 
 /**  Execution metadata attached to every response envelope. */

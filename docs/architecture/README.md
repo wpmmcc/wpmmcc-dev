@@ -32,6 +32,10 @@
 | [15-integrated-environment-acceptance.md](./15-integrated-environment-acceptance.md) | **项目环境闭环**：运行时成熟度、端到端与规模验收 |
 | [16-unified-docker-and-smart-image-rules.md](./16-unified-docker-and-smart-image-rules.md) | **统一容器架构**：单 Docker 引擎与安装 · 能力镜像目录 · 智能容器规则 |
 | [17-installer-layout-collab-analysis-and-iteration-plan.md](./17-installer-layout-collab-analysis-and-iteration-plan.md) | **综合分析与迭代规划**：安装首检 · 客户端布局调整 · 独立合作协同 · CLI/MCP/测试规范（W6–W9） |
+| [18-remote-deployment-broker-and-plan.md](./18-remote-deployment-broker-and-plan.md) | **远程部署控制面与规划**：Secret-Brokered 执行 · 6+ 热门面板连接器 · 轻量原生部署 · 多机拆分/集成 · Agent CLI 授权改配置（W10–W13） |
+| [19-public-release-execution-plan.md](./19-public-release-execution-plan.md) | **公开免费桌面发布执行看板**：DoD · G0–G5 · 审计 R/F 对照 · 与 ARCH-14/18 关系 |
+| [20-signed-six-platform-matrix.md](./20-signed-six-platform-matrix.md) | **G3/R04 六平台签名矩阵**：工作流 · 冷装/升级/卸载验收 · releases 职责 · SHA 回填 |
+| [21-paid-collab-separate-signoff.md](./21-paid-collab-separate-signoff.md) | **G5 付费/协作单独签核**：不挡免费桌面 · R08 L-C · R10 授权环境 · 文案边界 |
 
 ## 一句话总览
 
@@ -47,8 +51,8 @@
 
 **已锁定**：Q1–Q22 → [00](./00-open-questions.md)（含 W6–W9 演进规划 Q23–Q25）  
 **边界**：模板架构**不调整**（配置化已满足）；做关系/流程**标准化**；正式测试在 **GitHub 六平台 Runner**  
-**执行**：[09](./09-iteration-plan.md)（S0–S4） · 看板 [11](./11-unified-execution-plan.md) · 现状 [14](./14-execution-status-snapshot.md) · **W6–W9 规划 [17](./17-installer-layout-collab-analysis-and-iteration-plan.md)**  
-**评审**：[10](./10-review-config-template-and-relationship.md) · [17](./17-installer-layout-collab-analysis-and-iteration-plan.md)
+**执行**：[09](./09-iteration-plan.md)（S0–S4） · 看板 [11](./11-unified-execution-plan.md) · 现状 [14](./14-execution-status-snapshot.md) · **W6–W9 规划 [17](./17-installer-layout-collab-analysis-and-iteration-plan.md)** · **W10–W13 远程部署规划 [18](./18-remote-deployment-broker-and-plan.md)** · **公开免费桌面 [19](./19-public-release-execution-plan.md)** · 签名矩阵 [20](./20-signed-six-platform-matrix.md) · 付费签核 [21](./21-paid-collab-separate-signoff.md)  
+**评审**：[10](./10-review-config-template-and-relationship.md) · [17](./17-installer-layout-collab-analysis-and-iteration-plan.md) · [18](./18-remote-deployment-broker-and-plan.md)
 
 ## 修订记录
 
@@ -64,3 +68,5 @@
 | 2026-12-04 | 新增 14：W1–W5 主线收口执行现状快照；索引补全 12/13 |
 | 2026-12-05 | 新增 16：统一 Docker 容器底座、镜像能力目录与完整业务智能镜像规则架构定稿 |
 | 2026-12-05 | 新增 17：安装首检、桌面菜单布局重组、CLI/Agent/MCP 治理与独立合作协同迭代计划及测试调整 |
+| 2026-12-07 | 新增 18：远程部署 Broker 控制面、多面板连接器、原生非容器部署、多机拆分/集群与 W10–W13 全量实施计划 |
+| 2026-12-07 | 新增 19–21：公开免费桌面执行看板、六平台签名矩阵、付费/协作单独签核 |

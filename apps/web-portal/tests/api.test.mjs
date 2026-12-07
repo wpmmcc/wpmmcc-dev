@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import {
   acceptSharedProjectInvitation,
   adminRefundOrder,
+  adminReloadRegistry,
   adminUnsuspendTemplate,
   adminUploadOfficialTemplate,
   apiRequest,
@@ -18,6 +19,8 @@ import {
   extractRevenueByCurrency,
   fetchMyInvitations,
   fetchProjectInvitations,
+  fetchRegistryBundle,
+  fetchRegistryPublicKey,
   fetchSharedProjectMembers,
   formatBytes,
   formatCurrencyCents,
@@ -1388,4 +1391,42 @@ test("Two-tier template taxonomy and X-Template-Primary-Category / X-Template-Ca
   assert.match(marketSrc, /primaryCategoryFilter/);
   assert.match(adminSrc, /TEMPLATE_CATEGORY_TAXONOMY/);
   assert.match(adminSrc, /officialPrimaryCategory/);
+});
+
+test("ecosystem Track-B registry bundle, public-key, and admin reload helpers call official endpoints", async () => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return Response.json({
+      ok: true,
+      schema_version: "1.0",
+      algorithm: "ed25519",
+      etag: '"abc"',
+      generated_at: "2026-12-06T12:00:00Z",
+      key_id: "kid_1",
+      public_key_b64: "pub_b64",
+      summaries: {},
+      envelopes: {},
+    });
+  };
+  try {
+    await fetchRegistryBundle("https://api.wpmmcc.dev/");
+    await fetchRegistryPublicKey("https://api.wpmmcc.dev/");
+    await adminReloadRegistry("https://api.wpmmcc.dev/", "admin_tok");
+    assert.equal(calls[0].url, "https://api.wpmmcc.dev/v1/meta/registry/bundle");
+    assert.equal(calls[1].url, "https://api.wpmmcc.dev/v1/meta/registry-public-key");
+    assert.equal(calls[2].url, "https://api.wpmmcc.dev/v1/admin/registry/reload");
+    assert.equal(calls[2].init.method, "POST");
+    assert.equal(calls[2].init.headers.Authorization, "Bearer admin_tok");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  const ecoSrc = readFileSync(
+    new URL("../src/components/EcosystemCatalogPanel.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.match(ecoSrc, /ecosystem-catalog-panel/);
+  assert.match(ecoSrc, /ecosystem-pubkey-b64/);
 });

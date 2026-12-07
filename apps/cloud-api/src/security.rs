@@ -96,7 +96,9 @@ pub fn build_cors_layer(origins: &[String]) -> CorsLayer {
             HeaderName::from_static("x-wpmmcc-timestamp"),
             HeaderName::from_static("x-wpmmcc-nonce"),
             HeaderName::from_static("x-wpmmcc-signature"),
+            axum::http::header::IF_NONE_MATCH,
         ])
+        .expose_headers([axum::http::header::ETAG])
 }
 
 #[derive(Debug)]

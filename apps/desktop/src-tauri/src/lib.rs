@@ -43,9 +43,17 @@ use wpmmcc_protocol::{
     CapabilityCatalogReport, CloudTemplatePublishReport, CommandDescriptorDto, CommandEnvelope,
     CommandError, CommandRequest, CommandSurface, ContainerRuleAdvisory, ContainerSynthesisPlan,
     DockerAssistReport, DockerImageInfo, DockerImagesListReport, DockerImagesPruneReport,
-    ErrorCode, EventsPollResponse, ExecutionRecord, HardwareReport, IdempotencyMode, MirrorProbe,
-    MirrorRaceResult, OperationRecord, OperationState, P2pEnvCheckReport, PermissionLevel,
-    PreviewProxyInfo, PreviewTelemetryEvent, ProfileRuntimeInfo, ProtocolHandshake, ResponseMeta,
+    ErrorCode, EventsPollResponse, ExecutionRecord, HardwareReport, IdempotencyMode,
+    MirrorCompatIssueDto, MirrorCompatReport, MirrorEndpointHealthDto, MirrorPresetState,
+    MirrorProbe, MirrorProviderSummaryDto, MirrorRaceResult, MirrorResolveCandidateDto,
+    MirrorResolveReport, MirrorRouteStatusReport, OperationRecord, OperationState,
+    P2pEnvCheckReport, PermissionLevel,
+    PreviewProxyInfo, PreviewTelemetryEvent, ProfileRuntimeInfo, ProtocolHandshake,
+    RegistryOfficialSyncReport, RegistryRefreshReport, RemoteClusterSpecDto,
+    RemoteDeployBriefSummary, RemoteDeployReportDto, RemoteDeployStepDto, RemoteLogsReportDto,
+    RemoteNodeProbeDto, RemotePlanProfileDto, RemotePlanProposalSummaryDto, RemotePlanReportDto,
+    RemoteProbeReportDto, RemoteServiceBindingDto, RemoteStagingLeaseDto,
+    RemoteTargetPanelSummary, RemoteTargetSshSummary, RemoteTargetSummaryDto, ResponseMeta,
     RunTargetDef, SetupCheckItem, SetupCheckReport, TemplateLockSummary, WpmmccProject,
 };
 
@@ -2530,41 +2538,9 @@ async fn emit_e2e_native_probes(
     Ok(true)
 }
 
-#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
-fn create_specta_builder() -> Builder<tauri::Wry> {
-    Builder::<tauri::Wry>::new()
-        .commands(collect_commands![
-            get_profile_info,
-            get_owner_status,
-            restart_owner,
-            export_fallback_diagnostics,
-            get_owner_handshake,
-            list_operations,
-            cancel_operation,
-            run_hardware_doctor,
-            dispatch_command,
-            list_run_targets,
-            list_workspace_services,
-            pick_directory,
-            pick_file,
-            parse_deeplink_auth,
-            start_desktop_cloud_auth,
-            start_preview_proxy,
-            stop_preview_proxy,
-            get_preview_telemetry,
-            start_service_preview_proxy,
-            stop_service_preview_proxy,
-            get_service_preview_telemetry,
-            touch_preview_proxy_lease,
-            watch_project,
-            unwatch_project,
-            check_desktop_update,
-            install_desktop_update,
-            finish_ui_e2e,
-            emit_e2e_native_probes,
-            list_pending_l3_cli_requests,
-            approve_pending_l3_cli_request
-        ])
+/// Shared Specta DTO type registry reused identically across dev, e2e, and release builds.
+fn register_specta_types(builder: Builder<tauri::Wry>) -> Builder<tauri::Wry> {
+    builder
         .typ::<BusEvent>()
         .typ::<EventsPollResponse>()
         .typ::<ProtocolHandshake>()
@@ -2596,6 +2572,31 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         .typ::<P2pEnvCheckReport>()
         .typ::<TemplateLockSummary>()
         .typ::<CloudTemplatePublishReport>()
+        .typ::<RegistryRefreshReport>()
+        .typ::<RegistryOfficialSyncReport>()
+        .typ::<MirrorPresetState>()
+        .typ::<MirrorEndpointHealthDto>()
+        .typ::<MirrorProviderSummaryDto>()
+        .typ::<MirrorRouteStatusReport>()
+        .typ::<MirrorResolveCandidateDto>()
+        .typ::<MirrorResolveReport>()
+        .typ::<MirrorCompatIssueDto>()
+        .typ::<MirrorCompatReport>()
+        .typ::<RemoteTargetSshSummary>()
+        .typ::<RemoteTargetPanelSummary>()
+        .typ::<RemoteTargetSummaryDto>()
+        .typ::<RemoteServiceBindingDto>()
+        .typ::<RemoteClusterSpecDto>()
+        .typ::<RemotePlanProfileDto>()
+        .typ::<RemotePlanProposalSummaryDto>()
+        .typ::<RemoteStagingLeaseDto>()
+        .typ::<RemotePlanReportDto>()
+        .typ::<RemoteNodeProbeDto>()
+        .typ::<RemoteProbeReportDto>()
+        .typ::<RemoteDeployStepDto>()
+        .typ::<RemoteDeployReportDto>()
+        .typ::<RemoteLogsReportDto>()
+        .typ::<RemoteDeployBriefSummary>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
                 |_| specta_typescript::define("unknown").into(),
@@ -2605,77 +2606,74 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         )
 }
 
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+fn create_specta_builder() -> Builder<tauri::Wry> {
+    register_specta_types(Builder::<tauri::Wry>::new().commands(collect_commands![
+        get_profile_info,
+        get_owner_status,
+        restart_owner,
+        export_fallback_diagnostics,
+        get_owner_handshake,
+        list_operations,
+        cancel_operation,
+        run_hardware_doctor,
+        dispatch_command,
+        list_run_targets,
+        list_workspace_services,
+        pick_directory,
+        pick_file,
+        parse_deeplink_auth,
+        start_desktop_cloud_auth,
+        start_preview_proxy,
+        stop_preview_proxy,
+        get_preview_telemetry,
+        start_service_preview_proxy,
+        stop_service_preview_proxy,
+        get_service_preview_telemetry,
+        touch_preview_proxy_lease,
+        watch_project,
+        unwatch_project,
+        check_desktop_update,
+        install_desktop_update,
+        finish_ui_e2e,
+        emit_e2e_native_probes,
+        list_pending_l3_cli_requests,
+        approve_pending_l3_cli_request
+    ]))
+}
+
 #[cfg(not(any(test, debug_assertions, feature = "ui-e2e")))]
 fn create_specta_builder() -> Builder<tauri::Wry> {
-    Builder::<tauri::Wry>::new()
-        .commands(collect_commands![
-            get_profile_info,
-            get_owner_status,
-            restart_owner,
-            export_fallback_diagnostics,
-            get_owner_handshake,
-            list_operations,
-            cancel_operation,
-            run_hardware_doctor,
-            dispatch_command,
-            list_run_targets,
-            list_workspace_services,
-            pick_directory,
-            pick_file,
-            parse_deeplink_auth,
-            start_desktop_cloud_auth,
-            start_preview_proxy,
-            stop_preview_proxy,
-            get_preview_telemetry,
-            start_service_preview_proxy,
-            stop_service_preview_proxy,
-            get_service_preview_telemetry,
-            touch_preview_proxy_lease,
-            watch_project,
-            unwatch_project,
-            check_desktop_update,
-            install_desktop_update,
-            list_pending_l3_cli_requests,
-            approve_pending_l3_cli_request
-        ])
-        .typ::<BusEvent>()
-        .typ::<EventsPollResponse>()
-        .typ::<ProtocolHandshake>()
-        .typ::<OperationRecord>()
-        .typ::<OperationState>()
-        .typ::<ExecutionRecord>()
-        .typ::<CommandDescriptorDto>()
-        .typ::<CommandSurface>()
-        .typ::<IdempotencyMode>()
-        .typ::<AgentRunRecord>()
-        .typ::<AgentRunStatus>()
-        .typ::<OwnerSupervisorPhase>()
-        .typ::<OwnerStatusDto>()
-        .typ::<CloudAuthCallbackPayload>()
-        .typ::<DesktopCloudAuthStartDto>()
-        .typ::<DockerAssistReport>()
-        .typ::<CapabilityCatalogReport>()
-        .typ::<CapabilityAtom>()
-        .typ::<ArchetypePresetDto>()
-        .typ::<ContainerSynthesisPlan>()
-        .typ::<ContainerRuleAdvisory>()
-        .typ::<SetupCheckItem>()
-        .typ::<SetupCheckReport>()
-        .typ::<DockerImageInfo>()
-        .typ::<DockerImagesListReport>()
-        .typ::<DockerImagesPruneReport>()
-        .typ::<MirrorProbe>()
-        .typ::<MirrorRaceResult>()
-        .typ::<P2pEnvCheckReport>()
-        .typ::<TemplateLockSummary>()
-        .typ::<CloudTemplatePublishReport>()
-        .semantic_types(
-            specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
-                |_| specta_typescript::define("unknown").into(),
-                None,
-                None,
-            ),
-        )
+    register_specta_types(Builder::<tauri::Wry>::new().commands(collect_commands![
+        get_profile_info,
+        get_owner_status,
+        restart_owner,
+        export_fallback_diagnostics,
+        get_owner_handshake,
+        list_operations,
+        cancel_operation,
+        run_hardware_doctor,
+        dispatch_command,
+        list_run_targets,
+        list_workspace_services,
+        pick_directory,
+        pick_file,
+        parse_deeplink_auth,
+        start_desktop_cloud_auth,
+        start_preview_proxy,
+        stop_preview_proxy,
+        get_preview_telemetry,
+        start_service_preview_proxy,
+        stop_service_preview_proxy,
+        get_service_preview_telemetry,
+        touch_preview_proxy_lease,
+        watch_project,
+        unwatch_project,
+        check_desktop_update,
+        install_desktop_update,
+        list_pending_l3_cli_requests,
+        approve_pending_l3_cli_request
+    ]))
 }
 
 fn read_nonempty_env(key: &str) -> Option<String> {

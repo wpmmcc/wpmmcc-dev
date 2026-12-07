@@ -2,6 +2,13 @@
 //! downloads with SHA256 verification, Zip-Slip-safe offline `.tar.gz` imports, and scoped env.
 
 pub mod signed_registry;
+pub mod smart_resolver;
+
+pub use smart_resolver::{
+    CompatCheckInput, MirrorProviderSpec, SmartResolveRequest, analyze_mirror_compatibility,
+    choose_recommended_cuda_tag, smart_resolve_mirror_resource, smart_resolve_ollama_cn_pull_model,
+    summarize_providers, version_matches_constraint,
+};
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -9,7 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flate2::read::{DeflateDecoder, GzDecoder};
 use fs2::FileExt;
@@ -21,7 +28,8 @@ use tar::{Archive, Header};
 use thiserror::Error;
 use tokio::task::JoinSet;
 use wpmmcc_protocol::{
-    CapabilityAtom, MirrorProbe, MirrorRaceResult, RuntimeCatalogItem, RuntimeInstallReport,
+    CapabilityAtom, MirrorEndpointHealthDto, MirrorProbe, MirrorRaceResult,
+    MirrorRouteStatusReport, RuntimeCatalogItem, RuntimeInstallReport,
 };
 
 const EMBEDDED_MIRRORS_JSON: &str = include_str!("../../../registry/mirrors.json");
@@ -75,6 +83,21 @@ pub fn parse_and_validate_capability_catalog(
                 "能力 `{id}` 缺少正数 mem_limit_mb 或 cpus 默认预算"
             )));
         }
+        if let Some(ref digest) = atom.verified_digest {
+            let clean = digest.trim();
+            if !clean.is_empty() {
+                let hex_part = clean.strip_prefix("sha256:").ok_or_else(|| {
+                    RuntimeError::Manifest(format!(
+                        "能力 `{id}` verified_digest `{clean}` 必须以 `sha256:` 开头"
+                    ))
+                })?;
+                if !is_valid_sha256_hex(hex_part) {
+                    return Err(RuntimeError::Manifest(format!(
+                        "能力 `{id}` verified_digest `{clean}` 缺少合法 64 位 SHA256 digest"
+                    )));
+                }
+            }
+        }
     }
     Ok(manifest)
 }
@@ -106,12 +129,40 @@ pub enum RuntimeError {
     BadStatus(u16),
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RegionMirrorProfile {
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub probe_anchors: Vec<String>,
+    #[serde(default)]
+    pub apt_mirrors: Vec<String>,
+    #[serde(default)]
+    pub ubuntu_mirrors: Vec<String>,
+    #[serde(default)]
+    pub ubuntu_ports_mirrors: Vec<String>,
+    #[serde(default)]
+    pub alpine_mirrors: Vec<String>,
+    #[serde(default)]
+    pub container_registries: Vec<String>,
+    #[serde(default)]
+    pub github_release_proxies: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MirrorsManifest {
     pub schema_version: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub providers: BTreeMap<String, MirrorProviderSpec>,
+    #[serde(default)]
+    pub presets: BTreeMap<String, serde_json::Value>,
     pub layers: MirrorLayers,
     #[serde(default)]
     pub catalog: Vec<CatalogRuntimeEntry>,
+    #[serde(default)]
+    pub regions: BTreeMap<String, RegionMirrorProfile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +170,8 @@ pub struct PlatformAssetSpec {
     pub url: String,
     #[serde(default)]
     pub cn_mirror: Option<String>,
+    #[serde(default)]
+    pub cn_mirrors: Vec<String>,
     pub archive_format: String,
     pub sha256: String,
     #[serde(default)]
@@ -138,11 +191,33 @@ pub struct CatalogRuntimeEntry {
     pub official: String,
     pub cn_mirror: String,
     #[serde(default)]
+    pub cn_mirrors: Vec<String>,
+    #[serde(default)]
     pub platforms: BTreeMap<String, PlatformAssetSpec>,
 }
 
-/// Alias matching runtime tool specification terminology.
-pub type RuntimeToolSpec = CatalogRuntimeEntry;
+fn collect_unique_cn_urls(
+    extra: &[String],
+    primary: Option<&str>,
+    official: &str,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let official_trimmed = official.trim();
+    for raw in extra.iter().map(String::as_str).chain(primary) {
+        let s = raw.trim();
+        if !s.is_empty() && s != official_trimmed && !out.iter().any(|existing| existing == s) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+impl PlatformAssetSpec {
+    /// Ordered, deduplicated CN acceleration mirror URLs (multi-candidate `cn_mirrors` + legacy `cn_mirror`).
+    pub fn effective_cn_urls(&self) -> Vec<String> {
+        collect_unique_cn_urls(&self.cn_mirrors, self.cn_mirror.as_deref(), self.url.trim())
+    }
+}
 
 impl CatalogRuntimeEntry {
     pub fn effective_install_kind(&self) -> &str {
@@ -155,6 +230,11 @@ impl CatalogRuntimeEntry {
 
     pub fn current_platform_asset(&self) -> Option<&PlatformAssetSpec> {
         self.platforms.get(&current_platform_key())
+    }
+
+    /// Ordered, deduplicated CN template mirror URLs (`cn_mirrors` + legacy `cn_mirror`).
+    pub fn effective_cn_url_templates(&self) -> Vec<String> {
+        collect_unique_cn_urls(&self.cn_mirrors, Some(self.cn_mirror.as_str()), self.official.trim())
     }
 }
 
@@ -228,6 +308,24 @@ pub struct ContainerRegistryMirrors {
     pub registries_official: Vec<String>,
     #[serde(default)]
     pub prefix_mirrors_cn: BTreeMap<String, String>,
+    #[serde(default)]
+    pub apt_mirror_cn: Option<String>,
+    #[serde(default)]
+    pub alpine_mirror_cn: Option<String>,
+    #[serde(default)]
+    pub prefix_mirror_candidates_cn: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub apt_mirrors_cn: Vec<String>,
+    #[serde(default)]
+    pub ubuntu_mirrors_cn: Vec<String>,
+    #[serde(default)]
+    pub ubuntu_ports_mirrors_cn: Vec<String>,
+    #[serde(default)]
+    pub alpine_mirrors_cn: Vec<String>,
+    #[serde(default)]
+    pub rocky_mirrors_cn: Vec<String>,
+    #[serde(default)]
+    pub fedora_mirrors_cn: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -237,13 +335,24 @@ pub struct MirrorLayers {
     pub containers: ContainerRegistryMirrors,
     pub package_managers: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
+    pub package_manager_candidates: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    #[serde(default)]
+    pub pytorch_wheels: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    #[serde(default)]
     pub models: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    pub ollama_cn_aliases: BTreeMap<String, String>,
 }
+
+/// Alias matching runtime tool specification terminology.
+pub type RuntimeToolSpec = CatalogRuntimeEntry;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BinaryMirrorSet {
     pub official: String,
     pub cn_mirror: String,
+    #[serde(default)]
+    pub cn_mirrors: Vec<String>,
 }
 
 /// Load `registry/mirrors.json` from an optional override path, falling back to embedded defaults.
@@ -253,6 +362,357 @@ pub fn load_mirrors_manifest(override_path: Option<&Path>) -> Result<MirrorsMani
         _ => EMBEDDED_MIRRORS_JSON.to_string(),
     };
     serde_json::from_str(&raw).map_err(|e| RuntimeError::Manifest(e.to_string()))
+}
+
+pub const CANONICAL_MIRROR_REGIONS: &[&str] =
+    &["china_mainland", "ap_east", "eu_west", "na_global"];
+pub const MIRROR_CIRCUIT_TRIP_THRESHOLD: u32 = 2;
+const MIRROR_COOLDOWN_BASE_SECS: u64 = 60;
+const MIRROR_COOLDOWN_MAX_SECS: u64 = 480;
+const AUTO_REGION_TTL_SECS: u64 = 900;
+
+static MIRROR_HEALTH_IO_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+
+fn mirror_health_lock() -> &'static StdMutex<()> {
+    MIRROR_HEALTH_IO_LOCK.get_or_init(|| StdMutex::new(()))
+}
+
+/// Persistent EWMA latency and circuit-breaker telemetry for an individual mirror URL/host.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MirrorEndpointHealth {
+    #[serde(default)]
+    pub layer: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub ewma_latency_ms: Option<u32>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub cooldown_until_unix: Option<u64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub updated_at_unix: u64,
+}
+
+/// Persisted regional detection and per-endpoint health state (`mirror-health.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MirrorHealthState {
+    #[serde(default)]
+    pub schema_version: String,
+    #[serde(default)]
+    pub auto_detected_region: Option<String>,
+    #[serde(default)]
+    pub auto_detected_at_unix: Option<u64>,
+    #[serde(default)]
+    pub region_scores_ms: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub endpoints: BTreeMap<String, MirrorEndpointHealth>,
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Resolve `<data_dir>/registry/mirror-health.json` adjacent to a `mirrors.json` override path.
+pub fn mirror_health_path_from_override(override_path: Option<&Path>) -> Option<PathBuf> {
+    override_path.and_then(|p| p.parent().map(|dir| dir.join("mirror-health.json")))
+}
+
+/// Strip wrapper prefixes (`sparse+`, `,direct`, trailing `/v2/`, trailing `/`) and canonicalize scheme/host
+/// so HTTP probes, env selectors, and container pull failover share the exact same circuit-breaker key.
+pub fn canonical_mirror_health_key(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("sparse+") {
+        s = rest.trim();
+    }
+    if let Some((head, _)) = s.split_once(",direct") {
+        s = head.trim();
+    }
+    s = s.trim_end_matches('/');
+    for probe_suffix in [
+        "/org/apache/maven/maven-core/maven-metadata.xml",
+        "/release-stable.toml",
+        "/-/ping",
+        "/v2",
+    ] {
+        if let Some(stripped) = s.strip_suffix(probe_suffix) {
+            s = stripped.trim_end_matches('/');
+        }
+    }
+    if s.is_empty() {
+        return String::new();
+    }
+    let with_scheme = if s.contains("://") {
+        s.to_string()
+    } else if s.contains('.') && !s.contains(' ') {
+        format!("https://{s}")
+    } else {
+        return s.to_ascii_lowercase();
+    };
+    if let Some((scheme, rest)) = with_scheme.split_once("://") {
+        let scheme_l = scheme.to_ascii_lowercase();
+        let (host, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let host_l = host.to_ascii_lowercase();
+        let canon_host = if host_l == "registry-1.docker.io" {
+            "docker.io"
+        } else {
+            host_l.as_str()
+        };
+        format!("{scheme_l}://{canon_host}{path}")
+    } else {
+        with_scheme
+    }
+}
+
+/// Strip `sparse+` / `,direct` wrappers before issuing an HTTP health probe.
+pub fn canonical_probe_url(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("sparse+") {
+        s = rest.trim();
+    }
+    if let Some((head, _)) = s.split_once(",direct") {
+        s = head.trim();
+    }
+    s.to_string()
+}
+
+/// Read persisted `mirror-health.json`, safely returning empty defaults when missing, corrupt, or symlinked.
+pub fn load_mirror_health(health_path: Option<&Path>) -> MirrorHealthState {
+    let Some(path) = health_path else {
+        return MirrorHealthState::default();
+    };
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return MirrorHealthState::default();
+        }
+    } else {
+        return MirrorHealthState::default();
+    }
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<MirrorHealthState>(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Atomically persist `mirror-health.json`, refusing symlinks.
+pub fn save_mirror_health(health_path: &Path, state: &MirrorHealthState) -> Result<(), RuntimeError> {
+    if let Ok(meta) = fs::symlink_metadata(health_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(RuntimeError::Manifest(
+            "拒绝写入符号链接 mirror-health.json".to_string(),
+        ));
+    }
+    let body = serde_json::to_string_pretty(state)
+        .map_err(|e| RuntimeError::Manifest(format!("序列化 mirror-health.json 失败: {e}")))?;
+    write_file_atomic(health_path, format!("{body}\n").as_bytes())
+}
+
+/// Observation recorded into `mirror-health.json` by probes, installers, or container pulls.
+#[derive(Debug, Clone, Copy)]
+pub struct MirrorOutcome<'a> {
+    pub url: &'a str,
+    pub layer: &'a str,
+    pub region: &'a str,
+    pub ok: bool,
+    pub latency_ms: u32,
+    pub error: Option<&'a str>,
+}
+
+/// Pure EWMA & circuit-breaker state transition for a single endpoint observation.
+pub fn apply_mirror_outcome_to_state(
+    state: &mut MirrorHealthState,
+    outcome: &MirrorOutcome<'_>,
+    now_unix: u64,
+) {
+    let key = canonical_mirror_health_key(outcome.url);
+    if key.is_empty() {
+        return;
+    }
+    if state.schema_version.is_empty() {
+        state.schema_version = "1.0".to_string();
+    }
+    let entry = state.endpoints.entry(key).or_default();
+    if !outcome.layer.trim().is_empty() {
+        entry.layer = outcome.layer.trim().to_string();
+    }
+    if !outcome.region.trim().is_empty() {
+        entry.region = outcome.region.trim().to_string();
+    }
+    entry.updated_at_unix = now_unix;
+
+    if outcome.ok {
+        let clamped = outcome.latency_ms.max(1);
+        entry.ewma_latency_ms = Some(match entry.ewma_latency_ms {
+            Some(prev) => ((prev as u64 * 7 + clamped as u64 * 3) / 10).max(1) as u32,
+            None => clamped,
+        });
+        entry.consecutive_failures = 0;
+        entry.cooldown_until_unix = None;
+        entry.last_error = None;
+    } else {
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.last_error = outcome
+            .error
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if entry.consecutive_failures >= MIRROR_CIRCUIT_TRIP_THRESHOLD {
+            let exp = (entry.consecutive_failures - MIRROR_CIRCUIT_TRIP_THRESHOLD).min(3);
+            let cooldown_secs = (MIRROR_COOLDOWN_BASE_SECS << exp).min(MIRROR_COOLDOWN_MAX_SECS);
+            entry.cooldown_until_unix = Some(now_unix.saturating_add(cooldown_secs));
+        }
+    }
+}
+
+/// Thread-safe persistent outcome recording for runtime installers, HTTP probes, and compose image pulls.
+pub fn record_mirror_outcome(health_path: Option<&Path>, outcome: &MirrorOutcome<'_>) {
+    let Some(path) = health_path else {
+        return;
+    };
+    let _guard = mirror_health_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = load_mirror_health(Some(path));
+    apply_mirror_outcome_to_state(&mut state, outcome, current_unix_secs());
+    let _ = save_mirror_health(path, &state);
+}
+
+/// Return true when an endpoint's circuit breaker is actively open at `now_unix`.
+pub fn is_mirror_tripped(health: &MirrorHealthState, raw: &str, now_unix: u64) -> bool {
+    let key = canonical_mirror_health_key(raw);
+    health
+        .endpoints
+        .get(&key)
+        .and_then(|e| e.cooldown_until_unix)
+        .is_some_and(|until| until > now_unix)
+}
+
+/// Order candidates by circuit-breaker state and EWMA latency while preserving manifest order as tiebreaker.
+/// Tier 0: healthy/untripped (<1000ms EWMA sorted fastest-first, unprobed preserved in manifest order, >=1000ms next)
+/// Tier 1: degraded (`consecutive_failures > 0` without active cooldown)
+/// Tier 2: actively tripped (`cooldown_until_unix > now_unix`), placed last as emergency fallback.
+pub fn order_candidates_by_health(
+    candidates: &[String],
+    health: &MirrorHealthState,
+    now_unix: u64,
+) -> Vec<String> {
+    let mut seen = Vec::with_capacity(candidates.len());
+    for raw in candidates {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !seen.iter().any(|s: &String| s == trimmed) {
+            seen.push(trimmed.to_string());
+        }
+    }
+
+    let mut scored: Vec<(u8, u64, usize, String)> = seen
+        .into_iter()
+        .enumerate()
+        .map(|(idx, cand)| {
+            let key = canonical_mirror_health_key(&cand);
+            let score = match health.endpoints.get(&key) {
+                Some(ep) => {
+                    if let Some(until) = ep.cooldown_until_unix
+                        && until > now_unix
+                    {
+                        (2, until, idx)
+                    } else if ep.consecutive_failures > 0 {
+                        (
+                            1,
+                            (ep.consecutive_failures as u64) * 10_000
+                                + ep.ewma_latency_ms.unwrap_or(5_000) as u64,
+                            idx,
+                        )
+                    } else if let Some(ewma) = ep.ewma_latency_ms {
+                        if ewma < 1000 {
+                            (0, ewma as u64, idx)
+                        } else {
+                            (0, 5_000 + ewma as u64, idx)
+                        }
+                    } else {
+                        (0, 1_000 + idx as u64, idx)
+                    }
+                }
+                None => (0, 1_000 + idx as u64, idx),
+            };
+            (score.0, score.1, score.2, cand)
+        })
+        .collect();
+
+    scored.sort_by_key(|item| (item.0, item.1, item.2));
+    scored.into_iter().map(|item| item.3).collect()
+}
+
+/// Select the top healthy candidate (prefers non-tripped endpoints in EWMA/manifest order).
+pub fn select_best_healthy_candidate(
+    candidates: &[String],
+    health: &MirrorHealthState,
+    now_unix: u64,
+) -> Option<String> {
+    order_candidates_by_health(candidates, health, now_unix)
+        .into_iter()
+        .next()
+}
+
+/// Evaluate the fastest reachable global region from probed anchor observations `(ok, latency_ms)`.
+pub fn evaluate_best_region_from_probes(
+    manifest: &MirrorsManifest,
+    region_probes: &BTreeMap<String, Vec<(bool, u32)>>,
+    host_is_cn: bool,
+) -> Option<(String, BTreeMap<String, u32>)> {
+    let mut scores: BTreeMap<String, u32> = BTreeMap::new();
+    for (region, probes) in region_probes {
+        if !manifest.regions.contains_key(region) && !CANONICAL_MIRROR_REGIONS.contains(&region.as_str()) {
+            continue;
+        }
+        let mut ok_latencies: Vec<u32> = probes
+            .iter()
+            .filter(|(ok, _)| *ok)
+            .map(|(_, ms)| (*ms).max(1))
+            .collect();
+        if ok_latencies.is_empty() {
+            continue;
+        }
+        ok_latencies.sort_unstable();
+        let median_ms = ok_latencies[ok_latencies.len() / 2];
+        let penalty = if ok_latencies.len() * 2 < probes.len() {
+            400
+        } else {
+            0
+        };
+        scores.insert(region.clone(), median_ms.saturating_add(penalty));
+    }
+
+    if scores.is_empty() {
+        return None;
+    }
+
+    let min_score = *scores.values().min()?;
+    if host_is_cn
+        && let Some(&cn_score) = scores.get("china_mainland")
+        && cn_score <= min_score.saturating_add(30)
+    {
+        return Some(("china_mainland".to_string(), scores));
+    }
+
+    let best = scores
+        .iter()
+        .min_by_key(|(region, score)| {
+            let tie = CANONICAL_MIRROR_REGIONS
+                .iter()
+                .position(|r| r == &region.as_str())
+                .unwrap_or(99);
+            (**score, tie)
+        })
+        .map(|(region, _)| region.clone())?;
+
+    Some((best, scores))
 }
 
 fn is_mirror_status_healthy(url: &str, status: reqwest::StatusCode) -> bool {
@@ -338,6 +798,7 @@ async fn race_layered_mirrors(
         latency_ms: winner.map(|p| p.latency_ms).unwrap_or(0),
         tested,
         layer_summary,
+        effective_region: None,
     }
 }
 
@@ -390,7 +851,88 @@ fn binary_probe_url(raw: &str) -> String {
     }
 }
 
-/// Race default mirror candidates defined in `mirrors.json` across binaries, containers, package managers, and models.
+fn pm_probe_target(env_key: &str, raw: &str) -> String {
+    let clean = canonical_probe_url(raw);
+    if clean.contains("://127.0.0.1") || clean.contains("://localhost") {
+        return clean;
+    }
+    let base = clean.trim_end_matches('/');
+    match env_key {
+        "NPM_CONFIG_REGISTRY"
+        | "YARN_REGISTRY"
+        | "YARN_NPM_REGISTRY_SERVER"
+        | "BUN_CONFIG_REGISTRY" => format!("{base}/-/ping"),
+        "MAVEN_MIRROR_URL" | "GRADLE_MIRROR_URL" => {
+            format!("{base}/org/apache/maven/maven-core/maven-metadata.xml")
+        }
+        "RUSTUP_UPDATE_ROOT" => format!("{base}/release-stable.toml"),
+        "FLUTTER_STORAGE_BASE_URL" => {
+            format!("{base}/flutter_infra_release/releases/releases_macos.json")
+        }
+        _ => clean,
+    }
+}
+
+fn push_pm_layer_probes(
+    candidates: &mut Vec<(String, String, Option<String>)>,
+    manifest: &MirrorsManifest,
+    layer_key: &str,
+    suffix: &str,
+) {
+    if let Some(pm) = manifest.layers.package_managers.get(layer_key) {
+        if let Some(npm) = pm.get("NPM_CONFIG_REGISTRY") {
+            push_unique_probe(
+                candidates,
+                format!("npm_{suffix}"),
+                pm_probe_target("NPM_CONFIG_REGISTRY", npm),
+                "package_managers",
+            );
+        }
+        if let Some(pypi) = pm.get("PIP_INDEX_URL").or_else(|| pm.get("UV_INDEX_URL")) {
+            push_unique_probe(
+                candidates,
+                format!("pypi_{suffix}"),
+                canonical_probe_url(pypi),
+                "package_managers",
+            );
+        }
+        if let Some(goproxy) = pm.get("GOPROXY").and_then(|v| v.split(',').next()) {
+            push_unique_probe(
+                candidates,
+                format!("goproxy_{suffix}"),
+                canonical_probe_url(goproxy),
+                "package_managers",
+            );
+        }
+        if let Some(cargo) = pm.get("CARGO_REGISTRIES_CRATES_IO_INDEX") {
+            push_unique_probe(
+                candidates,
+                format!("cargo_{suffix}"),
+                canonical_probe_url(cargo),
+                "package_managers",
+            );
+        }
+    }
+    if let Some(pm_cands) = manifest.layers.package_manager_candidates.get(layer_key) {
+        for (env_key, urls) in pm_cands {
+            for (idx, raw) in urls.iter().take(3).enumerate() {
+                let probe_url = pm_probe_target(env_key, raw);
+                if is_safe_mirror_url(&probe_url) {
+                    push_unique_probe(
+                        candidates,
+                        format!("pm_{}_{}_{}", suffix, env_key.to_ascii_lowercase(), idx),
+                        probe_url,
+                        "package_managers",
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Race default mirror candidates across global regions, binaries, containers, OS mirrors, PMs, and models.
+/// When `override_path` resolves to a writable profile directory, persists EWMA health & auto-detected region
+/// into `mirror-health.json`.
 pub async fn race_default_mirrors(preset: &str, override_path: Option<&Path>) -> MirrorRaceResult {
     let Ok(manifest) = load_mirrors_manifest(override_path) else {
         return MirrorRaceResult {
@@ -399,12 +941,36 @@ pub async fn race_default_mirrors(preset: &str, override_path: Option<&Path>) ->
             latency_ms: 0,
             tested: vec![],
             layer_summary: BTreeMap::new(),
+            effective_region: None,
         };
     };
 
+    let norm_preset = normalize_mirror_preset(preset);
     let mut candidates: Vec<(String, String, Option<String>)> = Vec::new();
-    let include_cn = preset != "global";
-    let include_official = preset != "china_mainland" && preset != "cn";
+    let mut anchor_regions_by_key: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    if norm_preset == "auto" && !manifest.regions.is_empty() {
+        for (reg, profile) in &manifest.regions {
+            for (idx, raw) in profile.probe_anchors.iter().take(3).enumerate() {
+                let probe_url = canonical_probe_url(raw);
+                let health_key = canonical_mirror_health_key(&probe_url);
+                anchor_regions_by_key
+                    .entry(health_key)
+                    .or_default()
+                    .push(reg.clone());
+                push_unique_probe(
+                    &mut candidates,
+                    format!("anchor_{reg}_{idx}"),
+                    probe_url,
+                    &format!("region:{reg}"),
+                );
+            }
+        }
+    }
+
+    let (initial_region, _) = resolve_effective_region_with_source(preset, override_path);
+    let include_cn = norm_preset == "auto" || norm_preset == "china_mainland";
+    let include_official = norm_preset != "china_mainland";
 
     // 1. Binary mirrors (keep exact caddy probe keys for backwards-compatible mock tests)
     if let Some(caddy) = manifest.layers.binaries.get("caddy") {
@@ -426,43 +992,15 @@ pub async fn race_default_mirrors(preset: &str, override_path: Option<&Path>) ->
         }
     }
 
-    // 2. Package manager mirrors (npm, pypi, go, cargo)
-    if let Some(pm) = manifest.layers.package_managers.get("cn")
-        && include_cn
-    {
-        if let Some(npm) = pm.get("NPM_CONFIG_REGISTRY") {
-            push_unique_probe(&mut candidates, "npmmirror_cn", npm.clone(), "package_managers");
-        }
-        if let Some(pypi) = pm.get("PIP_INDEX_URL").or_else(|| pm.get("UV_INDEX_URL")) {
-            push_unique_probe(&mut candidates, "pypi_cn", pypi.clone(), "package_managers");
-        }
-        if let Some(goproxy) = pm.get("GOPROXY").and_then(|v| v.split(',').next()) {
-            push_unique_probe(&mut candidates, "goproxy_cn", goproxy.trim(), "package_managers");
-        }
-        if let Some(cargo) = pm.get("CARGO_REGISTRIES_CRATES_IO_INDEX") {
-            let clean = cargo.trim_start_matches("sparse+");
-            push_unique_probe(&mut candidates, "cargo_cn", clean, "package_managers");
-        }
+    // 2. Package manager mirrors & multi-candidate pools (npm, pypi, go, cargo, maven, flutter, nuget)
+    if include_cn {
+        push_pm_layer_probes(&mut candidates, &manifest, "cn", "cn");
     }
-    if let Some(pm) = manifest.layers.package_managers.get("official")
-        && include_official
-    {
-        if let Some(npm) = pm.get("NPM_CONFIG_REGISTRY") {
-            push_unique_probe(&mut candidates, "npmjs_official", npm.clone(), "package_managers");
-        }
-        if let Some(pypi) = pm.get("PIP_INDEX_URL").or_else(|| pm.get("UV_INDEX_URL")) {
-            push_unique_probe(&mut candidates, "pypi_official", pypi.clone(), "package_managers");
-        }
-        if let Some(goproxy) = pm.get("GOPROXY").and_then(|v| v.split(',').next()) {
-            push_unique_probe(&mut candidates, "goproxy_official", goproxy.trim(), "package_managers");
-        }
-        if let Some(cargo) = pm.get("CARGO_REGISTRIES_CRATES_IO_INDEX") {
-            let clean = cargo.trim_start_matches("sparse+");
-            push_unique_probe(&mut candidates, "cargo_official", clean, "package_managers");
-        }
+    if include_official {
+        push_pm_layer_probes(&mut candidates, &manifest, "official", "official");
     }
 
-    // 3. Container registries & non-DockerHub CN prefix mirrors
+    // 3. Container registries, prefix mirrors, GitHub proxies & APT/Alpine OS mirrors
     if include_cn {
         for raw in &manifest.layers.containers.registries_cn {
             if let Some(host) = normalize_registry_host(raw) {
@@ -484,6 +1022,18 @@ pub async fn race_default_mirrors(preset: &str, override_path: Option<&Path>) ->
                 );
             }
         }
+        for (orig, proxies) in &manifest.layers.containers.prefix_mirror_candidates_cn {
+            for (idx, proxy) in proxies.iter().enumerate() {
+                if normalize_registry_host(proxy).is_some() {
+                    push_unique_probe(
+                        &mut candidates,
+                        format!("prefix_{orig}_{idx}"),
+                        container_probe_url(proxy),
+                        "containers",
+                    );
+                }
+            }
+        }
     }
     if include_official {
         for raw in &manifest.layers.containers.registries_official {
@@ -493,6 +1043,38 @@ pub async fn race_default_mirrors(preset: &str, override_path: Option<&Path>) ->
                     format!("registry_{host}"),
                     container_probe_url(raw),
                     "containers",
+                );
+            }
+        }
+    }
+    if let Some(reg_profile) = manifest.regions.get(&initial_region) {
+        for (idx, raw) in reg_profile.apt_mirrors.iter().take(3).enumerate() {
+            if is_safe_mirror_url(raw) {
+                push_unique_probe(
+                    &mut candidates,
+                    format!("apt_{initial_region}_{idx}"),
+                    canonical_probe_url(raw),
+                    "os_mirrors",
+                );
+            }
+        }
+        for (idx, raw) in reg_profile.alpine_mirrors.iter().take(2).enumerate() {
+            if is_safe_mirror_url(raw) {
+                push_unique_probe(
+                    &mut candidates,
+                    format!("alpine_{initial_region}_{idx}"),
+                    canonical_probe_url(raw),
+                    "os_mirrors",
+                );
+            }
+        }
+        for (idx, raw) in reg_profile.github_release_proxies.iter().enumerate() {
+            if is_safe_mirror_url(raw) {
+                push_unique_probe(
+                    &mut candidates,
+                    format!("ghproxy_{idx}"),
+                    canonical_probe_url(raw),
+                    "binaries",
                 );
             }
         }
@@ -516,7 +1098,71 @@ pub async fn race_default_mirrors(preset: &str, override_path: Option<&Path>) ->
         push_unique_probe(&mut candidates, "hf_official", hf.clone(), "models");
     }
 
-    race_layered_mirrors(preset, &candidates, 2500).await
+    let mut result = race_layered_mirrors(preset, &candidates, 2500).await;
+
+    let mut region_probes: BTreeMap<String, Vec<(bool, u32)>> = BTreeMap::new();
+    for probe in &result.tested {
+        let hkey = canonical_mirror_health_key(&probe.url);
+        if let Some(regs) = anchor_regions_by_key.get(&hkey) {
+            for r in regs {
+                region_probes
+                    .entry(r.clone())
+                    .or_default()
+                    .push((probe.ok, probe.latency_ms));
+            }
+        }
+    }
+
+    let evaluated = evaluate_best_region_from_probes(
+        &manifest,
+        &region_probes,
+        host_indicates_china_mainland(),
+    );
+    let final_region = if norm_preset == "auto" {
+        evaluated
+            .as_ref()
+            .map(|(r, _)| r.clone())
+            .unwrap_or(initial_region)
+    } else {
+        initial_region
+    };
+
+    if let Some(health_path) = mirror_health_path_from_override(override_path) {
+        let now = current_unix_secs();
+        let _guard = mirror_health_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut health = load_mirror_health(Some(&health_path));
+        if norm_preset == "auto"
+            && let Some((best_reg, scores)) = evaluated
+        {
+            health.auto_detected_region = Some(best_reg);
+            health.auto_detected_at_unix = Some(now);
+            health.region_scores_ms = scores;
+        }
+        for probe in &result.tested {
+            let layer_name = probe.layer.as_deref().unwrap_or("probe");
+            let ep_region = if let Some(rest) = layer_name.strip_prefix("region:") {
+                rest
+            } else {
+                final_region.as_str()
+            };
+            apply_mirror_outcome_to_state(
+                &mut health,
+                &MirrorOutcome {
+                    url: &probe.url,
+                    layer: layer_name,
+                    region: ep_region,
+                    ok: probe.ok,
+                    latency_ms: probe.latency_ms,
+                    error: probe.error.as_deref(),
+                },
+                now,
+            );
+        }
+        let _ = save_mirror_health(&health_path, &health);
+    }
+
+    result.effective_region = Some(final_region);
+    result
 }
 
 /// Download `url` into `dest` using `<dest>.part`, HTTP Range resume, and strict SHA256 verification.
@@ -1001,42 +1647,255 @@ fn toml_quote_str(s: &str) -> String {
 
 const MANAGED_REGISTRIES_MARKER: &str = "# managed-by: wpmmcc-dev";
 
-/// Rewrite non-DockerHub container image references (`ghcr.io/...`, `mcr.microsoft.com/...`, etc.)
-/// to CN prefix proxies when defined in `manifest.layers.containers.prefix_mirrors_cn`.
-pub fn rewrite_container_image_for_cn(image: &str, manifest: &MirrorsManifest) -> String {
-    let trimmed = image.trim();
-    for (orig, proxy) in &manifest.layers.containers.prefix_mirrors_cn {
-        let Some(clean_orig) = normalize_registry_host(orig) else {
-            continue;
-        };
-        let Some(clean_proxy) = normalize_registry_host(proxy) else {
-            continue;
-        };
-        let prefix = format!("{clean_orig}/");
-        if let Some(rest) = trimmed.strip_prefix(&prefix) {
-            return format!("{clean_proxy}/{rest}");
-        }
-    }
-    trimmed.to_string()
+fn is_safe_mirror_url(raw: &str) -> bool {
+    let s = raw.trim();
+    (s.starts_with("https://") || s.starts_with("http://"))
+        && !s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, ' ' | '\t' | '<' | '>' | '"' | '\'' | '\\' | ';' | '$')
+        })
 }
 
-/// Render a Podman-compatible `registries.conf` (v2 TOML) from `manifest.layers.containers`.
-/// Returns an empty string if no container registry mirrors are configured.
-pub fn render_podman_registries_conf(manifest: &MirrorsManifest) -> String {
-    let mut cn_mirrors: Vec<String> = Vec::new();
-    for raw in &manifest.layers.containers.registries_cn {
-        if let Some(host) = normalize_registry_host(raw)
-            && !cn_mirrors.contains(&host)
-        {
-            cn_mirrors.push(host);
+fn sync_managed_text_file(path: &Path, marker: &str, desired: Option<&str>) -> bool {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if meta.is_file() {
+            let existing = fs::read_to_string(path).unwrap_or_default();
+            if !existing.contains(marker) {
+                return false;
+            }
+            match desired {
+                Some(body) if existing == body => return true,
+                None => {
+                    let _ = fs::remove_file(path);
+                    return false;
+                }
+                _ => {}
+            }
         }
     }
-    let mut prefix_mirrors: BTreeMap<String, String> = BTreeMap::new();
+    match desired {
+        Some(body) => write_file_atomic(path, body.as_bytes()).is_ok(),
+        None => false,
+    }
+}
+
+/// Resolve an official Ollama model reference (e.g. `qwen2.5:7b-instruct-q4_K_M`) to a CN
+/// ModelScope GGUF pull target when the active mirror preset selects China mainland mirrors.
+pub fn resolve_ollama_cn_pull_model(
+    model: &str,
+    region_preset: &str,
+    override_path: Option<&Path>,
+) -> Option<String> {
+    if !effective_is_china_mainland_with_override(region_preset, override_path) {
+        return None;
+    }
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return None;
+    }
+    let manifest = load_mirrors_manifest(override_path).ok()?;
+    let lower = trimmed.to_ascii_lowercase();
+    for (k, v) in &manifest.layers.ollama_cn_aliases {
+        if k.trim().eq_ignore_ascii_case(&lower) && !v.trim().is_empty() {
+            return Some(v.trim().to_string());
+        }
+    }
+    let without_latest = lower.strip_suffix(":latest").unwrap_or(&lower);
+    for (k, v) in &manifest.layers.ollama_cn_aliases {
+        if k.trim().eq_ignore_ascii_case(without_latest) && !v.trim().is_empty() {
+            return Some(v.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Select the healthiest OS package mirrors `(apt_mirror_url, alpine_mirror_url)` for the active
+/// global region (`china_mainland`, `ap_east`, `eu_west`, `na_global`), skipping `"global"` overrides.
+pub fn select_os_build_mirrors(
+    manifest: &MirrorsManifest,
+    effective_region: &str,
+    preset: &str,
+    health: &MirrorHealthState,
+) -> Option<(String, String)> {
+    if normalize_mirror_preset(preset) == "global" {
+        return None;
+    }
+    let now = current_unix_secs();
+    let region_prof = manifest.regions.get(effective_region);
+
+    let mut apt_pool: Vec<String> = region_prof
+        .map(|r| r.apt_mirrors.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| is_safe_mirror_url(s.trim()))
+        .collect();
+    if apt_pool.is_empty() && effective_region == "china_mainland" {
+        for raw in &manifest.layers.containers.apt_mirrors_cn {
+            if is_safe_mirror_url(raw.trim()) {
+                apt_pool.push(raw.trim().to_string());
+            }
+        }
+        if apt_pool.is_empty()
+            && let Some(single) = manifest.layers.containers.apt_mirror_cn.as_deref()
+            && is_safe_mirror_url(single.trim())
+        {
+            apt_pool.push(single.trim().to_string());
+        }
+        if apt_pool.is_empty() {
+            apt_pool.push("https://mirrors.tuna.tsinghua.edu.cn/debian".to_string());
+        }
+    }
+
+    let mut alpine_pool: Vec<String> = region_prof
+        .map(|r| r.alpine_mirrors.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| is_safe_mirror_url(s.trim()))
+        .collect();
+    if alpine_pool.is_empty() && effective_region == "china_mainland" {
+        for raw in &manifest.layers.containers.alpine_mirrors_cn {
+            if is_safe_mirror_url(raw.trim()) {
+                alpine_pool.push(raw.trim().to_string());
+            }
+        }
+        if alpine_pool.is_empty()
+            && let Some(single) = manifest.layers.containers.alpine_mirror_cn.as_deref()
+            && is_safe_mirror_url(single.trim())
+        {
+            alpine_pool.push(single.trim().to_string());
+        }
+        if alpine_pool.is_empty() {
+            alpine_pool.push("https://mirrors.tuna.tsinghua.edu.cn/alpine".to_string());
+        }
+    }
+
+    let apt = select_best_healthy_candidate(&apt_pool, health, now)?;
+    let alpine = select_best_healthy_candidate(&alpine_pool, health, now)?;
+    Some((apt, alpine))
+}
+
+/// Return `(apt_mirror_url, alpine_mirror_url)` when regional OS mirrors apply.
+pub fn container_build_mirrors(
+    region_preset: &str,
+    override_path: Option<&Path>,
+) -> Option<(String, String)> {
+    let (effective_region, _) = resolve_effective_region_with_source(region_preset, override_path);
+    let manifest = load_mirrors_manifest(override_path).ok()?;
+    let health = load_mirror_health(mirror_health_path_from_override(override_path).as_deref());
+    select_os_build_mirrors(&manifest, &effective_region, region_preset, &health)
+}
+
+fn collect_prefix_candidates(manifest: &MirrorsManifest) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (orig, proxies) in &manifest.layers.containers.prefix_mirror_candidates_cn {
+        if let Some(clean_orig) = normalize_registry_host(orig) {
+            let entry = out.entry(clean_orig).or_default();
+            for proxy in proxies {
+                if let Some(clean_proxy) = normalize_registry_host(proxy)
+                    && !entry.contains(&clean_proxy)
+                {
+                    entry.push(clean_proxy);
+                }
+            }
+        }
+    }
     for (orig, proxy) in &manifest.layers.containers.prefix_mirrors_cn {
-        if let (Some(orig_host), Some(proxy_host)) =
+        if let (Some(clean_orig), Some(clean_proxy)) =
             (normalize_registry_host(orig), normalize_registry_host(proxy))
         {
-            prefix_mirrors.insert(orig_host, proxy_host);
+            let entry = out.entry(clean_orig).or_default();
+            if !entry.contains(&clean_proxy) {
+                entry.push(clean_proxy);
+            }
+        }
+    }
+    out
+}
+
+/// Rewrite non-DockerHub container image references (`ghcr.io/...`, `mcr.microsoft.com/...`, etc.)
+/// using healthy CN prefix proxy candidates when `effective_region == "china_mainland"`.
+/// Returns `(rewritten_image, Option<(orig_registry, chosen_proxy_host)>)`.
+pub fn rewrite_container_image_for_region_with_health(
+    image: &str,
+    effective_region: &str,
+    manifest: &MirrorsManifest,
+    health: Option<&MirrorHealthState>,
+    exclude_hosts: &[String],
+) -> (String, Option<(String, String)>) {
+    let trimmed = image.trim();
+    if effective_region != "china_mainland" {
+        return (trimmed.to_string(), None);
+    }
+
+    let now = current_unix_secs();
+    let candidates_map = collect_prefix_candidates(manifest);
+    for (clean_orig, all_proxies) in &candidates_map {
+        let prefix = format!("{clean_orig}/");
+        if let Some(rest) = trimmed.strip_prefix(&prefix) {
+            let filtered: Vec<String> = all_proxies
+                .iter()
+                .filter(|host| {
+                    !exclude_hosts
+                        .iter()
+                        .any(|ex| ex.eq_ignore_ascii_case(host.as_str()))
+                })
+                .cloned()
+                .collect();
+            let ordered = if let Some(h) = health {
+                order_candidates_by_health(&filtered, h, now)
+            } else {
+                filtered
+            };
+            // Skip proxies whose circuit breaker is actively open if health was provided;
+            // if every proxy is tripped or excluded, fall back to direct upstream image.
+            let chosen = ordered.into_iter().find(|host| {
+                health.is_none_or(|h| !is_mirror_tripped(h, host, now))
+            });
+            if let Some(proxy_host) = chosen {
+                return (
+                    format!("{proxy_host}/{rest}"),
+                    Some((clean_orig.clone(), proxy_host)),
+                );
+            }
+            return (trimmed.to_string(), None);
+        }
+    }
+    (trimmed.to_string(), None)
+}
+
+/// Rewrite non-DockerHub container image references (`ghcr.io/...`, `mcr.microsoft.com/...`, etc.)
+/// to CN prefix proxies when defined in `manifest.layers.containers`.
+pub fn rewrite_container_image_for_cn(image: &str, manifest: &MirrorsManifest) -> String {
+    rewrite_container_image_for_region_with_health(image, "china_mainland", manifest, None, &[]).0
+}
+
+/// Render a Podman-compatible `registries.conf` (v2 TOML) ordered by optional health telemetry.
+pub fn render_podman_registries_conf_with_health(
+    manifest: &MirrorsManifest,
+    health: Option<&MirrorHealthState>,
+) -> String {
+    let now = current_unix_secs();
+    let mut cn_mirrors_raw: Vec<String> = Vec::new();
+    for raw in &manifest.layers.containers.registries_cn {
+        if let Some(host) = normalize_registry_host(raw)
+            && !cn_mirrors_raw.contains(&host)
+        {
+            cn_mirrors_raw.push(host);
+        }
+    }
+    let cn_mirrors = if let Some(h) = health {
+        order_candidates_by_health(&cn_mirrors_raw, h, now)
+    } else {
+        cn_mirrors_raw
+    };
+
+    let mut prefix_mirrors: BTreeMap<String, Vec<String>> = collect_prefix_candidates(manifest);
+    if let Some(h) = health {
+        for mirrors in prefix_mirrors.values_mut() {
+            *mirrors = order_candidates_by_health(mirrors, h, now);
         }
     }
     if cn_mirrors.is_empty() && prefix_mirrors.is_empty() {
@@ -1087,21 +1946,27 @@ pub fn render_podman_registries_conf(manifest: &MirrorsManifest) -> String {
     for reg in &officials {
         let mirrors: Vec<String> = if reg == "docker.io" {
             cn_mirrors.clone()
-        } else if let Some(proxy) = prefix_mirrors.get(reg) {
-            vec![proxy.clone()]
+        } else if let Some(proxies) = prefix_mirrors.get(reg) {
+            proxies.clone()
         } else {
-            cn_mirrors.clone()
+            continue;
         };
         emit_registry(&mut out, reg, &mirrors);
         emitted.push(reg.clone());
     }
-    for (orig, proxy) in &prefix_mirrors {
+    for (orig, proxies) in &prefix_mirrors {
         if !emitted.contains(orig) {
-            emit_registry(&mut out, orig, std::slice::from_ref(proxy));
+            emit_registry(&mut out, orig, proxies);
         }
     }
 
     out
+}
+
+/// Render a Podman-compatible `registries.conf` (v2 TOML) from `manifest.layers.containers`.
+/// Returns an empty string if no container registry mirrors are configured.
+pub fn render_podman_registries_conf(manifest: &MirrorsManifest) -> String {
+    render_podman_registries_conf_with_health(manifest, None)
 }
 
 fn host_indicates_china_mainland_from(
@@ -1127,6 +1992,229 @@ fn host_indicates_china_mainland() -> bool {
     )
 }
 
+/// Normalize mirror region preset string into canonical `"auto" | "china_mainland" | "ap_east" | "eu_west" | "na_global" | "global"`.
+pub fn normalize_mirror_preset(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "china_mainland" | "cn" => "china_mainland",
+        "ap_east" | "asia" | "apac" => "ap_east",
+        "eu_west" | "eu" | "europe" => "eu_west",
+        "na_global" | "na" | "us" | "north_america" => "na_global",
+        "global" | "official" => "global",
+        _ => "auto",
+    }
+}
+
+/// Resolve the active canonical region (`china_mainland | ap_east | eu_west | na_global`) and
+/// detection source (`manual_preset | network_probe | locale_timezone`) using persisted health telemetry.
+pub fn resolve_effective_region_with_source(
+    region_preset: &str,
+    override_path: Option<&Path>,
+) -> (String, &'static str) {
+    match normalize_mirror_preset(region_preset) {
+        "china_mainland" => ("china_mainland".to_string(), "manual_preset"),
+        "ap_east" => ("ap_east".to_string(), "manual_preset"),
+        "eu_west" => ("eu_west".to_string(), "manual_preset"),
+        "na_global" | "global" => ("na_global".to_string(), "manual_preset"),
+        _ => {
+            let health_path = mirror_health_path_from_override(override_path);
+            let health = load_mirror_health(health_path.as_deref());
+            let now = current_unix_secs();
+            if let (Some(region), Some(at)) = (
+                health.auto_detected_region.as_deref(),
+                health.auto_detected_at_unix,
+            ) && CANONICAL_MIRROR_REGIONS.contains(&region)
+                && now.saturating_sub(at) <= AUTO_REGION_TTL_SECS
+            {
+                return (region.to_string(), "network_probe");
+            }
+            if host_indicates_china_mainland() {
+                ("china_mainland".to_string(), "locale_timezone")
+            } else {
+                ("na_global".to_string(), "locale_timezone")
+            }
+        }
+    }
+}
+
+/// Evaluate whether `region_preset` activates China Mainland mirror rules, factoring in `mirror-health.json`.
+pub fn effective_is_china_mainland_with_override(
+    region_preset: &str,
+    override_path: Option<&Path>,
+) -> bool {
+    normalize_mirror_preset(region_preset) != "global"
+        && resolve_effective_region_with_source(region_preset, override_path).0 == "china_mainland"
+}
+
+/// Evaluate whether `region_preset` activates China Mainland mirror rules on the current host.
+pub fn effective_is_china_mainland(region_preset: &str) -> bool {
+    effective_is_china_mainland_with_override(region_preset, None)
+}
+
+/// Build the full global routing matrix & circuit-breaker telemetry snapshot for CLI/Desktop/API.
+pub fn build_mirror_route_status_report(
+    region_preset: &str,
+    override_path: Option<&Path>,
+    probed: bool,
+) -> MirrorRouteStatusReport {
+    let norm_preset = normalize_mirror_preset(region_preset);
+    let (effective_region, detection_source) =
+        resolve_effective_region_with_source(norm_preset, override_path);
+    let effective_cn = effective_region == "china_mainland" && norm_preset != "global";
+    let health_path = mirror_health_path_from_override(override_path);
+    let health = load_mirror_health(health_path.as_deref());
+    let manifest = load_mirrors_manifest(override_path).ok();
+    let now = current_unix_secs();
+
+    let mut active_endpoints: BTreeMap<String, String> = BTreeMap::new();
+    let mut candidate_pools: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+    if let Some(ref mf) = manifest {
+        let layer_key = if effective_cn { "cn" } else { "official" };
+        if let Some(vars) = mf.layers.package_managers.get(layer_key) {
+            for (env_key, url) in vars {
+                if env_key.ends_with("_PROTOCOL") {
+                    continue;
+                }
+                let pool = mf
+                    .layers
+                    .package_manager_candidates
+                    .get(layer_key)
+                    .and_then(|c| c.get(env_key))
+                    .filter(|list| !list.is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| vec![url.clone()]);
+                let ordered = order_candidates_by_health(&pool, &health, now);
+                if let Some(first) = ordered.first() {
+                    active_endpoints.insert(format!("pm.{env_key}"), first.clone());
+                }
+                candidate_pools.insert(format!("pm.{env_key}"), ordered);
+            }
+        }
+        if let Some(pm_cands) = mf.layers.package_manager_candidates.get(layer_key) {
+            for (env_key, list) in pm_cands {
+                let key = format!("pm.{env_key}");
+                if !candidate_pools.contains_key(&key) && !list.is_empty() {
+                    let ordered = order_candidates_by_health(list, &health, now);
+                    if let Some(first) = ordered.first() {
+                        active_endpoints.insert(key.clone(), first.clone());
+                    }
+                    candidate_pools.insert(key, ordered);
+                }
+            }
+        }
+
+        if let Some(models) = mf.layers.models.get(layer_key) {
+            for (env_key, url) in models {
+                active_endpoints.insert(format!("models.{env_key}"), url.clone());
+                candidate_pools.insert(format!("models.{env_key}"), vec![url.clone()]);
+            }
+        }
+
+        if let Some(reg_prof) = mf.regions.get(&effective_region) {
+            if !reg_prof.apt_mirrors.is_empty() {
+                let ordered = order_candidates_by_health(&reg_prof.apt_mirrors, &health, now);
+                if let Some(first) = ordered.first() {
+                    active_endpoints.insert("os.apt".to_string(), first.clone());
+                }
+                candidate_pools.insert("os.apt".to_string(), ordered);
+            }
+            if !reg_prof.alpine_mirrors.is_empty() {
+                let ordered = order_candidates_by_health(&reg_prof.alpine_mirrors, &health, now);
+                if let Some(first) = ordered.first() {
+                    active_endpoints.insert("os.alpine".to_string(), first.clone());
+                }
+                candidate_pools.insert("os.alpine".to_string(), ordered);
+            }
+            if !reg_prof.container_registries.is_empty() {
+                let ordered =
+                    order_candidates_by_health(&reg_prof.container_registries, &health, now);
+                if let Some(first) = ordered.first() {
+                    active_endpoints.insert("containers.registry".to_string(), first.clone());
+                }
+                candidate_pools.insert("containers.registry".to_string(), ordered);
+            }
+            if !reg_prof.github_release_proxies.is_empty() {
+                let ordered =
+                    order_candidates_by_health(&reg_prof.github_release_proxies, &health, now);
+                if let Some(first) = ordered.first() {
+                    active_endpoints.insert("binaries.gh_proxy".to_string(), first.clone());
+                }
+                candidate_pools.insert("binaries.gh_proxy".to_string(), ordered);
+            }
+        }
+        if effective_cn {
+            for (orig, proxies) in collect_prefix_candidates(mf) {
+                let ordered = order_candidates_by_health(&proxies, &health, now);
+                if let Some(first) = ordered.first() {
+                    active_endpoints.insert(format!("containers.prefix.{orig}"), first.clone());
+                }
+                candidate_pools.insert(format!("containers.prefix.{orig}"), ordered);
+            }
+        }
+    }
+
+    let endpoint_health: Vec<MirrorEndpointHealthDto> = health
+        .endpoints
+        .iter()
+        .map(|(url, ep)| {
+            let remaining = ep
+                .cooldown_until_unix
+                .filter(|&until| until > now)
+                .map(|until| (until - now) as u32);
+            let status = if remaining.is_some() {
+                "tripped"
+            } else if ep.consecutive_failures > 0 {
+                "degraded"
+            } else if ep.ewma_latency_ms.is_some() {
+                "healthy"
+            } else {
+                "unknown"
+            };
+            MirrorEndpointHealthDto {
+                url: url.clone(),
+                layer: ep.layer.clone(),
+                region: ep.region.clone(),
+                status: status.to_string(),
+                ewma_latency_ms: ep.ewma_latency_ms,
+                consecutive_failures: ep.consecutive_failures,
+                cooldown_remaining_secs: remaining,
+                last_error: ep.last_error.clone(),
+                updated_at: (ep.updated_at_unix > 0).then(|| ep.updated_at_unix.to_string()),
+            }
+        })
+        .collect();
+
+    let mut available_regions: Vec<String> = manifest
+        .as_ref()
+        .map(|m| m.regions.keys().cloned().collect())
+        .unwrap_or_default();
+    if available_regions.is_empty() {
+        available_regions = CANONICAL_MIRROR_REGIONS
+            .iter()
+            .map(|r| (*r).to_string())
+            .collect();
+    }
+
+    let providers = manifest
+        .as_ref()
+        .map(|mf| smart_resolver::summarize_providers(mf, &health, now))
+        .unwrap_or_default();
+
+    MirrorRouteStatusReport {
+        preset: norm_preset.to_string(),
+        effective_region,
+        detection_source: detection_source.to_string(),
+        effective_china_mainland: effective_cn,
+        active_endpoints,
+        candidate_pools,
+        endpoint_health,
+        available_regions,
+        providers,
+        probed,
+        updated_at: health.auto_detected_at_unix.map(|ts| ts.to_string()),
+    }
+}
+
 fn user_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -1134,6 +2222,7 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg(test)]
 fn ensure_podman_registries_conf_with_context(
     runtimes_dir: &Path,
     region_preset: &str,
@@ -1141,13 +2230,45 @@ fn ensure_podman_registries_conf_with_context(
     env_override: Option<&OsStr>,
     home_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    let preset = region_preset.trim().to_ascii_lowercase();
-    let conf_path = runtimes_dir.join("containers").join("registries.conf");
+    ensure_podman_registries_conf_with_context_and_override(
+        runtimes_dir,
+        region_preset,
+        host_is_cn,
+        env_override,
+        home_dir,
+        None,
+    )
+}
 
-    match preset.as_str() {
-        "cn" | "china_mainland" => {}
+fn ensure_podman_registries_conf_with_context_and_override(
+    runtimes_dir: &Path,
+    region_preset: &str,
+    host_is_cn: bool,
+    env_override: Option<&OsStr>,
+    home_dir: Option<&Path>,
+    override_path: Option<&Path>,
+) -> Option<PathBuf> {
+    let conf_path = runtimes_dir.join("containers").join("registries.conf");
+    let health_path = mirror_health_path_from_override(override_path);
+    let health = load_mirror_health(health_path.as_deref());
+    let now = current_unix_secs();
+
+    match normalize_mirror_preset(region_preset) {
+        "china_mainland" => {}
         "auto" => {
-            if !host_is_cn {
+            let effective_cn = if override_path.is_some()
+                && let (Some(region), Some(at)) = (
+                    health.auto_detected_region.as_deref(),
+                    health.auto_detected_at_unix,
+                )
+                && CANONICAL_MIRROR_REGIONS.contains(&region)
+                && now.saturating_sub(at) <= AUTO_REGION_TTL_SECS
+            {
+                region == "china_mainland"
+            } else {
+                host_is_cn
+            };
+            if !effective_cn {
                 return None;
             }
             if env_override.is_some() {
@@ -1168,8 +2289,11 @@ fn ensure_podman_registries_conf_with_context(
         _ => return None,
     }
 
-    let manifest = load_mirrors_manifest(None).ok()?;
-    let rendered = render_podman_registries_conf(&manifest);
+    let manifest = load_mirrors_manifest(override_path).ok()?;
+    let rendered = render_podman_registries_conf_with_health(
+        &manifest,
+        health_path.as_ref().map(|_| &health),
+    );
     if rendered.trim().is_empty() {
         return None;
     }
@@ -1185,14 +2309,24 @@ fn ensure_podman_registries_conf_with_context(
 /// and the user has not configured their own `CONTAINERS_REGISTRIES_CONF`,
 /// `~/.config/containers/registries.conf`, or unmanaged custom `registries.conf`.
 pub fn ensure_podman_registries_conf(runtimes_dir: &Path, region_preset: &str) -> Option<PathBuf> {
+    ensure_podman_registries_conf_with_override(runtimes_dir, region_preset, None)
+}
+
+/// Same as `ensure_podman_registries_conf`, reading a hot-updated `registry/mirrors.json` override when present.
+pub fn ensure_podman_registries_conf_with_override(
+    runtimes_dir: &Path,
+    region_preset: &str,
+    override_path: Option<&Path>,
+) -> Option<PathBuf> {
     let env_override = std::env::var_os("CONTAINERS_REGISTRIES_CONF");
     let home = user_home_dir();
-    ensure_podman_registries_conf_with_context(
+    ensure_podman_registries_conf_with_context_and_override(
         runtimes_dir,
         region_preset,
         host_indicates_china_mainland(),
         env_override.as_deref(),
         home.as_deref(),
+        override_path,
     )
 }
 
@@ -1201,6 +2335,28 @@ pub fn build_scoped_env(
     runtimes_dir: &Path,
     bin_dir: &Path,
     region_preset: &str,
+) -> BTreeMap<String, String> {
+    build_scoped_env_with_override(runtimes_dir, bin_dir, region_preset, None)
+}
+
+/// Build non-polluting in-memory environment overrides using an optional hot-updated `registry/mirrors.json` path.
+pub fn build_scoped_env_with_override(
+    runtimes_dir: &Path,
+    bin_dir: &Path,
+    region_preset: &str,
+    override_path: Option<&Path>,
+) -> BTreeMap<String, String> {
+    build_scoped_env_with_hardware(runtimes_dir, bin_dir, region_preset, override_path, None)
+}
+
+/// Same as `build_scoped_env_with_override`, also applying optional host GPU/CUDA wheel variant hints
+/// (`"cpu" | "cu118" | "cu121" | "cu124" | "cu126"`).
+pub fn build_scoped_env_with_hardware(
+    runtimes_dir: &Path,
+    bin_dir: &Path,
+    region_preset: &str,
+    override_path: Option<&Path>,
+    cuda_hint: Option<&str>,
 ) -> BTreeMap<String, String> {
     let mut env_map = BTreeMap::new();
     let mut path_entries: Vec<PathBuf> = vec![bin_dir.to_path_buf()];
@@ -1272,58 +2428,111 @@ pub fn build_scoped_env(
         pixi_home.to_string_lossy().to_string(),
     );
 
-    let preset_lower = region_preset.trim().to_ascii_lowercase();
-    let use_cn = match preset_lower.as_str() {
-        "china_mainland" | "cn" => true,
-        "auto" => host_indicates_china_mainland(),
-        _ => false,
-    };
+    let normalized_preset = normalize_mirror_preset(region_preset);
+    let (effective_region, _) = resolve_effective_region_with_source(normalized_preset, override_path);
+    let health_path = mirror_health_path_from_override(override_path);
+    let health = load_mirror_health(health_path.as_deref());
+    let now = current_unix_secs();
+
+    env_map.insert(
+        "WPMMCC_MIRROR_PRESET".to_string(),
+        normalized_preset.to_string(),
+    );
+    env_map.insert(
+        "WPMMCC_EFFECTIVE_REGION".to_string(),
+        effective_region.clone(),
+    );
+    if let Some(p) = override_path.filter(|p| p.is_file()) {
+        env_map.insert(
+            "WPMMCC_MIRRORS_MANIFEST_PATH".to_string(),
+            p.to_string_lossy().to_string(),
+        );
+    }
+    if let Some(ref hp) = health_path {
+        env_map.insert(
+            "WPMMCC_MIRROR_HEALTH_PATH".to_string(),
+            hp.to_string_lossy().to_string(),
+        );
+    }
+
+    let use_cn = effective_region == "china_mainland" && normalized_preset != "global";
     let layer_key = if use_cn { "cn" } else { "official" };
     let pixi_conf_path = pixi_home.join("config.toml");
+    let conda_home = runtimes_dir.join("conda");
+    let conda_conf_path = conda_home.join("condarc");
+    let r_home = runtimes_dir.join("r");
+    let r_profile_path = r_home.join("Rprofile.site");
+    let composer_home = runtimes_dir.join("composer");
+    let composer_conf_path = composer_home.join("config.json");
+    let maven_settings_path = runtimes_dir.join("maven").join("settings.xml");
+    let gradle_home = runtimes_dir.join("gradle");
+    let gradle_init_path = gradle_home.join("init.d").join("wpmmcc-mirrors.gradle");
+    let nuget_home = runtimes_dir.join("nuget");
+    let nuget_conf_path = nuget_home.join("NuGet.Config");
 
-    if let Ok(manifest) = load_mirrors_manifest(None) {
-        if let Some(vars) = manifest.layers.package_managers.get(layer_key) {
-            let mut pixi_conda_mirror: Option<&str> = None;
-            let mut pixi_pypi_mirror: Option<&str> = None;
-            for (k, v) in vars {
-                if k == "PIXI_CONDA_FORGE_MIRROR" {
-                    pixi_conda_mirror = Some(v.as_str());
-                } else if k == "PIXI_PYPI_MIRROR" {
-                    pixi_pypi_mirror = Some(v.as_str());
-                } else {
+    let mut pixi_conda_mirror: Option<String> = None;
+    let mut pixi_pypi_mirror: Option<String> = None;
+    let mut conda_main_mirror: Option<String> = None;
+    let mut conda_forge_mirror: Option<String> = None;
+    let mut conda_pytorch_mirror: Option<String> = None;
+    let mut conda_bioconda_mirror: Option<String> = None;
+    let mut cran_mirror: Option<String> = None;
+    let mut bioconductor_mirror: Option<String> = None;
+    let mut composer_mirror: Option<String> = None;
+    let mut maven_mirror: Option<String> = None;
+    let mut gradle_mirror: Option<String> = None;
+    let mut android_google_mirror: Option<String> = None;
+    let mut gradle_plugin_mirror: Option<String> = None;
+    let mut nuget_mirror: Option<String> = None;
+
+    if let Ok(manifest) = load_mirrors_manifest(override_path) {
+        let mut merged_pm: BTreeMap<String, String> = manifest
+            .layers
+            .package_managers
+            .get(layer_key)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(cands_map) = manifest.layers.package_manager_candidates.get(layer_key) {
+            for (k, cands) in cands_map {
+                if let Some(best) = select_best_healthy_candidate(cands, &health, now) {
+                    merged_pm.insert(k.clone(), best);
+                }
+            }
+        }
+        for (k, v) in &merged_pm {
+            match k.as_str() {
+                "PIXI_CONDA_FORGE_MIRROR" => pixi_conda_mirror = Some(v.clone()),
+                "PIXI_PYPI_MIRROR" => pixi_pypi_mirror = Some(v.clone()),
+                "CONDA_MAIN_MIRROR" => conda_main_mirror = Some(v.clone()),
+                "CONDA_FORGE_MIRROR" => conda_forge_mirror = Some(v.clone()),
+                "CONDA_PYTORCH_MIRROR" => conda_pytorch_mirror = Some(v.clone()),
+                "CONDA_BIOCONDA_MIRROR" => conda_bioconda_mirror = Some(v.clone()),
+                _ => {
+                    match k.as_str() {
+                        "COMPOSER_MIRROR_URL" => composer_mirror = Some(v.clone()),
+                        "MAVEN_MIRROR_URL" => maven_mirror = Some(v.clone()),
+                        "GRADLE_MIRROR_URL" => gradle_mirror = Some(v.clone()),
+                        "ANDROID_MAVEN_GOOGLE_URL" => android_google_mirror = Some(v.clone()),
+                        "GRADLE_PLUGIN_MIRROR_URL" => gradle_plugin_mirror = Some(v.clone()),
+                        "NUGET_MIRROR_URL" => nuget_mirror = Some(v.clone()),
+                        "CRAN_MIRROR_URL" => cran_mirror = Some(v.clone()),
+                        "BIOCONDUCTOR_MIRROR_URL" => bioconductor_mirror = Some(v.clone()),
+                        _ => {}
+                    }
                     env_map.insert(k.clone(), v.clone());
                 }
             }
-            if use_cn && (pixi_conda_mirror.is_some() || pixi_pypi_mirror.is_some()) {
-                let unmanaged_exists = pixi_conf_path.is_file()
-                    && !fs::read_to_string(&pixi_conf_path)
-                        .unwrap_or_default()
-                        .contains(MANAGED_REGISTRIES_MARKER);
-                if !unmanaged_exists {
-                    let mut toml_out = format!("{MANAGED_REGISTRIES_MARKER}\n");
-                    if let Some(conda_mirror) = pixi_conda_mirror {
-                        let q = toml_quote_str(conda_mirror);
-                        toml_out.push_str(&format!(
-                            "[mirrors]\n\"https://conda.anaconda.org/conda-forge\" = [{q}]\n"
-                        ));
-                    }
-                    if let Some(pypi_mirror) = pixi_pypi_mirror {
-                        let q = toml_quote_str(pypi_mirror);
-                        toml_out.push_str(&format!("\n[pypi-config]\nindex-url = {q}\n"));
-                    }
-                    if fs::read_to_string(&pixi_conf_path).ok().as_deref()
-                        != Some(toml_out.as_str())
-                    {
-                        let _ = write_file_atomic(&pixi_conf_path, toml_out.as_bytes());
-                    }
-                }
-            } else if !use_cn
-                && pixi_conf_path.is_file()
-                && fs::read_to_string(&pixi_conf_path)
-                    .unwrap_or_default()
-                    .contains(MANAGED_REGISTRIES_MARKER)
-            {
-                let _ = fs::remove_file(&pixi_conf_path);
+        }
+        if let Some(tag) = cuda_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            let ordered_torch = smart_resolver::select_pytorch_wheel_candidates(
+                &manifest,
+                &effective_region,
+                normalized_preset,
+                tag,
+                &health,
+            );
+            if let Some(best_torch) = ordered_torch.first() {
+                env_map.insert("TORCH_CUDA_INDEX_URL".to_string(), best_torch.clone());
             }
         }
         if let Some(model_vars) = manifest.layers.models.get(layer_key) {
@@ -1331,40 +2540,323 @@ pub fn build_scoped_env(
                 env_map.insert(k.clone(), v.clone());
             }
         }
+        if let Some((apt, alpine)) =
+            select_os_build_mirrors(&manifest, &effective_region, normalized_preset, &health)
+        {
+            env_map.insert("WPMMCC_APT_MIRROR".to_string(), apt);
+            env_map.insert("WPMMCC_ALPINE_MIRROR".to_string(), alpine);
+        }
+        let (ubuntu_url, _) = smart_resolver::select_os_distro_mirrors(
+            &manifest,
+            &effective_region,
+            normalized_preset,
+            &health,
+        );
+        if let Some(ubuntu) = ubuntu_url {
+            env_map.insert("WPMMCC_UBUNTU_MIRROR".to_string(), ubuntu);
+        }
     }
 
-    if let Some(conf_path) = ensure_podman_registries_conf(runtimes_dir, region_preset) {
+    // Materialize native tool config files under `<runtimes_dir>` for CN mode (guarded by
+    // `MANAGED_REGISTRIES_MARKER`) and clean up managed files when switching back to `global`.
+    let pixi_desired = if use_cn && (pixi_conda_mirror.is_some() || pixi_pypi_mirror.is_some()) {
+        let mut toml_out = format!("{MANAGED_REGISTRIES_MARKER}\n");
+        if let Some(conda_mirror) = pixi_conda_mirror.as_deref() {
+            let q = toml_quote_str(conda_mirror);
+            toml_out.push_str(&format!(
+                "[mirrors]\n\"https://conda.anaconda.org/conda-forge\" = [{q}]\n"
+            ));
+        }
+        if let Some(pypi_mirror) = pixi_pypi_mirror.as_deref() {
+            let q = toml_quote_str(pypi_mirror);
+            toml_out.push_str(&format!("\n[pypi-config]\nindex-url = {q}\n"));
+        }
+        Some(toml_out)
+    } else {
+        None
+    };
+    let _ = sync_managed_text_file(
+        &pixi_conf_path,
+        MANAGED_REGISTRIES_MARKER,
+        pixi_desired.as_deref(),
+    );
+
+    let conda_desired = if use_cn
+        && (conda_main_mirror.is_some()
+            || conda_forge_mirror.is_some()
+            || conda_pytorch_mirror.is_some())
+    {
+        let mut yaml_out = format!(
+            "# {MANAGED_REGISTRIES_MARKER}\nshow_channel_urls: true\ndefault_channels:\n"
+        );
+        if let Some(m) = conda_main_mirror.as_deref().filter(|u| is_safe_mirror_url(u)) {
+            yaml_out.push_str(&format!("  - {}\n", m.trim()));
+        }
+        yaml_out.push_str("custom_channels:\n");
+        if let Some(cf) = conda_forge_mirror.as_deref().filter(|u| is_safe_mirror_url(u)) {
+            let parent = cf.trim().trim_end_matches('/').rsplit_once('/').map(|(p, _)| p).unwrap_or(cf.trim());
+            yaml_out.push_str(&format!("  conda-forge: {parent}\n"));
+        }
+        if let Some(pt) = conda_pytorch_mirror.as_deref().filter(|u| is_safe_mirror_url(u)) {
+            let parent = pt.trim().trim_end_matches('/').rsplit_once('/').map(|(p, _)| p).unwrap_or(pt.trim());
+            yaml_out.push_str(&format!("  pytorch: {parent}\n"));
+        }
+        if let Some(bc) = conda_bioconda_mirror.as_deref().filter(|u| is_safe_mirror_url(u)) {
+            let parent = bc.trim().trim_end_matches('/').rsplit_once('/').map(|(p, _)| p).unwrap_or(bc.trim());
+            yaml_out.push_str(&format!("  bioconda: {parent}\n"));
+        }
+        Some(yaml_out)
+    } else {
+        None
+    };
+    if sync_managed_text_file(
+        &conda_conf_path,
+        MANAGED_REGISTRIES_MARKER,
+        conda_desired.as_deref(),
+    ) {
+        env_map.insert(
+            "CONDARC".to_string(),
+            conda_conf_path.to_string_lossy().to_string(),
+        );
+    }
+
+    let r_desired = if use_cn
+        && let Some(ref c_url) = cran_mirror
+        && is_safe_mirror_url(c_url)
+    {
+        let mut r_out = format!(
+            "# {MANAGED_REGISTRIES_MARKER}\noptions(repos = c(CRAN = \"{}\"))\n",
+            c_url.trim()
+        );
+        if let Some(ref b_url) = bioconductor_mirror
+            && is_safe_mirror_url(b_url)
+        {
+            r_out.push_str(&format!("options(BioC_mirror = \"{}\")\n", b_url.trim()));
+        }
+        Some(r_out)
+    } else {
+        None
+    };
+    if sync_managed_text_file(
+        &r_profile_path,
+        MANAGED_REGISTRIES_MARKER,
+        r_desired.as_deref(),
+    ) {
+        env_map.insert(
+            "R_PROFILE_USER".to_string(),
+            r_profile_path.to_string_lossy().to_string(),
+        );
+    }
+
+    let composer_desired = if use_cn
+        && let Some(ref cm_url) = composer_mirror
+        && is_safe_mirror_url(cm_url)
+    {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "_wpmmcc_managed": MANAGED_REGISTRIES_MARKER,
+            "repositories": [
+                { "packagist.org": false },
+                { "type": "composer", "url": cm_url.trim() }
+            ]
+        }))
+        .ok()
+        .map(|s| format!("{s}\n"))
+    } else {
+        None
+    };
+    if sync_managed_text_file(
+        &composer_conf_path,
+        MANAGED_REGISTRIES_MARKER,
+        composer_desired.as_deref(),
+    ) {
+        env_map.insert(
+            "COMPOSER_HOME".to_string(),
+            composer_home.to_string_lossy().to_string(),
+        );
+    }
+
+    let maven_desired = if use_cn
+        && let Some(ref mv_url) = maven_mirror
+        && is_safe_mirror_url(mv_url)
+    {
+        Some(format!(
+            "<!-- {MANAGED_REGISTRIES_MARKER} -->\n\
+<settings xmlns=\"http://maven.apache.org/SETTINGS/1.0.0\"\n\
+          xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n\
+          xsi:schemaLocation=\"http://maven.apache.org/SETTINGS/1.0.0 https://maven.apache.org/xsd/settings-1.0.0.xsd\">\n\
+  <mirrors>\n\
+    <mirror>\n\
+      <id>wpmmcc-cn</id>\n\
+      <mirrorOf>*</mirrorOf>\n\
+      <name>wpmmcc-dev CN Mirror</name>\n\
+      <url>{}</url>\n\
+    </mirror>\n\
+  </mirrors>\n\
+</settings>\n",
+            mv_url.trim()
+        ))
+    } else {
+        None
+    };
+    if sync_managed_text_file(
+        &maven_settings_path,
+        MANAGED_REGISTRIES_MARKER,
+        maven_desired.as_deref(),
+    ) {
+        let s_str = maven_settings_path.to_string_lossy();
+        let arg = if s_str.contains(' ') {
+            format!("-s \"{}\"", s_str.replace('"', "\\\""))
+        } else {
+            format!("-s {s_str}")
+        };
+        env_map.insert("MAVEN_ARGS".to_string(), arg);
+    }
+
+    let gradle_desired = if use_cn
+        && let Some(ref gr_url) = gradle_mirror
+        && is_safe_mirror_url(gr_url)
+    {
+        let clean = gr_url.trim();
+        let g_plugin = gradle_plugin_mirror
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_safe_mirror_url(s))
+            .unwrap_or("https://maven.aliyun.com/repository/gradle-plugin");
+        let a_google = android_google_mirror
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_safe_mirror_url(s))
+            .unwrap_or("https://maven.aliyun.com/repository/google");
+        Some(format!(
+            "// {MANAGED_REGISTRIES_MARKER}\n\
+gradle.beforeSettings {{ settings ->\n\
+    settings.pluginManagement.repositories {{\n\
+        maven {{ url = '{clean}' }}\n\
+        maven {{ url = '{g_plugin}' }}\n\
+        maven {{ url = '{a_google}' }}\n\
+    }}\n\
+}}\n\
+allprojects {{\n\
+    buildscript {{\n\
+        repositories {{\n\
+            maven {{ url = '{clean}' }}\n\
+            maven {{ url = '{a_google}' }}\n\
+        }}\n\
+    }}\n\
+    repositories {{\n\
+        maven {{ url = '{clean}' }}\n\
+        maven {{ url = '{a_google}' }}\n\
+    }}\n\
+}}\n"
+        ))
+    } else {
+        None
+    };
+    if sync_managed_text_file(
+        &gradle_init_path,
+        MANAGED_REGISTRIES_MARKER,
+        gradle_desired.as_deref(),
+    ) {
+        env_map.insert(
+            "GRADLE_USER_HOME".to_string(),
+            gradle_home.to_string_lossy().to_string(),
+        );
+    }
+
+    let nuget_desired = if use_cn
+        && let Some(ref ng_url) = nuget_mirror
+        && is_safe_mirror_url(ng_url)
+    {
+        Some(format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+<!-- {MANAGED_REGISTRIES_MARKER} -->\n\
+<configuration>\n\
+  <packageSources>\n\
+    <clear />\n\
+    <add key=\"wpmmcc-cn\" value=\"{}\" />\n\
+    <add key=\"nuget.org\" value=\"https://api.nuget.org/v3/index.json\" />\n\
+  </packageSources>\n\
+</configuration>\n",
+            ng_url.trim()
+        ))
+    } else {
+        None
+    };
+    if sync_managed_text_file(
+        &nuget_conf_path,
+        MANAGED_REGISTRIES_MARKER,
+        nuget_desired.as_deref(),
+    ) {
+        env_map.insert(
+            "NUGET_PACKAGES".to_string(),
+            nuget_home
+                .join("packages")
+                .to_string_lossy()
+                .to_string(),
+        );
+        env_map.insert(
+            "WPMMCC_NUGET_CONFIG_FILE".to_string(),
+            nuget_conf_path.to_string_lossy().to_string(),
+        );
+    }
+
+    if let Some(conf_path) =
+        ensure_podman_registries_conf_with_override(runtimes_dir, region_preset, override_path)
+    {
         env_map.insert(
             "CONTAINERS_REGISTRIES_CONF".to_string(),
             conf_path.to_string_lossy().to_string(),
         );
     }
-    let _ = ensure_docker_daemon_mirrors_hint(runtimes_dir, region_preset);
+    let _ = ensure_docker_daemon_mirrors_hint_with_override(runtimes_dir, region_preset, override_path);
 
     env_map
 }
 
-/// Return HTTPS registry mirror URLs derived from `registry/mirrors.json -> layers.containers`.
-pub fn docker_registry_mirrors_urls(manifest: &MirrorsManifest) -> Vec<String> {
-    let mut urls = Vec::new();
+/// Return HTTPS registry mirror URLs derived from `registry/mirrors.json -> layers.containers`,
+/// ordered by optional EWMA & circuit-breaker telemetry.
+pub fn docker_registry_mirrors_urls_with_health(
+    manifest: &MirrorsManifest,
+    health: Option<&MirrorHealthState>,
+) -> Vec<String> {
+    let mut hosts = Vec::new();
     for raw in &manifest.layers.containers.registries_cn {
-        if let Some(host) = normalize_registry_host(raw) {
-            let full = if host.starts_with("http://") || host.starts_with("https://") {
-                host
-            } else {
-                format!("https://{host}")
-            };
-            if !urls.contains(&full) {
-                urls.push(full);
-            }
+        if let Some(host) = normalize_registry_host(raw)
+            && !hosts.contains(&host)
+        {
+            hosts.push(host);
+        }
+    }
+    let ordered = if let Some(h) = health {
+        order_candidates_by_health(&hosts, h, current_unix_secs())
+    } else {
+        hosts
+    };
+    let mut urls = Vec::with_capacity(ordered.len());
+    for host in ordered {
+        let full = if host.starts_with("http://") || host.starts_with("https://") {
+            host
+        } else {
+            format!("https://{host}")
+        };
+        if !urls.contains(&full) {
+            urls.push(full);
         }
     }
     urls
 }
 
-/// Render standard Docker Engine `daemon.json` (`registry-mirrors`) snippet from `mirrors.json`.
-pub fn render_docker_daemon_json(manifest: &MirrorsManifest) -> String {
-    let mirrors = docker_registry_mirrors_urls(manifest);
+/// Return HTTPS registry mirror URLs derived from `registry/mirrors.json -> layers.containers`.
+pub fn docker_registry_mirrors_urls(manifest: &MirrorsManifest) -> Vec<String> {
+    docker_registry_mirrors_urls_with_health(manifest, None)
+}
+
+/// Render standard Docker Engine `daemon.json` (`registry-mirrors`) snippet ordered by health telemetry.
+pub fn render_docker_daemon_json_with_health(
+    manifest: &MirrorsManifest,
+    health: Option<&MirrorHealthState>,
+) -> String {
+    let mirrors = docker_registry_mirrors_urls_with_health(manifest, health);
     if mirrors.is_empty() {
         return String::new();
     }
@@ -1375,23 +2867,34 @@ pub fn render_docker_daemon_json(manifest: &MirrorsManifest) -> String {
         + "\n"
 }
 
+/// Render standard Docker Engine `daemon.json` (`registry-mirrors`) snippet from `mirrors.json`.
+pub fn render_docker_daemon_json(manifest: &MirrorsManifest) -> String {
+    render_docker_daemon_json_with_health(manifest, None)
+}
+
 /// Persist `<runtimes_dir>/docker/daemon-mirrors.json` when preset is `"cn"` / `"china_mainland"`
 /// or `"auto"` on a China mainland host (safe read-only template for Colima / WSL2 Docker CE setup).
 pub fn ensure_docker_daemon_mirrors_hint(
     runtimes_dir: &Path,
     region_preset: &str,
 ) -> Option<PathBuf> {
-    let preset = region_preset.trim().to_ascii_lowercase();
-    let apply = match preset.as_str() {
-        "cn" | "china_mainland" => true,
-        "auto" => host_indicates_china_mainland(),
-        _ => false,
-    };
-    if !apply {
+    ensure_docker_daemon_mirrors_hint_with_override(runtimes_dir, region_preset, None)
+}
+
+/// Same as `ensure_docker_daemon_mirrors_hint`, reading an optional hot-updated `registry/mirrors.json`.
+pub fn ensure_docker_daemon_mirrors_hint_with_override(
+    runtimes_dir: &Path,
+    region_preset: &str,
+    override_path: Option<&Path>,
+) -> Option<PathBuf> {
+    if !effective_is_china_mainland_with_override(region_preset, override_path) {
         return None;
     }
-    let manifest = load_mirrors_manifest(None).ok()?;
-    let rendered = render_docker_daemon_json(&manifest);
+    let manifest = load_mirrors_manifest(override_path).ok()?;
+    let health_path = mirror_health_path_from_override(override_path);
+    let health = load_mirror_health(health_path.as_deref());
+    let rendered =
+        render_docker_daemon_json_with_health(&manifest, health_path.as_ref().map(|_| &health));
     if rendered.trim().is_empty() {
         return None;
     }
@@ -1466,15 +2969,21 @@ pub fn list_runtime_catalog(
                     let sha = is_valid_sha256_hex(&asset.sha256)
                         .then(|| asset.sha256.trim().to_ascii_lowercase());
                     let cn = asset
-                        .cn_mirror
-                        .filter(|s| !s.trim().is_empty())
+                        .effective_cn_urls()
+                        .into_iter()
+                        .next()
                         .unwrap_or_else(|| asset.url.clone());
                     (asset.archive_format, asset.url, cn, sha)
                 } else {
+                    let cn_tpl = entry
+                        .effective_cn_url_templates()
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| entry.official.clone());
                     (
                         entry.archive_format.clone(),
                         resolve_catalog_url(&entry.official),
-                        resolve_catalog_url(&entry.cn_mirror),
+                        resolve_catalog_url(&cn_tpl),
                         None,
                     )
                 };
@@ -1825,6 +3334,75 @@ async fn acquire_install_lock(
     }
 }
 
+fn order_binary_download_candidates(
+    official: String,
+    cn_urls: Vec<String>,
+    prefer_official: bool,
+    health: &MirrorHealthState,
+    now_unix: u64,
+) -> Vec<(String, String)> {
+    let mut labeled: Vec<(String, String)> = Vec::with_capacity(cn_urls.len() + 1);
+    if prefer_official {
+        labeled.push(("official".to_string(), official));
+        for (idx, cn_url) in cn_urls.into_iter().enumerate() {
+            let label = if idx == 0 {
+                "cn_mirror".to_string()
+            } else {
+                format!("cn_mirror_{}", idx + 1)
+            };
+            labeled.push((label, cn_url));
+        }
+    } else {
+        for (idx, cn_url) in cn_urls.into_iter().enumerate() {
+            let label = if idx == 0 {
+                "cn_mirror".to_string()
+            } else {
+                format!("cn_mirror_{}", idx + 1)
+            };
+            labeled.push((label, cn_url));
+        }
+        labeled.push(("official".to_string(), official));
+    }
+    let urls: Vec<String> = labeled.iter().map(|(_, u)| u.clone()).collect();
+    order_candidates_by_health(&urls, health, now_unix)
+        .into_iter()
+        .filter_map(|u| labeled.iter().find(|(_, orig)| orig == &u).cloned())
+        .collect()
+}
+
+fn unwrap_nested_runtime_root_if_bin(staging_dir: &Path, exe: &str) {
+    if staging_dir.join("bin").join(exe).is_file() || staging_dir.join(exe).is_file() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return;
+    };
+    let children: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|n| !n.starts_with('.')))
+        .collect();
+    if children.len() != 1 || !children[0].is_dir() {
+        return;
+    }
+    let wrapper = &children[0];
+    if !wrapper.join("bin").join(exe).is_file() && !wrapper.join(exe).is_file() {
+        return;
+    }
+    if let Ok(inner) = fs::read_dir(wrapper) {
+        for item in inner.flatten() {
+            let src = item.path();
+            if let Some(name) = src.file_name() {
+                let dst = staging_dir.join(name);
+                if !dst.exists() {
+                    let _ = fs::rename(&src, &dst);
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(wrapper);
+}
+
 /// Install or import an isolated managed runtime into `<runtimes_dir>/<tool>/<version>/` and `<bin_dir>/`.
 #[allow(clippy::too_many_arguments)]
 pub async fn install_managed_runtime(
@@ -1837,15 +3415,112 @@ pub async fn install_managed_runtime(
     offline_archive: Option<&Path>,
     override_manifest: Option<&Path>,
 ) -> Result<RuntimeInstallReport, RuntimeError> {
-    let clean_tool = tool_id.trim().to_ascii_lowercase();
-    let manifest = load_mirrors_manifest(override_manifest)?;
-    let entry = manifest
-        .catalog
-        .into_iter()
-        .find(|e| e.tool_id == clean_tool)
-        .ok_or_else(|| RuntimeError::Manifest(format!("未知的托管运行时工具: {tool_id}")))?;
+    install_managed_runtime_with_version(
+        tool_id,
+        runtimes_dir,
+        bin_dir,
+        preset,
+        source_url,
+        expected_sha256,
+        offline_archive,
+        override_manifest,
+        None,
+    )
+    .await
+}
 
+/// Same as `install_managed_runtime`, additionally allowing dynamic SemVer/prefix resolution
+/// (such as `"20"` for `node` or `"1.23"` for `go`) with upstream `SHASUMS256`/JSON SHA256 verification.
+#[allow(clippy::too_many_arguments)]
+pub async fn install_managed_runtime_with_version(
+    tool_id: &str,
+    runtimes_dir: &Path,
+    bin_dir: &Path,
+    preset: &str,
+    source_url: Option<&str>,
+    expected_sha256: Option<&str>,
+    offline_archive: Option<&Path>,
+    override_manifest: Option<&Path>,
+    requested_version: Option<&str>,
+) -> Result<RuntimeInstallReport, RuntimeError> {
+    let clean_tool = tool_id.trim().to_ascii_lowercase();
+    let canonical_tool = match clean_tool.as_str() {
+        "nodejs" => "node".to_string(),
+        "golang" => "go".to_string(),
+        other => other.to_string(),
+    };
+    let clean_req_ver = requested_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let manifest = load_mirrors_manifest(override_manifest)?;
     let explicit_source = source_url.map(str::trim).filter(|s| !s.is_empty());
+
+    let catalog_match = manifest
+        .catalog
+        .iter()
+        .find(|e| e.tool_id == clean_tool || e.tool_id == canonical_tool)
+        .cloned();
+
+    let use_dynamic_lookup = offline_archive.is_none()
+        && explicit_source.is_none()
+        && match catalog_match.as_ref() {
+            None => matches!(canonical_tool.as_str(), "node" | "go"),
+            Some(entry) => clean_req_ver.is_some_and(|rv| !version_matches_constraint(&entry.version, rv)),
+        };
+
+    let (entry, dynamic_candidates, dynamic_sha) = if use_dynamic_lookup {
+        let rep = smart_resolve_mirror_resource(&SmartResolveRequest {
+            kind: "runtime".into(),
+            query: canonical_tool.clone(),
+            version: clean_req_ver.map(ToOwned::to_owned),
+            preset: preset.to_string(),
+            target_os: None,
+            target_arch: None,
+            cuda: None,
+            override_path: override_manifest.map(Path::to_path_buf),
+        })
+        .await?;
+        let Some(resolved_ver) = rep.resolved_version.clone().filter(|s| !s.is_empty()) else {
+            return Err(RuntimeError::Manifest(format!(
+                "未能解析 `{canonical_tool}` 可安装版本"
+            )));
+        };
+        let urls: Vec<(String, String)> = rep
+            .candidates
+            .iter()
+            .filter(|c| is_loopback_or_mirror_download(&c.url))
+            .map(|c| (c.provider_id.clone(), c.url.clone()))
+            .collect();
+        if urls.is_empty() {
+            return Err(RuntimeError::Manifest(format!(
+                "未找到 `{canonical_tool}` 版本 `{resolved_ver}` 的可用镜像下载地址"
+            )));
+        }
+        let binary_name = canonical_tool.as_str();
+        let archive_format = if cfg!(target_os = "windows") {
+            "zip"
+        } else {
+            "tar.gz"
+        };
+        let synth = CatalogRuntimeEntry {
+            tool_id: canonical_tool.clone(),
+            display_name: canonical_tool.clone(),
+            version: resolved_ver,
+            binary_name: binary_name.to_string(),
+            archive_format: archive_format.to_string(),
+            install_strategy: "managed_archive".to_string(),
+            install_kind: Some("managed_archive".to_string()),
+            official: urls[0].1.clone(),
+            cn_mirror: urls[0].1.clone(),
+            cn_mirrors: urls.iter().map(|(_, u)| u.clone()).collect(),
+            platforms: BTreeMap::new(),
+        };
+        (synth, Some(urls), rep.sha256)
+    } else {
+        let entry = catalog_match
+            .ok_or_else(|| RuntimeError::Manifest(format!("未知的托管运行时工具: {tool_id}")))?;
+        (entry, None, None)
+    };
 
     if entry.effective_install_kind() == "guided_system_pkg"
         && offline_archive.is_none()
@@ -1877,6 +3552,7 @@ pub async fn install_managed_runtime(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+        .or(dynamic_sha)
         .or_else(|| {
             platform_asset
                 .as_ref()
@@ -1943,40 +3619,33 @@ pub async fn install_managed_runtime(
             ));
         };
 
+        let (effective_region, _) = resolve_effective_region_with_source(preset, override_manifest);
+        let prefer_official =
+            normalize_mirror_preset(preset) == "global" || effective_region != "china_mainland";
+        let health_path = mirror_health_path_from_override(override_manifest);
+        let health = load_mirror_health(health_path.as_deref());
+        let now_unix = current_unix_secs();
+
         let candidates: Vec<(String, String)> = if let Some(explicit) = explicit_source {
             vec![("explicit".to_string(), explicit.to_string())]
+        } else if let Some(dyn_list) = dynamic_candidates {
+            dyn_list
         } else if let Some(ref asset) = platform_asset {
-            let official = asset.url.trim().to_string();
-            let cn = asset
-                .cn_mirror
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != official.as_str())
-                .map(ToString::to_string);
-            match (preset, cn) {
-                ("global", Some(cn_url)) => vec![
-                    ("official".to_string(), official),
-                    ("cn_mirror".to_string(), cn_url),
-                ],
-                (_, Some(cn_url)) => vec![
-                    ("cn_mirror".to_string(), cn_url),
-                    ("official".to_string(), official),
-                ],
-                (_, None) => vec![("official".to_string(), official)],
-            }
+            order_binary_download_candidates(
+                asset.url.trim().to_string(),
+                asset.effective_cn_urls(),
+                prefer_official,
+                &health,
+                now_unix,
+            )
         } else {
             let official = resolve_catalog_url(&entry.official);
-            let cn = resolve_catalog_url(&entry.cn_mirror);
-            match preset {
-                "global" => vec![
-                    ("official".to_string(), official),
-                    ("cn_mirror".to_string(), cn),
-                ],
-                _ => vec![
-                    ("cn_mirror".to_string(), cn),
-                    ("official".to_string(), official),
-                ],
-            }
+            let cn_urls: Vec<String> = entry
+                .effective_cn_url_templates()
+                .into_iter()
+                .map(|tpl| resolve_catalog_url(&tpl))
+                .collect();
+            order_binary_download_candidates(official, cn_urls, prefer_official, &health, now_unix)
         };
 
         let mut attempt_urls: Vec<String> = Vec::with_capacity(candidates.len());
@@ -1998,12 +3667,38 @@ pub async fn install_managed_runtime(
         let mut downloaded_from: Option<String> = None;
 
         for url in attempt_urls {
+            let started = Instant::now();
             match download_verified_resumable(&url, &dl_dest, &effective_sha).await {
                 Ok(_) => {
+                    let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    record_mirror_outcome(
+                        health_path.as_deref(),
+                        &MirrorOutcome {
+                            url: &url,
+                            layer: "binaries",
+                            region: &effective_region,
+                            ok: true,
+                            latency_ms: elapsed_ms,
+                            error: None,
+                        },
+                    );
                     downloaded_from = Some(url);
                     break;
                 }
                 Err(err) => {
+                    let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    let err_msg = err.to_string();
+                    record_mirror_outcome(
+                        health_path.as_deref(),
+                        &MirrorOutcome {
+                            url: &url,
+                            layer: "binaries",
+                            region: &effective_region,
+                            ok: false,
+                            latency_ms: elapsed_ms,
+                            error: Some(&err_msg),
+                        },
+                    );
                     if matches!(
                         err,
                         RuntimeError::ChecksumMismatch { .. }
@@ -2072,11 +3767,14 @@ pub async fn install_managed_runtime(
         fs::copy(&archive_path, &staged_dest_exe)?;
     }
 
-    let staged_exe = find_executable_recursive(&staging_dir, &exe).ok_or_else(|| {
-        RuntimeError::Manifest(format!(
-            "离线/下载包校验失败：未在隔离暂存目录中找到可执行文件 `{exe}`"
-        ))
-    })?;
+    let staged_exe = {
+        unwrap_nested_runtime_root_if_bin(&staging_dir, &exe);
+        find_executable_recursive(&staging_dir, &exe).ok_or_else(|| {
+            RuntimeError::Manifest(format!(
+                "离线/下载包校验失败：未在隔离暂存目录中找到可执行文件 `{exe}`"
+            ))
+        })?
+    };
     ensure_executable_perms(&staged_exe)?;
 
     clean_stale_version_dir(&version_dir, &archive_path, &receipt_path)?;
@@ -2309,6 +4007,22 @@ fn ensure_executable_perms(_path: &Path) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+fn is_loopback_or_mirror_download(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://localhost")
+        || is_safe_mirror_url(url)
+}
+
+#[cfg(test)]
+pub(crate) fn temp_dir(label: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "wpmmcc-rt-{label}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2323,12 +4037,7 @@ mod tests {
     use flate2::write::GzEncoder;
 
     fn temp_dir(label: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!(
-            "wpmmcc-rt-{label}-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        fs::create_dir_all(&p).unwrap();
-        p
+        super::temp_dir(label)
     }
 
     async fn spawn_test_server(router: Router) -> String {
@@ -3528,7 +5237,10 @@ mod tests {
         let manifest = load_mirrors_manifest(None).unwrap();
         let conf = render_podman_registries_conf(&manifest);
 
-        assert!(conf.contains("unqualified-search-registries = [\"docker.io\", \"ghcr.io\"]"));
+        assert!(conf.contains("unqualified-search-registries = ["));
+        assert!(conf.contains("\"docker.io\""));
+        assert!(conf.contains("\"ghcr.io\""));
+        assert!(!conf.contains("prefix = \"public.ecr.aws\""));
         assert!(conf.contains("[[registry]]"));
         assert!(conf.contains("prefix = \"docker.io\""));
         assert!(conf.contains("location = \"docker.io\""));
@@ -4398,6 +6110,568 @@ mod tests {
         assert_eq!(
             rewrite_container_image_for_cn("postgres:16-alpine", &embedded),
             "postgres:16-alpine"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn build_scoped_env_with_override_and_cn_mirrors_fallback_work_end_to_end() {
+        let dir = temp_dir("scoped-override");
+        let runtimes_dir = dir.join("runtimes");
+        let bin_dir = dir.join("bin");
+        let override_path = dir.join("mirrors.override.json");
+        let archive_bytes = {
+            let mut raw = Vec::new();
+            {
+                let enc = flate2::write::GzEncoder::new(&mut raw, flate2::Compression::default());
+                let mut tb = tar::Builder::new(enc);
+                let exe = exe_name("uv");
+                let mut hdr = tar::Header::new_gnu();
+                let body = b"#!/bin/sh\necho uv\n";
+                hdr.set_size(body.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                tb.append_data(&mut hdr, &exe, &body[..]).unwrap();
+                tb.into_inner().unwrap().finish().unwrap();
+            }
+            raw
+        };
+        let archive_sha = {
+            let mut h = Sha256::new();
+            h.update(&archive_bytes);
+            h.finalize().iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
+        };
+        let payload_bytes = archive_bytes.clone();
+        let app = Router::new()
+            .route(
+                "/primary-down/uv.tar.gz",
+                axum::routing::get(|| async { StatusCode::BAD_GATEWAY }),
+            )
+            .route(
+                "/fallback-ok/uv.tar.gz",
+                axum::routing::get(move || {
+                    let b = payload_bytes.clone();
+                    async move { (StatusCode::OK, b) }
+                }),
+            )
+            .route(
+                "/official-down/uv.tar.gz",
+                axum::routing::get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            );
+        let base = spawn_test_server(app).await;
+        let plat_key = current_platform_key();
+        fs::write(
+            &override_path,
+            serde_json::json!({
+                "schema_version": "2.0",
+                "updated_at": "2026-12-06T12:00:00Z",
+                "layers": {
+                    "binaries": {},
+                    "containers": {
+                        "registries_cn": ["hot-mirror.example.cn"],
+                        "registries_official": ["docker.io"],
+                        "prefix_mirrors_cn": {"ghcr.io": "ghcr.hot.example.cn"}
+                    },
+                    "package_managers": {
+                        "cn": {
+                            "NPM_CONFIG_REGISTRY": "https://hot-npm.example.cn",
+                            "HF_ENDPOINT": "https://hot-hf.example.cn"
+                        }
+                    },
+                    "models": {
+                        "cn": {
+                            "HF_ENDPOINT": "https://hot-hf.example.cn"
+                        }
+                    }
+                },
+                "catalog": [
+                    {
+                        "tool_id": "uv",
+                        "display_name": "uv",
+                        "version": "0.9.9",
+                        "binary_name": "uv",
+                        "archive_format": "tar.gz",
+                        "install_strategy": "managed_archive",
+                        "official": format!("{base}/official-down/uv.tar.gz"),
+                        "cn_mirror": format!("{base}/primary-down/uv.tar.gz"),
+                        "cn_mirrors": [
+                            format!("{base}/primary-down/uv.tar.gz"),
+                            format!("{base}/fallback-ok/uv.tar.gz")
+                        ],
+                        "platforms": {
+                            plat_key: {
+                                "url": format!("{base}/official-down/uv.tar.gz"),
+                                "cn_mirror": format!("{base}/primary-down/uv.tar.gz"),
+                                "cn_mirrors": [
+                                    format!("{base}/primary-down/uv.tar.gz"),
+                                    format!("{base}/fallback-ok/uv.tar.gz")
+                                ],
+                                "archive_format": "tar.gz",
+                                "sha256": archive_sha,
+                                "executable": exe_name("uv")
+                            }
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let scoped = build_scoped_env_with_override(
+            &runtimes_dir,
+            &bin_dir,
+            "china_mainland",
+            Some(&override_path),
+        );
+        assert_eq!(
+            scoped.get("NPM_CONFIG_REGISTRY").map(String::as_str),
+            Some("https://hot-npm.example.cn")
+        );
+        assert_eq!(
+            scoped.get("HF_ENDPOINT").map(String::as_str),
+            Some("https://hot-hf.example.cn")
+        );
+        assert_eq!(
+            scoped.get("WPMMCC_MIRROR_PRESET").map(String::as_str),
+            Some("china_mainland")
+        );
+        assert_eq!(
+            scoped.get("WPMMCC_MIRRORS_MANIFEST_PATH").map(String::as_str),
+            Some(override_path.to_string_lossy().as_ref())
+        );
+        let reg_conf = fs::read_to_string(scoped.get("CONTAINERS_REGISTRIES_CONF").unwrap()).unwrap();
+        assert!(reg_conf.contains("hot-mirror.example.cn"));
+        assert!(reg_conf.contains("ghcr.hot.example.cn"));
+        let daemon_hint =
+            fs::read_to_string(runtimes_dir.join("docker/daemon-mirrors.json")).unwrap();
+        assert!(daemon_hint.contains("https://hot-mirror.example.cn"));
+
+        let rep = install_managed_runtime(
+            "uv",
+            &runtimes_dir,
+            &bin_dir,
+            "china_mainland",
+            None,
+            None,
+            None,
+            Some(&override_path),
+        )
+        .await
+        .expect("multi-cn_mirrors fallback should succeed on second mirror");
+        assert!(rep.source_url.ends_with("/fallback-ok/uv.tar.gz"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn p2_managed_configs_and_extended_cn_mirrors_work_and_clean_on_global() {
+        let dir = temp_dir("p2-managed-configs");
+        let runtimes_dir = dir.join("runtimes");
+        let bin_dir = dir.join("bin");
+
+        let env_cn = build_scoped_env(&runtimes_dir, &bin_dir, "china_mainland");
+        assert_eq!(
+            env_cn.get("PUB_HOSTED_URL").map(String::as_str),
+            Some("https://pub.flutter-io.cn")
+        );
+        assert_eq!(
+            env_cn.get("PLAYWRIGHT_DOWNLOAD_HOST").map(String::as_str),
+            Some("https://npmmirror.com/mirrors/playwright")
+        );
+        assert_eq!(
+            env_cn.get("ELECTRON_MIRROR").map(String::as_str),
+            Some("https://npmmirror.com/mirrors/electron/")
+        );
+        assert_eq!(
+            env_cn.get("NUGET_MIRROR_URL").map(String::as_str),
+            Some("https://repo.huaweicloud.com/repository/nuget/v3/index.json")
+        );
+        assert_eq!(
+            env_cn.get("TORCH_CUDA_INDEX_URL").map(String::as_str),
+            Some("https://mirrors.aliyun.com/pytorch-wheels/cu124/")
+        );
+        assert!(env_cn.contains_key("COMPOSER_HOME"));
+        assert!(env_cn.contains_key("MAVEN_ARGS"));
+        assert!(env_cn.contains_key("GRADLE_USER_HOME"));
+        assert!(env_cn.contains_key("WPMMCC_NUGET_CONFIG_FILE"));
+        assert!(env_cn.contains_key("WPMMCC_APT_MIRROR"));
+        assert!(env_cn.contains_key("WPMMCC_ALPINE_MIRROR"));
+
+        let composer_json = fs::read_to_string(runtimes_dir.join("composer/config.json")).unwrap();
+        assert!(composer_json.contains("https://mirrors.aliyun.com/composer/"));
+        let maven_xml = fs::read_to_string(runtimes_dir.join("maven/settings.xml")).unwrap();
+        assert!(maven_xml.contains("https://maven.aliyun.com/repository/public"));
+        let gradle_init =
+            fs::read_to_string(runtimes_dir.join("gradle/init.d/wpmmcc-mirrors.gradle")).unwrap();
+        assert!(gradle_init.contains("https://maven.aliyun.com/repository/public"));
+        let nuget_cfg = fs::read_to_string(runtimes_dir.join("nuget/NuGet.Config")).unwrap();
+        assert!(nuget_cfg.contains("https://repo.huaweicloud.com/repository/nuget/v3/index.json"));
+
+        // ModelScope Ollama CN alias resolution
+        assert_eq!(
+            resolve_ollama_cn_pull_model("qwen2.5:7b-instruct-q4_K_M", "china_mainland", None)
+                .as_deref(),
+            Some("modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:Q4_K_M")
+        );
+        assert_eq!(
+            resolve_ollama_cn_pull_model("qwen2.5:7b-instruct-q4_K_M", "global", None),
+            None
+        );
+
+        // Switching to global cleans managed config files without removing runtimes_dir itself
+        let env_global = build_scoped_env(&runtimes_dir, &bin_dir, "global");
+        assert!(!env_global.contains_key("COMPOSER_HOME"));
+        assert!(!env_global.contains_key("MAVEN_ARGS"));
+        assert!(!env_global.contains_key("GRADLE_USER_HOME"));
+        assert!(!env_global.contains_key("WPMMCC_NUGET_CONFIG_FILE"));
+        assert!(!runtimes_dir.join("composer/config.json").exists());
+        assert!(!runtimes_dir.join("maven/settings.xml").exists());
+        assert!(!runtimes_dir.join("gradle/init.d/wpmmcc-mirrors.gradle").exists());
+        assert!(!runtimes_dir.join("nuget/NuGet.Config").exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn global_regions_ewma_circuit_breaker_and_dynamic_failover() {
+        let dir = temp_dir("global-scheduler");
+        let manifest_path = dir.join("mirrors.json");
+        let health_path = dir.join("mirror-health.json");
+        let runtimes_dir = dir.join("runtimes");
+        let bin_dir = dir.join("bin");
+
+        // Embedded v2.2 manifest covers all 4 canonical global regions & candidate pools.
+        let embedded = load_mirrors_manifest(None).unwrap();
+        assert_eq!(embedded.schema_version, "2.2");
+        for reg in CANONICAL_MIRROR_REGIONS {
+            assert!(embedded.regions.contains_key(*reg), "missing region {reg}");
+            assert!(!embedded.regions[*reg].probe_anchors.is_empty());
+            assert!(!embedded.regions[*reg].apt_mirrors.is_empty());
+            assert!(!embedded.regions[*reg].alpine_mirrors.is_empty());
+        }
+        assert!(
+            embedded
+                .layers
+                .containers
+                .prefix_mirror_candidates_cn
+                .get("ghcr.io")
+                .is_some_and(|v| v.len() >= 2)
+        );
+
+        // 1. Canonical health key normalizes bare container hosts, /v2/, sparse+, and ,direct
+        assert_eq!(
+            canonical_mirror_health_key("ghcr.1ms.run"),
+            canonical_mirror_health_key("https://ghcr.1ms.run/v2/")
+        );
+        assert_eq!(
+            canonical_mirror_health_key("sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"),
+            "https://mirrors.tuna.tsinghua.edu.cn/crates.io-index"
+        );
+        assert_eq!(
+            canonical_mirror_health_key("https://goproxy.cn,direct"),
+            "https://goproxy.cn"
+        );
+
+        // 2. Circuit breaker trips after 2 consecutive failures -> shifts primary PIP & ghcr.io prefix
+        let mut health = MirrorHealthState::default();
+        let now = current_unix_secs();
+        apply_mirror_outcome_to_state(
+            &mut health,
+            &MirrorOutcome {
+                url: "https://pypi.tuna.tsinghua.edu.cn/simple",
+                layer: "package_managers",
+                region: "china_mainland",
+                ok: false,
+                latency_ms: 1500,
+                error: Some("HTTP 502"),
+            },
+            now,
+        );
+        assert!(!is_mirror_tripped(&health, "https://pypi.tuna.tsinghua.edu.cn/simple", now));
+        apply_mirror_outcome_to_state(
+            &mut health,
+            &MirrorOutcome {
+                url: "https://pypi.tuna.tsinghua.edu.cn/simple",
+                layer: "package_managers",
+                region: "china_mainland",
+                ok: false,
+                latency_ms: 1500,
+                error: Some("HTTP 502"),
+            },
+            now,
+        );
+        assert!(is_mirror_tripped(&health, "https://pypi.tuna.tsinghua.edu.cn/simple", now));
+
+        apply_mirror_outcome_to_state(
+            &mut health,
+            &MirrorOutcome {
+                url: "ghcr.m.daocloud.io",
+                layer: "containers",
+                region: "china_mainland",
+                ok: false,
+                latency_ms: 2000,
+                error: Some("timeout"),
+            },
+            now,
+        );
+        apply_mirror_outcome_to_state(
+            &mut health,
+            &MirrorOutcome {
+                url: "https://ghcr.m.daocloud.io/v2/",
+                layer: "containers",
+                region: "china_mainland",
+                ok: false,
+                latency_ms: 2000,
+                error: Some("timeout"),
+            },
+            now,
+        );
+        assert!(is_mirror_tripped(&health, "ghcr.m.daocloud.io", now));
+
+        // 3. Auto region detection overrides host locale/timezone within TTL
+        health.auto_detected_region = Some("china_mainland".to_string());
+        health.auto_detected_at_unix = Some(now);
+        save_mirror_health(&health_path, &health).unwrap();
+
+        fs::write(&manifest_path, EMBEDDED_MIRRORS_JSON).unwrap();
+        assert!(effective_is_china_mainland_with_override("auto", Some(&manifest_path)));
+
+        let scoped_cn =
+            build_scoped_env_with_override(&runtimes_dir, &bin_dir, "auto", Some(&manifest_path));
+        assert_eq!(
+            scoped_cn.get("WPMMCC_EFFECTIVE_REGION").map(String::as_str),
+            Some("china_mainland")
+        );
+        assert_eq!(
+            scoped_cn.get("PIP_INDEX_URL").map(String::as_str),
+            Some("https://mirrors.aliyun.com/pypi/simple/"),
+            "tripped TUNA PyPI must fail over automatically to Aliyun"
+        );
+        let (rewritten, proxy_used) = rewrite_container_image_for_region_with_health(
+            "ghcr.io/muchobien/pocketbase:0.22.27",
+            "china_mainland",
+            &embedded,
+            Some(&health),
+            &[],
+        );
+        assert_eq!(rewritten, "ghcr.1ms.run/muchobien/pocketbase:0.22.27");
+        assert_eq!(
+            proxy_used,
+            Some(("ghcr.io".to_string(), "ghcr.1ms.run".to_string()))
+        );
+
+        // Switching to ap_east / eu_west selects regional APT/Alpine mirrors & official registries
+        let scoped_eu =
+            build_scoped_env_with_override(&runtimes_dir, &bin_dir, "eu_west", Some(&manifest_path));
+        assert_eq!(
+            scoped_eu.get("WPMMCC_EFFECTIVE_REGION").map(String::as_str),
+            Some("eu_west")
+        );
+        assert_eq!(
+            scoped_eu.get("WPMMCC_APT_MIRROR").map(String::as_str),
+            Some("https://ftp.fau.de/debian")
+        );
+        assert_eq!(
+            scoped_eu.get("WPMMCC_ALPINE_MIRROR").map(String::as_str),
+            Some("https://ftp.halifax.rwth-aachen.de/alpine")
+        );
+        assert_eq!(
+            scoped_eu.get("PIP_INDEX_URL").map(String::as_str),
+            Some("https://pypi.org/simple")
+        );
+
+        let scoped_ap =
+            build_scoped_env_with_override(&runtimes_dir, &bin_dir, "ap_east", Some(&manifest_path));
+        assert_eq!(
+            scoped_ap.get("WPMMCC_APT_MIRROR").map(String::as_str),
+            Some("https://ftp.jaist.ac.jp/debian")
+        );
+
+        // Region evaluation picks lowest median latency region (e.g. VPN to HK -> ap_east wins over slow CN)
+        let mut probes = BTreeMap::new();
+        probes.insert("china_mainland".to_string(), vec![(true, 260), (true, 290)]);
+        probes.insert("ap_east".to_string(), vec![(true, 35), (true, 45), (true, 55)]);
+        probes.insert("na_global".to_string(), vec![(true, 180), (true, 200)]);
+        let (best_reg, scores) =
+            evaluate_best_region_from_probes(&embedded, &probes, true).unwrap();
+        assert_eq!(best_reg, "ap_east");
+        assert!(scores["ap_east"] < scores["china_mainland"]);
+
+        let route = build_mirror_route_status_report("auto", Some(&manifest_path), false);
+        assert_eq!(route.effective_region, "china_mainland");
+        assert_eq!(route.detection_source, "network_probe");
+        assert!(route
+            .endpoint_health
+            .iter()
+            .any(|ep| ep.status == "tripped" && ep.url.contains("pypi.tuna")));
+        assert!(!route.providers.is_empty(), "provider hubs must populate route report");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn smart_install_resolves_dynamic_node_version_from_mirror_index_and_verifies_sha256() {
+        let dir = temp_dir("dynamic-node-install");
+        let runtimes_dir = dir.join("runtimes");
+        let bin_dir = dir.join("bin");
+        let manifest_path = dir.join("mirrors.json");
+
+        let (os_tok, arch_tok) = smart_resolver::canonical_os_arch(None, None);
+        let node_os = match os_tok.as_str() {
+            "darwin" => "darwin",
+            "windows" => "win",
+            _ => "linux",
+        };
+        let node_arch = if arch_tok == "arm64" { "arm64" } else { "x64" };
+        let filename = format!("node-v20.19.5-{node_os}-{node_arch}.tar.gz");
+        let wrapper = format!("node-v20.19.5-{node_os}-{node_arch}");
+
+        let tar_bytes = if cfg!(target_os = "windows") {
+            let mut raw = Vec::new();
+            {
+                let enc = flate2::write::GzEncoder::new(&mut raw, flate2::Compression::default());
+                let mut tb = tar::Builder::new(enc);
+                let exe_rel = format!("{wrapper}/node.exe");
+                let mut hdr = tar::Header::new_gnu();
+                let body = b"mock-node-exe";
+                hdr.set_size(body.len() as u64);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                tb.append_data(&mut hdr, &exe_rel, &body[..]).unwrap();
+                tb.into_inner().unwrap().finish().unwrap();
+            }
+            raw
+        } else {
+            let mut raw = Vec::new();
+            {
+                let enc = flate2::write::GzEncoder::new(&mut raw, flate2::Compression::default());
+                let mut tb = tar::Builder::new(enc);
+                for (rel, body) in [
+                    (format!("{wrapper}/bin/node"), b"#!/bin/sh\necho v20.19.5\n".as_slice()),
+                    (format!("{wrapper}/bin/npm"), b"#!/bin/sh\necho 10.8.2\n".as_slice()),
+                ] {
+                    let mut hdr = tar::Header::new_gnu();
+                    hdr.set_size(body.len() as u64);
+                    hdr.set_mode(0o755);
+                    hdr.set_cksum();
+                    tb.append_data(&mut hdr, &rel, body).unwrap();
+                }
+                tb.into_inner().unwrap().finish().unwrap();
+            }
+            raw
+        };
+        let sha_hex = {
+            let mut h = Sha256::new();
+            h.update(&tar_bytes);
+            h.finalize().iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
+        };
+        let shasums_txt = format!("{sha_hex}  {filename}\n");
+        let index_json = serde_json::json!([
+            {
+                "version": "v22.14.0",
+                "lts": "Jod",
+                "files": [format!("{node_os}-{node_arch}")]
+            },
+            {
+                "version": "v20.19.5",
+                "lts": "Iron",
+                "files": [format!("{node_os}-{node_arch}")]
+            }
+        ])
+        .to_string();
+
+        let archive_payload = tar_bytes.clone();
+        let file_route = format!("/mirrors/node/v20.19.5/{filename}");
+        let idx_clone = index_json.clone();
+        let sha_clone = shasums_txt.clone();
+        let app = Router::new()
+            .route(
+                "/mirrors/node/index.json",
+                get(move || {
+                    let s = idx_clone.clone();
+                    async move { (StatusCode::OK, s) }
+                }),
+            )
+            .route(
+                "/mirrors/node/v20.19.5/SHASUMS256.txt",
+                get(move || {
+                    let s = sha_clone.clone();
+                    async move { (StatusCode::OK, s) }
+                }),
+            )
+            .route(
+                &file_route,
+                head(|| async { StatusCode::OK }).get(move || {
+                    let b = archive_payload.clone();
+                    async move { (StatusCode::OK, b) }
+                }),
+            );
+        let base = spawn_test_server(app).await;
+
+        fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "schema_version": "2.2",
+                "providers": {
+                    "npmmirror": {
+                        "display_name": "Mock npmmirror",
+                        "base_url": base,
+                        "regions": ["china_mainland"],
+                        "ecosystems": ["node"],
+                        "paths": {
+                            "node_dist": format!("{base}/mirrors/node/")
+                        }
+                    }
+                },
+                "layers": {
+                    "binaries": {},
+                    "containers": {},
+                    "package_managers": {
+                        "cn": {
+                            "CONDA_MAIN_MIRROR": "https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main",
+                            "CONDA_FORGE_MIRROR": "https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge",
+                            "CRAN_MIRROR_URL": "https://mirrors.tuna.tsinghua.edu.cn/CRAN/",
+                            "HOMEBREW_API_DOMAIN": "https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/api"
+                        }
+                    }
+                },
+                "catalog": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let rep = install_managed_runtime_with_version(
+            "node",
+            &runtimes_dir,
+            &bin_dir,
+            "china_mainland",
+            None,
+            None,
+            None,
+            Some(&manifest_path),
+            Some("20"),
+        )
+        .await
+        .expect("dynamic Node v20 install from mirror index must succeed");
+        assert_eq!(rep.tool_id, "node");
+        assert_eq!(rep.version, "v20.19.5");
+        assert_eq!(rep.sha256, sha_hex);
+
+        let scoped = build_scoped_env_with_hardware(
+            &runtimes_dir,
+            &bin_dir,
+            "china_mainland",
+            Some(&manifest_path),
+            Some("cpu"),
+        );
+        assert!(scoped.contains_key("CONDARC"));
+        assert!(scoped.contains_key("R_PROFILE_USER"));
+        assert_eq!(
+            scoped.get("HOMEBREW_API_DOMAIN").map(String::as_str),
+            Some("https://mirrors.tuna.tsinghua.edu.cn/homebrew-bottles/api")
         );
 
         let _ = fs::remove_dir_all(dir);

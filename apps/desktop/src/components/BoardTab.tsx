@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Bug,
   ClipboardCopy,
   CloudCog,
   GitBranch,
@@ -262,6 +263,7 @@ export default function BoardTab({
   const [advisory, setAdvisory] = useState<string | null>(null);
   const [boardError, setBoardError] = useState<string | null>(null);
   const [togglingKey, setTogglingKey] = useState<string | null>(null);
+  const [filingIssueKey, setFilingIssueKey] = useState<string | null>(null);
   const [releasingLeaseId, setReleasingLeaseId] = useState<string | null>(null);
   const [pendingCompleteCard, setPendingCompleteCard] = useState<BoardCardDto | null>(null);
   const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
@@ -466,6 +468,71 @@ export default function BoardTab({
       await loadCards(targetDir);
     } finally {
       setTogglingKey(null);
+    }
+  };
+
+  /** R06: file Issue with stable card+step+baseline so retest clears the right ticks. */
+  const handleReportChecklistIssue = async (
+    card: BoardCardDto,
+    item: { step: number; action: string; expected: string }
+  ) => {
+    const targetDir = projectDir;
+    if (!targetDir.trim()) return;
+    const key = `${card.card_id}:${item.step}`;
+    setFilingIssueKey(key);
+    setBoardError(null);
+    setAdvisory(null);
+    try {
+      const title = t("boardReportStepIssueTitle", {
+        card: card.card_id,
+        step: item.step,
+        action: item.action.slice(0, 60),
+      });
+      const description = t("boardReportStepIssueDesc", {
+        card: card.card_id,
+        step: item.step,
+        action: item.action,
+        expected: item.expected || "—",
+        baseline: card.baseline_commit || "—",
+      });
+      const res = await dispatch(targetDir, {
+        command: "issue_create",
+        params: {
+          title,
+          description,
+          target_id: card.card_id,
+          target_inputs: {},
+          page_url: null,
+          expected_behavior: item.expected || null,
+          repro_steps: item.action || null,
+          source_card_id: card.card_id,
+          source_step: item.step,
+          fix_baseline_commit: card.baseline_commit ?? null,
+        },
+      });
+      if (activeProjectRef.current !== targetDir) return;
+      if (!res.ok) {
+        const formatted = formatBoardErrorMessage(
+          res.error,
+          t("boardReportStepIssueFail"),
+          t
+        );
+        setBoardError(formatted.message);
+      } else {
+        const issueId =
+          res.data && typeof res.data === "object" && "issue_id" in res.data
+            ? String((res.data as { issue_id?: string }).issue_id ?? "")
+            : "";
+        setAdvisory(
+          t("boardReportStepIssueOk", {
+            issueId: issueId || "ISS",
+            card: card.card_id,
+            step: item.step,
+          })
+        );
+      }
+    } finally {
+      setFilingIssueKey(null);
     }
   };
 
@@ -922,37 +989,52 @@ export default function BoardTab({
                           {checklist.map((item, idx) => {
                             const key = `${card.card_id}:${item.step}`;
                             const busy = togglingKey === key;
+                            const filing = filingIssueKey === key;
                             return (
-                              <label
+                              <div
                                 key={`${item.step}-${idx}`}
-                                className="flex cursor-pointer items-start gap-1.5 text-[11px] leading-snug text-slate-700"
+                                className="flex items-start gap-1.5 text-[11px] leading-snug text-slate-700"
                               >
-                                <input
-                                  type="checkbox"
-                                  checked={Boolean(item.passed)}
-                                  disabled={busy}
-                                  onChange={() =>
-                                    void handleToggleChecklistStep(
-                                      card,
-                                      item.step,
-                                      !item.passed
-                                    )
-                                  }
-                                  className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-                                />
-                                <span className={item.passed ? "text-slate-400 line-through" : ""}>
-                                  <span className="font-mono text-[10px] text-slate-400">
-                                    #{item.step}
-                                  </span>{" "}
-                                  {item.action}
-                                  {item.expected && (
-                                    <span className="block text-[10px] text-slate-500">
-                                      {t("boardExpectedPrefix")}
-                                      {item.expected}
-                                    </span>
-                                  )}
-                                </span>
-                              </label>
+                                <label className="flex flex-1 cursor-pointer items-start gap-1.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(item.passed)}
+                                    disabled={busy}
+                                    onChange={() =>
+                                      void handleToggleChecklistStep(
+                                        card,
+                                        item.step,
+                                        !item.passed
+                                      )
+                                    }
+                                    className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                                  />
+                                  <span className={item.passed ? "text-slate-400 line-through" : ""}>
+                                    <span className="font-mono text-[10px] text-slate-400">
+                                      #{item.step}
+                                    </span>{" "}
+                                    {item.action}
+                                    {item.expected && (
+                                      <span className="block text-[10px] text-slate-500">
+                                        {t("boardExpectedPrefix")}
+                                        {item.expected}
+                                      </span>
+                                    )}
+                                  </span>
+                                </label>
+                                {!item.passed && (
+                                  <button
+                                    type="button"
+                                    title={t("boardReportStepIssueBtn")}
+                                    disabled={filing}
+                                    onClick={() => void handleReportChecklistIssue(card, item)}
+                                    className="mt-0.5 inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                                  >
+                                    <Bug className="h-3 w-3" />
+                                    {filing ? "…" : t("boardReportStepIssueShort")}
+                                  </button>
+                                )}
+                              </div>
                             );
                           })}
                         </div>

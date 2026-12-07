@@ -9,6 +9,7 @@ members = [
     "crates/preview-proxy",
     "crates/agent-adapters",
     "crates/delivery",
+    "crates/remote-deploy",
     "crates/core-bus",
     "crates/pm-engine",
     "crates/p2p-sync",
@@ -39,6 +40,7 @@ wpmmcc-env-providers = { path = "crates/env-providers" }
 wpmmcc-preview-proxy = { path = "crates/preview-proxy" }
 wpmmcc-agent-adapters = { path = "crates/agent-adapters" }
 wpmmcc-delivery = { path = "crates/delivery" }
+wpmmcc-remote-deploy = { path = "crates/remote-deploy" }
 wpmmcc-pm-engine = { path = "crates/pm-engine" }
 wpmmcc-p2p-sync = { path = "crates/p2p-sync" }
 wpmmcc-core-bus = { path = "crates/core-bus" }
@@ -61,10 +63,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Async, HTTP, Archive, Security & System
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
+russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }
+russh-sftp = "4.0"
 axum = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 futures = "0.3"
 sha2 = "0.10"
+md5 = "0.8"
 ring = "0.17"
 blake3 = "1.8"
 base64 = "0.22"

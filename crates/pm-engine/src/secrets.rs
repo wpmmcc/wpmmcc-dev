@@ -334,6 +334,43 @@ impl SecretBackend {
         self.delete("__cloud_account__", &scope, secret_key)
     }
 
+    /// Store a remote deployment target secret (SSH private key / passphrase / panel API token)
+    /// strictly inside OS Keyring or isolated profile vault (`ARCH-18` · Q27).
+    pub fn set_remote_target_secret(
+        &self,
+        target_id: &str,
+        secret_key: &str,
+        value: &str,
+    ) -> Result<(), PmError> {
+        let safe_target = validate_safe_id(target_id, "target_id")?;
+        let safe_key = validate_safe_id(secret_key, "secret_key")?;
+        self.set("__remote_target__", &safe_target, &safe_key, value)
+    }
+
+    /// Read a remote deployment target secret; returns `None` when unset or whitespace.
+    pub fn get_remote_target_secret(
+        &self,
+        target_id: &str,
+        secret_key: &str,
+    ) -> Result<Option<String>, PmError> {
+        let safe_target = validate_safe_id(target_id, "target_id")?;
+        let safe_key = validate_safe_id(secret_key, "secret_key")?;
+        Ok(self
+            .get("__remote_target__", &safe_target, &safe_key)?
+            .filter(|v| !v.trim().is_empty()))
+    }
+
+    /// Remove a remote deployment target secret from OS Keyring or profile file vault.
+    pub fn delete_remote_target_secret(
+        &self,
+        target_id: &str,
+        secret_key: &str,
+    ) -> Result<(), PmError> {
+        let safe_target = validate_safe_id(target_id, "target_id")?;
+        let safe_key = validate_safe_id(secret_key, "secret_key")?;
+        self.delete("__remote_target__", &safe_target, &safe_key)
+    }
+
     /// Truly delete a project/profile secret entry from OS Keyring or profile file vault (`K16`/`K28`).
     pub fn delete(&self, project_id: &str, env_profile: &str, key: &str) -> Result<(), PmError> {
         let compound = compound_key(project_id, env_profile, key);

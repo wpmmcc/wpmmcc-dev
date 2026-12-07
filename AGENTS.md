@@ -9,10 +9,11 @@
 Violating any rule below is an automatic release blocker:
 
 1. **Zero Built-In LLM**: `wpmmcc-dev` is a neutral bipartite platform connecting non-technical users with external AI Agents (Claude Code, Codex, TRAE, Cursor, etc.). Never bundle LLM SDKs, model chat loops, or embedded inference API keys into the desktop/CLI/MCP client.
-2. **Pure Local Dev/Test & Offline Delivery Only**:
-   - **NEVER** connect to customer production servers.
-   - **NEVER** collect, store, or transmit production server IPs/hostnames, SSH private keys/passwords, or third-party server panel API tokens (`1Panel`, 宝塔, `Coolify`, `Dokploy`, `Komodo`).
-   - Production delivery is strictly offline (`.tar.gz` bundle + `DEPLOY.md` + `deploy/init-env.sh`). `russh` and `release.trigger` are permanently forbidden.
+2. **Local Dev/Test + Offline Delivery Baseline; Secret-Brokered Remote Optional (Q26–Q29)**:
+   - **Offline delivery remains permanent**: `release.preflight` / `prepare` / `export` (`.tar.gz` + `DEPLOY.md` + `deploy/init-env.sh`) must always work without any remote connection.
+   - **Secret-Brokered remote deploy is allowed only inside this app**: SSH/panel credentials may be stored in `SecretBackend::OsKeyring` and used in-memory by `crates/remote-deploy` via `remote.*` commands. Prefer Apache-2.0 `russh` + `russh-sftp` (no OpenSSL).
+   - **NEVER** put production hostnames, SSH private keys/passwords, or panel API tokens into project files, `.tplpkg`, MCP tool results, Agent context, or unsanitized logs. Agents must call `wpmmcc-dev remote …` — never shell `ssh`/`curl` with plaintext secrets.
+   - **`release.trigger` remains forbidden.** MCP stays **11 L0–L2 tools / 0 L3**; all remote write/deploy paths are L3 human-approved (`--ui-ticket`).
 3. **MCP Zero-L3 Firewall & Single-Project `cwd` Jail**:
    - `crates/app-mcp` (`wpmmcc-dev-mcp`) is **stdio-first** (`rmcp` `transport-io`, `MCP_CONTRACT_VERSION = "2.1"`). **NEVER** expose a fixed-port static-token HTTP (`Streamable HTTP`) MCP listener.
    - Exposes strictly **11 L0–L2 tools** (the 10 domain tools + orthogonal `manage_operation`), with **0 L3 tools**.

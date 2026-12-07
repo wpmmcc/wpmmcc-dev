@@ -1,0 +1,257 @@
+{
+  "schema_version": "1.0",
+  "kind": "final_mock_rehearsal",
+  "date": "2026-12-07",
+  "base_revision": "a936797a0170d4dd4ce494a38bdc8fdb4d7088d7",
+  "workspace_contains_uncommitted_changes": true,
+  "scope": "real local application and browser entry points with loopback third-party mocks; not production certification or human sign-off",
+  "portal": {
+    "healthy_guest": {
+      "http": 200,
+      "storage": "sqlite",
+      "installerLinks": 0,
+      "desktopDownloadActions": 0
+    },
+    "mail": {
+      "inbox": 1,
+      "devAutofillOff": true,
+      "verifiedInBrowser": true
+    },
+    "wechat": {
+      "providerCalls": 1,
+      "standardURIShown": true,
+      "orderStatus": "pending",
+      "accountPaid": false,
+      "images": 0,
+      "canvases": 0,
+      "nonIconSVG": 0,
+      "copyPaymentURI": true,
+      "checkoutLink": true,
+      "shownCny108": true
+    },
+    "alipay": {
+      "providerCalls": 1,
+      "standardURIShown": true,
+      "orderStatus": "pending",
+      "accountPaid": false,
+      "images": 0,
+      "canvases": 0,
+      "nonIconSVG": 0,
+      "copyPaymentURI": true,
+      "checkoutLink": true,
+      "shownCny108": true
+    },
+    "offline": {
+      "failedOfflineReads": [
+        "/v1/billing/orders",
+        "/v1/templates"
+      ],
+      "notice": "已同步最新订单状态与账户配额。",
+      "lastDisplayedRowPending": true,
+      "modalShowsPaid": false,
+      "serverOrder": "paid",
+      "serverMember": true,
+      "orderCount": 2
+    },
+    "recovery": {
+      "paidRow": true,
+      "headerPro": true,
+      "checkoutModalShowsPaid": false,
+      "receiptForSameOrder": true,
+      "receiptShows108": true,
+      "ordersAfterRefresh": 2,
+      "unpaidWeChatOrder": "pending"
+    },
+    "studio_private": {
+      "status": 400,
+      "visibilityRejected": true
+    },
+    "studio_version": {
+      "first": 200,
+      "secondPrepared": 400,
+      "errorIsPackageHash": true,
+      "secondWithActualEvidence": 200,
+      "acceptedVersion": "1.1.0"
+    },
+    "logout": {
+      "revocationRequestFailed": true,
+      "localGuest": true,
+      "noticeClaimsRevoked": true,
+      "oldCredentialReused": false
+    },
+    "browser": {
+      "uncaughtJsErrors": 0,
+      "namedAgentBrowserClick": false,
+      "providerProtocolErrors": 0
+    },
+    "cleanup": {
+      "tempRemoved": true,
+      "chromeExited": true,
+      "serversStopped": true,
+      "lastStage": "done"
+    }
+  },
+  "portal_webkit": {
+    "engine": {
+      "name": "webkit",
+      "reportedVersion": "26.4",
+      "playwright": "1.60.0"
+    },
+    "guest": {
+      "http": 200,
+      "visible": true
+    },
+    "account": {
+      "registeredViaUI": true,
+      "emptyCodeFieldBeforeManualEntry": true,
+      "verifiedUsingMockInbox": true
+    },
+    "wechat": {
+      "statusFromUI": "pending",
+      "amountFen": 10800,
+      "currency": "CNY",
+      "expectedUriInDialog": true,
+      "imageCount": 0,
+      "canvasCount": 0,
+      "nonIconSvgCount": 0,
+      "hasCheckoutLink": true,
+      "copyUriButton": true
+    },
+    "alipay": {
+      "statusFromUI": "pending",
+      "amountFen": 10800,
+      "currency": "CNY",
+      "expectedUriInDialog": true,
+      "imageCount": 0,
+      "canvasCount": 0,
+      "nonIconSvgCount": 0,
+      "hasCheckoutLink": true,
+      "copyUriButton": true
+    },
+    "offline": {
+      "browserOffline": true,
+      "failedOrderRead": true,
+      "claimedLatest": true,
+      "displayedOrder": "pending",
+      "serverOrder": "paid",
+      "serverMember": true,
+      "serverOrders": 2
+    },
+    "onlineAgain": {
+      "uiPaid": true,
+      "uiMemberPro": true,
+      "checkoutModalSaysPaid": false,
+      "sameOrderReceipt": true,
+      "receiptAmount108": true,
+      "serverOrders": 2,
+      "unpaidWeChat": "pending"
+    },
+    "logout": {
+      "localGuest": true,
+      "requestFailed": true,
+      "claimsRemoteRevoked": true,
+      "oldSessionReused": false
+    },
+    "network": {
+      "externalPageRequestsBlocked": 0,
+      "uncaughtPageErrors": 0
+    },
+    "provider": {
+      "wechatCalls": 1,
+      "alipayCalls": 1,
+      "mockEmails": 1,
+      "protocolErrors": 0,
+      "realPayments": false
+    },
+    "cleanup": {
+      "browserProcessExited": true,
+      "temporaryServiceDataRemoved": true,
+      "localListenersClosed": true
+    }
+  },
+  "finding_evidence": {
+    "F01": ["/portal/wechat", "/portal/alipay", "/portal_webkit/wechat", "/portal_webkit/alipay"],
+    "F02": ["/portal/offline", "/portal_webkit/offline"],
+    "F03": ["/portal/recovery", "/portal_webkit/onlineAgain"],
+    "F04": ["/template/rows", "/portal/studio_version"],
+    "F05": ["/template/privateVisibilityPrepared", "/portal/studio_private"],
+    "F06": ["/portal/logout", "/portal_webkit/logout"]
+  },
+  "wordpress": {
+    "officialTemplate": "official-web-wordpress-cms",
+    "projectCreated": true,
+    "initialFixtureOwnerMissingColimaSocket": true,
+    "correctedRunStoppedByUser": true,
+    "browserInstall": "not_verified",
+    "themeActivation": "not_verified",
+    "persistenceAfterRebuild": "not_verified",
+    "fixtureCleanup": {
+      "containersRemoved": 2,
+      "volumesRemoved": 2,
+      "networksRemoved": 1,
+      "remainingForProject": {"containers": 0, "volumes": 0, "networks": 0}
+    }
+  },
+  "template": {
+    "rows": [
+      {
+        "selectedVersion": "1.0.0",
+        "validationPassed": true,
+        "level": "instantiate",
+        "displayedVersion": "1.0.0",
+        "preparedBundleVersion": "1.0.0",
+        "bundleMatchesActualPackage": true,
+        "selectedTargetIsPriorTemplate": false
+      },
+      {
+        "selectedVersion": "1.1.0",
+        "validationPassed": true,
+        "level": "instantiate",
+        "displayedVersion": "1.1.0",
+        "preparedBundleVersion": "1.0.0",
+        "bundleMatchesActualPackage": false,
+        "selectedTargetIsPriorTemplate": true
+      }
+    ],
+    "privateVisibilityPrepared": "private",
+    "realPublishPerformedByController": false
+  },
+  "compose": {
+    "rc": 0,
+    "stock_fixture_passed": true,
+    "cleanup_reported_error": false,
+    "container_set_unchanged": true,
+    "volume_set_unchanged": true,
+    "network_set_unchanged": true
+  },
+  "native": {
+    "rc": 0,
+    "passed": [
+      "exit_code == 0",
+      "report.ok == True",
+      "is_tauri_runtime == True",
+      "profile_name matches isolated profile",
+      "hw_doctor_ok == True",
+      "native_window.is_visible == True",
+      "wizard_project_created == True",
+      "tabs_verified >= 8",
+      "i18n_toggled == True",
+      "deeplink_received == True",
+      "bus_event_received == True",
+      "issue_created_from_preview == True",
+      "l3_cancel_worked == True",
+      "checkpoint_restored == True",
+      "tarball_exported == True (and file on disk)",
+      "registry_refreshed == True (and mirrors.json cached)",
+      "project_reindexed == True",
+      "project_deleted_safe == True (directory preserved on disk)",
+      "safety_scope_aligned == True (Git Remote + .tplpkg/adopt inside Safety)",
+      "machine_ui_aligned == True (Docker mirrors, Orphan Volumes, Offline Runtime & Agent Adapters)",
+      "templates_global_scoped == True (empty-project hides .tplpkg pack)",
+      "js_errors == []",
+      "mock helper served /update.json, /buggy-app, and /signed-mirrors.json",
+      "updater detected mock release v9.9.9"
+    ],
+    "failed": []
+  }
+}

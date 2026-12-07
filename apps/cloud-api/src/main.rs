@@ -103,9 +103,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = TcpListener::bind(&cli.listen).await?;
     tracing::info!(
-        "wpmmcc-cloud-api listening on {} (relay pubkey: {})",
+        "wpmmcc-cloud-api listening on {} (relay pubkey: {}, registry pubkey: {})",
         cli.listen,
-        state.relay_public_key_b64()
+        state.relay_public_key_b64(),
+        state.registry_public_key_b64()
     );
     axum::serve(
         listener,

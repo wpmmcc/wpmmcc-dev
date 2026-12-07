@@ -1430,11 +1430,20 @@ pub fn import_template_with_wizard(
             "Auto backup before template import overwrite",
         )?;
         if let Err(err) = commit_staged_tree_into_dest(&canonical_stage, &canon) {
-            let _ = checkpoint::restore_checkpoint(&canon, &safety_cp.checkpoint_id);
-            return Err(PmError::ArchiveError(format!(
-                "暂存模板提交覆盖失败（已回滚至安全快照 safety_checkpoint_id={}）: {err}",
-                safety_cp.checkpoint_id
-            )));
+            match checkpoint::restore_checkpoint(&canon, &safety_cp.checkpoint_id) {
+                Ok(_) => {
+                    return Err(PmError::ArchiveError(format!(
+                        "暂存模板提交覆盖失败（已回滚至安全快照 safety_checkpoint_id={}）: {err}",
+                        safety_cp.checkpoint_id
+                    )));
+                }
+                Err(restore_err) => {
+                    return Err(PmError::ArchiveError(format!(
+                        "暂存模板提交覆盖失败，且安全快照恢复失败（待人工处理，非已回滚；safety_checkpoint_id={}）: commit={err}; restore={restore_err}",
+                        safety_cp.checkpoint_id
+                    )));
+                }
+            }
         }
         canon
     };

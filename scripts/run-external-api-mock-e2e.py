@@ -1350,6 +1350,7 @@ class ExternalMockE2EHarness:
         self.wechat_platform_priv_pem: Path | None = None
         self.checks_passed = 0
         self.validation_keypair = generate_keypair()
+        self.cloud_registry_pubkey_b64 = ""
 
     def assert_true(self, cond: bool, msg: str) -> None:
         if not cond:
@@ -1362,6 +1363,8 @@ class ExternalMockE2EHarness:
     def _clean_env(self) -> dict[str, str]:
         env = isolated_fixture_env(self.home_dir)
         env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
+        if self.cloud_registry_pubkey_b64:
+            env["WPMMCC_OFFICIAL_REGISTRY_PUBKEY_B64"] = self.cloud_registry_pubkey_b64
         return env
 
     @staticmethod
@@ -1508,7 +1511,6 @@ class ExternalMockE2EHarness:
                 raise FileNotFoundError(
                     f"Compiled binary missing: {binary} (build with `cargo build -p wpmmcc-cloud-api -p wpmmcc-app-cli -p wpmmcc-desktop`)"
                 )
-        self._start_ui_bridge()
 
         # Generate ephemeral RSA2048 keypairs for Alipay RSA2 & WeChat Pay v3 RSA2048
         keys_dir = self.tmp_root / "rsa-keys"
@@ -1602,6 +1604,13 @@ class ExternalMockE2EHarness:
             health.get("free_tier_requires_login") is False,
             f"Expected free_tier_requires_login=false: {health}",
         )
+        pub_status, pub_meta = http_json(f"{self.cloud_url}/v1/meta/registry-public-key")
+        self.assert_true(
+            pub_status == 200 and bool(pub_meta.get("public_key_b64")),
+            f"Expected valid /v1/meta/registry-public-key: status={pub_status} body={pub_meta}",
+        )
+        self.cloud_registry_pubkey_b64 = str(pub_meta["public_key_b64"])
+        self._start_ui_bridge()
         log(f"[setup] wpmmcc-cloud-api healthy on {self.cloud_url} (object_store=s3)")
 
     def run_all(self) -> None:
@@ -3374,6 +3383,42 @@ class ExternalMockE2EHarness:
         )
         self.pass_check(
             "wpmmcc-dev mirror-test --preset china_mainland verified all 4 layers (including /v2/ HTTP 401)"
+        )
+
+        # Mirror preset persistence + Official Track-B bundle sync & HTTP 304 ETag caching against wpmmcc-cloud-api
+        _, preset_cn = self.run_cli(["mirror-preset", "set", "--preset", "china_mainland"])
+        self.assert_true(
+            preset_cn["data"]["preset"] == "china_mainland"
+            and preset_cn["data"]["effective_china_mainland"] is True,
+            f"Unexpected mirror-preset set result: {preset_cn}",
+        )
+        _, preset_get = self.run_cli(["mirror-preset", "get"])
+        self.assert_true(
+            preset_get["data"]["preset"] == "china_mainland",
+            f"Unexpected mirror-preset get result: {preset_get}",
+        )
+        _, preset_auto = self.run_cli(["mirror-preset", "set", "--preset", "auto"])
+        self.assert_true(
+            preset_auto["data"]["preset"] == "auto",
+            f"Failed resetting mirror-preset back to auto: {preset_auto}",
+        )
+
+        _, sync_first = self.run_cli(["registry", "sync", "--api-url", self.cloud_url, "--force"])
+        sync_data = sync_first["data"]
+        updated_kinds = {item["asset_kind"] for item in sync_data.get("updated_assets", [])}
+        self.assert_true(
+            sync_data["verified_ed25519"] is True
+            and sync_data["not_modified"] is False
+            and updated_kinds >= {"mirrors.json", "capability-catalog.json", "agent-adapters.json"},
+            f"Unexpected Track-B official sync result: {sync_first}",
+        )
+        _, sync_cached = self.run_cli(["registry", "sync", "--api-url", self.cloud_url])
+        self.assert_true(
+            sync_cached["data"]["not_modified"] is True and sync_cached["data"]["verified_ed25519"] is True,
+            f"Expected HTTP 304 Not Modified on second Track-B sync: {sync_cached}",
+        )
+        self.pass_check(
+            "Verified mirror-preset persistence and official Track-B bundle sync + HTTP 304 ETag caching against Cloud API"
         )
 
     def cleanup(self) -> None:

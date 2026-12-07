@@ -113,13 +113,18 @@ export interface WorkspaceSafetyState {
   validateReport: TemplateValidateReportDto | null;
   validateError: string | null;
   publishSlug: string;
-  publishVisibility: "free_public" | "private";
+  publishVisibility: "free_public" | "designated_paid";
   publishTags: string;
   publishTargetId: string;
   publishChangelog: string;
   publishLicense: string;
   publishUpstreamUrl: string;
+  /** Manual path or auto-bound validation bundle JSON; cleared when package identity changes (F04). */
   publishValidationPath: string;
+  /** True when publishValidationPath was auto-filled from the last successful validate for this package. */
+  publishValidationAutoBound: boolean;
+  publishValidationBoundSha256: string;
+  publishValidationBoundVersion: string;
   publishing: boolean;
   publishResult: CloudTemplatePublishReportDto | null;
   publishError: string | null;
@@ -267,6 +272,9 @@ export function createWorkspaceSafetyController(
     publishLicense: "",
     publishUpstreamUrl: "",
     publishValidationPath: "",
+    publishValidationAutoBound: false,
+    publishValidationBoundSha256: "",
+    publishValidationBoundVersion: "",
     publishing: false,
     publishResult: null,
     publishError: null,
@@ -1005,11 +1013,17 @@ export function createWorkspaceSafetyController(
       });
       if (!isCurrentProjectSession(targetDir, sessSeq)) return;
       if (res.ok) {
+        // F04: repack changes package identity — invalidate auto-bound (and stale) validation credentials.
         updateState({
           templateFile: outPath,
           tplPreview: null,
           wizardAnswers: {},
           tplFeedback: tr("safetyCtrlPackOk", { outPath }),
+          publishValidationPath: "",
+          publishValidationAutoBound: false,
+          publishValidationBoundSha256: "",
+          publishValidationBoundVersion: "",
+          validateReport: null,
         });
       } else {
         updateState({
@@ -1057,8 +1071,20 @@ export function createWorkspaceSafetyController(
           validateReport: report,
           validateError: report.passed ? null : (report.errors ?? []).join("; "),
         };
-        if (report.passed && report.bundle && !state.publishValidationPath.trim()) {
-          patch.publishValidationPath = JSON.stringify(report.bundle);
+        if (report.passed && report.bundle) {
+          const sha = report.bundle.package_sha256 || "";
+            const ver = report.bundle.version || state.packVersion.trim();
+          const shouldReplaceAuto =
+            state.publishValidationAutoBound ||
+            !state.publishValidationPath.trim() ||
+            (state.publishValidationBoundSha256 &&
+              state.publishValidationBoundSha256 !== sha);
+          if (shouldReplaceAuto) {
+            patch.publishValidationPath = JSON.stringify(report.bundle);
+            patch.publishValidationAutoBound = true;
+            patch.publishValidationBoundSha256 = sha;
+            patch.publishValidationBoundVersion = ver;
+          }
         }
         updateState(patch);
       } else {
@@ -1103,6 +1129,19 @@ export function createWorkspaceSafetyController(
         onConfirm: async () => {
           updateState({ publishing: true, publishError: null, publishResult: null });
           try {
+            // F04: refuse publish when auto-bound credentials disagree with current pack version.
+            if (
+              state.publishValidationAutoBound &&
+              state.publishValidationBoundVersion &&
+              verVal &&
+              state.publishValidationBoundVersion !== verVal
+            ) {
+              updateState({
+                publishing: false,
+                publishError: `验证凭据绑定版本 ${state.publishValidationBoundVersion} 与当前包版本 ${verVal} 不一致；请重新验证本包后再发布。`,
+              });
+              return;
+            }
             const res = await bridge.dispatch(null, {
               command: "template_cloud_publish",
               params: {
@@ -1850,10 +1889,6 @@ export function createWorkspaceSafetyController(
       if (!packTouched.publishSlug) patch.publishSlug = v;
       updateState(patch);
     },
-    setPackVersion: (v: string) => {
-      packTouched.version = true;
-      updateState({ packVersion: v });
-    },
     setPackName: (v: string) => {
       packTouched.name = true;
       updateState({ packName: v });
@@ -1880,13 +1915,38 @@ export function createWorkspaceSafetyController(
       packTouched.publishSlug = true;
       updateState({ publishSlug: v });
     },
-    setPublishVisibility: (v: "free_public" | "private") => updateState({ publishVisibility: v }),
+    setPublishVisibility: (v: "free_public" | "designated_paid") =>
+      updateState({ publishVisibility: v }),
     setPublishTags: (v: string) => updateState({ publishTags: v }),
     setPublishTargetId: (v: string) => updateState({ publishTargetId: v }),
     setPublishChangelog: (v: string) => updateState({ publishChangelog: v }),
     setPublishLicense: (v: string) => updateState({ publishLicense: v }),
     setPublishUpstreamUrl: (v: string) => updateState({ publishUpstreamUrl: v }),
-    setPublishValidationPath: (v: string) => updateState({ publishValidationPath: v }),
+    setPublishValidationPath: (v: string) =>
+      updateState({
+        publishValidationPath: v,
+        publishValidationAutoBound: false,
+        publishValidationBoundSha256: "",
+        publishValidationBoundVersion: "",
+      }),
+    setPackVersion: (v: string) => {
+      packTouched.version = true;
+      const invalidate =
+        state.publishValidationAutoBound &&
+        state.publishValidationBoundVersion &&
+        state.publishValidationBoundVersion !== v.trim();
+      updateState({
+        packVersion: v,
+        ...(invalidate
+          ? {
+              publishValidationPath: "",
+              publishValidationAutoBound: false,
+              publishValidationBoundSha256: "",
+              publishValidationBoundVersion: "",
+            }
+          : {}),
+      });
+    },
     handleValidatePackage,
     handlePublishToCloud,
     handlePickPackOutputDir: async () => {
@@ -1919,7 +1979,12 @@ export function createWorkspaceSafetyController(
       try {
         const picked = await bridge.pickFile();
         if (picked && mounted) {
-          updateState({ publishValidationPath: picked });
+          updateState({
+            publishValidationPath: picked,
+            publishValidationAutoBound: false,
+            publishValidationBoundSha256: "",
+            publishValidationBoundVersion: "",
+          });
         }
         return picked;
       } catch {

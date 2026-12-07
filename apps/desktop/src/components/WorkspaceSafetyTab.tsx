@@ -31,6 +31,7 @@ import {
   dispatch,
   installDesktopUpdate,
   listPendingL3CliRequests,
+  parsePendingRemoteL3Summary,
   pickDirectory,
   pickFile,
   type CapabilityAtomDto,
@@ -792,6 +793,7 @@ export default function WorkspaceSafetyTab({
             visibleCliL3Reqs.map((req) => {
               const remainingMs = req.expires_at_ms - nowMs;
               const isExpired = remainingMs <= 0;
+              const remoteMeta = parsePendingRemoteL3Summary(req.command_id, req.request_json);
               return (
                 <div
                   key={req.request_id}
@@ -816,6 +818,15 @@ export default function WorkspaceSafetyTab({
                         {formatCountdownMs(remainingMs, t("l3QueueExpired"))}
                       </span>
                     </div>
+                    {remoteMeta && (
+                      <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1.5 text-[11px] text-indigo-950">
+                        {t("remoteL3ProposalSummary", {
+                          profile: remoteMeta.profileName ?? remoteMeta.targetId ?? "-",
+                          tier: remoteMeta.proposalId ?? remoteMeta.kind,
+                          strategy: remoteMeta.summaryPlain ?? remoteMeta.targetId ?? "-",
+                        })}
+                      </div>
+                    )}
                     <div className="truncate font-mono text-[11px] text-slate-600">
                       {t("l3QueueScopeLabel")} {req.project_dir || req.project_scope}
                     </div>
@@ -1843,12 +1854,14 @@ export default function WorkspaceSafetyTab({
             <select
               value={state.publishVisibility}
               onChange={(e) =>
-                controller.setPublishVisibility(e.target.value as "free_public" | "private")
+                controller.setPublishVisibility(
+                  e.target.value as "free_public" | "designated_paid"
+                )
               }
               className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
             >
               <option value="free_public">{t("safetyTplPublishVisibilityFree")}</option>
-              <option value="private">{t("safetyTplPublishVisibilityPrivate")}</option>
+              <option value="designated_paid">{t("safetyTplPublishVisibilityPaid")}</option>
             </select>
             <input
               value={state.publishTags}

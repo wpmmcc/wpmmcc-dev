@@ -84,6 +84,68 @@ paths:
               schema:
                 $ref: "#/components/schemas/TemplatePublicKeyResponse"
 
+  /v1/meta/registry-public-key:
+    get:
+      tags: [Meta]
+      summary: Get Ed25519 public key used to verify Track-B official registry bundles
+      operationId: getRegistryPublicKey
+      responses:
+        "200":
+          description: Base64-encoded Ed25519 Track-B registry public key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegistryPublicKeyResponse"
+
+  /v1/meta/registry/bundle:
+    get:
+      tags: [Meta]
+      summary: Fetch Ed25519-signed Track-B ecosystem manifest bundle with ETag caching
+      operationId: getRegistryBundle
+      parameters:
+        - name: If-None-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Signed Track-B bundle containing mirrors, capability catalog, and agent adapters
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegistryBundleResp"
+        "304":
+          description: Bundle unchanged for supplied ETag
+
+  /v1/meta/registry/{asset}:
+    get:
+      tags: [Meta]
+      summary: Fetch a single Ed25519-signed Track-B manifest asset with ETag caching
+      operationId: getRegistryAsset
+      parameters:
+        - name: asset
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: If-None-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Signed Track-B asset envelope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SignedRegistryEnvelope"
+        "304":
+          description: Asset unchanged for supplied ETag
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+
   /v1/auth/register:
     post:
       tags: [Auth]
@@ -2139,6 +2201,33 @@ paths:
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
+  /v1/admin/registry/reload:
+    post:
+      tags: [Admin]
+      summary: Hot-reload and re-sign Track-B registry bundle cache from disk
+      operationId: adminReloadRegistry
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: X-Admin-Actor
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Reloaded Track-B registry snapshot metadata and new bundle ETag
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminReloadRegistryResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
   /v1/shared-projects:
     get:
       tags: [Collaboration]
@@ -2825,6 +2914,70 @@ components:
           type: string
         public_key_b64:
           type: string
+
+    RegistryPublicKeyResponse:
+      type: object
+      required: [ok, algorithm, key_id, public_key_b64]
+      properties:
+        ok:
+          type: boolean
+        algorithm:
+          type: string
+        key_id:
+          type: string
+        public_key_b64:
+          type: string
+
+    SignedRegistryEnvelope:
+      type: object
+      required: [version, asset_kind, payload_json, signature_b64]
+      properties:
+        version:
+          type: string
+        asset_kind:
+          type: string
+        payload_json:
+          type: string
+        signature_b64:
+          type: string
+
+    RegistryBundleResp:
+      type: object
+      required: [ok, schema_version, algorithm, etag, generated_at, key_id, public_key_b64, summaries, envelopes]
+      properties:
+        ok:
+          type: boolean
+        schema_version:
+          type: string
+        algorithm:
+          type: string
+        etag:
+          type: string
+        generated_at:
+          type: string
+        key_id:
+          type: string
+        public_key_b64:
+          type: string
+        summaries:
+          type: object
+        envelopes:
+          type: object
+
+    AdminReloadRegistryResp:
+      type: object
+      required: [ok, etag, key_id, public_key_b64, summaries]
+      properties:
+        ok:
+          type: boolean
+        etag:
+          type: string
+        key_id:
+          type: string
+        public_key_b64:
+          type: string
+        summaries:
+          type: object
 
     AuthCredentialsReq:
       type: object

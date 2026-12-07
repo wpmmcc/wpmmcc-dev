@@ -13,7 +13,8 @@ use wpmmcc_core_bus::{
 use wpmmcc_protocol::{
     AssetType, AssistPermissionTier, BoardColumn, ChecklistItem, CommandEnvelope, CommandError,
     CommandRequest, ContainerSynthesisInput, DecisionOption, EnvAction, ErrorCode, IssueStatus,
-    ProjectProfile, ResponseMeta, TemplateMigrationManifest,
+    ProjectProfile, RemotePlanProfileDto, RemoteServiceBindingDto, ResponseMeta,
+    TemplateMigrationManifest,
 };
 
 #[derive(Parser)]
@@ -51,6 +52,44 @@ enum Commands {
     MirrorTest {
         #[arg(long, default_value = "auto")]
         preset: String,
+    },
+    /// Get or persist the active network mirror region preset (`auto` | `china_mainland` | `ap_east` | `eu_west` | `na_global` | `global`).
+    MirrorPreset {
+        #[command(subcommand)]
+        action: MirrorPresetSub,
+    },
+    /// Show active global mirror routing matrix, candidate pools, and circuit-breaker health.
+    MirrorRoute {
+        #[arg(long, default_value_t = false)]
+        probe: bool,
+    },
+    /// Resolve curated + dynamic mirror resources & verified versions across healthy provider hubs.
+    MirrorResolve {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        query: String,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long = "os")]
+        target_os: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+        #[arg(long)]
+        cuda: Option<String>,
+    },
+    /// Analyze cross-mirror, hardware GPU/arch, and multi-config runtime compatibility conflicts.
+    MirrorCompat {
+        #[arg(long = "check-remote", default_value_t = false)]
+        check_remote: bool,
+        #[arg(long = "tool")]
+        target_tool: Option<String>,
+        #[arg(long = "version")]
+        target_version: Option<String>,
+        #[arg(long)]
+        preset: Option<String>,
     },
     /// Scan or configure external AI Agent MCP integrations.
     Agents {
@@ -185,6 +224,11 @@ enum Commands {
     Schemas {
         #[command(subcommand)]
         action: SchemasSub,
+    },
+    /// Secret-brokered remote server/panel deployment, probe, logs & plan proposals (`ARCH-18`).
+    Remote {
+        #[command(subcommand)]
+        action: RemoteSub,
     },
     /// Internal single runtime execution owner daemon (`A-01`).
     #[command(name = "__owner", hide = true)]
@@ -425,6 +469,12 @@ enum IssueSub {
         expected_behavior: Option<String>,
         #[arg(long = "repro-steps")]
         repro_steps: Option<String>,
+        #[arg(long = "source-card-id")]
+        source_card_id: Option<String>,
+        #[arg(long = "source-step")]
+        source_step: Option<u32>,
+        #[arg(long = "fix-baseline-commit")]
+        fix_baseline_commit: Option<String>,
     },
     Claim {
         #[arg(long, visible_alias = "issue-id")]
@@ -506,6 +556,8 @@ enum AssetSub {
         title: String,
         #[arg(long)]
         content: String,
+        #[arg(long = "expected-sha256")]
+        expected_sha256: Option<String>,
     },
 }
 
@@ -876,6 +928,8 @@ enum RuntimeSub {
         #[arg(long, default_value = "auto")]
         preset: String,
         #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
         url: Option<String>,
         #[arg(long)]
         sha256: Option<String>,
@@ -930,12 +984,39 @@ enum DiagnosticsSub {
 }
 
 #[derive(Subcommand)]
+enum MirrorPresetSub {
+    Get,
+    Set {
+        #[arg(long)]
+        preset: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum RegistrySub {
     Refresh {
         #[arg(long)]
         url: String,
         #[arg(long)]
         pubkey: String,
+    },
+    /// Sync Track-B signed manifests (`mirrors.json`, `capability-catalog.json`, `agent-adapters.json`) from official Cloud API.
+    Sync {
+        #[arg(long = "api-url")]
+        api_url: Option<String>,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Sign local Track-B manifests (`mirrors.json`, `capability-catalog.json`, `agent-adapters.json`) offline into a distributable bundle.
+    SignBundle {
+        #[arg(long)]
+        input_dir: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long = "pkcs8-b64", env = "WPMMCC_REGISTRY_SIGNING_PKCS8_B64")]
+        pkcs8_b64: String,
+        #[arg(long)]
+        version: Option<String>,
     },
 }
 
@@ -1141,6 +1222,171 @@ enum AuditSub {
     },
 }
 
+#[derive(Subcommand)]
+enum RemoteSub {
+    /// Manage global remote server & panel targets (`remote-targets.json` + OS Keyring Vault).
+    Target {
+        #[command(subcommand)]
+        action: RemoteTargetSub,
+    },
+    /// Inspect, propose diffs (L1), or apply (L3) project remote deployment plans.
+    Plan {
+        #[command(subcommand)]
+        action: RemotePlanSub,
+    },
+    /// Read-only SSH / Panel / Topology DAG / Mesh node probe (`L0`).
+    Probe {
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+    },
+    /// Execute secret-brokered remote deployment (`L3` or active Staging lease).
+    Deploy {
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Roll back one or all services in a remote deployment profile (`L3` or active Staging lease).
+    Rollback {
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+        #[arg(long = "service-id")]
+        service_id: Option<String>,
+        #[arg(long = "to-release")]
+        to_release: Option<String>,
+    },
+    /// Stream secret-redacted service logs from the remote target (`L0`).
+    Logs {
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+        #[arg(long = "service-id")]
+        service_id: String,
+        #[arg(long)]
+        tail: Option<u32>,
+    },
+    /// Revoke active human-granted staging leases (`L3`).
+    Lease {
+        #[command(subcommand)]
+        action: RemoteLeaseSub,
+    },
+}
+
+#[derive(Subcommand)]
+enum RemoteTargetSub {
+    List,
+    Upsert(Box<RemoteTargetUpsertArgs>),
+    Remove {
+        #[arg(long = "id")]
+        target_id: String,
+        #[arg(long = "purge-credentials", default_value_t = false)]
+        purge_credentials: bool,
+    },
+}
+
+#[derive(Args)]
+struct RemoteTargetUpsertArgs {
+    #[arg(long = "id")]
+    target_id: String,
+    #[arg(long = "name", default_value = "")]
+    display_name: String,
+    #[arg(long = "env-tier", default_value = "staging")]
+    env_tier: String,
+    #[arg(long = "kind", default_value = "ssh")]
+    connection_kind: String,
+    #[arg(long)]
+    host: String,
+    #[arg(long = "mesh-ip")]
+    mesh_ip: Option<String>,
+    #[arg(long, default_value_t = 22)]
+    port: u16,
+    #[arg(long)]
+    os: Option<String>,
+    #[arg(long)]
+    arch: Option<String>,
+    #[arg(long = "ssh-user")]
+    ssh_username: Option<String>,
+    #[arg(long = "host-key-sha256")]
+    host_key_sha256: Option<String>,
+    #[arg(long = "ssh-privkey-file")]
+    ssh_privkey_file: Option<String>,
+    #[arg(long = "ssh-passphrase")]
+    ssh_passphrase: Option<String>,
+    #[arg(long = "ssh-password")]
+    ssh_password: Option<String>,
+    #[arg(long = "panel-api-base")]
+    panel_api_base: Option<String>,
+    #[arg(long = "panel-tls-insecure", default_value_t = false)]
+    panel_tls_insecure: bool,
+    #[arg(long = "panel-endpoint-id")]
+    panel_endpoint_id: Option<String>,
+    #[arg(long = "panel-api-token")]
+    panel_api_token: Option<String>,
+    #[arg(long = "capability")]
+    capabilities: Vec<String>,
+    #[arg(long = "label")]
+    labels: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum RemotePlanSub {
+    Show {
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+    },
+    Diff {
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+        #[arg(long = "proposal-id")]
+        proposal_id: Option<String>,
+    },
+    Propose {
+        #[arg(long = "expected-revision")]
+        expected_revision: Option<u32>,
+        #[arg(long)]
+        summary: String,
+        #[arg(long = "plan-json")]
+        plan_json: Option<String>,
+        #[arg(long = "plan-file")]
+        plan_file: Option<String>,
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+        #[arg(long = "env-tier", default_value = "staging")]
+        env_tier: String,
+        #[arg(long, default_value = "direct_ssh_container")]
+        strategy: String,
+        #[arg(long)]
+        domain: Option<String>,
+        #[arg(long = "service-id")]
+        service_id: Option<String>,
+        #[arg(long = "target-id")]
+        target_id: Option<String>,
+        #[arg(long = "runtime-mode", default_value = "docker_compose")]
+        runtime_mode: String,
+        #[arg(long = "panel-driver")]
+        panel_driver: Option<String>,
+    },
+    Apply {
+        #[arg(long = "proposal-id")]
+        proposal_id: Option<String>,
+        #[arg(long = "expected-revision")]
+        expected_revision: Option<u32>,
+        #[arg(long = "plan-json")]
+        plan_json: Option<String>,
+        #[arg(long = "plan-file")]
+        plan_file: Option<String>,
+        #[arg(long = "activate-profile")]
+        activate_profile: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RemoteLeaseSub {
+    Revoke {
+        #[arg(long = "lease-id")]
+        lease_id: Option<String>,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -1156,6 +1402,51 @@ async fn main() {
     {
         let code = run_owner_server(profile_cfg, ui_secret_stdin, safe_mode, emit_json).await;
         process::exit(code);
+    }
+
+    if let Commands::Registry {
+        action:
+            RegistrySub::SignBundle {
+                input_dir,
+                output_dir,
+                pkcs8_b64,
+                version,
+            },
+    } = cli.command
+    {
+        match wpmmcc_core_bus::sign_registry_bundle_dir(
+            &input_dir,
+            &output_dir,
+            &pkcs8_b64,
+            version.as_deref(),
+        ) {
+            Ok(data) => {
+                let env = CommandEnvelope::success(
+                    "registry.sign_bundle",
+                    None,
+                    data,
+                    vec![],
+                    ResponseMeta::default(),
+                );
+                print_envelope(&env, emit_json);
+                process::exit(0);
+            }
+            Err(msg) => {
+                let env = CommandEnvelope::<serde_json::Value>::failure(
+                    "registry.sign_bundle",
+                    None,
+                    CommandError {
+                        code: ErrorCode::InvalidParams,
+                        message: msg,
+                        hint: "请提供包含 mirrors.json / capability-catalog.json / agent-adapters.json 的目录与 Base64 PKCS#8 Ed25519 私钥。".to_string(),
+                        retryable: false,
+                    },
+                    ResponseMeta::default(),
+                );
+                print_envelope(&env, emit_json);
+                process::exit(1);
+            }
+        }
     }
 
     let caller = CallerContext::LocalCli {
@@ -1351,11 +1642,137 @@ fn load_migrations_file(path: &str) -> Result<TemplateMigrationManifest, Command
     })
 }
 
+struct RemotePlanFallback<'a> {
+    profile_name: &'a str,
+    env_tier: &'a str,
+    strategy: &'a str,
+    domain: Option<&'a str>,
+    service_id: Option<&'a str>,
+    target_id: Option<&'a str>,
+    runtime_mode: &'a str,
+    panel_driver: Option<&'a str>,
+}
+
+fn load_remote_plan_profile_input(
+    cmd_id: &'static str,
+    plan_json: Option<&str>,
+    plan_file: Option<&str>,
+    fallback_fields: Option<RemotePlanFallback<'_>>,
+) -> Result<RemotePlanProfileDto, (&'static str, CommandError)> {
+    let raw_json = if let Some(path) = plan_file.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(std::fs::read_to_string(path).map_err(|e| {
+            (
+                cmd_id,
+                CommandError {
+                    code: ErrorCode::InvalidParams,
+                    message: format!("读取远程部署方案文件 `{path}` 失败: {e}"),
+                    hint: "请确认 --plan-file 指向可读的 JSON 文件。".to_string(),
+                    retryable: false,
+                },
+            )
+        })?)
+    } else {
+        plan_json
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+
+    if let Some(raw) = raw_json {
+        return serde_json::from_str::<RemotePlanProfileDto>(&raw).map_err(|e| {
+            (
+                cmd_id,
+                CommandError {
+                    code: ErrorCode::InvalidParams,
+                    message: format!("解析远程部署方案 JSON 失败: {e}"),
+                    hint: "请提供合法的 RemotePlanProfileDto JSON。".to_string(),
+                    retryable: false,
+                },
+            )
+        });
+    }
+
+    if let Some(fb) = fallback_fields {
+        let bindings = if let (Some(s), Some(t)) = (fb.service_id, fb.target_id) {
+            vec![RemoteServiceBindingDto {
+                service_id: s.to_string(),
+                target_id: t.to_string(),
+                runtime_mode: fb.runtime_mode.to_string(),
+                panel_driver: fb.panel_driver.map(ToOwned::to_owned),
+                domain: fb.domain.map(ToOwned::to_owned),
+                public_route: None,
+                tls_mode: Some("caddy_auto".to_string()),
+                expose_policy: "public_tls".to_string(),
+                depends_on: vec![],
+                cross_node_env_map: BTreeMap::new(),
+            }]
+        } else {
+            vec![]
+        };
+        return Ok(RemotePlanProfileDto {
+            profile_name: fb.profile_name.to_string(),
+            env_tier: fb.env_tier.to_string(),
+            strategy: fb.strategy.to_string(),
+            domain: fb.domain.map(ToOwned::to_owned),
+            tls_mode: "caddy_auto".to_string(),
+            preserve_volumes: true,
+            preserve_remote_env: true,
+            interconnect: "tailscale_mesh_preferred".to_string(),
+            mirror_preset_override: None,
+            bindings,
+            cluster_spec: None,
+        });
+    }
+
+    Err((
+        cmd_id,
+        CommandError {
+            code: ErrorCode::InvalidParams,
+            message: "缺少远程部署方案 JSON 或方案参数".to_string(),
+            hint: "请通过 --plan-json / --plan-file 传入 RemotePlanProfileDto，或指定 --profile/--target-id。".to_string(),
+            retryable: false,
+        },
+    ))
+}
+
 fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static str, CommandError)> {
     let req = match command {
         Commands::Owner { .. } => unreachable!(),
         Commands::Doctor => CommandRequest::HwDoctor,
         Commands::MirrorTest { preset } => CommandRequest::MirrorRace { preset },
+        Commands::MirrorPreset { action } => match action {
+            MirrorPresetSub::Get => CommandRequest::MirrorPresetGet,
+            MirrorPresetSub::Set { preset } => CommandRequest::MirrorPresetSet { preset },
+        },
+        Commands::MirrorRoute { probe } => CommandRequest::MirrorRouteStatus { probe },
+        Commands::MirrorResolve {
+            kind,
+            query,
+            version,
+            preset,
+            target_os,
+            arch,
+            cuda,
+        } => CommandRequest::MirrorResolve {
+            kind,
+            query,
+            version,
+            preset,
+            target_os,
+            target_arch: arch,
+            cuda,
+        },
+        Commands::MirrorCompat {
+            check_remote,
+            target_tool,
+            target_version,
+            preset,
+        } => CommandRequest::MirrorCompatCheck {
+            check_remote,
+            target_tool,
+            target_version,
+            preset,
+        },
         Commands::Agents { action } => match action {
             AgentSub::Scan => CommandRequest::AgentScan,
             AgentSub::Preview {
@@ -1511,6 +1928,9 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 page_url,
                 expected_behavior,
                 repro_steps,
+                source_card_id,
+                source_step,
+                fix_baseline_commit,
             } => CommandRequest::IssueCreate {
                 title,
                 description,
@@ -1519,6 +1939,9 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 page_url,
                 expected_behavior,
                 repro_steps,
+                source_card_id,
+                source_step,
+                fix_baseline_commit,
             },
             IssueSub::Claim { id, agent_id } => CommandRequest::IssueClaim {
                 issue_id: id,
@@ -1572,11 +1995,13 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 id,
                 title,
                 content,
+                expected_sha256,
             } => CommandRequest::AssetUpsert {
                 asset_type: asset_type.into(),
                 id,
                 title,
                 content,
+                expected_sha256,
             },
         },
         Commands::Checkpoint { action } => match action {
@@ -1876,6 +2301,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             RuntimeSub::Install {
                 tool,
                 preset,
+                version,
                 url,
                 sha256,
                 offline_file,
@@ -1885,6 +2311,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 source_url: url,
                 expected_sha256: sha256,
                 offline_archive: offline_file,
+                version,
             },
         },
         Commands::Container { action } => match action {
@@ -1946,6 +2373,11 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 url,
                 public_key_b64: pubkey,
             },
+            RegistrySub::Sync { api_url, force } => CommandRequest::RegistrySyncOfficial {
+                api_base_url: api_url,
+                force,
+            },
+            RegistrySub::SignBundle { .. } => unreachable!("handled before owner dispatch"),
         },
         Commands::Worktree { action } => match action {
             WorktreeSub::List => CommandRequest::WorktreeList,
@@ -2121,6 +2553,166 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
         },
         Commands::Schemas { action } => match action {
             SchemasSub::Export => CommandRequest::SchemasExport,
+        },
+        Commands::Remote { action } => match action {
+            RemoteSub::Target { action } => match action {
+                RemoteTargetSub::List => CommandRequest::RemoteTargetList,
+                RemoteTargetSub::Upsert(args) => {
+                    let args = *args;
+                    let ssh_privkey = if let Some(path) =
+                        args.ssh_privkey_file.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        Some(std::fs::read_to_string(path).map_err(|e| {
+                            (
+                                "remote.target.upsert",
+                                CommandError {
+                                    code: ErrorCode::InvalidParams,
+                                    message: format!("读取 SSH 私钥文件 `{path}` 失败: {e}"),
+                                    hint: "请检查私钥文件路径和权限。".to_string(),
+                                    retryable: false,
+                                },
+                            )
+                        })?)
+                    } else {
+                        None
+                    };
+                    CommandRequest::RemoteTargetUpsert {
+                        target_id: args.target_id,
+                        display_name: args.display_name,
+                        env_tier: args.env_tier,
+                        connection_kind: args.connection_kind,
+                        host: args.host,
+                        mesh_ip: args.mesh_ip,
+                        port: args.port,
+                        os: args.os,
+                        arch: args.arch,
+                        ssh_username: args.ssh_username,
+                        host_key_sha256: args.host_key_sha256,
+                        ssh_privkey,
+                        ssh_passphrase: args.ssh_passphrase,
+                        ssh_password: args.ssh_password,
+                        panel_api_base: args.panel_api_base,
+                        panel_tls_insecure: args.panel_tls_insecure,
+                        panel_endpoint_id: args.panel_endpoint_id,
+                        panel_api_token: args.panel_api_token,
+                        capabilities: args.capabilities,
+                        labels: args.labels,
+                    }
+                }
+                RemoteTargetSub::Remove {
+                    target_id,
+                    purge_credentials,
+                } => CommandRequest::RemoteTargetRemove {
+                    target_id,
+                    purge_credentials,
+                },
+            },
+            RemoteSub::Plan { action } => match action {
+                RemotePlanSub::Show { plan_profile } => CommandRequest::RemotePlanGet {
+                    profile_name: plan_profile,
+                },
+                RemotePlanSub::Diff {
+                    plan_profile,
+                    proposal_id,
+                } => CommandRequest::RemotePlanDiff {
+                    profile_name: plan_profile,
+                    proposal_id,
+                },
+                RemotePlanSub::Propose {
+                    expected_revision,
+                    summary,
+                    plan_json,
+                    plan_file,
+                    plan_profile,
+                    env_tier,
+                    strategy,
+                    domain,
+                    service_id,
+                    target_id,
+                    runtime_mode,
+                    panel_driver,
+                } => {
+                    let prof_name = plan_profile.unwrap_or_else(|| env_tier.clone());
+                    let dto = load_remote_plan_profile_input(
+                        "remote.plan.propose",
+                        plan_json.as_deref(),
+                        plan_file.as_deref(),
+                        Some(RemotePlanFallback {
+                            profile_name: &prof_name,
+                            env_tier: &env_tier,
+                            strategy: &strategy,
+                            domain: domain.as_deref(),
+                            service_id: service_id.as_deref(),
+                            target_id: target_id.as_deref(),
+                            runtime_mode: &runtime_mode,
+                            panel_driver: panel_driver.as_deref(),
+                        }),
+                    )?;
+                    CommandRequest::RemotePlanPropose {
+                        expected_revision,
+                        summary_plain: summary,
+                        plan_profile: dto,
+                    }
+                }
+                RemotePlanSub::Apply {
+                    proposal_id,
+                    expected_revision,
+                    plan_json,
+                    plan_file,
+                    activate_profile,
+                } => {
+                    let has_inline_plan = plan_json.is_some() || plan_file.is_some();
+                    let parsed = if has_inline_plan {
+                        Some(load_remote_plan_profile_input(
+                            "remote.plan.apply",
+                            plan_json.as_deref(),
+                            plan_file.as_deref(),
+                            None,
+                        )?)
+                    } else {
+                        None
+                    };
+                    CommandRequest::RemotePlanApply {
+                        proposal_id,
+                        expected_revision,
+                        plan_profile: parsed,
+                        activate_profile,
+                    }
+                }
+            },
+            RemoteSub::Probe { plan_profile } => CommandRequest::RemoteProbe {
+                profile_name: plan_profile,
+            },
+            RemoteSub::Deploy {
+                plan_profile,
+                version,
+            } => CommandRequest::RemoteDeploy {
+                profile_name: plan_profile,
+                version,
+            },
+            RemoteSub::Rollback {
+                plan_profile,
+                service_id,
+                to_release,
+            } => CommandRequest::RemoteRollback {
+                profile_name: plan_profile,
+                service_id,
+                to_release,
+            },
+            RemoteSub::Logs {
+                plan_profile,
+                service_id,
+                tail,
+            } => CommandRequest::RemoteLogs {
+                profile_name: plan_profile,
+                service_id,
+                tail,
+            },
+            RemoteSub::Lease { action } => match action {
+                RemoteLeaseSub::Revoke { lease_id } => {
+                    CommandRequest::RemoteStagingLeaseRevoke { lease_id }
+                }
+            },
         },
     };
     Ok(req)
@@ -2775,18 +3367,10 @@ mod tests {
         let release_help = release_cmd.render_long_help().to_string().to_lowercase();
 
         let forbidden_phrases = [
-            "panel deployment",
             "deployment trigger",
             "deploy trigger",
             "release.trigger",
             "release trigger",
-            "1panel",
-            "komodo",
-            "coolify",
-            "dokploy",
-            "russh",
-            "remote deploy",
-            "panel",
         ];
         for (surface, text) in [("root --help", &root_help), ("release --help", &release_help)] {
             for phrase in forbidden_phrases {
@@ -2796,6 +3380,7 @@ mod tests {
                 );
             }
         }
+        assert!(root_help.contains("remote"), "root --help must expose remote subcommand");
         assert!(
             !root_help.contains("__owner"),
             "root --help must keep hidden __owner subcommand hidden"
@@ -3572,6 +4157,177 @@ mod tests {
                 ref tags,
                 ..
             } if p == "ai-agents" && c == "mcp-agent" && v == "free_public" && tags == &vec!["ai".to_string(), "mcp".to_string()]
+        ));
+
+        let mp_set = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "mirror-preset",
+            "set",
+            "--preset",
+            "china_mainland",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(mp_set.command).unwrap(),
+            CommandRequest::MirrorPresetSet { preset } if preset == "china_mainland"
+        ));
+
+        let mp_set_eu = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "mirror-preset",
+            "set",
+            "--preset",
+            "eu_west",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(mp_set_eu.command).unwrap(),
+            CommandRequest::MirrorPresetSet { preset } if preset == "eu_west"
+        ));
+
+        let mr_route = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "mirror-route",
+            "--probe",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(mr_route.command).unwrap(),
+            CommandRequest::MirrorRouteStatus { probe: true }
+        ));
+
+        let reg_sync = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "registry",
+            "sync",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(reg_sync.command).unwrap(),
+            CommandRequest::RegistrySyncOfficial { api_base_url: None, force: true }
+        ));
+
+        let rt_ver = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "runtime",
+            "install",
+            "--tool",
+            "node",
+            "--version",
+            "20",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(rt_ver.command).unwrap(),
+            CommandRequest::RuntimeInstall { tool_id, version, .. } if tool_id == "node" && version.as_deref() == Some("20")
+        ));
+
+        let m_res = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "mirror-resolve",
+            "--kind",
+            "pypi",
+            "--query",
+            "fastapi",
+            "--version",
+            ">=0.110",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(m_res.command).unwrap(),
+            CommandRequest::MirrorResolve { kind, query, version, .. } if kind == "pypi" && query == "fastapi" && version.as_deref() == Some(">=0.110")
+        ));
+
+        let m_compat = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "mirror-compat",
+            "--check-remote",
+            "--tool",
+            "python",
+            "--version",
+            "3.11",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(m_compat.command).unwrap(),
+            CommandRequest::MirrorCompatCheck { check_remote: true, target_tool, target_version, .. }
+                if target_tool.as_deref() == Some("python") && target_version.as_deref() == Some("3.11")
+        ));
+
+        let r_probe = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "--profile",
+            "daemon-prof",
+            "remote",
+            "probe",
+            "--plan-profile",
+            "stg",
+        ])
+        .unwrap();
+        assert_eq!(r_probe.profile.as_deref(), Some("daemon-prof"));
+        assert!(matches!(
+            build_command_request(r_probe.command).unwrap(),
+            CommandRequest::RemoteProbe { profile_name } if profile_name.as_deref() == Some("stg")
+        ));
+
+        let r_prop = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "--profile",
+            "daemon-prof",
+            "remote",
+            "plan",
+            "propose",
+            "--summary",
+            "Bind web to stg-1",
+            "--plan-profile",
+            "stg",
+            "--service-id",
+            "web",
+            "--target-id",
+            "stg-1",
+        ])
+        .unwrap();
+        assert_eq!(r_prop.profile.as_deref(), Some("daemon-prof"));
+        assert!(matches!(
+            build_command_request(r_prop.command).unwrap(),
+            CommandRequest::RemotePlanPropose { plan_profile, .. } if plan_profile.profile_name == "stg" && plan_profile.bindings.len() == 1
+        ));
+
+        let r_deploy = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "--profile",
+            "daemon-prof",
+            "--ui-ticket",
+            "tkt_1.sig",
+            "remote",
+            "deploy",
+            "--plan-profile",
+            "prd",
+            "--version",
+            "1.2.3",
+        ])
+        .unwrap();
+        assert_eq!(r_deploy.profile.as_deref(), Some("daemon-prof"));
+        assert_eq!(r_deploy.ui_nonce.as_deref(), Some("tkt_1.sig"));
+        assert!(matches!(
+            build_command_request(r_deploy.command).unwrap(),
+            CommandRequest::RemoteDeploy { profile_name, version } if profile_name.as_deref() == Some("prd") && version.as_deref() == Some("1.2.3")
+        ));
+
+        let r_logs = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "remote",
+            "logs",
+            "--service-id",
+            "api",
+            "--tail",
+            "120",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(r_logs.command).unwrap(),
+            CommandRequest::RemoteLogs { service_id, tail: Some(120), .. } if service_id == "api"
         ));
     }
 }

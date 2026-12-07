@@ -62,7 +62,7 @@ use wpmmcc_pm_engine::{
         self, clear_workspace_needs_recovery, create_checkpoint, is_workspace_needs_recovery,
     },
     checkpoint_cas,
-    index::{EnvironmentInstanceRecord, LocalIndex},
+    index::{EnvironmentInstanceRecord, LocalIndex, RemoteStagingLeaseRecord},
     lock::ProjectWriteLock,
     official_templates::{instantiate_official_template_with_options, list_official_templates},
     secrets::{SecretBackend, list_secret_keys, resolve_runtime_secrets, set_secret},
@@ -87,11 +87,12 @@ use wpmmcc_protocol::{
     CommandEnvelope, CommandError, CommandRequest, ContainerRuleAdvisory,
     ContainerSynthesisInput, DecisionCard, DecisionOption, DiagnosticBundleReport, EnvAction,
     ErrorCode, EventsPollResponse, ExecutionRecord, IssueRecord, IssueStatus,
-    MAX_TPLPKG_ARCHIVE_BYTES, OperationState, P2pEnvCheckReport, P2pInboxItem, PermissionLevel,
-    PreviewProxyInfo, PreviewTelemetryEvent, PreviewTelemetrySummary, ProjectBriefData,
-    ProjectMode, ProjectProfile, ResponseMeta, RunTargetDef, RunningServiceSummary, SpecDocument,
-    TemplateImportReport, TemplateMigrationManifest, TemplateTrustResetReport, ValidationBundle,
-    WpmmccProject, normalize_template_category_pair,
+    MAX_TPLPKG_ARCHIVE_BYTES, MirrorPresetState, OperationState, P2pEnvCheckReport, P2pInboxItem,
+    PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent, PreviewTelemetrySummary,
+    ProjectBriefData, ProjectMode, ProjectProfile, RemotePlanProfileDto, RemoteStagingLeaseDto,
+    ResponseMeta, RunTargetDef,
+    RunningServiceSummary, SpecDocument, TemplateImportReport, TemplateMigrationManifest,
+    TemplateTrustResetReport, ValidationBundle, WpmmccProject, normalize_template_category_pair,
 };
 
 pub use profile::{
@@ -363,6 +364,15 @@ impl CommandBus {
         extra_dirs
     }
 
+    fn resolve_managed_docker_bin(&self) -> Option<PathBuf> {
+        for dir in self.extra_bin_dirs() {
+            if let Some(found) = check_executable_in_dir(&dir, "docker") {
+                return Some(found);
+            }
+        }
+        None
+    }
+
     fn collect_hardware_report_fresh(&self) -> wpmmcc_protocol::HardwareReport {
         let extra_dirs = self.extra_bin_dirs();
         let mut report = wpmmcc_hw_advisor::collect_hardware_report_with_bins(&extra_dirs);
@@ -374,6 +384,15 @@ impl CommandBus {
                         tool.resolved_path = Some(found.to_string_lossy().to_string());
                         break;
                     }
+                }
+            }
+        }
+        if let Some(ref mut ds) = report.docker_status {
+            let mirrors_override = self.profile.mirrors_override_path();
+            if let Ok(manifest) = wpmmcc_runtime_mgr::load_mirrors_manifest(Some(&mirrors_override)) {
+                let dynamic_urls = wpmmcc_runtime_mgr::docker_registry_mirrors_urls(&manifest);
+                if !dynamic_urls.is_empty() {
+                    ds.cn_registry_mirrors = dynamic_urls;
                 }
             }
         }
@@ -403,6 +422,22 @@ impl CommandBus {
         if let Ok(mut guard) = self.hw_cache.lock() {
             *guard = None;
         }
+    }
+
+    fn refresh_mirror_managed_configs(&self, preset: &str) {
+        let mirrors_override = self.profile.mirrors_override_path();
+        let rt_dir = self.profile.effective_runtimes_dir();
+        let _ = wpmmcc_runtime_mgr::ensure_podman_registries_conf_with_override(
+            &rt_dir,
+            preset,
+            Some(&mirrors_override),
+        );
+        let _ = wpmmcc_runtime_mgr::ensure_docker_daemon_mirrors_hint_with_override(
+            &rt_dir,
+            preset,
+            Some(&mirrors_override),
+        );
+        self.invalidate_hw_cache();
     }
 
     fn mint_l3_ticket_from_parts(
@@ -760,6 +795,15 @@ impl CommandBus {
                     | CommandRequest::TemplateInstantiateOfficial { .. }
                     | CommandRequest::DiagnosticsExport { .. }
                     | CommandRequest::RegistryRefresh { .. }
+                    | CommandRequest::RegistrySyncOfficial { .. }
+                    | CommandRequest::MirrorPresetGet
+                    | CommandRequest::MirrorPresetSet { .. }
+                    | CommandRequest::MirrorRouteStatus { .. }
+                    | CommandRequest::MirrorResolve { .. }
+                    | CommandRequest::MirrorCompatCheck { .. }
+                    | CommandRequest::RemoteTargetList
+                    | CommandRequest::RemoteTargetUpsert { .. }
+                    | CommandRequest::RemoteTargetRemove { .. }
                     | CommandRequest::HardwareSerialList
                     | CommandRequest::HardwareSerialRead { .. }
                     | CommandRequest::AuditLogList { .. }
@@ -883,11 +927,22 @@ impl CommandBus {
                     interactive_tty: _,
                     ui_nonce,
                 } => {
+                    if matches!(req, CommandRequest::RemoteStagingLeaseGrant { .. }) {
+                        return Err(CommandError {
+                            code: ErrorCode::AuthHumanApprovalRequired,
+                            message: "Staging 临时租约仅限桌面端人类 UI 手动签发，严禁通过 CLI 或票据触发".to_string(),
+                            hint: "请在 wpmmcc-dev 桌面端「交付与远程部署」面板手动授予 Staging 限时租约。".to_string(),
+                            retryable: false,
+                        });
+                    }
                     let Some(token) = ui_nonce
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     else {
+                        if self.has_valid_staging_lease_for_cli(project_dir, req) {
+                            return Ok(());
+                        }
                         let request_id = format!("l3req_{}", Uuid::new_v4().simple());
                         let project_scope = canonical_project_scope(project_dir);
                         let params_sha256 = canonical_request_sha256(req).unwrap_or_default();
@@ -1612,8 +1667,11 @@ impl CommandBus {
                 return ok_json(command_id, None, &report, warnings, started);
             }
             CommandRequest::MirrorRace { preset } => {
-                let mirrors_override = self.profile.data_dir.join("registry/mirrors.json");
-                let res = wpmmcc_runtime_mgr::race_default_mirrors(preset, Some(&mirrors_override)).await;
+                let mirrors_override = self.profile.mirrors_override_path();
+                let res =
+                    wpmmcc_runtime_mgr::race_default_mirrors(preset, Some(&mirrors_override)).await;
+                let active_preset = self.profile.effective_mirror_preset();
+                self.refresh_mirror_managed_configs(&active_preset);
                 return ok_json(command_id, None, &res, vec![], started);
             }
             CommandRequest::AgentScan => {
@@ -2296,11 +2354,12 @@ impl CommandBus {
                 source_url,
                 expected_sha256,
                 offline_archive,
+                version,
             } => {
                 let _storage_guard = self.storage_runtime_lock.lock().await;
                 let mirrors_override = self.profile.data_dir.join("registry/mirrors.json");
                 let runtimes_dir = self.profile.effective_runtimes_dir();
-                return match wpmmcc_runtime_mgr::install_managed_runtime(
+                return match wpmmcc_runtime_mgr::install_managed_runtime_with_version(
                     tool_id,
                     &runtimes_dir,
                     &self.profile.bin_dir,
@@ -2309,6 +2368,7 @@ impl CommandBus {
                     expected_sha256.as_deref(),
                     offline_archive.as_deref().map(Path::new),
                     Some(&mirrors_override),
+                    version.as_deref(),
                 )
                 .await
                 {
@@ -2371,10 +2431,14 @@ impl CommandBus {
                     installed_agents,
                 );
                 if *probe_mirrors {
-                    let mirrors_override = self.profile.data_dir.join("registry/mirrors.json");
-                    let race =
-                        wpmmcc_runtime_mgr::race_default_mirrors("auto", Some(&mirrors_override))
-                            .await;
+                    let mirrors_override = self.profile.mirrors_override_path();
+                    let active_preset = self.profile.effective_mirror_preset();
+                    let race = wpmmcc_runtime_mgr::race_default_mirrors(
+                        &active_preset,
+                        Some(&mirrors_override),
+                    )
+                    .await;
+                    self.refresh_mirror_managed_configs(&active_preset);
                     report.mirror_probe_checked = true;
                     report.mirror_reachable = Some(race.winner_url.is_some());
                     report.mirror_best_url = race.winner_url.clone();
@@ -2611,6 +2675,8 @@ impl CommandBus {
                 .await
                 {
                     Ok(rep) => {
+                        let preset_now = self.profile.effective_mirror_preset();
+                        self.refresh_mirror_managed_configs(&preset_now);
                         self.emit("registry.refreshed", None, &rep.asset_kind);
                         ok_json(command_id, None, &rep, vec![], started)
                     }
@@ -2625,6 +2691,259 @@ impl CommandBus {
                         },
                         meta_elapsed(started),
                     ),
+                };
+            }
+            CommandRequest::RegistrySyncOfficial { api_base_url, force } => {
+                let raw_base = api_base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        std::env::var("WPMMCC_OFFICIAL_CLOUD_API_URL")
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| OFFICIAL_CLOUD_API_BASE_URL.to_string());
+                let allow_custom =
+                    std::env::var("WPMMCC_REGISTRY_SYNC_ALLOW_CUSTOM").ok().as_deref() == Some("1");
+                let validated_base = match validate_cloud_api_url(&raw_base, allow_custom) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
+                    }
+                };
+                let pinned_pubkey = resolve_official_track_b_pubkey();
+                let reg_dir = self.profile.registry_dir();
+                return match wpmmcc_runtime_mgr::signed_registry::sync_official_registry_bundle(
+                    &reg_dir,
+                    &validated_base,
+                    &pinned_pubkey,
+                    *force,
+                )
+                .await
+                {
+                    Ok(rep) => {
+                        if !rep.updated_assets.is_empty() {
+                            let preset_now = self.profile.effective_mirror_preset();
+                            self.refresh_mirror_managed_configs(&preset_now);
+                            let kinds: Vec<&str> = rep
+                                .updated_assets
+                                .iter()
+                                .map(|a| a.asset_kind.as_str())
+                                .collect();
+                            self.emit("registry.refreshed", None, kinds.join(","));
+                        }
+                        ok_json(command_id, None, &rep, vec![], started)
+                    }
+                    Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::GuardrailSecretDetected,
+                            message: err.to_string(),
+                            hint: "同步官方 Track-B 注册表清单失败，请检查网络连接与 Ed25519 公钥钉扎配置。".to_string(),
+                            retryable: true,
+                        },
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::MirrorPresetGet => {
+                let preset = self.profile.effective_mirror_preset();
+                let mirrors_override = self.profile.mirrors_override_path();
+                let (effective_region, _) = wpmmcc_runtime_mgr::resolve_effective_region_with_source(
+                    &preset,
+                    Some(&mirrors_override),
+                );
+                let state = MirrorPresetState {
+                    effective_china_mainland:
+                        wpmmcc_runtime_mgr::effective_is_china_mainland_with_override(
+                            &preset,
+                            Some(&mirrors_override),
+                        ),
+                    effective_region: Some(effective_region),
+                    preset,
+                };
+                return ok_json(command_id, None, &state, vec![], started);
+            }
+            CommandRequest::MirrorPresetSet { preset } => {
+                let clean = preset.trim().to_ascii_lowercase();
+                if !matches!(
+                    clean.as_str(),
+                    "auto"
+                        | "china_mainland"
+                        | "cn"
+                        | "ap_east"
+                        | "asia"
+                        | "apac"
+                        | "eu_west"
+                        | "eu"
+                        | "europe"
+                        | "na_global"
+                        | "na"
+                        | "us"
+                        | "north_america"
+                        | "global"
+                        | "official"
+                ) {
+                    return CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        invalid_params(&format!(
+                            "未知网络镜像预设 `{}`，允许值为 auto / china_mainland / ap_east / eu_west / na_global / global",
+                            preset.trim()
+                        )),
+                        meta_elapsed(started),
+                    );
+                }
+                let saved = match self.profile.set_mirror_preset(&clean) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return CommandEnvelope::failure(
+                            command_id,
+                            None,
+                            internal_err(&msg),
+                            meta_elapsed(started),
+                        );
+                    }
+                };
+                self.refresh_mirror_managed_configs(&saved);
+                self.emit("mirror.preset_changed", None, &saved);
+                let mirrors_override = self.profile.mirrors_override_path();
+                let (effective_region, _) = wpmmcc_runtime_mgr::resolve_effective_region_with_source(
+                    &saved,
+                    Some(&mirrors_override),
+                );
+                let state = MirrorPresetState {
+                    effective_china_mainland:
+                        wpmmcc_runtime_mgr::effective_is_china_mainland_with_override(
+                            &saved,
+                            Some(&mirrors_override),
+                        ),
+                    effective_region: Some(effective_region),
+                    preset: saved,
+                };
+                return ok_json(command_id, None, &state, vec![], started);
+            }
+            CommandRequest::MirrorRouteStatus { probe } => {
+                let mirrors_override = self.profile.mirrors_override_path();
+                let preset = self.profile.effective_mirror_preset();
+                if *probe {
+                    let _ =
+                        wpmmcc_runtime_mgr::race_default_mirrors(&preset, Some(&mirrors_override))
+                            .await;
+                    self.refresh_mirror_managed_configs(&preset);
+                }
+                let report = wpmmcc_runtime_mgr::build_mirror_route_status_report(
+                    &preset,
+                    Some(&mirrors_override),
+                    *probe,
+                );
+                return ok_json(command_id, None, &report, vec![], started);
+            }
+            CommandRequest::MirrorResolve {
+                kind,
+                query,
+                version,
+                preset,
+                target_os,
+                target_arch,
+                cuda,
+            } => {
+                let mirrors_override = self.profile.mirrors_override_path();
+                let active_preset = preset
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| self.profile.effective_mirror_preset());
+                let req_resolve = wpmmcc_runtime_mgr::SmartResolveRequest {
+                    kind: kind.clone(),
+                    query: query.clone(),
+                    version: version.clone(),
+                    preset: active_preset,
+                    target_os: target_os.clone(),
+                    target_arch: target_arch.clone(),
+                    cuda: cuda.clone(),
+                    override_path: Some(mirrors_override),
+                };
+                return match wpmmcc_runtime_mgr::smart_resolve_mirror_resource(&req_resolve).await {
+                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
+                    Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InvalidParams,
+                            message: err.to_string(),
+                            hint: "请检查资源类型（runtime/pypi/npm/pytorch/ollama/huggingface）、名称与版本约束。".to_string(),
+                            retryable: false,
+                        },
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::MirrorCompatCheck {
+                check_remote,
+                target_tool,
+                target_version,
+                preset,
+            } => {
+                let mirrors_override = self.profile.mirrors_override_path();
+                let active_preset = preset
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| self.profile.effective_mirror_preset());
+                let project_root = project_dir.and_then(|d| {
+                    sandbox::find_project_root(d).or_else(|| d.is_dir().then(|| d.to_path_buf()))
+                });
+                let hw = self.get_cached_hardware_report();
+                let report = wpmmcc_runtime_mgr::analyze_mirror_compatibility(
+                    wpmmcc_runtime_mgr::CompatCheckInput {
+                        project_dir: project_root.as_deref(),
+                        preset: &active_preset,
+                        override_path: Some(&mirrors_override),
+                        hardware: Some(&hw),
+                        target_tool: target_tool.as_deref(),
+                        target_version: target_version.as_deref(),
+                        check_remote: *check_remote,
+                    },
+                )
+                .await;
+                let scoped_id = project_root
+                    .as_deref()
+                    .and_then(|r| load_project(r).ok())
+                    .map(|p| p.project_id);
+                return ok_json(command_id, scoped_id, &report, vec![], started);
+            }
+            CommandRequest::RemoteTargetList => {
+                return match self.handle_remote_target_list() {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::RemoteTargetUpsert { .. } => {
+                return match self.handle_remote_target_upsert(&req) {
+                    Ok((data, tid)) => {
+                        self.emit("remote.target.upserted", None, &tid);
+                        ok_json(command_id, None, &data, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::RemoteTargetRemove {
+                target_id,
+                purge_credentials,
+            } => {
+                return match self.handle_remote_target_remove(target_id, *purge_credentials) {
+                    Ok(data) => {
+                        self.emit("remote.target.removed", None, target_id);
+                        ok_json(command_id, None, &data, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
                 };
             }
             CommandRequest::HardwareSerialList => {
@@ -3271,6 +3590,9 @@ impl CommandBus {
                 page_url,
                 expected_behavior,
                 repro_steps,
+                source_card_id,
+                source_step,
+                fix_baseline_commit,
             } => self.handle_issue_create(
                 &project_root,
                 &project,
@@ -3281,6 +3603,9 @@ impl CommandBus {
                 page_url,
                 expected_behavior,
                 repro_steps,
+                source_card_id,
+                source_step,
+                fix_baseline_commit,
             ),
             CommandRequest::IssueClaim { issue_id, agent_id } => {
                 self.handle_issue_claim(&project_root, &project, caller, &issue_id, agent_id)
@@ -3307,7 +3632,16 @@ impl CommandBus {
                 id,
                 title,
                 content,
-            } => self.handle_asset_upsert(&project_root, &project, asset_type, &id, &title, &content),
+                expected_sha256,
+            } => self.handle_asset_upsert(
+                &project_root,
+                &project,
+                asset_type,
+                &id,
+                &title,
+                &content,
+                expected_sha256.as_deref(),
+            ),
             CommandRequest::ProjectReindex => {
                 let existed_before = self
                     .index
@@ -3528,8 +3862,13 @@ impl CommandBus {
                     Err(strict_release_gate_err(&preflight))
                 } else {
                     let warnings = preflight_advisory_warnings(&preflight);
-                    match wpmmcc_delivery::prepare_release_bundle(&project_root, &project, &version)
-                    {
+                    let docker_bin = self.resolve_managed_docker_bin();
+                    match wpmmcc_delivery::prepare_release_bundle_with_docker(
+                        &project_root,
+                        &project,
+                        &version,
+                        docker_bin.as_deref(),
+                    ) {
                         Ok(bundle) => Ok((bundle, warnings)),
                         Err(msg) => {
                             let is_secret = msg.contains("密钥")
@@ -3571,8 +3910,13 @@ impl CommandBus {
                     Err(strict_release_gate_err(&preflight))
                 } else {
                     let mut warnings = preflight_advisory_warnings(&preflight);
-                    match wpmmcc_delivery::export_release_archive(&project_root, &project, &version)
-                    {
+                    let docker_bin = self.resolve_managed_docker_bin();
+                    match wpmmcc_delivery::export_release_archive_with_docker(
+                        &project_root,
+                        &project,
+                        &version,
+                        docker_bin.as_deref(),
+                    ) {
                         Ok(exported) => {
                             if let Some(hist_warn) = exported
                                 .get("history_warning")
@@ -3720,6 +4064,101 @@ impl CommandBus {
                 )
                 .await
                 .map(|(rep, warnings)| (serde_json::to_value(rep).unwrap(), warnings)),
+            CommandRequest::RemotePlanGet { profile_name } => {
+                self.handle_remote_plan_get(&project_root, &project, profile_name.as_deref())
+            }
+            CommandRequest::RemotePlanDiff {
+                profile_name,
+                proposal_id,
+            } => {
+                self.handle_remote_plan_diff(
+                    &project_root,
+                    &project,
+                    profile_name.as_deref(),
+                    proposal_id.as_deref(),
+                )
+                .await
+            }
+            CommandRequest::RemotePlanPropose {
+                expected_revision,
+                summary_plain,
+                plan_profile,
+            } => self.handle_remote_plan_propose(
+                &project_root,
+                &project,
+                expected_revision,
+                &summary_plain,
+                plan_profile,
+            ),
+            CommandRequest::RemotePlanApply {
+                proposal_id,
+                expected_revision,
+                plan_profile,
+                activate_profile,
+            } => self.handle_remote_plan_apply(
+                &project_root,
+                &project,
+                proposal_id.as_deref(),
+                expected_revision,
+                plan_profile,
+                activate_profile.as_deref(),
+            ),
+            CommandRequest::RemoteProbe { profile_name } => {
+                self.handle_remote_probe(&project_root, &project, profile_name.as_deref())
+                    .await
+            }
+            CommandRequest::RemoteDeploy {
+                profile_name,
+                version,
+            } => {
+                self.handle_remote_deploy(
+                    &project_root,
+                    &project,
+                    profile_name.as_deref(),
+                    version.as_deref(),
+                )
+                .await
+            }
+            CommandRequest::RemoteRollback {
+                profile_name,
+                service_id,
+                to_release,
+            } => {
+                self.handle_remote_rollback(
+                    &project_root,
+                    &project,
+                    profile_name.as_deref(),
+                    service_id.as_deref(),
+                    to_release.as_deref(),
+                )
+                .await
+            }
+            CommandRequest::RemoteLogs {
+                profile_name,
+                service_id,
+                tail,
+            } => {
+                self.handle_remote_logs(
+                    &project_root,
+                    &project,
+                    profile_name.as_deref(),
+                    &service_id,
+                    tail,
+                )
+                .await
+            }
+            CommandRequest::RemoteStagingLeaseGrant {
+                profile_name,
+                ttl_minutes,
+            } => self.handle_remote_staging_lease_grant(
+                &project_root,
+                &project,
+                &profile_name,
+                ttl_minutes,
+            ),
+            CommandRequest::RemoteStagingLeaseRevoke { lease_id } => {
+                self.handle_remote_staging_lease_revoke(&project, lease_id.as_deref())
+            }
             CommandRequest::HwDoctor
             | CommandRequest::MirrorRace { .. }
             | CommandRequest::AgentScan
@@ -3761,6 +4200,15 @@ impl CommandBus {
             | CommandRequest::TemplateInstantiateOfficial { .. }
             | CommandRequest::DiagnosticsExport { .. }
             | CommandRequest::RegistryRefresh { .. }
+            | CommandRequest::RegistrySyncOfficial { .. }
+            | CommandRequest::MirrorPresetGet
+            | CommandRequest::MirrorPresetSet { .. }
+            | CommandRequest::MirrorRouteStatus { .. }
+            | CommandRequest::MirrorResolve { .. }
+            | CommandRequest::MirrorCompatCheck { .. }
+            | CommandRequest::RemoteTargetList
+            | CommandRequest::RemoteTargetUpsert { .. }
+            | CommandRequest::RemoteTargetRemove { .. }
             | CommandRequest::HardwareSerialList
             | CommandRequest::HardwareSerialRead { .. }
             | CommandRequest::AuditLogList { .. }
@@ -4359,7 +4807,11 @@ impl CommandBus {
                 preset
             };
             mirror_path =
-                wpmmcc_runtime_mgr::ensure_docker_daemon_mirrors_hint(&runtimes_dir, mirror_preset);
+                wpmmcc_runtime_mgr::ensure_docker_daemon_mirrors_hint_with_override(
+                    &runtimes_dir,
+                    mirror_preset,
+                    Some(&mirrors_override),
+                );
         }
 
         if execute && clean_action == "oss_default" {
@@ -4657,8 +5109,13 @@ impl CommandBus {
             scopes.insert(expected, (env_id, true));
         }
 
-        let runtime_env = wpmmcc_runtime_mgr::build_scoped_env(
-            &self.profile.effective_runtimes_dir(), &self.profile.bin_dir, "auto",
+        let mirror_preset = self.profile.effective_mirror_preset();
+        let mirrors_override = self.profile.mirrors_override_path();
+        let runtime_env = wpmmcc_runtime_mgr::build_scoped_env_with_override(
+            &self.profile.effective_runtimes_dir(),
+            &self.profile.bin_dir,
+            &mirror_preset,
+            Some(&mirrors_override),
         );
         let mut plans = Vec::new();
         let mut native = Vec::new();
@@ -4893,6 +5350,21 @@ impl CommandBus {
         let hw_summary = self.get_cached_hardware_report();
         let docker_readiness = hw_summary.docker_status.as_ref().map(|d| d.state.clone());
         let template_lock = read_template_lock_summary(root);
+        let has_active_staging_lease = self
+            .index
+            .find_active_remote_staging_lease(
+                &project.project_id,
+                None,
+                Utc::now().timestamp_millis(),
+            )
+            .ok()
+            .flatten()
+            .is_some();
+        let remote_deploy_summary = wpmmcc_remote_deploy::config::build_brief_summary(
+            root,
+            &self.profile.data_dir,
+            has_active_staging_lease,
+        );
         let brief = ProjectBriefData {
             project: project.clone(),
             spec,
@@ -4912,9 +5384,547 @@ impl CommandBus {
             github_detection,
             recommended_agents,
             agent_runs,
+            remote_deploy_summary,
         };
 
         Ok((serde_json::to_value(brief).unwrap(), vec![]))
+    }
+
+    /// Check whether a non-ticketed CLI request is authorized under an active human-granted staging lease.
+    /// Production targets and config-mutating commands always fail closed (`false`).
+    pub(crate) fn has_valid_staging_lease_for_cli(
+        &self,
+        project_dir: Option<&Path>,
+        req: &CommandRequest,
+    ) -> bool {
+        let requested_profile = match req {
+            CommandRequest::RemoteDeploy { profile_name, .. }
+            | CommandRequest::RemoteRollback { profile_name, .. } => profile_name.as_deref(),
+            _ => return false,
+        };
+        let Some(root) = project_dir.and_then(sandbox::find_project_root) else {
+            return false;
+        };
+        let Ok(project) = load_project(&root) else {
+            return false;
+        };
+        let Ok(plan) = wpmmcc_remote_deploy::config::load_remote_plan(&root) else {
+            return false;
+        };
+        let Ok(profile) = wpmmcc_remote_deploy::resolve_active_profile(&plan, requested_profile) else {
+            return false;
+        };
+        if profile.env_tier != "staging" {
+            return false;
+        }
+        let Ok(targets_store) =
+            wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
+        else {
+            return false;
+        };
+        for tid in collect_profile_target_ids(profile) {
+            let Some(tgt) = targets_store.targets.iter().find(|t| t.target_id == tid) else {
+                return false;
+            };
+            if tgt.env_tier != "staging" {
+                return false;
+            }
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let Ok(Some(lease)) = self.index.find_active_remote_staging_lease(
+            &project.project_id,
+            Some(&profile.profile_name),
+            now_ms,
+        ) else {
+            return false;
+        };
+        let allowed: Vec<String> =
+            serde_json::from_str(&lease.allowed_commands_json).unwrap_or_default();
+        allowed.iter().any(|c| c == req.command_id())
+    }
+
+    fn handle_remote_target_list(&self) -> Result<serde_json::Value, CommandError> {
+        let store = wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
+            .map_err(remote_err_to_cmd_err)?;
+        let mut summaries = Vec::with_capacity(store.targets.len());
+        for t in &store.targets {
+            summaries.push(
+                wpmmcc_remote_deploy::config::summarize_target(t, &self.secrets)
+                    .map_err(remote_err_to_cmd_err)?,
+            );
+        }
+        Ok(serde_json::json!({ "targets": summaries }))
+    }
+
+    fn handle_remote_target_upsert(
+        &self,
+        req: &CommandRequest,
+    ) -> Result<(serde_json::Value, String), CommandError> {
+        let CommandRequest::RemoteTargetUpsert {
+            target_id,
+            display_name,
+            env_tier,
+            connection_kind,
+            host,
+            mesh_ip,
+            port,
+            os,
+            arch,
+            ssh_username,
+            host_key_sha256,
+            ssh_privkey,
+            ssh_passphrase,
+            ssh_password,
+            panel_api_base,
+            panel_tls_insecure,
+            panel_endpoint_id,
+            panel_api_token,
+            capabilities,
+            labels,
+        } = req
+        else {
+            return Err(invalid_params("unexpected remote upsert variant"));
+        };
+
+        let clean_id =
+            wpmmcc_remote_deploy::config::validate_identifier(target_id, "target_id")
+                .map_err(remote_err_to_cmd_err)?;
+        let clean_tier = wpmmcc_remote_deploy::config::validate_env_tier(env_tier)
+            .map_err(remote_err_to_cmd_err)?;
+        let clean_kind = wpmmcc_remote_deploy::config::validate_connection_kind(connection_kind)
+            .map_err(remote_err_to_cmd_err)?;
+        let clean_host =
+            wpmmcc_remote_deploy::config::validate_safe_host(host).map_err(remote_err_to_cmd_err)?;
+        let clean_mesh = mesh_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(wpmmcc_remote_deploy::config::validate_safe_host)
+            .transpose()
+            .map_err(remote_err_to_cmd_err)?;
+
+        wpmmcc_remote_deploy::broker::store_target_secrets(
+            &self.secrets,
+            &clean_id,
+            ssh_privkey.as_deref(),
+            ssh_passphrase.as_deref(),
+            ssh_password.as_deref(),
+            panel_api_token.as_deref(),
+        )
+        .map_err(remote_err_to_cmd_err)?;
+
+        let mut store = wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
+            .map_err(remote_err_to_cmd_err)?;
+        let existing = store.targets.iter().find(|t| t.target_id == clean_id).cloned();
+
+        let ssh_cfg = if clean_kind == "ssh" || ssh_username.is_some() {
+            let user = ssh_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| existing.as_ref().and_then(|e| e.ssh_config.as_ref().map(|s| s.username.clone())))
+                .unwrap_or_else(|| "root".to_string());
+            let clean_fp = host_key_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| existing.as_ref().and_then(|e| e.ssh_config.as_ref().and_then(|s| s.host_key_sha256.clone())));
+            Some(wpmmcc_remote_deploy::config::StoredSshConfig {
+                enabled: true,
+                port: if *port == 0 { 22 } else { *port },
+                username: user,
+                host_key_sha256: clean_fp,
+                ssh_key_ref: Some(format!("vault://{clean_id}/ssh_privkey")),
+                passphrase_ref: Some(format!("vault://{clean_id}/ssh_passphrase")),
+                password_ref: Some(format!("vault://{clean_id}/ssh_password")),
+            })
+        } else {
+            None
+        };
+
+        let panel_cfg = if clean_kind.starts_with("panel_") || panel_api_base.is_some() {
+            let base = panel_api_base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| existing.as_ref().and_then(|e| e.panel_config.as_ref().map(|p| p.api_base.clone())))
+                .ok_or_else(|| invalid_params("面板目标必须填写 panel_api_base"))?;
+            Some(wpmmcc_remote_deploy::config::StoredPanelConfig {
+                api_base: base,
+                tls_insecure: *panel_tls_insecure,
+                endpoint_id: panel_endpoint_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| existing.as_ref().and_then(|e| e.panel_config.as_ref().and_then(|p| p.endpoint_id.clone()))),
+                api_token_ref: Some(format!("vault://{clean_id}/panel_token")),
+            })
+        } else {
+            None
+        };
+
+        let next = wpmmcc_remote_deploy::config::StoredRemoteTarget {
+            target_id: clean_id.clone(),
+            display_name: if display_name.trim().is_empty() {
+                clean_id.clone()
+            } else {
+                display_name.trim().to_string()
+            },
+            env_tier: clean_tier,
+            connection_kind: clean_kind,
+            host: clean_host,
+            mesh_ip: clean_mesh,
+            port: *port,
+            os: os.clone(),
+            arch: arch.clone(),
+            capabilities: capabilities.clone(),
+            labels: labels.clone(),
+            ssh_config: ssh_cfg,
+            panel_config: panel_cfg,
+        };
+        let summary = wpmmcc_remote_deploy::config::summarize_target(&next, &self.secrets)
+            .map_err(remote_err_to_cmd_err)?;
+        if let Some(slot) = store.targets.iter_mut().find(|t| t.target_id == clean_id) {
+            *slot = next;
+        } else {
+            store.targets.push(next);
+        }
+        wpmmcc_remote_deploy::config::save_targets_store(&self.profile.data_dir, &store)
+            .map_err(remote_err_to_cmd_err)?;
+        Ok((serde_json::to_value(summary).unwrap(), clean_id))
+    }
+
+    fn handle_remote_target_remove(
+        &self,
+        target_id: &str,
+        purge_credentials: bool,
+    ) -> Result<serde_json::Value, CommandError> {
+        let clean_id =
+            wpmmcc_remote_deploy::config::validate_identifier(target_id, "target_id")
+                .map_err(remote_err_to_cmd_err)?;
+        let mut store = wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
+            .map_err(remote_err_to_cmd_err)?;
+        let before = store.targets.len();
+        store.targets.retain(|t| t.target_id != clean_id);
+        if store.targets.len() == before {
+            return Err(invalid_params(&format!("未找到远端目标 `{clean_id}`")));
+        }
+        wpmmcc_remote_deploy::config::save_targets_store(&self.profile.data_dir, &store)
+            .map_err(remote_err_to_cmd_err)?;
+        if purge_credentials {
+            wpmmcc_remote_deploy::broker::purge_target_secrets(&self.secrets, &clean_id)
+                .map_err(remote_err_to_cmd_err)?;
+        }
+        Ok(serde_json::json!({ "target_id": clean_id, "removed": true }))
+    }
+
+    fn active_lease_dto_for_project(
+        &self,
+        project_id: &str,
+        profile_name: Option<&str>,
+    ) -> Option<RemoteStagingLeaseDto> {
+        let now_ms = Utc::now().timestamp_millis();
+        self.index
+            .find_active_remote_staging_lease(project_id, profile_name, now_ms)
+            .ok()
+            .flatten()
+            .map(|rec| lease_record_to_dto(&rec, now_ms))
+    }
+
+    fn handle_remote_plan_get(
+        &self,
+        project_root: &Path,
+        project: &WpmmccProject,
+        profile_name: Option<&str>,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let lease = self.active_lease_dto_for_project(&project.project_id, profile_name);
+        let rep = wpmmcc_remote_deploy::config::build_plan_report(
+            &project.project_id,
+            project_root,
+            lease,
+        )
+        .map_err(remote_err_to_cmd_err)?;
+        Ok((serde_json::to_value(rep).unwrap(), vec![]))
+    }
+
+    async fn handle_remote_plan_diff(
+        &self,
+        project_root: &Path,
+        project: &WpmmccProject,
+        profile_name: Option<&str>,
+        proposal_id: Option<&str>,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let hw = self.get_cached_hardware_report();
+        let active_preset = self.profile.effective_mirror_preset();
+        let mirrors_override = self.profile.mirrors_override_path();
+        let rep = wpmmcc_remote_deploy::diff_plan(
+            project,
+            project_root,
+            &self.profile.data_dir,
+            profile_name,
+            proposal_id,
+            Some(&hw),
+            &active_preset,
+            Some(&mirrors_override),
+        )
+        .await
+        .map_err(remote_err_to_cmd_err)?;
+        Ok((serde_json::to_value(rep).unwrap(), vec![]))
+    }
+
+    fn handle_remote_plan_propose(
+        &self,
+        project_root: &Path,
+        project: &WpmmccProject,
+        expected_revision: Option<u32>,
+        summary_plain: &str,
+        plan_profile: RemotePlanProfileDto,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let store = wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
+            .map_err(remote_err_to_cmd_err)?;
+        let proposal = wpmmcc_remote_deploy::config::propose_plan_delta(
+            project_root,
+            &store,
+            "cli_or_agent",
+            expected_revision,
+            summary_plain,
+            plan_profile,
+        )
+        .map_err(remote_err_to_cmd_err)?;
+        self.emit("remote.plan.proposed", Some(&project.project_id), &proposal.proposal_id);
+        Ok((serde_json::to_value(proposal).unwrap(), vec![]))
+    }
+
+    fn handle_remote_plan_apply(
+        &self,
+        project_root: &Path,
+        project: &WpmmccProject,
+        proposal_id: Option<&str>,
+        expected_revision: Option<u32>,
+        plan_profile: Option<RemotePlanProfileDto>,
+        activate_profile: Option<&str>,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let store = wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
+            .map_err(remote_err_to_cmd_err)?;
+        let applied = wpmmcc_remote_deploy::config::apply_plan_change(
+            project_root,
+            &store,
+            proposal_id,
+            expected_revision,
+            plan_profile,
+            activate_profile,
+        )
+        .map_err(remote_err_to_cmd_err)?;
+        self.emit(
+            "remote.plan.applied",
+            Some(&project.project_id),
+            format!("rev={}", applied.revision),
+        );
+        let lease = self.active_lease_dto_for_project(&project.project_id, Some(&applied.active_profile));
+        let rep = wpmmcc_remote_deploy::config::build_plan_report(
+            &project.project_id,
+            project_root,
+            lease,
+        )
+        .map_err(remote_err_to_cmd_err)?;
+        Ok((serde_json::to_value(rep).unwrap(), vec![]))
+    }
+
+    async fn handle_remote_probe(
+        &self,
+        project_root: &Path,
+        project: &WpmmccProject,
+        profile_name: Option<&str>,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let hw = self.get_cached_hardware_report();
+        let active_preset = self.profile.effective_mirror_preset();
+        let mirrors_override = self.profile.mirrors_override_path();
+        let rep = wpmmcc_remote_deploy::probe_plan(
+            project,
+            project_root,
+            &self.profile.data_dir,
+            &self.secrets,
+            profile_name,
+            Some(&hw),
+            &active_preset,
+            Some(&mirrors_override),
+        )
+        .await
+        .map_err(remote_err_to_cmd_err)?;
+        Ok((serde_json::to_value(rep).unwrap(), vec![]))
+    }
+
+    async fn handle_remote_deploy(
+        &self,
+        project_root: &Path,
+        project: &WpmmccProject,
+        profile_name: Option<&str>,
+        version: Option<&str>,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let active_preset = self.profile.effective_mirror_preset();
+        let mirrors_override = self.profile.mirrors_override_path();
+        let rep = wpmmcc_remote_deploy::deploy_plan(
+            project,
+            project_root,
+            &self.profile.data_dir,
+            &self.secrets,
+            profile_name,
+            version,
+            &active_preset,
+            Some(&mirrors_override),
+        )
+        .await
+        .map_err(remote_err_to_cmd_err)?;
+        self.emit("remote.deployed", Some(&project.project_id), &rep.release_id);
+        Ok((serde_json::to_value(rep).unwrap(), vec![]))
+    }
+
+    async fn handle_remote_rollback(
+        &self,
+        project_root: &Path,
+        project: &WpmmccProject,
+        profile_name: Option<&str>,
+        service_id: Option<&str>,
+        to_release: Option<&str>,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let active_preset = self.profile.effective_mirror_preset();
+        let mirrors_override = self.profile.mirrors_override_path();
+        let rep = wpmmcc_remote_deploy::rollback_plan(
+            project,
+            project_root,
+            &self.profile.data_dir,
+            &self.secrets,
+            profile_name,
+            service_id,
+            to_release,
+            &active_preset,
+            Some(&mirrors_override),
+        )
+        .await
+        .map_err(remote_err_to_cmd_err)?;
+        self.emit("remote.rolled_back", Some(&project.project_id), &rep.release_id);
+        Ok((serde_json::to_value(rep).unwrap(), vec![]))
+    }
+
+    async fn handle_remote_logs(
+        &self,
+        project_root: &Path,
+        project: &WpmmccProject,
+        profile_name: Option<&str>,
+        service_id: &str,
+        tail: Option<u32>,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let active_preset = self.profile.effective_mirror_preset();
+        let mirrors_override = self.profile.mirrors_override_path();
+        let rep = wpmmcc_remote_deploy::fetch_service_logs(
+            project,
+            project_root,
+            &self.profile.data_dir,
+            &self.secrets,
+            profile_name,
+            service_id,
+            tail,
+            &active_preset,
+            Some(&mirrors_override),
+        )
+        .await
+        .map_err(remote_err_to_cmd_err)?;
+        Ok((serde_json::to_value(rep).unwrap(), vec![]))
+    }
+
+    fn handle_remote_staging_lease_grant(
+        &self,
+        project_root: &Path,
+        project: &WpmmccProject,
+        profile_name: &str,
+        ttl_minutes: Option<u32>,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let plan = wpmmcc_remote_deploy::config::load_remote_plan(project_root)
+            .map_err(remote_err_to_cmd_err)?;
+        let profile = wpmmcc_remote_deploy::resolve_active_profile(&plan, Some(profile_name))
+            .map_err(remote_err_to_cmd_err)?;
+        if profile.env_tier != "staging" {
+            return Err(CommandError {
+                code: ErrorCode::AuthHumanApprovalRequired,
+                message: format!(
+                    "仅允许对 `staging` 层级部署方案授时效租约，方案 `{}` 层级为 `{}`",
+                    profile.profile_name, profile.env_tier
+                ),
+                hint: "Production 环境强制单次审批票据 (--ui-ticket)，严禁下放定时租约。".to_string(),
+                retryable: false,
+            });
+        }
+        let store = wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
+            .map_err(remote_err_to_cmd_err)?;
+        let target_ids = collect_profile_target_ids(profile);
+        for tid in &target_ids {
+            let tgt = store.targets.iter().find(|t| &t.target_id == tid).ok_or_else(|| {
+                invalid_params(&format!("绑定的远端目标 `{tid}` 不存在"))
+            })?;
+            if tgt.env_tier != "staging" {
+                return Err(CommandError {
+                    code: ErrorCode::AuthHumanApprovalRequired,
+                    message: format!(
+                        "目标 `{tid}` 层级为 `{}`，禁止纳入 Staging 免密租约",
+                        tgt.env_tier
+                    ),
+                    hint: "请将 Production 目标与 Staging 目标严格分方案隔离。".to_string(),
+                    retryable: false,
+                });
+            }
+        }
+        let ttl_min = ttl_minutes.unwrap_or(120).clamp(5, 1440) as i64;
+        let now_ms = Utc::now().timestamp_millis();
+        let expires_at_ms = now_ms.saturating_add(ttl_min * 60 * 1000);
+        let allowed_commands = vec!["remote.deploy".to_string(), "remote.rollback".to_string()];
+        let rec = RemoteStagingLeaseRecord {
+            lease_id: format!("rlease_{}", &Uuid::new_v4().simple().to_string()[..12]),
+            project_id: project.project_id.clone(),
+            target_profile: profile.profile_name.clone(),
+            target_ids_json: serde_json::to_string(&target_ids).unwrap_or_else(|_| "[]".into()),
+            allowed_commands_json: serde_json::to_string(&allowed_commands)
+                .unwrap_or_else(|_| "[]".into()),
+            issued_at_ms: now_ms,
+            expires_at_ms,
+            revoked_at_ms: None,
+        };
+        let _ = self
+            .index
+            .revoke_remote_staging_lease(&project.project_id, None, now_ms);
+        self.index
+            .insert_remote_staging_lease(&rec)
+            .map_err(pm_err_to_cmd_err)?;
+        self.emit("remote.lease.granted", Some(&project.project_id), &rec.lease_id);
+        let dto = lease_record_to_dto(&rec, now_ms);
+        Ok((serde_json::to_value(dto).unwrap(), vec![]))
+    }
+
+    fn handle_remote_staging_lease_revoke(
+        &self,
+        project: &WpmmccProject,
+        lease_id: Option<&str>,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let now_ms = Utc::now().timestamp_millis();
+        let revoked_count = self
+            .index
+            .revoke_remote_staging_lease(&project.project_id, lease_id, now_ms)
+            .map_err(pm_err_to_cmd_err)?;
+        self.emit(
+            "remote.lease.revoked",
+            Some(&project.project_id),
+            lease_id.unwrap_or("*"),
+        );
+        Ok((
+            serde_json::json!({
+                "project_id": project.project_id,
+                "revoked_count": revoked_count,
+            }),
+            vec![],
+        ))
     }
 
     async fn handle_p2p_env_check(
@@ -5224,10 +6234,19 @@ impl CommandBus {
         register_environment: bool,
     ) -> Result<EnvContext, CommandError> {
         let runtimes_dir = self.profile.effective_runtimes_dir();
-        let mut scoped_env = wpmmcc_runtime_mgr::build_scoped_env(
+        let mirror_preset = self.profile.effective_mirror_preset();
+        let mirrors_override = self.profile.mirrors_override_path();
+        let cuda_hint = self.hw_cache.lock().ok().and_then(|guard| {
+            guard.as_ref().map(|(_, hw)| {
+                wpmmcc_runtime_mgr::choose_recommended_cuda_tag(None, Some(hw), &hw.os)
+            })
+        });
+        let mut scoped_env = wpmmcc_runtime_mgr::build_scoped_env_with_hardware(
             &runtimes_dir,
             &self.profile.bin_dir,
-            "auto",
+            &mirror_preset,
+            Some(&mirrors_override),
+            cuda_hint.as_deref(),
         );
 
         // Inject resolved dev secrets into child env strictly in memory (never logged/serialized),
@@ -6536,15 +7555,26 @@ impl CommandBus {
             unattributed_dirty_files: vec![],
         });
 
-        let prev_passed: BTreeSet<(String, String)> = card
-            .checklist
-            .iter()
-            .filter(|item| item.passed)
-            .map(|item| (item.action.trim().to_string(), item.expected.trim().to_string()))
-            .collect();
+        // R06: only inherit prior ticks when the baseline commit is unchanged; a new fix
+        // baseline must force humans to re-check affected steps.
+        let same_baseline = card.baseline_commit == captured_baseline;
+        let prev_passed: BTreeSet<(String, String)> = if same_baseline {
+            card.checklist
+                .iter()
+                .filter(|item| item.passed)
+                .map(|item| (item.action.trim().to_string(), item.expected.trim().to_string()))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
 
         if checklist.is_empty() && !card.checklist.is_empty() {
             // Preserve existing human-reviewed checklist instead of wiping it on an empty resubmit.
+            if !same_baseline {
+                for item in &mut card.checklist {
+                    item.passed = false;
+                }
+            }
         } else {
             card.checklist = checklist
                 .into_iter()
@@ -6759,6 +7789,9 @@ impl CommandBus {
         page_url: Option<String>,
         expected_behavior: Option<String>,
         repro_steps: Option<String>,
+        source_card_id: Option<String>,
+        source_step: Option<u32>,
+        fix_baseline_commit: Option<String>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
         let id = format!("ISS-{}", &Uuid::new_v4().simple().to_string()[..6]);
@@ -6777,6 +7810,9 @@ impl CommandBus {
             page_url: clean_optional_str(page_url),
             expected_behavior: clean_optional_str(expected_behavior),
             repro_steps: clean_optional_str(repro_steps),
+            source_card_id: clean_optional_str(source_card_id),
+            source_step,
+            fix_baseline_commit: clean_optional_str(fix_baseline_commit),
             created_at: now.clone(),
             updated_at: now,
         };
@@ -6931,7 +7967,29 @@ impl CommandBus {
         rec.claimed_at = Some(now_str.clone());
         rec.status = IssueStatus::ReadyForRetest;
         rec.fix_summary_plain = Some(fix_summary_plain);
-        rec.updated_at = now_str;
+        rec.updated_at = now_str.clone();
+
+        // R06: when sending for retest, clear passed ticks on the linked checklist step
+        // so old human checkmarks are not mistaken for "new fix verified".
+        if let (Some(card_id), Some(step)) = (
+            rec.source_card_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            rec.source_step,
+        ) {
+            let card_path = sandbox::safe_join_in_sandbox(root, &format!("board/{card_id}.json"))?;
+            if let Some(mut card) = read_json_optional::<BoardCard>(&card_path) {
+                let mut changed = false;
+                for item in &mut card.checklist {
+                    if item.step == step && item.passed {
+                        item.passed = false;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    card.updated_at = now_str;
+                    let _ = sandbox::atomic_write_json(&card_path, &card);
+                }
+            }
+        }
 
         // K20: Validate & write `knowledge/{issue_id}.md` FIRST (with rollback if `issues/{issue_id}.json` fails).
         let kb_rollback: Option<(PathBuf, Option<Vec<u8>>)> = if let Some(note) = knowledge_note {
@@ -7002,6 +8060,7 @@ impl CommandBus {
         id: &str,
         title: &str,
         content: &str,
+        expected_sha256: Option<&str>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         if sandbox::is_protected_read_only_path(id) {
             return Err(CommandError {
@@ -7043,11 +8102,37 @@ impl CommandBus {
             AssetType::RunManifest => content.to_string(),
             _ => format!("# {title}\n\n{content}\n"),
         };
+
+        // R11: optimistic concurrency — refuse silent overwrite of a diverged baseline.
+        if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+            if target.is_file() {
+                let current = fs::read(&target).map_err(|e| {
+                    internal_err(&format!("读取资产 {rel} 以校验基线失败: {e}"))
+                })?;
+                let actual = sha256_hex_bytes(&current);
+                if !actual.eq_ignore_ascii_case(expected) {
+                    return Err(CommandError {
+                        code: ErrorCode::VersionConflict,
+                        message: format!(
+                            "文档冲突：磁盘内容 SHA-256={actual} 与提交基线 {expected} 不一致，拒绝静默覆盖"
+                        ),
+                        hint: "请重新读取文档、合并双方改动后再次保存，并带上最新 expected_sha256。"
+                            .to_string(),
+                        retryable: false,
+                    });
+                }
+            }
+        }
+
         sandbox::atomic_write_str(&target, &body)
             .map_err(|e| internal_err(&format!("写入资产 {rel} 失败: {e}")))?;
 
+        let written_sha = sha256_hex_bytes(body.as_bytes());
         self.record_project_write(root, &project.project_id, "asset.updated", &rel);
-        Ok((serde_json::json!({ "path": rel }), vec![]))
+        Ok((
+            serde_json::json!({ "path": rel, "content_sha256": written_sha }),
+            vec![],
+        ))
     }
 
     fn handle_change_delta_list(
@@ -7506,8 +8591,11 @@ impl CommandBus {
                 let ctx = Arc::new(EnvContext {
                     project_id: inst.env_project_id.clone(),
                     project_root: root.clone(),
-                    scoped_env: wpmmcc_runtime_mgr::build_scoped_env(
-                        &self.profile.effective_runtimes_dir(), &self.profile.bin_dir, "auto",
+                    scoped_env: wpmmcc_runtime_mgr::build_scoped_env_with_override(
+                        &self.profile.effective_runtimes_dir(),
+                        &self.profile.bin_dir,
+                        &self.profile.effective_mirror_preset(),
+                        Some(&self.profile.mirrors_override_path()),
                     ),
                     allocated_ports,
                     explicit_env_keys: BTreeSet::new(),
@@ -8105,10 +9193,11 @@ impl CommandBus {
             .profile
             .to_runtime_info_with_membership(&self.active_membership_key());
         let runtimes_dir = self.profile.effective_runtimes_dir();
+        let mirrors_override = self.profile.mirrors_override_path();
         let catalog = wpmmcc_runtime_mgr::list_runtime_catalog(
             &runtimes_dir,
             &self.profile.bin_dir,
-            None,
+            Some(&mirrors_override),
         );
         let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
         let resolved_proj = project_dir.and_then(sandbox::find_project_root);
@@ -11498,6 +12587,20 @@ fn redact_request_json_for_queue(req: &CommandRequest) -> String {
         } => {
             *key = "***REDACTED***".to_string();
         }
+        CommandRequest::RemoteTargetUpsert {
+            ssh_privkey,
+            ssh_passphrase,
+            ssh_password,
+            panel_api_token,
+            ..
+        } => {
+            for s in [ssh_privkey, ssh_passphrase, ssh_password, panel_api_token]
+                .into_iter()
+                .flatten()
+            {
+                *s = "***REDACTED***".to_string();
+            }
+        }
         _ => {}
     }
     serde_json::to_string(&cloned).unwrap_or_default()
@@ -12149,6 +13252,117 @@ pub const OFFICIAL_CLOUD_API_BASE_URL: &str = "https://api.wpmmcc.dev";
 pub const OFFICIAL_TEMPLATE_REGISTRY_ROOT_PUBKEY_B64: &str =
     "s+NphjIObXN5dPHCMUktNueoqfPPDt86duc+gO3NOEY=";
 
+/// Built-in Ed25519 root public key (32 bytes, base64) for Track-B official manifests.
+/// Overridable via `WPMMCC_OFFICIAL_REGISTRY_PUBKEY_B64` (runtime) or compile-time env.
+pub fn resolve_official_track_b_pubkey() -> String {
+    if let Ok(v) = std::env::var("WPMMCC_OFFICIAL_REGISTRY_PUBKEY_B64") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(v) = option_env!("WPMMCC_OFFICIAL_REGISTRY_PUBKEY_B64") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    OFFICIAL_TEMPLATE_REGISTRY_ROOT_PUBKEY_B64.to_string()
+}
+
+/// Sign all Track-B registry manifests inside `input_dir` into `<output_dir>/<asset>.signed.json`
+/// and `<output_dir>/bundle.json` using the canonical Ed25519 envelope format (`wpmmcc-registry-v1`).
+pub fn sign_registry_bundle_dir(
+    input_dir: &Path,
+    output_dir: &Path,
+    pkcs8_b64: &str,
+    version_override: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let pkcs8_bytes = B64
+        .decode(pkcs8_b64.trim().as_bytes())
+        .map_err(|e| format!("Ed25519 PKCS#8 Base64 解码失败: {e}"))?;
+    fs::create_dir_all(output_dir).map_err(|e| format!("创建输出目录失败: {e}"))?;
+
+    let mut envelopes = serde_json::Map::new();
+    let mut public_key_b64 = String::new();
+    let default_ver = Utc::now().format("%Y.%m.%d.%H%M%S").to_string();
+
+    for asset in ["mirrors.json", "capability-catalog.json", "agent-adapters.json"] {
+        let src_path = input_dir.join(asset);
+        if !src_path.is_file() {
+            return Err(format!("缺少待签名注册表文件: {}", src_path.display()));
+        }
+        let payload_json =
+            fs::read_to_string(&src_path).map_err(|e| format!("读取 `{asset}` 失败: {e}"))?;
+        let parsed: serde_json::Value = serde_json::from_str(&payload_json)
+            .map_err(|e| format!("解析 `{asset}` JSON 失败: {e}"))?;
+        let derived_ver = version_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                parsed
+                    .get("updated_at")
+                    .and_then(|v| v.as_str())
+                    .map(|raw| {
+                        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                        if digits.len() >= 14 {
+                            format!(
+                                "{}.{}.{}.{}",
+                                &digits[0..4],
+                                &digits[4..6],
+                                &digits[6..8],
+                                &digits[8..14]
+                            )
+                        } else if digits.len() >= 8 {
+                            format!("{}.{}.{}", &digits[0..4], &digits[4..6], &digits[6..8])
+                        } else {
+                            default_ver.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| default_ver.clone())
+            });
+
+        let (envelope, pub_b64) = wpmmcc_runtime_mgr::signed_registry::sign_registry_envelope(
+            &pkcs8_bytes,
+            &derived_ver,
+            asset,
+            &payload_json,
+        )
+        .map_err(|e| format!("签名 `{asset}` 失败: {e}"))?;
+        public_key_b64 = pub_b64;
+
+        let signed_path = output_dir.join(format!("{asset}.signed.json"));
+        let env_json = serde_json::to_string_pretty(&envelope).map_err(|e| e.to_string())? + "\n";
+        fs::write(&signed_path, env_json.as_bytes())
+            .map_err(|e| format!("写入 `{}` 失败: {e}", signed_path.display()))?;
+        envelopes.insert(
+            asset.to_string(),
+            serde_json::to_value(&envelope).map_err(|e| e.to_string())?,
+        );
+    }
+
+    let bundle = serde_json::json!({
+        "ok": true,
+        "schema_version": "1.0",
+        "algorithm": "ed25519",
+        "generated_at": Utc::now().to_rfc3339(),
+        "public_key_b64": public_key_b64,
+        "envelopes": envelopes,
+    });
+    let bundle_path = output_dir.join("bundle.json");
+    let bundle_json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())? + "\n";
+    fs::write(&bundle_path, bundle_json.as_bytes())
+        .map_err(|e| format!("写入 `{}` 失败: {e}", bundle_path.display()))?;
+
+    Ok(serde_json::json!({
+        "output_dir": output_dir.to_string_lossy(),
+        "bundle_path": bundle_path.to_string_lossy(),
+        "public_key_b64": public_key_b64,
+        "assets": ["mirrors.json", "capability-catalog.json", "agent-adapters.json"],
+    }))
+}
+
 fn is_official_cloud_api_base(url: &str) -> bool {
     url.trim()
         .trim_end_matches('/')
@@ -12298,6 +13512,7 @@ worktrees/
 pids/
 logs/
 artifacts/
+runtime/
 ";
     sandbox::atomic_write_str(&gi_path, content)
 }
@@ -15052,6 +16267,58 @@ fn error_code_str(code: ErrorCode) -> &'static str {
         ErrorCode::UntrustedProject => "UNTRUSTED_PROJECT",
         ErrorCode::RecoveryRequired => "RECOVERY_REQUIRED",
         ErrorCode::KeyringUnavailable => "KEYRING_UNAVAILABLE",
+        ErrorCode::RemoteHostKeyMismatch => "REMOTE_HOST_KEY_MISMATCH",
+        ErrorCode::RemoteAuthFailed => "REMOTE_AUTH_FAILED",
+        ErrorCode::RemoteDockerMissing => "REMOTE_DOCKER_MISSING",
+        ErrorCode::PanelIpWhitelistBlocked => "PANEL_IP_WHITELIST_BLOCKED",
+        ErrorCode::TopologyCycleDetected => "TOPOLOGY_CYCLE_DETECTED",
+    }
+}
+
+fn remote_err_to_cmd_err(err: wpmmcc_remote_deploy::error::RemoteDeployError) -> CommandError {
+    CommandError {
+        code: err.protocol_error_code(),
+        message: err.to_string(),
+        hint: err.remediation_hint().to_string(),
+        retryable: matches!(
+            err.protocol_error_code(),
+            ErrorCode::VersionConflict | ErrorCode::EnvUnavailable
+        ),
+    }
+}
+
+fn collect_profile_target_ids(profile: &RemotePlanProfileDto) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for b in &profile.bindings {
+        ids.insert(b.target_id.clone());
+    }
+    if let Some(ref c) = profile.cluster_spec {
+        if let Some(ref m) = c.manager_target_id {
+            ids.insert(m.clone());
+        }
+        for w in &c.worker_target_ids {
+            ids.insert(w.clone());
+        }
+        if let Some(ref g) = c.lb_gateway_target_id {
+            ids.insert(g.clone());
+        }
+    }
+    ids.into_iter().collect()
+}
+
+fn lease_record_to_dto(rec: &RemoteStagingLeaseRecord, now_ms: i64) -> RemoteStagingLeaseDto {
+    let remaining_secs = ((rec.expires_at_ms - now_ms).max(0) / 1000).min(u32::MAX as i64) as u32;
+    let expires_at = chrono::DateTime::<Utc>::from_timestamp_millis(rec.expires_at_ms)
+        .map(|d| d.to_rfc3339())
+        .unwrap_or_default();
+    RemoteStagingLeaseDto {
+        lease_id: rec.lease_id.clone(),
+        project_id: rec.project_id.clone(),
+        target_profile: rec.target_profile.clone(),
+        target_ids: serde_json::from_str(&rec.target_ids_json).unwrap_or_default(),
+        allowed_commands: serde_json::from_str(&rec.allowed_commands_json).unwrap_or_default(),
+        remaining_secs,
+        expires_at,
     }
 }
 
@@ -15299,6 +16566,7 @@ mod tests {
                 source_url: None,
                 expected_sha256: None,
                 offline_archive: None,
+                version: None,
             },
             CommandRequest::TemplateInstantiateOfficial {
                 template_id: "official-script-python-uv".into(),
@@ -15390,6 +16658,52 @@ mod tests {
                 project_id: "prj_1".into(),
                 trusted: true,
             },
+            CommandRequest::RemoteTargetUpsert {
+                target_id: "t-stg".into(),
+                display_name: "Stg".into(),
+                env_tier: "staging".into(),
+                connection_kind: "ssh".into(),
+                host: "198.51.100.10".into(),
+                mesh_ip: None,
+                port: 22,
+                os: None,
+                arch: None,
+                ssh_username: Some("deploy".into()),
+                host_key_sha256: None,
+                ssh_privkey: None,
+                ssh_passphrase: None,
+                ssh_password: None,
+                panel_api_base: None,
+                panel_tls_insecure: false,
+                panel_endpoint_id: None,
+                panel_api_token: None,
+                capabilities: vec![],
+                labels: vec![],
+            },
+            CommandRequest::RemoteTargetRemove {
+                target_id: "t-stg".into(),
+                purge_credentials: false,
+            },
+            CommandRequest::RemotePlanApply {
+                proposal_id: None,
+                expected_revision: None,
+                plan_profile: None,
+                activate_profile: Some("stg".into()),
+            },
+            CommandRequest::RemoteDeploy {
+                profile_name: Some("stg".into()),
+                version: None,
+            },
+            CommandRequest::RemoteRollback {
+                profile_name: Some("stg".into()),
+                service_id: None,
+                to_release: None,
+            },
+            CommandRequest::RemoteStagingLeaseGrant {
+                profile_name: "stg".into(),
+                ttl_minutes: Some(60),
+            },
+            CommandRequest::RemoteStagingLeaseRevoke { lease_id: None },
         ];
 
         let declared_l3: BTreeSet<_> = ALL_COMMAND_DESCRIPTORS
@@ -15473,6 +16787,7 @@ mod tests {
                     id: "../../outside".to_string(),
                     title: "Evil".to_string(),
                     content: "nope".to_string(),
+                    expected_sha256: None,
                 },
             )
             .await;
@@ -15491,6 +16806,7 @@ mod tests {
                     id: "standards/constitution.md".to_string(),
                     title: "Bypass".to_string(),
                     content: "nope".to_string(),
+                    expected_sha256: None,
                 },
             )
             .await;
@@ -17844,6 +19160,7 @@ echo "mock-compose-ok"
                     id: "escape".into(),
                     title: "Escape".into(),
                     content: "must not escape".into(),
+                    expected_sha256: None,
                 },
             )
             .await;
@@ -17862,6 +19179,7 @@ echo "mock-compose-ok"
                     id: "trap".into(),
                     title: "Trap".into(),
                     content: "must not follow dangling symlink".into(),
+                    expected_sha256: None,
                 },
             )
             .await;
@@ -19566,7 +20884,10 @@ echo "mock-compose-ok"
                     page_url: None,
                     expected_behavior: None,
                     repro_steps: None,
-                },
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
+            },
             )
             .await;
         assert!(iss.ok);
@@ -20785,7 +22106,10 @@ echo "mock-compose-ok"
                     page_url: Some("http://127.0.0.1:18310/".into()),
                     expected_behavior: Some("Opens modal".into()),
                     repro_steps: Some("Click Save".into()),
-                },
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
+            },
             )
             .await;
         assert!(created.ok);
@@ -21171,7 +22495,10 @@ echo "mock-compose-ok"
                     page_url: None,
                     expected_behavior: None,
                     repro_steps: None,
-                },
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
+            },
             )
             .await;
         assert!(created.ok);
@@ -22148,7 +23475,10 @@ echo "mock-compose-ok"
                     page_url: None,
                     expected_behavior: None,
                     repro_steps: None,
-                },
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
+            },
             )
             .await
             .ok
@@ -24548,6 +25878,7 @@ prepare_cmd = "echo \"web:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                     id: "run.json".into(),
                     title: "Invalid Run".into(),
                     content: r#"{"schema_version":"1.0","targets":[{"id":"x","label":"X","command":"echo 1","service_idd":"web"}]}"#.into(),
+                    expected_sha256: None,
                 },
             )
             .await;
@@ -27179,6 +28510,556 @@ compose_service = "db"
         );
 
         srv.abort();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn mirror_preset_and_track_b_hot_reload_propagate_into_env_and_catalog() {
+        let home = temp_dir("mirror-preset-hot-bus");
+        let prof = ProfileConfig::resolve_with_home(&home, Some("preset-hot"));
+        let bus = CommandBus::new(prof.clone());
+
+        // 1. MirrorPresetGet defaults to auto; MirrorPresetSet rejects invalid presets and persists valid ones
+        let init_get = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::MirrorPresetGet)
+            .await;
+        assert!(init_get.ok);
+        assert_eq!(init_get.data.as_ref().unwrap()["preset"], "auto");
+
+        let bad_set = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::MirrorPresetSet {
+                    preset: "mars_mirror".into(),
+                },
+            )
+            .await;
+        assert!(!bad_set.ok);
+
+        let set_cn = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::MirrorPresetSet {
+                    preset: "china_mainland".into(),
+                },
+            )
+            .await;
+        assert!(set_cn.ok, "MirrorPresetSet failed: {:?}", set_cn.error);
+        assert_eq!(set_cn.data.as_ref().unwrap()["preset"], "china_mainland");
+        assert_eq!(set_cn.data.as_ref().unwrap()["effective_china_mainland"], true);
+        assert_eq!(set_cn.data.as_ref().unwrap()["effective_region"], "china_mainland");
+
+        let route_cn = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::MirrorRouteStatus { probe: false },
+            )
+            .await;
+        assert!(route_cn.ok, "MirrorRouteStatus failed: {:?}", route_cn.error);
+        assert_eq!(route_cn.data.as_ref().unwrap()["effective_region"], "china_mainland");
+        assert_eq!(route_cn.data.as_ref().unwrap()["effective_china_mainland"], true);
+
+        let set_eu = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::MirrorPresetSet {
+                    preset: "eu_west".into(),
+                },
+            )
+            .await;
+        assert!(set_eu.ok, "MirrorPresetSet(eu_west) failed: {:?}", set_eu.error);
+        assert_eq!(set_eu.data.as_ref().unwrap()["preset"], "eu_west");
+        assert_eq!(set_eu.data.as_ref().unwrap()["effective_region"], "eu_west");
+        assert_eq!(set_eu.data.as_ref().unwrap()["effective_china_mainland"], false);
+
+        // Switch back to china_mainland for downstream env-context verification
+        let _ = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::MirrorPresetSet {
+                    preset: "china_mainland".into(),
+                },
+            )
+            .await;
+
+        // 2. Sign custom mirrors.json + capability-catalog.json bundle and apply via RegistryRefresh
+        let raw_dir = home.join("raw-reg");
+        let signed_dir = home.join("signed-reg");
+        fs::create_dir_all(&raw_dir).unwrap();
+        fs::write(
+            raw_dir.join("mirrors.json"),
+            serde_json::json!({
+                "schema_version": "2.0",
+                "updated_at": "2026-12-06T20:00:00Z",
+                "layers": {
+                    "binaries": {},
+                    "containers": {
+                        "registries_cn": ["hot-bus.example.cn"],
+                        "registries_official": ["docker.io"],
+                        "prefix_mirrors_cn": {"ghcr.io": "ghcr.hot-bus.example.cn"}
+                    },
+                    "package_managers": {
+                        "cn": {
+                            "NPM_CONFIG_REGISTRY": "https://hot-bus-npm.example.cn",
+                            "HF_ENDPOINT": "https://hot-bus-hf.example.cn"
+                        },
+                        "official": {}
+                    },
+                    "models": {
+                        "cn": {
+                            "HF_ENDPOINT": "https://hot-bus-hf.example.cn"
+                        },
+                        "official": {}
+                    }
+                },
+                "catalog": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut cap_val: serde_json::Value =
+            serde_json::from_str(include_str!("../../../registry/capability-catalog.json")).unwrap();
+        cap_val["updated_at"] = serde_json::json!("2026-12-06T20:00:00Z");
+        fs::write(
+            raw_dir.join("capability-catalog.json"),
+            serde_json::to_string(&cap_val).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            raw_dir.join("agent-adapters.json"),
+            include_str!("../../../registry/agent-adapters.json"),
+        )
+        .unwrap();
+
+        let rng = SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let sign_rep = sign_registry_bundle_dir(
+            &raw_dir,
+            &signed_dir,
+            &B64.encode(pkcs8.as_ref()),
+            Some("2026.12.06.200000"),
+        )
+        .unwrap();
+        let pub_b64 = sign_rep["public_key_b64"].as_str().unwrap().to_string();
+
+        let ref_m = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::RegistryRefresh {
+                    url: signed_dir.join("mirrors.json.signed.json").to_string_lossy().into_owned(),
+                    public_key_b64: pub_b64.clone(),
+                },
+            )
+            .await;
+        assert!(ref_m.ok, "RegistryRefresh failed: {:?}", ref_m.error);
+
+        // 3. Init project and confirm `build_env_context` injects BOTH persisted `china_mainland` preset AND hot-updated mirrors!
+        let proj = home.join("proj-hot");
+        let init_proj = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().into_owned(),
+                    name: "HotProj".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init_proj.ok, "init failed: {:?}", init_proj.error);
+        let proj_rec: WpmmccProject =
+            serde_json::from_str(&fs::read_to_string(proj.join("wpmmcc.json")).unwrap()).unwrap();
+        let env_ctx = bus
+            .build_env_context(&proj, &proj_rec, None, None, false)
+            .unwrap();
+        assert_eq!(
+            env_ctx.scoped_env.get("WPMMCC_MIRROR_PRESET").map(String::as_str),
+            Some("china_mainland")
+        );
+        assert_eq!(
+            env_ctx.scoped_env.get("HF_ENDPOINT").map(String::as_str),
+            Some("https://hot-bus-hf.example.cn")
+        );
+        assert_eq!(
+            env_ctx.scoped_env.get("NPM_CONFIG_REGISTRY").map(String::as_str),
+            Some("https://hot-bus-npm.example.cn")
+        );
+
+        let hw_after = bus.collect_hardware_report_fresh();
+        if let Some(ds) = hw_after.docker_status {
+            assert!(
+                ds.cn_registry_mirrors
+                    .iter()
+                    .any(|m| m == "https://hot-bus.example.cn"),
+                "docker_status must reflect hot-updated mirrors.json: {:?}",
+                ds.cn_registry_mirrors
+            );
+        }
+
+        // 4. Smart mirror resolve (pytorch GPU/CPU awareness) & cross-file mirror compat analyzer via core-bus
+        let route_data = route_cn.data.as_ref().unwrap();
+        assert!(
+            !route_data["providers"].as_array().unwrap().is_empty(),
+            "route status must include provider hubs"
+        );
+        let torch_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::MirrorResolve {
+                    kind: "pytorch".into(),
+                    query: "torch".into(),
+                    version: None,
+                    preset: Some("china_mainland".into()),
+                    target_os: Some("linux".into()),
+                    target_arch: Some("amd64".into()),
+                    cuda: Some("cu124".into()),
+                },
+            )
+            .await;
+        assert!(torch_res.ok, "MirrorResolve pytorch failed: {:?}", torch_res.error);
+        let torch_data = torch_res.data.as_ref().unwrap();
+        assert!(
+            torch_data["resolved_url"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("/cu124/"),
+            "unexpected pytorch resolve data: {torch_data}"
+        );
+
+        fs::write(proj.join(".nvmrc"), "16.20.0\n").unwrap();
+        fs::write(
+            proj.join("package.json"),
+            r#"{"name":"hot-proj","engines":{"node":">=20.0.0"}}"#,
+        )
+        .unwrap();
+        let compat = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::MirrorCompatCheck {
+                    check_remote: false,
+                    target_tool: Some("node".into()),
+                    target_version: Some("16.20.0".into()),
+                    preset: Some("china_mainland".into()),
+                },
+            )
+            .await;
+        assert!(compat.ok, "MirrorCompatCheck failed: {:?}", compat.error);
+        let compat_data = compat.data.as_ref().unwrap();
+        assert_eq!(compat_data["healthy"], serde_json::json!(false));
+        assert!(
+            compat_data["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["code"] == "NODE_VERSION_CONFLICT"),
+            "expected NODE_VERSION_CONFLICT in {compat_data}"
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn remote_deploy_agent_broker_plan_proposal_and_staging_lease_gates() {
+        let home = temp_dir("remote-broker-e2e");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("test")));
+        let proj = temp_dir("remote-broker-proj");
+
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "Remote Broker Proj".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok, "init failed: {:?}", init.error);
+        let pid = init.project_id.clone().unwrap();
+
+        // 1. Register Staging SSH & Production Panel targets via HumanUi with secrets stored ONLY in Vault
+        for (id, tier, kind, pw, tok) in [
+            ("stg-1", "staging", "ssh", Some("SECRET_SSH_PW_ABC999".to_string()), None),
+            ("prd-1", "production", "panel_1panel_v2", None, Some("SECRET_1PANEL_KEY_XYZ888".to_string())),
+        ] {
+            let res = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::RemoteTargetUpsert {
+                        target_id: id.into(),
+                        display_name: id.into(),
+                        env_tier: tier.into(),
+                        connection_kind: kind.into(),
+                        host: "198.51.100.20".into(),
+                        mesh_ip: Some("100.64.0.20".into()),
+                        port: if kind == "ssh" { 22 } else { 8443 },
+                        os: Some("linux".into()),
+                        arch: Some("amd64".into()),
+                        ssh_username: (kind == "ssh").then(|| "deploy".into()),
+                        host_key_sha256: None,
+                        ssh_privkey: None,
+                        ssh_passphrase: None,
+                        ssh_password: pw,
+                        panel_api_base: (kind != "ssh").then(|| "https://198.51.100.20:8443".into()),
+                        panel_tls_insecure: true,
+                        panel_endpoint_id: None,
+                        panel_api_token: tok,
+                        capabilities: vec!["docker".into()],
+                        labels: vec![],
+                    },
+                )
+                .await;
+            assert!(res.ok, "RemoteTargetUpsert failed: {:?}", res.error);
+        }
+
+        // Verify zero plaintext leakage across target list and on-disk remote-targets.json
+        let list_res = bus
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: None,
+                },
+                None,
+                CommandRequest::RemoteTargetList,
+            )
+            .await;
+        assert!(list_res.ok);
+        let list_json = serde_json::to_string(&list_res.data).unwrap();
+        assert!(!list_json.contains("SECRET_SSH_PW_ABC999"));
+        assert!(!list_json.contains("SECRET_1PANEL_KEY_XYZ888"));
+        let targets_disk = fs::read_to_string(
+            ProfileConfig::resolve_with_home(&home, Some("test"))
+                .data_dir
+                .join("remote-targets.json"),
+        )
+        .unwrap();
+        assert!(!targets_disk.contains("SECRET_SSH_PW_ABC999"));
+        assert!(!targets_disk.contains("SECRET_1PANEL_KEY_XYZ888"));
+
+        // 2. Agent CLI proposes L1 plan edits for staging & production
+        let stg_prof = RemotePlanProfileDto {
+            profile_name: "stg".into(),
+            env_tier: "staging".into(),
+            strategy: "direct_ssh_container".into(),
+            domain: Some("stg.example.com".into()),
+            tls_mode: "caddy_auto".into(),
+            preserve_volumes: true,
+            preserve_remote_env: true,
+            interconnect: "tailscale_mesh_preferred".into(),
+            mirror_preset_override: Some("china_mainland".into()),
+            bindings: vec![wpmmcc_protocol::RemoteServiceBindingDto {
+                service_id: "web".into(),
+                target_id: "stg-1".into(),
+                runtime_mode: "docker_compose".into(),
+                panel_driver: None,
+                domain: Some("stg.example.com".into()),
+                public_route: Some("/".into()),
+                tls_mode: Some("caddy_auto".into()),
+                expose_policy: "public_tls".into(),
+                depends_on: vec![],
+                cross_node_env_map: BTreeMap::new(),
+            }],
+            cluster_spec: None,
+        };
+        let prop_stg = bus
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: None,
+                },
+                Some(&proj),
+                CommandRequest::RemotePlanPropose {
+                    expected_revision: Some(1),
+                    summary_plain: "Agent 建议先绑定 staging SSH 节点 stg-1".into(),
+                    plan_profile: stg_prof,
+                },
+            )
+            .await;
+        assert!(prop_stg.ok, "RemotePlanPropose failed: {:?}", prop_stg.error);
+        let stg_prop_id = prop_stg.data.as_ref().unwrap()["proposal_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Applying without --ui-ticket MUST fail closed & queue L3 request
+        let apply_cmd = CommandRequest::RemotePlanApply {
+            proposal_id: Some(stg_prop_id),
+            expected_revision: Some(1),
+            plan_profile: None,
+            activate_profile: Some("stg".into()),
+        };
+        let cli_denied = bus
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: None,
+                },
+                Some(&proj),
+                apply_cmd.clone(),
+            )
+            .await;
+        assert!(!cli_denied.ok);
+        assert_eq!(cli_denied.error.unwrap().code, ErrorCode::AuthHumanApprovalRequired);
+
+        // Human UI mints single-use ticket -> CLI --ui-ticket succeeds
+        let ticket = bus
+            .issue_l3_ui_ticket(Some(&proj), &apply_cmd, 120)
+            .unwrap();
+        let cli_applied = bus
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: Some(ticket),
+                },
+                Some(&proj),
+                apply_cmd,
+            )
+            .await;
+        assert!(cli_applied.ok, "RemotePlanApply with ticket failed: {:?}", cli_applied.error);
+
+        // Add production profile via HumanUi
+        let prd_prof = RemotePlanProfileDto {
+            profile_name: "prd".into(),
+            env_tier: "production".into(),
+            strategy: "panel_connector".into(),
+            domain: Some("prd.example.com".into()),
+            tls_mode: "caddy_auto".into(),
+            preserve_volumes: true,
+            preserve_remote_env: true,
+            interconnect: "tailscale_mesh_preferred".into(),
+            mirror_preset_override: None,
+            bindings: vec![wpmmcc_protocol::RemoteServiceBindingDto {
+                service_id: "web".into(),
+                target_id: "prd-1".into(),
+                runtime_mode: "panel_managed".into(),
+                panel_driver: Some("panel_1panel_v2".into()),
+                domain: Some("prd.example.com".into()),
+                public_route: Some("/".into()),
+                tls_mode: Some("caddy_auto".into()),
+                expose_policy: "public_tls".into(),
+                depends_on: vec![],
+                cross_node_env_map: BTreeMap::new(),
+            }],
+            cluster_spec: None,
+        };
+        let prd_applied = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::RemotePlanApply {
+                    proposal_id: None,
+                    expected_revision: Some(2),
+                    plan_profile: Some(prd_prof),
+                    activate_profile: None,
+                },
+            )
+            .await;
+        assert!(prd_applied.ok);
+
+        // 3. CLI CANNOT grant a staging lease, and production CANNOT receive a staging lease
+        let cli_lease_err = bus
+            .dispatch(
+                &CallerContext::LocalCli {
+                    interactive_tty: false,
+                    ui_nonce: None,
+                },
+                Some(&proj),
+                CommandRequest::RemoteStagingLeaseGrant {
+                    profile_name: "stg".into(),
+                    ttl_minutes: Some(60),
+                },
+            )
+            .await;
+        assert_eq!(cli_lease_err.error.unwrap().code, ErrorCode::AuthHumanApprovalRequired);
+
+        let prd_lease_err = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::RemoteStagingLeaseGrant {
+                    profile_name: "prd".into(),
+                    ttl_minutes: Some(60),
+                },
+            )
+            .await;
+        assert_eq!(prd_lease_err.error.unwrap().code, ErrorCode::AuthHumanApprovalRequired);
+
+        // 4. Grant HumanUi staging lease -> brief.get reflects active_staging_lease -> staging passes L3 precheck while production STILL blocks!
+        let stg_lease = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::RemoteStagingLeaseGrant {
+                    profile_name: "stg".into(),
+                    ttl_minutes: Some(30),
+                },
+            )
+            .await;
+        assert!(stg_lease.ok, "grant lease failed: {:?}", stg_lease.error);
+
+        let brief = bus
+            .dispatch(
+                &CallerContext::AgentMcp {
+                    session_project_id: Some(pid.clone()),
+                    session_id: "s1".into(),
+                },
+                Some(&proj),
+                CommandRequest::BriefGet {
+                    include_standards: true,
+                    include_open_issues: true,
+                },
+            )
+            .await;
+        assert!(brief.ok);
+        let r_summary = &brief.data.as_ref().unwrap()["remote_deploy_summary"];
+        assert_eq!(r_summary["has_active_staging_lease"], serde_json::json!(true));
+        assert_eq!(r_summary["active_profile"], serde_json::json!("stg"));
+
+        assert!(bus.has_valid_staging_lease_for_cli(
+            Some(&proj),
+            &CommandRequest::RemoteDeploy {
+                profile_name: Some("stg".into()),
+                version: None,
+            }
+        ));
+        assert!(!bus.has_valid_staging_lease_for_cli(
+            Some(&proj),
+            &CommandRequest::RemoteDeploy {
+                profile_name: Some("prd".into()),
+                version: None,
+            }
+        ));
+
+        // 5. Revoke staging lease -> immediate L3 block restored
+        let rev = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::RemoteStagingLeaseRevoke { lease_id: None },
+            )
+            .await;
+        assert!(rev.ok);
+        assert!(!bus.has_valid_staging_lease_for_cli(
+            Some(&proj),
+            &CommandRequest::RemoteDeploy {
+                profile_name: Some("stg".into()),
+                version: None,
+            }
+        ));
+
+        let _ = fs::remove_dir_all(proj);
         let _ = fs::remove_dir_all(home);
     }
 }

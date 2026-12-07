@@ -10,8 +10,16 @@ use wpmmcc_protocol::{ProfileRuntimeInfo, StorageMigrationReport};
 
 const STORAGE_OVERRIDE_FILE: &str = "storage-override.json";
 const ACTIVE_MEMBERSHIP_FILE: &str = "active-membership.json";
+const MIRROR_PRESET_FILE: &str = "mirror-preset.json";
 /// Offline / guest membership key used before cloud sign-in.
 pub const LOCAL_MEMBERSHIP_KEY: &str = "local";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MirrorPresetOverride {
+    preset: String,
+    #[serde(default)]
+    updated_at: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StorageOverride {
@@ -68,6 +76,7 @@ pub struct ProfileConfig {
     pub owner_lock_file: PathBuf,
     pub projects_dir: PathBuf,
     live_runtimes_dir: Arc<RwLock<PathBuf>>,
+    live_mirror_preset: Arc<RwLock<String>>,
 }
 
 impl ProfileConfig {
@@ -108,6 +117,8 @@ impl ProfileConfig {
         let projects_dir = home.join(projects_folder);
 
         let live_runtimes_dir = Arc::new(RwLock::new(runtimes_dir.clone()));
+        let mirror_preset = read_mirror_preset_override(&data_dir);
+        let live_mirror_preset = Arc::new(RwLock::new(mirror_preset));
 
         Self {
             profile_name,
@@ -123,7 +134,52 @@ impl ProfileConfig {
             owner_lock_file,
             projects_dir,
             live_runtimes_dir,
+            live_mirror_preset,
         }
+    }
+
+    /// Return the `<data_dir>/registry` directory holding verified Track-B manifests.
+    pub fn registry_dir(&self) -> PathBuf {
+        self.data_dir.join("registry")
+    }
+
+    /// Return `<data_dir>/registry/mirrors.json` path (used across all mirror/env helpers).
+    pub fn mirrors_override_path(&self) -> PathBuf {
+        self.registry_dir().join("mirrors.json")
+    }
+
+    /// Return the active network mirror region preset (`"auto" | "china_mainland" | "global"`).
+    pub fn effective_mirror_preset(&self) -> String {
+        self.live_mirror_preset
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Atomically persist the active mirror region preset (`mirror-preset.json`) and update live state.
+    pub fn set_mirror_preset(&self, raw_preset: &str) -> Result<String, String> {
+        let normalized = wpmmcc_runtime_mgr::normalize_mirror_preset(raw_preset).to_string();
+        fs::create_dir_all(&self.data_dir)
+            .map_err(|e| format!("创建 profile 数据目录失败: {e}"))?;
+        let path = self.data_dir.join(MIRROR_PRESET_FILE);
+        let payload = MirrorPresetOverride {
+            preset: normalized.clone(),
+            updated_at: chrono_like_now(),
+        };
+        let opts = AtomicWriteOptions {
+            mode: Some(0o600),
+            inherit_existing_mode: false,
+            symlink_policy: SymlinkPolicy::RejectSymlink,
+            sync_all: true,
+        };
+        atomic_write_json_with_options(&path, &payload, &opts)
+            .map_err(|e| format!("原子写入 mirror-preset.json 失败: {e}"))?;
+        let mut guard = self
+            .live_mirror_preset
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = normalized.clone();
+        Ok(normalized)
     }
 
     /// Return the live effective runtimes directory, reflecting in-process storage migrations (`K26`).
@@ -758,6 +814,16 @@ fn read_storage_override(data_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+fn read_mirror_preset_override(data_dir: &Path) -> String {
+    let Ok(raw) = fs::read_to_string(data_dir.join(MIRROR_PRESET_FILE)) else {
+        return "auto".to_string();
+    };
+    let Ok(parsed) = serde_json::from_str::<MirrorPresetOverride>(&raw) else {
+        return "auto".to_string();
+    };
+    wpmmcc_runtime_mgr::normalize_mirror_preset(&parsed.preset).to_string()
+}
+
 fn is_in_tree_relative_symlink(
     src_root_canon: &Path,
     link_path: &Path,
@@ -1289,6 +1355,26 @@ mod tests {
             fs::read(cfg_bundle.mcp_binary_path()).unwrap(),
             b"triple-mcp-sidecar"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mirror_preset_persistence_updates_live_clones_and_reloads_cleanly() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-preset-prof-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cfg = ProfileConfig::resolve_with_home(&root, Some("preset-test"));
+        let cloned = cfg.clone();
+        assert_eq!(cfg.effective_mirror_preset(), "auto");
+
+        let saved = cfg.set_mirror_preset("china_mainland").unwrap();
+        assert_eq!(saved, "china_mainland");
+        assert_eq!(cloned.effective_mirror_preset(), "china_mainland");
+
+        let reloaded = ProfileConfig::resolve_with_home(&root, Some("preset-test"));
+        assert_eq!(reloaded.effective_mirror_preset(), "china_mainland");
 
         let _ = fs::remove_dir_all(&root);
     }

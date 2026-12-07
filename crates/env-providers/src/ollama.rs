@@ -94,6 +94,34 @@ fn isolated_context(
     Ok(scoped)
 }
 
+async fn pull_single_ollama_model(
+    client: &reqwest::Client,
+    base: &str,
+    candidate: &str,
+) -> Result<(), EnvError> {
+    let resp = client
+        .post(format!("{base}/api/pull"))
+        .timeout(Duration::from_secs(240))
+        .json(&serde_json::json!({ "model": candidate, "stream": false }))
+        .send()
+        .await
+        .map_err(|e| EnvError::Exec(format!("Ollama 拉取模型失败: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(EnvError::Exec(format!(
+            "Ollama 拉取模型返回 HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let result: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| EnvError::Exec("无法确认 Ollama 模型拉取结果".into()))?;
+    if result.get("status").and_then(|value| value.as_str()) != Some("success") {
+        return Err(EnvError::Exec("Ollama 未确认模型拉取成功".into()));
+    }
+    Ok(())
+}
+
 fn local_client(timeout: Duration) -> Result<reqwest::Client, EnvError> {
     reqwest::Client::builder()
         .timeout(timeout)
@@ -215,25 +243,38 @@ impl EnvironmentProvider for OllamaProvider {
                     "项目的 Ollama 进程已退出，不会向其他服务发出拉取请求".into(),
                 ));
             }
-            let resp = client
-                .post(format!("{base}/api/pull"))
-                .timeout(Duration::from_secs(240))
-                .json(&serde_json::json!({ "model": model, "stream": false }))
-                .send()
-                .await
-                .map_err(|e| EnvError::Exec(format!("Ollama 拉取模型失败: {e}")))?;
-            if !resp.status().is_success() {
-                return Err(EnvError::Exec(format!(
-                    "Ollama 拉取模型返回 HTTP {}",
-                    resp.status().as_u16()
-                )));
-            }
-            let result: serde_json::Value = resp
-                .json()
-                .await
-                .map_err(|_| EnvError::Exec("无法确认 Ollama 模型拉取结果".into()))?;
-            if result.get("status").and_then(|value| value.as_str()) != Some("success") {
-                return Err(EnvError::Exec("Ollama 未确认模型拉取成功".into()));
+            let preset = ctx
+                .scoped_env
+                .get("WPMMCC_MIRROR_PRESET")
+                .map(String::as_str)
+                .unwrap_or("auto");
+            let override_path = ctx
+                .scoped_env
+                .get("WPMMCC_MIRRORS_MANIFEST_PATH")
+                .map(Path::new);
+            let cn_alias =
+                wpmmcc_runtime_mgr::smart_resolve_ollama_cn_pull_model(model, preset, override_path)
+                    .await;
+
+            if let Some(ref alias_ref) = cn_alias {
+                if pull_single_ollama_model(&client, &base, alias_ref)
+                    .await
+                    .is_ok()
+                {
+                    let _ = client
+                        .post(format!("{base}/api/copy"))
+                        .timeout(Duration::from_secs(30))
+                        .json(&serde_json::json!({
+                            "source": alias_ref,
+                            "destination": canonical,
+                        }))
+                        .send()
+                        .await;
+                } else {
+                    pull_single_ollama_model(&client, &base, model).await?;
+                }
+            } else {
+                pull_single_ollama_model(&client, &base, model).await?;
             }
             available.insert(canonical);
         }
@@ -447,5 +488,102 @@ LocalHttpServer((host, int(port)), Handler).serve_forever()
             assert_eq!(fs::read_to_string(marker).unwrap(), "fixture-model:latest");
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn china_mainland_preset_rewrites_curated_ollama_pull_to_modelscope_and_aliases_canonical() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("wpmmcc-ollama-cn-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let recipe = crate::parse_and_validate_workspace_recipe(
+            r#"schema_version = "1.0"
+profile = "ai-llm"
+[[services]]
+id = "llm"
+label = "Local Qwen CN"
+provider = "ollama"
+models = ["qwen2.5:7b-instruct-q4_K_M"]
+"#,
+        )
+        .unwrap();
+        let spec = recipe.services.into_iter().next().unwrap();
+
+        let bin = root.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let executable = bin.join("ollama");
+        fs::write(
+            &executable,
+            r#"#!/usr/bin/env python3
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json, os
+from pathlib import Path
+models_dir = Path(os.environ["OLLAMA_MODELS"])
+models_dir.mkdir(parents=True, exist_ok=True)
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.reply({"models": []})
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        body = json.loads(raw or b"{}")
+        if self.path == "/api/pull":
+            (models_dir / "pulled.txt").write_text(body["model"])
+            self.reply({"status": "success"})
+        elif self.path == "/api/copy":
+            (models_dir / "copied.json").write_text(json.dumps(body))
+            self.reply({"status": "success"})
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def reply(self, body):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+    def log_message(self, format, *args):
+        pass
+host, port = os.environ["OLLAMA_HOST"].split(":")
+HTTPServer((host, int(port)), Handler).serve_forever()
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let proj = root.join("proj");
+        fs::create_dir(&proj).unwrap();
+        let mut ctx = context(proj.clone(), 0);
+        let mut path_list: Vec<_> =
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        path_list.insert(0, bin.clone());
+        ctx.scoped_env.insert(
+            "PATH".into(),
+            std::env::join_paths(path_list)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        ctx.scoped_env
+            .insert("WPMMCC_MIRROR_PRESET".into(), "china_mainland".into());
+
+        let provider = OllamaProvider::default();
+        up_with_fresh_port_on_collision(&provider, &spec, &mut ctx)
+            .await
+            .unwrap();
+        provider.down(&ctx, &spec).await.unwrap();
+
+        let pulled = fs::read_to_string(
+            proj.join(".wpmmcc-dev/artifacts/ollama/llm/models/pulled.txt"),
+        )
+        .unwrap();
+        assert_eq!(pulled, "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:Q4_K_M");
+        let copied: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(proj.join(".wpmmcc-dev/artifacts/ollama/llm/models/copied.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(copied["source"], "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:Q4_K_M");
+        assert_eq!(copied["destination"], "qwen2.5:7b-instruct-q4_K_M");
+
+        let _ = fs::remove_dir_all(root);
     }
 }

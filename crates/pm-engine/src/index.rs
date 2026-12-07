@@ -1,14 +1,16 @@
 //! Reconstructible SQLite WAL + FTS5 local query index (`index.sqlite`)
 //! and authoritative runtime control store (`control.sqlite`).
 
-use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
+use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use wpmmcc_protocol::{
@@ -22,6 +24,182 @@ use crate::PmError;
 const PORT_RANGE_START: u16 = 18100;
 const PORT_RANGE_END: u16 = 18999;
 
+/// Cross-profile host port registry (R05). Lives outside per-profile data dirs so two Owners
+/// cannot silently reserve the same loopback ports before either process binds.
+const HOST_PORT_LEASES_FILE: &str = "port_leases.json";
+const HOST_PORT_LEASE_TTL_SECS: u64 = 36 * 3600;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct HostPortLeaseFile {
+    /// port -> "profile_ns::project_id::service_id"
+    leases: BTreeMap<u16, String>,
+    /// lease key -> unix epoch seconds (for TTL GC)
+    updated_at: BTreeMap<String, u64>,
+}
+
+fn host_port_registry_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        if let Ok(guard) = HOST_PORT_DIR_OVERRIDE.lock() {
+            if let Some(path) = guard.as_ref() {
+                return path.clone();
+            }
+        }
+    }
+    if let Some(dir) = std::env::var_os("WPMMCC_HOST_STATE_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".wpmmcc-dev-host")
+}
+
+#[cfg(test)]
+static HOST_PORT_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn host_lease_key(host_ns: &str, project_id: &str, service_id: &str) -> String {
+    format!("{host_ns}::{project_id}::{service_id}")
+}
+
+fn host_ns_from_control_path(control_path: &Path) -> String {
+    control_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string()
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn with_host_port_registry<T, F>(f: F) -> Result<T, PmError>
+where
+    F: FnOnce(&mut HostPortLeaseFile) -> Result<T, PmError>,
+{
+    let dir = host_port_registry_dir();
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(HOST_PORT_LEASES_FILE);
+    let lock_path = dir.join("port_leases.lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    lock_file
+        .lock_exclusive()
+        .map_err(|e| PmError::LockBusy(format!("跨 Profile 端口协调锁繁忙: {e}")))?;
+
+    let mut store = if path.is_file() {
+        let raw = fs::read_to_string(&path).unwrap_or_default();
+        serde_json::from_str::<HostPortLeaseFile>(&raw).unwrap_or_default()
+    } else {
+        HostPortLeaseFile::default()
+    };
+
+    // GC stale leases so abandoned profiles don't permanently exhaust the pool.
+    let now = now_unix_secs();
+    let stale_keys: Vec<String> = store
+        .updated_at
+        .iter()
+        .filter_map(|(k, ts)| {
+            if now.saturating_sub(*ts) > HOST_PORT_LEASE_TTL_SECS {
+                Some(k.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for key in stale_keys {
+        store.updated_at.remove(&key);
+        store.leases.retain(|_, v| v != &key);
+    }
+
+    let out = f(&mut store)?;
+    let pretty = serde_json::to_string_pretty(&store)?;
+    let tmp = dir.join("port_leases.json.tmp");
+    {
+        let mut f = File::create(&tmp)?;
+        f.write_all(pretty.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, &path)?;
+    let _ = lock_file.unlock();
+    Ok(out)
+}
+
+fn host_ports_used_excluding(exclude_key: &str) -> Result<BTreeSet<u16>, PmError> {
+    with_host_port_registry(|store| {
+        Ok(store
+            .leases
+            .iter()
+            .filter_map(|(port, key)| {
+                if key == exclude_key {
+                    None
+                } else {
+                    Some(*port)
+                }
+            })
+            .collect())
+    })
+}
+
+fn host_register_port(
+    host_ns: &str,
+    project_id: &str,
+    service_id: &str,
+    port: u16,
+) -> Result<(), PmError> {
+    let key = host_lease_key(host_ns, project_id, service_id);
+    with_host_port_registry(|store| {
+        // Drop previous lease for this service if port changed.
+        store.leases.retain(|_, v| v != &key);
+        if let Some(existing) = store.leases.get(&port) {
+            if existing != &key {
+                return Err(PmError::LockBusy(format!(
+                    "宿主端口 {port} 已被其他 Profile/项目预约（{existing}）"
+                )));
+            }
+        }
+        store.leases.insert(port, key.clone());
+        store.updated_at.insert(key, now_unix_secs());
+        Ok(())
+    })
+}
+
+fn host_release_ports_for_project(host_ns: &str, project_id: &str) -> Result<(), PmError> {
+    let prefix = format!("{host_ns}::{project_id}::");
+    with_host_port_registry(|store| {
+        let keys: Vec<String> = store
+            .leases
+            .values()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        store.leases.retain(|_, v| !v.starts_with(&prefix));
+        for k in keys {
+            store.updated_at.remove(&k);
+        }
+        Ok(())
+    })
+}
+
+fn host_release_port(host_ns: &str, project_id: &str, service_id: &str) -> Result<(), PmError> {
+    let key = host_lease_key(host_ns, project_id, service_id);
+    with_host_port_registry(|store| {
+        store.leases.retain(|_, v| v != &key);
+        store.updated_at.remove(&key);
+        Ok(())
+    })
+}
+
 /// Queued CLI L3 command awaiting out-of-band human approval in the desktop UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L3PendingRequest {
@@ -34,6 +212,19 @@ pub struct L3PendingRequest {
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
     pub status: String,
+}
+
+/// Time-boxed staging-only authorization lease granted explicitly from the Desktop UI (`ARCH-18`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteStagingLeaseRecord {
+    pub lease_id: String,
+    pub project_id: String,
+    pub target_profile: String,
+    pub target_ids_json: String,
+    pub allowed_commands_json: String,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub revoked_at_ms: Option<i64>,
 }
 
 /// Persisted project/worktree environment binding stored in `control.sqlite` (`A-03`).
@@ -54,6 +245,8 @@ pub struct EnvironmentInstanceRecord {
 pub struct LocalIndex {
     index_conn: Arc<Mutex<Connection>>,
     control_conn: Arc<Mutex<Connection>>,
+    /// Profile folder name used as namespace in the host-wide port registry (R05).
+    host_ns: String,
 }
 
 struct FtsItem {
@@ -88,6 +281,7 @@ impl LocalIndex {
         Ok(Self {
             index_conn: Arc::new(Mutex::new(index_conn)),
             control_conn: Arc::new(Mutex::new(control_conn)),
+            host_ns: host_ns_from_control_path(control_path),
         })
     }
 
@@ -99,6 +293,7 @@ impl LocalIndex {
         Ok(Self {
             index_conn: Arc::new(Mutex::new(index_conn)),
             control_conn: Arc::new(Mutex::new(control_conn)),
+            host_ns: format!("mem-{}", uuid::Uuid::new_v4().simple()),
         })
     }
 
@@ -472,15 +667,23 @@ impl LocalIndex {
             )
             .optional()?;
         if let Some(port) = existing {
+            if let Ok(p) = u16::try_from(port) {
+                let _ = host_register_port(&self.host_ns, project_id, service_id, p);
+            }
             return Ok(port);
         }
 
         let mut stmt = conn.prepare("SELECT port FROM port_leases")?;
-        let used: BTreeSet<u16> = stmt
+        let mut used: BTreeSet<u16> = stmt
             .query_map([], |r| r.get::<_, u32>(0))?
             .filter_map(Result::ok)
             .filter_map(|p| u16::try_from(p).ok())
             .collect();
+        // R05: also exclude ports reserved by other Profiles on this host.
+        let self_key = host_lease_key(&self.host_ns, project_id, service_id);
+        for p in host_ports_used_excluding(&self_key)? {
+            used.insert(p);
+        }
 
         if let Some(pref) = preferred_port
             && let Ok(pref_u16) = u16::try_from(pref)
@@ -488,6 +691,7 @@ impl LocalIndex {
             && !used.contains(&pref_u16)
             && TcpListener::bind(("127.0.0.1", pref_u16)).is_ok()
         {
+            host_register_port(&self.host_ns, project_id, service_id, pref_u16)?;
             let now = Utc::now().to_rfc3339();
             conn.execute(
                 "INSERT INTO port_leases (project_id, service_id, port, updated_at) VALUES (?1, ?2, ?3, ?4)",
@@ -501,6 +705,7 @@ impl LocalIndex {
                 continue;
             }
             if TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+                host_register_port(&self.host_ns, project_id, service_id, candidate)?;
                 let now = Utc::now().to_rfc3339();
                 conn.execute(
                     "INSERT INTO port_leases (project_id, service_id, port, updated_at) VALUES (?1, ?2, ?3, ?4)",
@@ -511,7 +716,7 @@ impl LocalIndex {
         }
 
         Err(PmError::LockBusy(format!(
-            "本地端口池 {PORT_RANGE_START}-{PORT_RANGE_END} 已耗尽"
+            "本地端口池 {PORT_RANGE_START}-{PORT_RANGE_END} 已耗尽（含跨 Profile 宿主预约）"
         )))
     }
 
@@ -545,6 +750,7 @@ impl LocalIndex {
             "DELETE FROM port_leases WHERE project_id = ?1",
             params![project_id],
         )?;
+        let _ = host_release_ports_for_project(&self.host_ns, project_id);
         Ok(changed)
     }
 
@@ -558,6 +764,7 @@ impl LocalIndex {
             "DELETE FROM port_leases WHERE project_id = ?1 AND service_id = ?2",
             params![project_id, service_id],
         )?;
+        let _ = host_release_port(&self.host_ns, project_id, service_id);
         Ok(changed)
     }
 
@@ -1586,6 +1793,114 @@ impl LocalIndex {
             .optional()?;
         Ok(item)
     }
+
+    /// Persist a newly granted time-boxed staging lease (`HumanUi` only; never prod or vault access).
+    pub fn insert_remote_staging_lease(
+        &self,
+        rec: &RemoteStagingLeaseRecord,
+    ) -> Result<(), PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        conn.execute(
+            "INSERT INTO remote_staging_leases (lease_id, project_id, target_profile, target_ids_json, allowed_commands_json, issued_at_ms, expires_at_ms, revoked_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rec.lease_id,
+                rec.project_id,
+                rec.target_profile,
+                rec.target_ids_json,
+                rec.allowed_commands_json,
+                rec.issued_at_ms,
+                rec.expires_at_ms,
+                rec.revoked_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Look up active (unrevoked, unexpired) staging lease for `(project_id, target_profile)`.
+    pub fn find_active_remote_staging_lease(
+        &self,
+        project_id: &str,
+        target_profile: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<RemoteStagingLeaseRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let row = match target_profile.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(prof) => conn
+                .query_row(
+                    "SELECT lease_id, project_id, target_profile, target_ids_json, allowed_commands_json, issued_at_ms, expires_at_ms, revoked_at_ms
+                     FROM remote_staging_leases
+                     WHERE project_id = ?1 AND target_profile = ?2 AND revoked_at_ms IS NULL AND expires_at_ms > ?3
+                     ORDER BY issued_at_ms DESC LIMIT 1",
+                    params![project_id, prof, now_ms],
+                    |r| {
+                        Ok(RemoteStagingLeaseRecord {
+                            lease_id: r.get(0)?,
+                            project_id: r.get(1)?,
+                            target_profile: r.get(2)?,
+                            target_ids_json: r.get(3)?,
+                            allowed_commands_json: r.get(4)?,
+                            issued_at_ms: r.get(5)?,
+                            expires_at_ms: r.get(6)?,
+                            revoked_at_ms: r.get(7)?,
+                        })
+                    },
+                )
+                .optional()?,
+            None => conn
+                .query_row(
+                    "SELECT lease_id, project_id, target_profile, target_ids_json, allowed_commands_json, issued_at_ms, expires_at_ms, revoked_at_ms
+                     FROM remote_staging_leases
+                     WHERE project_id = ?1 AND revoked_at_ms IS NULL AND expires_at_ms > ?2
+                     ORDER BY issued_at_ms DESC LIMIT 1",
+                    params![project_id, now_ms],
+                    |r| {
+                        Ok(RemoteStagingLeaseRecord {
+                            lease_id: r.get(0)?,
+                            project_id: r.get(1)?,
+                            target_profile: r.get(2)?,
+                            target_ids_json: r.get(3)?,
+                            allowed_commands_json: r.get(4)?,
+                            issued_at_ms: r.get(5)?,
+                            expires_at_ms: r.get(6)?,
+                            revoked_at_ms: r.get(7)?,
+                        })
+                    },
+                )
+                .optional()?,
+        };
+        Ok(row)
+    }
+
+    /// Revoke one lease by ID or all active leases inside `project_id`.
+    pub fn revoke_remote_staging_lease(
+        &self,
+        project_id: &str,
+        lease_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<usize, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let changed = match lease_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => conn.execute(
+                "UPDATE remote_staging_leases SET revoked_at_ms = ?1 WHERE project_id = ?2 AND lease_id = ?3 AND revoked_at_ms IS NULL",
+                params![now_ms, project_id, id],
+            )?,
+            None => conn.execute(
+                "UPDATE remote_staging_leases SET revoked_at_ms = ?1 WHERE project_id = ?2 AND revoked_at_ms IS NULL",
+                params![now_ms, project_id],
+            )?,
+        };
+        Ok(changed)
+    }
 }
 
 fn configure_pragmas(conn: &Connection) -> Result<(), PmError> {
@@ -1951,6 +2266,27 @@ fn ensure_agent_runs_schema_idempotent(control_conn: &Connection) -> Result<(), 
     Ok(())
 }
 
+fn ensure_remote_leases_schema_idempotent(control_conn: &Connection) -> Result<(), PmError> {
+    control_conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS remote_staging_leases (
+            lease_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            target_profile TEXT NOT NULL,
+            target_ids_json TEXT NOT NULL,
+            allowed_commands_json TEXT NOT NULL,
+            issued_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            revoked_at_ms INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_remote_leases_proj
+            ON remote_staging_leases (project_id, target_profile, revoked_at_ms, expires_at_ms);
+        ",
+    )?;
+    Ok(())
+}
+
 fn migrate_control_v4(
     index_conn: &Connection,
     control_conn: &mut Connection,
@@ -2259,6 +2595,24 @@ fn migrate_index_v5(index_conn: &mut Connection) -> Result<(), PmError> {
     Ok(())
 }
 
+/// Highest `PRAGMA user_version` this binary can migrate/write (R02 / compatibility.md).
+pub const CURRENT_INDEX_SCHEMA_VERSION: i32 = 5;
+pub const CURRENT_CONTROL_SCHEMA_VERSION: i32 = 5;
+
+fn reject_future_user_version(
+    conn: &Connection,
+    label: &str,
+    max_supported: i32,
+) -> Result<(), PmError> {
+    let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver > max_supported {
+        return Err(PmError::InvalidParam(format!(
+            "{label} 的 PRAGMA user_version={ver} 高于本客户端支持的 {max_supported}；请升级客户端后再打开（未来版本只拒不写，R02）"
+        )));
+    }
+    Ok(())
+}
+
 fn init_split_schemas(
     index_conn: &mut Connection,
     control_conn: &mut Connection,
@@ -2266,9 +2620,13 @@ fn init_split_schemas(
 ) -> Result<(), PmError> {
     configure_pragmas(index_conn)?;
     configure_pragmas(control_conn)?;
+    // Fail-Closed before any migration or business write when either DB is from a newer client.
+    reject_future_user_version(index_conn, "index.sqlite", CURRENT_INDEX_SCHEMA_VERSION)?;
+    reject_future_user_version(control_conn, "control.sqlite", CURRENT_CONTROL_SCHEMA_VERSION)?;
     let index_ver = ensure_index_v3(index_conn)?;
     migrate_control_v4(index_conn, control_conn, index_path, index_ver)?;
     ensure_agent_runs_schema_idempotent(control_conn)?;
+    ensure_remote_leases_schema_idempotent(control_conn)?;
     migrate_control_v5(control_conn)?;
     finalize_index_v4(index_conn)?;
     migrate_index_v5(index_conn)?;
@@ -3516,5 +3874,115 @@ mod tests {
         assert_eq!(trusted.origin, "template_import");
         assert!(trusted.exec_trusted_by_human);
         assert_eq!(idx.list_projects().unwrap()[0].origin, "template_import");
+    }
+
+    #[test]
+    fn r02_future_schema_user_version_fails_closed_before_write() {
+        let g = Guard::new("r02-future-schema");
+        let index_path = g.0.join("index.sqlite");
+        let control_path = g.0.join("control.sqlite");
+        // Bootstrap a supported profile first.
+        {
+            let idx = LocalIndex::open_split(&index_path, &control_path).unwrap();
+            assert_eq!(idx.index_schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
+            assert_eq!(
+                idx.control_schema_version().unwrap(),
+                CURRENT_CONTROL_SCHEMA_VERSION
+            );
+        }
+        // Stamp both DBs as coming from a newer client.
+        {
+            let idx_conn = Connection::open(&index_path).unwrap();
+            let ctrl_conn = Connection::open(&control_path).unwrap();
+            idx_conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+            ctrl_conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        }
+        let open_result = LocalIndex::open_split(&index_path, &control_path);
+        assert!(open_result.is_err(), "future schema must Fail-Closed");
+        let msg = open_result.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            msg.contains("未来版本") || msg.contains("user_version=99"),
+            "expected future-version fail-closed, got: {msg}"
+        );
+        // Versions must remain 99 (no downgrade rewrite).
+        {
+            let idx_conn = Connection::open(&index_path).unwrap();
+            let ctrl_conn = Connection::open(&control_path).unwrap();
+            let iv: i32 = idx_conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            let cv: i32 = ctrl_conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(iv, 99);
+            assert_eq!(cv, 99);
+        }
+    }
+
+    #[test]
+    fn r02_future_index_only_or_control_only_also_fails_closed() {
+        for (label, bump_index, bump_control) in [
+            ("index-only", true, false),
+            ("control-only", false, true),
+        ] {
+            let g = Guard::new(&format!("r02-half-{label}"));
+            let index_path = g.0.join("index.sqlite");
+            let control_path = g.0.join("control.sqlite");
+            {
+                let _idx = LocalIndex::open_split(&index_path, &control_path).unwrap();
+            }
+            {
+                let idx_conn = Connection::open(&index_path).unwrap();
+                let ctrl_conn = Connection::open(&control_path).unwrap();
+                if bump_index {
+                    idx_conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+                }
+                if bump_control {
+                    ctrl_conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+                }
+            }
+            let open_result = LocalIndex::open_split(&index_path, &control_path);
+            assert!(
+                open_result.is_err(),
+                "{label}: future half-schema must Fail-Closed"
+            );
+        }
+    }
+
+    #[test]
+    fn r05_cross_profile_host_port_registry_avoids_duplicate_reservation() {
+        let home = Guard::new("r05-host-ports");
+        let host_dir = home.0.join("host-state");
+        fs::create_dir_all(&host_dir).unwrap();
+        {
+            let mut guard = HOST_PORT_DIR_OVERRIDE.lock().unwrap();
+            *guard = Some(host_dir.clone());
+        }
+        let a_dir = home.0.join(".wpmmcc-dev-profile-a");
+        let b_dir = home.0.join(".wpmmcc-dev-profile-b");
+        fs::create_dir_all(&a_dir).unwrap();
+        fs::create_dir_all(&b_dir).unwrap();
+        let a = LocalIndex::open_split(
+            &a_dir.join("index.sqlite"),
+            &a_dir.join("control.sqlite"),
+        )
+        .unwrap();
+        let b = LocalIndex::open_split(
+            &b_dir.join("index.sqlite"),
+            &b_dir.join("control.sqlite"),
+        )
+        .unwrap();
+        let port_a = a.allocate_port("proj_a", "web").unwrap();
+        let port_b = b.allocate_port("proj_b", "web").unwrap();
+        assert_ne!(
+            port_a, port_b,
+            "cross-profile reservations must not collide"
+        );
+        a.release_port_leases("proj_a").unwrap();
+        b.release_port_leases("proj_b").unwrap();
+        {
+            let mut guard = HOST_PORT_DIR_OVERRIDE.lock().unwrap();
+            *guard = None;
+        }
     }
 }

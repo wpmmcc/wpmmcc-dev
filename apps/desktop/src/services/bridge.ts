@@ -34,6 +34,14 @@ import {
   type IdempotencyMode,
   type L3ApprovalTicketDto_Serialize,
   type L3PendingRequestDto_Serialize,
+  type MirrorCompatIssueDto_Serialize,
+  type MirrorCompatReport_Serialize,
+  type MirrorEndpointHealthDto_Serialize,
+  type MirrorPresetState_Serialize,
+  type MirrorProviderSummaryDto_Serialize,
+  type MirrorResolveCandidateDto_Serialize,
+  type MirrorResolveReport_Serialize,
+  type MirrorRouteStatusReport_Serialize,
   type OperationRecord_Serialize,
   type OperationState,
   type OwnerStatusDto_Serialize,
@@ -43,6 +51,23 @@ import {
   type PreviewTelemetryEvent_Serialize,
   type ProfileRuntimeInfo_Serialize,
   type ProtocolHandshake_Serialize,
+  type RegistryOfficialSyncReport,
+  type RegistryRefreshReport,
+  type RemoteClusterSpecDto,
+  type RemoteDeployBriefSummary,
+  type RemoteDeployReportDto_Serialize,
+  type RemoteDeployStepDto_Serialize,
+  type RemoteLogsReportDto_Serialize,
+  type RemoteNodeProbeDto_Serialize,
+  type RemotePlanProfileDto_Serialize,
+  type RemotePlanProposalSummaryDto_Serialize,
+  type RemotePlanReportDto_Serialize,
+  type RemoteProbeReportDto_Serialize,
+  type RemoteServiceBindingDto_Serialize,
+  type RemoteStagingLeaseDto_Serialize,
+  type RemoteTargetPanelSummary_Serialize,
+  type RemoteTargetSshSummary_Serialize,
+  type RemoteTargetSummaryDto_Serialize,
   type RunTargetDef_Serialize,
   type SetupCheckItem_Serialize,
   type SetupCheckReport_Serialize,
@@ -90,6 +115,14 @@ export type {
   IdempotencyMode,
   L3ApprovalTicketDto_Serialize as L3ApprovalTicketDto,
   L3PendingRequestDto_Serialize as L3PendingRequestDto,
+  MirrorCompatIssueDto_Serialize as MirrorCompatIssueDto,
+  MirrorCompatReport_Serialize as MirrorCompatReportDto,
+  MirrorEndpointHealthDto_Serialize as MirrorEndpointHealthDto,
+  MirrorPresetState_Serialize as MirrorPresetStateDto,
+  MirrorProviderSummaryDto_Serialize as MirrorProviderSummaryDto,
+  MirrorResolveCandidateDto_Serialize as MirrorResolveCandidateDto,
+  MirrorResolveReport_Serialize as MirrorResolveReportDto,
+  MirrorRouteStatusReport_Serialize as MirrorRouteStatusReportDto,
   OperationRecord_Serialize as OperationRecord,
   OperationState,
   OwnerStatusDto_Serialize as OwnerStatusDto,
@@ -97,6 +130,23 @@ export type {
   P2pEnvCheckReport_Serialize as P2pEnvCheckReportDto,
   ProfileRuntimeInfo_Serialize as ProfileRuntimeInfo,
   ProtocolHandshake_Serialize as ProtocolHandshake,
+  RegistryOfficialSyncReport as RegistryOfficialSyncReportDto,
+  RegistryRefreshReport as RegistryRefreshReportDto,
+  RemoteClusterSpecDto,
+  RemoteDeployBriefSummary,
+  RemoteDeployReportDto_Serialize as RemoteDeployReportDto,
+  RemoteDeployStepDto_Serialize as RemoteDeployStepDto,
+  RemoteLogsReportDto_Serialize as RemoteLogsReportDto,
+  RemoteNodeProbeDto_Serialize as RemoteNodeProbeDto,
+  RemotePlanProfileDto_Serialize as RemotePlanProfileDto,
+  RemotePlanProposalSummaryDto_Serialize as RemotePlanProposalSummaryDto,
+  RemotePlanReportDto_Serialize as RemotePlanReportDto,
+  RemoteProbeReportDto_Serialize as RemoteProbeReportDto,
+  RemoteServiceBindingDto_Serialize as RemoteServiceBindingDto,
+  RemoteStagingLeaseDto_Serialize as RemoteStagingLeaseDto,
+  RemoteTargetPanelSummary_Serialize as RemoteTargetPanelSummaryDto,
+  RemoteTargetSshSummary_Serialize as RemoteTargetSshSummaryDto,
+  RemoteTargetSummaryDto_Serialize as RemoteTargetSummaryDto,
   SetupCheckItem_Serialize as SetupCheckItemDto,
   SetupCheckReport_Serialize as SetupCheckReportDto,
   TemplateLockSummary_Serialize as TemplateLockSummaryDto,
@@ -154,6 +204,9 @@ export interface IssueRecordDto {
   page_url?: string | null;
   expected_behavior?: string | null;
   repro_steps?: string | null;
+  source_card_id?: string | null;
+  source_step?: number | null;
+  fix_baseline_commit?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -189,7 +242,41 @@ export interface PreflightReportDto {
   }>;
 }
 
-export type MirrorPreset = "auto" | "china_mainland" | "global";
+export const MIRROR_PRESET_OPTIONS = [
+  "auto",
+  "china_mainland",
+  "ap_east",
+  "eu_west",
+  "na_global",
+  "global",
+] as const;
+
+export type MirrorPreset = (typeof MIRROR_PRESET_OPTIONS)[number];
+
+export const MIRROR_PRESET_I18N_KEYS: ReadonlyArray<{
+  value: MirrorPreset;
+  key:
+    | "mirrorPresetAuto"
+    | "mirrorPresetCn"
+    | "mirrorPresetApEast"
+    | "mirrorPresetEuWest"
+    | "mirrorPresetNaGlobal"
+    | "mirrorPresetGlobal";
+}> = [
+  { value: "auto", key: "mirrorPresetAuto" },
+  { value: "china_mainland", key: "mirrorPresetCn" },
+  { value: "ap_east", key: "mirrorPresetApEast" },
+  { value: "eu_west", key: "mirrorPresetEuWest" },
+  { value: "na_global", key: "mirrorPresetNaGlobal" },
+  { value: "global", key: "mirrorPresetGlobal" },
+];
+
+export function isMirrorPreset(raw: unknown): raw is MirrorPreset {
+  return (
+    typeof raw === "string" &&
+    (MIRROR_PRESET_OPTIONS as readonly string[]).includes(raw)
+  );
+}
 
 const MIRROR_PRESET_STORAGE_KEY = "wpmmcc.mirror_preset";
 const MIRROR_PRESET_EVENT = "wpmmcc:mirror-preset-changed";
@@ -198,7 +285,7 @@ export function readMirrorPreset(): MirrorPreset {
   if (typeof window === "undefined") return "auto";
   try {
     const raw = window.localStorage.getItem(MIRROR_PRESET_STORAGE_KEY);
-    if (raw === "china_mainland" || raw === "global" || raw === "auto") {
+    if (isMirrorPreset(raw)) {
       return raw;
     }
   } catch {
@@ -229,6 +316,179 @@ export function subscribeMirrorPreset(onChange: (preset: MirrorPreset) => void):
   return () => window.removeEventListener(MIRROR_PRESET_EVENT, handler);
 }
 
+/** Update browser preset immediately and persist it into `core-bus` profile settings (`mirror-preset.json`). */
+export async function persistMirrorPreset(preset: MirrorPreset): Promise<void> {
+  writeMirrorPreset(preset);
+  if (!isTauriRuntime() && !hasUiBridge()) {
+    return;
+  }
+  try {
+    await dispatch(null, {
+      command: "mirror_preset_set",
+      params: { preset },
+    });
+  } catch {
+    // Keep local UI responsive even if owner daemon is temporarily restarting
+  }
+}
+
+/** Sync active `mirror_preset` from backend profile (`mirror.preset.get`). */
+export async function syncMirrorPresetFromBackend(): Promise<MirrorPreset> {
+  if (!isTauriRuntime() && !hasUiBridge()) {
+    return readMirrorPreset();
+  }
+  try {
+    const res = await dispatch(null, { command: "mirror_preset_get" });
+    if (res.ok && res.data && typeof res.data === "object") {
+      const raw = (res.data as { preset?: unknown }).preset;
+      if (isMirrorPreset(raw)) {
+        writeMirrorPreset(raw);
+        return raw;
+      }
+    }
+  } catch {
+    // Ignore transient owner offline errors
+  }
+  return readMirrorPreset();
+}
+
+/** Query live global mirror route selection and circuit-breaker telemetry (`mirror.route.status`). */
+export async function fetchMirrorRouteStatus(
+  probe = false
+): Promise<MirrorRouteStatusReport_Serialize | null> {
+  if (!isTauriRuntime() && !hasUiBridge()) {
+    return null;
+  }
+  try {
+    const res = await dispatch(null, {
+      command: "mirror_route_status",
+      params: { probe },
+    });
+    if (res.ok && res.data && typeof res.data === "object") {
+      return res.data as MirrorRouteStatusReport_Serialize;
+    }
+  } catch {
+    // Ignore transient owner offline errors
+  }
+  return null;
+}
+
+/** Resolve curated or dynamic package/runtime/model resources across healthy mirror hubs (`mirror.resolve`). */
+export async function resolveMirrorResource(params: {
+  kind: string;
+  query: string;
+  version?: string | null;
+  preset?: string | null;
+  target_os?: string | null;
+  target_arch?: string | null;
+  cuda?: string | null;
+}): Promise<{ report: MirrorResolveReport_Serialize | null; error?: string | null }> {
+  if (!isTauriRuntime() && !hasUiBridge()) {
+    return { report: null, error: null };
+  }
+  try {
+    const res = await dispatch(null, {
+      command: "mirror_resolve",
+      params: {
+        kind: params.kind,
+        query: params.query,
+        version: params.version ?? null,
+        preset: params.preset ?? null,
+        target_os: params.target_os ?? null,
+        target_arch: params.target_arch ?? null,
+        cuda: params.cuda ?? null,
+      },
+    });
+    if (res.ok && res.data && typeof res.data === "object") {
+      return { report: res.data as MirrorResolveReport_Serialize, error: null };
+    }
+    return { report: null, error: res.error?.message ?? "mirror_resolve failed" };
+  } catch (err) {
+    return { report: null, error: String(err) };
+  }
+}
+
+/** Check cross-mirror, GPU/CUDA, distro APT, and multi-config runtime compatibility (`mirror.compat.check`). */
+export async function checkMirrorCompat(
+  projectDir: string | null,
+  options?: {
+    checkRemote?: boolean;
+    targetTool?: string | null;
+    targetVersion?: string | null;
+    preset?: string | null;
+  }
+): Promise<MirrorCompatReport_Serialize | null> {
+  if (!isTauriRuntime() && !hasUiBridge()) {
+    return null;
+  }
+  try {
+    const res = await dispatch(projectDir && projectDir.trim() ? projectDir : null, {
+      command: "mirror_compat_check",
+      params: {
+        check_remote: Boolean(options?.checkRemote),
+        target_tool: options?.targetTool ?? null,
+        target_version: options?.targetVersion ?? null,
+        preset: options?.preset ?? null,
+      },
+    });
+    if (res.ok && res.data && typeof res.data === "object") {
+      return res.data as MirrorCompatReport_Serialize;
+    }
+  } catch {
+    // Ignore transient owner offline errors
+  }
+  return null;
+}
+
+/** Sync official Track-B manifests (`mirrors.json`, `capability-catalog.json`, `agent-adapters.json`). */
+export async function syncOfficialRegistry(
+  apiBaseUrl: string | null = null,
+  force = false
+): Promise<DynamicCommandResponse_Serialize | null> {
+  if (!isTauriRuntime() && !hasUiBridge()) {
+    return null;
+  }
+  return dispatch(null, {
+    command: "registry_sync_official",
+    params: {
+      api_base_url: apiBaseUrl,
+      force,
+    },
+  });
+}
+
+/** Compare dotted/semver versions cleanly (`> 0` if `candidate` is strictly newer than `current`). */
+export function compareDottedVersions(candidate: string, current: string): number {
+  const parse = (raw: string) =>
+    raw
+      .trim()
+      .replace(/^v/i, "")
+      .split(/[.-]/)
+      .slice(0, 3)
+      .map((seg) => Number.parseInt(seg, 10));
+  const a = parse(candidate);
+  const b = parse(current);
+  for (let i = 0; i < 3; i += 1) {
+    const av = Number.isFinite(a[i]) ? a[i] : 0;
+    const bv = Number.isFinite(b[i]) ? b[i] : 0;
+    if (av !== bv) return av - bv;
+  }
+  return 0;
+}
+
+/** Find a newer Cloud Official template entry matching a built-in official template summary. */
+export function findNewerCloudOfficialTemplate(
+  builtin: { template_id: string; version: string },
+  cloudTemplates: readonly CloudTemplateItemDto[]
+): CloudTemplateItemDto | undefined {
+  return cloudTemplates.find(
+    (c) =>
+      Boolean(c.is_official) &&
+      (c.slug === builtin.template_id || builtin.template_id.endsWith(`-${c.slug}`)) &&
+      compareDottedVersions(c.latest_version, builtin.version) > 0
+  );
+}
+
 export interface OrphanVolumeTombstoneDto {
   id: string;
   project_id: string;
@@ -250,6 +510,7 @@ export interface MirrorRaceDto {
   winner_url: string | null;
   latency_ms: number;
   layer_summary?: Record<string, boolean>;
+  effective_region?: string | null;
   tested: Array<{
     name: string;
     url: string;
@@ -437,7 +698,7 @@ export function extractErrorCode(err: unknown): ErrorCode | string | null {
   }
   const msg = err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
   const match = msg.match(
-    /\b(OWNER_UNAVAILABLE|UNSUPPORTED_PROTOCOL_VERSION|VERSION_CONFLICT|LEASE_CONFLICT|RESOURCE_BUSY|AUTH_HUMAN_APPROVAL_REQUIRED|AUTH_SCOPE_VIOLATION|UNTRUSTED_PROJECT|RECOVERY_REQUIRED|KEYRING_UNAVAILABLE|CORRUPT_TRUST_STORE|VALIDATION_FAILED)\b/
+    /\b(OWNER_UNAVAILABLE|UNSUPPORTED_PROTOCOL_VERSION|VERSION_CONFLICT|LEASE_CONFLICT|RESOURCE_BUSY|AUTH_HUMAN_APPROVAL_REQUIRED|AUTH_SCOPE_VIOLATION|UNTRUSTED_PROJECT|RECOVERY_REQUIRED|KEYRING_UNAVAILABLE|CORRUPT_TRUST_STORE|VALIDATION_FAILED|REMOTE_HOST_KEY_MISMATCH|REMOTE_AUTH_FAILED|REMOTE_DOCKER_MISSING|PANEL_IP_WHITELIST_BLOCKED|TOPOLOGY_CYCLE_DETECTED)\b/
   );
   return match ? match[1] : null;
 }
@@ -1131,6 +1392,15 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "container_capabilities_list",
   "container_images_list",
   "container_rules_synthesize",
+  "mirror_preset_get",
+  "mirror_route_status",
+  "mirror_resolve",
+  "mirror_compat_check",
+  "remote_target_list",
+  "remote_plan_get",
+  "remote_plan_diff",
+  "remote_probe",
+  "remote_logs",
 ]);
 
 export function createUserIntentIdempotencyKey(prefix = "ui"): string {
@@ -1757,5 +2027,106 @@ export async function subscribeOwnerStatus(
   }
   return listen<OwnerStatusDto_Serialize>("wpmmcc://owner-status", (event) => {
     onStatus(event.payload);
+  });
+}
+
+export interface PendingRemoteL3Summary {
+  kind: string;
+  profileName: string | null;
+  targetId: string | null;
+  proposalId: string | null;
+  summaryPlain: string | null;
+}
+
+/** Parse redacted `request_json` for `remote.*` L3 requests so approval UI displays structured details. */
+export function parsePendingRemoteL3Summary(
+  commandId: string,
+  requestJson: string
+): PendingRemoteL3Summary | null {
+  if (!commandId.startsWith("remote.")) return null;
+  try {
+    const parsed = JSON.parse(requestJson) as {
+      params?: Record<string, unknown>;
+    };
+    const p = parsed?.params ?? (parsed as unknown as Record<string, unknown>);
+    const str = (key: string) =>
+      typeof p[key] === "string" && (p[key] as string).trim()
+        ? (p[key] as string).trim()
+        : null;
+    const profObj = p.plan_profile as Record<string, unknown> | undefined;
+    const profName =
+      str("profile_name") ??
+      str("activate_profile") ??
+      (profObj && typeof profObj.profile_name === "string" ? profObj.profile_name : null);
+    return {
+      kind: commandId,
+      profileName: profName,
+      targetId: str("target_id"),
+      proposalId: str("proposal_id"),
+      summaryPlain: str("summary_plain"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function listRemoteTargets(): Promise<RemoteTargetSummaryDto_Serialize[]> {
+  if (!isTauriRuntime() && !hasUiBridge()) return [];
+  const res = await dispatch(null, { command: "remote_target_list" });
+  if (res.ok && res.data && typeof res.data === "object") {
+    const arr = (res.data as { targets?: unknown }).targets;
+    return Array.isArray(arr) ? (arr as RemoteTargetSummaryDto_Serialize[]) : [];
+  }
+  return [];
+}
+
+export async function getRemotePlan(
+  projectDir: string,
+  profileName?: string | null
+): Promise<RemotePlanReportDto_Serialize | null> {
+  if (!projectDir.trim() || (!isTauriRuntime() && !hasUiBridge())) return null;
+  const res = await dispatch(projectDir, {
+    command: "remote_plan_get",
+    params: { profile_name: profileName ?? null },
+  });
+  return res.ok && res.data && typeof res.data === "object"
+    ? (res.data as RemotePlanReportDto_Serialize)
+    : null;
+}
+
+export async function probeRemotePlan(
+  projectDir: string,
+  profileName?: string | null
+): Promise<DynamicCommandResponse_Serialize> {
+  return dispatch(projectDir, {
+    command: "remote_probe",
+    params: { profile_name: profileName ?? null },
+  });
+}
+
+export async function diffRemotePlan(
+  projectDir: string,
+  options?: { profileName?: string | null; proposalId?: string | null }
+): Promise<DynamicCommandResponse_Serialize> {
+  return dispatch(projectDir, {
+    command: "remote_plan_diff",
+    params: {
+      profile_name: options?.profileName ?? null,
+      proposal_id: options?.proposalId ?? null,
+    },
+  });
+}
+
+export async function fetchRemoteLogs(
+  projectDir: string,
+  params: { profileName?: string | null; serviceId: string; tail?: number | null }
+): Promise<DynamicCommandResponse_Serialize> {
+  return dispatch(projectDir, {
+    command: "remote_logs",
+    params: {
+      profile_name: params.profileName ?? null,
+      service_id: params.serviceId,
+      tail: params.tail ?? 80,
+    },
   });
 }

@@ -116,6 +116,12 @@ pub struct ManageIssuesParams {
     pub expected_behavior: Option<String>,
     #[serde(default)]
     pub repro_steps: Option<String>,
+    #[serde(default)]
+    pub source_card_id: Option<String>,
+    #[serde(default)]
+    pub source_step: Option<u32>,
+    #[serde(default)]
+    pub fix_baseline_commit: Option<String>,
     pub fix_summary_plain: Option<String>,
     pub knowledge_note: Option<String>,
 }
@@ -126,6 +132,8 @@ pub struct SyncAssetsParams {
     pub id: String,
     pub title: String,
     pub content: String,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -529,6 +537,9 @@ impl WpmmccMcpServer {
                     page_url: p.page_url,
                     expected_behavior: p.expected_behavior,
                     repro_steps: p.repro_steps,
+                    source_card_id: p.source_card_id,
+                    source_step: p.source_step,
+                    fix_baseline_commit: p.fix_baseline_commit,
                 })
                 .await
             }
@@ -566,6 +577,7 @@ impl WpmmccMcpServer {
             id: p.id,
             title: p.title,
             content: p.content,
+            expected_sha256: p.expected_sha256,
         })
         .await
     }
@@ -589,7 +601,7 @@ impl WpmmccMcpServer {
         }
     }
 
-    #[tool(description = "10. Prepare offline delivery package manifests and configurations (`release.export` remains L3 human-only; remote server deployment is retired).")]
+    #[tool(description = "10. Prepare offline delivery package manifests and configurations (`release.export` remains L3 human-only; check `remote_deploy_summary` in `get_project_brief` for secret-brokered remote deployment via `wpmmcc-dev remote`).")]
     async fn prepare_release_artifacts(&self, Parameters(p): Parameters<PrepareReleaseParams>) -> String {
         self.dispatch_json(CommandRequest::ReleasePrepare {
             version: p.version,
@@ -630,6 +642,7 @@ impl ServerHandler for WpmmccMcpServer {
                  Inspect preview_telemetry in get_project_brief or env_control(status) for browser console/error/fetch telemetry; \
                  use your external browser MCP (Playwright / Chrome DevTools) for interactive DOM verification (wpmmcc-dev has no built-in CDP). \
                  If a long-running tool returns pending=true with operation_id, call manage_operation(action=\"wait\"|\"get\"|\"cancel\", operation_id=...). \
+                 Check remote_deploy_summary in get_project_brief: use `wpmmcc-dev remote probe|logs|plan propose|deploy` CLI via UI-brokered Vault credentials/tickets (zero plaintext secrets). \
                  High-risk L3 actions remain human-only."
             ))
     }
@@ -1181,17 +1194,10 @@ mod tests {
         let server = WpmmccMcpServer::new(CommandBus::new(profile), std::env::temp_dir());
 
         let forbidden_phrases = [
-            "panel deployment",
             "deployment trigger",
             "deploy trigger",
             "release.trigger",
             "release trigger",
-            "1panel",
-            "komodo",
-            "coolify",
-            "dokploy",
-            "russh",
-            "remote deploy",
         ];
 
         let instructions = server
@@ -1205,6 +1211,8 @@ mod tests {
                 "MCP server instructions contain retired phrase `{phrase}`: {instructions}"
             );
         }
+        assert!(instructions.contains("remote_deploy_summary"));
+        assert!(instructions.contains("wpmmcc-dev remote"));
 
         let tools = server.tool_router.list_all();
         assert_eq!(tools.len(), 11);
@@ -1222,8 +1230,8 @@ mod tests {
                 saw_prepare_release = true;
                 assert!(desc.contains("release.export"));
                 assert!(desc.contains("l3 human-only"));
-                assert!(desc.contains("retired"));
-                assert!(!desc.contains("panel"));
+                assert!(desc.contains("remote_deploy_summary"));
+                assert!(desc.contains("wpmmcc-dev remote"));
                 assert!(!desc.contains("trigger"));
             }
         }

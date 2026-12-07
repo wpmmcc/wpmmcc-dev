@@ -344,9 +344,14 @@ export default function IssuesAgentsTab({
           title,
           description: newIssueDesc.trim() || title,
           target_id: newIssueTargetId.trim() || null,
+          target_inputs: {},
           page_url: null,
           expected_behavior: newIssueExpected.trim() || null,
           repro_steps: newIssueRepro.trim() || null,
+          // Prefer Board checklist "提缺陷" for R06 binding; free-form create stays unbound.
+          source_card_id: null,
+          source_step: null,
+          fix_baseline_commit: null,
         },
       });
       if (activeProjectRef.current !== targetDir) return;
@@ -883,6 +888,15 @@ export default function IssuesAgentsTab({
                         <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
                           {t("issueLabelTarget")}
                           {iss.target_id}
+                        </span>
+                      )}
+                      {iss.source_card_id && (
+                        <span className="rounded bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] text-amber-900">
+                          {iss.source_card_id}
+                          {typeof iss.source_step === "number" ? `#${iss.source_step}` : ""}
+                          {iss.fix_baseline_commit
+                            ? ` @${iss.fix_baseline_commit.slice(0, 8)}`
+                            : ""}
                         </span>
                       )}
                     </div>

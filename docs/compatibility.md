@@ -58,7 +58,7 @@
 
 面对**损坏文件**或**更高版本写入的文件（`file_version > CURRENT_VERSION`）**，内核统一执行以下不可违背红线：
 
-1. **未来版本只拒不写**：检测到高于当前二进制支持范围的 `schema_version` 或 `PRAGMA user_version` 时，立即返回明确错误（如 `UnsupportedProtocolVersion` / `ValidationFailed`）提示用户升级客户端；**绝不允许以旧结构重新序列化并截断未知字段**。
+1. **未来版本只拒不写**：检测到高于当前二进制支持范围的 `schema_version` 或 `PRAGMA user_version` 时，立即返回明确错误（如 `UnsupportedProtocolVersion` / `ValidationFailed`）提示用户升级客户端；**在任何迁移或业务写之前**同时校验 `index.sqlite` 与 `control.sqlite`（R02）；**绝不允许以旧结构重新序列化并截断未知字段**。
 2. **损坏文件原样保留、Fail-Closed 阻断**：
    - **信任库防护（`CorruptTrustStore`）**：`trusted-template-registries.json` 若被截断、格式错误、为空或被替换为符号链接，一律返回 `ErrorCode::CorruptTrustStore` 阻断模板安装，绝不静默清空并回退到自动 TOFU。
    - **密钥库防护（`secrets-vault.json`，`K16`）**：读取 `secrets-vault.json`（或 `secrets-fallback.json`）遇 JSON 解析失败或 I/O 损坏时，必须直接返回错误并保留原始损坏文件；**严禁回退为 `BTreeMap::new()`**，避免下一次 `set_secret` 覆写抹除全部已有密钥。

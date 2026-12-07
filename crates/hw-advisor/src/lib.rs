@@ -32,13 +32,36 @@ const DEFAULT_CN_REGISTRY_MIRRORS: &[&str] = &[
     "https://mirror.ccs.tencentyun.com",
 ];
 
-fn render_daemon_mirrors_inline_json() -> String {
+fn render_daemon_mirrors_inline_json(mirrors: &[&str]) -> String {
     serde_json::to_string(&serde_json::json!({
-        "registry-mirrors": DEFAULT_CN_REGISTRY_MIRRORS,
+        "registry-mirrors": mirrors,
     }))
     .unwrap_or_else(|_| {
         "{\"registry-mirrors\":[\"https://docker.m.daocloud.io\",\"https://docker.1ms.run\",\"https://docker.xuanyuan.me\",\"https://mirror.ccs.tencentyun.com\"]}".to_string()
     })
+}
+
+fn read_mirrors_from_runtimes_dir(runtimes_dir: Option<&Path>) -> Vec<String> {
+    if let Some(d) = runtimes_dir
+        && let Some(dynamic) = read_daemon_mirrors_file(&d.join("docker").join("daemon-mirrors.json"))
+    {
+        return dynamic;
+    }
+    DEFAULT_CN_REGISTRY_MIRRORS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn read_daemon_mirrors_file(path: &Path) -> Option<Vec<String>> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let arr = val.get("registry-mirrors")?.as_array()?;
+    let list: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string))
+        .collect();
+    (!list.is_empty()).then_some(list)
 }
 
 /// Safely insert or update `docker.registry-mirrors` inside Colima YAML text while preserving
@@ -728,7 +751,9 @@ pub fn assist_docker_engine_with_home(
 
     if clean_action == "configure_mirrors" {
         let mirror_path = runtimes_dir.map(|d| d.join("docker").join("daemon-mirrors.json"));
-        let inline_json = render_daemon_mirrors_inline_json();
+        let dynamic_mirrors = read_mirrors_from_runtimes_dir(runtimes_dir);
+        let mirror_refs: Vec<&str> = dynamic_mirrors.iter().map(String::as_str).collect();
+        let inline_json = render_daemon_mirrors_inline_json(&mirror_refs);
         let cmds = match os.as_str() {
             "macos" => vec![
                 "colima restart # 若已配置 ~/.colima/default/colima.yaml 中的 docker.registry-mirrors".to_string(),
@@ -741,9 +766,9 @@ pub fn assist_docker_engine_with_home(
                 "sudo mkdir -p /etc/docker && sudo cp <daemon-mirrors.json> /etc/docker/daemon.json && sudo systemctl restart docker".to_string(),
             ],
         };
-        if execute && let Some(ref p) = mirror_path {
+        if execute && let Some(ref p) = mirror_path && !p.is_file() {
             let json = serde_json::to_string_pretty(&serde_json::json!({
-                "registry-mirrors": DEFAULT_CN_REGISTRY_MIRRORS,
+                "registry-mirrors": mirror_refs,
             }))
             .unwrap_or_default()
                 + "\n";
@@ -753,7 +778,7 @@ pub fn assist_docker_engine_with_home(
             let _ = std::fs::write(p, json);
         }
         let colima_updated = if execute && os == "macos" {
-            configure_colima_yaml_mirrors_in_home(home_dir, DEFAULT_CN_REGISTRY_MIRRORS)
+            configure_colima_yaml_mirrors_in_home(home_dir, &mirror_refs)
                 .ok()
                 .flatten()
         } else {
@@ -787,7 +812,9 @@ pub fn assist_docker_engine_with_home(
 
     // Default: "oss_default" open-source friendly Docker Engine install / bootstrap plan.
     let mut cmds = Vec::new();
-    let inline_json = render_daemon_mirrors_inline_json();
+    let oss_mirrors = read_mirrors_from_runtimes_dir(runtimes_dir);
+    let oss_mirror_refs: Vec<&str> = oss_mirrors.iter().map(String::as_str).collect();
+    let inline_json = render_daemon_mirrors_inline_json(&oss_mirror_refs);
     let mut colima_note = String::new();
     match os.as_str() {
         "macos" => {
@@ -800,7 +827,7 @@ pub fn assist_docker_engine_with_home(
             if execute
                 && use_cn
                 && let Ok(Some(colima_path)) =
-                    configure_colima_yaml_mirrors_in_home(home_dir, DEFAULT_CN_REGISTRY_MIRRORS)
+                    configure_colima_yaml_mirrors_in_home(home_dir, &oss_mirror_refs)
             {
                 colima_note = format!(
                     "（已自动将国内加速写入 {} 并保留 .wpmmcc.bak 备份）",

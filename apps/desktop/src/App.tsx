@@ -19,6 +19,8 @@ import {
   subscribeCloudAuthCallback,
   subscribeDeeplinkAuth,
   subscribeOwnerStatus,
+  syncMirrorPresetFromBackend,
+  syncOfficialRegistry,
   unwatchProject,
   watchProject,
   type BusEvent,
@@ -152,7 +154,9 @@ export function handleBusEvent(
     evt.event === "hw.storage_migrated" ||
     evt.event === "hw.docker.assisted" ||
     evt.event === "container.images.pruned" ||
-    evt.event === "runtime.installed"
+    evt.event === "runtime.installed" ||
+    evt.event === "registry.refreshed" ||
+    evt.event === "mirror.preset_changed"
   ) {
     actions.refreshProfileInfo?.();
   }
@@ -569,7 +573,23 @@ export default function App() {
       unlistenOwner = fn;
     });
 
+    void syncMirrorPresetFromBackend();
+    const bgSyncTimer = window.setTimeout(() => {
+      void syncOfficialRegistry(null, false)
+        .then((res) => {
+          if (res?.ok && res.data && typeof res.data === "object") {
+            const updated = (res.data as { updated_assets?: unknown[] }).updated_assets;
+            if (Array.isArray(updated) && updated.length > 0) {
+              void refreshProfileInfo();
+              setRefreshToken((n) => n + 1);
+            }
+          }
+        })
+        .catch(() => {});
+    }, 2500);
+
     return () => {
+      window.clearTimeout(bgSyncTimer);
       if (unlistenBus) unlistenBus();
       if (unlistenDeep) unlistenDeep();
       if (unlistenCloudCb) unlistenCloudCb();

@@ -127,6 +127,9 @@ pub fn is_allowed_child_env_key(key: &str) -> bool {
         || upper.starts_with("WPMMCC_PORT_")
         || upper == "WPMMCC_RUNTIMES_DIR"
         || upper == "WPMMCC_BIN_DIR"
+        || upper == "WPMMCC_NUGET_CONFIG_FILE"
+        || upper == "WPMMCC_APT_MIRROR"
+        || upper == "WPMMCC_ALPINE_MIRROR"
         || upper.starts_with("WPMMCC_RUN_INPUT_")
 }
 

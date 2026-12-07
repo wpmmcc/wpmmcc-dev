@@ -14,18 +14,22 @@ import {
 import {
   apiRequest,
   DEFAULT_CLOUD_API,
+  fetchRegistryBundle,
   logoutSession,
   normalizeApiBase,
   parseDesktopConnectParams,
   type AuthResponse,
   type DesktopConnectRequest,
   type PortalMe,
+  type PortalRegistryBundleResp,
   type PortalSharedProject,
   type PortalTemplateItem,
 } from "./api";
 import AccountPanel from "./components/AccountPanel";
 import AdminConsolePanel from "./components/AdminConsolePanel";
 import BillingPanel from "./components/BillingPanel";
+import DesktopDownloadPanel from "./components/DesktopDownloadPanel";
+import EcosystemCatalogPanel from "./components/EcosystemCatalogPanel";
 import LegalComplianceModal, {
   LEGAL_TABS,
   type LegalTabId,
@@ -34,7 +38,7 @@ import SharedProjectsPanel from "./components/SharedProjectsPanel";
 import TemplateMarketPanel from "./components/TemplateMarketPanel";
 
 type TopView = "portal" | "admin";
-type PortalSection = "all" | "account" | "billing" | "templates" | "shared";
+type PortalSection = "all" | "account" | "billing" | "templates" | "shared" | "ecosystem";
 type NoticeTone = "success" | "error" | "info";
 
 interface NoticeState {
@@ -109,6 +113,7 @@ export default function App() {
   );
   const [me, setMe] = useState<PortalMe | null>(null);
   const [templates, setTemplates] = useState<PortalTemplateItem[]>([]);
+  const [registryBundle, setRegistryBundle] = useState<PortalRegistryBundleResp | null>(null);
   const [sharedProjects, setSharedProjects] = useState<PortalSharedProject[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   const session = useRef({ token, apiBase, controller: new AbortController() });
@@ -130,22 +135,33 @@ export default function App() {
   }, []);
 
   const refreshPortal = useCallback(
-    async (activeTok: string | null = token, base: string = apiBase) => {
-      if (activeTok !== session.current.token || base !== session.current.apiBase) return;
+    async (
+      activeTok: string | null = token,
+      base: string = apiBase
+    ): Promise<boolean> => {
+      if (activeTok !== session.current.token || base !== session.current.apiBase) {
+        return false;
+      }
       pendingRefresh.current?.abort();
       const refresh = new AbortController();
       pendingRefresh.current = refresh;
       const { signal } = refresh;
       setRefreshing(true);
       try {
-        const tplResp = await apiRequest<{ templates: PortalTemplateItem[] }>(
-          base,
-          "/v1/templates",
-          activeTok,
-          { signal }
-        );
-        if (signal.aborted) return;
+        const [tplResp, regBundleResp] = await Promise.all([
+          apiRequest<{ templates: PortalTemplateItem[] }>(
+            base,
+            "/v1/templates",
+            activeTok,
+            { signal }
+          ),
+          fetchRegistryBundle(base, signal).catch(() => null),
+        ]);
+        if (signal.aborted) return false;
         setTemplates(Array.isArray(tplResp.templates) ? tplResp.templates : []);
+        if (regBundleResp) {
+          setRegistryBundle(regBundleResp);
+        }
 
         if (activeTok) {
           const [meData, spData] = await Promise.all([
@@ -157,7 +173,7 @@ export default function App() {
               { signal }
             ),
           ]);
-          if (signal.aborted) return;
+          if (signal.aborted) return false;
           setMe(meData);
           setSharedProjects(
             Array.isArray(spData.shared_projects) ? spData.shared_projects : []
@@ -166,12 +182,14 @@ export default function App() {
           setMe(null);
           setSharedProjects([]);
         }
+        return true;
       } catch (err) {
-        if (signal.aborted) return;
+        if (signal.aborted) return false;
         notify(
           err instanceof Error ? err.message : "加载云端控制面状态失败",
           "error"
         );
+        return false;
       } finally {
         if (pendingRefresh.current === refresh) {
           pendingRefresh.current = null;
@@ -253,15 +271,22 @@ export default function App() {
     writeSessionStorage(STORAGE_TOKEN_API_KEY, null);
     setMe(null);
     setSharedProjects([]);
+    let serverRevoked = options?.skipServerRevoke === true;
     if (activeTok && !options?.skipServerRevoke) {
       try {
         await logoutSession(previous.apiBase, activeTok);
+        serverRevoked = true;
       } catch {
-        // Still clear local session even if server is offline or token already expired
+        serverRevoked = false;
       }
     }
     if (session.current !== loggedOut) return;
-    notify("已吊销当前官网会话并退出登录，当前为免登录公开访客视角。", "info");
+    notify(
+      serverRevoked
+        ? "已吊销当前官网会话并退出登录，当前为免登录公开访客视角。"
+        : "本机已退出登录；服务器注销未确认（离线/超时/会话已失效时远端会话可能仍有效）。请联网后在「账号与设备会话」复查。",
+      serverRevoked ? "info" : "error"
+    );
     void refreshPortal(null, loggedOut.apiBase);
   };
 
@@ -438,6 +463,7 @@ export default function App() {
           />
         ) : (
           <>
+            <DesktopDownloadPanel />
             {/* Portal Section Switcher */}
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs shadow-sm">
               <div className="flex flex-wrap gap-1.5">
@@ -447,6 +473,7 @@ export default function App() {
                     { id: "account", label: "账号与设备会话" },
                     { id: "billing", label: "会员订阅与电子收据" },
                     { id: "templates", label: "模板市场与万级 ACL" },
+                    { id: "ecosystem", label: "镜像源与能力目录" },
                     { id: "shared", label: "共享项目 100×5" },
                   ] as const
                 ).map((sec) => (
@@ -500,6 +527,15 @@ export default function App() {
                 templates={templates}
                 onRefreshTemplates={() => refreshPortal(token, apiBase)}
                 onNotify={notify}
+              />
+            )}
+
+            {(portalSection === "all" || portalSection === "ecosystem") && (
+              <EcosystemCatalogPanel
+                bundle={registryBundle}
+                loading={refreshing}
+                officialTemplates={templates.filter((t) => Boolean(t.is_official))}
+                onRefresh={() => void refreshPortal(token, apiBase)}
               />
             )}
 

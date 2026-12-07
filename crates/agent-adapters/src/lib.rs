@@ -2296,7 +2296,7 @@ description: Standardized project management, environment orchestration, spec co
 2. **需求澄清**：遇到需求歧义或架构取舍时，调用 `request_user_decision` 生成带利弊权衡的白话选择题，等待用户在桌面端拍板。
 3. **环境控制**：使用 `env_control`（`status` / `prepare` / `up` / `down` / `exec` / `logs`）检查与拉起受控开发环境，读取自动脱敏压缩的日志。
 4. **安全与任务流**：大改动前调用 `vcs_checkpoint` (`create`) 打快照；开发中通过 `update_board_card` 更新 `todo/doing`；完成验证后调用 `submit_for_testing` 附 3~5 条白话验收步骤（禁止直接把卡片设为 `done`）。
-5. **缺陷与交付**：修复用户反馈通过 `manage_issues` (`resolve`) 附带避坑知识沉淀；发版前调用 `prepare_release_artifacts` 生成打包清单，由人类在桌面端执行 L3 最终交付。
+5. **缺陷与交付**：修复用户反馈通过 `manage_issues` (`resolve`) 附带避坑知识沉淀；发版前调用 `prepare_release_artifacts` 生成打包清单。若 `get_project_brief` 的 `remote_deploy_summary` 提示已配置远程部署方案，可使用 CLI 执行只读体检（`wpmmcc-dev remote probe`）、脱敏日志（`wpmmcc-dev remote logs --service-id <id>`）、L1 方案草案提案（`wpmmcc-dev remote plan propose`），以及在具备 Staging 限时租约或人类审批 `--ui-ticket` 时触发受代持部署（`wpmmcc-dev remote deploy`），严禁触碰真实密钥。
 "#
 }
 
@@ -2309,7 +2309,8 @@ fn render_antigravity_rules_md() -> &'static str {
 - **Read-Only Constitution**: Never modify `standards/constitution.md` (maintained exclusively by human owners and platform governance).
 - **`.env` Firewall**: Never read, print, commit, or export `.env` / `.env.*` plaintext secrets (except `.env.prod.example`). Secret values are managed in OS Keyring.
 - **Human Acceptance Gate (`submit_for_testing`)**: Never move a Kanban card directly to `done` (`BoardColumn::Done`). After verifying your work, call `submit_for_testing` with 3-5 plain-language acceptance steps so the human user can verify and approve in the desktop UI.
-- **L3 Human-Only Boundary**: Spec freeze, issue verification, checkpoint restore, and offline release export (`release.export`) remain L3 human-only actions (remote server deployment is retired).
+- **L3 Human-Only Boundary**: Spec freeze, issue verification, checkpoint restore, offline release export (`release.export`), remote target credential management (`remote.target.*`), remote plan apply (`remote.plan.apply`), and un-leased remote deploy/rollback (`remote.deploy` / `remote.rollback`) remain L3 human-only actions (production always requires a single-use `--ui-ticket`; staging may run under a time-boxed human UI lease).
+- **Secret-Brokered Remote Deploy (CLI + Vault)**: Check `remote_deploy_summary` returned by `get_project_brief`. Plaintext SSH keys and panel tokens stay strictly inside OS Keyring Vault; Agents interact via `wpmmcc-dev remote probe` (L0), `wpmmcc-dev remote logs` (L0 redacted), `wpmmcc-dev remote plan diff` (L0), `wpmmcc-dev remote plan propose` (L1 diff), and `wpmmcc-dev remote deploy` (L3 / Staging lease).
 
 ## 10 L0-L2 MCP Tools (`wpmmcc-dev`)
 1. `get_project_brief` — Session start: fetch project charter, spec status, standards summary, port leases, secret key names (never values), and open work counts.
@@ -2321,7 +2322,8 @@ fn render_antigravity_rules_md() -> &'static str {
 7. `manage_issues` — List, create, or resolve issues with fix summaries and reusable knowledge notes (`verify` stays L3 human-only).
 8. `sync_project_assets` — Sync docs, requirements, knowledge notes, or `run.json` manifest (constitution and `.env` remain protected).
 9. `vcs_checkpoint` — Inspect shadow VCS status or create a checkpoint before major edits (`restore` stays L3 human-only).
-10. `prepare_release_artifacts` — Run preflight checks and prepare offline delivery package manifests (`release.export` stays L3 human-only; remote server deployment is retired).
+10. `prepare_release_artifacts` — Run preflight checks and prepare offline delivery package manifests (`release.export` remains L3 human-only; for remote deployment check `remote_deploy_summary` in `get_project_brief` and use `wpmmcc-dev remote` CLI with UI-brokered tickets/staging leases).
+11. `manage_operation` — Poll, wait (`<= 45s`), or cancel long-running asynchronous operations (`pending: true` + `operation_id`).
 "#
 }
 
@@ -3924,16 +3926,9 @@ mod tests {
 
         let forbidden_phrases = [
             "deployment trigger",
-            "panel deployment",
             "deploy trigger",
             "release.trigger",
             "release trigger",
-            "1panel",
-            "komodo",
-            "coolify",
-            "dokploy",
-            "russh",
-            "remote deploy",
         ];
         for (name, text) in [
             ("antigravity rules", &rules_lower),
@@ -3950,7 +3945,8 @@ mod tests {
 
         assert!(rules_lower.contains("release.export"));
         assert!(rules_lower.contains("l3 human-only"));
-        assert!(rules_lower.contains("retired"));
+        assert!(rules_lower.contains("remote_deploy_summary"));
+        assert!(skill_lower.contains("wpmmcc-dev remote"));
     }
 
     #[cfg(unix)]

@@ -82,7 +82,9 @@ releases/
 
 ## 四、离线平台部署指南与可复制编排包指引（Offline Platform Deployment Guides）
 
-`wpmmcc-dev` 不内置 SSH 客户端，也不向第三方服务器面板发起任何远程 HTTP Webhook/API 调用（CLI/Protocol 物理移除 `release.trigger` 与 `russh` 依赖）。用户在本地完成导出后，直接将 `.tar.gz` 离线交付包与 `DEPLOY.md` 中的可复制指令用于任意目标平台：
+**离线路径永久保留**：用户可在本地完成导出后，将 `.tar.gz` 与 `DEPLOY.md` 中的可复制指令用于任意目标平台，无需本应用联网。
+
+**可选 Secret-Broker 远程路径（ARCH-18 / Q26–Q29）**：本应用可在用户 L3 授权下，由内核通过 `russh` / 面板 REST **代持 Keyring 凭据**执行探测与部署；`release.trigger` 仍禁止；凭据与明文主机密钥不得进入 Agent/MCP/项目源码/`.tplpkg`。离线表如下：
 
 | 目标部署平台 | 离线交付方式与合规边界 | 推荐操作流程（全部在用户自有服务器/面板完成） |
 |---|---|---|
@@ -101,7 +103,8 @@ flowchart LR
     Target["用户自有部署平台\n(Linux Compose / 1Panel / 宝塔 / Coolify / Dokploy)"]
 
     Agent -->|"1. prepare_release_artifacts"| Kernel
-    Kernel -.->|"❌ 物理隔离：\n绝不连接客户服务器、绝不收集 SSH/面板凭据"| Target
     Kernel -->|"2. 小白在 GUI 点「确认导出离线交付包」"| Bundle
     Bundle -->|"3. 用户按 DEPLOY.md 手动上传/导入自有服务器"| Target
+    Kernel -.->|"可选：L3 授权后 Secret-Broker\nremote.*（凭据仅 Keyring，MCP 0 L3）"| Target
 ```
+

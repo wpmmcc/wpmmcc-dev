@@ -55,8 +55,12 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter wpmmcc-desktop test
           pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal test
           pnpm --filter wpmmcc-web-portal build
           cargo build --bins
+
+      - name: Track-B Registry SSOT & Live Official Mirror Probe
+        run: python3 scripts/check-registry-and-images.py --probe-mirrors
 
       - name: 6-Platform Cross-OS Live Verification Runner (PLAT-01..PLAT-07)
         run: python scripts/verify-6platform-runner.py --bin-dir target/debug
@@ -194,8 +198,12 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm --filter wpmmcc-desktop test
           pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal test
           pnpm --filter wpmmcc-web-portal build
           cargo build --bins
+
+      - name: Track-B Registry SSOT & Live Official Mirror Probe
+        run: python3 scripts/check-registry-and-images.py --probe-mirrors
 
       - name: Adversarial Review Suite R-01..R-17 + S-01..S-05 + ISS-09-CONCURRENT + P3 (SQLite + PostgreSQL 16)
         run: python3 scripts/verify-fix-review-r01-17.py

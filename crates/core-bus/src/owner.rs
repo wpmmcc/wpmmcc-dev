@@ -368,6 +368,11 @@ pub(crate) fn is_zero_side_effect_error_code(code: ErrorCode) -> bool {
             | ErrorCode::KeyringUnavailable
             | ErrorCode::InvalidParams
             | ErrorCode::ValidationFailed
+            | ErrorCode::RemoteHostKeyMismatch
+            | ErrorCode::RemoteAuthFailed
+            | ErrorCode::RemoteDockerMissing
+            | ErrorCode::PanelIpWhitelistBlocked
+            | ErrorCode::TopologyCycleDetected
     )
 }
 
@@ -1133,6 +1138,9 @@ async fn handle_dispatch(
         && let Ok(Some(existing)) = state.bus.index().get_operation_by_idempotency_key(key)
     {
         if requires_l3_human_approval(&payload.request)
+            && !state
+                .bus
+                .has_valid_staging_lease_for_cli(project_path.as_deref(), &payload.request)
             && matches!(
                 payload.caller,
                 CallerContext::LocalCli {
@@ -3659,6 +3667,7 @@ mod tests {
                     id: "run.json".into(),
                     title: "Bad".into(),
                     content: r#"{"schema_version":"1.0","targets":[{"id":"t","label":"T","command":"echo 1","service_idd":"api"}]}"#.into(),
+                    expected_sha256: None,
                 },
             )
             .await
@@ -3713,7 +3722,8 @@ mod tests {
                         id: "run.json".into(),
                         title: "Slow".into(),
                         content: valid_slow_manifest,
-                    },
+                    expected_sha256: None,
+                },
                 )
                 .await
                 .unwrap();

@@ -19,6 +19,7 @@ wpmmcc-preview-proxy = { workspace = true }
 wpmmcc-agent-adapters = { workspace = true }
 wpmmcc-delivery = { workspace = true }
 wpmmcc-pm-engine = { workspace = true }
+wpmmcc-remote-deploy = { workspace = true }
 wpmmcc-p2p-sync = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use chrono::Utc;
@@ -1042,10 +1043,79 @@ pub fn run_release_preflight(project_root: &Path) -> ReleasePreflightReport {
 }
 
 /// Generate a standalone `<project>/releases/v<version>/` bundle after passing preflight.
-pub fn prepare_release_bundle(
+fn extract_compose_declared_images_for_lock(compose_raw: &str) -> Vec<String> {
+    let mut images = Vec::new();
+    for line in compose_raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("image:") {
+            let val = rest
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !val.is_empty() && !val.contains("${") && !images.iter().any(|x| x == val) {
+                images.push(val.to_string());
+            }
+        }
+    }
+    images
+}
+
+fn inspect_local_docker_repo_digests(docker_bin: &Path, image: &str) -> Vec<String> {
+    let Ok(out) = Command::new(docker_bin)
+        .args(["image", "inspect", image, "--format", "{{json .RepoDigests}}"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    serde_json::from_slice::<Vec<String>>(&out.stdout)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.contains("@sha256:"))
+        .collect()
+}
+
+fn resolve_compose_image_digest_entries(
+    compose_raw: &str,
+    docker_bin: Option<&Path>,
+) -> Vec<serde_json::Value> {
+    let declared = extract_compose_declared_images_for_lock(compose_raw);
+    let fallback_bin = Path::new("docker");
+    let effective_docker = docker_bin.unwrap_or(fallback_bin);
+    declared
+        .into_iter()
+        .map(|image| {
+            let repo_digests = inspect_local_docker_repo_digests(effective_docker, &image);
+            let pinned_digest = repo_digests
+                .first()
+                .and_then(|d| d.split_once("@sha256:").map(|(_, h)| format!("sha256:{h}")));
+            serde_json::json!({
+                "image": image,
+                "repo_digests": repo_digests,
+                "pinned_digest": pinned_digest,
+                "pinned": pinned_digest.is_some(),
+            })
+        })
+        .collect()
+}
+
+/// Inspect existing releases and construct offline deployment bundle into `releases/v<ver>/`.
+pub fn prepare_release_bundle_with_docker(
     project_root: &Path,
     project: &WpmmccProject,
     version: &str,
+    docker_bin: Option<&Path>,
 ) -> Result<serde_json::Value, String> {
     let clean_ver = version.trim().trim_start_matches('v');
     if clean_ver.is_empty()
@@ -1199,6 +1269,19 @@ pub fn prepare_release_bundle(
     fs::write(deploy_dir.join("docker-compose.prod.yml"), &plan.compose_prod)
         .map_err(|e| e.to_string())?;
 
+    let image_digest_entries = resolve_compose_image_digest_entries(&plan.compose_prod, docker_bin);
+    let image_digests_lock = serde_json::json!({
+        "schema_version": "1.0",
+        "generated_at": Utc::now().to_rfc3339(),
+        "compose_file": "deploy/docker-compose.prod.yml",
+        "images": image_digest_entries,
+    });
+    fs::write(
+        deploy_dir.join("image-digests.lock.json"),
+        serde_json::to_string_pretty(&image_digests_lock).map_err(|e| e.to_string())? + "\n",
+    )
+    .map_err(|e| e.to_string())?;
+
     // N-07 / R-06: Generate executable offline secret bootstrap script `deploy/init-env.sh` (`0o755`).
     let init_env_path = deploy_dir.join("init-env.sh");
     fs::write(&init_env_path, render_init_env_sh(&deploy_slug, &plan.secret_files))
@@ -1280,6 +1363,8 @@ pub fn prepare_release_bundle(
         "required_secret_files": required_secrets_json,
         "external_shared_resources": external_resources_json,
         "advisory_warnings": advisory_warnings,
+        "image_digests_lock": "deploy/image-digests.lock.json",
+        "image_digests": image_digest_entries,
         "deploy_entry": {
             "compose_file": "deploy/docker-compose.prod.yml",
             "init_env_script": "deploy/init-env.sh",
@@ -1304,8 +1389,17 @@ pub fn prepare_release_bundle(
         "runtime_kind": plan.runtime_kind,
         "backup_dir": backup_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
         "advisory_warnings": advisory_warnings,
+        "image_digests": image_digest_entries,
         "preflight": preflight
     }))
+}
+
+pub fn prepare_release_bundle(
+    project_root: &Path,
+    project: &WpmmccProject,
+    version: &str,
+) -> Result<serde_json::Value, String> {
+    prepare_release_bundle_with_docker(project_root, project, version, None)
 }
 
 /// Enforce release preflight, refresh `releases/v<version>/`, pack it into a standalone
@@ -1316,7 +1410,18 @@ pub fn export_release_archive(
     project: &WpmmccProject,
     version: &str,
 ) -> Result<serde_json::Value, String> {
-    let bundle = prepare_release_bundle(project_root, project, version)?;
+    export_release_archive_with_docker(project_root, project, version, None)
+}
+
+/// Export standalone offline release archive while querying an explicit `docker` CLI binary
+/// (e.g. managed `.wpmmcc-dev/bin/docker`) so `deploy/image-digests.lock.json` captures `RepoDigests`.
+pub fn export_release_archive_with_docker(
+    project_root: &Path,
+    project: &WpmmccProject,
+    version: &str,
+    docker_bin: Option<&Path>,
+) -> Result<serde_json::Value, String> {
+    let bundle = prepare_release_bundle_with_docker(project_root, project, version, docker_bin)?;
     let clean_ver = bundle["version"]
         .as_str()
         .unwrap_or_else(|| version.trim().trim_start_matches('v'))
@@ -2013,8 +2118,9 @@ fn build_monorepo_fullstack_plan(
             };
 
             let df = format!(
-                "# Generated by wpmmcc-dev (monorepo-api-python / {profile})\nFROM python:{python_ver}-slim\nARG PIP_INDEX_URL\nWORKDIR /app\nCOPY app/ /app/\n{install_step}RUN useradd -r -u 10001 -m appuser && chown -R appuser:appuser /app\nENV PYTHONUNBUFFERED=1\nENV HOST=0.0.0.0\nENV BIND_HOST=0.0.0.0\nENV PORT=8080\nEXPOSE 8080\nUSER appuser\n{api_cmd}\n",
+                "# Generated by wpmmcc-dev (monorepo-api-python / {profile})\nFROM python:{python_ver}-slim\nARG PIP_INDEX_URL\n{apt_step}WORKDIR /app\nCOPY app/ /app/\n{install_step}RUN useradd -r -u 10001 -m appuser && chown -R appuser:appuser /app\nENV PYTHONUNBUFFERED=1\nENV HOST=0.0.0.0\nENV BIND_HOST=0.0.0.0\nENV PORT=8080\nEXPOSE 8080\nUSER appuser\n{api_cmd}\n",
                 profile = project.profile.as_str(),
+                apt_step = optional_debian_apt_mirror_step(),
             );
             let hc = r#"["CMD-SHELL", "python3 -c \"import os, urllib.request; p = os.environ.get('PORT', '8080'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=3)\""]"#;
             (df, hc)
@@ -2049,8 +2155,9 @@ fn build_monorepo_fullstack_plan(
                 "."
             };
             let df = format!(
-                "# Generated by wpmmcc-dev (monorepo-api-go / {profile})\nFROM golang:1.22-alpine AS builder\nARG GOPROXY\nWORKDIR /src\nCOPY app/services/api/ /src/\nRUN go mod download && CGO_ENABLED=0 GOOS=linux go build -o /out/api {build_pkg}\n\nFROM alpine:3.20\nWORKDIR /app\nRUN adduser -D -u 10001 appuser\nCOPY --from=builder /out/api /usr/local/bin/api\nRUN chown -R appuser:appuser /app\nENV HOST=0.0.0.0\nENV BIND_HOST=0.0.0.0\nENV PORT=8080\nEXPOSE 8080\nUSER appuser\nCMD [\"/usr/local/bin/api\"]\n",
+                "# Generated by wpmmcc-dev (monorepo-api-go / {profile})\nFROM golang:1.22-alpine AS builder\nARG GOPROXY\n{alpine_step}WORKDIR /src\nCOPY app/services/api/ /src/\nRUN go mod download && CGO_ENABLED=0 GOOS=linux go build -o /out/api {build_pkg}\n\nFROM alpine:3.20\n{alpine_step}WORKDIR /app\nRUN adduser -D -u 10001 appuser\nCOPY --from=builder /out/api /usr/local/bin/api\nRUN chown -R appuser:appuser /app\nENV HOST=0.0.0.0\nENV BIND_HOST=0.0.0.0\nENV PORT=8080\nEXPOSE 8080\nUSER appuser\nCMD [\"/usr/local/bin/api\"]\n",
                 profile = project.profile.as_str(),
+                alpine_step = optional_alpine_apk_mirror_step(),
             );
             let hc = r#"["CMD-SHELL", "wget -qO- http://127.0.0.1:${PORT:-8080}/health >/dev/null 2>&1 || exit 1"]"#;
             (df, hc)
@@ -5073,8 +5180,9 @@ fn render_js_dockerfile_and_healthcheck(
         ""
     };
     let df = format!(
-        "# Generated by wpmmcc-dev ({header_kind} / {profile} / pm={pm_name})\nFROM {base_image}\nARG NPM_CONFIG_REGISTRY\nWORKDIR /app\n{copy_and_install}RUN chown -R {user_name}:{user_name} /app\nENV NODE_ENV=production\n{host_env}ENV PORT=8080\nEXPOSE 8080\nUSER {user_name}\n{cmd_line}\n",
+        "# Generated by wpmmcc-dev ({header_kind} / {profile} / pm={pm_name})\nFROM {base_image}\nARG NPM_CONFIG_REGISTRY\n{alpine_step}WORKDIR /app\n{copy_and_install}RUN chown -R {user_name}:{user_name} /app\nENV NODE_ENV=production\n{host_env}ENV PORT=8080\nEXPOSE 8080\nUSER {user_name}\n{cmd_line}\n",
         pm_name = pm.as_str(),
+        alpine_step = optional_alpine_apk_mirror_step(),
     );
     (df, hc)
 }
@@ -5250,6 +5358,16 @@ fn render_fullstack_nginx_conf() -> String {
     .to_string()
 }
 
+fn optional_debian_apt_mirror_step() -> &'static str {
+    "ARG APT_MIRROR\n\
+     RUN if [ -n \"$APT_MIRROR\" ]; then M=\"$(printf '%s' \"$APT_MIRROR\" | sed 's|https\\?://||; s|/.*||')\"; find /etc/apt -name '*.list' -o -name '*.sources' 2>/dev/null | xargs -r sed -i \"s|deb.debian.org|${M}|g; s|security.debian.org|${M}|g; s|archive.ubuntu.com|${M}|g; s|security.ubuntu.com|${M}|g; s|ports.ubuntu.com|${M}|g\"; fi\n"
+}
+
+fn optional_alpine_apk_mirror_step() -> &'static str {
+    "ARG ALPINE_MIRROR\n\
+     RUN if [ -n \"$ALPINE_MIRROR\" ]; then M=\"$(printf '%s' \"$ALPINE_MIRROR\" | sed 's|https\\?://||; s|/.*||')\"; sed -i \"s|dl-cdn.alpinelinux.org|${M}|g\" /etc/apk/repositories; fi\n"
+}
+
 fn render_nginx_dockerfile(kind: &str, profile: &str, assets: &str) -> String {
     format!(
         "# Generated by wpmmcc-dev ({kind} / {profile})\n\
@@ -5359,8 +5477,9 @@ fn detect_python_plan(
         .map(String::as_str)
         .unwrap_or("3.12");
     let dockerfile = format!(
-        "# Generated by wpmmcc-dev (python / {profile})\nFROM python:{python_ver}-slim\nARG PIP_INDEX_URL\nWORKDIR /app\nCOPY app/ /app/\n{install_step}RUN useradd -r -u 10001 -m appuser && chown -R appuser:appuser /app\nENV PYTHONUNBUFFERED=1\nENV HOST=0.0.0.0\nENV BIND_HOST=0.0.0.0\nENV PORT=8080\nEXPOSE 8080\nUSER appuser\n{cmd_line}\n",
+        "# Generated by wpmmcc-dev (python / {profile})\nFROM python:{python_ver}-slim\nARG PIP_INDEX_URL\n{apt_step}WORKDIR /app\nCOPY app/ /app/\n{install_step}RUN useradd -r -u 10001 -m appuser && chown -R appuser:appuser /app\nENV PYTHONUNBUFFERED=1\nENV HOST=0.0.0.0\nENV BIND_HOST=0.0.0.0\nENV PORT=8080\nEXPOSE 8080\nUSER appuser\n{cmd_line}\n",
         profile = project.profile.as_str(),
+        apt_step = optional_debian_apt_mirror_step(),
     );
 
     let healthcheck = if is_http {
@@ -5438,8 +5557,9 @@ fn build_rust_plan(
     let bin_name = extract_cargo_pkg_name(&raw).unwrap_or_else(|| project.slug.clone());
 
     let dockerfile = format!(
-        "# Generated by wpmmcc-dev (rust / {profile})\nFROM rust:1-slim AS builder\nARG CARGO_REGISTRIES_CRATES_IO_PROTOCOL\nARG CARGO_REGISTRIES_CRATES_IO_INDEX\nWORKDIR /src\nCOPY app/ /src/\nRUN cargo build --release\n\nFROM debian:bookworm-slim\nWORKDIR /app\nCOPY --from=builder /src/target/release/{bin_name} /usr/local/bin/{bin_name}\nRUN useradd -r -u 10001 -m appuser && chown -R appuser:appuser /app\nENV APP_ENV=production\nENV PORT=8080\nEXPOSE 8080\nUSER appuser\nCMD [\"/usr/local/bin/{bin_name}\"]\n",
+        "# Generated by wpmmcc-dev (rust / {profile})\nFROM rust:1-slim AS builder\nARG CARGO_REGISTRIES_CRATES_IO_PROTOCOL\nARG CARGO_REGISTRIES_CRATES_IO_INDEX\n{apt_step}WORKDIR /src\nCOPY app/ /src/\nRUN cargo build --release\n\nFROM debian:bookworm-slim\n{apt_step}WORKDIR /app\nCOPY --from=builder /src/target/release/{bin_name} /usr/local/bin/{bin_name}\nRUN useradd -r -u 10001 -m appuser && chown -R appuser:appuser /app\nENV APP_ENV=production\nENV PORT=8080\nEXPOSE 8080\nUSER appuser\nCMD [\"/usr/local/bin/{bin_name}\"]\n",
         profile = project.profile.as_str(),
+        apt_step = optional_debian_apt_mirror_step(),
     );
     let healthcheck =
         r#"["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/${PORT:-8080}' || exit 1"]"#;
@@ -6457,7 +6577,9 @@ docker compose -p {ns} --env-file .env -f deploy/docker-compose.prod.yml up -d -
 docker compose -p {ns} --env-file .env -f deploy/docker-compose.prod.yml build \\\n\
   --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \\\n\
   --build-arg NPM_CONFIG_REGISTRY=https://registry.npmmirror.com \\\n\
-  --build-arg GOPROXY=https://goproxy.cn,direct\n\
+  --build-arg GOPROXY=https://goproxy.cn,direct \\\n\
+  --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \\\n\
+  --build-arg ALPINE_MIRROR=mirrors.tuna.tsinghua.edu.cn\n\
 ```\n\
 ### 3.2 1Panel 面板离线导入\n\
 1. 在 1Panel「主机 -> 文件」上传 `{ns}-v{version}-delivery.tar.gz` 并解压至 `/opt/1panel/apps/{ns}/v{version}`；\n\
@@ -9417,9 +9539,13 @@ health_url = "http://127.0.0.1:11434/api/tags"
         prepare_release_bundle(&py_dir, &sample_project(), "1.0.0").unwrap();
         let py_df = fs::read_to_string(py_dir.join("releases/v1.0.0/deploy/Dockerfile")).unwrap();
         assert!(py_df.contains("\nARG PIP_INDEX_URL\n"));
+        assert!(py_df.contains("\nARG APT_MIRROR\n"));
         assert!(!py_df.contains("PIP_INDEX_URL="));
+        assert!(!py_df.contains("APT_MIRROR="));
         let deploy_md = fs::read_to_string(py_dir.join("releases/v1.0.0/DEPLOY.md")).unwrap();
         assert!(deploy_md.contains("--build-arg PIP_INDEX_URL="));
+        assert!(deploy_md.contains("--build-arg APT_MIRROR="));
+        assert!(deploy_md.contains("--build-arg ALPINE_MIRROR="));
         let _ = fs::remove_dir_all(py_dir);
 
         // Node
@@ -9434,7 +9560,9 @@ health_url = "http://127.0.0.1:11434/api/tags"
         let node_df =
             fs::read_to_string(node_dir.join("releases/v1.0.0/deploy/Dockerfile")).unwrap();
         assert!(node_df.contains("\nARG NPM_CONFIG_REGISTRY\n"));
+        assert!(node_df.contains("\nARG ALPINE_MIRROR\n"));
         assert!(!node_df.contains("NPM_CONFIG_REGISTRY="));
+        assert!(!node_df.contains("ALPINE_MIRROR="));
         let _ = fs::remove_dir_all(node_dir);
 
         // Rust
@@ -9450,6 +9578,7 @@ health_url = "http://127.0.0.1:11434/api/tags"
         let rs_df = fs::read_to_string(rs_dir.join("releases/v1.0.0/deploy/Dockerfile")).unwrap();
         assert!(rs_df.contains("\nARG CARGO_REGISTRIES_CRATES_IO_PROTOCOL\n"));
         assert!(rs_df.contains("\nARG CARGO_REGISTRIES_CRATES_IO_INDEX\n"));
+        assert!(rs_df.contains("\nARG APT_MIRROR\n"));
         let _ = fs::remove_dir_all(rs_dir);
 
         // Go monorepo
@@ -9477,6 +9606,65 @@ health_url = "http://127.0.0.1:11434/api/tags"
         let go_df =
             fs::read_to_string(go_mono.join("releases/v1.0.0/deploy/Dockerfile.api")).unwrap();
         assert!(go_df.contains("\nARG GOPROXY\n"));
+        assert!(go_df.contains("\nARG ALPINE_MIRROR\n"));
         let _ = fs::remove_dir_all(go_mono);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_bundle_pins_local_docker_repo_digests_into_image_digests_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("digest-lock");
+        fs::create_dir_all(dir.join("deploy")).unwrap();
+        fs::write(
+            dir.join("deploy/docker-compose.yml"),
+            "services:\n  db:\n    image: docker.io/library/postgres:16-alpine\n    restart: unless-stopped\n",
+        )
+        .unwrap();
+
+        let fake_docker = dir.join("fake-docker");
+        fs::write(
+            &fake_docker,
+            "#!/bin/sh\necho '[\"docker.io/library/postgres@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"]'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = prepare_release_bundle_with_docker(
+            &dir,
+            &sample_project(),
+            "1.0.0",
+            Some(&fake_docker),
+        )
+        .unwrap();
+        assert_eq!(out["image_digests"][0]["pinned"], true);
+        assert_eq!(
+            out["image_digests"][0]["pinned_digest"],
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+
+        let lock_file: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("releases/v1.0.0/deploy/image-digests.lock.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            lock_file["images"][0]["image"],
+            "docker.io/library/postgres:16-alpine"
+        );
+        assert_eq!(lock_file["images"][0]["pinned"], true);
+
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(dir.join("releases/v1.0.0/release-manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest["image_digests_lock"],
+            "deploy/image-digests.lock.json"
+        );
+        assert_eq!(manifest["image_digests"][0]["pinned"], true);
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

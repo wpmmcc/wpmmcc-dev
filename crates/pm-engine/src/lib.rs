@@ -228,7 +228,8 @@ pub fn render_agents_md(
          1. 起步先调用 `get_project_brief`（或 `wpmmcc-dev brief --json`）获取项目启动卡、项目宪法与待办上下文。\n\
          2. `standards/constitution.md`、`wpmmcc.json` 与 `.env*` 为人类只读红线，禁止改写或读取真实密钥。\n\
          3. 需求未冻结前可通过 `request_user_decision` 向用户发起白话选择题，再调用 `manage_spec` 起草规格书；规格冻结后变更请走 `propose_delta`。\n\
-         4. 提测时请调用 `submit_for_testing` 并附带 3~5 条白话验收步骤，由用户在桌面端逐条勾选确认完成。\n"
+         4. 提测时请调用 `submit_for_testing` 并附带 3~5 条白话验收步骤，由用户在桌面端逐条勾选确认完成。\n\
+         5. 若 `get_project_brief` 返回了 `remote_deploy_summary`，说明人类已在桌面端配置远程部署凭据（Vault 代持，零明文泄漏）；Agent 可调 `wpmmcc-dev remote probe`（L0）、`remote logs`（L0 脱敏）、`remote plan propose`（L1 提案），并在已获 Staging 限时租约或人类 `--ui-ticket` 时触发受控发布。\n"
     )
 }
 
@@ -376,6 +377,12 @@ pub fn is_workspace_excluded(rel_posix: &str) -> bool {
         }
     }
     let file_name = segments.last().copied().unwrap_or("");
+    if matches!(
+        file_name,
+        "remote-plan.json" | "remote-targets.json" | "remote-plan-deltas"
+    ) {
+        return true;
+    }
     is_secret_env_filename(file_name)
 }
 
@@ -693,6 +700,10 @@ mod tests {
         assert!(is_agent_project_config_path("opencode.jsonc"));
         assert!(is_agent_project_config_path(".agents/plugins/wpmmcc-dev/mcp_config.json"));
         assert!(is_workspace_excluded(".cursor/mcp.json"));
+        // Secret-Broker remote plan/targets must never enter .tplpkg (G0).
+        assert!(is_workspace_excluded(".wpmmcc-dev/remote-plan.json"));
+        assert!(is_workspace_excluded("remote-targets.json"));
+        assert!(is_workspace_excluded(".wpmmcc-dev/remote-plan-deltas/p1.json"));
         // Skills remain packable.
         assert!(!is_agent_project_config_path(
             ".agents/skills/wpmmcc-workflow/SKILL.md"
@@ -855,6 +866,9 @@ mod tests {
             page_url: None,
             expected_behavior: None,
             repro_steps: None,
+            source_card_id: None,
+            source_step: None,
+            fix_baseline_commit: None,
             created_at: Utc::now().to_rfc3339(),
             updated_at: Utc::now().to_rfc3339(),
         };

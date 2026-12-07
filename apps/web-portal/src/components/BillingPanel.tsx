@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import QRCode from "qrcode";
 import {
   Check,
   Copy,
@@ -24,7 +25,7 @@ import {
 interface Props {
   apiBase: string;
   token: string | null;
-  onRefreshPortal: () => Promise<void>;
+  onRefreshPortal: () => Promise<boolean | void>;
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
 }
 
@@ -94,11 +95,12 @@ export default function BillingPanel({
   const [activeReceipt, setActiveReceipt] = useState<BillingReceipt | null>(null);
   const [loadingReceiptId, setLoadingReceiptId] = useState<string | null>(null);
   const [copiedUri, setCopiedUri] = useState(false);
+  const [localQrDataUrl, setLocalQrDataUrl] = useState<string | null>(null);
 
-  const loadOrders = async (activeTok: string | null = token) => {
+  const loadOrders = async (activeTok: string | null = token): Promise<boolean> => {
     if (!activeTok) {
       setOrders([]);
-      return;
+      return true;
     }
     setLoadingOrders(true);
     try {
@@ -108,15 +110,41 @@ export default function BillingPanel({
         activeTok
       );
       setOrders(Array.isArray(resp.orders) ? resp.orders : []);
+      return true;
     } catch (err) {
       onNotify(
         err instanceof Error ? `加载订单列表失败：${err.message}` : "加载订单列表失败",
         "error"
       );
+      return false;
     } finally {
       setLoadingOrders(false);
     }
   };
+
+  useEffect(() => {
+    let cancelled = false;
+    const uri = checkoutModal?.qr_code_url?.trim() || "";
+    if (!uri || isImageUrl(uri)) {
+      setLocalQrDataUrl(null);
+      return;
+    }
+    void QRCode.toDataURL(uri, { width: 200, margin: 1 })
+      .then((url) => {
+        if (!cancelled) setLocalQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setLocalQrDataUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [checkoutModal?.qr_code_url]);
+
+  const checkoutOrderStatus = useMemo(() => {
+    if (!checkoutModal?.order_id) return null;
+    return orders.find((o) => o.order_id === checkoutModal.order_id)?.status ?? null;
+  }, [checkoutModal?.order_id, orders]);
 
   useEffect(() => {
     if (token) {
@@ -214,8 +242,33 @@ export default function BillingPanel({
   };
 
   const handleRefreshPaymentStatus = async () => {
-    await Promise.all([loadOrders(token), onRefreshPortal()]);
-    onNotify("已同步最新订单状态与账户配额。", "info");
+    let portalOk = false;
+    try {
+      const result = await onRefreshPortal();
+      // Support both void and boolean-returning refresh helpers (F02/F03).
+      portalOk = result === undefined ? true : Boolean(result);
+    } catch {
+      portalOk = false;
+    }
+    const ordersOk = await loadOrders(token);
+    if (ordersOk && portalOk) {
+      onNotify("已同步最新订单状态与账户配额。", "success");
+    } else if (!ordersOk && !portalOk) {
+      onNotify(
+        "同步失败：订单与账户状态均未取得新响应；当前仍显示上次数据。",
+        "error"
+      );
+    } else if (!ordersOk) {
+      onNotify(
+        "账户状态可能已刷新，但订单列表未更新；当前订单仍为上次数据。",
+        "error"
+      );
+    } else {
+      onNotify(
+        "订单列表已刷新，但账户配额未取得新响应；配额可能仍为上次数据。",
+        "error"
+      );
+    }
   };
 
   const isCnyProvider = provider === "alipay" || provider === "wechat_pay";
@@ -556,13 +609,24 @@ export default function BillingPanel({
                   <QrCode className="h-4 w-4 text-emerald-600" />
                   <span>扫码 / Pay URI 支付凭据（qr_code_url）</span>
                 </div>
-                {isImageUrl(checkoutModal.qr_code_url) && (
+                {(isImageUrl(checkoutModal.qr_code_url) || localQrDataUrl) && (
                   <div className="flex justify-center rounded-lg border border-slate-100 bg-white p-3">
                     <img
-                      src={checkoutModal.qr_code_url}
+                      src={
+                        isImageUrl(checkoutModal.qr_code_url)
+                          ? checkoutModal.qr_code_url
+                          : localQrDataUrl || ""
+                      }
                       alt="支付二维码"
                       className="h-40 w-40 object-contain"
                     />
+                  </div>
+                )}
+                {checkoutOrderStatus && (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700">
+                    当前订单状态：
+                    <span className="ml-1 font-semibold">{checkoutOrderStatus}</span>
+                    （刷新后无需关闭弹窗即可核对是否已支付）
                   </div>
                 )}
                 <div className="break-all rounded-lg bg-slate-900 p-2.5 font-mono text-[11px] text-emerald-300">

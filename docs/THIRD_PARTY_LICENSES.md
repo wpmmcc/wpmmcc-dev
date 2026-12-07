@@ -6,8 +6,8 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 
 | Check | Result | Policy |
 | --- | --- | --- |
-| Total Resolved Third-Party Rust Crates | `654` | Workspace members excluded |
-| Unique SPDX License Expressions | `37` | Verified against `deny.toml` permissive allowlist |
+| Total Resolved Third-Party Rust Crates | `734` | Workspace members excluded |
+| Unique SPDX License Expressions | `38` | Verified against `deny.toml` permissive allowlist |
 | Banned OpenSSL Crates (`openssl`, `openssl-sys`) | `0` | Must equal `0` (pure `rustls` + `ring`) |
 | Banned Copyleft Dependencies (`GPL` / `AGPL` / `SSPL` required) | `0` | Must equal `0` |
 
@@ -15,17 +15,17 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 
 | License Expression | Crate Count |
 | --- | ---: |
-| `MIT OR Apache-2.0` | 302 |
-| `MIT` | 151 |
-| `Apache-2.0 OR MIT` | 62 |
+| `MIT OR Apache-2.0` | 333 |
+| `MIT` | 153 |
+| `Apache-2.0 OR MIT` | 98 |
+| `MIT/Apache-2.0` | 22 |
 | `Zlib OR Apache-2.0 OR MIT` | 21 |
-| `MIT/Apache-2.0` | 19 |
 | `Unicode-3.0` | 18 |
 | `Unlicense OR MIT` | 14 |
+| `Apache-2.0` | 10 |
+| `BSD-3-Clause` | 7 |
 | `MPL-2.0` | 7 |
-| `Apache-2.0` | 5 |
 | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | 5 |
-| `BSD-3-Clause` | 5 |
 | `ISC` | 5 |
 | `(MIT OR Apache-2.0) AND Unicode-3.0` | 3 |
 | `Apache-2.0 OR ISC OR MIT` | 3 |
@@ -52,12 +52,16 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `CC0-1.0` | 1 |
 | `CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception` | 1 |
 | `MIT AND BSD-3-Clause` | 1 |
+| `MIT OR Apache-2.0 OR BSD-1-Clause` | 1 |
 
 ## Resolved Third-Party Rust Crates
 
 | Crate | Version | License | Repository |
 | --- | --- | --- | --- |
 | `adler2` | `2.0.1` | `0BSD OR MIT OR Apache-2.0` | https://github.com/oyvindln/adler2 |
+| `aead` | `0.6.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
+| `aes` | `0.9.4` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/block-ciphers |
+| `aes-gcm` | `0.11.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/AEADs |
 | `aho-corasick` | `1.1.5` | `Unlicense OR MIT` | https://github.com/BurntSushi/aho-corasick |
 | `alloc-no-stdlib` | `3.0.0` | `BSD-3-Clause` | https://github.com/dropbox/rust-alloc-no-stdlib |
 | `alloc-stdlib` | `0.3.0` | `BSD-3-Clause` | https://github.com/dropbox/rust-alloc-no-stdlib |
@@ -69,6 +73,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `anstyle-query` | `1.1.5` | `MIT OR Apache-2.0` | https://github.com/rust-cli/anstyle.git |
 | `anstyle-wincon` | `3.0.11` | `MIT OR Apache-2.0` | https://github.com/rust-cli/anstyle.git |
 | `anyhow` | `1.0.105` | `MIT OR Apache-2.0` | https://github.com/dtolnay/anyhow |
+| `argon2` | `0.6.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/password-hashes |
 | `arrayvec` | `0.7.9` | `MIT OR Apache-2.0` | https://github.com/bluss/arrayvec |
 | `async-broadcast` | `0.7.2` | `MIT OR Apache-2.0` | https://github.com/smol-rs/async-broadcast |
 | `async-channel` | `2.5.0` | `Apache-2.0 OR MIT` | https://github.com/smol-rs/async-channel |
@@ -87,20 +92,26 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `autocfg` | `1.5.1` | `Apache-2.0 OR MIT` | https://github.com/cuviper/autocfg |
 | `axum` | `0.8.9` | `MIT` | https://github.com/tokio-rs/axum |
 | `axum-core` | `0.5.6` | `MIT` | https://github.com/tokio-rs/axum |
+| `base16ct` | `1.0.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
 | `base64` | `0.21.7` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
 | `base64` | `0.22.1` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
 | `base64` | `0.23.1` | `MIT OR Apache-2.0` | https://github.com/marshallpierce/rust-base64 |
+| `base64ct` | `1.8.3` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
+| `bcrypt-pbkdf` | `0.11.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/password-hashes |
 | `bit-set` | `0.11.1` | `Apache-2.0 OR MIT` | https://github.com/contain-rs/bit-vec |
 | `bit-set` | `0.8.0` | `Apache-2.0 OR MIT` | https://github.com/contain-rs/bit-set |
 | `bit-vec` | `0.10.2` | `Apache-2.0 OR MIT` | https://github.com/contain-rs/bit-vec |
 | `bit-vec` | `0.8.0` | `Apache-2.0 OR MIT` | https://github.com/contain-rs/bit-vec |
 | `bitflags` | `1.3.2` | `MIT/Apache-2.0` | https://github.com/bitflags/bitflags |
 | `bitflags` | `2.13.2` | `MIT OR Apache-2.0` | https://github.com/bitflags/bitflags |
+| `blake2` | `0.11.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
 | `blake3` | `1.8.8` | `CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception` | https://github.com/BLAKE3-team/BLAKE3 |
 | `block-buffer` | `0.10.4` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `block-buffer` | `0.12.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
+| `block-padding` | `0.4.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `block2` | `0.6.2` | `MIT` | https://github.com/madsmtm/objc2 |
 | `blocking` | `1.7.0` | `Apache-2.0 OR MIT` | https://github.com/smol-rs/blocking |
+| `blowfish` | `0.10.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/block-ciphers |
 | `brotli` | `9.1.3` | `BSD-3-Clause AND MIT` | https://github.com/dropbox/rust-brotli |
 | `brotli-decompressor` | `6.4.0` | `BSD-3-Clause/MIT` | https://github.com/dropbox/rust-brotli-decompressor |
 | `bs58` | `0.5.1` | `MIT/Apache-2.0` | https://github.com/Nullus157/bs58-rs |
@@ -114,6 +125,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `cargo-platform` | `0.1.9` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cargo |
 | `cargo_metadata` | `0.19.2` | `MIT` | https://github.com/oli-obk/cargo_metadata |
 | `cargo_toml` | `1.0.1` | `Apache-2.0 OR MIT` | https://gitlab.com/lib.rs/cargo_toml |
+| `cbc` | `0.2.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/block-modes |
 | `cc` | `1.12.0` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cc-rs |
 | `cesu8` | `1.1.0` | `Apache-2.0/MIT` | https://github.com/emk/cesu8-rs |
 | `cfb` | `0.14.0` | `MIT` | https://github.com/mdsteele/rust-cfb |
@@ -122,6 +134,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `cfg_aliases` | `0.2.2` | `MIT` | https://github.com/katharostech/cfg_aliases |
 | `chacha20` | `0.10.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/stream-ciphers |
 | `chrono` | `0.4.45` | `MIT OR Apache-2.0` | https://github.com/chronotope/chrono |
+| `cipher` | `0.5.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `clap` | `4.6.10` | `MIT OR Apache-2.0` | https://github.com/clap-rs/clap |
 | `clap_builder` | `4.6.10` | `MIT OR Apache-2.0` | https://github.com/clap-rs/clap |
 | `clap_derive` | `4.6.9` | `MIT OR Apache-2.0` | https://github.com/clap-rs/clap |
@@ -138,6 +151,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `core-foundation-sys` | `0.8.7` | `MIT OR Apache-2.0` | https://github.com/servo/core-foundation-rs |
 | `core-graphics` | `0.25.0` | `MIT OR Apache-2.0` | https://github.com/servo/core-foundation-rs |
 | `core-graphics-types` | `0.2.0` | `MIT OR Apache-2.0` | https://github.com/servo/core-foundation-rs |
+| `cpubits` | `0.1.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `cpufeatures` | `0.2.17` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `cpufeatures` | `0.3.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `crc` | `3.4.0` | `MIT OR Apache-2.0` | https://github.com/mrhooray/crc-rs.git |
@@ -146,20 +160,30 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `crossbeam-channel` | `0.5.17` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-queue` | `0.3.14` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
 | `crossbeam-utils` | `0.8.23` | `MIT OR Apache-2.0` | https://github.com/crossbeam-rs/crossbeam |
+| `crypto-bigint` | `0.7.11` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/crypto-bigint |
 | `crypto-common` | `0.1.7` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `crypto-common` | `0.2.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
+| `crypto-primes` | `0.7.2` | `Apache-2.0 OR MIT` | https://github.com/entropyxyz/crypto-primes |
 | `cssparser` | `0.37.0` | `MPL-2.0` | https://github.com/servo/rust-cssparser |
 | `cssparser` | `0.38.0` | `MPL-2.0` | https://github.com/servo/rust-cssparser |
 | `cssparser-macros` | `0.7.1` | `MPL-2.0` | https://github.com/servo/rust-cssparser |
 | `ctor` | `1.0.14` | `Apache-2.0 OR MIT` | https://github.com/mmastrac/linktime |
+| `ctr` | `0.10.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/block-modes |
 | `ctutils` | `0.4.8` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/utils |
+| `curve25519-dalek` | `5.1.0` | `BSD-3-Clause` | https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek |
+| `curve25519-dalek-derive` | `0.1.1` | `MIT/Apache-2.0` | https://github.com/dalek-cryptography/curve25519-dalek |
 | `darling` | `0.24.1` | `MIT` | https://github.com/TedDriggs/darling |
 | `darling_core` | `0.24.1` | `MIT` | https://github.com/TedDriggs/darling |
 | `darling_macro` | `0.24.1` | `MIT` | https://github.com/TedDriggs/darling |
+| `dashmap` | `6.2.1` | `MIT` | https://github.com/xacrimon/dashmap |
+| `data-encoding` | `2.11.1` | `MIT` | https://github.com/ia0/data-encoding |
 | `dbus` | `0.9.12` | `Apache-2.0/MIT` | https://github.com/diwic/dbus-rs |
+| `delegate` | `0.13.5` | `MIT OR Apache-2.0` | https://github.com/kobzol/rust-delegate |
+| `der` | `0.8.3` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
 | `deranged` | `0.5.9` | `MIT OR Apache-2.0` | https://github.com/jhpratt/deranged |
 | `derive_more` | `2.1.1` | `MIT` | https://github.com/JelteF/derive_more |
 | `derive_more-impl` | `2.1.1` | `MIT` | https://github.com/JelteF/derive_more |
+| `des` | `0.9.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/block-ciphers |
 | `digest` | `0.10.7` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `digest` | `0.11.3` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `dirs` | `6.0.0` | `MIT OR Apache-2.0` | https://github.com/soc/dirs-rs |
@@ -177,10 +201,15 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `dtoa-short` | `0.3.5` | `MPL-2.0` | https://github.com/upsuper/dtoa-short |
 | `dunce` | `1.0.5` | `CC0-1.0 OR MIT-0 OR Apache-2.0` | https://gitlab.com/kornelski/dunce |
 | `dyn-clone` | `1.0.20` | `MIT OR Apache-2.0` | https://github.com/dtolnay/dyn-clone |
+| `ecdsa` | `0.17.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/signatures |
+| `ed25519` | `3.0.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/signatures |
+| `ed25519-dalek` | `3.0.0` | `BSD-3-Clause` | https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek |
 | `either` | `1.19.0` | `MIT OR Apache-2.0` | https://github.com/rayon-rs/either |
+| `elliptic-curve` | `0.14.3` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/traits |
 | `embed-resource` | `3.0.12` | `MIT` | https://github.com/nabijaczleweli/rust-embed-resource |
 | `embed_plist` | `1.2.2` | `MIT OR Apache-2.0` | https://github.com/nvzqz/embed-plist-rs |
 | `endi` | `1.1.1` | `MIT` | https://github.com/zeenix/endi |
+| `enum_dispatch` | `0.3.13` | `MIT OR Apache-2.0` | https://gitlab.com/antonok/enum_dispatch |
 | `enumflags2` | `0.7.12` | `MIT OR Apache-2.0` | https://github.com/meithecatte/enumflags2 |
 | `enumflags2_derive` | `0.7.12` | `MIT OR Apache-2.0` | https://github.com/meithecatte/enumflags2 |
 | `equivalent` | `1.0.3` | `Apache-2.0 OR MIT` | https://github.com/indexmap-rs/equivalent |
@@ -193,6 +222,8 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `fallible-streaming-iterator` | `0.1.9` | `MIT/Apache-2.0` | https://github.com/sfackler/fallible-streaming-iterator |
 | `fastrand` | `2.5.0` | `Apache-2.0 OR MIT` | https://github.com/smol-rs/fastrand |
 | `fdeflate` | `0.3.7` | `MIT OR Apache-2.0` | https://github.com/image-rs/fdeflate |
+| `ff` | `0.14.0` | `MIT/Apache-2.0` | https://github.com/zkcrypto/ff |
+| `fiat-crypto` | `0.3.0` | `MIT OR Apache-2.0 OR BSD-1-Clause` | https://github.com/mit-plv/fiat-crypto |
 | `field-offset` | `0.3.6` | `MIT OR Apache-2.0` | https://github.com/Diggsey/rust-field-offset |
 | `filetime` | `0.2.30` | `MIT/Apache-2.0` | https://github.com/alexcrichton/filetime |
 | `find-msvc-tools` | `0.1.16` | `MIT OR Apache-2.0` | https://github.com/rust-lang/cc-rs |
@@ -226,17 +257,21 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `getrandom` | `0.2.17` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom |
 | `getrandom` | `0.3.4` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom |
 | `getrandom` | `0.4.3` | `MIT OR Apache-2.0` | https://github.com/rust-random/getrandom |
+| `ghash` | `0.6.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/universal-hashes |
 | `gio` | `0.18.4` | `MIT` | https://github.com/gtk-rs/gtk-rs-core |
 | `gio-sys` | `0.18.1` | `MIT` | https://github.com/gtk-rs/gtk-rs-core |
 | `glib` | `0.18.5` | `MIT` | https://github.com/gtk-rs/gtk-rs-core |
 | `glib-macros` | `0.18.5` | `MIT` | https://github.com/gtk-rs/gtk-rs-core |
 | `glib-sys` | `0.18.1` | `MIT` | https://github.com/gtk-rs/gtk-rs-core |
 | `glob` | `0.3.4` | `MIT OR Apache-2.0` | https://github.com/rust-lang/glob |
+| `gloo-timers` | `0.4.1` | `MIT OR Apache-2.0` | https://github.com/rustwasm/gloo/tree/master/crates/timers |
 | `gobject-sys` | `0.18.0` | `MIT` | https://github.com/gtk-rs/gtk-rs-core |
+| `group` | `0.14.0` | `MIT/Apache-2.0` | https://github.com/zkcrypto/group |
 | `gtk` | `0.18.2` | `MIT` | https://github.com/gtk-rs/gtk3-rs |
 | `gtk-sys` | `0.18.2` | `MIT` | https://github.com/gtk-rs/gtk3-rs |
 | `gtk3-macros` | `0.18.2` | `MIT` | https://github.com/gtk-rs/gtk3-rs |
 | `hashbrown` | `0.12.3` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
+| `hashbrown` | `0.14.5` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
 | `hashbrown` | `0.16.1` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
 | `hashbrown` | `0.17.2` | `MIT OR Apache-2.0` | https://github.com/rust-lang/hashbrown |
 | `hashlink` | `0.11.1` | `MIT OR Apache-2.0` | https://github.com/djc/hashlink |
@@ -245,6 +280,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `heck` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/withoutboats/heck |
 | `hermit-abi` | `0.5.3` | `MIT OR Apache-2.0` | https://github.com/hermit-os/hermit-rs |
 | `hex` | `0.4.3` | `MIT OR Apache-2.0` | https://github.com/KokaKiwi/rust-hex |
+| `hex-literal` | `1.1.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `hkdf` | `0.13.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/KDFs/ |
 | `hmac` | `0.13.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/MACs |
 | `html5ever` | `0.39.0` | `MIT OR Apache-2.0` | https://github.com/servo/html5ever |
@@ -277,6 +313,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `Inflector` | `0.11.4` | `BSD-2-Clause` | https://github.com/whatisinternet/inflector |
 | `inotify` | `0.11.5` | `ISC` | https://github.com/hannobraun/inotify-rs |
 | `inotify-sys` | `0.1.8` | `ISC` | https://github.com/hannobraun/inotify-sys |
+| `inout` | `0.2.6` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `ipnet` | `2.12.2` | `MIT OR Apache-2.0` | https://github.com/krisprice/ipnet |
 | `is-docker` | `0.2.0` | `MIT` | https://github.com/TheLarkInn/is-docker |
 | `is-wsl` | `0.4.0` | `MIT` | https://github.com/TheLarkInn/is-wsl |
@@ -304,6 +341,8 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `js-sys` | `0.3.107` | `MIT OR Apache-2.0` | https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys |
 | `json-patch` | `4.2.0` | `MIT/Apache-2.0` | https://github.com/idubrov/json-patch |
 | `jsonptr` | `0.7.1` | `MIT OR Apache-2.0` | https://github.com/chanced/jsonptr |
+| `keccak` | `0.2.2` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/sponges |
+| `kem` | `0.3.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/traits |
 | `keyboard-types` | `0.8.3` | `MIT OR Apache-2.0` | https://github.com/rust-windowing/keyboard-types |
 | `keyring` | `3.6.3` | `MIT OR Apache-2.0` | https://github.com/hwchen/keyring-rs.git |
 | `kqueue` | `1.2.1` | `MIT` | https://gitlab.com/rust-kqueue/rust-kqueue |
@@ -328,6 +367,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `matchers` | `0.2.0` | `MIT` | https://github.com/hawkw/matchers |
 | `matchit` | `0.8.4` | `MIT AND BSD-3-Clause` | https://github.com/ibraheemdev/matchit |
 | `md-5` | `0.11.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
+| `md5` | `0.8.1` | `Apache-2.0 OR MIT` | https://github.com/stainless-steel/md5 |
 | `memchr` | `2.8.3` | `Unlicense OR MIT` | https://github.com/BurntSushi/memchr |
 | `memoffset` | `0.9.1` | `MIT` | https://github.com/Gilnaa/memoffset |
 | `mime` | `0.3.18` | `MIT OR Apache-2.0` | https://github.com/hyperium/mime |
@@ -335,6 +375,8 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `miniz_oxide` | `0.8.9` | `MIT OR Zlib OR Apache-2.0` | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | `miniz_oxide` | `0.9.1` | `MIT OR Zlib OR Apache-2.0` | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | `mio` | `1.2.5` | `MIT` | https://github.com/tokio-rs/mio |
+| `ml-kem` | `0.3.4` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/KEMs |
+| `module-lattice` | `0.2.4` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/KEMs |
 | `muda` | `0.20.0` | `Apache-2.0 OR MIT` | https://github.com/tauri-apps/muda |
 | `ndk` | `0.9.0` | `MIT OR Apache-2.0` | https://github.com/rust-mobile/ndk |
 | `ndk-context` | `0.1.1` | `MIT OR Apache-2.0` | https://github.com/rust-windowing/android-ndk-rs |
@@ -345,7 +387,9 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `notify-types` | `2.3.1` | `MIT OR Apache-2.0` | https://github.com/notify-rs/notify.git |
 | `ntapi` | `0.4.3` | `Apache-2.0 OR MIT` | https://github.com/MSxDOS/ntapi |
 | `nu-ansi-term` | `0.50.3` | `MIT` | https://github.com/nushell/nu-ansi-term |
+| `num-bigint` | `0.5.1` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-bigint |
 | `num-conv` | `0.2.2` | `MIT OR Apache-2.0` | https://github.com/jhpratt/num-conv |
+| `num-integer` | `0.1.47` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-integer |
 | `num-traits` | `0.2.19` | `MIT OR Apache-2.0` | https://github.com/rust-num/num-traits |
 | `num_enum` | `0.7.6` | `BSD-3-Clause OR MIT OR Apache-2.0` | https://github.com/illicitonion/num_enum |
 | `num_enum_derive` | `0.7.6` | `BSD-3-Clause OR MIT OR Apache-2.0` | https://github.com/illicitonion/num_enum |
@@ -377,14 +421,22 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `option-ext` | `0.2.0` | `MPL-2.0` | https://github.com/soc/option-ext.git |
 | `ordered-stream` | `0.2.0` | `MIT OR Apache-2.0` | https://github.com/danieldg/ordered-stream |
 | `osakit` | `0.3.1` | `MIT OR Apache-2.0` | https://github.com/mdevils/rust-osakit |
+| `p256` | `0.14.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/elliptic-curves |
+| `p384` | `0.14.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/elliptic-curves |
+| `p521` | `0.14.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/elliptic-curves |
+| `pageant` | `0.2.5` | `Apache-2.0` | https://github.com/warp-tech/russh |
 | `pango` | `0.18.3` | `MIT` | https://github.com/gtk-rs/gtk-rs-core |
 | `pango-sys` | `0.18.0` | `MIT` | https://github.com/gtk-rs/gtk-rs-core |
 | `parking` | `2.2.1` | `Apache-2.0 OR MIT` | https://github.com/smol-rs/parking |
 | `parking_lot` | `0.12.5` | `MIT OR Apache-2.0` | https://github.com/Amanieu/parking_lot |
 | `parking_lot_core` | `0.9.12` | `MIT OR Apache-2.0` | https://github.com/Amanieu/parking_lot |
+| `password-hash` | `0.6.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `paste` | `1.0.15` | `MIT OR Apache-2.0` | https://github.com/dtolnay/paste |
 | `pastey` | `0.2.3` | `MIT OR Apache-2.0` | https://github.com/as1100k/pastey |
+| `pbkdf2` | `0.13.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/password-hashes |
+| `pem-rfc7468` | `1.0.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
 | `percent-encoding` | `2.3.2` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url/ |
+| `phc` | `0.6.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
 | `phf` | `0.13.1` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `phf` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `phf_codegen` | `0.13.1` | `MIT` | https://github.com/rust-phf/rust-phf |
@@ -397,15 +449,22 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `phf_shared` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `pin-project-lite` | `0.2.18` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/pin-project-lite |
 | `piper` | `0.2.5` | `MIT OR Apache-2.0` | https://github.com/smol-rs/piper |
+| `pkcs1` | `0.8.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
+| `pkcs5` | `0.8.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
+| `pkcs8` | `0.11.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
 | `pkg-config` | `0.3.34` | `MIT OR Apache-2.0` | https://github.com/rust-lang/pkg-config-rs |
 | `plist` | `1.10.5` | `MIT` | https://github.com/ebarnard/rust-plist/ |
 | `png` | `0.18.1` | `MIT OR Apache-2.0` | https://github.com/image-rs/image-png |
 | `polling` | `3.11.0` | `Apache-2.0 OR MIT` | https://github.com/smol-rs/polling |
+| `poly1305` | `0.9.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/universal-hashes |
+| `polyval` | `0.7.3` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/universal-hashes |
 | `portable-atomic` | `1.15.0` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/portable-atomic |
 | `portable-atomic-util` | `0.2.8` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/portable-atomic-util |
 | `potential_utf` | `0.1.6` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `powerfmt` | `0.2.1` | `MIT OR Apache-2.0` | https://github.com/jhpratt/powerfmt |
 | `precomputed-hash` | `0.1.1` | `MIT` | https://github.com/emilio/precomputed-hash |
+| `primefield` | `0.14.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/elliptic-curves |
+| `primeorder` | `0.14.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/elliptic-curves |
 | `proc-macro-crate` | `1.3.1` | `MIT OR Apache-2.0` | https://github.com/bkchr/proc-macro-crate |
 | `proc-macro-crate` | `2.0.0` | `MIT OR Apache-2.0` | https://github.com/bkchr/proc-macro-crate |
 | `proc-macro-crate` | `3.5.0` | `MIT OR Apache-2.0` | https://github.com/bkchr/proc-macro-crate |
@@ -432,12 +491,18 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `regex-syntax` | `0.8.12` | `MIT OR Apache-2.0` | https://github.com/rust-lang/regex |
 | `reqwest` | `0.12.28` | `MIT OR Apache-2.0` | https://github.com/seanmonstar/reqwest |
 | `reqwest` | `0.13.5` | `MIT OR Apache-2.0` | https://github.com/seanmonstar/reqwest |
+| `rfc6979` | `0.6.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/signatures |
 | `rfd` | `0.17.2` | `MIT` | https://github.com/PolyMeilex/rfd |
 | `ring` | `0.17.14` | `Apache-2.0 AND ISC` | https://github.com/briansmith/ring |
 | `rmcp` | `3.12.0` | `Apache-2.0` | https://github.com/modelcontextprotocol/rust-sdk/ |
 | `rmcp-macros` | `3.12.0` | `Apache-2.0` | https://github.com/modelcontextprotocol/rust-sdk/ |
+| `rsa` | `0.10.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/RSA |
 | `rsqlite-vfs` | `0.2.0` | `MIT` | https://github.com/Spxg/sqlite-wasm-rs |
 | `rusqlite` | `0.43.0` | `MIT` | https://github.com/rusqlite/rusqlite |
+| `russh` | `0.65.4` | `Apache-2.0` | https://github.com/warp-tech/russh |
+| `russh-cryptovec` | `0.62.0` | `Apache-2.0` | https://github.com/warp-tech/russh |
+| `russh-sftp` | `4.0.0` | `Apache-2.0` | https://github.com/AspectUnk/russh-sftp |
+| `russh-util` | `0.52.0` | `Apache-2.0` | https://github.com/warp-tech/russh |
 | `rustc-hash` | `2.1.3` | `Apache-2.0 OR MIT` | https://github.com/rust-lang/rustc-hash |
 | `rustc_version` | `0.4.1` | `MIT OR Apache-2.0` | https://github.com/djc/rustc-version-rs |
 | `rustix` | `1.1.6` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/bytecodealliance/rustix |
@@ -449,6 +514,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `rustls-webpki` | `0.103.17` | `ISC` | https://github.com/rustls/webpki |
 | `rustversion` | `1.0.23` | `MIT OR Apache-2.0` | https://github.com/dtolnay/rustversion |
 | `ryu` | `1.0.23` | `Apache-2.0 OR BSL-1.0` | https://github.com/dtolnay/ryu |
+| `salsa20` | `0.11.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/stream-ciphers |
 | `same-file` | `1.0.6` | `Unlicense/MIT` | https://github.com/BurntSushi/same-file |
 | `schannel` | `0.1.30` | `MIT` | https://github.com/steffengy/schannel-rs |
 | `schemars` | `0.8.22` | `MIT` | https://github.com/GREsau/schemars |
@@ -457,6 +523,8 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `schemars_derive` | `0.8.22` | `MIT` | https://github.com/GREsau/schemars |
 | `schemars_derive` | `1.2.3` | `MIT` | https://github.com/GREsau/schemars |
 | `scopeguard` | `1.2.0` | `MIT OR Apache-2.0` | https://github.com/bluss/scopeguard |
+| `scrypt` | `0.12.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/password-hashes |
+| `sec1` | `0.8.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
 | `security-framework` | `2.11.1` | `MIT OR Apache-2.0` | https://github.com/kornelski/rust-security-framework |
 | `security-framework` | `3.7.0` | `MIT OR Apache-2.0` | https://github.com/kornelski/rust-security-framework |
 | `security-framework-sys` | `2.17.0` | `MIT OR Apache-2.0` | https://github.com/kornelski/rust-security-framework |
@@ -465,6 +533,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `semver` | `1.0.28` | `MIT OR Apache-2.0` | https://github.com/dtolnay/semver |
 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde-untagged` | `0.1.9` | `MIT OR Apache-2.0` | https://github.com/dtolnay/serde-untagged |
+| `serde_bytes` | `0.11.19` | `MIT OR Apache-2.0` | https://github.com/serde-rs/bytes |
 | `serde_core` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde_derive` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde_derive_internals` | `0.29.1` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
@@ -477,15 +546,20 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `serde_urlencoded` | `0.7.1` | `MIT/Apache-2.0` | https://github.com/nox/serde_urlencoded |
 | `serde_with` | `3.25.0` | `MIT OR Apache-2.0` | https://github.com/jonasbb/serde_with/ |
 | `serde_with_macros` | `3.25.0` | `MIT OR Apache-2.0` | https://github.com/jonasbb/serde_with/ |
+| `serdect` | `0.4.3` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
 | `serialize-to-javascript` | `0.1.2` | `MIT OR Apache-2.0` | https://github.com/chippers/serialize-to-javascript |
 | `serialize-to-javascript-impl` | `0.1.2` | `MIT OR Apache-2.0` | https://github.com/chippers/serialize-to-javascript |
 | `servo_arc` | `0.4.3` | `MIT OR Apache-2.0` | https://github.com/servo/stylo |
 | `servo_arc` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/servo/stylo |
+| `sha1` | `0.11.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
 | `sha2` | `0.11.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
+| `sha3` | `0.12.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
+| `shake` | `0.1.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/XOFs |
 | `sharded-slab` | `0.1.7` | `MIT` | https://github.com/hawkw/sharded-slab |
 | `shlex` | `2.0.1` | `MIT OR Apache-2.0` | https://github.com/comex/rust-shlex |
 | `signal-hook-registry` | `1.4.8` | `MIT OR Apache-2.0` | https://github.com/vorner/signal-hook |
+| `signature` | `3.0.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/traits |
 | `simd-adler32` | `0.3.10` | `MIT` | https://github.com/mcountryman/simd-adler32 |
 | `simd_cesu8` | `1.2.0` | `Apache-2.0 OR MIT` | https://github.com/seancroach/simd_cesu8 |
 | `simdutf8` | `0.1.5` | `MIT OR Apache-2.0` | https://github.com/rusticstuff/simdutf8 |
@@ -501,12 +575,17 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `specta-serde` | `0.0.15` | `MIT` | https://github.com/specta-rs/specta |
 | `specta-typescript` | `0.0.15` | `MIT` | https://github.com/specta-rs/specta |
 | `specta-util` | `0.0.15` | `MIT` | https://github.com/specta-rs/specta |
+| `spki` | `0.8.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
+| `sponge-cursor` | `0.1.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/utils |
 | `sqlite-wasm-rs` | `0.6.3` | `MIT` | https://github.com/Spxg/sqlite-wasm-rs |
 | `sqlx` | `0.9.0` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
 | `sqlx-core` | `0.9.0` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
 | `sqlx-macros` | `0.9.0` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
 | `sqlx-macros-core` | `0.9.0` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
 | `sqlx-postgres` | `0.9.0` | `MIT OR Apache-2.0` | https://github.com/launchbadge/sqlx |
+| `ssh-cipher` | `0.3.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/SSH |
+| `ssh-encoding` | `0.3.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/SSH |
+| `ssh-key` | `0.7.0-rc.12` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/SSH |
 | `stable_deref_trait` | `1.2.1` | `MIT OR Apache-2.0` | https://github.com/storyyeller/stable_deref_trait |
 | `static_vcruntime` | `3.0.0` | `MIT OR Apache-2.0 OR Zlib` | https://github.com/ChrisDenton/static_vcruntime |
 | `string_cache` | `0.11.0` | `MIT OR Apache-2.0` | https://github.com/servo/string-cache |
@@ -595,6 +674,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `unicode-normalization` | `0.1.26` | `(MIT OR Apache-2.0) AND Unicode-3.0` | https://github.com/unicode-rs/unicode-normalization |
 | `unicode-properties` | `0.1.5` | `(MIT OR Apache-2.0) AND Unicode-3.0` | https://github.com/unicode-rs/unicode-properties |
 | `unicode-segmentation` | `1.13.3` | `MIT OR Apache-2.0` | https://github.com/unicode-rs/unicode-segmentation |
+| `universal-hash` | `0.6.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
 | `untrusted` | `0.9.0` | `ISC` | https://github.com/briansmith/untrusted |
 | `url` | `2.5.9` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url |
 | `urlpattern` | `0.6.0` | `MIT` | https://github.com/denoland/rust-urlpattern |
@@ -684,6 +764,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `winnow` | `1.0.5` | `MIT` | https://github.com/winnow-rs/winnow |
 | `winreg` | `0.56.0` | `MIT` | https://github.com/gentoo90/winreg-rs |
 | `wit-bindgen` | `0.57.1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | https://github.com/bytecodealliance/wit-bindgen |
+| `wnaf` | `0.14.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/elliptic-curves |
 | `writeable` | `0.6.4` | `Unicode-3.0` | https://github.com/unicode-org/icu4x |
 | `wry` | `0.57.4` | `Apache-2.0 OR MIT` | https://github.com/tauri-apps/wry |
 | `x11` | `2.21.0` | `MIT` | https://github.com/AltF02/x11-rs.git |

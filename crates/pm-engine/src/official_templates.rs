@@ -2982,4 +2982,70 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn official_templates_and_capability_catalog_keep_pinned_tags_and_ssot_alignment() {
+        let catalog = wpmmcc_runtime_mgr::load_capability_catalog(None)
+            .expect("embedded capability catalog must parse");
+        let mut by_repo: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for cap in &catalog.capabilities {
+            let repo = cap
+                .image
+                .rsplit_once(':')
+                .map(|(r, _)| r.to_string())
+                .unwrap_or_else(|| cap.image.clone());
+            by_repo.entry(repo).or_default().push(cap.image.clone());
+            assert!(
+                !cap.profile_affinity.is_empty(),
+                "capability `{}` must declare profile_affinity",
+                cap.capability_id
+            );
+        }
+
+        let mut inspected_images = 0usize;
+        for spec in iter_official_templates() {
+            for (rel_path, content) in spec.files {
+                if !rel_path.ends_with("docker-compose.yml")
+                    && !rel_path.ends_with("compose.yml")
+                {
+                    continue;
+                }
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if let Some(rest) = trimmed.strip_prefix("image:") {
+                        let raw_img = rest
+                            .split('#')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'');
+                        if raw_img.is_empty() || raw_img.contains("${") {
+                            continue;
+                        }
+                        inspected_images += 1;
+                        assert!(
+                            !raw_img.ends_with(":latest") && raw_img.rsplit('/').next().unwrap_or(raw_img).contains(':'),
+                            "official template `{}` declares floating/unpinned image `{raw_img}`",
+                            spec.id
+                        );
+                        let repo = raw_img
+                            .rsplit_once(':')
+                            .map(|(r, _)| r.to_string())
+                            .unwrap_or_else(|| raw_img.to_string());
+                        if let Some(catalog_imgs) = by_repo.get(&repo) {
+                            assert!(
+                                catalog_imgs.iter().any(|ci| ci == raw_img),
+                                "SSOT drift in template `{}`: image `{raw_img}` differs from capability-catalog {:?}",
+                                spec.id,
+                                catalog_imgs
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(inspected_images >= 40, "expected >= 40 official template images checked");
+    }
 }

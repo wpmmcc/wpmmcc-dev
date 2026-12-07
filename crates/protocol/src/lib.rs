@@ -141,6 +141,11 @@ pub enum ErrorCode {
     UntrustedProject,
     RecoveryRequired,
     KeyringUnavailable,
+    RemoteHostKeyMismatch,
+    RemoteAuthFailed,
+    RemoteDockerMissing,
+    PanelIpWhitelistBlocked,
+    TopologyCycleDetected,
 }
 
 /// Non-blocking soft governance warning emitted by `CommandBus` (DOC-01 / DOC-05).
@@ -465,6 +470,8 @@ pub struct MirrorRaceResult {
     pub tested: Vec<MirrorProbe>,
     #[serde(default)]
     pub layer_summary: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_region: Option<String>,
 }
 
 fn default_true_bool() -> bool {
@@ -920,6 +927,15 @@ pub struct IssueRecord {
     pub expected_behavior: Option<String>,
     #[serde(default)]
     pub repro_steps: Option<String>,
+    /// Stable board card reference for acceptance linkage (R06).
+    #[serde(default)]
+    pub source_card_id: Option<String>,
+    /// Checklist step number on `source_card_id` (1-based `ChecklistItem.step`).
+    #[serde(default)]
+    pub source_step: Option<u32>,
+    /// Board/card baseline commit captured when the defect was filed (pending retest version).
+    #[serde(default)]
+    pub fix_baseline_commit: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1974,6 +1990,14 @@ pub struct CapabilityAtom {
     pub native_host_preferred: bool,
     #[serde(default)]
     pub native_fallback: Option<String>,
+    #[serde(default)]
+    pub verified_digest: Option<String>,
+    #[serde(default)]
+    pub profile_affinity: Vec<String>,
+    #[serde(default)]
+    pub lightweight_alternative: Option<String>,
+    #[serde(default)]
+    pub host_arch_verified: Vec<String>,
 }
 
 /// Built-in business sub-archetype preset paired with a top-level `ProjectProfile`.
@@ -2206,6 +2230,155 @@ pub struct RegistryRefreshReport {
     pub verified_ed25519: bool,
 }
 
+/// Output of syncing official Track-B registry manifests (`mirrors.json`, `capability-catalog.json`, `agent-adapters.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RegistryOfficialSyncReport {
+    pub api_base_url: String,
+    pub bundle_etag: String,
+    pub not_modified: bool,
+    pub updated_assets: Vec<RegistryRefreshReport>,
+    pub skipped_assets: Vec<String>,
+    pub synced_at: String,
+    pub verified_ed25519: bool,
+}
+
+/// Persisted mirror region preset and effective mainland status (`mirror.preset.get` / `mirror.preset.set`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorPresetState {
+    pub preset: String,
+    pub effective_china_mainland: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_region: Option<String>,
+}
+
+/// Health & circuit-breaker telemetry for an individual mirror endpoint (`mirror.route.status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorEndpointHealthDto {
+    pub url: String,
+    pub layer: String,
+    pub region: String,
+    pub status: String,
+    #[serde(default)]
+    pub ewma_latency_ms: Option<u32>,
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub cooldown_remaining_secs: Option<u32>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+/// Active global mirror routing matrix, selected endpoints, and circuit-breaker state (`mirror.route.status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorRouteStatusReport {
+    pub preset: String,
+    pub effective_region: String,
+    pub detection_source: String,
+    pub effective_china_mainland: bool,
+    pub active_endpoints: BTreeMap<String, String>,
+    pub candidate_pools: BTreeMap<String, Vec<String>>,
+    pub endpoint_health: Vec<MirrorEndpointHealthDto>,
+    pub available_regions: Vec<String>,
+    #[serde(default)]
+    pub providers: Vec<MirrorProviderSummaryDto>,
+    #[serde(default)]
+    pub probed: bool,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+/// Summary of a smart mirror provider hub (one provider serves many dynamic path/index templates).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorProviderSummaryDto {
+    pub provider_id: String,
+    pub display_name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub regions: Vec<String>,
+    #[serde(default)]
+    pub ecosystems: Vec<String>,
+    pub health_status: String,
+    #[serde(default)]
+    pub ewma_latency_ms: Option<u32>,
+}
+
+/// Resolved candidate artifact returned by `mirror.resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorResolveCandidateDto {
+    pub version: String,
+    pub url: String,
+    pub provider_id: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
+    pub verified: bool,
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Dynamic resource & version resolution report (`mirror.resolve`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorResolveReport {
+    pub kind: String,
+    pub query: String,
+    #[serde(default)]
+    pub requested_version: Option<String>,
+    pub effective_region: String,
+    #[serde(default)]
+    pub resolved_version: Option<String>,
+    #[serde(default)]
+    pub resolved_url: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    pub source_mode: String,
+    #[serde(default)]
+    pub candidates: Vec<MirrorResolveCandidateDto>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Detected version conflict or cross-mirror compatibility advisory (`mirror.compat.check`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorCompatIssueDto {
+    pub code: String,
+    pub severity: String,
+    pub ecosystem: String,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub conflicting_items: Vec<String>,
+    #[serde(default)]
+    pub recommended_fix: Option<String>,
+}
+
+/// Cross-mirror & project runtime version compatibility diagnostics report (`mirror.compat.check`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorCompatReport {
+    #[serde(default)]
+    pub project_dir: Option<String>,
+    pub effective_region: String,
+    pub host_os: String,
+    pub host_arch: String,
+    pub recommended_cuda_tag: String,
+    #[serde(default)]
+    pub detected_runtimes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub issues: Vec<MirrorCompatIssueDto>,
+    #[serde(default)]
+    pub recommended_env_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub remote_drift_checked: bool,
+    pub healthy: bool,
+}
+
 /// Persisted local offline delivery archive export record (`.wpmmcc-dev/export-history.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct DeployHistoryRecord {
@@ -2370,6 +2543,293 @@ pub struct WorktreeInfo {
     pub allocated_port_base: Option<u32>,
 }
 
+/// Redacted SSH credential readiness metadata for a registered remote target (`ARCH-18` · zero secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteTargetSshSummary {
+    pub port: u16,
+    pub username: String,
+    #[serde(default)]
+    pub host_key_sha256: Option<String>,
+    pub has_privkey: bool,
+    pub has_passphrase: bool,
+    pub has_password: bool,
+}
+
+/// Redacted panel connector metadata for a registered remote target (`ARCH-18` · zero secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteTargetPanelSummary {
+    pub api_base: String,
+    pub tls_insecure: bool,
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
+    pub has_api_token: bool,
+}
+
+/// Registered remote deployment node or server panel target (never embeds raw credentials).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteTargetSummaryDto {
+    pub target_id: String,
+    pub display_name: String,
+    pub env_tier: String,
+    pub connection_kind: String,
+    pub host: String,
+    #[serde(default)]
+    pub mesh_ip: Option<String>,
+    pub port: u16,
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub ssh: Option<RemoteTargetSshSummary>,
+    #[serde(default)]
+    pub panel: Option<RemoteTargetPanelSummary>,
+}
+
+/// Service-to-node topology binding inside a project deployment plan (`remote-plan.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteServiceBindingDto {
+    pub service_id: String,
+    pub target_id: String,
+    pub runtime_mode: String,
+    #[serde(default)]
+    pub panel_driver: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub public_route: Option<String>,
+    #[serde(default)]
+    pub tls_mode: Option<String>,
+    #[serde(default = "default_private_mesh_policy")]
+    pub expose_policy: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub cross_node_env_map: BTreeMap<String, String>,
+}
+
+fn default_private_mesh_policy() -> String {
+    "private_mesh_only".to_string()
+}
+
+/// Multi-server consolidated cluster profile (`fanout_lb_pool`, `docker_swarm`, `panel_cluster`, `k3s_gitops`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteClusterSpecDto {
+    pub mode: String,
+    #[serde(default)]
+    pub manager_target_id: Option<String>,
+    #[serde(default)]
+    pub worker_target_ids: Vec<String>,
+    #[serde(default = "default_cluster_replicas")]
+    pub replicas: u16,
+    #[serde(default)]
+    pub lb_gateway_target_id: Option<String>,
+    #[serde(default)]
+    pub overlay_cidr: Option<String>,
+}
+
+fn default_cluster_replicas() -> u16 {
+    2
+}
+
+/// Named deployment profile inside `<project>/.wpmmcc-dev/remote-plan.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemotePlanProfileDto {
+    pub profile_name: String,
+    pub env_tier: String,
+    pub strategy: String,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default = "default_caddy_tls_mode")]
+    pub tls_mode: String,
+    #[serde(default = "default_true_bool")]
+    pub preserve_volumes: bool,
+    #[serde(default = "default_true_bool")]
+    pub preserve_remote_env: bool,
+    #[serde(default = "default_interconnect_mode")]
+    pub interconnect: String,
+    #[serde(default)]
+    pub mirror_preset_override: Option<String>,
+    #[serde(default)]
+    pub bindings: Vec<RemoteServiceBindingDto>,
+    #[serde(default)]
+    pub cluster_spec: Option<RemoteClusterSpecDto>,
+}
+
+fn default_caddy_tls_mode() -> String {
+    "caddy_auto".to_string()
+}
+
+fn default_interconnect_mode() -> String {
+    "tailscale_mesh_preferred".to_string()
+}
+
+/// Pending human-review proposal submitted by an external Agent or user CLI (`remote.plan.propose`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemotePlanProposalSummaryDto {
+    pub proposal_id: String,
+    pub proposed_by: String,
+    pub created_at: String,
+    pub base_revision: u32,
+    pub profile_name: String,
+    pub summary_plain: String,
+    #[serde(default)]
+    pub diff_lines: Vec<String>,
+    pub status: String,
+}
+
+/// Active time-boxed staging lease granted exclusively via Human UI (`remote.lease.grant`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteStagingLeaseDto {
+    pub lease_id: String,
+    pub project_id: String,
+    pub target_profile: String,
+    #[serde(default)]
+    pub target_ids: Vec<String>,
+    #[serde(default)]
+    pub allowed_commands: Vec<String>,
+    pub remaining_secs: u32,
+    pub expires_at: String,
+}
+
+/// Project deployment plan & approval status report (`remote.plan.get`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemotePlanReportDto {
+    pub project_id: String,
+    pub revision: u32,
+    pub active_profile: String,
+    #[serde(default)]
+    pub profiles: Vec<RemotePlanProfileDto>,
+    #[serde(default)]
+    pub pending_proposals: Vec<RemotePlanProposalSummaryDto>,
+    #[serde(default)]
+    pub active_staging_lease: Option<RemoteStagingLeaseDto>,
+}
+
+/// Read-only probe result for a single remote host or server panel (`remote.probe`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteNodeProbeDto {
+    pub target_id: String,
+    pub host: String,
+    pub reachable: bool,
+    #[serde(default)]
+    pub host_key_sha256: Option<String>,
+    pub host_key_trusted: bool,
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub distro: Option<String>,
+    #[serde(default)]
+    pub cpu_cores: Option<u32>,
+    #[serde(default)]
+    pub mem_total_mb: Option<u32>,
+    #[serde(default)]
+    pub disk_free_mb: Option<u32>,
+    pub docker_installed: bool,
+    pub compose_v2: bool,
+    pub systemd_available: bool,
+    pub launchd_available: bool,
+    pub caddy_installed: bool,
+    #[serde(default)]
+    pub tailscale_ip: Option<String>,
+    #[serde(default)]
+    pub wireguard_ifaces: Vec<String>,
+    #[serde(default)]
+    pub gpu_summary: Option<String>,
+    #[serde(default)]
+    pub panel_version: Option<String>,
+    #[serde(default)]
+    pub mirror_compat_warnings: Vec<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+}
+
+/// Aggregate multi-node & DAG readiness probe report (`remote.probe` / `remote.plan.diff`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteProbeReportDto {
+    pub profile_name: String,
+    #[serde(default)]
+    pub nodes: Vec<RemoteNodeProbeDto>,
+    #[serde(default)]
+    pub dag_waves: Vec<Vec<String>>,
+    #[serde(default)]
+    pub topology_warnings: Vec<String>,
+    #[serde(default)]
+    pub cross_arch_warnings: Vec<String>,
+    pub healthy: bool,
+}
+
+/// Execution telemetry for a single service deployment step in a wave.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteDeployStepDto {
+    pub wave: u32,
+    pub service_id: String,
+    pub target_id: String,
+    pub driver_used: String,
+    pub status: String,
+    #[serde(default)]
+    pub release_id: Option<String>,
+    #[serde(default)]
+    pub endpoint_resolved: Option<String>,
+    pub health_ok: bool,
+    pub elapsed_ms: u32,
+    pub message: String,
+}
+
+/// Summary report emitted after `remote.deploy` or `remote.rollback` (secret-redacted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteDeployReportDto {
+    pub deploy_id: String,
+    pub profile_name: String,
+    pub env_tier: String,
+    pub strategy: String,
+    pub release_id: String,
+    pub dry_run: bool,
+    pub ok: bool,
+    pub rolled_back: bool,
+    #[serde(default)]
+    pub public_urls: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<RemoteDeployStepDto>,
+    #[serde(default)]
+    pub redacted_log_excerpt: Vec<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    pub summary: String,
+}
+
+/// Redacted tail log response from a remote service/panel (`remote.logs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteLogsReportDto {
+    pub profile_name: String,
+    pub service_id: String,
+    pub target_id: String,
+    pub driver_used: String,
+    pub tail: u32,
+    #[serde(default)]
+    pub lines: Vec<String>,
+}
+
+/// Redacted summary surfaced to AI Agents inside `brief.get` (never carries hosts/IPs/secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteDeployBriefSummary {
+    pub active_profile: String,
+    pub strategy: String,
+    pub env_tier: String,
+    pub target_count: u32,
+    pub binding_count: u32,
+    pub has_pending_proposal: bool,
+    pub has_active_staging_lease: bool,
+}
+
 /// Brief payload returned to external Agents on session start (`brief.get`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct ProjectBriefData {
@@ -2407,6 +2867,9 @@ pub struct ProjectBriefData {
     /// Active `.template-lock.json` provenance summary when created from or adopted by a template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_lock: Option<TemplateLockSummary>,
+    /// Redacted remote deployment plan overview (`ARCH-18`; zero credentials/keys).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_deploy_summary: Option<RemoteDeployBriefSummary>,
 }
 
 /// Strongly-typed command union routed through `CommandBus::dispatch`.
@@ -2521,6 +2984,12 @@ pub enum CommandRequest {
         expected_behavior: Option<String>,
         #[serde(default)]
         repro_steps: Option<String>,
+        #[serde(default)]
+        source_card_id: Option<String>,
+        #[serde(default)]
+        source_step: Option<u32>,
+        #[serde(default)]
+        fix_baseline_commit: Option<String>,
     },
     IssueResolve {
         issue_id: String,
@@ -2538,6 +3007,9 @@ pub enum CommandRequest {
         id: String,
         title: String,
         content: String,
+        /// When set, refuse overwrite if on-disk content SHA-256 differs (R11 optimistic concurrency).
+        #[serde(default)]
+        expected_sha256: Option<String>,
     },
     SecretSet {
         key: String,
@@ -2731,6 +3203,8 @@ pub enum CommandRequest {
         source_url: Option<String>,
         expected_sha256: Option<String>,
         offline_archive: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
     },
     TemplateCatalogOfficial,
     TemplateInstantiateOfficial {
@@ -2746,6 +3220,44 @@ pub enum CommandRequest {
     RegistryRefresh {
         url: String,
         public_key_b64: String,
+    },
+    RegistrySyncOfficial {
+        #[serde(default)]
+        api_base_url: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
+    MirrorPresetGet,
+    MirrorPresetSet {
+        preset: String,
+    },
+    MirrorRouteStatus {
+        #[serde(default)]
+        probe: bool,
+    },
+    MirrorResolve {
+        kind: String,
+        query: String,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        target_os: Option<String>,
+        #[serde(default)]
+        target_arch: Option<String>,
+        #[serde(default)]
+        cuda: Option<String>,
+    },
+    MirrorCompatCheck {
+        #[serde(default)]
+        check_remote: bool,
+        #[serde(default)]
+        target_tool: Option<String>,
+        #[serde(default)]
+        target_version: Option<String>,
+        #[serde(default)]
+        preset: Option<String>,
     },
     HardwareSerialList,
     HardwareSerialRead {
@@ -2963,6 +3475,108 @@ pub enum CommandRequest {
         execute: bool,
     },
     P2pEnvCheck,
+    RemoteTargetList,
+    RemoteTargetUpsert {
+        target_id: String,
+        display_name: String,
+        env_tier: String,
+        connection_kind: String,
+        host: String,
+        #[serde(default)]
+        mesh_ip: Option<String>,
+        port: u16,
+        #[serde(default)]
+        os: Option<String>,
+        #[serde(default)]
+        arch: Option<String>,
+        #[serde(default)]
+        ssh_username: Option<String>,
+        #[serde(default)]
+        host_key_sha256: Option<String>,
+        #[serde(default)]
+        ssh_privkey: Option<String>,
+        #[serde(default)]
+        ssh_passphrase: Option<String>,
+        #[serde(default)]
+        ssh_password: Option<String>,
+        #[serde(default)]
+        panel_api_base: Option<String>,
+        #[serde(default)]
+        panel_tls_insecure: bool,
+        #[serde(default)]
+        panel_endpoint_id: Option<String>,
+        #[serde(default)]
+        panel_api_token: Option<String>,
+        #[serde(default)]
+        capabilities: Vec<String>,
+        #[serde(default)]
+        labels: Vec<String>,
+    },
+    RemoteTargetRemove {
+        target_id: String,
+        #[serde(default)]
+        purge_credentials: bool,
+    },
+    RemotePlanGet {
+        #[serde(default)]
+        profile_name: Option<String>,
+    },
+    RemotePlanDiff {
+        #[serde(default)]
+        profile_name: Option<String>,
+        #[serde(default)]
+        proposal_id: Option<String>,
+    },
+    RemotePlanPropose {
+        #[serde(default)]
+        expected_revision: Option<u32>,
+        summary_plain: String,
+        plan_profile: RemotePlanProfileDto,
+    },
+    RemotePlanApply {
+        #[serde(default)]
+        proposal_id: Option<String>,
+        #[serde(default)]
+        expected_revision: Option<u32>,
+        #[serde(default)]
+        plan_profile: Option<RemotePlanProfileDto>,
+        #[serde(default)]
+        activate_profile: Option<String>,
+    },
+    RemoteProbe {
+        #[serde(default)]
+        profile_name: Option<String>,
+    },
+    RemoteDeploy {
+        #[serde(default)]
+        profile_name: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+    },
+    RemoteRollback {
+        #[serde(default)]
+        profile_name: Option<String>,
+        #[serde(default)]
+        service_id: Option<String>,
+        #[serde(default)]
+        to_release: Option<String>,
+    },
+    RemoteLogs {
+        #[serde(default)]
+        profile_name: Option<String>,
+        service_id: String,
+        #[serde(default)]
+        tail: Option<u32>,
+    },
+    RemoteStagingLeaseGrant {
+        profile_name: String,
+        #[serde(default)]
+        ttl_minutes: Option<u32>,
+    },
+    RemoteStagingLeaseRevoke {
+        #[serde(default)]
+        lease_id: Option<String>,
+    },
 }
 
 fn default_docker_assist_action() -> String {
@@ -3132,6 +3746,12 @@ const DESC_TEMPLATE_CATALOG_OFFICIAL: CommandDescriptor = desc("template.catalog
 const DESC_TEMPLATE_INSTANTIATE_OFFICIAL: CommandDescriptor = desc("template.instantiate.official", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_instantiate_official.v2", "wpmmcc.res.template_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_DIAGNOSTICS_EXPORT: CommandDescriptor = desc("diagnostics.export", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.diagnostics_export.v2", "wpmmcc.res.diagnostic_bundle.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_REGISTRY_REFRESH: CommandDescriptor = desc("registry.refresh", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.registry_refresh.v2", "wpmmcc.res.registry_refresh.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_REGISTRY_SYNC_OFFICIAL: CommandDescriptor = desc("registry.sync_official", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.registry_sync_official.v2", "wpmmcc.res.registry_sync_official.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_MIRROR_PRESET_GET: CommandDescriptor = desc("mirror.preset.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.mirror_preset_get.v2", "wpmmcc.res.mirror_preset.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_MIRROR_PRESET_SET: CommandDescriptor = desc("mirror.preset.set", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.mirror_preset_set.v2", "wpmmcc.res.mirror_preset.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_MIRROR_ROUTE_STATUS: CommandDescriptor = desc("mirror.route.status", PermissionLevel::L0Read, None, "wpmmcc.cmd.mirror_route_status.v2", "wpmmcc.res.mirror_route_status.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_MIRROR_RESOLVE: CommandDescriptor = desc("mirror.resolve", PermissionLevel::L0Read, None, "wpmmcc.cmd.mirror_resolve.v2", "wpmmcc.res.mirror_resolve.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_MIRROR_COMPAT_CHECK: CommandDescriptor = desc("mirror.compat.check", PermissionLevel::L0Read, None, "wpmmcc.cmd.mirror_compat_check.v2", "wpmmcc.res.mirror_compat_check.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_HW_SERIAL_LIST: CommandDescriptor = desc("hw.serial.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.hw_serial_list.v2", "wpmmcc.res.serial_port_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_HW_SERIAL_READ: CommandDescriptor = desc("hw.serial.read", PermissionLevel::L0Read, None, "wpmmcc.cmd.hw_serial_read.v2", "wpmmcc.res.serial_read.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_BOARD_SYNC_EXTERNAL: CommandDescriptor = desc("board.sync.external", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.board_sync_external.v2", "wpmmcc.res.issue_sync.v2", IdempotencyMode::NonIdempotent, true, SURFACES_UI_CLI);
@@ -3173,6 +3793,19 @@ const DESC_HW_SETUP_CHECK: CommandDescriptor = desc("hw.setup_check", Permission
 const DESC_CONTAINER_IMAGES_LIST: CommandDescriptor = desc("container.images.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.container_images_list.v2", "wpmmcc.res.container_images_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_CONTAINER_IMAGES_PRUNE: CommandDescriptor = desc("container.images.prune", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.container_images_prune.v2", "wpmmcc.res.container_images_prune.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_P2P_ENV_CHECK: CommandDescriptor = desc("p2p.env_check", PermissionLevel::L0Read, None, "wpmmcc.cmd.p2p_env_check.v2", "wpmmcc.res.p2p_env_check.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_REMOTE_TARGET_LIST: CommandDescriptor = desc("remote.target.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.remote_target_list.v2", "wpmmcc.res.remote_target_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_REMOTE_TARGET_UPSERT: CommandDescriptor = desc("remote.target.upsert", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_target_upsert.v2", "wpmmcc.res.remote_target_summary.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_REMOTE_TARGET_REMOVE: CommandDescriptor = desc("remote.target.remove", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_target_remove.v2", "wpmmcc.res.remote_target_remove.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_REMOTE_PLAN_GET: CommandDescriptor = desc("remote.plan.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.remote_plan_get.v2", "wpmmcc.res.remote_plan.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_REMOTE_PLAN_DIFF: CommandDescriptor = desc("remote.plan.diff", PermissionLevel::L0Read, None, "wpmmcc.cmd.remote_plan_diff.v2", "wpmmcc.res.remote_probe.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_REMOTE_PLAN_PROPOSE: CommandDescriptor = desc("remote.plan.propose", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.remote_plan_propose.v2", "wpmmcc.res.remote_plan_proposal.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_REMOTE_PLAN_APPLY: CommandDescriptor = desc("remote.plan.apply", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_plan_apply.v2", "wpmmcc.res.remote_plan.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_REMOTE_PROBE: CommandDescriptor = desc("remote.probe", PermissionLevel::L0Read, None, "wpmmcc.cmd.remote_probe.v2", "wpmmcc.res.remote_probe.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_REMOTE_DEPLOY: CommandDescriptor = desc("remote.deploy", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_deploy.v2", "wpmmcc.res.remote_deploy.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_REMOTE_ROLLBACK: CommandDescriptor = desc("remote.rollback", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_rollback.v2", "wpmmcc.res.remote_deploy.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_REMOTE_LOGS: CommandDescriptor = desc("remote.logs", PermissionLevel::L0Read, None, "wpmmcc.cmd.remote_logs.v2", "wpmmcc.res.remote_logs.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_REMOTE_LEASE_GRANT: CommandDescriptor = desc("remote.lease.grant", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_lease_grant.v2", "wpmmcc.res.remote_staging_lease.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_ONLY);
+const DESC_REMOTE_LEASE_REVOKE: CommandDescriptor = desc("remote.lease.revoke", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_lease_revoke.v2", "wpmmcc.res.remote_staging_lease_revoke.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -3245,6 +3878,12 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_TEMPLATE_INSTANTIATE_OFFICIAL,
     DESC_DIAGNOSTICS_EXPORT,
     DESC_REGISTRY_REFRESH,
+    DESC_REGISTRY_SYNC_OFFICIAL,
+    DESC_MIRROR_PRESET_GET,
+    DESC_MIRROR_PRESET_SET,
+    DESC_MIRROR_ROUTE_STATUS,
+    DESC_MIRROR_RESOLVE,
+    DESC_MIRROR_COMPAT_CHECK,
     DESC_HW_SERIAL_LIST,
     DESC_HW_SERIAL_READ,
     DESC_BOARD_SYNC_EXTERNAL,
@@ -3285,6 +3924,19 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_CONTAINER_IMAGES_LIST,
     DESC_CONTAINER_IMAGES_PRUNE,
     DESC_P2P_ENV_CHECK,
+    DESC_REMOTE_TARGET_LIST,
+    DESC_REMOTE_TARGET_UPSERT,
+    DESC_REMOTE_TARGET_REMOVE,
+    DESC_REMOTE_PLAN_GET,
+    DESC_REMOTE_PLAN_DIFF,
+    DESC_REMOTE_PLAN_PROPOSE,
+    DESC_REMOTE_PLAN_APPLY,
+    DESC_REMOTE_PROBE,
+    DESC_REMOTE_DEPLOY,
+    DESC_REMOTE_ROLLBACK,
+    DESC_REMOTE_LOGS,
+    DESC_REMOTE_LEASE_GRANT,
+    DESC_REMOTE_LEASE_REVOKE,
 ];
 
 impl CommandRequest {
@@ -3360,6 +4012,12 @@ impl CommandRequest {
             Self::TemplateInstantiateOfficial { .. } => &DESC_TEMPLATE_INSTANTIATE_OFFICIAL,
             Self::DiagnosticsExport { .. } => &DESC_DIAGNOSTICS_EXPORT,
             Self::RegistryRefresh { .. } => &DESC_REGISTRY_REFRESH,
+            Self::RegistrySyncOfficial { .. } => &DESC_REGISTRY_SYNC_OFFICIAL,
+            Self::MirrorPresetGet => &DESC_MIRROR_PRESET_GET,
+            Self::MirrorPresetSet { .. } => &DESC_MIRROR_PRESET_SET,
+            Self::MirrorRouteStatus { .. } => &DESC_MIRROR_ROUTE_STATUS,
+            Self::MirrorResolve { .. } => &DESC_MIRROR_RESOLVE,
+            Self::MirrorCompatCheck { .. } => &DESC_MIRROR_COMPAT_CHECK,
             Self::HardwareSerialList => &DESC_HW_SERIAL_LIST,
             Self::HardwareSerialRead { .. } => &DESC_HW_SERIAL_READ,
             Self::BoardSyncExternal { .. } => &DESC_BOARD_SYNC_EXTERNAL,
@@ -3400,6 +4058,19 @@ impl CommandRequest {
             Self::ContainerImagesList => &DESC_CONTAINER_IMAGES_LIST,
             Self::ContainerImagesPrune { .. } => &DESC_CONTAINER_IMAGES_PRUNE,
             Self::P2pEnvCheck => &DESC_P2P_ENV_CHECK,
+            Self::RemoteTargetList => &DESC_REMOTE_TARGET_LIST,
+            Self::RemoteTargetUpsert { .. } => &DESC_REMOTE_TARGET_UPSERT,
+            Self::RemoteTargetRemove { .. } => &DESC_REMOTE_TARGET_REMOVE,
+            Self::RemotePlanGet { .. } => &DESC_REMOTE_PLAN_GET,
+            Self::RemotePlanDiff { .. } => &DESC_REMOTE_PLAN_DIFF,
+            Self::RemotePlanPropose { .. } => &DESC_REMOTE_PLAN_PROPOSE,
+            Self::RemotePlanApply { .. } => &DESC_REMOTE_PLAN_APPLY,
+            Self::RemoteProbe { .. } => &DESC_REMOTE_PROBE,
+            Self::RemoteDeploy { .. } => &DESC_REMOTE_DEPLOY,
+            Self::RemoteRollback { .. } => &DESC_REMOTE_ROLLBACK,
+            Self::RemoteLogs { .. } => &DESC_REMOTE_LOGS,
+            Self::RemoteStagingLeaseGrant { .. } => &DESC_REMOTE_LEASE_GRANT,
+            Self::RemoteStagingLeaseRevoke { .. } => &DESC_REMOTE_LEASE_REVOKE,
         }
     }
 
@@ -3453,7 +4124,16 @@ impl CommandRequest {
             | Self::ContainerRulesSynthesize { .. }
             | Self::HwSetupCheck { .. }
             | Self::ContainerImagesList
-            | Self::P2pEnvCheck => PermissionLevel::L0Read,
+            | Self::P2pEnvCheck
+            | Self::MirrorPresetGet
+            | Self::MirrorRouteStatus { .. }
+            | Self::MirrorResolve { .. }
+            | Self::MirrorCompatCheck { .. }
+            | Self::RemoteTargetList
+            | Self::RemotePlanGet { .. }
+            | Self::RemotePlanDiff { .. }
+            | Self::RemoteProbe { .. }
+            | Self::RemoteLogs { .. } => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
@@ -3471,7 +4151,10 @@ impl CommandRequest {
             | Self::ChangeDeltaCreate { .. }
             | Self::P2pSyncPack { .. }
             | Self::DiagnosticsExport { .. }
-            | Self::BoardReleaseLease { .. } => PermissionLevel::L1LocalSoftWrite,
+            | Self::BoardReleaseLease { .. }
+            | Self::RegistrySyncOfficial { .. }
+            | Self::MirrorPresetSet { .. }
+            | Self::RemotePlanPropose { .. } => PermissionLevel::L1LocalSoftWrite,
             Self::ProjectInit { .. }
             | Self::ProjectSmartInit { .. }
             | Self::TemplateSmartConfigure { .. }
@@ -3523,7 +4206,14 @@ impl CommandRequest {
             | Self::RegistryRefresh { .. }
             | Self::BoardSyncExternal { .. }
             | Self::WorktreeCreate { .. }
-            | Self::WorktreeRemove { .. } => PermissionLevel::L3HumanOnly,
+            | Self::WorktreeRemove { .. }
+            | Self::RemoteTargetUpsert { .. }
+            | Self::RemoteTargetRemove { .. }
+            | Self::RemotePlanApply { .. }
+            | Self::RemoteDeploy { .. }
+            | Self::RemoteRollback { .. }
+            | Self::RemoteStagingLeaseGrant { .. }
+            | Self::RemoteStagingLeaseRevoke { .. } => PermissionLevel::L3HumanOnly,
         }
     }
 
@@ -3806,7 +4496,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 109);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 128);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -3916,6 +4606,9 @@ mod tests {
                 page_url: None,
                 expected_behavior: None,
                 repro_steps: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             },
             CommandRequest::IssueResolve {
                 issue_id: "i".into(),
@@ -3929,7 +4622,8 @@ mod tests {
                 id: "id".into(),
                 title: "t".into(),
                 content: "c".into(),
-            },
+                    expected_sha256: None,
+                },
             CommandRequest::SecretSet { key: "k".into(), value: "v".into(), env_profile: "dev".into() },
             CommandRequest::VcsCheckpointStatus,
             CommandRequest::VcsCheckpointCreate { note: "n".into() },
@@ -4042,6 +4736,7 @@ mod tests {
                 source_url: None,
                 expected_sha256: None,
                 offline_archive: None,
+                version: None,
             },
             CommandRequest::TemplateCatalogOfficial,
             CommandRequest::TemplateInstantiateOfficial {
@@ -4052,6 +4747,25 @@ mod tests {
             },
             CommandRequest::DiagnosticsExport { output_path: "o".into() },
             CommandRequest::RegistryRefresh { url: "u".into(), public_key_b64: "k".into() },
+            CommandRequest::RegistrySyncOfficial { api_base_url: None, force: false },
+            CommandRequest::MirrorPresetGet,
+            CommandRequest::MirrorPresetSet { preset: "auto".into() },
+            CommandRequest::MirrorRouteStatus { probe: false },
+            CommandRequest::MirrorResolve {
+                kind: "runtime".into(),
+                query: "node".into(),
+                version: Some("20".into()),
+                preset: None,
+                target_os: None,
+                target_arch: None,
+                cuda: None,
+            },
+            CommandRequest::MirrorCompatCheck {
+                check_remote: false,
+                target_tool: None,
+                target_version: None,
+                preset: None,
+            },
             CommandRequest::HardwareSerialList,
             CommandRequest::HardwareSerialRead { port: "/dev/null".into(), max_lines: None },
             CommandRequest::BoardSyncExternal {
@@ -4220,6 +4934,81 @@ mod tests {
             CommandRequest::ContainerImagesList,
             CommandRequest::ContainerImagesPrune { execute: false },
             CommandRequest::P2pEnvCheck,
+            CommandRequest::RemoteTargetList,
+            CommandRequest::RemoteTargetUpsert {
+                target_id: "prod-1".into(),
+                display_name: "Prod 1".into(),
+                env_tier: "production".into(),
+                connection_kind: "ssh".into(),
+                host: "127.0.0.1".into(),
+                mesh_ip: None,
+                port: 22,
+                os: Some("linux".into()),
+                arch: Some("amd64".into()),
+                ssh_username: Some("deploy".into()),
+                host_key_sha256: None,
+                ssh_privkey: None,
+                ssh_passphrase: None,
+                ssh_password: None,
+                panel_api_base: None,
+                panel_tls_insecure: false,
+                panel_endpoint_id: None,
+                panel_api_token: None,
+                capabilities: vec![],
+                labels: vec![],
+            },
+            CommandRequest::RemoteTargetRemove {
+                target_id: "prod-1".into(),
+                purge_credentials: false,
+            },
+            CommandRequest::RemotePlanGet { profile_name: None },
+            CommandRequest::RemotePlanDiff {
+                profile_name: None,
+                proposal_id: None,
+            },
+            CommandRequest::RemotePlanPropose {
+                expected_revision: Some(1),
+                summary_plain: "Split AI service".into(),
+                plan_profile: RemotePlanProfileDto {
+                    profile_name: "staging".into(),
+                    env_tier: "staging".into(),
+                    strategy: "direct_ssh_container".into(),
+                    domain: None,
+                    tls_mode: "caddy_auto".into(),
+                    preserve_volumes: true,
+                    preserve_remote_env: true,
+                    interconnect: "tailscale_mesh_preferred".into(),
+                    mirror_preset_override: None,
+                    bindings: vec![],
+                    cluster_spec: None,
+                },
+            },
+            CommandRequest::RemotePlanApply {
+                proposal_id: Some("rdelta_1".into()),
+                expected_revision: None,
+                plan_profile: None,
+                activate_profile: None,
+            },
+            CommandRequest::RemoteProbe { profile_name: None },
+            CommandRequest::RemoteDeploy {
+                profile_name: None,
+                version: None,
+            },
+            CommandRequest::RemoteRollback {
+                profile_name: None,
+                service_id: None,
+                to_release: None,
+            },
+            CommandRequest::RemoteLogs {
+                profile_name: None,
+                service_id: "api".into(),
+                tail: Some(50),
+            },
+            CommandRequest::RemoteStagingLeaseGrant {
+                profile_name: "staging".into(),
+                ttl_minutes: Some(30),
+            },
+            CommandRequest::RemoteStagingLeaseRevoke { lease_id: None },
         ];
 
         assert_eq!(all_requests.len(), ALL_COMMAND_DESCRIPTORS.len());

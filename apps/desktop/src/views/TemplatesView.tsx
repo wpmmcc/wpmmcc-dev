@@ -12,6 +12,9 @@ import WorkspaceSafetyTab from "../components/WorkspaceSafetyTab";
 import { useI18n } from "../i18n";
 import {
   dispatch,
+  findNewerCloudOfficialTemplate,
+  hasUiBridge,
+  isTauriRuntime,
   type CloudTemplateItemDto,
   type OfficialTemplateSummaryDto,
   type ProfileRuntimeInfo,
@@ -79,6 +82,28 @@ export default function TemplatesView({
         }
       })
       .catch(() => {});
+    if (isTauriRuntime() || hasUiBridge()) {
+      void dispatch(null, {
+        command: "cloud_templates_list",
+        params: {
+          api_base_url: cloudApiUrl.trim() || null,
+          profile: null,
+          primary_category: null,
+          category: null,
+          source: "official",
+        },
+      })
+        .then((res) => {
+          if (cancelled) return;
+          if (res.ok && res.data && typeof res.data === "object") {
+            const rec = res.data as { templates?: CloudTemplateItemDto[] };
+            if (Array.isArray(rec.templates) && rec.templates.length > 0) {
+              setCloudTpls(rec.templates);
+            }
+          }
+        })
+        .catch(() => {});
+    }
     return () => {
       cancelled = true;
     };
@@ -255,6 +280,7 @@ export default function TemplatesView({
         <div className="grid grid-cols-1 gap-2.5 pt-2 md:grid-cols-2 lg:grid-cols-3">
           {visibleOfficial.map((tpl) => {
             const cat = resolveCategoryLabelKeys(tpl.primary_category, tpl.category);
+            const cloudNewer = findNewerCloudOfficialTemplate(tpl, cloudTpls);
             return (
               <div
                 key={tpl.template_id}
@@ -277,26 +303,53 @@ export default function TemplatesView({
                     <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-slate-700">
                       {tpl.profile} · v{tpl.version}
                     </span>
+                    {cloudNewer && (
+                      <span className="rounded bg-sky-100 px-1.5 py-0.5 font-medium text-sky-800">
+                        {t("cloudOfficialNewerBadge", { version: cloudNewer.latest_version })}
+                      </span>
+                    )}
                   </div>
                   <p className="line-clamp-2 text-[11px] text-slate-600">{tpl.description}</p>
                 </div>
-                <button
-                  type="button"
-                  data-testid={`use-template-wizard-${tpl.template_id}`}
-                  onClick={() =>
-                    launchWizard({
-                      mode: "official",
-                      profile: tpl.profile,
-                      primaryCategory: tpl.primary_category ?? cat.primaryId,
-                      category: tpl.category ?? cat.subId,
-                      officialTemplateId: tpl.template_id,
-                    })
-                  }
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
-                >
-                  <FolderPlus className="h-3.5 w-3.5" />
-                  <span>{t("templatesUseInWizardBtn")}</span>
-                </button>
+                {cloudNewer ? (
+                  <button
+                    type="button"
+                    data-testid={`use-cloud-official-upgrade-${tpl.template_id}`}
+                    onClick={() =>
+                      launchWizard({
+                        mode: "official",
+                        profile: cloudNewer.profile,
+                        primaryCategory: cloudNewer.primary_category ?? cat.primaryId,
+                        category: cloudNewer.category ?? cat.subId,
+                        cloudTemplateId: cloudNewer.id,
+                        cloudApiUrl: cloudApiUrl.trim(),
+                        cloudTemplateItem: cloudNewer,
+                      })
+                    }
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-sky-700 px-3 py-1.5 font-medium text-white hover:bg-sky-800"
+                  >
+                    <Cloud className="h-3.5 w-3.5" />
+                    <span>{t("cloudOfficialUseLatestBtn")} (v{cloudNewer.latest_version})</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid={`use-template-wizard-${tpl.template_id}`}
+                    onClick={() =>
+                      launchWizard({
+                        mode: "official",
+                        profile: tpl.profile,
+                        primaryCategory: tpl.primary_category ?? cat.primaryId,
+                        category: tpl.category ?? cat.subId,
+                        officialTemplateId: tpl.template_id,
+                      })
+                    }
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5" />
+                    <span>{t("templatesUseInWizardBtn")}</span>
+                  </button>
+                )}
               </div>
             );
           })}

@@ -2779,6 +2779,20 @@ class PortalBrowserE2E:
             f"Verified UI Session Login as `{super_email}` (role=super_admin) and Audit Logs shows `{super_email}` ({super_audit_rows} entries)"
         )
 
+        # Admin Console Track-B registry cache reload check
+        cdp.click_selector('[data-testid="admin-tab-overview"]')
+        cdp.wait_for(
+            'Boolean(document.querySelector(\'[data-testid="admin-reload-registry-btn"]\'))',
+            desc="Admin overview Track-B reload button rendered",
+        )
+        cdp.click_selector('[data-testid="admin-reload-registry-btn"]')
+        cdp.wait_for(
+            'document.body.innerText.includes("已重载官网 Track-B 注册表签名缓存")',
+            desc="Admin Track-B registry cache reload notice rendered",
+            timeout=15,
+        )
+        self.pass_check("Verified Admin Console Track-B registry reload button (POST /v1/admin/registry/reload)")
+
         # =====================================================================
         # Panel 7: Password reset form (AccountPanel) — frontend only
         # =====================================================================
@@ -2798,6 +2812,17 @@ class PortalBrowserE2E:
             desc="user portal visible after leaving admin",
             timeout=15,
         )
+        self._ui_click_portal_tab("镜像源与能力目录")
+        cdp.wait_for(
+            'Boolean(document.querySelector(\'[data-testid="ecosystem-catalog-panel"]\')) && '
+            'Boolean((document.querySelector(\'[data-testid="ecosystem-pubkey-b64"]\')?.innerText || "").trim().length >= 32) && '
+            'Boolean(document.querySelector(\'[data-testid="ecosystem-asset-mirrors.json"]\')) && '
+            'Boolean(document.querySelector(\'[data-testid="ecosystem-cap-db.postgres"]\')) && '
+            'document.body.innerText.includes("postgres:16-alpine")',
+            desc="Public Ecosystem & Mirrors panel rendered signed Track-B bundle and capability digest catalog",
+            timeout=15,
+        )
+        self.pass_check("Verified public Ecosystem & Mirrors panel displays Ed25519 pubkey, signed manifests & capability catalog")
         desktop_pub_slug = getattr(self, "desktop_published_slug", None)
         if desktop_pub_slug:
             self._ui_click_portal_tab("模板市场与万级 ACL")
