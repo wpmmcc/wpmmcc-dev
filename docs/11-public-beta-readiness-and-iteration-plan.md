@@ -32,7 +32,7 @@
 
 | 评估维度 | 当前成熟度等级 | 已验证核心成果（`ISS-01..23` 与本地闭环） | 晋级 `干净真机已验证` / `生产实测已验证` 的必补阻断项 |
 | --- | :---: | --- | --- |
-| **1. 免费用户端到端体验** | **`本地 Mock 与对抗回归已验证`** | `hw-advisor` 体检、1-Click 运行时（强制每平台 64 位 SHA256 校验、移除非校验下载路径）、**45 套**官方模板、零 `/tmp` 默认路径、**中英 1344 键**一致、环境 `Prepare/Up/Down/Logs` 与 `ConfirmL3Modal` 全栈打通 | **干净真机已验证**：6-OS 干净真机双击安装、冷启动、无缺库/未签名拦截及卸载保留用户项目目录实测 |
+| **1. 免费用户端到端体验** | **`本地 Mock 与对抗回归已验证`** | `hw-advisor` 体检、1-Click 运行时（强制每平台 64 位 SHA256 校验、移除非校验下载路径）、**45 套**官方模板、零 `/tmp` 默认路径、**中英 1697 键**一致、环境 `Prepare/Up/Down/Logs` 与 `ConfirmL3Modal` 全栈打通 | **干净真机已验证**：6-OS 干净真机双击安装、冷启动、无缺库/未签名拦截及卸载保留用户项目目录实测 |
 | **2. 付费闭环与商业变现** | **`本地 Mock 与对抗回归已验证`** | `PostgreSQL 16` 全量 `sqlx` 事务 + `pg_advisory_xact_lock` 并发锁、`0004` 订单级权益批次表（`membership_grants` / `quota_topup_batches`）；Stripe 嵌套 Event + `/v1/refunds`、支付宝官方 `RSA2`、微信支付 v3 `RSA2048 + AEAD_AES_256_GCM` 及退款链路已在协议级 Mock 实测通过 | **生产实测已验证**：挂载真实 Stripe / 支付宝 / 微信商户沙箱与生产凭据完成小额实付、官方回调验签及上游原路退款实测 |
 | **3. 官网管理员与运营后台** | **`本地 Mock 与对抗回归已验证`** | 独立 Admin RBAC + TOTP MFA + 不可篡改审计日志；模板下架防作者绕过重传 + 管理员 `unsuspend` 恢复；用户/订单/退款联动与 Track-B Ed25519 签名热更新闭环 | **生产实测已验证**：上线 `admin.wpmmcc.dev` 真实域名、MFA 运维演练、WAF/IP 策略与线上告警联调 |
 | **4. 多环境容器与开发规范** | **`本地 Mock 与对抗回归已验证`** | 6 类 `ProjectProfile` 配方与真入口校验（ISS-10）、`EnvOrchestrator` 启停日志、Worktree 独立端口隔离、软规范看板、`Spec/Decision` 可视面板 | **干净真机已验证**：在 Win11（含 WSL2）/ macOS / Ubuntu 真机实测 Docker Compose/Mise/uv/Caddy 冷启动与释放（`recipe-parser` 保留 `podman-compose` 别名兼容） |
@@ -123,5 +123,5 @@
 
 ## 六、2026-12-05 架构与指标基线演进补充（对应 `ARCH-16` / `ARCH-17`）
 
-* **最新基线口径（已同步前文统计）**：当前官方内置模板为 **45 套**（6 类画像，含 `recipe-parser` 对 `"compose"` / `"podman-compose"` 兼容解析）；`MCP_CONTRACT_VERSION = "2.1"` 严格为 **11 个 L0–L2 工具、0 个 L3 工具**；桌面端 `i18n.tsx` 为 **1344 键**（ZH/EN 1:1 校验，AST 门禁零硬编码中文）；协议总描述符 **107 条**；容器底座已统一收敛为 **标准 Docker Engine + Docker Compose v2** 配合 35 项《能力镜像目录》与智能容器合成引擎（[16](./architecture/16-unified-docker-and-smart-image-rules.md)）。
+* **最新基线口径（已同步前文统计）**：当前官方内置模板为 **45 套**（6 类画像，含 `recipe-parser` 对 `"compose"` / `"podman-compose"` 兼容解析）；`MCP_CONTRACT_VERSION = "2.1"` 严格为 **11 个 L0–L2 工具、0 个 L3 工具**；桌面端 `i18n.tsx` 为 **1697 键**（ZH/EN 1:1 校验，AST 门禁零硬编码中文）；协议总描述符 **128 条**；容器底座已统一收敛为 **标准 Docker Engine + Docker Compose v2** 配合 35 项《能力镜像目录》与智能容器合成引擎（[16](./architecture/16-unified-docker-and-smart-image-rules.md)）。
 * **W6–W8 代码实施状态（2026-12-05 合入并通过本地单测与构筑验证）**：依据 [17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)，已完成 W6 启动五绿灯自检 (`hw.setup_check`) 与 C 盘 `<20 GiB` 提示、W7 `MachineView` 4-SubTab 隔离 + `container.images.{list,prune}` 悬空层清理 + `EnvironmentView` 拓扑与智能重装配、W8 协同零明文 `p2p.env_check` + 三分组 Diff + 看板 Agent 指纹复制及 `get_project_brief.docker_readiness`；W9 六平台真机实测与生产云基础设施签核继续归入外部发布门槛（`public_beta_verdict = PENDING_DYNAMIC_AND_PROD_GATES`）。

@@ -733,6 +733,9 @@ export function createTestingController(
     publishIfCurrent(targetDir);
 
     try {
+      // Freeform Testing feedback has no board checklist step. R06 card/step/baseline
+      // linkage is filled by BoardTab.handleReportChecklistIssue; keep these keys
+      // explicit so the payload shape matches the bus contract.
       const res = await bridge.dispatch(targetDir, {
         command: "issue_create",
         params: {
@@ -743,6 +746,9 @@ export function createTestingController(
           page_url: currentUpstream.trim() || null,
           expected_behavior: expectedText || null,
           repro_steps: reproText || null,
+          source_card_id: null,
+          source_step: null,
+          fix_baseline_commit: null,
         },
       });
       if (!mounted || opSeq !== slice.issueOpSeq) {

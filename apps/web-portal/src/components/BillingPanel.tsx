@@ -29,12 +29,26 @@ interface Props {
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
 }
 
-const PROVIDERS: Array<{ id: PaymentProvider; label: string; desc: string }> = [
+const LIVE_PROVIDERS: Array<{ id: PaymentProvider; label: string; desc: string }> = [
   { id: "stripe", label: "Stripe", desc: "国际信用卡 / Apple Pay" },
   { id: "alipay", label: "支付宝 Alipay", desc: "扫码 / 网页收银台" },
   { id: "wechat_pay", label: "微信支付 WeChat Pay", desc: "Native 二维码支付" },
-  { id: "sandbox", label: "本地沙箱 / 演示通道", desc: "本地开发与 E2E 联调（不走真实收银台）" },
 ];
+
+const SANDBOX_PROVIDER: { id: PaymentProvider; label: string; desc: string } = {
+  id: "sandbox",
+  label: "本地沙箱 / 演示通道",
+  desc: "本地开发与 E2E 联调（不走真实收银台）",
+};
+
+function allowSandboxProvider(apiBase: string): boolean {
+  try {
+    const host = new URL(apiBase).hostname;
+    return host === "127.0.0.1" || host === "localhost" || host === "::1";
+  } catch {
+    return false;
+  }
+}
 
 function skuTitle(sku: string): string {
   if (sku === "membership_annual_15usd") return "专业会员 Pro（年费）";
@@ -86,7 +100,17 @@ export default function BillingPanel({
   onRefreshPortal,
   onNotify,
 }: Props) {
+  const providers = useMemo(() => {
+    return allowSandboxProvider(apiBase)
+      ? [...LIVE_PROVIDERS, SANDBOX_PROVIDER]
+      : LIVE_PROVIDERS;
+  }, [apiBase]);
   const [provider, setProvider] = useState<PaymentProvider>("stripe");
+  useEffect(() => {
+    if (!providers.some((p) => p.id === provider)) {
+      setProvider("stripe");
+    }
+  }, [providers, provider]);
   const [busySku, setBusySku] = useState<BillingSku | null>(null);
   const [checkoutModal, setCheckoutModal] = useState<CheckoutResponse | null>(null);
   const [orders, setOrders] = useState<BillingOrderItem[]>([]);
@@ -298,7 +322,7 @@ export default function BillingPanel({
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <span className="mr-1 font-medium text-slate-600">支付通道：</span>
-            {PROVIDERS.map((p) => (
+            {providers.map((p) => (
               <button
                 key={p.id}
                 type="button"

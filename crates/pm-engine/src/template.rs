@@ -1430,6 +1430,15 @@ pub fn import_template_with_wizard(
             "Auto backup before template import overwrite",
         )?;
         if let Err(err) = commit_staged_tree_into_dest(&canonical_stage, &canon) {
+            #[cfg(test)]
+            let restore = if r07_force_restore_failure() {
+                Err(PmError::ArchiveError(
+                    "injected restore failure for R07".into(),
+                ))
+            } else {
+                checkpoint::restore_checkpoint(&canon, &safety_cp.checkpoint_id)
+            };
+            #[cfg(not(test))]
             let restore = checkpoint::restore_checkpoint(&canon, &safety_cp.checkpoint_id);
             return Err(format_overwrite_commit_failure(
                 &safety_cp.checkpoint_id,
@@ -1463,6 +1472,34 @@ fn format_overwrite_commit_failure(
         Some(restore_err) => PmError::ArchiveError(format!(
             "暂存模板提交覆盖失败，且安全快照恢复失败（待人工处理，非已回滚；safety_checkpoint_id={safety_checkpoint_id}）: commit={commit_err}; restore={restore_err}"
         )),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static R07_FORCE_RESTORE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn r07_force_restore_failure() -> bool {
+    R07_FORCE_RESTORE_FAILURE.with(|flag| flag.get())
+}
+
+#[cfg(test)]
+struct R07ForceRestoreFailureGuard;
+
+#[cfg(test)]
+impl R07ForceRestoreFailureGuard {
+    fn arm() -> Self {
+        R07_FORCE_RESTORE_FAILURE.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for R07ForceRestoreFailureGuard {
+    fn drop(&mut self) {
+        R07_FORCE_RESTORE_FAILURE.with(|flag| flag.set(false));
     }
 }
 
@@ -4347,6 +4384,50 @@ provider = "ollama"
             stuck_msg.contains("非已回滚")
                 && stuck_msg.contains("safety_checkpoint_id=CP-safe-2")
                 && stuck_msg.contains("restore boom")
+                && !stuck_msg.contains("已回滚至安全快照"),
+            "{stuck_msg}"
+        );
+    }
+
+    #[test]
+    fn r07_overwrite_commit_failure_fs_rollback_and_injected_restore_failure() {
+        let g = Guard::new("r07-fs-overwrite");
+        let src_dir = g.0.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        seed_minimal_workspace(&src_dir);
+        let pkg = g.0.join("r07.tplpkg");
+        pack_template(&src_dir, &pkg, "r07-tpl", "R07", "1.0.0", "r07").unwrap();
+
+        let dest = g.0.join("app");
+        import_template(&pkg, &dest, "R07 App").unwrap();
+        atomic_write_bytes(&dest.join("src/user_precious.ts"), b"keep-me\n").unwrap();
+
+        // Turn a staged file path into a directory so commit_staged_tree cannot overwrite it.
+        let conflict = dest.join("src/index.ts");
+        let _ = fs::remove_file(&conflict);
+        fs::create_dir_all(&conflict).unwrap();
+        fs::write(conflict.join("blocker.txt"), b"dir-blocks-file\n").unwrap();
+
+        let rolled = import_template_with_options(&pkg, &dest, "R07 Overwrite", false, &[], true)
+            .expect_err("overwrite commit must fail when a file path is a directory");
+        let rolled_msg = rolled.to_string();
+        assert!(
+            rolled_msg.contains("已回滚至安全快照") && !rolled_msg.contains("非已回滚"),
+            "{rolled_msg}"
+        );
+        assert_eq!(
+            fs::read_to_string(dest.join("src/user_precious.ts")).unwrap(),
+            "keep-me\n",
+            "successful restore must bring user files back"
+        );
+
+        let _guard = R07ForceRestoreFailureGuard::arm();
+        let stuck = import_template_with_options(&pkg, &dest, "R07 Stuck", false, &[], true)
+            .expect_err("injected restore failure must surface as not rolled back");
+        let stuck_msg = stuck.to_string();
+        assert!(
+            stuck_msg.contains("非已回滚")
+                && stuck_msg.contains("injected restore failure")
                 && !stuck_msg.contains("已回滚至安全快照"),
             "{stuck_msg}"
         );

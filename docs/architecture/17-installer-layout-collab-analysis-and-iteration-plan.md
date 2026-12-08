@@ -187,7 +187,7 @@ wpmmcc-dev 桌面壳（左 58px 全局栏 · 248px 上下文侧栏 · 44px 顶�
 
 | 波次 | 主题 | 具体改动项 | 核心落盘文件预计范围 | 当前状态 / 目标成熟度 |
 |---|---|---|---|---|
-| **W6** | **安装首检与磁盘分流加固** | 1. 首次启动 C 盘余量 (`<20 GiB`) 检查与非阻塞 5 绿灯横幅（`SetupHealthBanner`）；<br>2. 新增 `hw.setup_check`（协议 107 描述符/CoreBus/CLI）：合并系统虚拟化、Docker 双段探测、`daemon-mirrors.json`、Agent 与默认镜像源连通探针；<br>3. 内网/国内场景一键测速与加速配置跳转；<br>4. 清理文档中历史遗留的 Podman/10 MCP/145 i18n 过期数字同步 | `crates/{protocol,hw-advisor,runtime-mgr,core-bus,app-cli}/`, `apps/desktop/src/App.tsx`, `apps/desktop/src/components/SetupHealthBanner.tsx`, `apps/desktop/src/views/HomeView.tsx` | **`本地实现与回归已验证`**（待 W9 六平台真机冷启动） |
+| **W6** | **安装首检与磁盘分流加固** | 1. 首次启动 C 盘余量 (`<20 GiB`) 检查与非阻塞 5 绿灯横幅（`SetupHealthBanner`）；<br>2. 新增 `hw.setup_check`（协议描述符/CoreBus/CLI；当前协议总数 128）：合并系统虚拟化、Docker 双段探测、`daemon-mirrors.json`、Agent 与默认镜像源连通探针；<br>3. 内网/国内场景一键测速与加速配置跳转；<br>4. 清理文档中历史遗留的 Podman/10 MCP/过期 i18n 数字同步 | `crates/{protocol,hw-advisor,runtime-mgr,core-bus,app-cli}/`, `apps/desktop/src/App.tsx`, `apps/desktop/src/components/SetupHealthBanner.tsx`, `apps/desktop/src/views/HomeView.tsx` | **`本地实现与回归已验证`**（待 W9 六平台真机冷启动） |
 | **W7** | **UI 布局重组与镜像缓存管理** | 1. `MachineView` 拆分为互斥 4 子 Tab（`hardware` / `docker` / `catalog` / `runtimes`）；<br>2. 新增 `container.images.list` (L0) & `container.images.prune` (L3 悬空层清理，校验本机 Socket/禁用远程 `DOCKER_HOST`)；<br>3. `EnvironmentView` 增加服务拓扑图卡与「智能规则微调 (`template.smart_configure`)」；<br>4. 新建向导能力积木实时叠加 `hwReport` 硬件红绿灯标色 | `crates/{protocol,env-providers,core-bus,app-cli}/`, `apps/desktop/src/views/{MachineView,EnvironmentView}.tsx`, `apps/desktop/src/components/OverviewTab.tsx`, `apps/desktop/src/i18n.tsx` | **`本地实现与回归已验证`** |
 | **W8** | **面向小白独立合作的协同升级** | 1. 新增 `p2p.env_check` (L0 零明文)：协作者 Pull 后比对本地缺失 Keyring 键名、Docker 就绪态与未拉取镜像；<br>2. `CloudCollabTab` 增加「协同环境齐套检查 (`env prepare`)」与「业务代码/环境配方/规范」三分组 Diff；<br>3. 看板卡增加「复制协作 Agent 提示词 (`[proj:][card:][worktree:]`)」；<br>4. MCP `get_project_brief` 补充 `docker_readiness` 只读字段（严格维持 11 工具 0 L3） | `crates/{protocol,core-bus,app-cli,app-mcp}/`, `apps/desktop/src/components/{CloudCollabTab,BoardTab}.tsx`, `apps/desktop/src/utils/capabilityCompat.ts` | **`本地实现与回归已验证`**（待外部 NAT/云端协同实跑） |
 | **W9** | **六平台真机 Docker 实测与公开测试闭环** | 1. `verify-6platform-runner.py` 接入 `hw setup-check`，`verify-all-profile-containers.py` 接入 `[7/7] smart-init`，`run-product-qa-collab-deep.py` 接入 `p2p env-check`；<br>2. 在 GitHub Actions / 干净物理机完成 Win11 WSL2 CUDA `/dev/dxg`、macOS Colima、Linux `dialout` 串口及 Apple 公证/Azure 签名实测；<br>3. 完成生产 PG / Relay / 真实小额支付与 ICP/WAF 线上试跑 | `.github/workflows/`, `scripts/{verify-6platform-runner,verify-all-profile-containers,run-product-qa-collab-deep,public-beta-go-nogo}.py` | **脚本对齐已合入；待外部 6-OS Runner 与生产云环境实测 (`T4/T5`)** |
@@ -197,13 +197,13 @@ wpmmcc-dev 桌面壳（左 58px 全局栏 · 248px 上下文侧栏 · 44px 顶�
 为确保所有上述调整有据可查、回归可信，对应测试调整拆分为四层：
 
 1. **Rust 内核单测与协议红线 (`cargo test`)**
-   * `crates/protocol`：描述符总数已推进至 **107 条**（包含 `hw.setup_check` / `container.images.list` / `container.images.prune` / `p2p.env_check`）；强制校验 **0 个 L3 工具暴露给 MCP**，且新命令严格归类 `L0Read` / `L3HumanOnly`。
+   * `crates/protocol`：描述符总数已推进至 **128 条**（包含 `hw.setup_check` / `container.images.list` / `container.images.prune` / `p2p.env_check` / `operation.manage` / 远程部署族等）；强制校验 **0 个 L3 工具暴露给 MCP**，且新命令严格归类 `L0Read` / `L3HumanOnly`。
    * `crates/core-bus`：`l3_commands_blocked_for_mcp_and_non_interactive_cli` 自动遍历全部声明式 L3，覆盖 `hw.docker.assist` 与 `container.images.prune`；`w6_w7_w8_setup_check_image_list_and_p2p_zero_plaintext_env_check` 验证零明文键值泄漏。
    * `crates/env-providers` & `crates/hw-advisor`：Docker 镜像 `image ls` 与 `image prune -f`（拒绝 prune 远程 `DOCKER_HOST`、严格禁止 `--all`）及 `hw.setup_check` 5 绿灯单测已合入。
    * `crates/app-mcp`：`mcp_registers_exactly_eleven_tools_and_zero_l3_tools` 维持 **11 个工具**不变；`get_project_brief` 透出 `docker_readiness` 只读字段。
 
 2. **桌面端 AST / SSR / 并发状态测试 (`apps/desktop/tests/*.test.mjs`)**
-   * **i18n 与 AST 门禁**：`tests/i18n.test.mjs` 一票否决任何 `.ts/.tsx` 硬编码中文文本与 ZH/EN 键不对齐（已更新至 **1344 键** 1:1 校验）。
+   * **i18n 与 AST 门禁**：`tests/i18n.test.mjs` 一票否决任何 `.ts/.tsx` 硬编码中文文本与 ZH/EN 键不对齐（已更新至 **1697 键** 1:1 校验）。
    * **新组件 SSR 与切项目防串扰**：针对 `MachineView` 4-Tab 切换、`EnvironmentView` 智能配置重合成弹窗、以及 `CloudCollabTab` 协同环境检查单，补充与现有 M-11/M-12/M-13 同等级的“快速切换项目不串写异步返回值”测试。
 
 3. **自动化跨端 / 容器实测 Python 套件 (`scripts/`)**

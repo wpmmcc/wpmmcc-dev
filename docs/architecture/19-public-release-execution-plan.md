@@ -119,23 +119,35 @@ flowchart LR
 | core-bus | `cargo test -p core-bus r11_asset_upsert_baseline_conflict_rejects_stale_sha` | R11 旧 SHA 冲突拒写 |
 | Runner 无签名打包 | `Release 6-Platform Matrix` `workflow_dispatch`（非 `v*` 签发表） | 六平台产物链路，**不含**公证/签名 |
 
-**本地一次绿：** `verify-release-gates-nonsign.py`（含 cargo）→ `24 passed` / `RELEASE_GATES_NONSIGN_OK`。  
+**本地一次绿：** `verify-release-gates-nonsign.py --skip-cargo` → `31 passed`；含 cargo 过滤器约 `36` / `RELEASE_GATES_NONSIGN_OK`。  
 **Runner：** 六平台无签名矩阵已绿 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47890377186 （`21100e1`，6/6）；CI Fast（含 Deep Docker：git-import / residency / compose / restore + Broker mock）→ https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47987339343 （`5029cbe`，3/3 绿）。
 
 ### 7.1 实现可信度分层（排除 R04 / 真人；2026-12-08 代码审计）
 
 | 档 | ID | 含义 |
 |---|---|---|
-| **行为测较强** | R02、R05、R06、R07、R11；R03/F01–F06（Portal CDP + 契约）；G0；Broker mock；深 Docker（git-import/residency/compose/restore，CI Fast） | cargo / CDP / mock / Docker E2E |
-| **实现在、测偏浅** | R09 空卷冷装（需部署机演练）；G0 Direct SSH 真机 | Runner/本机不具备生产站与真 SSH 面板条件 |
+| **行为测较强** | R02、R05、R06、R07、R11；R03/F01–F06（Portal CDP + 契约）；G0；Broker mock；深 Docker（git-import/residency/compose/restore，CI Fast） | cargo / CDP / mock / Docker E2E（R07 含 FS 覆盖失败回滚 + 注入恢复失败） |
+| **实现在、测偏浅** | R09 空卷冷装（需部署机演练）；G0 Direct SSH 真机；多数面板 `remote logs`（仅 1Panel/Komodo 实拉） | Runner/本机不具备生产站与真 SSH 面板条件 |
 | **正确不挡** | G5 / R08 / R10 | 单独签核台账，不挡免费桌面 |
 
-**诚实边界：** `verify-release-gates-nonsign.py --skip-cargo` 对 R06/R07/F01–F04 主要是契约扫描；不得把「契约绿」写成「06 已正式勾销」。R11 的 `expected_sha256` 为可选——省略时仍可能整文覆盖。
+**诚实边界：** `verify-release-gates-nonsign.py --skip-cargo` 对部分项主要是契约扫描；CI Fast 另跑对应 cargo 过滤器与 Deep Docker。不得把「契约绿」写成「06 已正式勾销」。R11 的 `expected_sha256` 为可选——省略时仍可能整文覆盖（桌面 Overview 会在同会话二次保存时带上基线 SHA）。
+
+### 7.2 Mock → 真实 API 可否「换 endpoint 直接用」
+
+| 面 | 换凭证/URL 即可？ | 说明 |
+|---|---|---|
+| **Stripe / 支付宝 / 微信**（`run-external-api-mock-e2e`） | **同协议代际下可以** | `cloud-api` 经 `WPMMCC_STRIPE_API_BASE` / `ALIPAY_GATEWAY` / `WECHAT_API_BASE` 指向 mock；生产默认 Stripe=`https://api.stripe.com`。换真实商户密钥+回调 URL 走同一套代码。**厂商改签名/字段**时要改 `payment_providers.rs` + mock，不只改 URL。 |
+| **本地 mock 的 `provider=sandbox`**（`run-local-mock-e2e`） | **不可以当成真实网关** | 内部 HMAC `/v1/billing/webhook`，与 Stripe/Alipay/WeChat 不是同一协议。Portal 仅在 `apiBase` 为 loopback 时展示 sandbox。 |
+| **远程面板 / Secret-Broker**（`run-remote-agent-broker-e2e`） | **同 `connection_kind` 可以** | `panel_config.api_base` + Keyring token；驱动硬编码如 `panel_1panel_v2` 的 `/api/v2/...`。**大版本（v2→v3）要加新 kind/驱动**，不是只改 URL。Mock 覆盖探测/部署子集；宝塔等日志未实装会明确报错而非假日志。 |
+| **S3 / 邮件 / GitHub·Plane issue sync** | **大体可以** | 经 env / `api_base`；邮件假设 Resend 风格 `{base}/emails`，换 ESP 可能要改客户端。 |
+
+生产 crate **无**写死 mock 面板 URL；支付 mock checkout fallback 在生产模式被拒绝。
 
 ## 修订记录
 
 | 日期 | 说明 |
 |---|---|
+| 2026-12-08 | §7.2：Mock→真实 API 换用边界；R07 FS 注入；sandbox 仅 loopback；面板假日志改为明确报错 |
 | 2026-12-08 | §7：回写 CI Fast `47987339343`（Deep Docker 全绿；SeaweedFS 改 Python SigV4） |
 | 2026-12-08 | §7.1：排除密钥/真人后的实现可信度分层；更新 Runner 链接 |
 | 2026-12-08 | §7：非签名自动化（模拟/UI/Runner）；G0–G4 审计列区分「自动化绿」与正式勾销 |

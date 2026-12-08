@@ -524,7 +524,12 @@ impl RemoteTargetDriver for PanelConnectorDriver {
                 )
                 .await?
             }
-            _ => json!({ "logs": [format!("panel `{}` connected ({stack_name})", self.driver_id())] }),
+            _ => {
+                return Err(RemoteDeployError::InvalidParam(format!(
+                    "面板 `{}` 尚未实现远端日志拉取（请使用 1Panel / Komodo，或改用 Direct SSH）",
+                    self.driver_id()
+                )));
+            }
         };
         let mut lines = Vec::new();
         if let Some(arr) = val.pointer("/logs").and_then(|v| v.as_array()) {

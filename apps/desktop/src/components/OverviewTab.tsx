@@ -397,6 +397,8 @@ export default function OverviewTab({
   const [assetId, setAssetId] = useState("");
   const [assetTitle, setAssetTitle] = useState("");
   const [assetContent, setAssetContent] = useState("");
+  /** R11: last written content SHA for this editor session; omit on first create. */
+  const [assetBaselineSha, setAssetBaselineSha] = useState<string | null>(null);
   const [assetFeedback, setAssetFeedback] = useState<string | null>(null);
   const [savingAsset, setSavingAsset] = useState(false);
 
@@ -1085,19 +1087,22 @@ export default function OverviewTab({
           id,
           title: assetTitle.trim() || id,
           content: assetContent,
-          expected_sha256: null,
+          expected_sha256: assetBaselineSha,
         },
       });
       if (activeProjectRef.current !== targetDir) return;
       if (res.ok) {
-        const path =
-          res.data && typeof res.data === "object" && "path" in res.data
-            ? String((res.data as { path: string }).path)
-            : id;
+        const data =
+          res.data && typeof res.data === "object"
+            ? (res.data as { path?: string; content_sha256?: string })
+            : {};
+        const path = data.path ? String(data.path) : id;
+        const nextSha =
+          typeof data.content_sha256 === "string" && data.content_sha256.trim()
+            ? data.content_sha256.trim()
+            : null;
+        setAssetBaselineSha(nextSha);
         setAssetFeedback(t("overviewAssetSaveOk", { path }));
-        setAssetId("");
-        setAssetTitle("");
-        setAssetContent("");
         await handleLoadBrief(targetDir, false);
       } else {
         setAssetFeedback(t("overviewAssetSaveFail", { message: res.error?.message ?? "" }));
@@ -3804,11 +3809,12 @@ export default function OverviewTab({
                 {t("overviewAssetTypeLabel")}
                 <select
                   value={assetType}
-                  onChange={(e) =>
+                  onChange={(e) => {
                     setAssetType(
                       e.target.value as "doc" | "requirement" | "knowledge" | "run_manifest"
-                    )
-                  }
+                    );
+                    setAssetBaselineSha(null);
+                  }}
                   className="mt-0.5 w-full rounded border border-slate-200 bg-white px-2 py-1 text-[11px]"
                 >
                   <option value="doc">doc</option>
@@ -3819,7 +3825,10 @@ export default function OverviewTab({
               </label>
               <input
                 value={assetId}
-                onChange={(e) => setAssetId(e.target.value)}
+                onChange={(e) => {
+                  setAssetId(e.target.value);
+                  setAssetBaselineSha(null);
+                }}
                 placeholder={t("overviewAssetIdPlaceholder")}
                 className="rounded border border-slate-200 px-2 py-1 font-mono text-[11px] sm:col-span-1"
               />
