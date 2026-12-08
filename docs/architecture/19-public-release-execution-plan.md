@@ -119,12 +119,23 @@ flowchart LR
 | core-bus | `cargo test -p core-bus r11_asset_upsert_baseline_conflict_rejects_stale_sha` | R11 旧 SHA 冲突拒写 |
 | Runner 无签名打包 | `Release 6-Platform Matrix` `workflow_dispatch`（非 `v*` 签发表） | 六平台产物链路，**不含**公证/签名 |
 
-**本地一次绿：** `verify-release-gates-nonsign.py --skip-cargo` → `21 passed` / `RELEASE_GATES_NONSIGN_OK`（`88b7044`+后续）。  
-**Runner：** 六平台无签名矩阵已绿 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47890377186 （`21100e1`，6/6）；CI Fast → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47966952300 （`3c67afd`）。
+**本地一次绿：** `verify-release-gates-nonsign.py`（含 cargo）→ `24 passed` / `RELEASE_GATES_NONSIGN_OK`。  
+**Runner：** 六平台无签名矩阵已绿 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47890377186 （`21100e1`，6/6）；CI Fast（缓存+F06 等待修复）→ https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47973315082 （`a13d5cd`，监控中）。
+
+### 7.1 实现可信度分层（排除 R04 / 真人；2026-12-08 代码审计）
+
+| 档 | ID | 含义 |
+|---|---|---|
+| **行为测较强** | R02、R05、R11；R03/F05/F06（Portal CDP）；G0 规则+tplpkg/MCP 契约 | 有 cargo 或浏览器断言，不只是文档 |
+| **实现在、测偏浅** | R06、R07、R09；F01–F04；G0 Direct SSH 全链路 | 代码已改；门禁多为源码字符串/脚本存在性；缺故障注入或空卷演练 |
+| **正确不挡** | G5 / R08 / R10 | 单独签核台账，不挡免费桌面 |
+
+**诚实边界：** `verify-release-gates-nonsign.py --skip-cargo` 对 R06/R07/F01–F04 主要是契约扫描；不得把「契约绿」写成「06 已正式勾销」。R11 的 `expected_sha256` 为可选——省略时仍可能整文覆盖。
 
 ## 修订记录
 
 | 日期 | 说明 |
 |---|---|
+| 2026-12-08 | §7.1：排除密钥/真人后的实现可信度分层；更新 Runner 链接 |
 | 2026-12-08 | §7：非签名自动化（模拟/UI/Runner）；G0–G4 审计列区分「自动化绿」与正式勾销 |
 | 2026-12-07 | 初稿：公开免费桌面 DoD、G0–G5、R/F 对照、ARCH-14/18 关系与执行顺序 |
