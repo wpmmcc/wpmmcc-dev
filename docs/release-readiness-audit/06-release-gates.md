@@ -7,7 +7,7 @@
 
 | 手段 | 证据 |
 |---|---|
-| 源码契约套件 | `scripts/verify-release-gates-nonsign.py` 挂 CI Fast；`--skip-cargo` → `31 passed`；含 cargo ≈ `36` / `RELEASE_GATES_NONSIGN_OK` |
+| 源码契约套件 | `scripts/verify-release-gates-nonsign.py` 挂 CI Fast；`--skip-cargo` → `32 passed`；含 cargo ≈ `37` / `RELEASE_GATES_NONSIGN_OK` |
 | Portal UI 单测 | `apps/web-portal/tests/desktop-download.test.mjs`（R03） |
 | Portal CDP E2E | `run-web-portal-browser-e2e.py` 断言访客下载区 + F06 退出文案 |
 | CI Fast Gates | https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47987339343 （`5029cbe`，3/3 绿；含 Broker mock + Deep Docker git-import/residency/compose/restore） |

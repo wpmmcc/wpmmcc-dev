@@ -119,7 +119,7 @@ flowchart LR
 | core-bus | `cargo test -p core-bus r11_asset_upsert_baseline_conflict_rejects_stale_sha` | R11 旧 SHA 冲突拒写 |
 | Runner 无签名打包 | `Release 6-Platform Matrix` `workflow_dispatch`（非 `v*` 签发表） | 六平台产物链路，**不含**公证/签名 |
 
-**本地一次绿：** `verify-release-gates-nonsign.py --skip-cargo` → `31 passed`；含 cargo 过滤器约 `36` / `RELEASE_GATES_NONSIGN_OK`。  
+**本地一次绿：** `verify-release-gates-nonsign.py --skip-cargo` → `32 passed`；含 cargo 过滤器约 `37` / `RELEASE_GATES_NONSIGN_OK`。  
 **Runner：** 六平台无签名矩阵已绿 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47890377186 （`21100e1`，6/6）；CI Fast（含 Deep Docker：git-import / residency / compose / restore + Broker mock）→ https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47987339343 （`5029cbe`，3/3 绿）。
 
 ### 7.1 实现可信度分层（排除 R04 / 真人；2026-12-08 代码审计）

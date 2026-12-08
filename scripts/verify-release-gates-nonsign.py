@@ -187,6 +187,11 @@ def main() -> int:
         ("恢复失败" in template and "非已回滚" in template and "已回滚至安全快照" in template),
         "overwrite import distinguishes restore success vs failure",
     )
+    g.check(
+        "R07_overwrite_fs_injection",
+        "r07_overwrite_commit_failure_fs_rollback_and_injected_restore_failure" in template,
+        "FS overwrite rollback + injected restore-failure unit must exist",
+    )
     if not args.skip_cargo:
         ok, out = run_cargo_tests("r07_overwrite_commit_failure", "wpmmcc-pm-engine")
         if "0 filtered" in out and "0 passed" in out and "running 0 tests" in out:
@@ -196,13 +201,6 @@ def main() -> int:
             )
         else:
             g.check("R07_overwrite_message_unit", ok, out.splitlines()[-5] if out else "")
-        g.check(
-            "R07_overwrite_fs_injection",
-            "r07_overwrite_commit_failure_fs_rollback_and_injected_restore_failure" in read(
-                "crates/pm-engine/src/template.rs"
-            ),
-            "FS overwrite rollback + injected restore-failure unit must exist",
-        )
 
     # --- R11 ---
     core = read("crates/core-bus/src/lib.rs")
