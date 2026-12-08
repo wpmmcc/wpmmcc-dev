@@ -120,7 +120,7 @@ flowchart LR
 | Runner 无签名打包 | `Release 6-Platform Matrix` `workflow_dispatch`（非 `v*` 签发表） | 六平台产物链路，**不含**公证/签名 |
 
 **本地一次绿：** `verify-release-gates-nonsign.py`（含 cargo）→ `24 passed` / `RELEASE_GATES_NONSIGN_OK`。  
-**Runner：** 六平台无签名矩阵已绿 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47890377186 （`21100e1`，6/6）；CI Fast（operation/R06/broker）→ https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47978020144 （`e2c33ce`，3/3 绿）。
+**Runner：** 六平台无签名矩阵已绿 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47890377186 （`21100e1`，6/6）；CI Fast（含 Deep Docker：git-import / residency / compose / restore + Broker mock）→ https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47987339343 （`5029cbe`，3/3 绿）。
 
 ### 7.1 实现可信度分层（排除 R04 / 真人；2026-12-08 代码审计）
 
@@ -136,6 +136,7 @@ flowchart LR
 
 | 日期 | 说明 |
 |---|---|
+| 2026-12-08 | §7：回写 CI Fast `47987339343`（Deep Docker 全绿；SeaweedFS 改 Python SigV4） |
 | 2026-12-08 | §7.1：排除密钥/真人后的实现可信度分层；更新 Runner 链接 |
 | 2026-12-08 | §7：非签名自动化（模拟/UI/Runner）；G0–G4 审计列区分「自动化绿」与正式勾销 |
 | 2026-12-07 | 初稿：公开免费桌面 DoD、G0–G5、R/F 对照、ARCH-14/18 关系与执行顺序 |
