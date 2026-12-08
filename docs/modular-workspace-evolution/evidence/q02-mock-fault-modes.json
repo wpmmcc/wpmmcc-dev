@@ -1,14 +1,15 @@
 {
   "schema_version": "1.0",
-  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
   "level": "R0",
   "environment_code": "mac-dev-colima",
   "suite": "q02-mock-fault-modes",
   "result": "pass",
   "started_at": "2026-12-08T09:06:54Z",
-  "finished_at": "2026-12-08T09:06:54Z",
+  "finished_at": "2026-12-08T18:03:41Z",
   "limits": [
-    "shared helper + external-api mock wiring; local registry fake source and other two mocks still pending"
+    "shared helper + external-api mock wiring; local registry fake source and other two mocks still pending",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
   ],
   "notes": [
     "WPMMCC_MOCK_FAULT modes; VENDOR_API_VERSIONS recorded"

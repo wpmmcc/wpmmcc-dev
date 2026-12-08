@@ -1,17 +1,18 @@
 {
   "schema_version": "1.0",
-  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
   "level": "R1",
   "environment_code": "mac-dev-colima",
   "suite": "a02-local-prepare-timing",
   "result": "pass",
   "started_at": "2026-12-08T11:23:40Z",
-  "finished_at": "2026-12-08T11:24:11Z",
+  "finished_at": "2026-12-08T18:03:41Z",
   "limits": [
     "Measures create_demo_run instantiate wall time only — not full A02 time-to-interactive",
     "Does not claim 20-run operator matrix or signed release",
     "docker compose config for WordPress blocked without Keyring WP_DB_PASS (not fabricated)",
-    "official-web-vite-api demo tree has no compose file at prepare stage"
+    "official-web-vite-api demo tree has no compose file at prepare stage",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
   ],
   "versions": {
     "engine": "colima+docker-29.5.2",

@@ -1,15 +1,16 @@
 {
   "schema_version": "1.0",
-  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
   "level": "R0",
   "environment_code": "mac-dev-colima",
   "suite": "h05-signature-envelope-v2",
   "result": "pass",
   "started_at": "2026-12-08T14:23:18Z",
-  "finished_at": "2026-12-08T14:26:08Z",
+  "finished_at": "2026-12-08T18:03:41Z",
   "limits": [
     "dedicated official signing key and gray rollout still open",
-    "legacy v2 packages accept is_official coverage only (owner_id/visibility not covered until resign as v2.1)"
+    "legacy v2 packages accept is_official coverage only (owner_id/visibility not covered until resign as v2.1)",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
   ],
   "counts": {
     "tests": 5

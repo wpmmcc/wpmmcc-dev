@@ -1,14 +1,15 @@
 {
   "schema_version": "1.0",
-  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
   "level": "R0",
   "environment_code": "mac-dev-colima",
   "suite": "h05-publish-upload-rate-limit",
   "result": "pass",
   "started_at": "2026-12-08T12:11:32Z",
-  "finished_at": "2026-12-08T12:11:32Z",
+  "finished_at": "2026-12-08T18:03:41Z",
   "limits": [
-    "in-memory per-user window stub; Content-Length+Expect pre-body RATE_LIMITED; chunked without CL may still stream on wire; redeem/CDN IP buckets and spawn_blocking scan concurrency still open"
+    "in-memory per-user window stub; Content-Length+Expect pre-body RATE_LIMITED; chunked without CL may still stream on wire; redeem/CDN IP buckets and spawn_blocking scan concurrency still open",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
   ],
   "counts": {
     "tests": 4

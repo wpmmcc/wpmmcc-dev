@@ -1,14 +1,15 @@
 {
   "schema_version": "1.0",
-  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
   "level": "R0",
   "environment_code": "mac-dev-colima",
   "suite": "t15-managed-env-bind-slice",
   "result": "pass",
   "started_at": "2026-12-08T10:51:59Z",
-  "finished_at": "2026-12-08T10:51:59Z",
+  "finished_at": "2026-12-08T18:03:41Z",
   "limits": [
-    "API + CLI env.managed.bind|unbind landed; Owner ManagedEnvPanel follow-on in t15-managed-env-owner-ui; runtime stop/retain policy landed (require_stopped||retain_running); still no volume lifecycle on unbind"
+    "API + CLI env.managed.bind|unbind landed; Owner ManagedEnvPanel follow-on in t15-managed-env-owner-ui; runtime stop/retain policy landed (require_stopped||retain_running); still no volume lifecycle on unbind",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
   ],
   "counts": {
     "tests": 2

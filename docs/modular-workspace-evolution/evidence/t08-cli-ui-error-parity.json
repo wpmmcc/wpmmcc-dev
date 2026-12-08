@@ -1,15 +1,16 @@
 {
   "schema_version": "1.0",
-  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
   "level": "R0",
   "environment_code": "mac-dev-library",
   "suite": "t08-cli-ui-error-parity",
   "result": "pass",
   "started_at": "2026-12-08T12:34:59Z",
-  "finished_at": "2026-12-08T12:34:59Z",
+  "finished_at": "2026-12-08T18:03:41Z",
   "limits": [
     "Fixture/unit parity only; no live Owner demo.run negative path",
-    "Desktop Settings/UI walkthrough not claimed"
+    "Desktop Settings/UI walkthrough not claimed",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
   ],
   "versions": {
     "harness": "protocol+app-cli+desktop-bridge"

@@ -132,4 +132,4 @@ A (信任/一键/IMP-06窄) → B (PUB-02) → C (PERF) → D (STAB/COMP/REG/PUB
 - [x] T15 运行中停机/保留：`require_stopped` ∥ `retain_running`；仍拒 `delete_volumes`；Owner UI 显式 retain
 - [x] T12 e2e：`verify-t12-lab-direct-ssh-compose.py` 诚实注明「Staging 租约→免票 deploy」为优选路径但本脚本仍走 per-op ticket（缺口未假装完成）
 - [x] T04 独立工作台导航/服务器页 · T11 独立关联映射页（Desktop 全局 rails + 项目 `resources` 映射页；MCP 仍 11/0）
-- [ ] EV-SHA（提交后）
+- [x] EV-SHA：已提交 `f3dbb0fa2a6e…` 并重生 evidence `candidate_sha`

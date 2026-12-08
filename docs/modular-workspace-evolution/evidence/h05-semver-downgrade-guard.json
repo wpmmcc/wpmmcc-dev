@@ -1,14 +1,15 @@
 {
   "schema_version": "1.0",
-  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
   "level": "R0",
   "environment_code": "mac-dev-colima",
   "suite": "h05-semver-downgrade-guard",
   "result": "pass",
   "started_at": "2026-12-08T11:38:59Z",
-  "finished_at": "2026-12-08T11:38:59Z",
+  "finished_at": "2026-12-08T18:03:41Z",
   "limits": [
-    "core SemVer downgrade guard only; build-metadata same-version conflict, pre-body quota reject, revoke API, signature v2 still open (upload rate-limit stub landed separately)"
+    "core SemVer downgrade guard only; build-metadata same-version conflict, pre-body quota reject, revoke API, signature v2 still open (upload rate-limit stub landed separately)",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
   ],
   "counts": {
     "tests": 3

@@ -1,18 +1,19 @@
 {
   "schema_version": "1.0",
-  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
   "level": "R3",
   "environment_code": "lab-c",
   "suite": "q05-lab-hardening",
   "result": "pass",
   "started_at": "2026-12-08T11:06:18Z",
-  "finished_at": "2026-12-08T11:06:18Z",
+  "finished_at": "2026-12-08T18:03:41Z",
   "limits": [
     "sock 666 revoked on lab-c; lab-b already 660; ubuntu in docker on lab-c/lab-b",
     "SSH key auth on lab-a/b/c; PasswordAuthentication left yes as emergency; Keychain passwords not rotated",
     "lab-c portal TLS on host port 8443 (self-signed, host cache only); SSH local-forward verified; hub 443 untouched; AdsOS HA left active",
     "CORS tightened (no *); includes loopback HTTPS portal origin for tunnel/browser lab use",
-    "etcd/Patroni coexistence RISKs recorded; no independent host swap"
+    "etcd/Patroni coexistence RISKs recorded; no independent host swap",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
   ],
   "run_link": "q05-lab-hardening-checklist.md",
   "notes": [

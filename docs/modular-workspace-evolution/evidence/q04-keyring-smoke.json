@@ -1,16 +1,17 @@
 {
   "schema_version": "1.0",
-  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
   "level": "R0",
   "environment_code": "mac-dev-keyring",
   "suite": "q04-keyring-smoke",
   "result": "pass",
   "started_at": "2026-12-08T10:24:11Z",
-  "finished_at": "2026-12-08T10:24:11Z",
+  "finished_at": "2026-12-08T18:03:41Z",
   "limits": [
     "Soft-skips real OS roundtrip when keyring unavailable unless WPMMCC_Q04_REQUIRE_KEYRING=1",
     "Does not yet matrix all six Nightly OS images in one job (wire per-platform later)",
-    "Windows Credential Manager / Linux Secret Service coverage is the same unit path when keyring works"
+    "Windows Credential Manager / Linux Secret Service coverage is the same unit path when keyring works",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
   ],
   "versions": {
     "harness": "pm-engine-unit+os-keyring",

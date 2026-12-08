@@ -1,18 +1,19 @@
 {
   "schema_version": "1.0",
-  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
   "level": "R0",
   "environment_code": "mac-dev-library",
   "suite": "t13-platform-signoff",
   "result": "blocked",
   "started_at": "2026-12-08T14:10:28Z",
-  "finished_at": "2026-12-08T14:10:28Z",
+  "finished_at": "2026-12-08T18:03:41Z",
   "limits": [
     "Scaffolding only: machine-checkable matrix + portal gate; not ARCH-20 R4",
     "All six platforms cold_install/upgrade/uninstall remain deferred — no signed packs",
     "scripts/verify-6platform-runner.py (unsigned / no updater signature) ≠ T13 signoff",
     "Portal /releases/manifest.json available stays false until packs + sha256 exist",
-    "Third-party one-click remains THIRD_PARTY_ONE_CLICK_PUBLIC_ENABLED=false"
+    "Third-party one-click remains THIRD_PARTY_ONE_CLICK_PUBLIC_ENABLED=false",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
   ],
   "versions": {
     "harness": "verify-t13-platform-signoff.py"
