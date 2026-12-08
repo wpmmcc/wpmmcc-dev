@@ -5251,6 +5251,40 @@ impl CommandBus {
         self.emit(event, Some(project_id), detail);
     }
 
+
+    fn list_project_asset_files(root: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_dir = |rel: &str, prefix_filter: Option<&str>| {
+            let dir = root.join(rel);
+            let Ok(entries) = fs::read_dir(&dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Some(prefix) = prefix_filter {
+                    if !name.starts_with(prefix) {
+                        continue;
+                    }
+                }
+                out.push(format!("{rel}/{name}").replace('\\', "/"));
+            }
+        };
+        push_dir("docs", None);
+        push_dir("specs", Some("req-"));
+        push_dir("knowledge", None);
+        if root.join("run.json").is_file() {
+            out.push("run.json".to_string());
+        }
+        out.sort();
+        out
+    }
+
     async fn handle_brief_get(
         &self,
         root: &Path,
@@ -5374,6 +5408,7 @@ impl CommandBus {
             &self.profile.data_dir,
             has_active_staging_lease,
         );
+        let project_asset_files = Self::list_project_asset_files(root);
         let brief = ProjectBriefData {
             project: project.clone(),
             spec,
@@ -5394,6 +5429,7 @@ impl CommandBus {
             recommended_agents,
             agent_runs,
             remote_deploy_summary,
+            project_asset_files,
         };
 
         Ok((serde_json::to_value(brief).unwrap(), vec![]))

@@ -135,7 +135,7 @@ wpmmcc-dev 桌面壳（左 58px 全局栏 · 248px 上下文侧栏 · 44px 顶�
 > 本节确认与固化 [DOC-05](../05-unified-control-plane-cli-mcp-protocol.md) 与 [DOC-06](../06-agent-integration-skills-and-plugins.md) 的工程架构规范，所有新增控制面能力严格保持同源协议。
 
 ### 5.1 控制面单一真相源架构（Protocol → CoreBus → 4 Surfaces）
-* **单一指令总表（`crates/protocol`）**：当前已定义 **103 条** `CommandRequest` / `CommandDescriptor`（含本次落地的 `hw.docker.assist` [L3]、`container.capabilities.list` [L0]、`container.rules.synthesize` [L0]、`project.smart_init` [L2]、`template.smart_configure` [L2]），通过 `tauri-specta` 编译/测试导出 `apps/desktop/src/bindings.ts`（TS 前端强类型），通过 `schemars` 导出 MCP Tool JSON Schema。
+* **单一指令总表（`crates/protocol`）**：当前已定义 **128 条** `CommandRequest` / `CommandDescriptor`（含 `hw.docker.assist` [L3]、`container.capabilities.list` / `container.images.*` [L0]、`container.rules.synthesize` [L0]、`project.smart_init` [L2]、`template.smart_configure` [L2]、`operation.manage`、`agent.run.list`、远程部署族等），通过 `tauri-specta` 编译/测试导出 `apps/desktop/src/bindings.ts`（TS 前端强类型），通过 `schemars` 导出 MCP Tool JSON Schema。
 * **Fail-Closed 单写者守护（`OwnerServer` / `OwnerClient`）**：Desktop UI、CLI、MCP、P2P 通道严禁私自直写 SQLite 或绕过 `CommandBus`；一旦 `owner.lock` 被占用而健康检查失联，一律 Fail-Closed 返回 `ErrorCode::OwnerUnavailable`（由 `idempotency_key` 对账，防止重放双写）。
 
 ### 5.2 CLI 架构调整规范（[crates/app-cli/src/main.rs](file:///Users/macos/wpmmcc-dev/crates/app-cli/src/main.rs)）

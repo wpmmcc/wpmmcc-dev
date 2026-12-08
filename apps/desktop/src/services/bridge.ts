@@ -1018,6 +1018,7 @@ export interface ProjectBriefDto {
   charter_markdown?: string | null;
   github_detection?: GitDetectionDto | null;
   template_lock?: TemplateLockSummary_Serialize | null;
+  project_asset_files?: string[];
 }
 
 export interface CloudTemplateItemDto {

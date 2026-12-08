@@ -10,6 +10,7 @@ import {
   Download,
   ExternalLink,
   FileDiff,
+  FileText,
   FolderGit2,
   FolderInput,
   FolderOpen,
@@ -387,6 +388,17 @@ export default function OverviewTab({
   const [specCriteria, setSpecCriteria] = useState("");
   const [decisions, setDecisions] = useState<DecisionCardDto[]>([]);
   const [decisionFeedback, setDecisionFeedback] = useState<string | null>(null);
+  const [newDecisionQuestion, setNewDecisionQuestion] = useState("");
+  const [newDecisionContext, setNewDecisionContext] = useState("");
+  const [creatingDecision, setCreatingDecision] = useState(false);
+  const [assetType, setAssetType] = useState<"doc" | "requirement" | "knowledge" | "run_manifest">(
+    "doc"
+  );
+  const [assetId, setAssetId] = useState("");
+  const [assetTitle, setAssetTitle] = useState("");
+  const [assetContent, setAssetContent] = useState("");
+  const [assetFeedback, setAssetFeedback] = useState<string | null>(null);
+  const [savingAsset, setSavingAsset] = useState(false);
 
   const [deltas, setDeltas] = useState<ChangeDeltaDto[]>([]);
   const [deltaTitle, setDeltaTitle] = useState("");
@@ -1023,6 +1035,75 @@ export default function OverviewTab({
       await handleLoadBrief(targetDir, true);
     } else {
       setStatusMsg(t("overviewSpecSaveFail", { message: res.error?.message ?? "" }));
+    }
+  };
+
+  const handleCreateDecision = async () => {
+    const targetDir = projectDir;
+    const question = newDecisionQuestion.trim();
+    if (!targetDir.trim() || !question) return;
+    setCreatingDecision(true);
+    try {
+      const res = await dispatch(targetDir, {
+        command: "decision_create",
+        params: {
+          question_plain: question,
+          context_plain: newDecisionContext.trim(),
+          options: [
+            { id: "opt_a", label: t("overviewDecisionOptA"), tradeoff: null },
+            { id: "opt_b", label: t("overviewDecisionOptB"), tradeoff: null },
+          ],
+        },
+      });
+      if (activeProjectRef.current !== targetDir) return;
+      if (res.ok) {
+        setDecisionFeedback(t("overviewDecisionCreateOk"));
+        setNewDecisionQuestion("");
+        setNewDecisionContext("");
+        await handleLoadBrief(targetDir, false);
+      } else {
+        setDecisionFeedback(
+          t("overviewDecisionCreateFail", { message: res.error?.message ?? "" })
+        );
+      }
+    } finally {
+      setCreatingDecision(false);
+    }
+  };
+
+  const handleSaveAsset = async () => {
+    const targetDir = projectDir;
+    const id = assetId.trim();
+    if (!targetDir.trim() || !id) return;
+    setSavingAsset(true);
+    setAssetFeedback(null);
+    try {
+      const res = await dispatch(targetDir, {
+        command: "asset_upsert",
+        params: {
+          asset_type: assetType,
+          id,
+          title: assetTitle.trim() || id,
+          content: assetContent,
+          expected_sha256: null,
+        },
+      });
+      if (activeProjectRef.current !== targetDir) return;
+      if (res.ok) {
+        const path =
+          res.data && typeof res.data === "object" && "path" in res.data
+            ? String((res.data as { path: string }).path)
+            : id;
+        setAssetFeedback(t("overviewAssetSaveOk", { path }));
+        setAssetId("");
+        setAssetTitle("");
+        setAssetContent("");
+        await handleLoadBrief(targetDir, false);
+      } else {
+        setAssetFeedback(t("overviewAssetSaveFail", { message: res.error?.message ?? "" }));
+      }
+    } finally {
+      setSavingAsset(false);
     }
   };
 
@@ -3609,6 +3690,34 @@ export default function OverviewTab({
                 <span className="font-normal text-emerald-700">{decisionFeedback}</span>
               )}
             </div>
+            <div
+              data-testid="overview-decision-create"
+              className="space-y-1.5 rounded-xl border border-amber-100 bg-amber-50/40 p-2.5"
+            >
+              <div className="text-[11px] font-semibold text-amber-900">
+                {t("overviewDecisionCreateTitle")}
+              </div>
+              <input
+                value={newDecisionQuestion}
+                onChange={(e) => setNewDecisionQuestion(e.target.value)}
+                placeholder={t("overviewDecisionQuestionPlaceholder")}
+                className="w-full rounded border border-amber-200 bg-white px-2 py-1 text-[11px]"
+              />
+              <input
+                value={newDecisionContext}
+                onChange={(e) => setNewDecisionContext(e.target.value)}
+                placeholder={t("overviewDecisionContextPlaceholder")}
+                className="w-full rounded border border-amber-200 bg-white px-2 py-1 text-[11px]"
+              />
+              <button
+                type="button"
+                disabled={creatingDecision || !newDecisionQuestion.trim()}
+                onClick={() => void handleCreateDecision()}
+                className="rounded bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+              >
+                {t("overviewDecisionCreateBtn")}
+              </button>
+            </div>
             {decisions.length === 0 ? (
               <p className="text-[11px] text-slate-400">
                 {t("overviewDecisionEmptyHint")}
@@ -3665,6 +3774,77 @@ export default function OverviewTab({
                 ))}
               </div>
             )}
+          </div>
+
+          {/* Project docs / assets */}
+          <div
+            data-testid="overview-assets-panel"
+            className="mt-4 space-y-2 border-t border-slate-100 pt-3"
+          >
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
+              <span className="flex items-center gap-1.5">
+                <FileText className="h-4 w-4 text-sky-600" />
+                {t("overviewAssetsTitle")}
+              </span>
+              {assetFeedback && (
+                <span className="font-normal text-emerald-700">{assetFeedback}</span>
+              )}
+            </div>
+            {(briefData?.project_asset_files?.length ?? 0) === 0 ? (
+              <p className="text-[11px] text-slate-400">{t("overviewAssetsEmpty")}</p>
+            ) : (
+              <ul className="max-h-28 space-y-0.5 overflow-y-auto rounded-lg border border-slate-100 bg-slate-50 px-2.5 py-2 font-mono text-[10px] text-slate-700">
+                {(briefData?.project_asset_files ?? []).map((path) => (
+                  <li key={path}>{path}</li>
+                ))}
+              </ul>
+            )}
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-4">
+              <label className="text-[10px] text-slate-500 sm:col-span-1">
+                {t("overviewAssetTypeLabel")}
+                <select
+                  value={assetType}
+                  onChange={(e) =>
+                    setAssetType(
+                      e.target.value as "doc" | "requirement" | "knowledge" | "run_manifest"
+                    )
+                  }
+                  className="mt-0.5 w-full rounded border border-slate-200 bg-white px-2 py-1 text-[11px]"
+                >
+                  <option value="doc">doc</option>
+                  <option value="requirement">requirement</option>
+                  <option value="knowledge">knowledge</option>
+                  <option value="run_manifest">run_manifest</option>
+                </select>
+              </label>
+              <input
+                value={assetId}
+                onChange={(e) => setAssetId(e.target.value)}
+                placeholder={t("overviewAssetIdPlaceholder")}
+                className="rounded border border-slate-200 px-2 py-1 font-mono text-[11px] sm:col-span-1"
+              />
+              <input
+                value={assetTitle}
+                onChange={(e) => setAssetTitle(e.target.value)}
+                placeholder={t("overviewAssetTitlePlaceholder")}
+                className="rounded border border-slate-200 px-2 py-1 text-[11px] sm:col-span-2"
+              />
+            </div>
+            <textarea
+              value={assetContent}
+              onChange={(e) => setAssetContent(e.target.value)}
+              placeholder={t("overviewAssetContentPlaceholder")}
+              rows={3}
+              className="w-full rounded border border-slate-200 px-2 py-1 text-[11px]"
+            />
+            <button
+              type="button"
+              disabled={savingAsset || !assetId.trim()}
+              onClick={() => void handleSaveAsset()}
+              className="rounded bg-sky-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+            >
+              {t("overviewAssetSaveBtn")}
+            </button>
           </div>
 
           {/* OpenSpec Change Deltas */}

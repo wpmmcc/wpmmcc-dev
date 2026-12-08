@@ -94,5 +94,5 @@ flowchart LR
 | **Phase 3：全领域与开放生态** | 接入二期 `app`（FVM/Android/桌面打包）与三期 `hardware`（PlatformIO/Arduino CLI/`serialport` 串口测试台）；开放 GitHub/Gitee/Forgejo/Plane 双向同步适配器与多 Agent 并行 Git Worktree |
 
 > **[2026-12-05 演进补充 · 架构 16/17]**：
-> 1. **测试与协议基线同步**：当前协议总描述符 **103 条**（MCP 保持 **11 工具 / 0 L3**）、桌面端 i18n 为 **1273 键**严格对称、`registry/mirrors.json` 受管工具 **9 项**（含 `docker` / `docker-compose` / `colima`，`public-beta-go-nogo` 验证 `managed_tools=7` 与 `39` 条每平台 SHA256），新增 `registry/capability-catalog.json`（35 原子）与 `crates/pm-engine/src/smart_container.rs`（24 套预设）规则单测回归。
+> 1. **测试与协议基线同步**：当前协议总描述符 **128 条**（MCP 保持 **11 工具 / 0 L3**）、桌面端 i18n 中英键严格对称、`registry/mirrors.json` 受管工具 **9 项**（含 `docker` / `docker-compose` / `colima`，`public-beta-go-nogo` 验证 `managed_tools=7` 与 `39` 条每平台 SHA256），新增 `registry/capability-catalog.json`（35 原子）与 `crates/pm-engine/src/smart_container.rs`（24 套预设）规则单测回归。
 > 2. **后续 W6–W9 测试调整**：针对即将开展的安装首检与 C 盘分流（W6）、`MachineView` 4-SubTab 与镜像缓存清理 UI（W7）、独立合作 `p2p.env_check`（W8）及六平台真机 Docker/WSL2/GPU 全链覆盖（W9），详细用例与脚本调整见 [17-installer-layout-collab-analysis-and-iteration-plan.md §七](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md#七后续迭代改进计划w6w9与对应测试--ci-调整记录)。

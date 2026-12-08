@@ -1430,20 +1430,12 @@ pub fn import_template_with_wizard(
             "Auto backup before template import overwrite",
         )?;
         if let Err(err) = commit_staged_tree_into_dest(&canonical_stage, &canon) {
-            match checkpoint::restore_checkpoint(&canon, &safety_cp.checkpoint_id) {
-                Ok(_) => {
-                    return Err(PmError::ArchiveError(format!(
-                        "暂存模板提交覆盖失败（已回滚至安全快照 safety_checkpoint_id={}）: {err}",
-                        safety_cp.checkpoint_id
-                    )));
-                }
-                Err(restore_err) => {
-                    return Err(PmError::ArchiveError(format!(
-                        "暂存模板提交覆盖失败，且安全快照恢复失败（待人工处理，非已回滚；safety_checkpoint_id={}）: commit={err}; restore={restore_err}",
-                        safety_cp.checkpoint_id
-                    )));
-                }
-            }
+            let restore = checkpoint::restore_checkpoint(&canon, &safety_cp.checkpoint_id);
+            return Err(format_overwrite_commit_failure(
+                &safety_cp.checkpoint_id,
+                &err,
+                restore.err(),
+            ));
         }
         canon
     };
@@ -1456,6 +1448,22 @@ pub fn import_template_with_wizard(
         imported_files_count,
         managed_files_count: lock.managed_files.len().min(u32::MAX as usize) as u32,
     })
+}
+
+/// R07: distinguish successful safety-snapshot rollback vs restore failure (not rolled back).
+fn format_overwrite_commit_failure(
+    safety_checkpoint_id: &str,
+    commit_err: &PmError,
+    restore_err: Option<PmError>,
+) -> PmError {
+    match restore_err {
+        None => PmError::ArchiveError(format!(
+            "暂存模板提交覆盖失败（已回滚至安全快照 safety_checkpoint_id={safety_checkpoint_id}）: {commit_err}"
+        )),
+        Some(restore_err) => PmError::ArchiveError(format!(
+            "暂存模板提交覆盖失败，且安全快照恢复失败（待人工处理，非已回滚；safety_checkpoint_id={safety_checkpoint_id}）: commit={commit_err}; restore={restore_err}"
+        )),
+    }
 }
 
 struct StagingDirGuard {
@@ -4311,6 +4319,36 @@ provider = "ollama"
                 Some(&expected_pub),
             ),
             "official_verified"
+        );
+    }
+
+    #[test]
+    fn r07_overwrite_commit_failure_messages_distinguish_rollback_vs_not_rolled_back() {
+        let rolled = format_overwrite_commit_failure(
+            "CP-safe-1",
+            &PmError::ArchiveError("commit boom".into()),
+            None,
+        );
+        let rolled_msg = rolled.to_string();
+        assert!(
+            rolled_msg.contains("已回滚至安全快照")
+                && rolled_msg.contains("safety_checkpoint_id=CP-safe-1")
+                && !rolled_msg.contains("非已回滚"),
+            "{rolled_msg}"
+        );
+
+        let stuck = format_overwrite_commit_failure(
+            "CP-safe-2",
+            &PmError::ArchiveError("commit boom".into()),
+            Some(PmError::ArchiveError("restore boom".into())),
+        );
+        let stuck_msg = stuck.to_string();
+        assert!(
+            stuck_msg.contains("非已回滚")
+                && stuck_msg.contains("safety_checkpoint_id=CP-safe-2")
+                && stuck_msg.contains("restore boom")
+                && !stuck_msg.contains("已回滚至安全快照"),
+            "{stuck_msg}"
         );
     }
 

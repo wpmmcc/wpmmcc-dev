@@ -116,6 +116,11 @@ export default function IssuesAgentsTab({
   const [creatingIssue, setCreatingIssue] = useState(false);
   const [issueActionMsg, setIssueActionMsg] = useState<string | null>(null);
   const [issueActionIsError, setIssueActionIsError] = useState(false);
+  const [resolveDrafts, setResolveDrafts] = useState<
+    Record<string, { summary: string; note: string }>
+  >({});
+  const [claimingIssueId, setClaimingIssueId] = useState<string | null>(null);
+  const [resolvingIssueId, setResolvingIssueId] = useState<string | null>(null);
 
   // Inline retest verification state (F7 / N-10)
   const [retestingIssueId, setRetestingIssueId] = useState<string | null>(null);
@@ -438,6 +443,71 @@ export default function IssuesAgentsTab({
       }
     } finally {
       setRetestingIssueId(null);
+    }
+  };
+
+  const handleClaimIssue = async (id: string) => {
+    const targetDir = projectDir;
+    setClaimingIssueId(id);
+    try {
+      const res = await dispatch(targetDir, {
+        command: "issue_claim",
+        params: { issue_id: id, agent_id: null },
+      });
+      if (activeProjectRef.current !== targetDir) return;
+      if (res.ok) {
+        setIssueActionIsError(false);
+        setIssueActionMsg(t("issuesClaimOk", { id }));
+      } else {
+        setIssueActionIsError(true);
+        setIssueActionMsg(
+          t("issuesClaimFail", { message: res.error?.message ?? t("issuesUnknownError") })
+        );
+      }
+      await loadData(targetDir);
+    } finally {
+      setClaimingIssueId(null);
+    }
+  };
+
+  const handleResolveIssue = async (id: string) => {
+    const targetDir = projectDir;
+    const draft = resolveDrafts[id] ?? { summary: "", note: "" };
+    const summary = draft.summary.trim();
+    if (!summary) {
+      setIssueActionIsError(true);
+      setIssueActionMsg(t("issuesResolveFail", { message: t("issuesResolveSummaryPlaceholder") }));
+      return;
+    }
+    setResolvingIssueId(id);
+    try {
+      const res = await dispatch(targetDir, {
+        command: "issue_resolve",
+        params: {
+          issue_id: id,
+          fix_summary_plain: summary,
+          knowledge_note: draft.note.trim() || null,
+          agent_id: null,
+        },
+      });
+      if (activeProjectRef.current !== targetDir) return;
+      if (res.ok) {
+        setIssueActionIsError(false);
+        setIssueActionMsg(t("issuesResolveOk", { id }));
+        setResolveDrafts((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      } else {
+        setIssueActionIsError(true);
+        setIssueActionMsg(
+          t("issuesResolveFail", { message: res.error?.message ?? t("issuesUnknownError") })
+        );
+      }
+      await loadData(targetDir);
+    } finally {
+      setResolvingIssueId(null);
     }
   };
 
@@ -1027,6 +1097,67 @@ export default function IssuesAgentsTab({
                           )}
                         </div>
                       )}
+                    </div>
+                  )}
+
+                  {(iss.status === "open" ||
+                    iss.status === "reopened" ||
+                    iss.status === "in_progress") && (
+                    <div className="mt-2 space-y-1.5 rounded-lg border border-slate-200 bg-white p-2">
+                      {(iss.status === "open" || iss.status === "reopened") && (
+                        <button
+                          type="button"
+                          data-testid={`issue-claim-btn-${iss.issue_id}`}
+                          disabled={claimingIssueId === iss.issue_id}
+                          onClick={() => void handleClaimIssue(iss.issue_id)}
+                          className="rounded bg-sky-600 px-2.5 py-1 font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+                        >
+                          {t("issuesClaimBtn")}
+                        </button>
+                      )}
+                      {(iss.status === "in_progress" || iss.claimed_by) &&
+                        iss.status !== "ready_for_retest" &&
+                        iss.status !== "closed" && (
+                          <div className="space-y-1">
+                            <input
+                              value={resolveDrafts[iss.issue_id]?.summary ?? ""}
+                              onChange={(e) =>
+                                setResolveDrafts((prev) => ({
+                                  ...prev,
+                                  [iss.issue_id]: {
+                                    summary: e.target.value,
+                                    note: prev[iss.issue_id]?.note ?? "",
+                                  },
+                                }))
+                              }
+                              placeholder={t("issuesResolveSummaryPlaceholder")}
+                              className="w-full rounded border border-slate-200 px-2 py-1 text-[11px]"
+                            />
+                            <input
+                              value={resolveDrafts[iss.issue_id]?.note ?? ""}
+                              onChange={(e) =>
+                                setResolveDrafts((prev) => ({
+                                  ...prev,
+                                  [iss.issue_id]: {
+                                    summary: prev[iss.issue_id]?.summary ?? "",
+                                    note: e.target.value,
+                                  },
+                                }))
+                              }
+                              placeholder={t("issuesResolveNotePlaceholder")}
+                              className="w-full rounded border border-slate-200 px-2 py-1 text-[11px]"
+                            />
+                            <button
+                              type="button"
+                              data-testid={`issue-resolve-btn-${iss.issue_id}`}
+                              disabled={resolvingIssueId === iss.issue_id}
+                              onClick={() => void handleResolveIssue(iss.issue_id)}
+                              className="rounded bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                            >
+                              {t("issuesResolveBtn")}
+                            </button>
+                          </div>
+                        )}
                     </div>
                   )}
 

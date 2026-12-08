@@ -2870,6 +2870,9 @@ pub struct ProjectBriefData {
     /// Redacted remote deployment plan overview (`ARCH-18`; zero credentials/keys).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_deploy_summary: Option<RemoteDeployBriefSummary>,
+    /// Relative paths under docs/ / specs/req-* / knowledge/ / run.json for human document UI.
+    #[serde(default)]
+    pub project_asset_files: Vec<String>,
 }
 
 /// Strongly-typed command union routed through `CommandBus::dispatch`.

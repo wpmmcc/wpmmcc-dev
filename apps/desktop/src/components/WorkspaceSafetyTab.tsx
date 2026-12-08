@@ -1,5 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import {
+  Activity,
   Archive,
   Check,
   Clock,
@@ -27,9 +28,11 @@ import {
 import { useI18n } from "../i18n";
 import {
   approvePendingL3CliRequest,
+  cancelOperation,
   checkDesktopUpdate,
   dispatch,
   installDesktopUpdate,
+  listOperations,
   listPendingL3CliRequests,
   parsePendingRemoteL3Summary,
   pickDirectory,
@@ -39,6 +42,7 @@ import {
   type ContainerSynthesisPlanDto,
   type GitRemoteInfoDto,
 } from "../services/bridge";
+import type { OperationRecord_Serialize } from "../bindings";
 import { isNonEmptyDirError, signatureTrustBadge } from "../utils/templateHelpers";
 import { getPrimaryCategoryGroup, TEMPLATE_CATEGORY_TAXONOMY } from "../utils/templateTaxonomy";
 import ConfirmL3Modal from "./ConfirmL3Modal";
@@ -49,6 +53,7 @@ export type SafetySection =
   | "checkpoints"
   | "secrets"
   | "l3"
+  | "operations"
   | "templates"
   | "updater";
 
@@ -88,8 +93,37 @@ export default function WorkspaceSafetyTab({
   const showCheckpoints = show("checkpoints");
   const showSecrets = show("secrets");
   const showL3 = show("l3");
+  const showOperations = show("operations");
   const showTemplates = show("templates");
   const showUpdater = show("updater");
+  const [ops, setOps] = useState<OperationRecord_Serialize[]>([]);
+  const [opsLoading, setOpsLoading] = useState(false);
+  const [opsError, setOpsError] = useState<string | null>(null);
+  const [opsFeedback, setOpsFeedback] = useState<string | null>(null);
+  const [cancellingOpId, setCancellingOpId] = useState<string | null>(null);
+
+  const loadOperations = async () => {
+    if (!projectDir.trim()) return;
+    setOpsLoading(true);
+    setOpsError(null);
+    try {
+      const items = await listOperations(projectDir, true);
+      setOps(items);
+    } catch (e) {
+      setOpsError(
+        t("opsQueueLoadFail", {
+          message: e instanceof Error ? e.message : String(e),
+        })
+      );
+    } finally {
+      setOpsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!showOperations) return;
+    void loadOperations();
+  }, [showOperations, projectDir, refreshToken]);
   const [controller] = useState(
     () =>
       externalController ??
@@ -851,6 +885,97 @@ export default function WorkspaceSafetyTab({
           )}
         </div>
       </section>
+      )}
+
+      {showOperations && (
+        <section
+          data-testid="operations-queue-section"
+          className="space-y-3 rounded-2xl border border-sky-200 bg-white p-5 shadow-sm"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Activity className="h-5 w-5 text-sky-600" />
+              <h2 className="text-base font-semibold">{t("opsQueueTitle")}</h2>
+              <span className="rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-semibold text-sky-800">
+                {ops.length}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void loadOperations()}
+              disabled={opsLoading}
+              className="flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${opsLoading ? "animate-spin" : ""}`} />
+              {t("opsQueueRefreshBtn")}
+            </button>
+          </div>
+          <p className="text-xs text-slate-600">{t("opsQueueSubtitle")}</p>
+          {opsError && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-800">
+              {opsError}
+            </div>
+          )}
+          {opsFeedback && (
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-2.5 text-xs text-emerald-900">
+              {opsFeedback}
+            </div>
+          )}
+          {ops.length === 0 ? (
+            <p className="text-xs text-slate-500">{t("opsQueueEmpty")}</p>
+          ) : (
+            <div className="space-y-2 text-xs">
+              {ops.map((op) => (
+                <div
+                  key={op.operation_id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-mono text-[11px] text-slate-700">{op.operation_id}</div>
+                    <div className="text-slate-800">
+                      <span className="font-semibold">{op.command_id}</span>
+                      <span className="mx-1.5 text-slate-400">·</span>
+                      <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-slate-600">
+                        {op.state}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={
+                      cancellingOpId === op.operation_id ||
+                      op.state === "succeeded" ||
+                      op.state === "failed" ||
+                      op.state === "cancelled"
+                    }
+                    onClick={() => {
+                      void (async () => {
+                        setCancellingOpId(op.operation_id);
+                        setOpsFeedback(null);
+                        try {
+                          await cancelOperation(op.operation_id);
+                          setOpsFeedback(t("opsQueueCancelOk", { id: op.operation_id }));
+                          await loadOperations();
+                        } catch (e) {
+                          setOpsError(
+                            t("opsQueueCancelFail", {
+                              message: e instanceof Error ? e.message : String(e),
+                            })
+                          );
+                        } finally {
+                          setCancellingOpId(null);
+                        }
+                      })();
+                    }}
+                    className="rounded-lg bg-rose-600 px-2.5 py-1.5 font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                  >
+                    {t("opsQueueCancelBtn")}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
       )}
 
       {/* Row 2: .tplpkg Living Templates */}

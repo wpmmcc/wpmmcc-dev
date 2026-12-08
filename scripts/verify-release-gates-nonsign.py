@@ -187,6 +187,18 @@ def main() -> int:
         ("恢复失败" in template and "非已回滚" in template and "已回滚至安全快照" in template),
         "overwrite import distinguishes restore success vs failure",
     )
+    if not args.skip_cargo:
+        ok, out = run_cargo_tests(
+            "r07_overwrite_commit_failure_messages_distinguish_rollback_vs_not_rolled_back",
+            "wpmmcc-pm-engine",
+        )
+        if "0 filtered" in out and "0 passed" in out and "running 0 tests" in out:
+            g.fail(
+                "R07_overwrite_message_unit",
+                "missing test r07_overwrite_commit_failure_messages_distinguish_rollback_vs_not_rolled_back",
+            )
+        else:
+            g.check("R07_overwrite_message_unit", ok, out.splitlines()[-5] if out else "")
 
     # --- R11 ---
     core = read("crates/core-bus/src/lib.rs")
@@ -206,17 +218,59 @@ def main() -> int:
 
     # --- F01–F06 ---
     billing = read("apps/web-portal/src/components/BillingPanel.tsx")
+    portal_e2e = read("scripts/run-web-portal-browser-e2e.py")
     g.check("F01_local_qr_encode", 'from "qrcode"' in billing or "QRCode" in billing)
+    g.check(
+        "F01_portal_e2e_billing_panel",
+        "BillingPanel" in portal_e2e and "sandbox" in portal_e2e.lower(),
+    )
     g.check(
         "F02_refresh_dual_success",
         "ordersOk && portalOk" in billing and "已同步最新订单状态与账户配额" in billing,
     )
+    g.check(
+        "F02_portal_e2e_refresh_checkout",
+        "refresh" in portal_e2e.lower() and "checkout" in portal_e2e.lower(),
+    )
     g.check("F03_modal_order_status", "checkoutOrderStatus" in billing)
+    g.check(
+        "F03_portal_e2e_checkout_settle",
+        "webhook" in portal_e2e.lower() and "order_id" in portal_e2e,
+    )
     safety = read("apps/desktop/src/controllers/workspaceSafetyController.ts")
     g.check(
         "F04_validation_bound_to_package",
         "publishValidationAutoBound" in safety
         and "publishValidationBoundSha256" in safety,
+    )
+    g.check(
+        "F04_portal_e2e_validation_fixture",
+        "_validation_fixture" in portal_e2e and "validation_bundle" in portal_e2e,
+    )
+    overview = read("apps/desktop/src/components/OverviewTab.tsx")
+    g.check(
+        "UI_decision_create_and_assets",
+        'command: "decision_create"' in overview and 'command: "asset_upsert"' in overview,
+    )
+    issues_ui = read("apps/desktop/src/components/IssuesAgentsTab.tsx")
+    g.check(
+        "UI_issue_claim_resolve",
+        'command: "issue_claim"' in issues_ui and 'command: "issue_resolve"' in issues_ui,
+    )
+    board_ui = read("apps/desktop/src/components/BoardTab.tsx")
+    g.check(
+        "UI_test_submit",
+        'command: "test_submit"' in board_ui,
+    )
+    remote_ui = read("apps/desktop/src/components/RemoteDeployPanel.tsx")
+    g.check(
+        "UI_remote_plan_propose",
+        'command: "remote_plan_propose"' in remote_ui,
+    )
+    safety_tab = read("apps/desktop/src/components/WorkspaceSafetyTab.tsx")
+    g.check(
+        "UI_operations_queue",
+        "listOperations" in safety_tab and "cancelOperation" in safety_tab,
     )
     g.check(
         "F05_visibility_designated_paid",

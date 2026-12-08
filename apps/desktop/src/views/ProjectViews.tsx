@@ -183,7 +183,7 @@ export default function ProjectViews({
           </Panel>
 
           <WorkspaceSafetyTab
-            sections={["checkpoints", "secrets", "templates", "l3"]}
+            sections={["checkpoints", "secrets", "templates", "l3", "operations"]}
             projectDir={projectDir}
             refreshToken={refreshToken}
             profileInfo={profileInfo}

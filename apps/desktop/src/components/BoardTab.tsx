@@ -536,6 +536,49 @@ export default function BoardTab({
     }
   };
 
+  const handleSubmitForTesting = async (card: BoardCardDto) => {
+    const targetDir = projectDir;
+    setBoardError(null);
+    const existing = Array.isArray(card.checklist) ? card.checklist : [];
+    const checklist =
+      existing.length > 0
+        ? existing.map((item) => ({
+            step: item.step,
+            action: item.action,
+            expected: item.expected,
+            passed: false,
+          }))
+        : [
+            {
+              step: 1,
+              action: card.title,
+              expected: t("boardSubmitSummaryPlaceholder"),
+              passed: false,
+            },
+          ];
+    const res = await dispatch(targetDir, {
+      command: "test_submit",
+      params: {
+        card_id: card.card_id,
+        summary_plain: t("boardSubmitSummaryPlaceholder"),
+        checklist,
+        expected_revision: typeof card.revision === "number" ? card.revision : null,
+      },
+    });
+    if (activeProjectRef.current !== targetDir) return;
+    if (!res.ok) {
+      const formatted = formatBoardErrorMessage(
+        res.error,
+        t("boardSubmitTestingFail", { message: res.error?.message ?? "" }),
+        t
+      );
+      setBoardError(formatted.message);
+    } else {
+      setAdvisory(t("boardSubmitTestingOk"));
+    }
+    await loadCards(targetDir);
+  };
+
   const handleRequestComplete = (card: BoardCardDto, forceOverride = false) => {
     const checklist = Array.isArray(card.checklist) ? card.checklist : [];
     const remaining = checklist.filter((i) => !i.passed).length;
@@ -1105,6 +1148,14 @@ export default function BoardTab({
 
                       {col.key === "doing" && (
                         <div className="mt-2 space-y-1">
+                          <button
+                            type="button"
+                            data-testid={`board-submit-testing-${card.card_id}`}
+                            onClick={() => void handleSubmitForTesting(card)}
+                            className="flex w-full items-center justify-center gap-1 rounded-md bg-indigo-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-indigo-700"
+                          >
+                            {t("boardSubmitTestingBtn")}
+                          </button>
                           {hasUnpassed && (
                             <div className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[10px] text-amber-800">
                               {t("boardUncheckedSummary", { count: unpassedCount })}

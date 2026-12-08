@@ -1056,23 +1056,60 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            disabled={!projectDir.trim() || !draftProfile.profile_name.trim()}
-            onClick={() => {
-              const built = buildFinalProfileForSave();
-              setPendingL3({
-                kind: "plan_apply",
-                title: t("remotePlanSaveBtn"),
-                description: t("remoteProposalConfirmDesc"),
-                targetSummary: `${built.profile_name} · ${built.env_tier} · ${built.strategy} (${built.bindings.length} bindings)`,
-                profile: built,
-              });
-            }}
-            className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-          >
-            {t("remotePlanSaveBtn")}
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={!projectDir.trim() || !draftProfile.profile_name.trim()}
+              onClick={() => {
+                const built = buildFinalProfileForSave();
+                setPendingL3({
+                  kind: "plan_apply",
+                  title: t("remotePlanSaveBtn"),
+                  description: t("remoteProposalConfirmDesc"),
+                  targetSummary: `${built.profile_name} · ${built.env_tier} · ${built.strategy} (${built.bindings.length} bindings)`,
+                  profile: built,
+                });
+              }}
+              className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              {t("remotePlanSaveBtn")}
+            </button>
+            <button
+              type="button"
+              data-testid="remote-plan-propose-btn"
+              disabled={!projectDir.trim() || !draftProfile.profile_name.trim()}
+              onClick={() => {
+                void (async () => {
+                  const built = buildFinalProfileForSave();
+                  const summary =
+                    window.prompt(t("remotePlanProposeSummaryPlaceholder"))?.trim() ||
+                    `UI propose ${built.profile_name}`;
+                  const res = await dispatch(projectDir, {
+                    command: "remote_plan_propose",
+                    params: {
+                      expected_revision: planReport?.revision ?? null,
+                      summary_plain: summary,
+                      plan_profile: built,
+                    },
+                  });
+                  if (res.ok) {
+                    setStatusError(null);
+                    setStatusNote(t("remotePlanProposeOk"));
+                    await refreshAll();
+                  } else {
+                    setStatusError(
+                      t("remotePlanProposeFail", {
+                        message: res.error?.message ?? "",
+                      })
+                    );
+                  }
+                })();
+              }}
+              className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50"
+            >
+              {t("remotePlanProposeBtn")}
+            </button>
+          </div>
 
           {/* Staging Lease & Production Strict Lock Bar */}
           <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px]">

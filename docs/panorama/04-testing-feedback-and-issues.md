@@ -32,8 +32,8 @@
 | 创建或更新 `Todo` / `Doing` 卡片 | `board.upsert` | `L1LocalSoftWrite` | 桌面 · CLI (`board upsert`) · MCP (`update_board_card`, 禁止 `Done`) |
 | 释放卡片会话占用租约 | `board.release_lease` | `L1LocalSoftWrite` | 桌面 (`BoardTab`) · CLI · 无 MCP |
 | 提交提测与白话验收步骤清单 | `test.submit` | `L1LocalSoftWrite` | 桌面 · CLI (`test submit`) · MCP (`submit_for_testing`) |
-| 逐条勾选/取消人类测试步骤 | `board.checklist.toggle` | `L3HumanOnly` | 桌面 (`TestingTab`) · CLI（需票据） · 禁止 MCP |
-| 人工确认通过并将卡片迁至 `Done` | `board.complete` | `L3HumanOnly` | 桌面 (`BoardTab`/`TestingTab`) · CLI（需票据） · 禁止 MCP |
+| 逐条勾选/取消人类测试步骤 | `board.checklist.toggle` | `L3HumanOnly` | 桌面 (`BoardTab` 验收勾选) · CLI（需票据） · 禁止 MCP |
+| 人工确认通过并将卡片迁至 `Done` | `board.complete` | `L3HumanOnly` | 桌面 (`BoardTab`) · CLI（需票据） · 禁止 MCP |
 | 触发项目注册测试脚本 (`test.run`) | `test.run` | `L2ControlledEnv` | 桌面 (`TestingTab`) · CLI (`test run`) · 无 MCP |
 | GitHub / Plane 外部看板双向同步 | `board.sync.external` | `L3HumanOnly` | 桌面 (`BoardTab`) · CLI（需 `--ui-ticket`） · 禁止 MCP |
 
