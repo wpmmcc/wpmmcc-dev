@@ -3,7 +3,9 @@
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -13,7 +15,9 @@ import secrets
 import subprocess
 import tempfile
 import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 from xml.etree import ElementTree
 
 from validation_attestation_fixture import (
@@ -45,6 +49,70 @@ def require(condition: bool, message: str) -> None:
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def aws_sigv4_headers(
+    method: str,
+    url: str,
+    access_key: str,
+    secret_key: str,
+    payload: bytes = b"",
+    region: str = "us-east-1",
+    service: str = "s3",
+) -> dict[str, str]:
+    """Sign a path-style S3 request. Avoids Ubuntu 22.04 curl 7.81 SignatureDoesNotMatch."""
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    canonical_uri = parsed.path or "/"
+    query_parts: list[tuple[str, str]] = []
+    if parsed.query:
+        for part in parsed.query.split("&"):
+            key, _, value = part.partition("=")
+            query_parts.append((key, value))
+        query_parts.sort()
+    canonical_query = "&".join(f"{key}={value}" for key, value in query_parts)
+    now = datetime.now(timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    datestamp = now.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(payload).hexdigest()
+    headers = {
+        "host": host,
+        "x-amz-content-sha256": payload_hash,
+        "x-amz-date": amz_date,
+    }
+    signed_headers = ";".join(sorted(headers))
+    canonical_headers = "".join(f"{key}:{headers[key]}\n" for key in sorted(headers))
+    canonical_request = "\n".join(
+        [method, canonical_uri, canonical_query, canonical_headers, signed_headers, payload_hash]
+    )
+    credential_scope = f"{datestamp}/{region}/{service}/aws4_request"
+    string_to_sign = "\n".join(
+        [
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            credential_scope,
+            hashlib.sha256(canonical_request.encode()).hexdigest(),
+        ]
+    )
+
+    def _sign(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+    signing_key = _sign(
+        _sign(
+            _sign(_sign(("AWS4" + secret_key).encode(), datestamp), region),
+            service,
+        ),
+        "aws4_request",
+    )
+    signature = hmac.new(signing_key, string_to_sign.encode(), hashlib.sha256).hexdigest()
+    headers["Authorization"] = (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+    return headers
 
 
 class Drill:
@@ -152,26 +220,34 @@ class Drill:
     def s3(self, method: str, endpoint: str, key: str = "", *, package: Path | None = None,
            query: str = "", signed: bool = True, probe: bool = False) -> tuple[int, bytes]:
         url = f"{endpoint}/{BUCKET}" + (f"/{key}" if key else "") + query
-        return self.curl(method, url, package=package, signed=signed, probe=probe)
+        return self.http(method, url, package=package, signed=signed, probe=probe)
 
-    def curl(self, method: str, url: str, *, package: Path | None = None,
+    def http(self, method: str, url: str, *, package: Path | None = None,
              signed: bool = False, probe: bool = False) -> tuple[int, bytes]:
         parsed = urlsplit(url)
         require(parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
                 and parsed.port is not None and not parsed.username and not parsed.fragment,
                 "Refusing an object request outside the local fixture")
-        command = ["curl", "--disable", "--silent", "--noproxy", "*", "--globoff",
-                   "--max-time", "12", "--max-filesize", str(64 * 1024 * 1024),
-                   "--request", method, "--write-out", "\n%{http_code}", url]
-        data = None
+        body = package.read_bytes() if package is not None else b""
+        headers: dict[str, str] = {}
         if signed:
-            command += ["--aws-sigv4", "aws:amz:us-east-1:s3", "--config", "-"]
-            data = f'user = "{self.access_key}:{self.secret_key}"\n'.encode()
-        if package is not None:
-            command += ["--upload-file", str(package)]
-        result = self.run(command, f"S3 {method}", data=data, timeout=15, check=not probe)
-        payload, _, status = result.stdout.rpartition(b"\n")
-        return (int(status), payload) if re.fullmatch(rb"\d{3}", status) else (0, b"")
+            headers = aws_sigv4_headers(method, url, self.access_key, self.secret_key, body)
+        elif body:
+            headers["Content-Length"] = str(len(body))
+        request = Request(url, data=body if body or method in {"PUT", "POST"} else None,
+                          headers=headers, method=method)
+        opener = build_opener(ProxyHandler({}))
+        try:
+            with opener.open(request, timeout=12) as response:
+                payload = response.read(64 * 1024 * 1024)
+                return int(response.status), payload
+        except HTTPError as err:
+            payload = err.read(64 * 1024 * 1024)
+            return int(err.code), payload
+        except (URLError, TimeoutError, OSError) as err:
+            if probe:
+                return 0, b""
+            raise RuntimeError(f"S3 {method} failed: {err}") from err
 
     @contextmanager
     def cloud(self, label: str, db_url: str, endpoint: str):
@@ -315,7 +391,7 @@ class Drill:
                 and f"{parsed.scheme}://{parsed.netloc}" == endpoint and parsed.path == expected_path
                 and "X-Amz-Signature=" in parsed.query and bool(result.get("package_signature_b64")),
                 "Acquire did not return the restored version, digest and scoped S3 URL")
-        return self.curl("GET", url)
+        return self.http("GET", url)
 
     def client_checks(self, base: str, endpoint: str, template_id: str, token: str,
                       rows: list[dict], checkpoint: Path) -> None:
