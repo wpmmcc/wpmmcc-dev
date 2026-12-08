@@ -66,7 +66,7 @@ sequenceDiagram
 
     Note over Agent,Files: "冻结后若需调整需求或架构范围："
     Agent->>Bus: "manage_spec(action='propose_delta', ...)"
-    Bus->>Files: "写入 changes/*.json 等待评审与跟进"
+    Bus->>Files: "写入 changes/{id}/delta.json + delta.md 等待评审与跟进"
 ```
 
 ---

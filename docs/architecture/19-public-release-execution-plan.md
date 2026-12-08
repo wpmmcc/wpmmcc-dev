@@ -126,8 +126,8 @@ flowchart LR
 
 | 档 | ID | 含义 |
 |---|---|---|
-| **行为测较强** | R02、R05、R11、R06（`issue.resolve` 清勾选 cargo）；R03/F05/F06（Portal CDP）；G0 规则+tplpkg/MCP；Broker mock（CI Fast） | 有 cargo / CDP / mock 面板断言 |
-| **实现在、测偏浅** | R07、R09；F01–F04；G0 Direct SSH 全链路 | 代码已改；门禁多为源码字符串/脚本存在性；缺故障注入或空卷演练 |
+| **行为测较强** | R02、R05、R06、R07、R11；R03/F01–F06（Portal CDP + 契约）；G0；Broker mock；深 Docker（git-import/residency/compose/restore，CI Fast） | cargo / CDP / mock / Docker E2E |
+| **实现在、测偏浅** | R09 空卷冷装（需部署机演练）；G0 Direct SSH 真机 | Runner/本机不具备生产站与真 SSH 面板条件 |
 | **正确不挡** | G5 / R08 / R10 | 单独签核台账，不挡免费桌面 |
 
 **诚实边界：** `verify-release-gates-nonsign.py --skip-cargo` 对 R06/R07/F01–F04 主要是契约扫描；不得把「契约绿」写成「06 已正式勾销」。R11 的 `expected_sha256` 为可选——省略时仍可能整文覆盖。
