@@ -1115,9 +1115,7 @@ export default function IssuesAgentsTab({
                           {t("issuesClaimBtn")}
                         </button>
                       )}
-                      {(iss.status === "in_progress" || iss.claimed_by) &&
-                        iss.status !== "ready_for_retest" &&
-                        iss.status !== "closed" && (
+                      {(iss.status === "in_progress" || Boolean(iss.claimed_by)) && (
                           <div className="space-y-1">
                             <input
                               value={resolveDrafts[iss.issue_id]?.summary ?? ""}
