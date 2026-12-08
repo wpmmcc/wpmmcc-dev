@@ -147,7 +147,7 @@ def main() -> int:
         (ROOT / "scripts/build-portal-release.sh").is_file(),
     )
 
-    # --- R06 protocol ---
+    # --- R06 protocol + behavioral ---
     protocol = read("crates/protocol/src/lib.rs")
     g.check(
         "R06_issue_source_fields",
@@ -160,6 +160,25 @@ def main() -> int:
         "R06_board_report_step_issue",
         "handleReportChecklistIssue" in board and "source_card_id" in board,
     )
+    cli_main = read("crates/app-cli/src/main.rs")
+    g.check(
+        "CLI_operation_manage_parity",
+        "enum OperationSub" in cli_main
+        and "ManageOperation" in cli_main
+        and "AgentSub::Runs" in cli_main,
+        "CLI must expose operation get/wait/cancel and agents runs",
+    )
+    if not args.skip_cargo:
+        ok, out = run_cargo_tests(
+            "r06_issue_resolve_clears_linked_checklist_step_ticks", "wpmmcc-core-bus"
+        )
+        if "0 filtered" in out and "0 passed" in out and "running 0 tests" in out:
+            g.fail(
+                "R06_issue_card_clear_unit",
+                "missing test r06_issue_resolve_clears_linked_checklist_step_ticks",
+            )
+        else:
+            g.check("R06_issue_card_clear_unit", ok, out.splitlines()[-5] if out else "")
 
     # --- R07 ---
     template = read("crates/pm-engine/src/template.rs")

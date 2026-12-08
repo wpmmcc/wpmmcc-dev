@@ -11,9 +11,9 @@ use wpmmcc_core_bus::{
     owner::{OwnerClient, OwnerServer},
 };
 use wpmmcc_protocol::{
-    AssetType, AssistPermissionTier, BoardColumn, ChecklistItem, CommandEnvelope, CommandError,
-    CommandRequest, ContainerSynthesisInput, DecisionOption, EnvAction, ErrorCode, IssueStatus,
-    ProjectProfile, RemotePlanProfileDto, RemoteServiceBindingDto, ResponseMeta,
+    AgentRunStatus, AssetType, AssistPermissionTier, BoardColumn, ChecklistItem, CommandEnvelope,
+    CommandError, CommandRequest, ContainerSynthesisInput, DecisionOption, EnvAction, ErrorCode,
+    IssueStatus, ProjectProfile, RemotePlanProfileDto, RemoteServiceBindingDto, ResponseMeta,
     TemplateMigrationManifest,
 };
 
@@ -220,6 +220,11 @@ enum Commands {
         #[command(subcommand)]
         action: AuditSub,
     },
+    /// Inspect, wait (<= 45s), or cancel an in-flight Owner operation (`operation.manage`).
+    Operation {
+        #[command(subcommand)]
+        action: OperationSub,
+    },
     /// Export canonical JSON Schemas for workspace manifest & governance models (`A11`).
     Schemas {
         #[command(subcommand)]
@@ -268,6 +273,53 @@ enum AgentSub {
         agent_id: String,
         #[arg(long, default_value = "global")]
         scope: String,
+    },
+    /// List observed external-agent runs for the current project (`agent.run.list`).
+    Runs {
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long, value_enum)]
+        status: Option<AgentRunStatusArg>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AgentRunStatusArg {
+    Active,
+    Completed,
+    Abandoned,
+    Unknown,
+}
+
+impl From<AgentRunStatusArg> for AgentRunStatus {
+    fn from(value: AgentRunStatusArg) -> Self {
+        match value {
+            AgentRunStatusArg::Active => Self::Active,
+            AgentRunStatusArg::Completed => Self::Completed,
+            AgentRunStatusArg::Abandoned => Self::Abandoned,
+            AgentRunStatusArg::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum OperationSub {
+    /// Fetch current operation record by id.
+    Get {
+        #[arg(long = "operation-id")]
+        operation_id: String,
+    },
+    /// Bounded wait for completion (`wait_ms` clamped to <= 45000).
+    Wait {
+        #[arg(long = "operation-id")]
+        operation_id: String,
+        #[arg(long = "wait-ms", default_value_t = 45_000)]
+        wait_ms: u32,
+    },
+    /// Request cancellation of a running operation.
+    Cancel {
+        #[arg(long = "operation-id")]
+        operation_id: String,
     },
 }
 
@@ -1790,6 +1842,30 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             AgentSub::Uninstall { agent_id, scope } => {
                 CommandRequest::AgentUninstall { agent_id, scope }
             }
+            AgentSub::Runs { limit, status } => CommandRequest::AgentRunList {
+                limit,
+                status: status.map(Into::into),
+            },
+        },
+        Commands::Operation { action } => match action {
+            OperationSub::Get { operation_id } => CommandRequest::ManageOperation {
+                action: "get".into(),
+                operation_id,
+                wait_ms: None,
+            },
+            OperationSub::Wait {
+                operation_id,
+                wait_ms,
+            } => CommandRequest::ManageOperation {
+                action: "wait".into(),
+                operation_id,
+                wait_ms: Some(wait_ms.min(45_000)),
+            },
+            OperationSub::Cancel { operation_id } => CommandRequest::ManageOperation {
+                action: "cancel".into(),
+                operation_id,
+                wait_ms: None,
+            },
         },
         Commands::Init(args) => {
             if args.archetype.is_some()
@@ -3382,9 +3458,117 @@ mod tests {
         }
         assert!(root_help.contains("remote"), "root --help must expose remote subcommand");
         assert!(
+            root_help.contains("operation"),
+            "root --help must expose operation subcommand (parity with MCP manage_operation)"
+        );
+        assert!(
             !root_help.contains("__owner"),
             "root --help must keep hidden __owner subcommand hidden"
         );
+    }
+
+    #[test]
+    fn parses_operation_and_agent_runs_cli() {
+        let get = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "operation",
+            "get",
+            "--operation-id",
+            "op_1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            get.command,
+            Commands::Operation {
+                action: OperationSub::Get { ref operation_id }
+            } if operation_id == "op_1"
+        ));
+
+        let wait = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "operation",
+            "wait",
+            "--operation-id",
+            "op_2",
+            "--wait-ms",
+            "12000",
+        ])
+        .unwrap();
+        assert!(matches!(
+            wait.command,
+            Commands::Operation {
+                action: OperationSub::Wait {
+                    ref operation_id,
+                    wait_ms: 12_000,
+                }
+            } if operation_id == "op_2"
+        ));
+
+        let cancel = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "operation",
+            "cancel",
+            "--operation-id",
+            "op_3",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cancel.command,
+            Commands::Operation {
+                action: OperationSub::Cancel { ref operation_id }
+            } if operation_id == "op_3"
+        ));
+
+        let runs = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "agents",
+            "runs",
+            "--limit",
+            "20",
+            "--status",
+            "active",
+        ])
+        .unwrap();
+        assert!(matches!(
+            runs.command,
+            Commands::Agents {
+                action: AgentSub::Runs {
+                    limit: Some(20),
+                    status: Some(AgentRunStatusArg::Active),
+                }
+            }
+        ));
+
+        let req_wait = build_command_request(Commands::Operation {
+            action: OperationSub::Wait {
+                operation_id: "op_x".into(),
+                wait_ms: 99_000,
+            },
+        })
+        .unwrap();
+        assert!(matches!(
+            req_wait,
+            CommandRequest::ManageOperation {
+                ref action,
+                ref operation_id,
+                wait_ms: Some(45_000),
+            } if action == "wait" && operation_id == "op_x"
+        ));
+
+        let req_runs = build_command_request(Commands::Agents {
+            action: AgentSub::Runs {
+                limit: Some(5),
+                status: Some(AgentRunStatusArg::Completed),
+            },
+        })
+        .unwrap();
+        assert!(matches!(
+            req_runs,
+            CommandRequest::AgentRunList {
+                limit: Some(5),
+                status: Some(AgentRunStatus::Completed),
+            }
+        ));
     }
 
     #[test]

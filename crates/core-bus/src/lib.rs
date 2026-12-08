@@ -29160,4 +29160,158 @@ compose_service = "db"
         let _ = fs::remove_dir_all(proj);
         let _ = fs::remove_dir_all(home);
     }
+
+    /// R06: `issue.resolve` must clear the linked checklist step so stale human ticks
+    /// are not mistaken for verification of the new fix.
+    #[tokio::test]
+    async fn r06_issue_resolve_clears_linked_checklist_step_ticks() {
+        let home = temp_dir("r06-issue-card-link");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("r06")));
+        let proj = home.join("proj");
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "R06 Link".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok, "init failed: {:?}", init.error);
+        let pid = init.project_id.unwrap();
+        let mcp = CallerContext::AgentMcp {
+            session_project_id: Some(pid.clone()),
+            session_id: "sess-r06".to_string(),
+        };
+
+        let upsert = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-R06".into()),
+                    title: "Acceptance card".into(),
+                    column: BoardColumn::Doing,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: Some("sess-r06".into()),
+                },
+            )
+            .await;
+        assert!(upsert.ok, "upsert failed: {:?}", upsert.error);
+
+        let submit = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::TestSubmit {
+                    card_id: "TASK-R06".into(),
+                    summary_plain: "Ready for human check".into(),
+                    checklist: vec![
+                        ChecklistItem {
+                            step: 1,
+                            action: "Open page".into(),
+                            expected: "Loads".into(),
+                            passed: false,
+                        },
+                        ChecklistItem {
+                            step: 2,
+                            action: "Click save".into(),
+                            expected: "Persists".into(),
+                            passed: false,
+                        },
+                    ],
+                    expected_revision: Some(1),
+                },
+            )
+            .await;
+        assert!(submit.ok, "submit failed: {:?}", submit.error);
+
+        for step in [1_u32, 2] {
+            let toggle = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    Some(&proj),
+                    CommandRequest::BoardChecklistToggle {
+                        card_id: "TASK-R06".into(),
+                        step,
+                        passed: true,
+                        expected_revision: None,
+                    },
+                )
+                .await;
+            assert!(toggle.ok, "toggle step {step} failed: {:?}", toggle.error);
+        }
+
+        let card_before: BoardCard =
+            read_json_optional(&proj.join("board/TASK-R06.json")).expect("card before");
+        assert!(card_before.checklist.iter().all(|c| c.passed));
+
+        let created = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::IssueCreate {
+                    title: "Save fails after refresh".into(),
+                    description: "Step 2 regresses".into(),
+                    target_id: Some("TASK-R06".into()),
+                    target_inputs: BTreeMap::new(),
+                    page_url: None,
+                    expected_behavior: Some("Persists".into()),
+                    repro_steps: Some("Click save".into()),
+                    source_card_id: Some("TASK-R06".into()),
+                    source_step: Some(2),
+                    fix_baseline_commit: None,
+                },
+            )
+            .await;
+        assert!(created.ok, "issue create failed: {:?}", created.error);
+        let issue: IssueRecord = serde_json::from_value(created.data.unwrap()).unwrap();
+        assert_eq!(issue.source_card_id.as_deref(), Some("TASK-R06"));
+        assert_eq!(issue.source_step, Some(2));
+
+        let claim = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::IssueClaim {
+                    issue_id: issue.issue_id.clone(),
+                    agent_id: None,
+                },
+            )
+            .await;
+        assert!(claim.ok, "claim failed: {:?}", claim.error);
+
+        let resolve = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::IssueResolve {
+                    issue_id: issue.issue_id.clone(),
+                    fix_summary_plain: "Fixed persistence race".into(),
+                    knowledge_note: Some("Always flush before respond".into()),
+                    agent_id: None,
+                },
+            )
+            .await;
+        assert!(resolve.ok, "resolve failed: {:?}", resolve.error);
+
+        let card_after: BoardCard =
+            read_json_optional(&proj.join("board/TASK-R06.json")).expect("card after");
+        let step1 = card_after.checklist.iter().find(|c| c.step == 1).unwrap();
+        let step2 = card_after.checklist.iter().find(|c| c.step == 2).unwrap();
+        assert!(
+            step1.passed,
+            "unrelated checklist step must stay passed: {card_after:?}"
+        );
+        assert!(
+            !step2.passed,
+            "R06 must clear the linked checklist step on resolve: {card_after:?}"
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
 }

@@ -82,7 +82,7 @@ flowchart TB
 
 `template.validate` 是 CLI/UI 的 L2 命令，不进入 MCP。`wpmmcc-dev template validate --file <pkg> --level env_live --bundle-out <json>` 由 Profile Owner 生成证据，不发布模板。L-C 的 `smoke_results` 新增 `readiness` 和 `containers`，原 `image_ref` 与 `image_digest` 仍表示首个实际目标容器；`image_digest` 是本机镜像内容 ID。只有通过 L-C 且配置独立验证器私钥的 Owner 才签发可供 Cloud 核验的报告。L-A/L-B 不访问容器引擎。详见[发布验证门禁](./architecture/04-template-publish-client-validation-gate.md)。
 
-> **[2026-12-05 控制面增量对齐 · 架构 16/17]**：`crates/protocol` 总命令描述符已扩充至 **103 条**（新增 L0 `container.capabilities.list` / `container.rules.synthesize`、L2 `project.smart_init` / `template.smart_configure` 及 L3 `hw.docker.assist`，CLI 对应 `wpmmcc-dev container ...`、`init` 智能参数、`template smart-configure` 与 `hw docker-assist`）。**`wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.1"`) 仍严格锁定为 11 个 L0–L2 工具、0 个 L3 工具**；W6–W8 拟增的 `hw.setup_check`、`container.images.*` 与 `p2p.env_check` 同样遵循“只进总线/CLI/UI、不破坏 MCP 11 工具与 0-L3 防线”约束（见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）。
+> **[2026-12-08 控制面口径]**：`crates/protocol` 总命令描述符为 **128 条**（含 `container.capabilities.list` / `container.rules.synthesize` / `container.images.*`、`project.smart_init` / `template.smart_configure`、`hw.setup_check` / `hw.docker.assist`、`p2p.env_check`、`operation.manage`、`agent.run.list`、远程部署族等）。CLI 对应 `wpmmcc-dev container|init|template|hw|p2p|operation|agents runs|remote …`。**`wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.1"`) 仍严格锁定为 11 个 L0–L2 工具、0 个 L3 工具**（见 [架构 17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)）。
 
 ---
 
