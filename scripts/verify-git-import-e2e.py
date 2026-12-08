@@ -48,10 +48,26 @@ volumes:
   data:
 """)
     subprocess.run(["git", "-C", str(source), "add", "."], check=True)
-    subprocess.run(["git", "-C", str(source), "-c", "commit.gpgsign=false",
-                    "commit", "-qm", "Git import fixture", "-m",
-                    "Co-authored-by: factory-droid[bot] <138933559+factory-droid[bot]@users.noreply.github.com>"],
-                   check=True)
+    # Runner images often have no git identity; pin local -c so commit never needs global config.
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(source),
+            "-c",
+            "user.email=git-import-e2e@wpmmcc.local",
+            "-c",
+            "user.name=Git Import E2E",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Git import fixture",
+            "-m",
+            "Co-authored-by: factory-droid[bot] <138933559+factory-droid[bot]@users.noreply.github.com>",
+        ],
+        check=True,
+    )
     return source
 
 
