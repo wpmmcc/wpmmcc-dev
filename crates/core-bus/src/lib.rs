@@ -5267,10 +5267,10 @@ impl CommandBus {
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if let Some(prefix) = prefix_filter {
-                    if !name.starts_with(prefix) {
-                        continue;
-                    }
+                if let Some(prefix) = prefix_filter
+                    && !name.starts_with(prefix)
+                {
+                    continue;
                 }
                 out.push(format!("{rel}/{name}").replace('\\', "/"));
             }

@@ -89,11 +89,19 @@ def verify(cli, root, env):
             "--filter", f"label=com.docker.compose.project={name}",
         ).splitlines()
 
-    def sql(path, statement):
+    def sql(path, statement, attempts=8):
         cmd = "psql -X -v ON_ERROR_STOP=1 -U acceptance -d acceptance -qAt -c " + shlex.quote(statement)
-        data = call("env", "exec", "--service", "db", "--cmd", cmd, directory=path)["data"]
-        assert data["exit_code"] == 0, "project-scoped SELECT/write failed"
-        return data["stdout"]["excerpt"].strip()
+        last = None
+        for attempt in range(attempts):
+            data = call("env", "exec", "--service", "db", "--cmd", cmd, directory=path)["data"]
+            last = data
+            if data.get("exit_code") == 0:
+                return data["stdout"]["excerpt"].strip()
+            # pg_isready can race ahead of accepting SQL; brief backoff then retry.
+            time.sleep(0.35 * (attempt + 1))
+        raise AssertionError(
+            f"project-scoped SELECT/write failed after {attempts} attempts: {last}"
+        )
 
     def running():
         data = call("env", "running")["data"]
