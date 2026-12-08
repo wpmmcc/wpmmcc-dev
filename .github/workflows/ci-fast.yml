@@ -31,6 +31,15 @@ jobs:
         with:
           components: clippy
 
+      - name: Cache Rust workspace artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-fast-ubuntu
+          workspaces: ". -> target"
+          cache-targets: "true"
+          # Save even when a later E2E step fails so the next dispatch reuses compile work.
+          cache-on-failure: "true"
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:

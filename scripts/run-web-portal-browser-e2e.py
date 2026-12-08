@@ -1276,18 +1276,26 @@ class PortalBrowserE2E:
         )
         if has_logout:
             cdp.click_button_text("退出登录", exact=False)
+            # F06: wait for logout notice itself — auth buttons can appear before notify()
+            # replaces a stale toast (e.g. shared-project create), which caused false fails.
             cdp.wait_for(
-                'Array.from(document.querySelectorAll("button")).some((b) => (b.innerText || "").trim() === "登录官网" || (b.innerText || "").trim() === "注册并登录官网")',
-                desc="logged out — auth submit buttons visible",
+                """(() => {
+                  const t = document.querySelector('[aria-live="polite"]')?.innerText || "";
+                  return t.includes("已吊销当前官网会话") || t.includes("本机已退出登录");
+                })()""",
+                desc="F06 logout notice (revoke vs local-only)",
             )
-            # F06: online revoke success copy (server logout reachable in this E2E stack).
             notice = cdp.eval_js(
-                'document.querySelector(\'[aria-live="polite"]\')?.innerText || document.body.innerText || ""'
+                'document.querySelector(\'[aria-live="polite"]\')?.innerText || ""'
             )
             notice_s = str(notice or "")
             self.assert_true(
                 ("已吊销当前官网会话" in notice_s) or ("本机已退出登录" in notice_s),
                 f"F06 logout copy missing revoke/local distinction markers: {notice_s[:200]!r}",
+            )
+            cdp.wait_for(
+                'Array.from(document.querySelectorAll("button")).some((b) => (b.innerText || "").trim() === "登录官网" || (b.innerText || "").trim() === "注册并登录官网")',
+                desc="logged out — auth submit buttons visible",
             )
 
     def _ui_register(self, email: str, password: str, device_id: str) -> None:
