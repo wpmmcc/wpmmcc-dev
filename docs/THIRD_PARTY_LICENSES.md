@@ -447,7 +447,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `phf_macros` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `phf_shared` | `0.13.1` | `MIT` | https://github.com/rust-phf/rust-phf |
 | `phf_shared` | `0.14.0` | `MIT` | https://github.com/rust-phf/rust-phf |
-| `pin-project-lite` | `0.2.18` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/pin-project-lite |
+| `pin-project-lite` | `0.2.19` | `Apache-2.0 OR MIT` | https://github.com/taiki-e/pin-project-lite |
 | `piper` | `0.2.5` | `MIT OR Apache-2.0` | https://github.com/smol-rs/piper |
 | `pkcs1` | `0.8.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
 | `pkcs5` | `0.8.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
@@ -538,7 +538,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `serde_derive` | `1.0.229` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde_derive_internals` | `0.29.1` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
 | `serde_derive_internals` | `0.30.0` | `MIT OR Apache-2.0` | https://github.com/serde-rs/serde |
-| `serde_json` | `1.0.154` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
+| `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | https://github.com/serde-rs/json |
 | `serde_path_to_error` | `0.1.20` | `MIT OR Apache-2.0` | https://github.com/dtolnay/path-to-error |
 | `serde_repr` | `0.1.21` | `MIT OR Apache-2.0` | https://github.com/dtolnay/serde-repr |
 | `serde_spanned` | `0.6.9` | `MIT OR Apache-2.0` | https://github.com/toml-rs/toml |
@@ -553,7 +553,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `servo_arc` | `0.5.0` | `MIT OR Apache-2.0` | https://github.com/servo/stylo |
 | `sha1` | `0.11.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
-| `sha2` | `0.11.2` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
+| `sha2` | `0.11.3` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
 | `sha3` | `0.12.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes |
 | `shake` | `0.1.0` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/XOFs |
 | `sharded-slab` | `0.1.7` | `MIT` | https://github.com/hawkw/sharded-slab |
