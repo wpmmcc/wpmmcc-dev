@@ -12,7 +12,7 @@
 | 4. 写清用户需求 | 写目标、用户、例子和“不做什么”；回答有取舍的问题，审阅规格并冻结。决定改需求时留变化单。 | Agent 从 Brief 出发补充边界、业务规则、验收例子和文档草稿；不自行决定用户要什么。 | 人与 Agent 共管需求说明、业务文档和实现；来源、决定和验收责任仍归人。[章程与宪法生成](../../crates/pm-engine/src/lib.rs#L157)、[提案/决策](../../apps/desktop/src/components/OverviewTab.tsx#L1013)、[冻结](../../crates/protocol/src/lib.rs#L3676)。 |
 | 5. 开发与技术自测 | 决定让哪个外部 Agent 接哪张任务卡；有并行修改时确认工作树。 | Agent 认领任务，在该目录开发；用已授权的本机环境跑编译、脚本或冒烟测试，附结果和不支持的条件。 | 报告要写项目、卡、版本和工作树。技术测试成功仅表示可以**提测**，不得勾人工清单。 |
 | 6. 提交给人试 | 打开“待我测试”的卡，阅读“做什么 / 应看到什么”；到预览、应用窗口、脚本表单或实物上操作。 | Agent 提交白话步骤及变更摘要。平台将卡置 `testing`，对已有卡检查 revision 和认领会话。 | 人逐项勾选；未通过的步骤不勾。[提测](../../crates/core-bus/src/lib.rs#L7397)、[看板勾选](../../apps/desktop/src/components/BoardTab.tsx#L438)。不是测试脚本的退出码，也不是聊天里的“做完了”。 |
-| 7. 人反馈，Agent 修 | 人写期望、实际、怎么重现；预览或脚本问题可附目标、输入和已脱敏的上下文。 | Agent 认领 Issue、定位、修复、自测，写修复摘要后送回 `ready_for_retest`，必要时沉淀知识。 | [反馈表单实际提交字段](../../apps/desktop/src/controllers/testingController.ts#L735)。目前没有结构化的“卡＋步骤＋待验版本”字段，应先人工在反馈中注明（R06）。 |
+| 7. 人反馈，Agent 修 | 人写期望、实际、怎么重现；预览或脚本问题可附目标、输入和已脱敏的上下文。 | Agent 认领 Issue、定位、修复、自测，写修复摘要后送回 `ready_for_retest`，必要时沉淀知识。 | **看板步骤提缺陷**已写入 `source_card_id` / `source_step` / `fix_baseline_commit`（R06，见 `BoardTab.handleReportChecklistIssue`）。Testing 自由反馈表单字段齐全但卡绑为 null——无看板步骤时须人工注明或从看板提。 |
 | 8. 人复验 | 用原条件重做失败步骤，再看相邻功能；不满意打回，修好才确认 Issue 并完成卡。 | 平台可复用原输入重跑技术目标，但关闭 Issue 是单独的 L3 人工操作。 | [重跑技术脚本](../../apps/desktop/src/components/IssuesAgentsTab.tsx#L376)与[人工复验](../../apps/desktop/src/components/IssuesAgentsTab.tsx#L439)是两个处理器。未关闭问题是风险，不能在质量统计中伪装成“用户通过”。 |
 | 9. 配置和准备打包 | 人决定版本、交付内容、运行依赖和待填参数，不提供生产主机或凭据。 | Agent 准备项目资料、离线说明和清单；平台检查路径、敏感内容、配方与遗留卡/问题。 | [prepare/export 的严格模式](../../crates/core-bus/src/lib.rs#L3836)可拒绝有警告的交付；普通预检把[未关 Issue](../../crates/delivery/src/lib.rs#L1686)列为警告，不等于完成验收。 |
 | 10. 最终交付 | 人确认导出、核包和校验和；接收方在平台之外阅读 `DEPLOY.md`、在自己的环境填本地占位项并完成部署/回滚。 | 平台交付 `.tar.gz`、`DEPLOY.md` 和 `deploy/init-env.sh`；可在隔离测试机演练解包和启动。 | **不是填服务器、按一下让 Agent 上线。** [离线包生成](../../crates/delivery/src/lib.rs#L1285)、[人专属导出](../../crates/protocol/src/lib.rs#L3697)。客户的线上投产和本平台自己的官网运维应分开记录。 |
@@ -29,8 +29,8 @@
 
 ## 三个直接影响共管质量的细节
 
-1. **Issue 与待验卡之间缺少机器可读关系。** [IssueRecord](../../crates/protocol/src/lib.rs#L909)有运行目标、期望、输入、重现步骤，没有 `card_id`、验收步骤和提交版本；`target_id` 指脚本目标而不是卡号。普通完成检查当前列和勾选状态，不查该卡关联问题；[重新提测](../../crates/core-bus/src/lib.rs#L7543)按动作和期望的文本保留先前勾选。两张卡都写“刷新页面”时，系统不能据此确定哪一版通过。建议给失败步骤建稳定引用，修复后让受影响项待复验，保留过去的人工记录而非改写历史。
-2. **共同维护不等于共同编辑不会丢字。** W 中两个写入者从同一份测试业务说明出发，依次保存不同段落；两次请求均退出 0，最终只留下第二段新增内容。原子写避免半份文件，并不比较读者所见版本。[请求没有旧版本字段](../../crates/protocol/src/lib.rs#L2990)，[处理器整文覆盖](../../crates/core-bus/src/lib.rs#L8037)。高价值业务文档应有冲突提示/合并；现阶段不同人写不同文件，整合同一文档前重新读并核差异（R11）。
+1. **Issue↔卡步骤外键（R06，工程已落地，正式勾销仍待）。** [IssueRecord](../../crates/protocol/src/lib.rs) 已含 `source_card_id` / `source_step` / `fix_baseline_commit`；看板提缺陷会写入；送复验时清对应步骤勾选；同文本勾选继承受基线约束。Testing 自由反馈不绑卡。正式台账勾销仍需真人走通证据。
+2. **共同维护不等于共同编辑不会丢字（R11，可选基线已落地）。** `asset.upsert` 支持 `expected_sha256` 冲突拒写；桌面 Overview 同会话二次保存会带上基线。省略基线仍可能整文覆盖——跨会话/跨人编辑应先读再带 SHA。
 3. **特批不等于正常验收。** 一般完成要求在 `testing` 且已列步骤全部勾选；人有单独的强制完成分支并产生不同事件。[正常和强制路径](../../crates/core-bus/src/lib.rs#L7323)。统计应分“正常通过 / 人工例外 / 待复验 / Agent 自测”，不得把例外算成测试成功，也不能让 Agent 自动关闭卡或 Issue。
 
 ### 建议的首次用户验收记录

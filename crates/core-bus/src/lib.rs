@@ -3301,17 +3301,24 @@ impl CommandBus {
         } else {
             None
         };
+        let mut agent_run_attribution_incomplete = false;
         if let Some(ref obs) = agent_obs {
             let now_ms = Utc::now().timestamp_millis();
-            let _ = self.index.record_agent_run_activity(
-                &project.project_id,
-                &obs.session_id,
-                &obs.agent_id,
-                obs.card_id.as_deref(),
-                obs.issue_id.as_deref(),
-                obs.worktree_path.as_deref(),
-                now_ms,
-            );
+            if self
+                .index
+                .record_agent_run_activity(
+                    &project.project_id,
+                    &obs.session_id,
+                    &obs.agent_id,
+                    obs.card_id.as_deref(),
+                    obs.issue_id.as_deref(),
+                    obs.worktree_path.as_deref(),
+                    now_ms,
+                )
+                .is_err()
+            {
+                agent_run_attribution_incomplete = true;
+            }
         }
 
         let project_id_str = project.project_id.clone();
@@ -4242,30 +4249,48 @@ impl CommandBus {
                 && obs.card_id.is_none()
                 && let Some(new_cid) = data.get("card_id").and_then(|v| v.as_str())
             {
-                let _ = self.index.record_agent_run_activity(
-                    &project_id_str,
-                    &obs.session_id,
-                    &obs.agent_id,
-                    Some(new_cid),
-                    obs.issue_id.as_deref(),
-                    obs.worktree_path.as_deref(),
-                    now_ms,
-                );
+                if self
+                    .index
+                    .record_agent_run_activity(
+                        &project_id_str,
+                        &obs.session_id,
+                        &obs.agent_id,
+                        Some(new_cid),
+                        obs.issue_id.as_deref(),
+                        obs.worktree_path.as_deref(),
+                        now_ms,
+                    )
+                    .is_err()
+                {
+                    agent_run_attribution_incomplete = true;
+                }
             }
-            if obs.completes_run {
-                let _ = self.index.complete_agent_runs_for_session(
-                    &project_id_str,
-                    &obs.session_id,
-                    obs.card_id.as_deref(),
-                    obs.issue_id.as_deref(),
-                    AgentRunStatus::Completed,
-                    now_ms,
-                );
+            if obs.completes_run
+                && self
+                    .index
+                    .complete_agent_runs_for_session(
+                        &project_id_str,
+                        &obs.session_id,
+                        obs.card_id.as_deref(),
+                        obs.issue_id.as_deref(),
+                        AgentRunStatus::Completed,
+                        now_ms,
+                    )
+                    .is_err()
+            {
+                agent_run_attribution_incomplete = true;
             }
         }
 
         match res {
-            Ok((data, warnings)) => {
+            Ok((data, mut warnings)) => {
+                if agent_run_attribution_incomplete {
+                    warnings.push(AdvisoryWarning {
+                        code: "AGENT_RUN_ATTRIBUTION_INCOMPLETE".to_string(),
+                        message: "Agent 运行归因写入失败，活动记录可能不完整（命令本身已执行）。"
+                            .to_string(),
+                    });
+                }
                 CommandEnvelope::success(command_id, pid, data, warnings, meta_elapsed(started))
             }
             Err(err) => CommandEnvelope::failure(command_id, pid, err, meta_elapsed(started)),
@@ -8031,7 +8056,11 @@ impl CommandBus {
                 }
                 if changed {
                     card.updated_at = now_str;
-                    let _ = sandbox::atomic_write_json(&card_path, &card);
+                    sandbox::atomic_write_json(&card_path, &card).map_err(|e| {
+                        internal_err(&format!(
+                            "复验清勾选：写入看板卡 {card_id} 失败（拒绝静默丢弃）: {e}"
+                        ))
+                    })?;
                 }
             }
         }
