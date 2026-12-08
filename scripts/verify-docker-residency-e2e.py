@@ -67,6 +67,9 @@ def run(cli, docker, endpoint, scratch):
     def redis(name, *args):
         return docker_cmd("exec", one(name), "redis-cli", *args)
 
+    # Clean runners may not have the fixture image cached; pull once then assert.
+    if command(str(docker), "image", "inspect", "--format", "{{.Id}}", IMAGE, check=False).returncode != 0:
+        command(str(docker), "pull", IMAGE, timeout=300)
     docker_cmd("image", "inspect", "--format", "{{.Id}}", IMAGE)
     other_running = set(docker_cmd("container", "ls", "--no-trunc", "-q").splitlines())
     try:

@@ -245,6 +245,8 @@ def run(cli, docker, socket, scratch, project_scale=False):
     if project_scale:
         assert available_mib >= 4096 and info["NCPU"] >= 4, "density fixture requires >=4 GiB and >=4 Docker CPUs"
     for image in ("nginx:1.27-alpine", "redis:7-alpine"):
+        if cmd(str(docker), "image", "inspect", "--format", "{{.Id}}", image, check=False).returncode != 0:
+            cmd(str(docker), "pull", image, timeout=300)
         dock("image", "inspect", "--format", "{{.Id}}", image)
     print(f"Docker {info['ServerVersion']}: {available_mib} MiB, {info['NCPU']} CPUs, cgroup v2", flush=True)
     owner = subprocess.Popen([*base, "__owner"], env=env, stdout=subprocess.DEVNULL)

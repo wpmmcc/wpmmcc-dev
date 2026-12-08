@@ -413,6 +413,8 @@ class Drill:
 
     def verify(self) -> None:
         for image in (PG_IMAGE, S3_IMAGE, "nginx:1.27-alpine"):
+            if self.docker("image", "inspect", image, check=False).returncode != 0:
+                self.run(["docker", "pull", image], f"pull {image}", timeout=300)
             self.docker("image", "inspect", image)
         originals = {}
         checkpoints = {}
