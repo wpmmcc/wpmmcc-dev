@@ -10,7 +10,7 @@
 | 源码契约套件 | `scripts/verify-release-gates-nonsign.py` 挂 CI Fast；本地 → `21 passed` / `RELEASE_GATES_NONSIGN_OK` |
 | Portal UI 单测 | `apps/web-portal/tests/desktop-download.test.mjs`（R03） |
 | Portal CDP E2E | `run-web-portal-browser-e2e.py` 断言访客下载区 + F06 退出文案 |
-| CI Fast Gates | https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47973315082 （`a13d5cd`；监控中） |
+| CI Fast Gates | https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47973315082 （`a13d5cd`，3/3 绿） |
 | 六平台无签名矩阵 | https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47890377186 （`21100e1`，`workflow_dispatch`，非 `v*`，6/6 绿） |
 | 实现可信度 | 见 [ARCH-19 §7.1](../architecture/19-public-release-execution-plan.md#71-实现可信度分层排除-r04--真人2026-12-08-代码审计)：R02/R05/R11 行为测较强；R06/R07/R09/F01–F04 实现在、测偏浅 |
 
