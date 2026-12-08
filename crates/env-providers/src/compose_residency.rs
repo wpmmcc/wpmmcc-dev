@@ -396,6 +396,39 @@ impl Admission {
     }
 }
 
+/// RUN-02: non-budget compose `up` feeds the already-validated model on stdin (`-f -`).
+pub(super) async fn launch_validated_model_stdin(
+    mut command: Command,
+    model: Value,
+    timeout_secs: u64,
+) -> Result<Output, EnvError> {
+    let input = serde_json::to_vec(&model).map_err(|_| {
+        EnvError::Exec("无法序列化已校验的 Compose 模型（RUN-02 stdin）".into())
+    })?;
+    command
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| EnvError::Exec(format!("启动 Compose（stdin 模型）失败: {e}")))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| EnvError::Exec("Compose stdin 不可用（RUN-02）".into()))?;
+    tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        let (sent, output) = tokio::join!(
+            async move { stdin.write_all(&input).await },
+            child.wait_with_output()
+        );
+        sent.map_err(|e| EnvError::Exec(format!("写入已校验 Compose 模型失败: {e}")))?;
+        output.map_err(|e| EnvError::Exec(format!("等待 Compose 退出失败: {e}")))
+    })
+    .await
+    .map_err(|_| EnvError::Exec(format!("Compose 命令超时 ({timeout_secs}s)")))?
+}
+
 fn decimal_cores(raw: &Value) -> Option<u64> {
     let repr = raw.to_string();
     let text = raw.as_str().unwrap_or(&repr);

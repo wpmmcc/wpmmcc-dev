@@ -1,8 +1,15 @@
 //! Leaf recipe parser: `workspace.toml` types + provider whitelist + validation.
 //!
-//! Depends only on `wpmmcc-protocol` (plus serde/toml). Used by `env-providers`,
+//! Depends only on `wpmmcc-protocol` (plus serde/toml/json/yaml). Used by `env-providers`,
 //! `pm-engine` (via env-providers re-exports), and `cloud-api` static scan so the
-//! provider allow-list is not hand-copied (C-09 / W3.5).
+//! provider allow-list and Compose H03 rules are not hand-copied (C-09 / W3.5).
+
+mod compose_security;
+
+pub use compose_security::{
+    parse_compose_config_text, validate_compose_file_text, validate_compose_least_privilege,
+    validate_compose_security, validate_compose_security_with_options, ComposeSecurityOptions,
+};
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path};

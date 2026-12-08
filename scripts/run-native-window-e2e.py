@@ -146,8 +146,34 @@ def sign_ed25519_registry_envelope(
     asset_kind: str,
     payload_json: str,
 ) -> dict[str, str]:
+    import hashlib
+    import time
+
     openssl_bin = resolve_openssl_bin()
-    canonical = f"wpmmcc-registry-v1\n{version}\n{asset_kind}\n{payload_json}".encode("utf-8")
+    pub_der = tmp_dir / "registry-sign-pub.der"
+    subprocess.run(
+        [
+            openssl_bin,
+            "pkey",
+            "-in",
+            str(priv_pem),
+            "-pubout",
+            "-outform",
+            "DER",
+            "-out",
+            str(pub_der),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    der_bytes = pub_der.read_bytes()
+    if len(der_bytes) < 32:
+        raise RuntimeError(f"Unexpected Ed25519 SPKI DER length: {len(der_bytes)}")
+    key_id = hashlib.sha256(der_bytes[-32:]).hexdigest()
+    expires_at = f"unix:{int(time.time()) + 30 * 24 * 60 * 60}"
+    canonical = (
+        f"wpmmcc-registry-v1\n{version}\n{asset_kind}\n{key_id}\n{expires_at}\n{payload_json}"
+    ).encode("utf-8")
     msg_file = tmp_dir / "registry-sign-msg.bin"
     sig_file = tmp_dir / "registry-sign-sig.bin"
     msg_file.write_bytes(canonical)
@@ -175,6 +201,8 @@ def sign_ed25519_registry_envelope(
         "asset_kind": asset_kind,
         "payload_json": payload_json,
         "signature_b64": base64.b64encode(sig_bytes).decode("ascii"),
+        "key_id": key_id,
+        "expires_at": expires_at,
     }
 
 

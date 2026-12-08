@@ -24,14 +24,14 @@ use wpmmcc_protocol::{CheckpointRestoreConflict, CheckpointRestoreReport, VcsChe
 
 use crate::checkpoint::{
     self, ValidatedRestoreTarget, bump_workspace_version, clear_restore_in_progress,
-    clear_workspace_needs_recovery, compute_restore_conflicts, mark_workspace_needs_recovery,
-    mode_or_default, precheck_restore_targets, prepare_type_flips, record_path_and_ancestors,
-    stream_blake3_path, write_restore_in_progress,
+    clear_workspace_needs_recovery, compute_restore_conflicts, mode_or_default,
+    precheck_restore_targets, prepare_type_flips, record_path_and_ancestors, stream_blake3_path,
+    write_restore_in_progress,
 };
 use crate::fs_atomic::TempFileGuard;
 use crate::{
     PmError, atomic_write_json, atomic_write_reader_in_sandbox_with_mode, is_workspace_excluded,
-    normalize_safe_rel_path, sha256_hex, validate_safe_id,
+    normalize_workspace_rel_path, sha256_hex, validate_safe_id,
 };
 
 /// Default object garbage-collection grace period (24 hours) protecting concurrent snapshot writers (`B4`).
@@ -283,7 +283,7 @@ fn collect_cas_workspace_files(
             continue;
         }
         if entry.file_type().is_file() {
-            let safe_rel = normalize_safe_rel_path(rel)?;
+            let safe_rel = normalize_workspace_rel_path(rel)?;
             files.push((safe_rel, entry.path().to_path_buf()));
         }
     }
@@ -424,7 +424,7 @@ fn validate_cas_targets(
     let mut verified_blobs = BTreeSet::new();
 
     for entry in &manifest.entries {
-        let rel_posix = normalize_safe_rel_path(Path::new(&entry.path))?;
+        let rel_posix = normalize_workspace_rel_path(Path::new(&entry.path))?;
         let obj_path = cas_object_path(objects_dir, &entry.blake3)?;
         if !obj_path.is_file() {
             return Err(PmError::NotFound(format!(
@@ -540,15 +540,11 @@ pub fn restore_checkpoint_merged(
                     let reason = format!(
                         "恢复 CAS 快照 {clean_id} 失败且自动回滚失败: orig={orig_err}; rollback={rb_err}"
                     );
-                    let _ = mark_workspace_needs_recovery(
+                    Err(crate::checkpoint::recovery_required_after_marker_write(
                         &canonical_root,
                         &reason,
-                        Some(&safety.checkpoint_id),
-                    );
-                    Err(PmError::RecoveryRequired(format!(
-                        "{reason} (safety_checkpoint_id={})",
-                        safety.checkpoint_id
-                    )))
+                        &safety.checkpoint_id,
+                    ))
                 }
             }
         }
@@ -584,7 +580,7 @@ fn apply_validated_cas_restore(
     let mut restored_files_count = 0u32;
 
     for entry in &manifest.entries {
-        let rel_posix = normalize_safe_rel_path(Path::new(&entry.path))?;
+        let rel_posix = normalize_workspace_rel_path(Path::new(&entry.path))?;
         if is_workspace_excluded(&rel_posix) {
             continue;
         }

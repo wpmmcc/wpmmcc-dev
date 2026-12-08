@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "h05-semver-downgrade-guard",
+  "result": "pass",
+  "started_at": "2026-12-08T11:38:59Z",
+  "finished_at": "2026-12-08T11:38:59Z",
+  "limits": [
+    "core SemVer downgrade guard only; build-metadata same-version conflict, pre-body quota reject, revoke API, signature v2 still open (upload rate-limit stub landed separately)"
+  ],
+  "counts": {
+    "tests": 3
+  },
+  "notes": [
+    "ensure_semver_not_downgrade wired into ensure_version_not_duplicate",
+    "unit: h05_semver_rejects_core_downgrade_fail_closed + allows upgrade/build bump",
+    "http: h05_semver_downgrade_rejects_before_latest_rewrite (CONFLICT, latest unchanged)"
+  ],
+  "task_ids": [
+    "H05"
+  ]
+}

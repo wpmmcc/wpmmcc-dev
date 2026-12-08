@@ -26,10 +26,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use wpmmcc_protocol::{
-    BusEvent, CommandEnvelope, CommandError, CommandRequest, ErrorCode, EventsPollResponse,
-    IdempotencyMode, MIN_SUPPORTED_PROTOCOL_VERSION, OperationRecord, OperationState,
-    PROTOCOL_VERSION, PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent, ProtocolHandshake,
-    ResponseMeta, RunTargetDef, validate_protocol_version,
+    BusEvent, CommandEnvelope, CommandError, CommandRequest, EnvAction, ErrorCode,
+    EventsPollResponse, IdempotencyMode, MIN_SUPPORTED_PROTOCOL_VERSION, OperationRecord,
+    OperationState, PROTOCOL_VERSION, PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent,
+    ProtocolHandshake, ResponseMeta, RunTargetDef, validate_protocol_version,
 };
 
 use crate::daemon::{
@@ -392,6 +392,21 @@ fn compute_idempotency_project_scope(
     project_id
         .map(ToString::to_string)
         .unwrap_or_else(|| canonical_project_scope(project_dir))
+}
+
+/// T02: EnvControl Up/Prepare reconnects join an in-flight op by project+service+action fingerprint.
+fn is_env_up_or_prepare(request: &CommandRequest) -> bool {
+    matches!(
+        request,
+        CommandRequest::EnvControl {
+            action: EnvAction::Up | EnvAction::Prepare,
+            ..
+        }
+    )
+}
+
+fn is_engine_unknown_blocked_error(err: &CommandError) -> bool {
+    matches!(err.code, ErrorCode::EnvUnavailable | ErrorCode::OwnerUnavailable)
 }
 
 #[derive(Clone)]
@@ -1096,7 +1111,9 @@ async fn handle_dispatch(
 
     let operation_id = format!("op_{}", Uuid::new_v4().simple());
     let (caller_kind, caller_id) = caller_audit_identity(&payload.caller);
-    let idem_binding = if clean_idem_key.is_some() {
+    let env_inflight_join = is_env_up_or_prepare(&payload.request);
+    let needs_request_fingerprint = clean_idem_key.is_some() || env_inflight_join;
+    let (request_fingerprint, project_scope_fp) = if needs_request_fingerprint {
         let request_fingerprint = match canonical_request_sha256(&payload.request) {
             Ok(fp) => fp,
             Err(err) => {
@@ -1122,12 +1139,17 @@ async fn handle_dispatch(
             project_path.as_deref(),
             project_id.as_deref(),
         );
+        (Some(request_fingerprint), Some(project_scope))
+    } else {
+        (None, None)
+    };
+    let idem_binding = if clean_idem_key.is_some() {
         Some(IdempotencyBinding {
             caller_kind: caller_kind.to_string(),
             caller_id: caller_id.clone(),
             command_id: command_id.to_string(),
-            project_scope,
-            request_fingerprint,
+            project_scope: project_scope_fp.clone().unwrap_or_default(),
+            request_fingerprint: request_fingerprint.clone().unwrap_or_default(),
         })
     } else {
         None
@@ -1176,6 +1198,25 @@ async fn handle_dispatch(
             .await;
     }
 
+    // T02: Same project+service+action fingerprint while Up/Prepare is in-flight → join, don't start a second stack.
+    if env_inflight_join
+        && !state.bus.has_storage_init_error()
+        && let (Some(fp), Some(scope)) = (request_fingerprint.as_deref(), project_scope_fp.as_deref())
+        && let Ok(Some(existing)) = state
+            .bus
+            .index()
+            .find_active_operation_by_fingerprint(command_id, scope, fp)
+    {
+        return in_flight_env_join_response(
+            &state,
+            &existing,
+            command_id,
+            &project_id,
+            bounded_wait_ms,
+        )
+        .await;
+    }
+
     let now_ms = Utc::now().timestamp_millis();
     let persist_op = !state.bus.has_storage_init_error();
     let op_rec = OperationRecord {
@@ -1193,8 +1234,8 @@ async fn handle_dispatch(
         error: None,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
-        project_scope: idem_binding.as_ref().map(|b| b.project_scope.clone()),
-        request_fingerprint: idem_binding.as_ref().map(|b| b.request_fingerprint.clone()),
+        project_scope: project_scope_fp.clone(),
+        request_fingerprint: request_fingerprint.clone(),
     };
 
     // N-04 / E-02: Atomically commit operation record + (project_scope, request_fingerprint) inside control.sqlite.
@@ -1512,10 +1553,17 @@ async fn handle_dispatch(
                 );
             }
 
+            // T02: Engine/Owner unavailable mid-flight → Unknown (blocked, retryable), never claim success.
             let final_state = if was_cancelled {
                 OperationState::Cancelled
             } else if env.ok {
                 OperationState::Succeeded
+            } else if env
+                .error
+                .as_ref()
+                .is_some_and(is_engine_unknown_blocked_error)
+            {
+                OperationState::Unknown
             } else {
                 OperationState::Failed
             };
@@ -1558,6 +1606,7 @@ async fn handle_dispatch(
             let evt_name = match final_state {
                 OperationState::Cancelled => "operation.cancelled",
                 OperationState::Succeeded => "operation.completed",
+                OperationState::Unknown => "operation.unknown",
                 _ => "operation.failed",
             };
             let _ = bg_state.bus.emit_scoped(
@@ -1778,6 +1827,87 @@ async fn wait_for_operation_record(
     }
 }
 
+async fn join_existing_operation_response(
+    state: &OwnerState,
+    existing: &OperationRecord,
+    bounded_wait_ms: Option<u32>,
+) -> Response {
+    let current = if !existing.state.is_terminal()
+        && let Some(wait_ms) = bounded_wait_ms
+    {
+        wait_for_operation_record(state, &existing.operation_id, wait_ms)
+            .await
+            .unwrap_or_else(|| existing.clone())
+    } else {
+        existing.clone()
+    };
+
+    if !current.state.is_terminal() && bounded_wait_ms.is_some() {
+        let mut resp = (
+            StatusCode::ACCEPTED,
+            Json(OwnerPendingResponse {
+                pending: true,
+                operation_id: current.operation_id.clone(),
+                state: current.state,
+                idempotency_key: current.idempotency_key.clone(),
+                command_id: current.command_id.clone(),
+            }),
+        )
+            .into_response();
+        if let Ok(hv) = HeaderValue::from_str(&current.operation_id) {
+            resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
+        }
+        return resp;
+    }
+
+    let envelope = reconstruct_envelope_from_operation(&current);
+    let mut resp = Json(OwnerDispatchResponse {
+        operation_id: current.operation_id.clone(),
+        state: current.state,
+        envelope,
+    })
+    .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&current.operation_id) {
+        resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
+    }
+    resp
+}
+
+async fn in_flight_env_join_response(
+    state: &OwnerState,
+    existing: &OperationRecord,
+    command_id: &str,
+    project_id: &Option<String>,
+    bounded_wait_ms: Option<u32>,
+) -> Response {
+    if existing.command_id != command_id {
+        let env = CommandEnvelope::<serde_json::Value>::failure(
+            command_id,
+            project_id.clone(),
+            CommandError {
+                code: ErrorCode::InternalError,
+                message: format!(
+                    "in-flight join 命中了非 `{command_id}` 操作 `{}`",
+                    existing.command_id
+                ),
+                hint: "请通过 manage_operation 查询原操作状态后重试。".to_string(),
+                retryable: true,
+            },
+            ResponseMeta::default(),
+        );
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(OwnerDispatchResponse {
+                operation_id: String::new(),
+                state: OperationState::Failed,
+                envelope: env,
+            }),
+        )
+            .into_response();
+    }
+    join_existing_operation_response(state, existing, bounded_wait_ms).await
+}
+
 async fn idempotency_lookup_response(
     state: &OwnerState,
     existing: &OperationRecord,
@@ -1826,45 +1956,7 @@ async fn idempotency_lookup_response(
             .into_response();
     }
 
-    let current = if !existing.state.is_terminal()
-        && let Some(wait_ms) = bounded_wait_ms
-    {
-        wait_for_operation_record(state, &existing.operation_id, wait_ms)
-            .await
-            .unwrap_or_else(|| existing.clone())
-    } else {
-        existing.clone()
-    };
-
-    if !current.state.is_terminal() && bounded_wait_ms.is_some() {
-        let mut resp = (
-            StatusCode::ACCEPTED,
-            Json(OwnerPendingResponse {
-                pending: true,
-                operation_id: current.operation_id.clone(),
-                state: current.state,
-                idempotency_key: current.idempotency_key.clone(),
-                command_id: current.command_id.clone(),
-            }),
-        )
-            .into_response();
-        if let Ok(hv) = HeaderValue::from_str(&current.operation_id) {
-            resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
-        }
-        return resp;
-    }
-
-    let envelope = reconstruct_envelope_from_operation(&current);
-    let mut resp = Json(OwnerDispatchResponse {
-        operation_id: current.operation_id.clone(),
-        state: current.state,
-        envelope,
-    })
-    .into_response();
-    if let Ok(hv) = HeaderValue::from_str(&current.operation_id) {
-        resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
-    }
-    resp
+    join_existing_operation_response(state, existing, bounded_wait_ms).await
 }
 
 /// Reconstruct a command envelope from a persisted operation (CLI/MCP A6 wait path).
@@ -3713,6 +3805,7 @@ mod tests {
                 }]
             }))
             .unwrap();
+            let run_baseline = crate::sha256_hex_bytes(orig_run_json.as_bytes());
             let upsert_ok = ui_client
                 .dispatch(
                     &CallerContext::HumanUi,
@@ -3722,8 +3815,8 @@ mod tests {
                         id: "run.json".into(),
                         title: "Slow".into(),
                         content: valid_slow_manifest,
-                    expected_sha256: None,
-                },
+                        expected_sha256: Some(run_baseline),
+                    },
                 )
                 .await
                 .unwrap();
@@ -4661,6 +4754,170 @@ mod tests {
         }
 
         client.unwatch_project(&proj.to_string_lossy()).await.unwrap();
+        owner.shutdown().await;
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn t02_duplicate_env_up_while_in_flight_joins_same_operation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = temp_home("t02-env-up-join");
+        let proj = home.join("proj");
+        let up_log = home.join("compose-up.log");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("t02join"));
+        let mut owner = OwnerServer::start(profile.clone(), Some("ui-t02".into())).unwrap();
+        let client = OwnerClient::connect_existing(&profile, Some("ui-t02"))
+            .await
+            .unwrap();
+
+        let init = client
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "T02 Join".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(init.ok, "init failed: {:?}", init.error);
+
+        // Slow compose Up mock in profile.bin_dir (PATH winner for Owner workers).
+        fs::create_dir_all(&profile.bin_dir).unwrap();
+        let docker_bin = profile.bin_dir.join("docker");
+        fs::write(
+            &docker_bin,
+            format!(
+                r#"#!/bin/sh
+echo "ARGS=$*" >> "{log}"
+if [ "$1" = "info" ]; then echo "29.0.0"; exit 0; fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 1; fi
+slug=""
+prev=""
+is_cfg=0
+is_up=0
+for a in "$@"; do
+  if [ "$prev" = "-p" ]; then slug="$a"; fi
+  if [ "$a" = "config" ]; then is_cfg=1; fi
+  if [ "$a" = "up" ]; then is_up=1; fi
+  if [ "$a" = "version" ]; then echo "Docker Compose version v2.29.0"; exit 0; fi
+  prev="$a"
+done
+if [ "$is_cfg" = "1" ]; then
+  printf '{{"name":"%s","services":{{"web":{{"image":"nginx:alpine"}}}}}}\n' "$slug"
+  exit 0
+fi
+if [ "$is_up" = "1" ]; then
+  echo "up-start" >> "{log}"
+  sleep 1.4
+  echo "up-done" >> "{log}"
+  exit 0
+fi
+echo "ok"
+exit 0
+"#,
+                log = up_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            proj.join("docker-compose.yml"),
+            "services:\n  web:\n    image: nginx:alpine\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("workspace.toml"),
+            r#"schema_version = "1.0"
+profile = "script"
+
+[[services]]
+id = "web"
+label = "Web"
+provider = "podman-compose"
+workdir = "."
+compose_file = "docker-compose.yml"
+"#,
+        )
+        .unwrap();
+
+        let up_req = CommandRequest::EnvControl {
+            target_service: Some("web".into()),
+            action: EnvAction::Up,
+            command: None,
+        };
+
+        let first = client
+            .dispatch_with_wait(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                up_req.clone(),
+                None,
+                100,
+            )
+            .await
+            .unwrap();
+        let first_op_id = match first {
+            OwnerDispatchOutcome::Pending(p) => {
+                assert!(p.pending);
+                assert_eq!(p.command_id, "env.control");
+                p.operation_id
+            }
+            OwnerDispatchOutcome::Completed(done) => {
+                panic!(
+                    "expected pending Up (~1.4s), got completed ok={} err={:?}",
+                    done.envelope.ok, done.envelope.error
+                );
+            }
+        };
+
+        // Duplicate Up (no idempotency_key) must join the in-flight fingerprint.
+        let second = client
+            .dispatch_with_wait(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                up_req,
+                None,
+                100,
+            )
+            .await
+            .unwrap();
+        let second_op_id = match second {
+            OwnerDispatchOutcome::Pending(p) => p.operation_id,
+            OwnerDispatchOutcome::Completed(done) => done.operation_id,
+        };
+        assert_eq!(
+            second_op_id, first_op_id,
+            "duplicate in-flight Up must reuse operation_id"
+        );
+
+        let waited = client
+            .wait_operation(&first_op_id, 15_000)
+            .await
+            .unwrap();
+        assert!(waited.completed);
+        assert!(
+            matches!(
+                waited.operation.state,
+                OperationState::Succeeded | OperationState::Unknown | OperationState::Failed
+            ),
+            "unexpected state {:?}",
+            waited.operation.state
+        );
+
+        let log = fs::read_to_string(&up_log).unwrap_or_default();
+        let up_starts = log.matches("up-start").count();
+        assert_eq!(
+            up_starts, 1,
+            "duplicate join must not launch a second compose up; log={log}"
+        );
+
         owner.shutdown().await;
         let _ = fs::remove_dir_all(home);
     }

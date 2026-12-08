@@ -45,6 +45,10 @@ pub struct SignedRegistryEnvelope {
     pub asset_kind: String,
     pub payload_json: String,
     pub signature_b64: String,
+    /// SHA-256 hex of the Track-B Ed25519 public key (H06 registry envelope metadata).
+    pub key_id: String,
+    /// Envelope expiry (`unix:<secs>` or RFC3339). Clients must fail closed when past.
+    pub expires_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,8 +70,17 @@ pub struct RegistryBundleSnapshot {
     pub summaries: BTreeMap<String, RegistryAssetSummary>,
 }
 
-fn canonical_signing_bytes(version: &str, asset_kind: &str, payload_json: &str) -> Vec<u8> {
-    format!("wpmmcc-registry-v1\n{version}\n{asset_kind}\n{payload_json}").into_bytes()
+const DEFAULT_ENVELOPE_TTL_SECS: i64 = 30 * 24 * 60 * 60;
+
+fn canonical_signing_bytes(
+    version: &str,
+    asset_kind: &str,
+    key_id: &str,
+    expires_at: &str,
+    payload_json: &str,
+) -> Vec<u8> {
+    format!("wpmmcc-registry-v1\n{version}\n{asset_kind}\n{key_id}\n{expires_at}\n{payload_json}")
+        .into_bytes()
 }
 
 pub fn normalize_registry_asset_name(raw: &str) -> Option<&'static str> {
@@ -190,26 +203,37 @@ fn sign_envelope_with_key(
     version: String,
     payload_json: String,
 ) -> SignedRegistryEnvelope {
-    let msg = canonical_signing_bytes(&version, asset, &payload_json);
+    let key_id = sha256_hex(kp.public_key().as_ref());
+    let expires_at = format!(
+        "unix:{}",
+        Utc::now().timestamp() + DEFAULT_ENVELOPE_TTL_SECS
+    );
+    let msg = canonical_signing_bytes(&version, asset, &key_id, &expires_at, &payload_json);
     let sig = kp.sign(&msg);
     SignedRegistryEnvelope {
         version,
         asset_kind: asset.to_string(),
         payload_json,
         signature_b64: B64.encode(sig.as_ref()),
+        key_id,
+        expires_at,
     }
 }
 
-pub fn load_or_create_registry_signing_key(storage_dir: &Path) -> Result<Ed25519KeyPair, CloudError> {
+/// Returns `(keypair, loaded_from_env)`.
+pub fn load_or_create_registry_signing_key(
+    storage_dir: &Path,
+) -> Result<(Ed25519KeyPair, bool), CloudError> {
     if let Ok(b64) = std::env::var("WPMMCC_REGISTRY_SIGNING_PKCS8_B64") {
         let trimmed = b64.trim();
         if !trimmed.is_empty() {
             let bytes = B64.decode(trimmed.as_bytes()).map_err(|_| {
                 CloudError::Internal("WPMMCC_REGISTRY_SIGNING_PKCS8_B64 不是有效 Base64".to_string())
             })?;
-            return Ed25519KeyPair::from_pkcs8(&bytes).map_err(|_| {
+            let kp = Ed25519KeyPair::from_pkcs8(&bytes).map_err(|_| {
                 CloudError::Internal("WPMMCC_REGISTRY_SIGNING_PKCS8_B64 不是有效 Ed25519 PKCS#8".to_string())
-            });
+            })?;
+            return Ok((kp, true));
         }
     }
 
@@ -219,9 +243,10 @@ pub fn load_or_create_registry_signing_key(storage_dir: &Path) -> Result<Ed25519
             let bytes = fs::read(Path::new(trimmed)).map_err(|e| {
                 CloudError::Internal(format!("读取 Track-B 签名私钥 `{trimmed}` 失败: {e}"))
             })?;
-            return Ed25519KeyPair::from_pkcs8(&bytes).map_err(|_| {
+            let kp = Ed25519KeyPair::from_pkcs8(&bytes).map_err(|_| {
                 CloudError::Internal("Track-B 私钥文件不是有效 Ed25519 PKCS#8".to_string())
-            });
+            })?;
+            return Ok((kp, true));
         }
     }
 
@@ -230,20 +255,32 @@ pub fn load_or_create_registry_signing_key(storage_dir: &Path) -> Result<Ed25519
         && let Ok(bytes) = fs::read(&key_path)
         && let Ok(kp) = Ed25519KeyPair::from_pkcs8(&bytes)
     {
-        return Ok(kp);
+        return Ok((kp, false));
     }
 
     let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
         .map_err(|_| CloudError::Internal("生成官方 Track-B Ed25519 私钥失败".to_string()))?;
     let kp = Ed25519KeyPair::from_pkcs8(doc.as_ref())
         .map_err(|_| CloudError::Internal("解析官方 Track-B Ed25519 私钥失败".to_string()))?;
-    fs::write(&key_path, doc.as_ref())?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&key_path)?;
+        file.write_all(doc.as_ref())?;
+        file.sync_all()?;
         let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
     }
-    Ok(kp)
+    #[cfg(not(unix))]
+    {
+        fs::write(&key_path, doc.as_ref())?;
+    }
+    Ok((kp, false))
 }
 
 pub fn build_registry_snapshot(
@@ -276,10 +313,29 @@ pub fn build_registry_snapshot(
                     env.asset_kind
                 )));
             }
+            if env.key_id.trim().is_empty() || env.expires_at.trim().is_empty() {
+                return Err(CloudError::Internal(format!(
+                    "预签名文件 `{}` 缺少 key_id/expires_at（H06 fail-closed）",
+                    ps_path.display()
+                )));
+            }
+            let expected_key_id = sha256_hex(pub_bytes);
+            if env.key_id.trim() != expected_key_id {
+                return Err(CloudError::Internal(format!(
+                    "预签名文件 `{}` key_id 与当前 Track-B 公钥不匹配",
+                    ps_path.display()
+                )));
+            }
             let sig_bytes = B64.decode(env.signature_b64.trim().as_bytes()).map_err(|_| {
                 CloudError::Internal("预签名文件包含无效 signature_b64".to_string())
             })?;
-            let msg = canonical_signing_bytes(&env.version, &env.asset_kind, &env.payload_json);
+            let msg = canonical_signing_bytes(
+                &env.version,
+                &env.asset_kind,
+                env.key_id.trim(),
+                env.expires_at.trim(),
+                &env.payload_json,
+            );
             UnparsedPublicKey::new(&ED25519, pub_bytes)
                 .verify(&msg, &sig_bytes)
                 .map_err(|_| {

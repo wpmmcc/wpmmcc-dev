@@ -8,6 +8,12 @@
 
 ## 2 架构与代码位置（实测总览指标 · 2026-12-07）
 
+> **Q08 · 活计数摘要：** 优先阅读 CI/本地生成的
+> [generated/test-matrix-summary.md](./generated/test-matrix-summary.md)
+>（同目录 [test-matrix-summary.json](./generated/test-matrix-summary.json)）。
+> 生成命令：`python3 scripts/generate-test-matrix-summary.py <cargo-or-ci-log…>`。
+> 若该文件尚不存在，下表手抄数字仅为 **2026-12-07 历史基线**，勿当作最新结果。
+
 | 测试层级 | 执行命令 / 入口 | 实测通过结果（2026-12-07） |
 |---|---|---|
 | **Rust 工作区全量单测** | `cargo test --workspace` | **568 passed / 0 failed**（17 个 crate/app 测试目标全部通过） |

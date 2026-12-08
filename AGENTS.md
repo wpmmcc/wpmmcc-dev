@@ -69,7 +69,7 @@ Any change that adds, renames, removes, or alters a **Command ID, request/respon
 
 All persisted SQLite databases, flat JSON/TOML files, checkpoint formats, and wire protocols are governed by **[docs/compatibility.md](./docs/compatibility.md)**:
 
-- Explicit `PRAGMA user_version` (`index.sqlite` v4, `control.sqlite` v5) and `schema_version` fields on all flat config/state files.
+- Explicit `PRAGMA user_version` (`index.sqlite` v6, `control.sqlite` v5) and `schema_version` fields on all flat config/state files.
 - Sequential load-time migrations (`v(N) -> v(N+1)`) inside atomic transactions.
 - **Fail-closed on corrupt or future-version files**: NEVER silently overwrite corrupt stores (`CorruptTrustStore`, `secrets-vault.json` guard) or downgrade files from newer versions.
 - Tag every temporary backward-compatibility shim with:
@@ -83,6 +83,40 @@ All persisted SQLite databases, flat JSON/TOML files, checkpoint formats, and wi
 
 - **Subsystem Map (`Code -> Doc -> Test`)**: See [docs/README.md](./docs/README.md).
 - **Compatibility Spec**: See [docs/compatibility.md](./docs/compatibility.md).
+- **Modular workspace evolution (active batch)**: See [docs/modular-workspace-evolution/11-active-execution-plan.md](./docs/modular-workspace-evolution/11-active-execution-plan.md). Evidence JSON lives under `docs/modular-workspace-evolution/evidence/` (validate with `python3 scripts/evidence_manifest.py check-dir …`). **Never** write under `iss/`. A07/M2 non-dev walkthrough template: `evidence/a07-human-walkthrough-checklist.md` (JSON stub `blocked` until a real human run). T10 Claude Code/Codex real-workspace session template: `evidence/t10-adapter-session-checklist.md` (R0 JSON stub `t10-adapter-session.json` `blocked` until real dual-client sessions; **not** an R4 pass; MCP stays 11/0).
+
+### Focused slice pointers (first cuts)
+
+| ID | Code / doc entry | Focused test filter |
+|---|---|---|
+| T08 | demo CLI/UI `ErrorCode` wire parity (`template.demo.*` + bridge) | `cargo test -p wpmmcc-protocol --lib -- t08_` · `cargo test -p wpmmcc-app-cli --bin wpmmcc-dev -- t08_` · `node --test apps/desktop/tests/t08CliUiParity.test.mjs` |
+| T09 | core-bus human-only verify + cross-card step isolation + reverify→revision | `cargo test -p wpmmcc-core-bus --lib -- t09_human_only_verify` |
+| T13 | platform/signoff scaffolding: matrix deferred\|pass\|fail + Portal `available:false` until packs; unsigned `verify-6platform-runner` ≠ R4 | `python3 scripts/verify-t13-platform-signoff.py` · `node --test apps/web-portal/tests/desktop-download.test.mjs` · `cargo test -p wpmmcc-pm-engine --lib -- t13_` |
+| T04 | Desktop independent workbench rails: global `containers` / `servers` / `agents` + assoc jumps; overview note | `node --test apps/desktop/tests/t04WorkbenchRails.test.mjs associatedResources.test.mjs shellNavigation.test.mjs` |
+| T11 | `remote-deploy::config` host-key pin + plaintext secret refuse; Desktop `RemoteDeployPanel` + project `resources` AssociationMappingPanel | `cargo test -p wpmmcc-remote-deploy t11_` · `node --test apps/desktop/tests/t11RemoteRegistration.test.mjs` |
+| T12 | lab Broker Direct SSH deploy+rollback (`verify-t12-lab-direct-ssh-compose`; per-op ticket — Staging-lease→ticketless preferred path **not** automated); Owner Staging lease UI (`StagingLeaseBar` + `remote.lease.grant` UI-only) | `python3 scripts/verify-t12-lab-direct-ssh-compose.py --help` · `cargo test -p wpmmcc-protocol --lib -- t12_staging_lease` · `node --test apps/desktop/tests/t12StagingLeaseUi.test.mjs` |
+| T14 | `env_contrast` + CLI/UI `env.contrast.build` (`SURFACES_UI_CLI`; Desktop `EnvContrastPanel`) | `cargo test -p wpmmcc-pm-engine env_contrast` · `cargo test -p wpmmcc-protocol t14_t15_cli_only` · `node --test apps/desktop/tests/envContrastPanel.test.mjs` |
+| T15 | `managed_env` + CLI/UI `env.managed.bind\|unbind` (`require_stopped`∥`retain_running`; refuse `delete_volumes`; Desktop `ManagedEnvPanel` retain) | `cargo test -p wpmmcc-pm-engine managed_env` · `cargo test -p wpmmcc-protocol t14_t15_cli_only` · `node --test apps/desktop/tests/managedEnvPanel.test.mjs` |
+| R11 | `asset.upsert` baseline: existing file missing/stale `expected_sha256` → `VersionConflict`; Overview conflict UI | `cargo test -p wpmmcc-core-bus --lib -- r11_asset_upsert_baseline` · `node --test apps/desktop/tests/r11AssetBaselineUi.test.mjs` |
+| H05 | cloud-api acquire/CDN `wpmmcc-cloud-tpl-v2.1` (`is_official`+`owner_id`+`visibility`) + CDN uid+nonce HMAC bind (PUB-09) + pre-body unpaid/quota/rate-limit reject + admin upload pre-body auth (quota intentionally skipped) + version ownership pre-body (PUB-02-OWN) + scan `spawn_blocking`/semaphores/`window_log_max`/per-entry stream (PUB-02-SCAN) + core-bus verify (v2.1→v2→v1 install-only) | `cargo test -p wpmmcc-cloud-api h05_` · `cargo test -p wpmmcc-core-bus h05_signature_v2` |
+| H06 | `DigestPinPolicy` in `crates/runtime-mgr` (+ env-providers lock `policy`) — B8 镜像钉扎；docs/10 H06 注册表见 H06b | `cargo test -p wpmmcc-runtime-mgr t03_https_only_mirrors_and_digest_pinning` |
+| H06b | `signed_registry` envelope `key_id`/`expires_at` + check-before-write (docs/10 / backlog H06) | `cargo test -p wpmmcc-runtime-mgr h06b_registry_envelope` |
+| H07 | `redact_secrets` in `crates/env-providers` | `cargo test -p wpmmcc-env-providers h07_redact` |
+| H08 | `validate_compose_least_privilege` in `crates/recipe-parser` | `cargo test -p wpmmcc-recipe-parser h08_least_privilege` |
+| PERF-01 | cloud-api `stage_package_bytes` / `commit_staged_object` (publish temp object) | `cargo test -p wpmmcc-cloud-api perf01_` |
+| PERF-02 | template list keyset `limit`/`cursor` + openapi + `idx_templates_list_keyset` | `cargo test -p wpmmcc-cloud-api perf02_` |
+| PERF-03 | CSV grant set-based / chunked `spawn_blocking` (`CSV_GRANT_CHUNK_SIZE`) | `cargo test -p wpmmcc-cloud-api perf03_` |
+| PERF-04 | core-bus stream download + CDN `ReaderStream` (no whole-file `fs::read`) | `cargo test -p wpmmcc-core-bus perf04_` |
+| PERF-05 | import/instantiate/upgrade/adopt via `spawn_blocking` (like TemplateValidate) | `cargo test -p wpmmcc-core-bus` (dispatch paths) · `cargo test -p wpmmcc-pm-engine perf06_` |
+| PERF-06 | `create_upgrade_safety_checkpoint` incremental + full fallback | `cargo test -p wpmmcc-pm-engine perf06_` |
+| STAB-04 | import `ProjectWriteLock` + empty-dir fallback checkpoint/rollback | `cargo test -p wpmmcc-pm-engine --lib -- stab04_` |
+| STAB-07 | cloud install index write errors propagate (no swallow) | `cargo test -p wpmmcc-pm-engine --lib -- stab07_` |
+| COMP-04 | Validation Bundle attest against original JSON bytes + known schema | `cargo test -p wpmmcc-protocol --lib -- comp04_` · `cargo test -p wpmmcc-cloud-api --lib -- lc_attestation_` |
+| COMP-05 | openapi `primary_category` on list/publish/admin schemas | openapi.yaml `TemplateCatalogItem` / `PublishTemplateReq` |
+| REG-03 | registry asset commit UUID-temp + stage rollback | `cargo test -p wpmmcc-runtime-mgr --lib -- h06b_registry` |
+| PUB-09-TX | webhook nonce + grant same TX | `cargo test -p wpmmcc-cloud-api --lib -- pub09_tx_` |
+| PUB-09-CDN | one-time CDN nonce + revoke invalidates TTL URLs | `cargo test -p wpmmcc-cloud-api --lib -- pub09_cdn_` · `h05_cdn_` |
+| RUN-SEC | reject custom seccomp file / dangerous labels | `cargo test -p wpmmcc-recipe-parser --lib -- run_sec_` |
 
 ```bash
 # 1. Rust workspace tests & zero-warning clippy (with unsafe_code = "forbid")
@@ -105,4 +139,7 @@ pnpm --filter wpmmcc-web-portal build
 python3 scripts/public-beta-go-nogo.py
 python3 scripts/verify-release-signing.py --self-test
 python3 scripts/verify-release-strip.py
+
+# 6. Q01 evidence manifests (redaction gate)
+python3 scripts/evidence_manifest.py check-dir docs/modular-workspace-evolution/evidence
 ```

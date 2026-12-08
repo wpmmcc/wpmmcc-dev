@@ -1,0 +1,22 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "h02-trust-root-binding",
+  "result": "pass",
+  "started_at": "2026-12-08T09:10:46Z",
+  "finished_at": "2026-12-08T09:10:46Z",
+  "limits": [
+    "root binding + v6 migration; external import/upgrade/adopt reset call sites still to audit"
+  ],
+  "counts": {
+    "tests": 1
+  },
+  "notes": [
+    "index.sqlite v6 trusted_root_path; gate uses project_exec_trust_matches_root"
+  ],
+  "task_ids": [
+    "H02"
+  ]
+}

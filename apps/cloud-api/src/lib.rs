@@ -37,9 +37,11 @@ use crate::db::CloudDb;
 use crate::payment_providers::{WechatCertStatus, WechatCertStore, WechatPlatformCertEntry};
 use crate::pg_store::PgMirrorStore;
 use crate::security::{
-    CloudMetrics, SecurityMiddlewareState, SharedRateLimiter, build_cors_layer,
-    default_cors_origins_from_env, default_rate_limit_from_env,
-    default_trust_proxy_headers_from_env, prometheus_metrics, rate_limit_middleware,
+    CloudMetrics, InviteRedeemRateLimiter, PublishUploadRateLimiter, SecurityMiddlewareState,
+    SharedRateLimiter, TemplateScanLimiter, build_cors_layer, default_cors_origins_from_env,
+    default_invite_redeem_limit_from_env, default_publish_upload_limit_from_env,
+    default_rate_limit_from_env, default_trust_proxy_headers_from_env, prometheus_metrics,
+    rate_limit_middleware,
 };
 use crate::storage::TemplateObjectStore;
 
@@ -116,7 +118,14 @@ pub struct CloudState {
     pub storage_dir: PathBuf,
     pub object_store: TemplateObjectStore,
     pub relay_signing_key: Arc<Ed25519KeyPair>,
+    /// H05 / PUB-06: template package envelope key — must stay distinct from relay tickets
+    /// and Track-B registry signing (`WPMMCC_REGISTRY_SIGNING_*`).
+    pub template_signing_key: Arc<Ed25519KeyPair>,
+    /// True when template key was loaded from `WPMMCC_TEMPLATE_SIGNING_*` (not auto-gen).
+    pub template_signing_key_from_env: bool,
     pub registry_signing_key: Arc<Ed25519KeyPair>,
+    /// True when Track-B key was loaded from `WPMMCC_REGISTRY_SIGNING_*` (not auto-gen).
+    pub registry_signing_key_from_env: bool,
     pub registry_bundle_dir: Option<PathBuf>,
     pub registry_cache: Arc<std::sync::RwLock<registry_dist::RegistryBundleSnapshot>>,
     pub template_validation_public_keys: Arc<BTreeMap<String, Vec<u8>>>,
@@ -128,6 +137,12 @@ pub struct CloudState {
     pub admin_totp_secret: Option<String>,
     pub cors_origins: Vec<String>,
     pub rate_limit_per_min: u32,
+    /// H05 stub: in-memory per-user publish/upload window counter (before scan).
+    pub publish_upload_limiter: Arc<PublishUploadRateLimiter>,
+    /// H05 / PUB-04: in-memory per-user + per-IP invite redeem window counter.
+    pub invite_redeem_limiter: Arc<InviteRedeemRateLimiter>,
+    /// PUB-02: global ≈ CPU/2 + per-user 1 concurrency for archive scans.
+    pub template_scan_limiter: Arc<TemplateScanLimiter>,
     pub trust_proxy_headers: bool,
     pub stripe_secret_key: Option<String>,
     pub stripe_api_base: String,
@@ -234,7 +249,10 @@ impl CloudState {
     ) -> Result<Self, CloudError> {
         fs::create_dir_all(&storage_dir)?;
         let kp = load_or_create_relay_signing_key(&storage_dir)?;
-        let registry_kp = registry_dist::load_or_create_registry_signing_key(&storage_dir)?;
+        let (template_kp, template_signing_key_from_env) =
+            load_or_create_template_signing_key(&storage_dir)?;
+        let (registry_kp, registry_signing_key_from_env) =
+            registry_dist::load_or_create_registry_signing_key(&storage_dir)?;
         let registry_bundle_dir = registry_dist::resolve_registry_bundle_dir_from_env();
         let registry_cache =
             registry_dist::init_registry_cache(&registry_kp, registry_bundle_dir.as_deref())?;
@@ -335,7 +353,10 @@ impl CloudState {
             storage_dir,
             object_store,
             relay_signing_key: Arc::new(kp),
+            template_signing_key: Arc::new(template_kp),
+            template_signing_key_from_env,
             registry_signing_key: Arc::new(registry_kp),
+            registry_signing_key_from_env,
             registry_bundle_dir,
             registry_cache,
             template_validation_public_keys,
@@ -347,6 +368,13 @@ impl CloudState {
             admin_totp_secret,
             cors_origins: default_cors_origins_from_env(),
             rate_limit_per_min: default_rate_limit_from_env(),
+            publish_upload_limiter: Arc::new(PublishUploadRateLimiter::new(
+                default_publish_upload_limit_from_env(),
+            )),
+            invite_redeem_limiter: Arc::new(InviteRedeemRateLimiter::new(
+                default_invite_redeem_limit_from_env(),
+            )),
+            template_scan_limiter: Arc::new(TemplateScanLimiter::new()),
             trust_proxy_headers: default_trust_proxy_headers_from_env(),
             stripe_secret_key,
             stripe_api_base,
@@ -408,6 +436,16 @@ impl CloudState {
 
     pub fn with_rate_limit_per_min(mut self, limit_per_min: u32) -> Self {
         self.rate_limit_per_min = limit_per_min;
+        self
+    }
+
+    pub fn with_publish_upload_limit_per_min(mut self, limit_per_min: u32) -> Self {
+        self.publish_upload_limiter = Arc::new(PublishUploadRateLimiter::new(limit_per_min));
+        self
+    }
+
+    pub fn with_invite_redeem_limit_per_min(mut self, limit_per_min: u32) -> Self {
+        self.invite_redeem_limiter = Arc::new(InviteRedeemRateLimiter::new(limit_per_min));
         self
     }
 
@@ -631,6 +669,10 @@ impl CloudState {
         B64.encode(self.relay_signing_key.public_key().as_ref())
     }
 
+    pub fn template_public_key_b64(&self) -> String {
+        B64.encode(self.template_signing_key.public_key().as_ref())
+    }
+
     pub fn registry_public_key_b64(&self) -> String {
         B64.encode(self.registry_signing_key.public_key().as_ref())
     }
@@ -654,12 +696,38 @@ impl CloudState {
         tpl_id: &str,
         version: &str,
         package_sha256: &str,
+        is_official: bool,
     ) -> String {
-        let payload = format!(
-            "wpmmcc-cloud-tpl-v1\n{tpl_id}\n{version}\n{}",
-            package_sha256.to_ascii_lowercase()
+        // H05 / PUB-05: envelope v2 covers is_official so clients fail-closed on unsigned flips.
+        // compat: since 2026-12, keep v2 helper for already-signed packages / unit fixtures;
+        // production acquire/CDN emit v2.1 via `sign_template_package_v2_1`.
+        let payload =
+            cloud_tpl_canonical_message_v2(tpl_id, version, package_sha256, is_official);
+        let sig = self.template_signing_key.sign(payload.as_bytes());
+        B64.encode(sig.as_ref())
+    }
+
+    /// H05 / PUB-05: sign `wpmmcc-cloud-tpl-v2.1` covering `is_official` + `owner_id` +
+    /// `visibility`. Production acquire/CDN emit this envelope and wire the claims for
+    /// client verify; unsigned flips of those fields fail-closed.
+    pub fn sign_template_package_v2_1(
+        &self,
+        tpl_id: &str,
+        version: &str,
+        package_sha256: &str,
+        is_official: bool,
+        owner_id: &str,
+        visibility: &str,
+    ) -> String {
+        let payload = cloud_tpl_canonical_message_v2_1(
+            tpl_id,
+            version,
+            package_sha256,
+            is_official,
+            owner_id,
+            visibility,
         );
-        let sig = self.relay_signing_key.sign(payload.as_bytes());
+        let sig = self.template_signing_key.sign(payload.as_bytes());
         B64.encode(sig.as_ref())
     }
 
@@ -756,7 +824,45 @@ impl CloudState {
             }
         }
 
+        // H05 / PUB-06: template package signing must use an explicit WPMMCC_TEMPLATE_* key
+        // (never the auto-generated relay ticket key). Track-B already uses
+        // WPMMCC_REGISTRY_SIGNING_* — require it in production too.
+        if !self.template_signing_key_from_env {
+            return Err(
+                "生产模式拒绝启动: 缺少 WPMMCC_TEMPLATE_SIGNING_PKCS8_B64 或 WPMMCC_TEMPLATE_SIGNING_KEY_PATH（模板包签名密钥须与 relay 票据密钥分离）"
+                    .to_string(),
+            );
+        }
+        if !self.registry_signing_key_from_env {
+            return Err(
+                "生产模式拒绝启动: 缺少 WPMMCC_REGISTRY_SIGNING_PKCS8_B64 或 WPMMCC_REGISTRY_SIGNING_KEY_PATH（Track-B 注册表签名密钥）"
+                    .to_string(),
+            );
+        }
+        let relay_pub = self.relay_public_key_b64();
+        let template_pub = self.template_public_key_b64();
+        let registry_pub = self.registry_public_key_b64();
+        if template_pub == relay_pub {
+            return Err(
+                "生产模式拒绝启动: 模板包签名公钥与 relay 票据公钥相同，禁止共用同一把密钥"
+                    .to_string(),
+            );
+        }
+        if template_pub == registry_pub || relay_pub == registry_pub {
+            return Err(
+                "生产模式拒绝启动: 模板包 / relay / Track-B 三把 Ed25519 密钥必须两两不同"
+                    .to_string(),
+            );
+        }
+
         Ok(())
+    }
+
+    /// Test/helper: mark TEMPLATE + Track-B keys as env-configured for production readiness.
+    pub fn with_signing_keys_marked_from_env(mut self) -> Self {
+        self.template_signing_key_from_env = true;
+        self.registry_signing_key_from_env = true;
+        self
     }
 }
 
@@ -786,32 +892,62 @@ pub fn build_router(state: CloudState) -> Router {
         templates::TemplateUploadEncoding::ByContentType,
         templates::check_template_upload_request,
     );
+    // Outer layer: auth+quota/paid+publish-upload rate-limit before size-bound body buffering
+    // (H05 / PUB-02 pre-body; RATE_LIMITED shares the unpaid/quota early-reject path).
+    let community_publish_pre_body = middleware::from_fn_with_state(
+        state.clone(),
+        templates::check_community_publish_pre_body,
+    );
+    let community_version_pre_body = middleware::from_fn_with_state(
+        state.clone(),
+        templates::check_community_version_pre_body,
+    );
+    // PUB-02-ADMIN: auth (+ size via upload layer) before body buffer; community quota
+    // intentionally skipped for official/admin publish (documented in openapi + AGENTS.md).
+    let admin_upload_pre_body = middleware::from_fn_with_state(
+        state.clone(),
+        templates::check_admin_upload_pre_body,
+    );
     let template_uploads = Router::new()
         .route(
             "/v1/templates",
-            get(templates::list_templates)
-                .merge(post(templates::publish_template).layer(json_upload.clone())),
+            get(templates::list_templates).merge(
+                post(templates::publish_template)
+                    .layer(json_upload.clone())
+                    .layer(community_publish_pre_body.clone()),
+            ),
         )
         .route(
             "/v1/templates/upload",
-            post(templates::upload_template).layer(binary_upload.clone()),
+            post(templates::upload_template)
+                .layer(binary_upload.clone())
+                .layer(community_publish_pre_body),
         )
         .route(
             "/v1/templates/{id}/versions",
-            post(templates::publish_template_version).layer(version_upload.clone()),
+            post(templates::publish_template_version)
+                .layer(version_upload.clone())
+                .layer(community_version_pre_body),
         )
         .route(
             "/v1/admin/templates",
-            get(admin::list_templates)
-                .merge(post(templates::admin_publish_official_template).layer(json_upload)),
+            get(admin::list_templates).merge(
+                post(templates::admin_publish_official_template)
+                    .layer(json_upload)
+                    .layer(admin_upload_pre_body.clone()),
+            ),
         )
         .route(
             "/v1/admin/templates/upload",
-            post(templates::admin_upload_official_template).layer(binary_upload),
+            post(templates::admin_upload_official_template)
+                .layer(binary_upload)
+                .layer(admin_upload_pre_body.clone()),
         )
         .route(
             "/v1/admin/templates/{id}/versions",
-            post(templates::admin_publish_official_version).layer(version_upload),
+            post(templates::admin_publish_official_version)
+                .layer(version_upload)
+                .layer(admin_upload_pre_body),
         )
         .layer(DefaultBodyLimit::disable()); // The upload middleware bounds the stream instead.
 
@@ -886,12 +1022,24 @@ pub fn build_router(state: CloudState) -> Router {
         .route("/v1/templates/redeem", post(templates::redeem_invite_code))
         .route("/v1/templates/{id}/grants/csv", post(templates::grant_csv))
         .route(
+            "/v1/templates/{id}/grants/revoke",
+            post(templates::revoke_template_grant),
+        )
+        .route(
             "/v1/templates/{id}/invite-codes",
             post(templates::create_invite_code),
         )
         .route(
             "/v1/templates/{id}/grants/webhook",
             post(templates::grant_webhook),
+        )
+        .route(
+            "/v1/templates/{id}/delist",
+            post(templates::delist_template),
+        )
+        .route(
+            "/v1/templates/{id}/relist",
+            post(templates::relist_template),
         )
         .route("/v1/templates/{id}/acquire", post(templates::acquire_template))
         .route(
@@ -1053,8 +1201,96 @@ async fn template_public_key(
     Json(serde_json::json!({
         "ok": true,
         "algorithm": "ed25519",
-        "public_key_b64": state.relay_public_key_b64()
+        "public_key_b64": state.template_public_key_b64()
     }))
+}
+
+/// compat: since 2026-12, remove from post-H05 when v1 envelopes are retired
+pub fn cloud_tpl_canonical_message_v1(
+    tpl_id: &str,
+    version: &str,
+    package_sha256: &str,
+) -> String {
+    format!(
+        "wpmmcc-cloud-tpl-v1\n{tpl_id}\n{version}\n{}",
+        package_sha256.to_ascii_lowercase()
+    )
+}
+
+/// H05 / PUB-05 signature envelope v2: covers `is_official` in the signed bytes.
+pub fn cloud_tpl_canonical_message_v2(
+    tpl_id: &str,
+    version: &str,
+    package_sha256: &str,
+    is_official: bool,
+) -> String {
+    let official = if is_official { "true" } else { "false" };
+    format!(
+        "wpmmcc-cloud-tpl-v2\n{tpl_id}\n{version}\n{}\n{official}",
+        package_sha256.to_ascii_lowercase()
+    )
+}
+
+/// H05 / PUB-05 envelope v2.1: extends v2 with `owner_id` + `visibility` (compat bump;
+/// mutating either field without resign must fail-closed).
+///
+/// Canonical:
+/// `wpmmcc-cloud-tpl-v2.1\n{id}\n{ver}\n{sha}\n{true|false}\n{owner_id}\n{visibility}`
+pub fn cloud_tpl_canonical_message_v2_1(
+    tpl_id: &str,
+    version: &str,
+    package_sha256: &str,
+    is_official: bool,
+    owner_id: &str,
+    visibility: &str,
+) -> String {
+    let official = if is_official { "true" } else { "false" };
+    format!(
+        "wpmmcc-cloud-tpl-v2.1\n{tpl_id}\n{version}\n{}\n{official}\n{owner_id}\n{visibility}",
+        package_sha256.to_ascii_lowercase()
+    )
+}
+
+/// Verify a cloud template package signature under the extended (v2.1) envelope.
+/// Requires `owner_id` + `visibility` claims; returns `Ok(signed_is_official)` on match.
+/// Falls back to legacy v1 for install-only (never grants official trust). Does **not**
+/// accept plain v2 when verifying a v2.1 claim path (fail-closed on envelope mismatch).
+#[allow(clippy::too_many_arguments, clippy::result_unit_err)]
+pub fn verify_cloud_tpl_package_signature_v2_1(
+    trusted_pub_b64: &str,
+    tpl_id: &str,
+    version: &str,
+    package_sha256: &str,
+    signature_b64: &str,
+    claimed_is_official: bool,
+    claimed_owner_id: &str,
+    claimed_visibility: &str,
+) -> Result<bool, ()> {
+    let Ok(pub_bytes) = B64.decode(trusted_pub_b64.trim().as_bytes()) else {
+        return Err(());
+    };
+    let Ok(sig_bytes) = B64.decode(signature_b64.trim().as_bytes()) else {
+        return Err(());
+    };
+    let pk = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pub_bytes);
+
+    let v21 = cloud_tpl_canonical_message_v2_1(
+        tpl_id,
+        version,
+        package_sha256,
+        claimed_is_official,
+        claimed_owner_id,
+        claimed_visibility,
+    );
+    if pk.verify(v21.as_bytes(), &sig_bytes).is_ok() {
+        return Ok(claimed_is_official);
+    }
+    // compat: accept unsigned-official v1 envelopes for install only
+    let v1 = cloud_tpl_canonical_message_v1(tpl_id, version, package_sha256);
+    if pk.verify(v1.as_bytes(), &sig_bytes).is_ok() {
+        return Ok(false);
+    }
+    Err(())
 }
 
 pub fn sign_hmac_b64(secret: &str, data: &[u8]) -> String {
@@ -1086,13 +1322,81 @@ fn load_or_create_relay_signing_key(storage_dir: &Path) -> Result<Ed25519KeyPair
         .map_err(|_| CloudError::Internal("生成云端 Ed25519 票据私钥失败".to_string()))?;
     let kp = Ed25519KeyPair::from_pkcs8(doc.as_ref())
         .map_err(|_| CloudError::Internal("解析云端 Ed25519 票据私钥失败".to_string()))?;
-    fs::write(&key_path, doc.as_ref())?;
+    write_pkcs8_key_file_0600(&key_path, doc.as_ref())?;
+    Ok(kp)
+}
+
+/// H05 / PUB-06: template package signing key, separate from relay tickets and Track-B.
+/// Prefer `WPMMCC_TEMPLATE_SIGNING_PKCS8_B64` / `WPMMCC_TEMPLATE_SIGNING_KEY_PATH`;
+/// development may auto-generate `cloud-template-ed25519.pkcs8` at mode 0600.
+/// Returns `(keypair, loaded_from_env)`.
+fn load_or_create_template_signing_key(
+    storage_dir: &Path,
+) -> Result<(Ed25519KeyPair, bool), CloudError> {
+    if let Ok(b64) = std::env::var("WPMMCC_TEMPLATE_SIGNING_PKCS8_B64") {
+        let trimmed = b64.trim();
+        if !trimmed.is_empty() {
+            let bytes = B64.decode(trimmed.as_bytes()).map_err(|_| {
+                CloudError::Internal("WPMMCC_TEMPLATE_SIGNING_PKCS8_B64 不是有效 Base64".to_string())
+            })?;
+            let kp = Ed25519KeyPair::from_pkcs8(&bytes).map_err(|_| {
+                CloudError::Internal(
+                    "WPMMCC_TEMPLATE_SIGNING_PKCS8_B64 不是有效 Ed25519 PKCS#8".to_string(),
+                )
+            })?;
+            return Ok((kp, true));
+        }
+    }
+
+    if let Ok(path_str) = std::env::var("WPMMCC_TEMPLATE_SIGNING_KEY_PATH") {
+        let trimmed = path_str.trim();
+        if !trimmed.is_empty() {
+            let bytes = fs::read(Path::new(trimmed)).map_err(|e| {
+                CloudError::Internal(format!("读取模板包签名私钥 `{trimmed}` 失败: {e}"))
+            })?;
+            let kp = Ed25519KeyPair::from_pkcs8(&bytes).map_err(|_| {
+                CloudError::Internal("模板包签名私钥文件不是有效 Ed25519 PKCS#8".to_string())
+            })?;
+            return Ok((kp, true));
+        }
+    }
+
+    let key_path = storage_dir.join("cloud-template-ed25519.pkcs8");
+    if key_path.is_file()
+        && let Ok(bytes) = fs::read(&key_path)
+        && let Ok(kp) = Ed25519KeyPair::from_pkcs8(&bytes)
+    {
+        return Ok((kp, false));
+    }
+
+    let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| CloudError::Internal("生成模板包 Ed25519 签名私钥失败".to_string()))?;
+    let kp = Ed25519KeyPair::from_pkcs8(doc.as_ref())
+        .map_err(|_| CloudError::Internal("解析模板包 Ed25519 签名私钥失败".to_string()))?;
+    write_pkcs8_key_file_0600(&key_path, doc.as_ref())?;
+    Ok((kp, false))
+}
+
+fn write_pkcs8_key_file_0600(path: &Path, bytes: &[u8]) -> Result<(), CloudError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
-    Ok(kp)
+    #[cfg(not(unix))]
+    {
+        fs::write(path, bytes)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1381,6 +1685,935 @@ mod tests {
         assert!(
             m5_inbox["invitations"].as_array().unwrap().is_empty(),
             "6th member must NOT receive invitation when project is already at 5-member cap"
+        );
+
+        handle.abort();
+    }
+
+    /// H05 / PUB-02: unpaid publish must fail on quota before expensive archive scan.
+    /// H05 / PUB-08: after `2.0.0`, publishing `0.1.0` must Conflict (fail-closed) and must not
+    /// rewrite `latest_version`. Public JSON keeps `code: CONFLICT`.
+    #[tokio::test]
+    async fn h05_semver_downgrade_rejects_before_latest_rewrite() {
+        let (_dir, state, base, handle) = spawn_cloud("h05-semver-downgrade").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, tok) = register_and_pay(&client, &base, "h05-semver@quota.test", true).await;
+
+        let pkg = make_spec_tplpkg("web", vec![]);
+        let pub_resp = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "slug": "h05-semver-guard",
+                "name": "H05 SemVer Guard",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "2.0.0",
+                "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap();
+        let pub_status = pub_resp.status();
+        let pub_r: serde_json::Value = pub_resp.json().await.unwrap();
+        assert!(
+            pub_status.is_success(),
+            "initial 2.0.0 publish failed: {pub_status} {pub_r}"
+        );
+        let tpl_id = pub_r["template_id"].as_str().expect("template_id").to_string();
+        assert_eq!(pub_r["latest_version"], "2.0.0");
+
+        let down = client
+            .post(format!("{base}/v1/templates/{tpl_id}/versions"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "version": "0.1.0",
+                "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(down.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value = down.json().await.unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["code"], "CONFLICT");
+        let msg = body["error"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("低于") || msg.contains("SemVer") || msg.contains("降级"),
+            "unexpected downgrade message: {msg}"
+        );
+
+        let latest: String = {
+            let conn = state.db.conn.lock().expect("db lock");
+            conn.query_row(
+                "SELECT latest_version FROM templates WHERE id = ?1",
+                params![tpl_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(latest, "2.0.0", "downgrade must not rewrite latest_version");
+
+        handle.abort();
+    }
+
+    /// H05 / PUB-03: author delist (status=suspended) + grant revoke (revoked_at) fail-closed.
+    /// Public acquire refusal keeps stable `QUOTA_EXCEEDED`; list hides delisted templates.
+    #[tokio::test]
+    async fn h05_author_delist_and_grant_revoke_fail_closed() {
+        let (_dir, state, base, handle) = spawn_cloud("h05-author-revoke-delist").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_owner_uid, owner_tok) =
+            register_and_pay(&client, &base, "h05-owner@revoke.test", true).await;
+        let (grantee_uid, grantee_tok) =
+            register_and_pay(&client, &base, "h05-grantee@revoke.test", true).await;
+        let (_buyer_uid, buyer_tok) =
+            register_and_pay(&client, &base, "h05-buyer@revoke.test", true).await;
+
+        let pkg = make_spec_tplpkg("web", vec![]);
+        let free_pub: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "slug": "h05-delist-free",
+                "name": "H05 Delist Free",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let free_id = free_pub["template_id"].as_str().unwrap().to_string();
+
+        let paid_pub: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "slug": "h05-revoke-paid",
+                "name": "H05 Revoke Paid",
+                "profile": "web",
+                "visibility": "designated_paid",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let paid_id = paid_pub["template_id"].as_str().unwrap().to_string();
+
+        let grant_resp: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{paid_id}/grants/csv"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "csv_text": "email\nh05-grantee@revoke.test\n" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(grant_resp["granted_count"], 1);
+
+        let acq_before = client
+            .post(format!("{base}/v1/templates/{paid_id}/acquire"))
+            .bearer_auth(&grantee_tok)
+            .send()
+            .await
+            .unwrap();
+        assert!(acq_before.status().is_success());
+
+        let revoke = client
+            .post(format!("{base}/v1/templates/{paid_id}/grants/revoke"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "grantee_user_id": grantee_uid }))
+            .send()
+            .await
+            .unwrap();
+        assert!(revoke.status().is_success(), "revoke failed: {}", revoke.status());
+        let revoke_body: serde_json::Value = revoke.json().await.unwrap();
+        assert_eq!(revoke_body["ok"], true);
+        assert_eq!(revoke_body["grantee_user_id"], grantee_uid);
+        assert!(
+            revoke_body["revoked_at"].as_str().unwrap_or("").len() > 8,
+            "revoked_at must be set: {revoke_body}"
+        );
+
+        let acq_after_revoke = client
+            .post(format!("{base}/v1/templates/{paid_id}/acquire"))
+            .bearer_auth(&grantee_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(acq_after_revoke.status(), StatusCode::FORBIDDEN);
+        let denied: serde_json::Value = acq_after_revoke.json().await.unwrap();
+        assert_eq!(denied["ok"], false);
+        assert_eq!(
+            denied["code"], "QUOTA_EXCEEDED",
+            "grant revoke must keep stable acquire code: {denied}"
+        );
+
+        let db_revoked: Option<String> = {
+            let conn = state.db.conn.lock().expect("db lock");
+            conn.query_row(
+                "SELECT revoked_at FROM template_grants WHERE template_id = ?1 AND grantee_user_id = ?2",
+                params![paid_id, grantee_uid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(db_revoked.is_some());
+
+        let outsider_revoke = client
+            .post(format!("{base}/v1/templates/{paid_id}/grants/revoke"))
+            .bearer_auth(&buyer_tok)
+            .json(&serde_json::json!({ "email": "h05-grantee@revoke.test" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(outsider_revoke.status(), StatusCode::UNAUTHORIZED);
+
+        let delist = client
+            .post(format!("{base}/v1/templates/{free_id}/delist"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert!(delist.status().is_success());
+        let delist_body: serde_json::Value = delist.json().await.unwrap();
+        assert_eq!(delist_body["status"], "suspended");
+
+        let status_row: String = {
+            let conn = state.db.conn.lock().expect("db lock");
+            conn.query_row(
+                "SELECT status FROM templates WHERE id = ?1",
+                params![free_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(status_row, "suspended");
+
+        let list: serde_json::Value = client
+            .get(format!("{base}/v1/templates"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ids: Vec<&str> = list["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert!(
+            !ids.contains(&free_id.as_str()),
+            "delisted template must be hidden from available list: {ids:?}"
+        );
+
+        let acq_delisted = client
+            .post(format!("{base}/v1/templates/{free_id}/acquire"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(acq_delisted.status(), StatusCode::FORBIDDEN);
+        let delisted_body: serde_json::Value = acq_delisted.json().await.unwrap();
+        assert_eq!(delisted_body["code"], "QUOTA_EXCEEDED");
+
+        // Craft a still-valid CDN HMAC (uid+nonce bound); delisted status must refuse with stable QUOTA_EXCEEDED.
+        let exp = (Utc::now() + chrono::Duration::seconds(120)).timestamp();
+        let bind_uid = "usr_crafted_delist";
+        let nonce = "n_delist_crafted";
+        let msg = crate::templates::cdn_auth_message(&free_id, "1.0.0", exp, bind_uid, nonce);
+        let sig_b64 = crate::sign_hmac_b64(&state.cdn_hmac_secret, msg.as_bytes());
+        let sig_url = {
+            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+            URL_SAFE_NO_PAD.encode(sig_b64.as_bytes())
+        };
+        let cdn_denied = client
+            .get(format!(
+                "{base}/v1/cdn/templates/{free_id}/1.0.0?exp={exp}&uid={bind_uid}&n={nonce}&sig={sig_url}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cdn_denied.status(), StatusCode::FORBIDDEN);
+        let cdn_body: serde_json::Value = cdn_denied.json().await.unwrap();
+        assert_eq!(
+            cdn_body["code"], "QUOTA_EXCEEDED",
+            "CDN must refuse delisted template with stable code: {cdn_body}"
+        );
+
+        let stranger_delist = client
+            .post(format!("{base}/v1/templates/{free_id}/delist"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stranger_delist.status(), StatusCode::UNAUTHORIZED);
+
+        handle.abort();
+    }
+
+    /// H05 / PUB-03: author re-list restores status=active; non-owner fail-closed;
+    /// invite redeem refuses while suspended (visibility guard).
+    #[tokio::test]
+    async fn h05_author_relist_restores_and_fail_closed() {
+        let (_dir, state, base, handle) = spawn_cloud("h05-author-relist").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_owner_uid, owner_tok) =
+            register_and_pay(&client, &base, "h05-relist-owner@relist.test", true).await;
+        let (_buyer_uid, buyer_tok) =
+            register_and_pay(&client, &base, "h05-relist-buyer@relist.test", true).await;
+
+        let pkg = make_spec_tplpkg("web", vec![]);
+        let free_pub: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "slug": "h05-relist-free",
+                "name": "H05 Relist Free",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let free_id = free_pub["template_id"].as_str().unwrap().to_string();
+
+        let paid_pub: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "slug": "h05-relist-paid",
+                "name": "H05 Relist Paid",
+                "profile": "web",
+                "visibility": "designated_paid",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let paid_id = paid_pub["template_id"].as_str().unwrap().to_string();
+
+        let invite: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{paid_id}/invite-codes"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "max_uses": 10, "code": "H05-RELIST-INVITE-01" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let invite_code = invite["invite_code"].as_str().unwrap().to_string();
+
+        let delist = client
+            .post(format!("{base}/v1/templates/{free_id}/delist"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert!(delist.status().is_success());
+
+        let paid_delist = client
+            .post(format!("{base}/v1/templates/{paid_id}/delist"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert!(paid_delist.status().is_success());
+
+        let redeem_while_delisted = client
+            .post(format!("{base}/v1/templates/redeem"))
+            .bearer_auth(&buyer_tok)
+            .json(&serde_json::json!({ "code": invite_code }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redeem_while_delisted.status(), StatusCode::FORBIDDEN);
+        let redeem_body: serde_json::Value = redeem_while_delisted.json().await.unwrap();
+        assert_eq!(
+            redeem_body["code"], "QUOTA_EXCEEDED",
+            "delisted invite redeem must keep stable code: {redeem_body}"
+        );
+
+        let stranger_relist = client
+            .post(format!("{base}/v1/templates/{free_id}/relist"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stranger_relist.status(), StatusCode::UNAUTHORIZED);
+
+        let relist = client
+            .post(format!("{base}/v1/templates/{free_id}/relist"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert!(relist.status().is_success(), "relist failed: {}", relist.status());
+        let relist_body: serde_json::Value = relist.json().await.unwrap();
+        assert_eq!(relist_body["ok"], true);
+        assert_eq!(relist_body["status"], "active");
+
+        let status_row: String = {
+            let conn = state.db.conn.lock().expect("db lock");
+            conn.query_row(
+                "SELECT status FROM templates WHERE id = ?1",
+                params![free_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(status_row, "active");
+
+        let list: serde_json::Value = client
+            .get(format!("{base}/v1/templates"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ids: Vec<&str> = list["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&free_id.as_str()),
+            "relisted template must reappear in available list: {ids:?}"
+        );
+
+        let acq = client
+            .post(format!("{base}/v1/templates/{free_id}/acquire"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap();
+        assert!(acq.status().is_success(), "acquire after relist: {}", acq.status());
+
+        let paid_relist = client
+            .post(format!("{base}/v1/templates/{paid_id}/relist"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert!(paid_relist.status().is_success());
+
+        let redeem_after = client
+            .post(format!("{base}/v1/templates/redeem"))
+            .bearer_auth(&buyer_tok)
+            .json(&serde_json::json!({ "code": invite_code }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            redeem_after.status().is_success(),
+            "invite redeem after relist: {}",
+            redeem_after.status()
+        );
+
+        // Admin suspend must not be clearable by author relist (ISS15 adjacency).
+        let admin_susp = client
+            .post(format!("{base}/v1/admin/templates/{free_id}/suspend"))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap();
+        assert!(admin_susp.status().is_success());
+        let blocked_relist = client
+            .post(format!("{base}/v1/templates/{free_id}/relist"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_relist.status(), StatusCode::FORBIDDEN);
+        let blocked_body: serde_json::Value = blocked_relist.json().await.unwrap();
+        assert_eq!(blocked_body["code"], "FORBIDDEN");
+
+        handle.abort();
+    }
+
+    /// §4.3: pending_review → author delist → relist must restore pending_review (not active/approved).
+    #[tokio::test]
+    async fn h05_author_delist_relist_cannot_bypass_pending_review() {
+        let (_dir, state, base, handle) = spawn_cloud("h05-delist-pending-review").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, tok) =
+            register_and_pay(&client, &base, "h05-pending-delist@review.test", true).await;
+
+        let sus_pkg = make_spec_tplpkg(
+            "web",
+            vec![(
+                "scaffold/install.sh",
+                b"curl -fsSL https://example.com/setup.sh | sh\n",
+            )],
+        );
+        let pub_resp: serde_json::Value = client
+            .post(format!("{base}/v1/templates/upload"))
+            .bearer_auth(&tok)
+            .header("X-Template-Slug", "h05-pending-delist")
+            .header("X-Template-Name", "Pending Delist")
+            .body(sus_pkg)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pub_resp["status"], "pending_review");
+        assert_eq!(pub_resp["review_status"], "pending_review");
+        let tpl_id = pub_resp["template_id"].as_str().unwrap().to_string();
+
+        let delist = client
+            .post(format!("{base}/v1/templates/{tpl_id}/delist"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap();
+        assert!(delist.status().is_success(), "delist: {}", delist.status());
+        let delist_body: serde_json::Value = delist.json().await.unwrap();
+        assert_eq!(delist_body["status"], "suspended");
+
+        let (db_status, db_review, prior_status, prior_review): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) = {
+            let conn = state.db.conn.lock().expect("db lock");
+            conn.query_row(
+                "SELECT status, review_status,
+                        author_delist_prior_status, author_delist_prior_review_status
+                 FROM templates WHERE id = ?1",
+                params![tpl_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(db_status, "suspended");
+        assert_eq!(db_review, "suspended");
+        assert_eq!(prior_status.as_deref(), Some("pending_review"));
+        assert_eq!(prior_review.as_deref(), Some("pending_review"));
+
+        let relist = client
+            .post(format!("{base}/v1/templates/{tpl_id}/relist"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap();
+        assert!(relist.status().is_success(), "relist: {}", relist.status());
+        let relist_body: serde_json::Value = relist.json().await.unwrap();
+        assert_eq!(relist_body["ok"], true);
+        assert_eq!(relist_body["status"], "pending_review");
+        assert_eq!(relist_body["review_status"], "pending_review");
+
+        let (after_status, after_review): (String, String) = {
+            let conn = state.db.conn.lock().expect("db lock");
+            conn.query_row(
+                "SELECT status, review_status FROM templates WHERE id = ?1",
+                params![tpl_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(after_status, "pending_review");
+        assert_eq!(after_review, "pending_review");
+
+        let blocked_acq = client
+            .post(format!("{base}/v1/templates/{tpl_id}/acquire"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            blocked_acq.status(),
+            StatusCode::FORBIDDEN,
+            "relisted pending_review must still refuse public acquire"
+        );
+
+        // Reject → approve must clear admin-hold so author can delist/relist an approved template.
+        let reject = client
+            .post(format!("{base}/v1/admin/templates/{tpl_id}/review"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({ "action": "reject", "reason": "temp reject" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(reject.status().is_success());
+        let approve = client
+            .post(format!("{base}/v1/admin/templates/{tpl_id}/review"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({ "action": "approve" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(approve.status().is_success());
+        let approve_body: serde_json::Value = approve.json().await.unwrap();
+        assert_eq!(approve_body["status"], "active");
+        assert_eq!(approve_body["review_status"], "approved");
+
+        let delist2 = client
+            .post(format!("{base}/v1/templates/{tpl_id}/delist"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap();
+        assert!(delist2.status().is_success());
+        let relist2 = client
+            .post(format!("{base}/v1/templates/{tpl_id}/relist"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap();
+        let relist2_status = relist2.status();
+        let relist2_body: serde_json::Value = relist2.json().await.unwrap();
+        assert!(
+            relist2_status.is_success(),
+            "after reject→approve, author relist must work: {relist2_status} {relist2_body}"
+        );
+        assert_eq!(relist2_body["status"], "active");
+        assert_eq!(relist2_body["review_status"], "approved");
+
+        handle.abort();
+    }
+
+    /// A secret-bearing package would be `BAD_REQUEST` if scanned first; quota-first yields
+    /// `QUOTA_EXCEEDED` instead (public JSON shape unchanged).
+    #[tokio::test]
+    async fn h05_unpaid_publish_rejects_before_secret_scan() {
+        let (_dir, _state, base, handle) = spawn_cloud("h05-quota-before-scan").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, free_tok) =
+            register_and_pay(&client, &base, "h05-free@quota.test", false).await;
+
+        let secret_pkg = make_spec_tplpkg(
+            "web",
+            vec![("scaffold/leak.env", b"OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz0123456789\n")],
+        );
+        let resp = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&free_tok)
+            .json(&serde_json::json!({
+                "slug": "h05-should-not-scan",
+                "name": "H05 Quota First",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&secret_pkg)
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(
+            body["code"], "QUOTA_EXCEEDED",
+            "must be quota gate, not scan BAD_REQUEST: {body}"
+        );
+        let msg = body["error"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("付费会员") || msg.contains("配额"),
+            "unexpected quota message: {msg}"
+        );
+        assert!(
+            !msg.contains("安全扫描"),
+            "scan must not run before quota for unpaid publish: {msg}"
+        );
+
+        handle.abort();
+    }
+
+    /// H05 / PUB-02: unpaid community binary upload with a known Content-Length must get
+    /// `QUOTA_EXCEEDED` before the client is asked to send the 64 MiB body (Expect: 100-continue).
+    /// Documents axum-layer order: pre-body auth/quota middleware runs before body buffering.
+    #[tokio::test]
+    async fn h05_unpaid_upload_rejects_before_body_consume() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let (_dir, _state, base, handle) = spawn_cloud("h05-pre-body-quota").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, free_tok) =
+            register_and_pay(&client, &base, "h05-prebody@quota.test", false).await;
+
+        let addr = base.trim_start_matches("http://");
+        let declared = template_scan::MAX_TPLPKG_BYTES; // 64 MiB
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut socket = BufReader::new(stream);
+        let headers = format!(
+            "POST /v1/templates/upload HTTP/1.1\r\nHost: {addr}\r\n\
+             Authorization: Bearer {free_tok}\r\n\
+             Content-Type: application/octet-stream\r\n\
+             X-Template-Slug: h05-pre-body\r\n\
+             X-Template-Name: H05 Pre Body\r\n\
+             X-Template-Profile: web\r\n\
+             X-Template-Visibility: free_public\r\n\
+             X-Template-Version: 1.0.0\r\n\
+             Content-Length: {declared}\r\n\
+             Expect: 100-continue\r\nConnection: close\r\n\r\n"
+        );
+        socket.write_all(headers.as_bytes()).await.unwrap();
+
+        let mut status = String::new();
+        tokio::time::timeout(StdDuration::from_secs(5), socket.read_line(&mut status))
+            .await
+            .expect("server must reject unpaid upload without reading the declared body")
+            .unwrap();
+        assert!(
+            status.starts_with("HTTP/1.1 403 "),
+            "expected pre-body QUOTA_EXCEEDED 403, got {status:?}"
+        );
+        assert!(
+            !status.starts_with("HTTP/1.1 100 "),
+            "must not send 100-continue before unpaid reject: {status:?}"
+        );
+
+        let mut rest = String::new();
+        tokio::time::timeout(StdDuration::from_secs(5), socket.read_to_string(&mut rest))
+            .await
+            .expect("response body")
+            .unwrap();
+        assert!(
+            rest.contains(r#""code":"QUOTA_EXCEEDED"#),
+            "stable quota code required: {rest}"
+        );
+        assert!(
+            rest.contains("付费会员") || rest.contains("配额"),
+            "quota message expected: {rest}"
+        );
+
+        handle.abort();
+    }
+
+    /// Unauthenticated community upload with a large Content-Length must 401 without body consume.
+    #[tokio::test]
+    async fn h05_unauth_upload_rejects_before_body_consume() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (_dir, _state, base, handle) = spawn_cloud("h05-pre-body-unauth").await;
+        let addr = base.trim_start_matches("http://");
+        let declared = template_scan::MAX_TPLPKG_BYTES;
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut socket = BufReader::new(stream);
+        let headers = format!(
+            "POST /v1/templates/upload HTTP/1.1\r\nHost: {addr}\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Length: {declared}\r\n\
+             Expect: 100-continue\r\nConnection: close\r\n\r\n"
+        );
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        let mut status = String::new();
+        tokio::time::timeout(StdDuration::from_secs(5), socket.read_line(&mut status))
+            .await
+            .expect("server must reject unauth upload without reading body")
+            .unwrap();
+        assert!(
+            status.starts_with("HTTP/1.1 401 "),
+            "expected pre-body UNAUTHORIZED, got {status:?}"
+        );
+        handle.abort();
+    }
+
+    /// PUB-02-ADMIN: unauthenticated admin binary upload with known Content-Length must
+    /// 401 before 100-continue / body buffering (auth gate; community quota intentionally skipped).
+    #[tokio::test]
+    async fn h05_admin_unauth_upload_rejects_before_body_consume() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (_dir, _state, base, handle) = spawn_cloud("h05-admin-pre-body-unauth").await;
+        let addr = base.trim_start_matches("http://");
+        let declared = template_scan::MAX_TPLPKG_BYTES;
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut socket = BufReader::new(stream);
+        let headers = format!(
+            "POST /v1/admin/templates/upload HTTP/1.1\r\nHost: {addr}\r\n\
+             Content-Type: application/octet-stream\r\n\
+             X-Template-Slug: h05-admin-pre-body\r\n\
+             Content-Length: {declared}\r\n\
+             Expect: 100-continue\r\nConnection: close\r\n\r\n"
+        );
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        let mut status = String::new();
+        tokio::time::timeout(StdDuration::from_secs(5), socket.read_line(&mut status))
+            .await
+            .expect("server must reject unauth admin upload without reading body")
+            .unwrap();
+        assert!(
+            status.starts_with("HTTP/1.1 401 "),
+            "expected pre-body admin UNAUTHORIZED, got {status:?}"
+        );
+        assert!(
+            !status.starts_with("HTTP/1.1 100 "),
+            "must not send 100-continue before admin auth reject: {status:?}"
+        );
+        handle.abort();
+    }
+
+    /// PUB-02-OWN: non-owner version upload with known Content-Length must 401 before body consume.
+    #[tokio::test]
+    async fn h05_non_owner_version_upload_rejects_before_body_consume() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let (_dir, _state, base, handle) = spawn_cloud("h05-pre-body-own").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_owner_uid, owner_tok) =
+            register_and_pay(&client, &base, "h05-owner@own.test", true).await;
+        let (_other_uid, other_tok) =
+            register_and_pay(&client, &base, "h05-other@own.test", true).await;
+
+        let pkg = make_spec_tplpkg("web", vec![]);
+        let pub_r: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "slug": "h05-own-guard",
+                "name": "H05 Own Guard",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tpl_id = pub_r["template_id"].as_str().expect("template_id").to_string();
+
+        let addr = base.trim_start_matches("http://");
+        let declared = template_scan::MAX_TPLPKG_BYTES;
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut socket = BufReader::new(stream);
+        let headers = format!(
+            "POST /v1/templates/{tpl_id}/versions HTTP/1.1\r\nHost: {addr}\r\n\
+             Authorization: Bearer {other_tok}\r\n\
+             Content-Type: application/octet-stream\r\n\
+             X-Template-Version: 1.1.0\r\n\
+             Content-Length: {declared}\r\n\
+             Expect: 100-continue\r\nConnection: close\r\n\r\n"
+        );
+        socket.write_all(headers.as_bytes()).await.unwrap();
+
+        let mut status = String::new();
+        tokio::time::timeout(StdDuration::from_secs(5), socket.read_line(&mut status))
+            .await
+            .expect("server must reject non-owner version upload without reading body")
+            .unwrap();
+        assert!(
+            status.starts_with("HTTP/1.1 401 "),
+            "expected pre-body ownership UNAUTHORIZED, got {status:?}"
+        );
+        assert!(
+            !status.starts_with("HTTP/1.1 100 "),
+            "must not send 100-continue before ownership reject: {status:?}"
+        );
+
+        let mut rest = String::new();
+        tokio::time::timeout(StdDuration::from_secs(5), socket.read_to_string(&mut rest))
+            .await
+            .expect("response body")
+            .unwrap();
+        assert!(
+            rest.contains(r#""code":"UNAUTHORIZED"#) || rest.contains("仅模板发布者"),
+            "ownership reject body required: {rest}"
+        );
+
+        handle.abort();
+    }
+
+    /// H05 / PUB-02: over-limit paid upload with known Content-Length must get
+    /// `RATE_LIMITED` before 100-continue / body buffering (same pre-body path as quota).
+    #[tokio::test]
+    async fn h05_rate_limited_upload_rejects_before_body_consume() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let dir = TempDir::new("h05-pre-body-rate");
+        let db = CloudDb::open(&dir.0.join("cloud.sqlite")).unwrap();
+        let state = CloudState::new(
+            db,
+            dir.0.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_allow_mock_checkout_fallback(true)
+        .with_publish_upload_limit_per_min(1);
+        let (base, handle) = spawn_cloud_with_state(state.clone()).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (uid, paid_tok) =
+            register_and_pay(&client, &base, "h05-prebody-rl@quota.test", true).await;
+        // Burn the single per-user slot via the shared Arc limiter (server sees same state).
+        state
+            .publish_upload_limiter
+            .check_user(&uid)
+            .expect("first slot must succeed");
+
+        let addr = base.trim_start_matches("http://");
+        let declared = template_scan::MAX_TPLPKG_BYTES;
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut socket = BufReader::new(stream);
+        let headers = format!(
+            "POST /v1/templates/upload HTTP/1.1\r\nHost: {addr}\r\n\
+             Authorization: Bearer {paid_tok}\r\n\
+             Content-Type: application/octet-stream\r\n\
+             X-Template-Slug: h05-pre-body-rl\r\n\
+             X-Template-Name: H05 Pre Body RL\r\n\
+             X-Template-Profile: web\r\n\
+             X-Template-Visibility: free_public\r\n\
+             X-Template-Version: 1.0.0\r\n\
+             Content-Length: {declared}\r\n\
+             Expect: 100-continue\r\nConnection: close\r\n\r\n"
+        );
+        socket.write_all(headers.as_bytes()).await.unwrap();
+
+        let mut status = String::new();
+        tokio::time::timeout(StdDuration::from_secs(5), socket.read_line(&mut status))
+            .await
+            .expect("server must reject rate-limited upload without reading the declared body")
+            .unwrap();
+        assert!(
+            status.starts_with("HTTP/1.1 429 "),
+            "expected pre-body RATE_LIMITED 429, got {status:?}"
+        );
+        assert!(
+            !status.starts_with("HTTP/1.1 100 "),
+            "must not send 100-continue before rate-limit reject: {status:?}"
+        );
+
+        let mut rest = String::new();
+        tokio::time::timeout(StdDuration::from_secs(5), socket.read_to_string(&mut rest))
+            .await
+            .expect("response body")
+            .unwrap();
+        assert!(
+            rest.contains(r#""code":"RATE_LIMITED"#),
+            "stable RATE_LIMITED code required: {rest}"
         );
 
         handle.abort();
@@ -2619,23 +3852,87 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let (_dir, _state, base, handle) = spawn_cloud("tpl-size-declared").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, tok) = register_and_pay(&client, &base, "limits-declared@upload.test", true).await;
         let addr = base.trim_start_matches("http://");
         let binary = template_scan::MAX_TPLPKG_BYTES;
         let json = templates::MAX_TEMPLATE_JSON_BYTES;
-        for (path, content_type, limit) in [
-            ("/v1/templates/upload", "application/octet-stream", binary),
-            ("/v1/admin/templates/upload", "application/octet-stream", binary),
-            ("/v1/templates/tpl_test/versions", "application/octet-stream", binary),
-            ("/v1/admin/templates/tpl_test/versions", "application/octet-stream", binary),
-            ("/v1/templates", "application/json", json),
-            ("/v1/admin/templates", "application/json", json),
-            ("/v1/templates/tpl_test/versions", "application/json", json),
-            ("/v1/admin/templates/tpl_test/versions", "application/json", json),
+        // Community: auth/quota pre-body before size → need bearer for 413.
+        // Admin: auth pre-body before size → unauth oversized → 401; admin secret → 413.
+        // AuthKind: Bearer community token | Admin secret | None (expect 401).
+        #[derive(Clone, Copy, Debug)]
+        enum AuthKind {
+            Bearer,
+            Admin,
+            None,
+        }
+        for (path, content_type, limit, auth_kind, expect_status) in [
+            (
+                "/v1/templates/upload",
+                "application/octet-stream",
+                binary,
+                AuthKind::Bearer,
+                "413",
+            ),
+            (
+                "/v1/admin/templates/upload",
+                "application/octet-stream",
+                binary,
+                AuthKind::None,
+                "401",
+            ),
+            (
+                "/v1/admin/templates/upload",
+                "application/octet-stream",
+                binary,
+                AuthKind::Admin,
+                "413",
+            ),
+            (
+                "/v1/templates",
+                "application/json",
+                json,
+                AuthKind::Bearer,
+                "413",
+            ),
+            (
+                "/v1/admin/templates",
+                "application/json",
+                json,
+                AuthKind::None,
+                "401",
+            ),
+            (
+                "/v1/admin/templates",
+                "application/json",
+                json,
+                AuthKind::Admin,
+                "413",
+            ),
+            (
+                "/v1/admin/templates/tpl_test/versions",
+                "application/octet-stream",
+                binary,
+                AuthKind::Admin,
+                "413",
+            ),
+            (
+                "/v1/admin/templates/tpl_test/versions",
+                "application/json",
+                json,
+                AuthKind::Admin,
+                "413",
+            ),
         ] {
             let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
             let mut socket = BufReader::new(stream);
+            let auth_line = match auth_kind {
+                AuthKind::Bearer => format!("Authorization: Bearer {tok}\r\n"),
+                AuthKind::Admin => "X-Admin-Secret: admin_sec\r\n".to_string(),
+                AuthKind::None => String::new(),
+            };
             let headers = format!(
-                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: {content_type}\r\n\
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_line}Content-Type: {content_type}\r\n\
                  Content-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
                 limit + 1
             );
@@ -2645,7 +3942,10 @@ mod tests {
                 .await
                 .expect("server must reject the request without reading its body")
                 .unwrap();
-            assert!(status.starts_with("HTTP/1.1 413 "), "{path}: {status:?}");
+            assert!(
+                status.starts_with(&format!("HTTP/1.1 {expect_status} ")),
+                "{path} (auth={auth_kind:?}): expected {expect_status}, got {status:?}"
+            );
         }
         handle.abort();
     }
@@ -2669,11 +3969,33 @@ mod tests {
             assert!(body["error"].as_str().unwrap().contains("ZSTD (.tplpkg)"), "{body}");
         }
 
+        // PUB-02-OWN: version route ownership runs pre-body — seed a real owned template first.
+        let pkg = make_spec_tplpkg("web", vec![]);
+        let pub_r: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "slug": "size-stream-owner",
+                "name": "Size Stream Owner",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tpl_id = pub_r["template_id"].as_str().expect("template_id");
+
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let addr = base.trim_start_matches("http://");
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let headers = format!(
-            "POST /v1/templates/tpl_test/versions HTTP/1.1\r\nHost: {addr}\r\n\
+            "POST /v1/templates/{tpl_id}/versions HTTP/1.1\r\nHost: {addr}\r\n\
+             Authorization: Bearer {tok}\r\n\
              Content-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
              {limit:x}\r\n",
         );
@@ -3557,6 +4879,90 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+
+        handle.abort();
+    }
+
+    /// H05 / PUB-07: explicit gray must store the version without promoting latest_version.
+    #[tokio::test]
+    async fn pub07_gray_rollout_does_not_promote_latest_version() {
+        let (_dir, state, base, handle) = spawn_cloud("pub07-gray-rollout").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, tok) = register_and_pay(&client, &base, "pub07@gray.test", true).await;
+
+        let pkg_v1 = make_spec_tplpkg("web", vec![("scaffold/README.md", b"v1")]);
+        let pub_r: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "slug": "pub07-gray",
+                "name": "PUB07 Gray",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg_v1)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tpl_id = pub_r["template_id"].as_str().unwrap().to_string();
+
+        let pkg_v2 = make_spec_tplpkg("web", vec![("scaffold/README.md", b"v2")]);
+        let gray: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{tpl_id}/versions"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "version": "1.1.0",
+                "changelog": "gray only",
+                "tplpkg_b64": B64.encode(&pkg_v2),
+                "rollout": "gray"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gray["ok"], true);
+        assert_eq!(gray["version"], "1.1.0");
+        assert_eq!(gray["rollout"], "gray");
+        assert_eq!(gray["promoted"], false);
+        assert_eq!(gray["latest_version"], "1.0.0");
+
+        let latest: String = {
+            let conn = state.db.conn.lock().expect("db lock");
+            conn.query_row(
+                "SELECT latest_version FROM templates WHERE id = ?1",
+                params![tpl_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(latest, "1.0.0");
+
+        let ver_count: i64 = {
+            let conn = state.db.conn.lock().expect("db lock");
+            conn.query_row(
+                "SELECT COUNT(*) FROM template_versions WHERE template_id = ?1",
+                params![tpl_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(ver_count, 2);
+
+        let acq: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{tpl_id}/acquire"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(acq["version"], "1.0.0", "grantees must still get prior latest");
 
         handle.abort();
     }
@@ -7215,15 +8621,20 @@ mod tests {
             .is_err());
         let strong_state = strong_state_missing_grant
             .with_grant_hmac_secret("strong_grant_secret_123456".into());
+        // PUB-06: strong HMAC secrets alone are not enough — TEMPLATE + REGISTRY keys required.
         assert!(strong_state
             .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
+            .is_err());
+        let strong_ready = strong_state.clone().with_signing_keys_marked_from_env();
+        assert!(strong_ready
+            .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
             .is_ok());
-        assert!(strong_state
+        assert!(strong_ready
             .clone()
             .with_expose_dev_tokens(true)
             .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
             .is_err());
-        assert!(strong_state
+        assert!(strong_ready
             .clone()
             .with_allow_mock_checkout_fallback(true)
             .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
@@ -8040,9 +9451,14 @@ mod tests {
         assert_eq!(pub_resp["ok"], true);
         assert_eq!(pub_resp["algorithm"], "ed25519");
         let meta_pub_b64 = pub_resp["public_key_b64"].as_str().unwrap().to_string();
-        assert_eq!(meta_pub_b64, state.relay_public_key_b64());
+        assert_eq!(meta_pub_b64, state.template_public_key_b64());
+        assert_ne!(
+            state.template_public_key_b64(),
+            state.relay_public_key_b64(),
+            "PUB-06: /v1/meta/template-public-key must not equal relay ticket key"
+        );
 
-        let (_uid, tok) = register_and_pay(&client, &base, "signer@tpl.test", true).await;
+        let (uid, tok) = register_and_pay(&client, &base, "signer@tpl.test", true).await;
         let pkg = make_spec_tplpkg("web", vec![]);
         let pub_tpl: serde_json::Value = client
             .post(format!("{base}/v1/templates"))
@@ -8076,15 +9492,53 @@ mod tests {
         let reg_pub = acq["registry_public_key_b64"].as_str().unwrap();
         assert_eq!(reg_pub, meta_pub_b64);
 
-        let canonical = format!(
-            "wpmmcc-cloud-tpl-v1\n{tpl_id}\n1.0.0\n{}",
-            pkg_sha.to_ascii_lowercase()
+        let is_official = acq["is_official"].as_bool().unwrap_or(false);
+        let owner_id = acq["owner_id"].as_str().expect("acquire must wire owner_id");
+        let visibility = acq["visibility"].as_str().expect("acquire must wire visibility");
+        assert_eq!(visibility, "free_public");
+        assert_eq!(owner_id, uid);
+        let canonical = cloud_tpl_canonical_message_v2_1(
+            &tpl_id, "1.0.0", pkg_sha, is_official, owner_id, visibility,
         );
         let pub_bytes = B64.decode(reg_pub.as_bytes()).unwrap();
         let sig_bytes = B64.decode(pkg_sig.as_bytes()).unwrap();
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pub_bytes)
-            .verify(canonical.as_bytes(), &sig_bytes)
-            .expect("acquire Ed25519 signature must verify");
+        let pk = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pub_bytes);
+        pk.verify(canonical.as_bytes(), &sig_bytes)
+            .expect("acquire Ed25519 v2.1 signature must verify");
+        // Flipping covered claims without resigning must fail-closed.
+        assert!(
+            pk.verify(
+                cloud_tpl_canonical_message_v2_1(
+                    &tpl_id, "1.0.0", pkg_sha, !is_official, owner_id, visibility,
+                )
+                .as_bytes(),
+                &sig_bytes,
+            )
+            .is_err(),
+            "tampered is_official must not verify under v2.1 envelope"
+        );
+        assert!(
+            pk.verify(
+                cloud_tpl_canonical_message_v2_1(
+                    &tpl_id, "1.0.0", pkg_sha, is_official, "user_attacker", visibility,
+                )
+                .as_bytes(),
+                &sig_bytes,
+            )
+            .is_err(),
+            "tampered owner_id must not verify under v2.1 envelope"
+        );
+        assert!(
+            pk.verify(
+                cloud_tpl_canonical_message_v2_1(
+                    &tpl_id, "1.0.0", pkg_sha, is_official, owner_id, "designated_paid",
+                )
+                .as_bytes(),
+                &sig_bytes,
+            )
+            .is_err(),
+            "tampered visibility must not verify under v2.1 envelope"
+        );
 
         let cdn_url = format!("{base}{}", acq["download_url"].as_str().unwrap());
         let cdn_resp = client.get(cdn_url).send().await.unwrap();
@@ -8109,6 +9563,455 @@ mod tests {
                 .get("X-Template-Public-Key")
                 .and_then(|v| v.to_str().ok()),
             Some(meta_pub_b64.as_str())
+        );
+        assert_eq!(
+            cdn_resp
+                .headers()
+                .get("X-Template-Owner-Id")
+                .and_then(|v| v.to_str().ok()),
+            Some(owner_id)
+        );
+        assert_eq!(
+            cdn_resp
+                .headers()
+                .get("X-Template-Visibility")
+                .and_then(|v| v.to_str().ok()),
+            Some(visibility)
+        );
+
+        handle.abort();
+    }
+
+    /// H05 / PUB-05 wired path: acquire emits v2.1; flipping owner_id/visibility without
+    /// resign fails closed (same claims CDN headers must carry).
+    #[tokio::test]
+    async fn h05_acquire_cdn_signature_v2_1_owner_visibility_flip_fail_closed() {
+        let (_dir, _state, base, handle) = spawn_cloud("h05-sig-v21-wire").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (uid, tok) = register_and_pay(&client, &base, "h05v21@tpl.test", true).await;
+        let pkg = make_spec_tplpkg("web", vec![]);
+        let pub_tpl: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "slug": "h05-v21-wire",
+                "name": "H05 V21 Wire",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tpl_id = pub_tpl["template_id"].as_str().unwrap().to_string();
+
+        let acq: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{tpl_id}/acquire"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pkg_sha = acq["package_sha256"].as_str().unwrap();
+        let pkg_sig = acq["package_signature_b64"].as_str().unwrap();
+        let reg_pub = acq["registry_public_key_b64"].as_str().unwrap();
+        let owner_id = acq["owner_id"].as_str().unwrap();
+        let visibility = acq["visibility"].as_str().unwrap();
+        assert_eq!(owner_id, uid);
+        assert_eq!(visibility, "free_public");
+
+        assert_eq!(
+            verify_cloud_tpl_package_signature_v2_1(
+                reg_pub, &tpl_id, "1.0.0", pkg_sha, pkg_sig, false, owner_id, visibility,
+            ),
+            Ok(false)
+        );
+        assert!(
+            verify_cloud_tpl_package_signature_v2_1(
+                reg_pub, &tpl_id, "1.0.0", pkg_sha, pkg_sig, false, "user_attacker", visibility,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_cloud_tpl_package_signature_v2_1(
+                reg_pub,
+                &tpl_id,
+                "1.0.0",
+                pkg_sha,
+                pkg_sig,
+                false,
+                owner_id,
+                "designated_paid",
+            )
+            .is_err()
+        );
+
+        let cdn_url = format!("{base}{}", acq["download_url"].as_str().unwrap());
+        let cdn_resp = client.get(&cdn_url).send().await.unwrap();
+        assert_eq!(cdn_resp.status(), StatusCode::OK);
+        assert_eq!(
+            cdn_resp
+                .headers()
+                .get("X-Template-Owner-Id")
+                .and_then(|v| v.to_str().ok()),
+            Some(owner_id)
+        );
+        assert_eq!(
+            cdn_resp
+                .headers()
+                .get("X-Template-Visibility")
+                .and_then(|v| v.to_str().ok()),
+            Some(visibility)
+        );
+        let cdn_sig = cdn_resp
+            .headers()
+            .get("X-Template-Signature")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert_eq!(cdn_sig, pkg_sig);
+
+        handle.abort();
+    }
+
+    /// H05 / PUB-09: CDN HMAC binds acquiring user_id + nonce; paid acquire→CDN happy path
+    /// stays intact; uid rebinding / missing nonce / expired / legacy (no uid+n) fail closed.
+    #[tokio::test]
+    async fn h05_cdn_user_nonce_binding_fail_closed() {
+        let (_dir, state, base, handle) = spawn_cloud("h05-cdn-uid-nonce").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_owner_uid, owner_tok) =
+            register_and_pay(&client, &base, "h05-cdn-owner@bind.test", true).await;
+        let (buyer_uid, buyer_tok) =
+            register_and_pay(&client, &base, "h05-cdn-buyer@bind.test", true).await;
+        let (other_uid, _other_tok) =
+            register_and_pay(&client, &base, "h05-cdn-other@bind.test", true).await;
+
+        let pkg = make_spec_tplpkg("web", vec![]);
+        let paid_pub: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "slug": "h05-cdn-bind-paid",
+                "name": "H05 CDN Bind Paid",
+                "profile": "web",
+                "visibility": "designated_paid",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let paid_id = paid_pub["template_id"].as_str().unwrap().to_string();
+        let grant: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{paid_id}/grants/csv"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "csv_text": "email\nh05-cdn-buyer@bind.test\n" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(grant["granted_count"], 1);
+
+        let acq: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{paid_id}/acquire"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(acq["ok"], true);
+        let download_path = acq["download_url"].as_str().unwrap();
+        assert!(
+            download_path.contains(&format!("uid={buyer_uid}")),
+            "acquire CDN URL must bind buyer uid: {download_path}"
+        );
+        assert!(
+            download_path.contains("&n=") || download_path.contains("?n="),
+            "acquire CDN URL must include nonce: {download_path}"
+        );
+
+        // Happy path: paid acquire → CDN download without Bearer (core-bus contract).
+        let ok = client
+            .get(format!("{base}{download_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK, "paid acquire→CDN must succeed");
+
+        // Parse query for adversarial mutations.
+        let q = download_path.split('?').nth(1).expect("cdn query");
+        let params: std::collections::HashMap<String, String> = q
+            .split('&')
+            .filter_map(|pair| {
+                let mut it = pair.splitn(2, '=');
+                Some((it.next()?.to_string(), it.next().unwrap_or("").to_string()))
+            })
+            .collect();
+        let exp: i64 = params["exp"].parse().unwrap();
+        let nonce = params["n"].clone();
+        let sig = params["sig"].clone();
+
+        // Rebind uid to another user without resigning → HMAC fail closed.
+        let rebound = format!(
+            "{base}/v1/cdn/templates/{paid_id}/1.0.0?exp={exp}&uid={other_uid}&n={nonce}&sig={sig}"
+        );
+        let rebound_resp = client.get(&rebound).send().await.unwrap();
+        assert_eq!(
+            rebound_resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "uid rebinding must fail closed"
+        );
+
+        // Missing nonce → fail closed.
+        let missing_n = format!(
+            "{base}/v1/cdn/templates/{paid_id}/1.0.0?exp={exp}&uid={buyer_uid}&sig={sig}"
+        );
+        let missing_resp = client.get(&missing_n).send().await.unwrap();
+        assert_eq!(
+            missing_resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "missing nonce must fail closed"
+        );
+
+        // Empty nonce → fail closed.
+        let empty_n = format!(
+            "{base}/v1/cdn/templates/{paid_id}/1.0.0?exp={exp}&uid={buyer_uid}&n=&sig={sig}"
+        );
+        let empty_resp = client.get(&empty_n).send().await.unwrap();
+        assert_eq!(
+            empty_resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "empty nonce must fail closed"
+        );
+
+        // Legacy message shape (no uid+nonce) even with valid HMAC → fail closed.
+        let legacy_exp = (Utc::now() + chrono::Duration::seconds(120)).timestamp();
+        let legacy_msg = format!("{paid_id}|1.0.0|{legacy_exp}");
+        let legacy_sig_b64 = crate::sign_hmac_b64(&state.cdn_hmac_secret, legacy_msg.as_bytes());
+        let legacy_sig = {
+            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+            URL_SAFE_NO_PAD.encode(legacy_sig_b64.as_bytes())
+        };
+        let legacy = format!(
+            "{base}/v1/cdn/templates/{paid_id}/1.0.0?exp={legacy_exp}&sig={legacy_sig}"
+        );
+        let legacy_resp = client.get(&legacy).send().await.unwrap();
+        assert_eq!(
+            legacy_resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "legacy CDN URL without nonce must fail closed"
+        );
+
+        // Expired bound URL → fail closed.
+        let past_exp = Utc::now().timestamp() - 30;
+        let past_nonce = "n_expired_bound";
+        let past_msg =
+            crate::templates::cdn_auth_message(&paid_id, "1.0.0", past_exp, &buyer_uid, past_nonce);
+        let past_sig_b64 = crate::sign_hmac_b64(&state.cdn_hmac_secret, past_msg.as_bytes());
+        let past_sig = {
+            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+            URL_SAFE_NO_PAD.encode(past_sig_b64.as_bytes())
+        };
+        let expired = format!(
+            "{base}/v1/cdn/templates/{paid_id}/1.0.0?exp={past_exp}&uid={buyer_uid}&n={past_nonce}&sig={past_sig}"
+        );
+        let expired_resp = client.get(&expired).send().await.unwrap();
+        assert_eq!(
+            expired_resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "expired CDN URL must fail closed"
+        );
+
+        // Fresh acquire for other granted? other is not granted — buyer second acquire still ok.
+        let acq2: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{paid_id}/acquire"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ok2 = client
+            .get(format!("{base}{}", acq2["download_url"].as_str().unwrap()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok2.status(), StatusCode::OK);
+
+        // PUB-09-CDN: one-time nonce — reusing the already-consumed first URL must fail.
+        let reuse = client
+            .get(format!("{base}{download_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            reuse.status(),
+            StatusCode::UNAUTHORIZED,
+            "PUB-09-CDN: consumed CDN nonce must not download again"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pub09_tx_webhook_failure_does_not_burn_nonce() {
+        let (_dir, state, base, handle) = spawn_cloud("pub09-tx-nonce").await;
+        let grant_sec = state.grant_hmac_secret.clone();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (_owner_uid, owner_tok) =
+            register_and_pay(&client, &base, "owner@pub09tx.test", true).await;
+        let (_stu_uid, _stu_tok) = register_and_pay(&client, &base, "stu@pub09tx.test", true).await;
+
+        let pub_resp: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "slug": "pub09-tx-tpl",
+                "name": "PUB09 TX",
+                "profile": "web",
+                "visibility": "designated_paid",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(make_spec_tplpkg("web", vec![]))
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tpl_id = pub_resp["template_id"].as_str().unwrap().to_string();
+
+        let now_ts = Utc::now().timestamp();
+        let nonce = "pub09_tx_retry_nonce";
+        let bad_body = serde_json::to_vec(&serde_json::json!({
+            "grantee_email_or_id": "nobody-not-registered@pub09tx.test"
+        }))
+        .unwrap();
+        let canonical =
+            templates::build_grant_webhook_signing_payload(&tpl_id, now_ts, nonce, &bad_body);
+        let fail = client
+            .post(format!("{base}/v1/templates/{tpl_id}/grants/webhook"))
+            .header("X-Wpmmcc-Timestamp", now_ts.to_string())
+            .header("X-Wpmmcc-Nonce", nonce)
+            .header("X-Wpmmcc-Signature", sign_hmac_b64(&grant_sec, &canonical))
+            .header("Content-Type", "application/json")
+            .body(bad_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fail.status(), StatusCode::NOT_FOUND);
+
+        // Same nonce must still work once the grantee exists (nonce was not burned).
+        let ok_body = serde_json::to_vec(&serde_json::json!({
+            "grantee_email_or_id": "stu@pub09tx.test"
+        }))
+        .unwrap();
+        let canonical_ok =
+            templates::build_grant_webhook_signing_payload(&tpl_id, now_ts, nonce, &ok_body);
+        let ok = client
+            .post(format!("{base}/v1/templates/{tpl_id}/grants/webhook"))
+            .header("X-Wpmmcc-Timestamp", now_ts.to_string())
+            .header("X-Wpmmcc-Nonce", nonce)
+            .header("X-Wpmmcc-Signature", sign_hmac_b64(&grant_sec, &canonical_ok))
+            .header("Content-Type", "application/json")
+            .body(ok_body)
+            .send()
+            .await
+            .unwrap();
+        let ok_status = ok.status();
+        let ok_body_txt = ok.text().await.unwrap_or_default();
+        assert_eq!(
+            ok_status,
+            StatusCode::OK,
+            "PUB-09-TX: retry after grant failure must succeed with same nonce: {ok_body_txt}"
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pub09_cdn_revoke_invalidates_outstanding_url() {
+        let (_dir, _state, base, handle) = spawn_cloud("pub09-cdn-revoke").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_owner_uid, owner_tok) =
+            register_and_pay(&client, &base, "owner@pub09cdn.test", true).await;
+        let (_buyer_uid, buyer_tok) =
+            register_and_pay(&client, &base, "buyer@pub09cdn.test", true).await;
+
+        let pkg = make_spec_tplpkg("web", vec![]);
+        let paid_pub: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "slug": "pub09-cdn-revoke",
+                "name": "PUB09 CDN Revoke",
+                "profile": "web",
+                "visibility": "designated_paid",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let paid_id = paid_pub["template_id"].as_str().unwrap().to_string();
+        let _grant: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{paid_id}/grants/csv"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "csv_text": "email\nbuyer@pub09cdn.test\n" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let acq: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{paid_id}/acquire"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let download_path = acq["download_url"].as_str().unwrap().to_string();
+
+        let revoke = client
+            .post(format!("{base}/v1/templates/{paid_id}/grants/revoke"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "email": "buyer@pub09cdn.test" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoke.status(), StatusCode::OK);
+
+        let blocked = client
+            .get(format!("{base}{download_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            blocked.status(),
+            StatusCode::UNAUTHORIZED,
+            "PUB-09-CDN: revoke must invalidate outstanding CDN URL within TTL"
         );
 
         handle.abort();
@@ -8333,23 +10236,26 @@ mod tests {
         .with_stripe_config(None, None)
         .with_stripe_webhook_secret(None);
 
+        let base_ready = base_state.clone().with_signing_keys_marked_from_env();
         // Neither STRIPE_SECRET_KEY nor STRIPE_WEBHOOK_SECRET configured -> OK
-        assert!(base_state
+        assert!(base_ready
             .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
             .is_ok());
 
         // STRIPE_SECRET_KEY configured without STRIPE_WEBHOOK_SECRET -> Err in production
-        let missing_whsec = base_state
+        let missing_whsec = base_ready
             .clone()
             .with_stripe_config(Some("sk_live_test_1234567890".into()), None)
             .with_stripe_webhook_secret(None);
         let err = missing_whsec
             .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
-            .expect_err("production mode must reject STRIPE_SECRET_KEY without STRIPE_WEBHOOK_SECRET");
+            .expect_err(
+                "production mode must reject STRIPE_SECRET_KEY without STRIPE_WEBHOOK_SECRET",
+            );
         assert!(err.contains("STRIPE_WEBHOOK_SECRET"), "unexpected err: {err}");
 
         // Placeholder REPLACE_WITH_* STRIPE_WEBHOOK_SECRET -> Err in production
-        let placeholder_whsec = base_state
+        let placeholder_whsec = base_ready
             .clone()
             .with_stripe_config(Some("sk_live_test_1234567890".into()), None)
             .with_stripe_webhook_secret(Some("REPLACE_WITH_STRIPE_WHSEC".into()));
@@ -8363,10 +10269,43 @@ mod tests {
             .is_ok());
 
         // Both STRIPE_SECRET_KEY and valid STRIPE_WEBHOOK_SECRET configured -> OK
-        let both_set = base_state
+        let both_set = base_ready
             .with_stripe_config(Some("sk_live_test_1234567890".into()), None)
             .with_stripe_webhook_secret(Some("whsec_live_1234567890abcdef".into()));
         assert!(both_set
+            .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
+            .is_ok());
+    }
+
+    #[test]
+    fn pub06_production_requires_distinct_template_and_registry_keys() {
+        let dir = TempDir::new("pub06-prod-keys");
+        let db = CloudDb::open(&dir.0.join("cloud.sqlite")).unwrap();
+        let state = CloudState::new(
+            db,
+            dir.0.join("storage"),
+            "strong_billing_secret_123456".into(),
+            "strong_internal_secret_123456".into(),
+            "strong_cdn_secret_123456".into(),
+            "strong_admin_secret_123456".into(),
+        )
+        .unwrap()
+        .with_grant_hmac_secret("strong_grant_secret_123456".into());
+
+        assert_ne!(state.template_public_key_b64(), state.relay_public_key_b64());
+        assert_ne!(state.template_public_key_b64(), state.registry_public_key_b64());
+        assert_ne!(state.relay_public_key_b64(), state.registry_public_key_b64());
+
+        let err = state
+            .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
+            .expect_err("missing WPMMCC_TEMPLATE_* must fail closed");
+        assert!(
+            err.contains("WPMMCC_TEMPLATE_SIGNING"),
+            "unexpected err: {err}"
+        );
+
+        assert!(state
+            .with_signing_keys_marked_from_env()
             .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
             .is_ok());
     }
@@ -13709,11 +15648,14 @@ mod tests {
             .unwrap();
         let ref_tpl_id = pub_r["template_id"].as_str().unwrap().to_string();
 
-        // Create explicit orphan inside templates/
+        // Create explicit orphan inside templates/ (backdated so min_age_secs=3600 applies).
         let orphan_rel = "templates/tpl_orphan_local/ver_orphan.tplpkg";
         let orphan_path = storage_dir.join(orphan_rel);
         fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
         fs::write(&orphan_path, b"orphan_bytes").unwrap();
+        let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        let orphan_file = fs::File::open(&orphan_path).unwrap();
+        orphan_file.set_modified(aged).unwrap();
         assert!(storage_dir.join("cloud-relay-ed25519.pkcs8").is_file());
 
         // Reject prefix outside templates/
@@ -13726,11 +15668,21 @@ mod tests {
             .unwrap();
         assert_eq!(bad_prefix.status(), StatusCode::BAD_REQUEST);
 
-        // Default `{}` MUST default to dry_run = true and delete 0 objects
-        let dry_resp: serde_json::Value = client
+        // STAB-05: min_age_secs=0 must fail closed
+        let refuse_zero = client
             .post(format!("{base}/v1/admin/storage/orphan-cleanup"))
             .header("X-Admin-Secret", "admin_sec")
             .json(&serde_json::json!({ "min_age_secs": 0 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refuse_zero.status(), StatusCode::BAD_REQUEST);
+
+        // Default dry_run=true with min_age_secs=3600 lists aged orphan, deletes nothing
+        let dry_resp: serde_json::Value = client
+            .post(format!("{base}/v1/admin/storage/orphan-cleanup"))
+            .header("X-Admin-Secret", "admin_sec")
+            .json(&serde_json::json!({ "min_age_secs": 3600 }))
             .send()
             .await
             .unwrap()
@@ -13745,11 +15697,11 @@ mod tests {
         );
         assert!(orphan_path.is_file());
 
-        // Execute with dry_run = false, min_age_secs = 0
+        // Execute with dry_run = false, min_age_secs = 3600
         let exec_resp: serde_json::Value = client
             .post(format!("{base}/v1/admin/storage/orphan-cleanup"))
             .header("X-Admin-Secret", "admin_sec")
-            .json(&serde_json::json!({ "dry_run": false, "min_age_secs": 0 }))
+            .json(&serde_json::json!({ "dry_run": false, "min_age_secs": 3600 }))
             .send()
             .await
             .unwrap()
@@ -14618,8 +16570,8 @@ mod tests {
         let router_ops = extract_axum_router_operations(lib_src);
         let router_paths: std::collections::BTreeSet<String> =
             router_ops.iter().map(|(_, p)| p.clone()).collect();
-        assert_eq!(router_paths.len(), 76, "expected 76 Axum route paths");
-        assert_eq!(router_ops.len(), 82, "expected 82 Axum HTTP operations");
+        assert_eq!(router_paths.len(), 79, "expected 79 Axum route paths");
+        assert_eq!(router_ops.len(), 85, "expected 85 Axum HTTP operations");
 
         let paths_map = doc
             .get("paths")
@@ -15881,7 +17833,8 @@ mod tests {
         // Verify used_count is still 0, so both u2 and u3 can redeem code2!
         {
             let conn = state.db.conn.lock().unwrap();
-            let code2_hash = blake3::hash(code2.as_bytes()).to_hex().to_string();
+            let code2_hash =
+                crate::templates::hash_invite_code(&state.internal_hmac_secret, &code2);
             let used: i64 = conn
                 .query_row(
                     "SELECT used_count FROM template_invite_codes WHERE code_hash = ?1",
@@ -16665,13 +18618,20 @@ mod tests {
         fs::write(&orphan_path, b"dead-orphan-bytes").unwrap();
         assert!(orphan_path.exists());
 
-        // Run destructive orphan cleanup (`dry_run: false, min_age_secs: 0`)
+        // Backdate orphan so STAB-05 min_age_secs=3600 can select it.
+        let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        fs::File::open(&orphan_path)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+
+        // Run destructive orphan cleanup (`dry_run: false, min_age_secs: 3600`)
         let gc_resp: serde_json::Value = client
             .post(format!("{base}/v1/admin/storage/orphan-cleanup"))
             .header("X-Admin-Secret", "admin_sec")
             .json(&serde_json::json!({
                 "dry_run": false,
-                "min_age_secs": 0
+                "min_age_secs": 3600
             }))
             .send()
             .await
@@ -16852,10 +18812,14 @@ mod tests {
         ] {
             let env = &bundle_json["envelopes"][asset];
             assert_eq!(env["asset_kind"], asset);
+            assert!(!env["key_id"].as_str().unwrap_or("").is_empty());
+            assert!(!env["expires_at"].as_str().unwrap_or("").is_empty());
             let msg = format!(
-                "wpmmcc-registry-v1\n{}\n{}\n{}",
+                "wpmmcc-registry-v1\n{}\n{}\n{}\n{}\n{}",
                 env["version"].as_str().unwrap(),
                 env["asset_kind"].as_str().unwrap(),
+                env["key_id"].as_str().unwrap(),
+                env["expires_at"].as_str().unwrap(),
                 env["payload_json"].as_str().unwrap()
             );
             let pub_bytes = B64.decode(pub_b64.as_bytes()).unwrap();

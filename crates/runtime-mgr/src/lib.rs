@@ -121,6 +121,8 @@ pub enum RuntimeError {
     Http(#[from] reqwest::Error),
     #[error("Invalid mirror manifest: {0}")]
     Manifest(String),
+    #[error("Invalid parameter: {0}")]
+    InvalidParam(String),
     #[error("SHA256 checksum mismatch: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
     #[error("Offline archive safety violation: {0}")]
@@ -300,6 +302,148 @@ pub fn is_valid_sha256_hex(s: &str) -> bool {
     trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Normalize a digest string to `sha256:<64hex>` (accepts bare hex or `sha256:` prefix).
+pub fn normalize_oci_digest(raw: &str) -> Result<String, RuntimeError> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("sha256:")
+        .unwrap_or(trimmed)
+        .trim();
+    if !is_valid_sha256_hex(hex) {
+        return Err(RuntimeError::InvalidParam(format!(
+            "无效的 OCI digest（需要 sha256: + 64 位十六进制）: {raw}"
+        )));
+    }
+    Ok(format!("sha256:{}", hex.to_ascii_lowercase()))
+}
+
+/// Pin an OCI image reference to a trusted digest (`name@sha256:…`).
+///
+/// - Strips any existing tag after the last `:` that is not part of a digest ref
+/// - If the image already contains `@sha256:`, it must match `digest` or fail closed
+pub fn pin_oci_image_digest(image: &str, digest: &str) -> Result<String, RuntimeError> {
+    let image = image.trim();
+    if image.is_empty() {
+        return Err(RuntimeError::InvalidParam("镜像引用不能为空".into()));
+    }
+    let want = normalize_oci_digest(digest)?;
+    if let Some((name, existing)) = image.split_once('@') {
+        let have = normalize_oci_digest(existing)?;
+        if have != want {
+            return Err(RuntimeError::InvalidParam(format!(
+                "镜像 `{image}` 已钉扎 digest 与可信摘要不一致（have={have}, want={want}）"
+            )));
+        }
+        return Ok(format!("{name}@{want}"));
+    }
+    // Drop tag if present: `repo:tag` → `repo`, but keep registry ports like `localhost:5000/foo`.
+    let name = strip_oci_image_tag(image);
+    Ok(format!("{name}@{want}"))
+}
+
+fn strip_oci_image_tag(image: &str) -> &str {
+    // Digest refs (`name@sha256:…`): never treat the digest colon as a tag separator.
+    if let Some(at) = image.find('@') {
+        return &image[..at];
+    }
+    // If there is a `/` after the last `:`, the colon is a registry port, not a tag.
+    match image.rfind(':') {
+        Some(idx) => {
+            let after = &image[idx + 1..];
+            if after.contains('/') {
+                image
+            } else {
+                &image[..idx]
+            }
+        }
+        None => image,
+    }
+}
+
+/// H06 / T03: how strictly image refs must resolve to `@sha256:…`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DigestPinPolicy {
+    /// Pin known images; unknown refs pass through (historical T03 soft gate).
+    #[default]
+    Soft,
+    /// Every image must already be digest-pinned or match a trusted digest entry.
+    DenyUnpinned,
+}
+
+impl DigestPinPolicy {
+    /// Parse lock-file `policy` strings (`deny_unpinned` / `require_digest`).
+    pub fn parse_lock_value(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+            "deny_unpinned" | "require_digest" | "require_pinned" => Self::DenyUnpinned,
+            _ => Self::Soft,
+        }
+    }
+}
+
+/// True when `image` already carries a `@sha256:<64hex>` suffix.
+pub fn image_ref_has_digest(image: &str) -> bool {
+    let Some((_, digest)) = image.trim().rsplit_once('@') else {
+        return false;
+    };
+    normalize_oci_digest(digest).is_ok()
+}
+
+fn lookup_trusted_digest<'a>(
+    key: &str,
+    digests_by_image: &'a BTreeMap<String, String>,
+) -> Option<&'a String> {
+    // MIR-01: match the full image ref (including tag). Never reuse a digest keyed for
+    // `nginx:1.27` when pinning `nginx:latest` / another tag.
+    digests_by_image.get(key)
+}
+
+/// Apply trusted digests to declared image refs. Unknown images pass through unchanged
+/// unless [`DigestPinPolicy::DenyUnpinned`] is selected.
+pub fn apply_trusted_image_digests(
+    images: &[String],
+    digests_by_image: &BTreeMap<String, String>,
+) -> Result<Vec<String>, RuntimeError> {
+    apply_trusted_image_digests_with_policy(images, digests_by_image, DigestPinPolicy::Soft)
+}
+
+/// H06 first slice: same as [`apply_trusted_image_digests`] with an explicit pin policy.
+pub fn apply_trusted_image_digests_with_policy(
+    images: &[String],
+    digests_by_image: &BTreeMap<String, String>,
+    policy: DigestPinPolicy,
+) -> Result<Vec<String>, RuntimeError> {
+    if digests_by_image.is_empty() && policy == DigestPinPolicy::Soft {
+        return Ok(images.to_vec());
+    }
+    let mut out = Vec::with_capacity(images.len());
+    for img in images {
+        let key = img.trim();
+        if key.is_empty() {
+            return Err(RuntimeError::InvalidParam("镜像引用不能为空".into()));
+        }
+        if let Some(d) = lookup_trusted_digest(key, digests_by_image) {
+            out.push(pin_oci_image_digest(key, d)?);
+            continue;
+        }
+        if image_ref_has_digest(key) {
+            // Already pinned; keep normalized form.
+            let (name, digest) = key.split_once('@').expect("checked has digest");
+            let want = normalize_oci_digest(digest)?;
+            out.push(format!("{name}@{want}"));
+            continue;
+        }
+        match policy {
+            DigestPinPolicy::Soft => out.push(key.to_string()),
+            DigestPinPolicy::DenyUnpinned => {
+                return Err(RuntimeError::InvalidParam(format!(
+                    "镜像供应链策略拒绝未钉扎引用 `{key}`（需要 image@sha256:… 或可信摘要表条目）"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ContainerRegistryMirrors {
     #[serde(default)]
@@ -355,10 +499,65 @@ pub struct BinaryMirrorSet {
     pub cn_mirrors: Vec<String>,
 }
 
+/// Process-local escape for integration harnesses that plant unsigned `mirrors.json`
+/// (e.g. env-providers unit tests). Production code must not call this.
+static ALLOW_UNSIGNED_MIRRORS_FOR_TESTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enable unsigned mirrors overrides for the current process (test harnesses only).
+pub fn allow_unsigned_mirrors_override_for_tests() {
+    ALLOW_UNSIGNED_MIRRORS_FOR_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether unsigned / unverified `mirrors.json` overrides may be loaded (MIR-05 escape hatch).
+///
+/// Production default is fail-closed. Set `WPMMCC_ALLOW_UNSIGNED_MIRRORS_OVERRIDE=1` for
+/// lab fixtures. Within this crate's own unit tests, unsigned overrides are permitted so
+/// existing mirror harnesses keep working. Downstream crates should call
+/// [`allow_unsigned_mirrors_override_for_tests`] instead of mutating process env.
+fn unsigned_mirrors_override_permitted() -> bool {
+    if cfg!(test)
+        || ALLOW_UNSIGNED_MIRRORS_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return true;
+    }
+    matches!(
+        std::env::var("WPMMCC_ALLOW_UNSIGNED_MIRRORS_OVERRIDE").as_deref(),
+        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes") | Ok("YES")
+    )
+}
+
 /// Load `registry/mirrors.json` from an optional override path, falling back to embedded defaults.
+///
+/// MIR-05: when an override file exists it must re-verify against its `.signed.json` sidecar
+/// (or be explicitly allowed via `WPMMCC_ALLOW_UNSIGNED_MIRRORS_OVERRIDE`). Tampered/unsigned
+/// overrides are refused and the embedded catalog is used instead (fail-closed).
 pub fn load_mirrors_manifest(override_path: Option<&Path>) -> Result<MirrorsManifest, RuntimeError> {
     let raw = match override_path {
-        Some(p) if p.is_file() => fs::read_to_string(p)?,
+        Some(p) if p.is_file() => match signed_registry::load_verified_mirrors_override(p) {
+            Ok(verified) => verified,
+            Err(_verify_err) if unsigned_mirrors_override_permitted() => fs::read_to_string(p)?,
+            Err(_verify_err) => {
+                // Refuse unsigned/tampered override; fall back to embedded (fail-closed).
+                EMBEDDED_MIRRORS_JSON.to_string()
+            }
+        },
+        _ => EMBEDDED_MIRRORS_JSON.to_string(),
+    };
+    serde_json::from_str(&raw).map_err(|e| RuntimeError::Manifest(e.to_string()))
+}
+
+/// Test/helper: load mirrors with an explicit unsigned-override policy (does not consult env).
+pub fn load_mirrors_manifest_with_unsigned_policy(
+    override_path: Option<&Path>,
+    allow_unsigned: bool,
+) -> Result<MirrorsManifest, RuntimeError> {
+    let raw = match override_path {
+        Some(p) if p.is_file() => match signed_registry::load_verified_mirrors_override(p) {
+            Ok(verified) => verified,
+            Err(_) if allow_unsigned => fs::read_to_string(p)?,
+            Err(_) => EMBEDDED_MIRRORS_JSON.to_string(),
+        },
         _ => EMBEDDED_MIRRORS_JSON.to_string(),
     };
     serde_json::from_str(&raw).map_err(|e| RuntimeError::Manifest(e.to_string()))
@@ -1647,13 +1846,45 @@ fn toml_quote_str(s: &str) -> String {
 
 const MANAGED_REGISTRIES_MARKER: &str = "# managed-by: wpmmcc-dev";
 
-fn is_safe_mirror_url(raw: &str) -> bool {
+/// T03 / MIR-02: public mirror endpoints must be HTTPS.
+/// Loopback HTTP remains allowed only via [`is_loopback_or_https_mirror`] / resolver helpers.
+pub(crate) fn is_safe_mirror_url(raw: &str) -> bool {
     let s = raw.trim();
-    (s.starts_with("https://") || s.starts_with("http://"))
+    s.starts_with("https://")
         && !s.chars().any(|c| {
             c.is_control()
                 || matches!(c, ' ' | '\t' | '<' | '>' | '"' | '\'' | '\\' | ';' | '$')
         })
+}
+
+/// MIR-02: `http://` is allowed only when the *parsed* hostname is loopback.
+/// Prefix checks like `starts_with("http://127.0.0.1")` incorrectly accept
+/// `http://127.0.0.1.evil.com/...`.
+fn http_url_host_is_loopback(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// MIR-02: HTTPS public mirrors, or HTTP only to a parsed loopback host.
+pub(crate) fn is_loopback_or_https_mirror(url: &str) -> bool {
+    http_url_host_is_loopback(url) || is_safe_mirror_url(url)
 }
 
 fn sync_managed_text_file(path: &Path, marker: &str, desired: Option<&str>) -> bool {
@@ -4008,9 +4239,7 @@ fn ensure_executable_perms(_path: &Path) -> Result<(), RuntimeError> {
 }
 
 fn is_loopback_or_mirror_download(url: &str) -> bool {
-    url.starts_with("http://127.0.0.1")
-        || url.starts_with("http://localhost")
-        || is_safe_mirror_url(url)
+    is_loopback_or_https_mirror(url)
 }
 
 #[cfg(test)]
@@ -6111,8 +6340,121 @@ mod tests {
             rewrite_container_image_for_cn("postgres:16-alpine", &embedded),
             "postgres:16-alpine"
         );
+        // T03: CN rewrite must preserve @sha256 digest suffix.
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            rewrite_container_image_for_cn(
+                &format!("ghcr.io/muchobien/pocketbase@{digest}"),
+                &embedded
+            ),
+            format!("ghcr.m.daocloud.io/muchobien/pocketbase@{digest}")
+        );
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn t03_https_only_mirrors_and_digest_pinning() {
+        assert!(is_safe_mirror_url("https://mirrors.example.com/debian"));
+        assert!(!is_safe_mirror_url("http://mirrors.example.com/debian"));
+        assert!(!is_safe_mirror_url("http://evil.example/x"));
+        assert!(is_loopback_or_mirror_download("http://127.0.0.1:9/x"));
+        assert!(is_loopback_or_mirror_download("http://localhost:9/x"));
+        assert!(is_loopback_or_mirror_download("https://registry.example/v2/"));
+        // MIR-02: prefix-lookalike hosts must NOT count as loopback.
+        assert!(!is_loopback_or_mirror_download("http://127.0.0.1.evil.com/x"));
+        assert!(!is_loopback_or_mirror_download("http://localhost.evil.com/x"));
+        assert!(!is_loopback_or_https_mirror("http://127.0.0.1.evil.com:8080/v2/"));
+        assert!(!http_url_host_is_loopback("http://127.0.0.1.evil.com"));
+        assert!(http_url_host_is_loopback("http://127.0.0.1:9/x"));
+        assert!(http_url_host_is_loopback("http://[::1]/"));
+
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            normalize_oci_digest(digest).unwrap(),
+            format!("sha256:{digest}")
+        );
+        assert_eq!(
+            pin_oci_image_digest("nginx:1.27-alpine", digest).unwrap(),
+            format!("nginx@{}", normalize_oci_digest(digest).unwrap())
+        );
+        assert_eq!(
+            pin_oci_image_digest("localhost:5000/app:1", &format!("sha256:{digest}")).unwrap(),
+            format!("localhost:5000/app@sha256:{digest}")
+        );
+        assert!(
+            pin_oci_image_digest(
+                &format!("nginx@sha256:{digest}"),
+                "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            )
+            .is_err()
+        );
+        // MIR-01: strip_oci_image_tag must not truncate `@sha256:` digests.
+        assert_eq!(
+            strip_oci_image_tag(&format!("nginx@sha256:{digest}")),
+            "nginx"
+        );
+        assert_eq!(
+            strip_oci_image_tag(&format!("localhost:5000/app@sha256:{digest}")),
+            "localhost:5000/app"
+        );
+
+        let mut map = BTreeMap::new();
+        map.insert(
+            "nginx:1.27-alpine".into(),
+            format!("sha256:{digest}"),
+        );
+        let pinned = apply_trusted_image_digests(
+            &["nginx:1.27-alpine".into(), "redis:7".into()],
+            &map,
+        )
+        .unwrap();
+        assert_eq!(pinned[0], format!("nginx@sha256:{digest}"));
+        assert_eq!(pinned[1], "redis:7");
+        // MIR-01: full-ref match only — digest for `:1.27-alpine` must not pin `:latest`.
+        let soft_other_tag = apply_trusted_image_digests(&["nginx:latest".into()], &map).unwrap();
+        assert_eq!(soft_other_tag[0], "nginx:latest");
+
+        // H06: deny_unpinned fails floating refs that are not in the trusted map.
+        let deny_err = apply_trusted_image_digests_with_policy(
+            &["nginx:1.27-alpine".into(), "redis:7".into()],
+            &map,
+            DigestPinPolicy::DenyUnpinned,
+        )
+        .unwrap_err();
+        assert!(
+            deny_err.to_string().contains("redis:7")
+                || deny_err.to_string().contains("未钉扎"),
+            "{deny_err}"
+        );
+        let deny_wrong_tag = apply_trusted_image_digests_with_policy(
+            &["nginx:latest".into()],
+            &map,
+            DigestPinPolicy::DenyUnpinned,
+        )
+        .unwrap_err();
+        assert!(
+            deny_wrong_tag.to_string().contains("nginx:latest")
+                || deny_wrong_tag.to_string().contains("未钉扎"),
+            "{deny_wrong_tag}"
+        );
+        let already = format!("redis@sha256:{digest}");
+        let ok_deny = apply_trusted_image_digests_with_policy(
+            &["nginx:1.27-alpine".into(), already.clone()],
+            &map,
+            DigestPinPolicy::DenyUnpinned,
+        )
+        .unwrap();
+        assert_eq!(ok_deny[0], format!("nginx@sha256:{digest}"));
+        assert_eq!(ok_deny[1], already);
+        assert_eq!(
+            DigestPinPolicy::parse_lock_value(Some("deny_unpinned")),
+            DigestPinPolicy::DenyUnpinned
+        );
+        assert_eq!(
+            DigestPinPolicy::parse_lock_value(Some("soft")),
+            DigestPinPolicy::Soft
+        );
     }
 
     #[tokio::test]

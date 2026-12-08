@@ -5,14 +5,21 @@
 //! - OS Keyring + isolated profile vault secret store
 //! - Cross-process advisory locks and echo-suppressed file watcher
 
+pub mod agent_ide_behavior;
 pub mod checkpoint;
 pub mod checkpoint_cas;
 pub mod fs_atomic;
 pub mod github_scan;
 pub mod index;
+pub mod associated_resources;
+pub mod env_contrast;
+pub mod managed_env;
 pub mod orphan_volumes;
 pub mod issue_sync;
 pub mod lock;
+pub mod demo_packages;
+pub mod demo_run;
+pub mod third_party_one_click;
 pub mod official_templates;
 pub mod secrets;
 pub mod smart_container;
@@ -87,8 +94,50 @@ pub(crate) fn validate_safe_id(raw: &str, label: &str) -> Result<String, PmError
     Ok(trimmed.to_string())
 }
 
-/// Normalize a relative path inside an archive or workspace, rejecting `..` or root prefixes.
+/// Archive-strict relative path normalize for `.tplpkg` / template archive members (H04).
+///
+/// Rejects Windows reserved names (`AUX`, `aux.rs`, …), `:`, control characters, trailing
+/// `.`/` `, and backslashes. Use [`normalize_workspace_rel_path`] for user-workspace traversal
+/// (checkpoint / P2P / pack listing) so ordinary files like `src/aux.rs` or `Icon\r` do not fail.
+///
+/// Host `Path` separators are rebuilt via [`Component`] (Windows `\` → `/`) so packing still
+/// works; a literal `\` **inside** a path segment is rejected by shared `archive_path::normalize`
+/// (no silent rewrite of archive member names).
 pub fn normalize_safe_rel_path(path: &Path) -> Result<String, PmError> {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => parts.push(seg.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(PmError::SecurityBlocked(format!(
+                    "拒绝路径越界片段: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err(PmError::InvalidParam("相对路径不能为空".to_string()));
+    }
+    let unified = parts.join("/");
+    match wpmmcc_protocol::archive_path::normalize(&unified) {
+        Ok(n) => Ok(n.posix),
+        Err(wpmmcc_protocol::archive_path::ArchivePathError::Empty) => {
+            Err(PmError::InvalidParam("相对路径不能为空".to_string()))
+        }
+        Err(e) => Err(PmError::SecurityBlocked(format!(
+            "{e}: {}",
+            path.display()
+        ))),
+    }
+}
+
+/// Loose relative path normalize for workspace traversal (checkpoint, P2P sync, pack listing).
+///
+/// Only rejects absolute/prefix paths, `..`, and null bytes. Allows Windows-reserved-looking
+/// names (`src/aux.rs`), colons, and control characters that can appear as normal workspace files.
+pub fn normalize_workspace_rel_path(path: &Path) -> Result<String, PmError> {
     if path.is_absolute() {
         return Err(PmError::SecurityBlocked(format!(
             "拒绝绝对路径: {}",
@@ -304,12 +353,13 @@ pub fn render_default_run_json(_profile: wpmmcc_protocol::ProjectProfile) -> Str
 /// `registry/agent-adapters.json` → `mcp.project_path` (+ plugin staging dirs).
 /// Skills under `.agents/skills/**` remain packable.
 pub fn is_agent_project_config_path(rel_posix: &str) -> bool {
-    let norm = rel_posix.trim_start_matches("./");
-    if norm.is_empty() {
+    let key = wpmmcc_protocol::archive_path::collision_key_of(rel_posix)
+        .unwrap_or_else(|_| rel_posix.trim_start_matches("./").to_ascii_lowercase());
+    if key.is_empty() {
         return false;
     }
     // Entire plugin staging tree is host-local.
-    if norm == ".agents/plugins" || norm.starts_with(".agents/plugins/") {
+    if key == ".agents/plugins" || key.starts_with(".agents/plugins/") {
         return true;
     }
     const EXACT: &[&str] = &[
@@ -327,7 +377,7 @@ pub fn is_agent_project_config_path(rel_posix: &str) -> bool {
         ".gemini/settings.json",
         ".codeium/windsurf/mcp_config.json",
     ];
-    EXACT.contains(&norm)
+    EXACT.iter().any(|p| key == *p)
 }
 
 /// Paths that indicate container image / OCI dumps (must not ship inside `.tplpkg`).
@@ -352,11 +402,30 @@ pub fn is_forbidden_container_blob_path(rel_posix: &str) -> bool {
 }
 
 /// Return true if a relative POSIX workspace path should be excluded from snapshots and templates.
+///
+/// Build/cache dir segments (`target`, `releases`, `venv`, …) stay **case-sensitive** so a
+/// project file tree named `Target/` / `Releases/` is not silently dropped. Only known
+/// dangerous names (`.git`) are matched case-insensitively; `.env*` uses
+/// [`is_secret_env_filename`].
+///
+/// Archive members under `scaffold/` are also checked as project-relative paths so
+/// `scaffold/.mcp.json` / case variants hit the same agent-config exclusion as import
+/// (PUB-01 / IMP-04 preview vs install alignment).
 pub fn is_workspace_excluded(rel_posix: &str) -> bool {
     let norm = rel_posix.trim_start_matches("./");
     if norm.is_empty() {
         return false;
     }
+    if workspace_path_is_excluded(norm) {
+        return true;
+    }
+    if let Some(under_scaffold) = norm.strip_prefix("scaffold/") {
+        return workspace_path_is_excluded(under_scaffold);
+    }
+    false
+}
+
+fn workspace_path_is_excluded(norm: &str) -> bool {
     if is_agent_project_config_path(norm) {
         return true;
     }
@@ -365,7 +434,6 @@ pub fn is_workspace_excluded(rel_posix: &str) -> bool {
         if matches!(
             *seg,
             ".wpmmcc-dev"
-                | ".git"
                 | "node_modules"
                 | "target"
                 | ".venv"
@@ -373,6 +441,10 @@ pub fn is_workspace_excluded(rel_posix: &str) -> bool {
                 | "releases"
                 | ".DS_Store"
         ) {
+            return true;
+        }
+        // APFS/NTFS: `.GIT` collides with `.git` — fold only this dangerous name.
+        if seg.eq_ignore_ascii_case(".git") {
             return true;
         }
     }
@@ -704,6 +776,14 @@ mod tests {
         assert!(is_workspace_excluded(".wpmmcc-dev/remote-plan.json"));
         assert!(is_workspace_excluded("remote-targets.json"));
         assert!(is_workspace_excluded(".wpmmcc-dev/remote-plan-deltas/p1.json"));
+        // Case-insensitive exclude only for `.git` (APFS/NTFS collision).
+        assert!(is_workspace_excluded("scaffold/.GIT/config"));
+        assert!(is_workspace_excluded(".Git/hooks/pre-commit"));
+        // Archive `scaffold/` prefix must still hit agent-config exact names (preview == import).
+        assert!(is_workspace_excluded("scaffold/.mcp.json"));
+        assert!(is_workspace_excluded("scaffold/.MCP.JSON"));
+        assert!(is_workspace_excluded("scaffold/.cursor/mcp.json"));
+        assert!(is_agent_project_config_path(".MCP.JSON"));
         // Skills remain packable.
         assert!(!is_agent_project_config_path(
             ".agents/skills/wpmmcc-workflow/SKILL.md"
@@ -711,6 +791,54 @@ mod tests {
         assert!(!is_workspace_excluded(
             ".agents/skills/wpmmcc-workflow/SKILL.md"
         ));
+        assert!(!is_workspace_excluded("scaffold/AGENTS.md"));
+    }
+
+    #[test]
+    fn archive_normalize_rejects_literal_backslash() {
+        assert!(normalize_safe_rel_path(Path::new("a\\b")).is_err());
+        assert!(matches!(
+            wpmmcc_protocol::archive_path::normalize("scaffold/a\\b"),
+            Err(wpmmcc_protocol::archive_path::ArchivePathError::Backslash)
+        ));
+    }
+
+    #[test]
+    fn workspace_normalize_accepts_aux_colon_and_icon_cr() {
+        assert_eq!(
+            normalize_workspace_rel_path(Path::new("src/aux.rs")).unwrap(),
+            "src/aux.rs"
+        );
+        assert_eq!(
+            normalize_workspace_rel_path(Path::new("a:b.txt")).unwrap(),
+            "a:b.txt"
+        );
+        assert_eq!(
+            normalize_workspace_rel_path(Path::new("Icon\r")).unwrap(),
+            "Icon\r"
+        );
+        assert!(normalize_workspace_rel_path(Path::new("../escape")).is_err());
+        assert!(normalize_workspace_rel_path(Path::new("/abs")).is_err());
+    }
+
+    #[test]
+    fn archive_normalize_rejects_windows_reserved_aux() {
+        assert!(normalize_safe_rel_path(Path::new("src/aux.rs")).is_err());
+        assert!(normalize_safe_rel_path(Path::new("AUX")).is_err());
+        assert!(normalize_safe_rel_path(Path::new("scaffold/CON.txt")).is_err());
+        assert!(normalize_safe_rel_path(Path::new("a:b.txt")).is_err());
+    }
+
+    #[test]
+    fn workspace_exclude_case_sensitive_for_build_dirs() {
+        assert!(is_workspace_excluded("target/debug"));
+        assert!(!is_workspace_excluded("Target/debug"));
+        assert!(is_workspace_excluded("releases/app"));
+        assert!(!is_workspace_excluded("Releases/app"));
+        assert!(is_workspace_excluded("venv/lib"));
+        assert!(!is_workspace_excluded("Venv/lib"));
+        assert!(is_workspace_excluded(".git/config"));
+        assert!(is_workspace_excluded(".GIT/config"));
     }
 
     #[test]

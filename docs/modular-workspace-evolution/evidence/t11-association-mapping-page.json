@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "t11-association-mapping-page",
+  "result": "pass",
+  "started_at": "2026-12-08T17:55:00Z",
+  "finished_at": "2026-12-08T18:01:28Z",
+  "limits": [
+    "workspace uncommitted; regenerate after commit",
+    "candidate_sha is pre-commit HEAD; parent owns EV-SHA after commit",
+    "Associate/unassociate edits plan draft only; plan apply remains separate L3",
+    "MCP remains 11 L0-L2 / 0 L3"
+  ],
+  "counts": {
+    "desktop_t11_tests": 8,
+    "associated_resources_regression": 5
+  },
+  "notes": [
+    "ProjectViewId resources page: AssociatedResourcesPanel + AssociationMappingPanel mapping table",
+    "Host-key registration reminder reuses remoteTargetRegistration helpers; unassociate added on RemoteDeployPanel",
+    "node --test apps/desktop/tests/t11RemoteRegistration.test.mjs associatedResources.test.mjs"
+  ],
+  "task_ids": [
+    "T11",
+    "B5",
+    "TA-04"
+  ]
+}

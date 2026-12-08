@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "h08-least-privilege",
+  "result": "pass",
+  "started_at": "2026-12-08T11:01:53Z",
+  "finished_at": "2026-12-08T11:01:53Z",
+  "limits": [
+    "opt-in via x-wpmmcc.enforce_least_privilege; default H03 path unchanged; live compose smoke pending"
+  ],
+  "counts": {
+    "tests": 1
+  },
+  "notes": [
+    "require no-new-privileges true and cap_drop ALL when enforced"
+  ],
+  "task_ids": [
+    "H08",
+    "H03"
+  ]
+}

@@ -6,7 +6,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 
 | Check | Result | Policy |
 | --- | --- | --- |
-| Total Resolved Third-Party Rust Crates | `734` | Workspace members excluded |
+| Total Resolved Third-Party Rust Crates | `736` | Workspace members excluded |
 | Unique SPDX License Expressions | `38` | Verified against `deny.toml` permissive allowlist |
 | Banned OpenSSL Crates (`openssl`, `openssl-sys`) | `0` | Must equal `0` (pure `rustls` + `ring`) |
 | Banned Copyleft Dependencies (`GPL` / `AGPL` / `SSPL` required) | `0` | Must equal `0` |
@@ -15,8 +15,8 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 
 | License Expression | Crate Count |
 | --- | ---: |
-| `MIT OR Apache-2.0` | 333 |
-| `MIT` | 153 |
+| `MIT OR Apache-2.0` | 334 |
+| `MIT` | 154 |
 | `Apache-2.0 OR MIT` | 98 |
 | `MIT/Apache-2.0` | 22 |
 | `Zlib OR Apache-2.0 OR MIT` | 21 |
@@ -546,6 +546,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `serde_urlencoded` | `0.7.1` | `MIT/Apache-2.0` | https://github.com/nox/serde_urlencoded |
 | `serde_with` | `3.25.0` | `MIT OR Apache-2.0` | https://github.com/jonasbb/serde_with/ |
 | `serde_with_macros` | `3.25.0` | `MIT OR Apache-2.0` | https://github.com/jonasbb/serde_with/ |
+| `serde_yaml` | `0.9.34+deprecated` | `MIT OR Apache-2.0` | https://github.com/dtolnay/serde-yaml |
 | `serdect` | `0.4.3` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/formats |
 | `serialize-to-javascript` | `0.1.2` | `MIT OR Apache-2.0` | https://github.com/chippers/serialize-to-javascript |
 | `serialize-to-javascript-impl` | `0.1.2` | `MIT OR Apache-2.0` | https://github.com/chippers/serialize-to-javascript |
@@ -675,6 +676,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `unicode-properties` | `0.1.5` | `(MIT OR Apache-2.0) AND Unicode-3.0` | https://github.com/unicode-rs/unicode-properties |
 | `unicode-segmentation` | `1.13.3` | `MIT OR Apache-2.0` | https://github.com/unicode-rs/unicode-segmentation |
 | `universal-hash` | `0.6.1` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/traits |
+| `unsafe-libyaml` | `0.2.11` | `MIT` | https://github.com/dtolnay/unsafe-libyaml |
 | `untrusted` | `0.9.0` | `ISC` | https://github.com/briansmith/untrusted |
 | `url` | `2.5.9` | `MIT OR Apache-2.0` | https://github.com/servo/rust-url |
 | `urlpattern` | `0.6.0` | `MIT` | https://github.com/denoland/rust-urlpattern |

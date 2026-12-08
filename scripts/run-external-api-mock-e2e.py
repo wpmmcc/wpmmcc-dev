@@ -53,6 +53,15 @@ from validation_attestation_fixture import (
     validation_header,
     write_live_probe,
 )
+from mock_fault_modes import FaultConfig, apply_before_handle, describe_modes
+
+# Q02: document which vendor API generation this mock targets (contract sample provenance).
+VENDOR_API_VERSIONS = {
+    "stripe": "Checkout Sessions + PaymentIntents Search (2024-ish test surface)",
+    "alipay": "OpenAPI RSA2 precreate/refund + notify",
+    "wechat_pay": "APIv3 Native prepay/refund + AEAD webhook",
+    "s3": "SigV4 us-east-1 PUT + presigned GET",
+}
 
 sys.dont_write_bytecode = True
 
@@ -258,7 +267,30 @@ def sign_ed25519_registry_envelope(
     priv_pem: Path, tmp_dir: Path, version: str, asset_kind: str, payload_json: str
 ) -> dict[str, str]:
     openssl_bin = resolve_openssl_bin()
-    canonical = f"wpmmcc-registry-v1\n{version}\n{asset_kind}\n{payload_json}".encode("utf-8")
+    pub_der = tmp_dir / "registry-sign-pub.der"
+    subprocess.run(
+        [
+            openssl_bin,
+            "pkey",
+            "-in",
+            str(priv_pem),
+            "-pubout",
+            "-outform",
+            "DER",
+            "-out",
+            str(pub_der),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    der_bytes = pub_der.read_bytes()
+    if len(der_bytes) < 32:
+        raise RuntimeError(f"Unexpected Ed25519 SPKI DER length: {len(der_bytes)}")
+    key_id = hashlib.sha256(der_bytes[-32:]).hexdigest()
+    expires_at = f"unix:{int(time.time()) + 30 * 24 * 60 * 60}"
+    canonical = (
+        f"wpmmcc-registry-v1\n{version}\n{asset_kind}\n{key_id}\n{expires_at}\n{payload_json}"
+    ).encode("utf-8")
     msg_file = tmp_dir / "registry-sign-msg.bin"
     sig_file = tmp_dir / "registry-sign-sig.bin"
     msg_file.write_bytes(canonical)
@@ -286,6 +318,8 @@ def sign_ed25519_registry_envelope(
         "asset_kind": asset_kind,
         "payload_json": payload_json,
         "signature_b64": base64.b64encode(sig_bytes).decode("ascii"),
+        "key_id": key_id,
+        "expires_at": expires_at,
     }
 
 
@@ -568,6 +602,25 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
             with state.lock:
                 state.server_errors.append(msg)
 
+        def _apply_fault_switch(self) -> bool:
+            """Q02 fault modes via WPMMCC_MOCK_FAULT. True => request already answered."""
+            cfg = FaultConfig.from_env()
+            if not cfg.modes and cfg.delay_ms <= 0:
+                return False
+            action = apply_before_handle(cfg)
+            if action.short_circuit is None:
+                return False
+            code, body, headers = action.short_circuit
+            self.send_response(code)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if body and self.command != "HEAD":
+                self.wfile.write(body)
+            return True
+
         # ---- S3 SigV4 verification helpers ----
         def _verify_s3_put_sigv4(self, path: str, body: bytes) -> tuple[bool, str]:
             auth = self.headers.get("Authorization", "")
@@ -723,6 +776,19 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+
+            if path == "/__fault":
+                cfg = FaultConfig.from_env()
+                self._send_json(
+                    200,
+                    {
+                        "modes": describe_modes(cfg),
+                        "vendor_api_versions": VENDOR_API_VERSIONS,
+                    },
+                )
+                return
+            if self._apply_fault_switch():
+                return
 
             # 1a. Strict Stripe PaymentIntents Search API (`GET /v1/payment_intents/search`)
             if path == "/v1/payment_intents/search":
@@ -956,6 +1022,8 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
             self._send_json(404, {"error": f"Unhandled GET {path}"})
 
         def do_POST(self) -> None:
+            if self._apply_fault_switch():
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             raw_body = self._read_body()

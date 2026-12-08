@@ -18,7 +18,8 @@
 3. 每平台验收表签字（见下）  
 4. 产物哈希回填 Portal 下载区（与 G2 同一候选）
 
-**Nightly / Fast 绿不得替代本门禁。** Runner 编译成功 ≠ 同一候选的签名冷装/升级/卸载证据。
+**Nightly / Fast 绿不得替代本门禁。** Runner 编译成功 ≠ 同一候选的签名冷装/升级/卸载证据。  
+**`scripts/verify-6platform-runner.py`（无 updater 签名）≠ T13 / ARCH-20 R4 签核**；T13 机器可读矩阵见 [`t13-platform-signoff-matrix.json`](../modular-workspace-evolution/t13/t13-platform-signoff-matrix.json)。
 
 ---
 
@@ -119,3 +120,4 @@ G3 通过后，将真实值回填至：
 | 日期 | 说明 |
 |---|---|
 | 2026-12-07 | 初稿：G3/R04 工作流、六平台验收、releases 职责、密钥阻断与 SHA 回填占位 |
+| 2026-12-08 | 明确 `verify-6platform-runner` 无签名路径 ≠ T13/ARCH-20；链到 T13 矩阵 JSON |

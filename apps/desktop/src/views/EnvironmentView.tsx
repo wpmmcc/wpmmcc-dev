@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { ArrowRight, Container, Network, RefreshCw, Server, SlidersHorizontal } from "lucide-react";
 import type { HardwareReport_Serialize, ProjectProfile } from "../bindings";
 import ConfirmL3Modal from "../components/ConfirmL3Modal";
+import EnvContrastPanel from "../components/EnvContrastPanel";
+import ManagedEnvPanel from "../components/ManagedEnvPanel";
 import TestingTab from "../components/TestingTab";
 import { useI18n } from "../i18n";
 import {
@@ -468,6 +470,16 @@ export default function EnvironmentView({
           })}
         </div>
       </Panel>
+
+      <ManagedEnvPanel
+        projectDir={projectDir}
+        projectId={activeProject?.project_id}
+      />
+
+      <EnvContrastPanel
+        projectDir={projectDir}
+        projectId={activeProject?.project_id}
+      />
 
       <TestingTab
         sections={["env"]}

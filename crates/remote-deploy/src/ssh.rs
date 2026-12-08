@@ -1,5 +1,8 @@
 //! Pure-Rust SSH & SFTP transport built on `russh 0.65` (`Apache-2.0` + `ring`, zero OpenSSL)
 //! with pinned SHA-256 HostKey verification, secret-redacted streaming logs, and read-only node probing (`ARCH-18` · W11-01/02).
+//!
+//! Trust policy (T11 / TA-04): when `host_key_sha256` is unset, complete KEX only to observe the
+//! fingerprint, then refuse authentication so credentials are never sent to an unpinned host.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,7 +16,7 @@ use tokio::time::timeout;
 use wpmmcc_protocol::RemoteNodeProbeDto;
 
 use crate::broker::{ResolvedTargetAuth, scrub_remote_output};
-use crate::config::StoredRemoteTarget;
+use crate::config::{StoredRemoteTarget, StoredSshConfig};
 use crate::error::RemoteDeployError;
 
 const MAX_REMOTE_OUTPUT_BYTES: usize = 512 * 1024;
@@ -28,7 +31,18 @@ pub struct SshExecOutput {
     pub stderr: String,
 }
 
+/// Non-empty trimmed pin from SSH target config, if present.
+fn expected_host_key_pin(ssh_cfg: &StoredSshConfig) -> Option<&str> {
+    ssh_cfg
+        .host_key_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 struct PinnedHostKeyHandler {
+    /// When `Some`, reject KEX if the server key fingerprint differs.
+    /// When `None`, accept KEX solely to observe the fingerprint (auth is refused later).
     expected_sha256: Option<String>,
     observed_sha256: Arc<Mutex<Option<String>>>,
     mismatched: Arc<Mutex<Option<(String, String)>>>,
@@ -61,6 +75,7 @@ impl client::Handler for PinnedHostKeyHandler {
                 return Ok(false);
             }
         }
+        // Unpinned or matching pin: allow KEX. Unpinned paths refuse authenticate_* below.
         Ok(true)
     }
 }
@@ -73,7 +88,10 @@ pub struct SshClientSession {
 
 impl SshClientSession {
     /// Connect to `target` using ephemeral in-memory `ResolvedTargetAuth` credentials.
-    /// Rejects immediately if pinned `host_key_sha256` does not match the remote host key.
+    ///
+    /// - Pinned mismatch → [`RemoteDeployError::HostKeyMismatch`] (`REMOTE_HOST_KEY_MISMATCH`).
+    /// - No pin → observe fingerprint via KEX, then [`RemoteDeployError::HostKeyNotPinned`]
+    ///   without sending credentials (T11 / TA-04).
     pub async fn connect(
         target: &StoredRemoteTarget,
         auth: &ResolvedTargetAuth,
@@ -85,10 +103,11 @@ impl SshClientSession {
             ))
         })?;
         let port = if ssh_cfg.port > 0 { ssh_cfg.port } else { target.port };
+        let pin = expected_host_key_pin(ssh_cfg).map(ToOwned::to_owned);
         let observed = Arc::new(Mutex::new(None));
         let mismatched = Arc::new(Mutex::new(None));
         let handler = PinnedHostKeyHandler {
-            expected_sha256: ssh_cfg.host_key_sha256.clone(),
+            expected_sha256: pin.clone(),
             observed_sha256: Arc::clone(&observed),
             mismatched: Arc::clone(&mismatched),
         };
@@ -126,6 +145,18 @@ impl SshClientSession {
                 )));
             }
         };
+
+        let observed_host_key = observed.lock().ok().and_then(|g| g.clone());
+
+        // T11 / TA-04: unpinned → gather fingerprint only; never authenticate.
+        if pin.is_none() {
+            let _ = handle
+                .disconnect(Disconnect::ByApplication, "host key not pinned", "en")
+                .await;
+            return Err(RemoteDeployError::HostKeyNotPinned {
+                observed_sha256: observed_host_key.unwrap_or_else(|| "unknown".into()),
+            });
+        }
 
         let mut authed = false;
         if let Some(ref pem) = auth.ssh_privkey {
@@ -167,7 +198,6 @@ impl SshClientSession {
             )));
         }
 
-        let observed_host_key = observed.lock().ok().and_then(|g| g.clone());
         Ok(Self {
             handle,
             observed_host_key,
@@ -480,14 +510,18 @@ pub fn parse_ssh_probe_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use russh::keys::{Algorithm, PrivateKey};
     use russh::server::{Auth, Msg, Server as _, Session};
     use russh::{Channel, ChannelId};
-    use russh::keys::{Algorithm, PrivateKey};
+    use wpmmcc_protocol::ErrorCode;
 
     #[derive(Clone)]
     struct MockSshServer {
         expected_user: String,
         expected_pw: String,
+        auth_attempts: Arc<AtomicUsize>,
     }
 
     impl russh::server::Server for MockSshServer {
@@ -505,6 +539,7 @@ mod tests {
             user: &str,
             password: &str,
         ) -> Result<Auth, Self::Error> {
+            self.auth_attempts.fetch_add(1, Ordering::SeqCst);
             if user == self.expected_user && password == self.expected_pw {
                 Ok(Auth::Accept)
             } else {
@@ -543,58 +578,74 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn russh_probe_and_hostkey_pinning_scrub_secrets_end_to_end() {
-        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    async fn spawn_mock_sshd(
+        host_key: PrivateKey,
+        auth_attempts: Arc<AtomicUsize>,
+    ) -> (u16, String) {
         let expected_fp = host_key
             .public_key()
             .fingerprint(HashAlg::Sha256)
             .to_string();
-
         let cfg = Arc::new(russh::server::Config {
             keys: vec![host_key],
             ..Default::default()
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-
         tokio::spawn(async move {
             let mut srv = MockSshServer {
                 expected_user: "deploy".into(),
                 expected_pw: "pw-1234".into(),
+                auth_attempts,
             };
             let _ = srv.run_on_socket(cfg, &listener).await;
         });
+        (addr.port(), expected_fp)
+    }
 
-        let mut target = StoredRemoteTarget {
+    fn sample_target(port: u16, host_key_sha256: Option<String>) -> StoredRemoteTarget {
+        StoredRemoteTarget {
             target_id: "mock-ssh".into(),
             display_name: "Mock SSH".into(),
             env_tier: "staging".into(),
             connection_kind: "ssh".into(),
             host: "127.0.0.1".into(),
             mesh_ip: None,
-            port: addr.port(),
+            port,
             os: None,
             arch: None,
             capabilities: vec![],
             labels: vec![],
             ssh_config: Some(crate::config::StoredSshConfig {
                 enabled: true,
-                port: addr.port(),
+                port,
                 username: "deploy".into(),
-                host_key_sha256: Some(expected_fp.clone()),
+                host_key_sha256,
                 ssh_key_ref: None,
                 passphrase_ref: None,
                 password_ref: None,
             }),
             panel_config: None,
-        };
-        let auth = ResolvedTargetAuth {
+        }
+    }
+
+    fn sample_auth() -> ResolvedTargetAuth {
+        ResolvedTargetAuth {
             ssh_privkey: None,
             ssh_passphrase: None,
             ssh_password: Some("pw-1234".into()),
             panel_api_token: None,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn russh_probe_and_hostkey_pinning_scrub_secrets_end_to_end() {
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let auth_attempts = Arc::new(AtomicUsize::new(0));
+        let (port, expected_fp) = spawn_mock_sshd(host_key, Arc::clone(&auth_attempts)).await;
+
+        let mut target = sample_target(port, Some(expected_fp.clone()));
+        let auth = sample_auth();
 
         // 1. Pinned fingerprint matches & parses hardware/OS/GPU/Mesh probe cleanly
         let probe = probe_node_via_ssh(&target, &auth).await.unwrap();
@@ -605,6 +656,7 @@ mod tests {
         assert_eq!(probe.tailscale_ip.as_deref(), Some("100.64.1.25"));
         assert_eq!(probe.gpu_summary.as_deref(), Some("NVIDIA L4"));
         assert!(probe.docker_installed && probe.compose_v2 && probe.systemd_available);
+        assert!(auth_attempts.load(Ordering::SeqCst) >= 1);
 
         // 2. Redaction scrubs sensitive tokens out of SSH stdout
         let mut sess = SshClientSession::connect(&target, &auth).await.unwrap();
@@ -612,10 +664,56 @@ mod tests {
         assert!(!out.stdout.contains("secret-tok-xyz123"), "stdout={}", out.stdout);
         sess.close().await;
 
-        // 3. Mismatched host key fingerprint MUST fail closed with HostKeyMismatch
+        // 3. Mismatched host key fingerprint MUST fail closed with REMOTE_HOST_KEY_MISMATCH
         target.ssh_config.as_mut().unwrap().host_key_sha256 =
             Some("SHA256:WrongFingerprint000000000000".into());
+        let before_mismatch = auth_attempts.load(Ordering::SeqCst);
         let err = probe_node_via_ssh(&target, &auth).await.unwrap_err();
         assert!(matches!(err, RemoteDeployError::HostKeyMismatch(_)));
+        assert_eq!(err.protocol_error_code(), ErrorCode::RemoteHostKeyMismatch);
+        assert_eq!(
+            auth_attempts.load(Ordering::SeqCst),
+            before_mismatch,
+            "mismatch must not attempt authentication"
+        );
+    }
+
+    #[tokio::test]
+    async fn unpinned_host_key_observes_fingerprint_and_refuses_auth() {
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let auth_attempts = Arc::new(AtomicUsize::new(0));
+        let (port, expected_fp) = spawn_mock_sshd(host_key, Arc::clone(&auth_attempts)).await;
+
+        let target = sample_target(port, None);
+        let auth = sample_auth();
+
+        let err = match SshClientSession::connect(&target, &auth).await {
+            Ok(_) => panic!("unpinned must refuse authentication"),
+            Err(e) => e,
+        };
+        match &err {
+            RemoteDeployError::HostKeyNotPinned { observed_sha256 } => {
+                assert_eq!(observed_sha256, &expected_fp);
+            }
+            other => panic!("expected HostKeyNotPinned, got {other:?}"),
+        }
+        assert_eq!(err.protocol_error_code(), ErrorCode::ValidationFailed);
+        assert_eq!(
+            auth_attempts.load(Ordering::SeqCst),
+            0,
+            "credentials must never be offered to an unpinned host"
+        );
+
+        // Blank pin is treated as unpinned (same refuse-auth gate).
+        let blank = sample_target(port, Some("   ".into()));
+        let err_blank = match SshClientSession::connect(&blank, &auth).await {
+            Ok(_) => panic!("blank pin must refuse authentication"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err_blank,
+            RemoteDeployError::HostKeyNotPinned { .. }
+        ));
+        assert_eq!(auth_attempts.load(Ordering::SeqCst), 0);
     }
 }

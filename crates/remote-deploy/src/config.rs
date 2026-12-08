@@ -214,6 +214,107 @@ pub fn validate_safe_host(raw: &str) -> Result<String, RemoteDeployError> {
     Ok(clean.to_string())
 }
 
+/// OpenSSH-style host-key pin (`SHA256:…`) as emitted by `russh` fingerprints.
+///
+/// T11 registration polish: credentials may only be stored alongside a validated pin.
+pub fn validate_host_key_sha256(raw: &str) -> Result<String, RemoteDeployError> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Err(RemoteDeployError::InvalidParam(
+            "host_key_sha256 不能为空（SSH 凭据登记前须人工钉扎主机指纹）".into(),
+        ));
+    }
+    let Some(b64) = clean.strip_prefix("SHA256:") else {
+        return Err(RemoteDeployError::InvalidParam(format!(
+            "host_key_sha256 须为 `SHA256:` 前缀的 OpenSSH 指纹，收到: `{clean}`"
+        )));
+    };
+    if b64.is_empty()
+        || !b64
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=')
+        || b64.len() > 128
+    {
+        return Err(RemoteDeployError::InvalidParam(format!(
+            "host_key_sha256 指纹正文非法: `{clean}`"
+        )));
+    }
+    Ok(clean.to_string())
+}
+
+/// Resolve the SSH host-key pin for registration.
+///
+/// Stub targets (no credential material in this upsert) may omit the pin so first-trust
+/// probe can observe a fingerprint. Supplying password/privkey/passphrase requires a pin
+/// from the request or an already-stored pin on the existing target.
+pub fn resolve_ssh_host_key_for_registration(
+    request_fp: Option<&str>,
+    existing_fp: Option<&str>,
+    stores_credential_material: bool,
+) -> Result<Option<String>, RemoteDeployError> {
+    if let Some(raw) = request_fp.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(validate_host_key_sha256(raw)?));
+    }
+    if let Some(raw) = existing_fp.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(validate_host_key_sha256(raw)?));
+    }
+    if stores_credential_material {
+        return Err(RemoteDeployError::InvalidParam(
+            "登记 SSH 口令/私钥前必须提供已核对的 host_key_sha256（拒绝未钉扎凭据入库）".into(),
+        ));
+    }
+    Ok(None)
+}
+
+/// Object keys that must never appear as plaintext secret payloads in on-disk remote JSON.
+const FORBIDDEN_PLAINTEXT_SECRET_KEYS: &[&str] = &[
+    "ssh_password",
+    "ssh_privkey",
+    "ssh_passphrase",
+    "panel_api_token",
+    "private_key",
+    "password",
+];
+
+fn key_is_forbidden_plaintext_secret(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    FORBIDDEN_PLAINTEXT_SECRET_KEYS
+        .iter()
+        .any(|k| lower == *k)
+}
+
+/// Fail-closed scan: refuse to persist remote inventory/plan JSON that embeds plaintext secrets.
+///
+/// Allows index refs (`password_ref`, `has_password`, `ssh_key_ref`, …) and vault URIs.
+pub fn refuse_plaintext_secret_fields(
+    value: &serde_json::Value,
+    context: &str,
+) -> Result<(), RemoteDeployError> {
+    fn walk(node: &serde_json::Value, context: &str) -> Result<(), RemoteDeployError> {
+        match node {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    if key_is_forbidden_plaintext_secret(key) {
+                        return Err(RemoteDeployError::SecurityBlocked(format!(
+                            "{context}: 禁止将明文密钥字段 `{key}` 写入项目/台账文件（仅允许 vault/keyring 引用）"
+                        )));
+                    }
+                    walk(child, context)?;
+                }
+                Ok(())
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    walk(item, context)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    walk(value, context)
+}
+
 pub fn targets_store_path(data_dir: &Path) -> PathBuf {
     data_dir.join(REMOTE_TARGETS_REL)
 }
@@ -241,7 +342,9 @@ pub fn save_targets_store(
 ) -> Result<(), RemoteDeployError> {
     fs::create_dir_all(data_dir)?;
     let path = targets_store_path(data_dir);
-    let bytes = serde_json::to_vec_pretty(store)?;
+    let value = serde_json::to_value(store)?;
+    refuse_plaintext_secret_fields(&value, "remote-targets.json")?;
+    let bytes = serde_json::to_vec_pretty(&value)?;
     let opts = AtomicWriteOptions {
         mode: Some(0o600),
         symlink_policy: SymlinkPolicy::RejectSymlink,
@@ -319,7 +422,9 @@ pub fn save_remote_plan(
 ) -> Result<(), RemoteDeployError> {
     let _ = create_dir_in_sandbox(project_root, ".wpmmcc-dev")?;
     let path = resolve_sandbox_path_no_symlink(project_root, REMOTE_PLAN_REL)?;
-    atomic_write_json(&path, plan)?;
+    let value = serde_json::to_value(plan)?;
+    refuse_plaintext_secret_fields(&value, "remote-plan.json")?;
+    atomic_write_json(&path, &value)?;
     Ok(())
 }
 
@@ -463,7 +568,9 @@ pub fn propose_plan_delta(
     let _ = create_dir_in_sandbox(project_root, REMOTE_DELTAS_DIR_REL)?;
     let rel = format!("{REMOTE_DELTAS_DIR_REL}/{proposal_id}.json");
     let path = resolve_sandbox_path_no_symlink(project_root, &rel)?;
-    atomic_write_json(&path, &stored)?;
+    let value = serde_json::to_value(&stored)?;
+    refuse_plaintext_secret_fields(&value, "remote-plan-deltas")?;
+    atomic_write_json(&path, &value)?;
 
     Ok(RemotePlanProposalSummaryDto {
         proposal_id,
@@ -755,6 +862,78 @@ mod tests {
         let brief = build_brief_summary(&proj_dir, &data_dir, false).unwrap();
         assert_eq!(brief.strategy, "panel_connector");
         assert_eq!(brief.binding_count, 1);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn t11_host_key_required_when_storing_ssh_credentials() {
+        let pin = "SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8";
+        assert_eq!(validate_host_key_sha256(pin).unwrap(), pin);
+        assert!(validate_host_key_sha256("not-a-fingerprint").is_err());
+        assert!(validate_host_key_sha256("").is_err());
+
+        // Stub registration (no creds) may omit pin for first-trust observe.
+        assert_eq!(
+            resolve_ssh_host_key_for_registration(None, None, false).unwrap(),
+            None
+        );
+        // Credential material without pin is refused.
+        let err = resolve_ssh_host_key_for_registration(None, None, true).unwrap_err();
+        assert!(matches!(err, RemoteDeployError::InvalidParam(_)));
+        // Request pin wins; existing pin reused when request omits.
+        assert_eq!(
+            resolve_ssh_host_key_for_registration(Some(pin), None, true)
+                .unwrap()
+                .as_deref(),
+            Some(pin)
+        );
+        assert_eq!(
+            resolve_ssh_host_key_for_registration(None, Some(pin), true)
+                .unwrap()
+                .as_deref(),
+            Some(pin)
+        );
+    }
+
+    #[test]
+    fn t11_refuse_plaintext_password_in_project_remote_files() {
+        let dir = std::env::temp_dir().join(format!("wpmmcc-rd-t11-{}", Uuid::new_v4().simple()));
+        let proj_dir = dir.join("proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        let clean = serde_json::json!({
+            "schema_version": "1.0",
+            "revision": 1,
+            "active_profile": "default",
+            "profiles": [],
+            "password_ref": "vault://stg-1/ssh_password"
+        });
+        refuse_plaintext_secret_fields(&clean, "fixture").unwrap();
+
+        let dirty = serde_json::json!({
+            "schema_version": "1.0",
+            "ssh_password": "should-never-persist"
+        });
+        let blocked = refuse_plaintext_secret_fields(&dirty, "remote-plan.json").unwrap_err();
+        assert!(matches!(blocked, RemoteDeployError::SecurityBlocked(_)));
+
+        // save_remote_plan path must also refuse if a Value somehow carries forbidden keys.
+        // Typed StoredRemotePlan cannot embed them; exercise the scanner via raw write guard.
+        let poisoned = serde_json::json!({
+            "schema_version": "1.0",
+            "revision": 1,
+            "active_profile": "default",
+            "profiles": [],
+            "password": "plaintext-leak"
+        });
+        assert!(refuse_plaintext_secret_fields(&poisoned, "remote-plan.json").is_err());
+
+        // Happy path: empty plan persists without secret keys.
+        save_remote_plan(&proj_dir, &StoredRemotePlan::default()).unwrap();
+        let on_disk = fs::read_to_string(proj_dir.join(".wpmmcc-dev/remote-plan.json")).unwrap();
+        assert!(!on_disk.contains("ssh_password"));
+        assert!(!on_disk.contains("\"password\""));
 
         let _ = fs::remove_dir_all(dir);
     }

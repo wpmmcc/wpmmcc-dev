@@ -67,6 +67,14 @@ pub const PG_MIGRATION_0013: &str =
     include_str!("../migrations/0013_security_collab_and_relay_fencing.sql");
 pub const PG_MIGRATION_0014: &str =
     include_str!("../migrations/0014_template_two_tier_categories.sql");
+pub const PG_MIGRATION_0015: &str =
+    include_str!("../migrations/0015_author_delist_prior_status.sql");
+pub const PG_MIGRATION_0016: &str =
+    include_str!("../migrations/0016_stab06_banned_and_max_uses.sql");
+pub const PG_MIGRATION_0017: &str =
+    include_str!("../migrations/0017_perf02_template_list_keyset.sql");
+pub const PG_MIGRATION_0018: &str =
+    include_str!("../migrations/0018_pub09_cdn_download_nonces.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -83,6 +91,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0012", PG_MIGRATION_0012),
     ("0013", PG_MIGRATION_0013),
     ("0014", PG_MIGRATION_0014),
+    ("0015", PG_MIGRATION_0015),
+    ("0016", PG_MIGRATION_0016),
+    ("0017", PG_MIGRATION_0017),
+    ("0018", PG_MIGRATION_0018),
 ];
 
 /// PostgreSQL transactional advisory lock SQL statements (ISS-17 / N-41).
@@ -121,6 +133,7 @@ pub const EXPECTED_TABLES: &[&str] = &[
     "template_grants",
     "template_invite_codes",
     "grant_webhook_nonces",
+    "cdn_download_nonces",
     "shared_projects",
     "shared_project_members",
     "shared_project_invitations",
@@ -2746,7 +2759,12 @@ impl PgMirrorStore {
         &self,
         user_id: Option<&str>,
         filters: &TemplateListFilters,
-    ) -> Result<Vec<TemplateCatalogItem>, CloudError> {
+    ) -> Result<crate::templates::TemplateListPage, CloudError> {
+        let fetch_limit = i64::from(filters.limit.saturating_add(1));
+        let (c_off, c_at, c_id) = match &filters.cursor {
+            Some(c) => (Some(c.is_official), Some(c.created_at.as_str()), Some(c.id.as_str())),
+            None => (None, None, None),
+        };
         let rows = sqlx::query(
             "SELECT t.id, t.owner_user_id, t.slug, t.name, t.profile, t.visibility,
                     t.latest_version, t.status, t.description,
@@ -2775,7 +2793,14 @@ impl PgMirrorStore {
                     OR t.description ILIKE $7 ESCAPE '\\'
                     OR t.tags_json ILIKE $7 ESCAPE '\\'
                ))
-             ORDER BY t.is_official DESC, t.created_at DESC",
+               AND (
+                 $8::boolean IS NULL OR
+                 (t.is_official < $8) OR
+                 (t.is_official = $8 AND to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') < $9) OR
+                 (t.is_official = $8 AND to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') = $9 AND t.id < $10)
+               )
+             ORDER BY t.is_official DESC, t.created_at DESC, t.id DESC
+             LIMIT $11",
         )
         .bind(user_id)
         .bind(filters.profile.as_deref())
@@ -2784,6 +2809,10 @@ impl PgMirrorStore {
         .bind(filters.is_official)
         .bind(filters.visibility.as_deref())
         .bind(filters.q_like.as_deref())
+        .bind(c_off)
+        .bind(c_at)
+        .bind(c_id)
+        .bind(fetch_limit)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| map_pg_err("查询模板目录失败", e))?;
@@ -2818,7 +2847,7 @@ impl PgMirrorStore {
                 upstream_url: r.try_get::<String, _>(15).map_err(map_row_err)?,
             });
         }
-        Ok(out)
+        Ok(crate::templates::paginate_template_rows(out, filters.limit))
     }
 
     pub async fn check_can_publish_template(&self, user_id: &str) -> Result<(), CloudError> {
@@ -3044,28 +3073,43 @@ impl PgMirrorStore {
         })?;
 
         let is_admin_update = rec.admin_actor.is_some();
-        let res = sqlx::query(
-            "UPDATE templates
-             SET latest_version = $2,
-                 file_path = $3,
-                 package_sha256 = $4,
-                 security_scan_json = $5,
-                 status = CASE WHEN $8 THEN $6 WHEN status IN ('suspended', 'banned') THEN status ELSE $6 END,
-                 review_status = $7,
-                 rejection_reason = ''
-             WHERE id = $1 AND ($8 OR status NOT IN ('suspended', 'banned'))",
-        )
-        .bind(rec.tpl_id)
-        .bind(rec.version)
-        .bind(rec.file_path)
-        .bind(rec.package_sha256)
-        .bind(rec.security_scan_json)
-        .bind(rec.status)
-        .bind(rec.review_status)
-        .bind(is_admin_update)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| map_pg_err("更新模板最新版本信息失败", e))?;
+        let res = if rec.promote_latest {
+            sqlx::query(
+                "UPDATE templates
+                 SET latest_version = $2,
+                     file_path = $3,
+                     package_sha256 = $4,
+                     security_scan_json = $5,
+                     status = CASE WHEN $8 THEN $6 WHEN status IN ('suspended', 'banned') THEN status ELSE $6 END,
+                     review_status = $7,
+                     rejection_reason = ''
+                 WHERE id = $1 AND ($8 OR status NOT IN ('suspended', 'banned'))",
+            )
+            .bind(rec.tpl_id)
+            .bind(rec.version)
+            .bind(rec.file_path)
+            .bind(rec.package_sha256)
+            .bind(rec.security_scan_json)
+            .bind(rec.status)
+            .bind(rec.review_status)
+            .bind(is_admin_update)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("更新模板最新版本信息失败", e))?
+        } else {
+            // PUB-07 gray: keep prior latest_version so authorized users are not auto-pushed.
+            sqlx::query(
+                "UPDATE templates
+                 SET security_scan_json = $2
+                 WHERE id = $1 AND ($3 OR status NOT IN ('suspended', 'banned'))",
+            )
+            .bind(rec.tpl_id)
+            .bind(rec.security_scan_json)
+            .bind(is_admin_update)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("写入灰度版本扫描报告失败", e))?
+        };
 
         if res.rows_affected() == 0 {
             return Err(CloudError::ForbiddenQuota(
@@ -3100,6 +3144,17 @@ impl PgMirrorStore {
         owner_id: &str,
         csv_text: &str,
     ) -> Result<(u32, u32, u32), CloudError> {
+        let tokens = crate::templates::parse_csv_grant_tokens(csv_text);
+        self.grant_csv_tokens(tpl_id, owner_id, &tokens).await
+    }
+
+    /// PERF-03: set-based CSV grant resolution (chunked IN queries + batch upsert).
+    pub async fn grant_csv_tokens(
+        &self,
+        tpl_id: &str,
+        owner_id: &str,
+        tokens: &[String],
+    ) -> Result<(u32, u32, u32), CloudError> {
         let mut tx = self.begin_tx().await?;
         Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
 
@@ -3107,56 +3162,71 @@ impl PgMirrorStore {
         let mut skipped_unregistered = 0u32;
         let mut skipped_unpaid = 0u32;
 
-        for raw_line in csv_text.lines() {
-            let token = raw_line
-                .split([',', ';'])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"');
-            if token.is_empty()
-                || token.eq_ignore_ascii_case("email")
-                || token.eq_ignore_ascii_case("user_id")
-            {
-                continue;
-            }
-            let target_uid: Option<String> = if token.contains('@') {
-                sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
-                    .bind(token.to_ascii_lowercase())
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| map_pg_err("按邮箱查找被授权用户失败", e))?
-            } else {
-                sqlx::query_scalar("SELECT id FROM users WHERE id = $1")
-                    .bind(token)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| map_pg_err("按 ID 查找被授权用户失败", e))?
-            };
+        for chunk in tokens.chunks(crate::templates::CSV_GRANT_CHUNK_SIZE) {
+            let emails: Vec<String> = chunk
+                .iter()
+                .filter(|t| t.contains('@'))
+                .cloned()
+                .collect();
+            let ids: Vec<String> = chunk
+                .iter()
+                .filter(|t| !t.contains('@'))
+                .cloned()
+                .collect();
+            let mut pending: std::collections::HashSet<String> =
+                chunk.iter().cloned().collect();
+            let mut resolved_uids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
 
-            let Some(uid) = target_uid else {
-                skipped_unregistered = skipped_unregistered.saturating_add(1);
-                continue;
-            };
-            if !Self::is_active_paid_member_tx(&mut tx, &uid).await? {
-                skipped_unpaid = skipped_unpaid.saturating_add(1);
-                continue;
+            if !emails.is_empty() {
+                let rows = sqlx::query("SELECT id, email FROM users WHERE email = ANY($1)")
+                    .bind(&emails)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| map_pg_err("按邮箱批量查找被授权用户失败", e))?;
+                for r in rows {
+                    let uid: String = r.try_get(0).map_err(map_row_err)?;
+                    let email: String = r.try_get(1).map_err(map_row_err)?;
+                    pending.remove(&email);
+                    resolved_uids.insert(uid);
+                }
+            }
+            if !ids.is_empty() {
+                let rows = sqlx::query("SELECT id FROM users WHERE id = ANY($1)")
+                    .bind(&ids)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| map_pg_err("按 ID 批量查找被授权用户失败", e))?;
+                for r in rows {
+                    let uid: String = r.try_get(0).map_err(map_row_err)?;
+                    pending.remove(&uid);
+                    resolved_uids.insert(uid);
+                }
             }
 
-            sqlx::query(
-                "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
-                 VALUES ($1, $2, 'csv_batch', NOW(), NULL)
-                 ON CONFLICT (template_id, grantee_user_id) DO UPDATE SET
-                   grant_source = 'csv_batch',
-                   granted_at = NOW(),
-                   revoked_at = NULL",
-            )
-            .bind(tpl_id)
-            .bind(&uid)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_pg_err("写入模板 CSV 授权失败", e))?;
-            granted_count = granted_count.saturating_add(1);
+            skipped_unregistered =
+                skipped_unregistered.saturating_add(pending.len() as u32);
+
+            for uid in resolved_uids {
+                if !Self::is_active_paid_member_tx(&mut tx, &uid).await? {
+                    skipped_unpaid = skipped_unpaid.saturating_add(1);
+                    continue;
+                }
+                sqlx::query(
+                    "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
+                     VALUES ($1, $2, 'csv_batch', NOW(), NULL)
+                     ON CONFLICT (template_id, grantee_user_id) DO UPDATE SET
+                       grant_source = 'csv_batch',
+                       granted_at = NOW(),
+                       revoked_at = NULL",
+                )
+                .bind(tpl_id)
+                .bind(&uid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("写入模板 CSV 授权失败", e))?;
+                granted_count = granted_count.saturating_add(1);
+            }
         }
 
         tx.commit()
@@ -3177,7 +3247,10 @@ impl PgMirrorStore {
         let mut tx = self.begin_tx().await?;
         Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
 
-        let max_uses_i32 = i32::try_from(max_uses).unwrap_or(i32::MAX);
+        // STAB-06: app validates 1..=10000; PG INT + CHECK match (no silent i32::MAX clamp).
+        let max_uses_i32 = i32::try_from(max_uses).map_err(|_| {
+            CloudError::BadRequest("max_uses 超出 PostgreSQL INT 可表示范围".to_string())
+        })?;
         sqlx::query(
             "INSERT INTO template_invite_codes (code_hash, template_id, max_uses, used_count, expires_at, created_at)
              VALUES ($1, $2, $3, 0, $4::timestamptz, $5::timestamptz)",
@@ -3189,7 +3262,14 @@ impl PgMirrorStore {
         .bind(now_str)
         .execute(&mut *tx)
         .await
-        .map_err(|e| map_pg_err("创建模板邀请兑换码失败", e))?;
+        .map_err(|e| {
+            // PUB-04: unique code_hash → 409 Conflict (not 500).
+            map_pg_unique_or_internal(
+                "创建模板邀请兑换码失败",
+                "兑换码冲突，请更换后重试",
+                e,
+            )
+        })?;
 
         tx.commit()
             .await
@@ -3229,6 +3309,23 @@ impl PgMirrorStore {
 
         if expired {
             return Err(CloudError::BadRequest("兑换码已过期".to_string()));
+        }
+
+        // H05 thin visibility guard: delisted/suspended templates refuse redeem (reuse status).
+        let tpl_status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM templates WHERE id = $1")
+                .bind(&tpl_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("查询兑换码关联模板状态失败", e))?;
+        match tpl_status.as_deref() {
+            Some("active") => {}
+            Some(_) => {
+                return Err(CloudError::ForbiddenQuota(
+                    "该模板已被下架或处于不可兑换状态".to_string(),
+                ));
+            }
+            None => return Err(CloudError::NotFound("兑换码无效".to_string())),
         }
 
         // K02: Idempotent redemption — return already_granted=true without incrementing used_count
@@ -3319,7 +3416,46 @@ impl PgMirrorStore {
     }
 
     pub async fn grant_webhook(&self, tpl_id: &str, target: &str) -> Result<String, CloudError> {
+        // Compat wrapper: nonce-less path retained for internal callers; PUB-09-TX uses
+        // `grant_webhook_with_nonce` so failure never burns a webhook nonce.
+        self.grant_webhook_with_nonce("", tpl_id, target, 0, 0).await
+    }
+
+    /// PUB-09-TX: record webhook nonce and grant in the same transaction.
+    /// Empty `nonce` skips nonce insert (compat for nonce-less internal callers).
+    pub async fn grant_webhook_with_nonce(
+        &self,
+        nonce: &str,
+        tpl_id: &str,
+        target: &str,
+        now_unix: i64,
+        nonce_expires_at: i64,
+    ) -> Result<String, CloudError> {
         let mut tx = self.begin_tx().await?;
+        if !nonce.is_empty() {
+            sqlx::query("DELETE FROM grant_webhook_nonces WHERE expires_at <= $1")
+                .bind(now_unix)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("清理过期 Grant Webhook Nonce 失败", e))?;
+            let res = sqlx::query(
+                "INSERT INTO grant_webhook_nonces (nonce, template_id, expires_at, created_at)
+                 VALUES ($1, $2, $3, NOW())
+                 ON CONFLICT (nonce) DO NOTHING",
+            )
+            .bind(nonce)
+            .bind(tpl_id)
+            .bind(nonce_expires_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("记录 Grant Webhook Nonce 失败", e))?;
+            if res.rows_affected() == 0 {
+                return Err(CloudError::Conflict(
+                    "Webhook Nonce 已被使用（检测到重放请求）".to_string(),
+                ));
+            }
+        }
+
         let tpl_exists: Option<String> = sqlx::query_scalar(
             "SELECT id FROM templates WHERE id = $1 AND status != 'deleted'",
         )
@@ -3368,11 +3504,89 @@ impl PgMirrorStore {
         Ok(uid)
     }
 
+    /// PUB-09-CDN: persist a one-time CDN download nonce issued at acquire time.
+    pub async fn issue_cdn_download_nonce(
+        &self,
+        nonce: &str,
+        tpl_id: &str,
+        version: &str,
+        user_id: &str,
+        expires_at: i64,
+    ) -> Result<(), CloudError> {
+        sqlx::query(
+            "INSERT INTO cdn_download_nonces (nonce, template_id, version, user_id, expires_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, NOW())",
+        )
+        .bind(nonce)
+        .bind(tpl_id)
+        .bind(version)
+        .bind(user_id)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("记录 CDN 下载 Nonce 失败", e))?;
+        Ok(())
+    }
+
+    /// PUB-09-CDN: consume a one-time CDN nonce (must be unconsumed and unexpired).
+    pub async fn consume_cdn_download_nonce(
+        &self,
+        nonce: &str,
+        tpl_id: &str,
+        version: &str,
+        user_id: &str,
+        now_unix: i64,
+    ) -> Result<(), CloudError> {
+        let res = sqlx::query(
+            "UPDATE cdn_download_nonces
+             SET consumed_at = NOW()
+             WHERE nonce = $1
+               AND template_id = $2
+               AND version = $3
+               AND user_id = $4
+               AND expires_at > $5
+               AND consumed_at IS NULL",
+        )
+        .bind(nonce)
+        .bind(tpl_id)
+        .bind(version)
+        .bind(user_id)
+        .bind(now_unix)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("消费 CDN 下载 Nonce 失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::Unauthorized(
+                "CDN 下载 Nonce 无效、已使用或已过期".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// PUB-09-CDN: invalidate outstanding (unconsumed) CDN URLs for a revoked grant.
+    pub async fn invalidate_cdn_nonces_for_grant(
+        &self,
+        tpl_id: &str,
+        user_id: &str,
+    ) -> Result<u64, CloudError> {
+        let res = sqlx::query(
+            "DELETE FROM cdn_download_nonces
+             WHERE template_id = $1 AND user_id = $2 AND consumed_at IS NULL",
+        )
+        .bind(tpl_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("撤销后清理 CDN Nonce 失败", e))?;
+        Ok(res.rows_affected())
+    }
+
+    /// Returns `(owner_id, visibility, version, pkg_sha, file_path, is_official, primary_category, category)`.
     pub async fn acquire_template(
         &self,
         tpl_id: &str,
         user_id: Option<&str>,
-    ) -> Result<(String, String, String, bool, String, String), CloudError> {
+    ) -> Result<(String, String, String, String, String, bool, String, String), CloudError> {
         let row = sqlx::query(
             "SELECT owner_user_id, visibility, latest_version, status, package_sha256, file_path,
                     is_official, primary_category, category
@@ -3433,16 +3647,27 @@ impl PgMirrorStore {
             }
         }
 
-        Ok((version, pkg_sha, file_path, is_official, primary_category, category))
+        Ok((
+            owner_id,
+            visibility,
+            version,
+            pkg_sha,
+            file_path,
+            is_official,
+            primary_category,
+            category,
+        ))
     }
 
+    /// Returns `(status, file_path, pkg_sha, is_official, owner_id, visibility)`.
     pub async fn get_template_download_info(
         &self,
         tpl_id: &str,
         version: &str,
-    ) -> Result<(String, String, String), CloudError> {
+    ) -> Result<(String, String, String, bool, String, String), CloudError> {
         let versioned = sqlx::query(
-            "SELECT t.status, tv.file_path, tv.package_sha256
+            "SELECT t.status, tv.file_path, tv.package_sha256, t.is_official,
+                    t.owner_user_id, t.visibility
              FROM template_versions tv
              JOIN templates t ON t.id = tv.template_id
              WHERE tv.template_id = $1 AND tv.version = $2",
@@ -3456,7 +3681,8 @@ impl PgMirrorStore {
         let row = match versioned {
             Some(r) => Some(r),
             None => sqlx::query(
-                "SELECT status, file_path, package_sha256 FROM templates WHERE id = $1 AND latest_version = $2",
+                "SELECT status, file_path, package_sha256, is_official, owner_user_id, visibility
+                 FROM templates WHERE id = $1 AND latest_version = $2",
             )
             .bind(tpl_id)
             .bind(version)
@@ -3472,6 +3698,9 @@ impl PgMirrorStore {
             r.try_get::<String, _>(0).map_err(map_row_err)?,
             r.try_get::<String, _>(1).map_err(map_row_err)?,
             r.try_get::<String, _>(2).map_err(map_row_err)?,
+            r.try_get::<bool, _>(3).map_err(map_row_err)?,
+            r.try_get::<String, _>(4).map_err(map_row_err)?,
+            r.try_get::<String, _>(5).map_err(map_row_err)?,
         ))
     }
 
@@ -3494,6 +3723,194 @@ impl PgMirrorStore {
             return Err(CloudError::Unauthorized("仅模板发布者可执行授权操作".to_string()));
         }
         Ok(())
+    }
+
+    /// H05 / PUB-03: author delist via `status='suspended'`, remembering prior status/review.
+    pub async fn author_delist_template(
+        &self,
+        tpl_id: &str,
+        owner_id: &str,
+    ) -> Result<String, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
+        let row = sqlx::query(
+            "SELECT status, review_status FROM templates WHERE id = $1 AND status != 'deleted' FOR UPDATE",
+        )
+        .bind(tpl_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询模板状态失败", e))?;
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        let cur = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let review_status = r.try_get::<String, _>(1).map_err(map_row_err)?;
+        if cur != "suspended" {
+            sqlx::query(
+                "UPDATE templates
+                 SET status = 'suspended',
+                     review_status = 'suspended',
+                     author_delist_prior_status = $2,
+                     author_delist_prior_review_status = $3
+                 WHERE id = $1 AND status != 'deleted'",
+            )
+            .bind(tpl_id)
+            .bind(&cur)
+            .bind(&review_status)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("作者下架模板失败", e))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交作者下架事务失败", e))?;
+        Ok("suspended".to_string())
+    }
+
+    /// H05 / PUB-03: author re-list — restore pre-delist status/review (never auto-approves).
+    pub async fn author_relist_template(
+        &self,
+        tpl_id: &str,
+        owner_id: &str,
+    ) -> Result<(String, String), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
+        let row = sqlx::query(
+            "SELECT status, review_status,
+                    author_delist_prior_status, author_delist_prior_review_status
+             FROM templates WHERE id = $1 AND status != 'deleted' FOR UPDATE",
+        )
+        .bind(tpl_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询模板状态失败", e))?;
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        let cur = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let review_status = r.try_get::<String, _>(1).map_err(map_row_err)?;
+        let prior_status: Option<String> = r.try_get(2).map_err(map_row_err)?;
+        let prior_review: Option<String> = r.try_get(3).map_err(map_row_err)?;
+        Self::refuse_author_relist_if_admin_hold_tx(&mut tx, tpl_id, &review_status).await?;
+        if cur != "suspended" {
+            if matches!(cur.as_str(), "active" | "pending_review") {
+                tx.commit()
+                    .await
+                    .map_err(|e| map_pg_err("提交作者复架事务失败", e))?;
+                return Ok((cur, review_status));
+            }
+            return Err(CloudError::BadRequest(format!(
+                "当前状态 `{cur}` 不可作者复架"
+            )));
+        }
+        let (restore_status, restore_review) = crate::templates::author_relist_restore_targets(
+            prior_status.as_deref(),
+            prior_review.as_deref(),
+        );
+        sqlx::query(
+            "UPDATE templates
+             SET status = $2,
+                 review_status = $3,
+                 author_delist_prior_status = NULL,
+                 author_delist_prior_review_status = NULL
+             WHERE id = $1 AND status = 'suspended'",
+        )
+        .bind(tpl_id)
+        .bind(&restore_status)
+        .bind(&restore_review)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("作者复架模板失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交作者复架事务失败", e))?;
+        Ok((restore_status, restore_review))
+    }
+
+    async fn refuse_author_relist_if_admin_hold_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        tpl_id: &str,
+        review_status: &str,
+    ) -> Result<(), CloudError> {
+        if review_status == "rejected" {
+            return Err(CloudError::Forbidden(
+                "模板已被平台审核拒绝，作者无法自行复架，请联系管理员".to_string(),
+            ));
+        }
+        let last_admin: Option<String> = sqlx::query_scalar(
+            "SELECT action FROM admin_audit_logs
+             WHERE target_id = $1
+               AND action IN (
+                 'template.suspend',
+                 'template.review.suspend',
+                 'template.review.reject',
+                 'template.review.approve',
+                 'admin.template.unsuspend'
+               )
+             ORDER BY created_at DESC
+             LIMIT 1",
+        )
+        .bind(tpl_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("查询管理员下架审计失败", e))?;
+        if let Some(action) = last_admin
+            && action != "admin.template.unsuspend"
+            && action != "template.review.approve"
+        {
+            return Err(CloudError::Forbidden(
+                "模板已被平台管理员下架封禁，作者无法自行复架，请联系管理员申诉解封"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// H05 / PUB-03: author revoke — set existing `template_grants.revoked_at`.
+    pub async fn author_revoke_template_grant(
+        &self,
+        tpl_id: &str,
+        owner_id: &str,
+        grantee_token: &str,
+    ) -> Result<(String, String), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
+
+        let grantee_uid: Option<String> = if grantee_token.contains('@') {
+            sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+                .bind(grantee_token.to_ascii_lowercase())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("按邮箱查找被授权用户失败", e))?
+        } else {
+            sqlx::query_scalar("SELECT id FROM users WHERE id = $1")
+                .bind(grantee_token)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("按 ID 查找被授权用户失败", e))?
+        };
+        let Some(grantee_uid) = grantee_uid else {
+            return Err(CloudError::NotFound("目标用户不存在".to_string()));
+        };
+
+        let revoked_at: Option<String> = sqlx::query_scalar(
+            "UPDATE template_grants SET revoked_at = NOW()
+             WHERE template_id = $1 AND grantee_user_id = $2 AND revoked_at IS NULL
+             RETURNING to_char(revoked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
+        )
+        .bind(tpl_id)
+        .bind(&grantee_uid)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("撤销模板授权失败", e))?;
+        let Some(revoked_at) = revoked_at else {
+            return Err(CloudError::NotFound("未找到有效授权记录".to_string()));
+        };
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交撤销授权事务失败", e))?;
+        Ok((grantee_uid, revoked_at))
     }
 
     // =========================================================================
@@ -6819,7 +7236,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 14);
+        assert_eq!(MIGRATIONS.len(), 15);
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

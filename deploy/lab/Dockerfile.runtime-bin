@@ -1,0 +1,21 @@
+# Package a prebuilt linux binary into a slim runtime image.
+# Example:
+#   docker build -f Dockerfile.runtime-bin --build-arg BIN=wpmmcc-cloud-api \
+#     -t wpmmcc-cloud-api:lab linux-bin/
+ARG BIN=wpmmcc-cloud-api
+FROM debian:bookworm-slim
+ARG BIN
+ENV APP_BIN=${BIN}
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates bash \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 wpmmcc \
+    && useradd --system --uid 10001 --gid wpmmcc --home-dir /var/lib/wpmmcc --create-home --shell /usr/sbin/nologin wpmmcc \
+    && mkdir -p /var/lib/wpmmcc \
+    && chown -R wpmmcc:wpmmcc /var/lib/wpmmcc
+COPY ${BIN} /usr/local/bin/${BIN}
+RUN chmod 0755 /usr/local/bin/${BIN}
+USER wpmmcc
+WORKDIR /var/lib/wpmmcc
+ENV RUST_LOG=info
+ENTRYPOINT ["/bin/bash", "-c", "exec /usr/local/bin/$APP_BIN"]

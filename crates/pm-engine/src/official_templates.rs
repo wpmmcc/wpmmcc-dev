@@ -54,7 +54,7 @@ const OFFICIAL_TEMPLATES: &[OfficialTemplateSpec] = &[
         profile: ProjectProfile::Web,
         category: "fullstack",
         description: "内置零依赖本地 Web 前端 + Python HTTP API 服务与 Caddy 反代配方，支持一键反代抓错预览。",
-        tags: &["web", "api", "caddy", "free"],
+        tags: &["web", "api", "caddy", "free", "demo"],
         workspace_toml: r#"schema_version = "1.0"
 profile = "web"
 
@@ -202,7 +202,7 @@ if __name__ == "__main__":
         profile: ProjectProfile::Web,
         category: "cms",
         description: "基于官方 OCI 镜像（WordPress PHP 8.3 + MariaDB 11 + Caddy）编排的免登录建站起步包，内置 MIT 经典主题、插件自动挂载、本地 PHP/Python 实时预览与离线语法自检。",
-        tags: &["web", "cms", "wordpress", "mariadb", "caddy", "free"],
+        tags: &["web", "cms", "wordpress", "mariadb", "caddy", "free", "demo"],
         workspace_toml: r#"schema_version = "1.0"
 profile = "web"
 
@@ -2624,6 +2624,9 @@ fn stage_and_import(
         logical_source: Some(format!("builtin://official/{}@{}", spec.id, spec.version)),
         primary_category: Some(wpmmcc_protocol::infer_primary_category(spec.category).to_string()),
         category: Some(spec.category.to_string()),
+        // Official builtin packs are trusted on instantiate; keep hooks in place.
+        quarantine_auto_run_hooks: false,
+        ..Default::default()
     };
     crate::template::import_template_with_wizard(pkg_path, dest_dir, clean_name, &[], &imp_opts)
 }

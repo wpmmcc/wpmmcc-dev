@@ -135,7 +135,7 @@ wpmmcc-dev 桌面壳（左 58px 全局栏 · 248px 上下文侧栏 · 44px 顶�
 > 本节确认与固化 [DOC-05](../05-unified-control-plane-cli-mcp-protocol.md) 与 [DOC-06](../06-agent-integration-skills-and-plugins.md) 的工程架构规范，所有新增控制面能力严格保持同源协议。
 
 ### 5.1 控制面单一真相源架构（Protocol → CoreBus → 4 Surfaces）
-* **单一指令总表（`crates/protocol`）**：当前已定义 **128 条** `CommandRequest` / `CommandDescriptor`（含 `hw.docker.assist` [L3]、`container.capabilities.list` / `container.images.*` [L0]、`container.rules.synthesize` [L0]、`project.smart_init` [L2]、`template.smart_configure` [L2]、`operation.manage`、`agent.run.list`、远程部署族等），通过 `tauri-specta` 编译/测试导出 `apps/desktop/src/bindings.ts`（TS 前端强类型），通过 `schemars` 导出 MCP Tool JSON Schema。
+* **单一指令总表（`crates/protocol`）**：当前已定义 **131 条** `CommandRequest` / `CommandDescriptor`（含 `template.demo.run|stop|promote` [L3]、`hw.docker.assist` [L3]、`container.capabilities.list` / `container.images.*` [L0]、`container.rules.synthesize` [L0]、`project.smart_init` [L2]、`template.smart_configure` [L2]、`operation.manage`、`agent.run.list`、远程部署族等），通过 `tauri-specta` 编译/测试导出 `apps/desktop/src/bindings.ts`（TS 前端强类型），通过 `schemars` 导出 MCP Tool JSON Schema。
 * **Fail-Closed 单写者守护（`OwnerServer` / `OwnerClient`）**：Desktop UI、CLI、MCP、P2P 通道严禁私自直写 SQLite 或绕过 `CommandBus`；一旦 `owner.lock` 被占用而健康检查失联，一律 Fail-Closed 返回 `ErrorCode::OwnerUnavailable`（由 `idempotency_key` 对账，防止重放双写）。
 
 ### 5.2 CLI 架构调整规范（[crates/app-cli/src/main.rs](file:///Users/macos/wpmmcc-dev/crates/app-cli/src/main.rs)）
@@ -197,7 +197,7 @@ wpmmcc-dev 桌面壳（左 58px 全局栏 · 248px 上下文侧栏 · 44px 顶�
 为确保所有上述调整有据可查、回归可信，对应测试调整拆分为四层：
 
 1. **Rust 内核单测与协议红线 (`cargo test`)**
-   * `crates/protocol`：描述符总数已推进至 **128 条**（包含 `hw.setup_check` / `container.images.list` / `container.images.prune` / `p2p.env_check` / `operation.manage` / 远程部署族等）；强制校验 **0 个 L3 工具暴露给 MCP**，且新命令严格归类 `L0Read` / `L3HumanOnly`。
+   * `crates/protocol`：描述符总数已推进至 **131 条**（包含 `template.demo.*` / `hw.setup_check` / `container.images.list` / `container.images.prune` / `p2p.env_check` / `operation.manage` / 远程部署族等）；强制校验 **0 个 L3 工具暴露给 MCP**，且新命令严格归类 `L0Read` / `L3HumanOnly`。
    * `crates/core-bus`：`l3_commands_blocked_for_mcp_and_non_interactive_cli` 自动遍历全部声明式 L3，覆盖 `hw.docker.assist` 与 `container.images.prune`；`w6_w7_w8_setup_check_image_list_and_p2p_zero_plaintext_env_check` 验证零明文键值泄漏。
    * `crates/env-providers` & `crates/hw-advisor`：Docker 镜像 `image ls` 与 `image prune -f`（拒绝 prune 远程 `DOCKER_HOST`、严格禁止 `--all`）及 `hw.setup_check` 5 绿灯单测已合入。
    * `crates/app-mcp`：`mcp_registers_exactly_eleven_tools_and_zero_l3_tools` 维持 **11 个工具**不变；`get_project_brief` 透出 `docker_readiness` 只读字段。

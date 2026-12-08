@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R1",
+  "environment_code": "mac-dev-unit",
+  "suite": "t06-demo-live",
+  "result": "pass",
+  "started_at": "2026-12-08T10:37:53Z",
+  "finished_at": "2026-12-08T10:37:53Z",
+  "limits": [
+    "Fake-env sentinel for CI ready path; live path asserts ready|blocked|failed",
+    "WordPress compose live timing / A02 still deferred",
+    "Q07 operator matrix still open"
+  ],
+  "counts": {
+    "commands_touched": 3
+  },
+  "notes": [
+    "template.demo.run prepare/up via demo-scoped EnvContext; preview_url loopback; stop env-down then purge",
+    "Compose/ports: wpmmcc-demo-<id> + demo::<id> lease ns; not formal project index",
+    "MCP still 11/0 L3"
+  ],
+  "task_ids": [
+    "T06"
+  ]
+}

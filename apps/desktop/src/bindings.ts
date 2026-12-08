@@ -360,6 +360,13 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	url: string,
 	name?: string,
 } } | 
+/**  Read local Git commit identity (`user.name` / `user.email`) for this project (T07). */
+{ command: "project_git_identity_get" } | 
+/**  Set local Git commit identity only (`git config --local`; never push) (T07 / A07). */
+{ command: "project_git_identity_set"; params: {
+	user_name: string,
+	user_email: string,
+} } | 
 /**  List orphan compose-volume tombstones left after delete without --delete-volumes (W5.1). */
 { command: "project_orphan_volumes_list" } | 
 /**  Drop a tombstone record after volumes were cleaned (L3; does not run docker volume rm). */
@@ -428,7 +435,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	id: string,
 	title: string,
 	content: string,
-	/**  When set, refuse overwrite if on-disk content SHA-256 differs (R11 optimistic concurrency). */
+	/**  R11: required when target exists; missing/stale → VERSION_CONFLICT (no silent overwrite). */
 	expected_sha256?: string | null,
 } } | { command: "secret_set"; params: {
 	key: string,
@@ -562,7 +569,47 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	dest_dir: string,
 	project_name: string,
 	overwrite?: boolean,
-} } | { command: "diagnostics_export"; params: {
+} } | 
+/**  T06: create an isolated demo run, prepare/up its workspace env, return loopback preview (L3, UI/CLI only). */
+{ command: "template_demo_run"; params: {
+	template_id: string,
+} } | 
+/**  T06: env-down then stop/purge a single demo_run_id tree (never formal projects). */
+{ command: "template_demo_stop"; params: {
+	demo_run_id: string,
+	purge?: boolean,
+} } | 
+/**  T06: re-instantiate the demo's template into a formal project directory. */
+{ command: "template_demo_promote"; params: {
+	demo_run_id: string,
+	dest_dir: string,
+	project_name: string,
+	overwrite?: boolean,
+} } | 
+/**  T14: build a secret-safe env contrast report from caller-supplied sides (L0, UI+CLI). */
+{ command: "env_contrast_build"; params: {
+	left: EnvContrastSideInput_Deserialize,
+	right: EnvContrastSideInput_Deserialize,
+	task_label?: string | null,
+} } | 
+/**  T15: bind/rebind environment↔project association only (L1, UI+CLI; no volume migrate). */
+{ command: "env_managed_bind"; params: {
+	env_project_id: string,
+	project_id: string,
+	worktree_id?: string | null,
+	canonical_root_path: string,
+	compose_project_name: string,
+	lease_namespace: string,
+} } | 
+/**  T15: remove environment association only (L1, UI+CLI; delete_volumes rejected). */
+{ command: "env_managed_unbind"; params: {
+	env_project_id: string,
+	require_stopped?: boolean,
+	retain_running?: boolean,
+	delete_volumes?: boolean,
+} } | 
+/**  T04: list associated containers/servers/agents as an ID-stable read projection (L0, CLI-only). */
+{ command: "project_resources_list" } | { command: "diagnostics_export"; params: {
 	output_path: string,
 } } | { command: "registry_refresh"; params: {
 	url: string,
@@ -572,6 +619,12 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	force?: boolean,
 } } | { command: "mirror_preset_get" } | { command: "mirror_preset_set"; params: {
 	preset: string,
+} } | 
+/**  Read the profile default directory used for *new* projects (T07). */
+{ command: "settings_projects_dir_get" } | 
+/**  Persist a new default projects directory without relocating existing projects (T07 / A07). */
+{ command: "settings_projects_dir_set"; params: {
+	dir: string,
 } } | { command: "mirror_route_status"; params: {
 	probe?: boolean,
 } } | { command: "mirror_resolve"; params: {
@@ -687,6 +740,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "project_set_exec_trusted"; params: {
 	project_id: string,
 	trusted: boolean,
+	release_quarantine?: boolean,
 } } | { command: "checkpoint_restore_preview"; params: {
 	checkpoint_id: string,
 } } | { command: "running_services_list" } | { command: "running_services_stop_all" } | { command: "adapter_preview"; params: {
@@ -794,6 +848,13 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	url: string,
 	name: string,
 } } | 
+/**  Read local Git commit identity (`user.name` / `user.email`) for this project (T07). */
+{ command: "project_git_identity_get" } | 
+/**  Set local Git commit identity only (`git config --local`; never push) (T07 / A07). */
+{ command: "project_git_identity_set"; params: {
+	user_name: string,
+	user_email: string,
+} } | 
 /**  List orphan compose-volume tombstones left after delete without --delete-volumes (W5.1). */
 { command: "project_orphan_volumes_list" } | 
 /**  Drop a tombstone record after volumes were cleaned (L3; does not run docker volume rm). */
@@ -862,7 +923,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	id: string,
 	title: string,
 	content: string,
-	/**  When set, refuse overwrite if on-disk content SHA-256 differs (R11 optimistic concurrency). */
+	/**  R11: required when target exists; missing/stale → VERSION_CONFLICT (no silent overwrite). */
 	expected_sha256: string | null,
 } } | { command: "secret_set"; params: {
 	key: string,
@@ -996,7 +1057,47 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	dest_dir: string,
 	project_name: string,
 	overwrite: boolean,
-} } | { command: "diagnostics_export"; params: {
+} } | 
+/**  T06: create an isolated demo run, prepare/up its workspace env, return loopback preview (L3, UI/CLI only). */
+{ command: "template_demo_run"; params: {
+	template_id: string,
+} } | 
+/**  T06: env-down then stop/purge a single demo_run_id tree (never formal projects). */
+{ command: "template_demo_stop"; params: {
+	demo_run_id: string,
+	purge: boolean,
+} } | 
+/**  T06: re-instantiate the demo's template into a formal project directory. */
+{ command: "template_demo_promote"; params: {
+	demo_run_id: string,
+	dest_dir: string,
+	project_name: string,
+	overwrite: boolean,
+} } | 
+/**  T14: build a secret-safe env contrast report from caller-supplied sides (L0, UI+CLI). */
+{ command: "env_contrast_build"; params: {
+	left: EnvContrastSideInput_Serialize,
+	right: EnvContrastSideInput_Serialize,
+	task_label: string | null,
+} } | 
+/**  T15: bind/rebind environment↔project association only (L1, UI+CLI; no volume migrate). */
+{ command: "env_managed_bind"; params: {
+	env_project_id: string,
+	project_id: string,
+	worktree_id: string | null,
+	canonical_root_path: string,
+	compose_project_name: string,
+	lease_namespace: string,
+} } | 
+/**  T15: remove environment association only (L1, UI+CLI; delete_volumes rejected). */
+{ command: "env_managed_unbind"; params: {
+	env_project_id: string,
+	require_stopped: boolean,
+	retain_running: boolean,
+	delete_volumes: boolean,
+} } | 
+/**  T04: list associated containers/servers/agents as an ID-stable read projection (L0, CLI-only). */
+{ command: "project_resources_list" } | { command: "diagnostics_export"; params: {
 	output_path: string,
 } } | { command: "registry_refresh"; params: {
 	url: string,
@@ -1006,6 +1107,12 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	force: boolean,
 } } | { command: "mirror_preset_get" } | { command: "mirror_preset_set"; params: {
 	preset: string,
+} } | 
+/**  Read the profile default directory used for *new* projects (T07). */
+{ command: "settings_projects_dir_get" } | 
+/**  Persist a new default projects directory without relocating existing projects (T07 / A07). */
+{ command: "settings_projects_dir_set"; params: {
+	dir: string,
 } } | { command: "mirror_route_status"; params: {
 	probe: boolean,
 } } | { command: "mirror_resolve"; params: {
@@ -1121,6 +1228,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "project_set_exec_trusted"; params: {
 	project_id: string,
 	trusted: boolean,
+	release_quarantine?: boolean,
 } } | { command: "checkpoint_restore_preview"; params: {
 	checkpoint_id: string,
 } } | { command: "running_services_list" } | { command: "running_services_stop_all" } | { command: "adapter_preview"; params: {
@@ -1479,6 +1587,29 @@ export type DynamicCommandResponse_Serialize = {
 
 /**  Environment provider action (`env.control`). */
 export type EnvAction = "status" | "prepare" | "up" | "down" | "exec" | "logs";
+
+/**  T14: one sanitized side for `env.contrast.build` (UI+CLI; no vault/keyring). */
+export type EnvContrastSideInput = EnvContrastSideInput_Serialize | EnvContrastSideInput_Deserialize;
+
+/**  T14: one sanitized side for `env.contrast.build` (UI+CLI; no vault/keyring). */
+export type EnvContrastSideInput_Deserialize = {
+	env_id: string,
+	label?: string,
+	status: string,
+	preview_url?: string | null,
+	image_refs?: string[],
+	notes_excerpt?: string | null,
+};
+
+/**  T14: one sanitized side for `env.contrast.build` (UI+CLI; no vault/keyring). */
+export type EnvContrastSideInput_Serialize = {
+	env_id: string,
+	label: string,
+	status: string,
+	preview_url?: string,
+	image_refs: string[],
+	notes_excerpt?: string,
+};
 
 /**  Standardized machine-readable error codes for frontend i18n and Agent self-healing. */
 export type ErrorCode = "AUTH_SCOPE_VIOLATION" | "AUTH_HUMAN_APPROVAL_REQUIRED" | "GUARDRAIL_PATH_OUT_OF_SANDBOX" | "GUARDRAIL_READ_ONLY_ASSET" | "GUARDRAIL_SECRET_DETECTED" | "PROJECT_NOT_FOUND" | "INVALID_PARAMS" | "ENV_UNAVAILABLE" | "INTERNAL_ERROR" | "VERSION_CONFLICT" | "LEASE_CONFLICT" | "RESOURCE_BUSY" | "OWNER_UNAVAILABLE" | "UNSUPPORTED_PROTOCOL_VERSION" | "CORRUPT_TRUST_STORE" | "VALIDATION_FAILED" | "UNTRUSTED_PROJECT" | "RECOVERY_REQUIRED" | "KEYRING_UNAVAILABLE" | "REMOTE_HOST_KEY_MISMATCH" | "REMOTE_AUTH_FAILED" | "REMOTE_DOCKER_MISSING" | "PANEL_IP_WHITELIST_BLOCKED" | "TOPOLOGY_CYCLE_DETECTED";

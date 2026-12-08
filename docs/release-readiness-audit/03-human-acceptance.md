@@ -30,7 +30,7 @@
 ## 三个直接影响共管质量的细节
 
 1. **Issue↔卡步骤外键（R06，工程已落地，正式勾销仍待）。** [IssueRecord](../../crates/protocol/src/lib.rs) 已含 `source_card_id` / `source_step` / `fix_baseline_commit`；看板提缺陷会写入；送复验时清对应步骤勾选；同文本勾选继承受基线约束。Testing 自由反馈不绑卡。正式台账勾销仍需真人走通证据。
-2. **共同维护不等于共同编辑不会丢字（R11，可选基线已落地）。** `asset.upsert` 支持 `expected_sha256` 冲突拒写；桌面 Overview 同会话二次保存会带上基线。省略基线仍可能整文覆盖——跨会话/跨人编辑应先读再带 SHA。
+2. **共同维护不等于共同编辑不会丢字（R11，已有文件必须带基线）。** `asset.upsert` 对已存在资产缺/旧 `expected_sha256` 返回 `VersionConflict`；桌面 Overview 同会话二次保存带基线并在冲突时提示。跨会话/跨人编辑须先读再带 SHA。
 3. **特批不等于正常验收。** 一般完成要求在 `testing` 且已列步骤全部勾选；人有单独的强制完成分支并产生不同事件。[正常和强制路径](../../crates/core-bus/src/lib.rs#L7323)。统计应分“正常通过 / 人工例外 / 待复验 / Agent 自测”，不得把例外算成测试成功，也不能让 Agent 自动关闭卡或 Issue。
 
 ### 建议的首次用户验收记录

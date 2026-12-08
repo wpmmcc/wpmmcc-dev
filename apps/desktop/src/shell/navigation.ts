@@ -1,4 +1,5 @@
 import {
+  Bot,
   Boxes,
   Cloud,
   Container,
@@ -6,7 +7,9 @@ import {
   FileText,
   KanbanSquare,
   LayoutTemplate,
+  Link2,
   PackageCheck,
+  Server,
   Settings,
   Shield,
   TestTube2,
@@ -16,11 +19,25 @@ import {
 } from "lucide-react";
 import type { MessageKey, TranslateFn } from "../i18n";
 
-export type GlobalViewId = "home" | "templates" | "machine" | "account" | "settings";
+/**
+ * Global workbench rails (T04).
+ * First-class containers / servers / agents sit beside Machine; see
+ * `WORKBENCH_ENTRIES` in associatedResources.ts for jump targets.
+ */
+export type GlobalViewId =
+  | "home"
+  | "templates"
+  | "machine"
+  | "containers"
+  | "servers"
+  | "agents"
+  | "account"
+  | "settings";
 
 export type ProjectViewId =
   | "overview"
   | "environment"
+  | "resources"
   | "board"
   | "preview"
   | "issues"
@@ -49,6 +66,9 @@ export const GLOBAL_VIEWS: readonly GlobalViewDef[] = [
   { id: "home", labelKey: "shellGlobalHome", descKey: "shellGlobalHomeDesc", icon: Boxes },
   { id: "templates", labelKey: "shellGlobalTemplates", descKey: "shellGlobalTemplatesDesc", icon: LayoutTemplate },
   { id: "machine", labelKey: "shellGlobalMachine", descKey: "shellGlobalMachineDesc", icon: Cpu },
+  { id: "containers", labelKey: "shellGlobalContainers", descKey: "shellGlobalContainersDesc", icon: Container },
+  { id: "servers", labelKey: "shellGlobalServers", descKey: "shellGlobalServersDesc", icon: Server },
+  { id: "agents", labelKey: "shellGlobalAgents", descKey: "shellGlobalAgentsDesc", icon: Bot },
   { id: "account", labelKey: "shellGlobalAccount", descKey: "shellGlobalAccountDesc", icon: UserRound },
   { id: "settings", labelKey: "shellGlobalSettings", descKey: "shellGlobalSettingsDesc", icon: Settings },
 ];
@@ -56,6 +76,7 @@ export const GLOBAL_VIEWS: readonly GlobalViewDef[] = [
 export const PROJECT_VIEWS: readonly ProjectViewDef[] = [
   { id: "overview", labelKey: "navCharter", icon: FileText },
   { id: "environment", labelKey: "navEnvironment", icon: Container },
+  { id: "resources", labelKey: "navResources", icon: Link2 },
   { id: "board", labelKey: "navBoard", icon: KanbanSquare },
   { id: "preview", labelKey: "navPreview", icon: TestTube2 },
   { id: "issues", labelKey: "navIssues", icon: TriangleAlert },

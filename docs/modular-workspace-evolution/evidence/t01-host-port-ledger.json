@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "t01-host-port-ledger",
+  "result": "pass",
+  "started_at": "2026-12-08T09:03:47Z",
+  "finished_at": "2026-12-08T09:03:47Z",
+  "limits": [
+    "unit tests for corrupt/future/TTL; Engine live reconcile and UI conflict copy still open"
+  ],
+  "counts": {
+    "tests": 3
+  },
+  "notes": [
+    "fs_atomic write; fail-closed corrupt ledger; touch refreshes TTL"
+  ],
+  "task_ids": [
+    "T01",
+    "Q01"
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-library",
+  "suite": "t13-platform-signoff",
+  "result": "blocked",
+  "started_at": "2026-12-08T14:10:28Z",
+  "finished_at": "2026-12-08T14:10:28Z",
+  "limits": [
+    "Scaffolding only: machine-checkable matrix + portal gate; not ARCH-20 R4",
+    "All six platforms cold_install/upgrade/uninstall remain deferred — no signed packs",
+    "scripts/verify-6platform-runner.py (unsigned / no updater signature) ≠ T13 signoff",
+    "Portal /releases/manifest.json available stays false until packs + sha256 exist",
+    "Third-party one-click remains THIRD_PARTY_ONE_CLICK_PUBLIC_ENABLED=false"
+  ],
+  "versions": {
+    "harness": "verify-t13-platform-signoff.py"
+  },
+  "run_link": "scripts/verify-t13-platform-signoff.py",
+  "counts": {
+    "platforms_total": 6,
+    "lifecycle_deferred": 18,
+    "lifecycle_pass": 0,
+    "lifecycle_fail": 0,
+    "signed_packs_present": 0,
+    "unit_filters": 5
+  },
+  "notes": [
+    "Checklist: evidence/t13-platform-signoff-checklist.md",
+    "Matrix: t13/t13-platform-signoff-matrix.json (+ .schema.json)",
+    "H01–H04 evidence present; public third-party one-click still closed"
+  ],
+  "task_ids": [
+    "T13",
+    "H01",
+    "H02",
+    "H03",
+    "H04",
+    "Q04"
+  ]
+}

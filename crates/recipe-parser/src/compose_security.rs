@@ -1,0 +1,638 @@
+//! H03: shared Compose privilege / publish-surface policy (pure, no Docker).
+//!
+//! Applied to `docker compose config --format json` output by env-providers,
+//! and to Compose YAML/JSON found in archives by cloud-api / L-C when wired.
+//!
+//! ## H08 · least privilege (first slice)
+//!
+//! Recommended service hardening (document + optional enforce):
+//! - `security_opt: ["no-new-privileges:true"]` — blocks privilege escalation via setuid
+//! - `cap_drop: ["ALL"]` — drop all Linux capabilities unless explicitly re-added
+//!   (note: `cap_add` remains denied by H03)
+//!
+//! Call [`validate_compose_least_privilege`] when a caller opts in (e.g. official
+//! templates / demos). Default [`validate_compose_security`] stays H03-only so
+//! existing fixtures are not broken.
+
+use serde_json::Value;
+
+use crate::RecipeError;
+
+/// Options for Compose security validation beyond the H03 deny-list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ComposeSecurityOptions {
+    /// When true, require `no-new-privileges:true` and `cap_drop` containing `ALL`.
+    pub enforce_least_privilege: bool,
+}
+
+/// Keys that always fail closed unless a future human-approved exception exists.
+const DENY_BOOL_TRUE: &[&str] = &["privileged"];
+
+const DENY_PRESENT: &[&str] = &[
+    "cap_add",
+    "devices",
+    "device_cgroup_rules",
+    "sysctls",
+    "cgroup_parent",
+    "gpus",
+];
+
+const DENY_HOST_MODES: &[(&str, &str)] = &[
+    ("userns_mode", "host"),
+    ("cgroup", "host"),
+    ("uts", "host"),
+    ("pid", "host"),
+    ("ipc", "host"),
+    ("network_mode", "host"),
+];
+
+/// Parse Compose YAML or JSON text into a config object.
+pub fn parse_compose_config_text(text: &str) -> Result<Value, RecipeError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(RecipeError::new("Compose 文档为空"));
+    }
+    // JSON is valid YAML 1.2; prefer JSON when the document clearly starts as such.
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed).map_err(|e| {
+            RecipeError::new(format!("Compose JSON 解析失败: {e}"))
+        });
+    }
+    serde_yaml::from_str(trimmed)
+        .map_err(|e| RecipeError::new(format!("Compose YAML 解析失败: {e}")))
+}
+
+/// Validate a Compose YAML/JSON document text with the shared H03 rules.
+///
+/// Documents without a top-level object `services` map are treated as non-Compose
+/// and accepted (so callers may pass any `.yml` from an archive).
+pub fn validate_compose_file_text(
+    text: &str,
+    project_root_hint: Option<&str>,
+) -> Result<(), RecipeError> {
+    let config = parse_compose_config_text(text)?;
+    if !config
+        .get("services")
+        .and_then(|v| v.as_object())
+        .is_some_and(|o| !o.is_empty())
+    {
+        return Ok(());
+    }
+    validate_compose_security(&config, project_root_hint)
+}
+
+/// Validate privilege and publish-surface rules on a rendered Compose config object.
+///
+/// `project_root_hint` is used for `build.context` absolute-path checks: when
+/// `docker compose config` expands context to an absolute path under the project
+/// root, that is allowed; paths that escape the project (or remote URL contexts)
+/// are rejected. When the hint is absent, absolute contexts fail closed.
+pub fn validate_compose_security(
+    config: &Value,
+    project_root_hint: Option<&str>,
+) -> Result<(), RecipeError> {
+    validate_compose_security_with_options(
+        config,
+        project_root_hint,
+        ComposeSecurityOptions::default(),
+    )
+}
+
+/// H03 deny-list plus optional H08 least-privilege requirements.
+pub fn validate_compose_security_with_options(
+    config: &Value,
+    project_root_hint: Option<&str>,
+    opts: ComposeSecurityOptions,
+) -> Result<(), RecipeError> {
+    let services = config
+        .get("services")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| RecipeError::new("Compose 安全检查失败：缺少 services"))?;
+
+    for (svc_name, service) in services {
+        if !service.is_object() {
+            return Err(RecipeError::new(format!(
+                "Compose 安全检查失败：服务 `{svc_name}` 不是对象"
+            )));
+        }
+        for key in DENY_BOOL_TRUE {
+            if service.get(key).and_then(|v| v.as_bool()) == Some(true) {
+                return Err(RecipeError::new(format!(
+                    "Compose 安全检查拒绝：服务 `{svc_name}` 使用了 `{key}: true`"
+                )));
+            }
+        }
+        for key in DENY_PRESENT {
+            if service.get(key).is_some_and(value_nonempty) {
+                return Err(RecipeError::new(format!(
+                    "Compose 安全检查拒绝：服务 `{svc_name}` 使用了禁用键 `{key}`"
+                )));
+            }
+        }
+        if let Some(opts_val) = service.get("security_opt") {
+            reject_security_opt(svc_name, opts_val)?;
+        }
+        for (field, banned) in DENY_HOST_MODES {
+            if service
+                .get(*field)
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.eq_ignore_ascii_case(banned))
+            {
+                return Err(RecipeError::new(format!(
+                    "Compose 安全检查拒绝：服务 `{svc_name}` 的 `{field}` 不能为 `{banned}`"
+                )));
+            }
+        }
+        if let Some(ports) = service.get("ports") {
+            reject_non_loopback_ports(svc_name, ports)?;
+        }
+        if let Some(build) = service.get("build") {
+            reject_escape_build(svc_name, build, project_root_hint)?;
+        }
+        if let Some(deploy) = service.get("deploy") {
+            reject_gpu_devices(svc_name, deploy)?;
+        }
+        if opts.enforce_least_privilege {
+            require_least_privilege(svc_name, service)?;
+        }
+    }
+    Ok(())
+}
+
+/// H08: require `no-new-privileges:true` and `cap_drop` containing `ALL` on every service.
+pub fn validate_compose_least_privilege(config: &Value) -> Result<(), RecipeError> {
+    validate_compose_security_with_options(
+        config,
+        None,
+        ComposeSecurityOptions {
+            enforce_least_privilege: true,
+        },
+    )
+}
+
+fn require_least_privilege(svc_name: &str, service: &Value) -> Result<(), RecipeError> {
+    let has_nnp = service
+        .get("security_opt")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|opt| {
+                opt.as_str().is_some_and(|raw| {
+                    let lower = raw.to_ascii_lowercase();
+                    lower == "no-new-privileges:true" || lower == "no-new-privileges=true"
+                })
+            })
+        });
+    if !has_nnp {
+        return Err(RecipeError::new(format!(
+            "Compose 最小权限拒绝：服务 `{svc_name}` 缺少 `security_opt: [no-new-privileges:true]`（H08）"
+        )));
+    }
+    let drops_all = service
+        .get("cap_drop")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|c| {
+                c.as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("ALL"))
+            })
+        });
+    if !drops_all {
+        return Err(RecipeError::new(format!(
+            "Compose 最小权限拒绝：服务 `{svc_name}` 缺少 `cap_drop: [ALL]`（H08）"
+        )));
+    }
+    Ok(())
+}
+
+fn value_nonempty(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => true,
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+fn reject_security_opt(svc_name: &str, opts: &Value) -> Result<(), RecipeError> {
+    let Some(arr) = opts.as_array() else {
+        return Err(RecipeError::new(format!(
+            "Compose 安全检查拒绝：服务 `{svc_name}` 的 `security_opt` 格式无效"
+        )));
+    };
+    for opt in arr {
+        let Some(raw) = opt.as_str() else {
+            return Err(RecipeError::new(format!(
+                "Compose 安全检查拒绝：服务 `{svc_name}` 的 `security_opt` 含非字符串项"
+            )));
+        };
+        let lower = raw.to_ascii_lowercase();
+        // RUN-SEC: reject custom seccomp profile files and dangerous SELinux/AppArmor labels.
+        // Optional `[security] allow` exceptions stay unimplemented (see disagreements doc).
+        if lower.contains("unconfined")
+            || lower.contains("label:disable")
+            || lower.contains("label=disable")
+            || lower.contains("label:permissive")
+            || lower.contains("label=permissive")
+            || lower == "no-new-privileges:false"
+            || lower == "no-new-privileges=false"
+            || is_custom_seccomp_profile(&lower)
+        {
+            return Err(RecipeError::new(format!(
+                "Compose 安全检查拒绝：服务 `{svc_name}` 的 `security_opt` 含不安全项 `{raw}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// RUN-SEC: `seccomp=<path>` / `seccomp:<path>` that is not the builtin profile name `default`
+/// or the explicit deny token `unconfined` (already covered) is treated as a custom profile file.
+fn is_custom_seccomp_profile(lower: &str) -> bool {
+    let Some(rest) = lower
+        .strip_prefix("seccomp=")
+        .or_else(|| lower.strip_prefix("seccomp:"))
+    else {
+        return false;
+    };
+    let rest = rest.trim();
+    if rest.is_empty() || rest == "default" || rest == "unconfined" {
+        // empty/default handled separately; unconfined already rejected via contains().
+        return false;
+    }
+    // Any other value is treated as a custom seccomp profile path/name → reject.
+    true
+}
+
+fn reject_non_loopback_ports(svc_name: &str, ports: &Value) -> Result<(), RecipeError> {
+    let Some(arr) = ports.as_array() else {
+        return Err(RecipeError::new(format!(
+            "Compose 安全检查拒绝：服务 `{svc_name}` 的 `ports` 不是数组"
+        )));
+    };
+    for port in arr {
+        // Short syntax leftovers are rare after `compose config`; still reject bare strings
+        // that look like host publishes without an explicit loopback IP.
+        if let Some(s) = port.as_str() {
+            if looks_like_non_loopback_publish(s) {
+                return Err(RecipeError::new(format!(
+                    "Compose 安全检查拒绝：服务 `{svc_name}` 端口 `{s}` 必须绑定 127.0.0.1"
+                )));
+            }
+            continue;
+        }
+        let host_ip = port
+            .get("host_ip")
+            .or_else(|| port.get("published_ip"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !is_loopback_host_ip(host_ip) {
+            return Err(RecipeError::new(format!(
+                "Compose 安全检查拒绝：服务 `{svc_name}` 端口未绑定回环（host_ip=`{host_ip}` 为空/全网卡/主机名）；请改用 127.0.0.1:"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Explicit loopback IP only — aligned with L-C (`IpAddr::is_loopback`).
+/// `localhost` / other hostnames are rejected (loopback-only publish policy).
+fn is_loopback_host_ip(host_ip: &str) -> bool {
+    let t = host_ip.trim();
+    t == "127.0.0.1" || t == "::1"
+}
+
+fn looks_like_non_loopback_publish(s: &str) -> bool {
+    let t = s.trim();
+    if t.starts_with("127.0.0.1:") || t.starts_with("[::1]:") {
+        return false;
+    }
+    // "8080:80", "0.0.0.0:8080:80", or "localhost:8080:80" (hostname ≠ loopback IP)
+    t.contains(':')
+}
+
+fn reject_escape_build(
+    svc_name: &str,
+    build: &Value,
+    project_root_hint: Option<&str>,
+) -> Result<(), RecipeError> {
+    match build {
+        Value::String(s) => {
+            if path_escapes_project(s, project_root_hint) {
+                return Err(RecipeError::new(format!(
+                    "Compose 安全检查拒绝：服务 `{svc_name}` 的 build 路径越出项目：`{s}`"
+                )));
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            if map.get("privileged").and_then(|v| v.as_bool()) == Some(true) {
+                return Err(RecipeError::new(format!(
+                    "Compose 安全检查拒绝：服务 `{svc_name}` 使用了 `build.privileged: true`"
+                )));
+            }
+            if map
+                .get("network")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("host"))
+            {
+                return Err(RecipeError::new(format!(
+                    "Compose 安全检查拒绝：服务 `{svc_name}` 的 `build.network` 不能为 `host`"
+                )));
+            }
+            if map.get("entitlements").is_some_and(value_nonempty) {
+                return Err(RecipeError::new(format!(
+                    "Compose 安全检查拒绝：服务 `{svc_name}` 使用了禁用键 `build.entitlements`"
+                )));
+            }
+            if map.get("ssh").is_some_and(value_nonempty) {
+                return Err(RecipeError::new(format!(
+                    "Compose 安全检查拒绝：服务 `{svc_name}` 使用了禁用键 `build.ssh`"
+                )));
+            }
+
+            let mut contexts: Vec<&str> = Vec::new();
+            if let Some(ctx) = map.get("context").and_then(|v| v.as_str()) {
+                contexts.push(ctx);
+            }
+            if let Some(addl) = map.get("additional_contexts") {
+                match addl {
+                    Value::Object(o) => {
+                        for v in o.values() {
+                            if let Some(s) = v.as_str() {
+                                contexts.push(s);
+                            }
+                        }
+                    }
+                    Value::Array(a) => {
+                        for v in a {
+                            if let Some(s) = v.as_str() {
+                                contexts.push(s);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(df) = map.get("dockerfile").and_then(|v| v.as_str()) {
+                contexts.push(df);
+            }
+            for ctx in contexts {
+                if path_escapes_project(ctx, project_root_hint) {
+                    return Err(RecipeError::new(format!(
+                        "Compose 安全检查拒绝：服务 `{svc_name}` 的 build 路径越出项目：`{ctx}`"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(RecipeError::new(format!(
+            "Compose 安全检查拒绝：服务 `{svc_name}` 的 `build` 格式无效"
+        ))),
+    }
+}
+
+fn looks_like_remote_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("git://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git@")
+}
+
+fn absolute_path_is_within_project(abs: &str, root: &str) -> bool {
+    let abs_n = abs.trim_end_matches(['/', '\\']);
+    let root_n = root.trim_end_matches(['/', '\\']);
+    if abs_n.is_empty() || root_n.is_empty() {
+        return false;
+    }
+    if abs_n == root_n {
+        return true;
+    }
+    let unix_prefix = format!("{root_n}/");
+    let win_prefix = format!("{root_n}\\");
+    abs_n.starts_with(&unix_prefix) || abs_n.starts_with(&win_prefix)
+}
+
+fn path_escapes_project(raw: &str, project_root_hint: Option<&str>) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if looks_like_remote_url(t) {
+        return true;
+    }
+    if t.split(['/', '\\']).any(|seg| seg == "..") {
+        return true;
+    }
+    let is_abs = t.starts_with('/')
+        || t.starts_with('\\')
+        || (t.len() >= 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':');
+    if is_abs {
+        let Some(root) = project_root_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+            // No project root → fail closed on absolute contexts (cloud archive scan).
+            return true;
+        };
+        return !absolute_path_is_within_project(t, root);
+    }
+    false
+}
+
+fn reject_gpu_devices(svc_name: &str, deploy: &Value) -> Result<(), RecipeError> {
+    let devices = deploy
+        .pointer("/resources/reservations/devices")
+        .and_then(|v| v.as_array());
+    let Some(devices) = devices else {
+        return Ok(());
+    };
+    if !devices.is_empty() {
+        return Err(RecipeError::new(format!(
+            "Compose 安全检查拒绝：服务 `{svc_name}` 使用了 deploy.resources.reservations.devices（含 GPU）；请改用声明式能力开关"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn svc(extra: Value) -> Value {
+        let mut base = json!({
+            "services": {
+                "web": {
+                    "image": "nginx:alpine",
+                    "ports": [{ "target": 80, "published": "8080", "host_ip": "127.0.0.1" }]
+                }
+            }
+        });
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                base["services"]["web"][k] = v.clone();
+            }
+        }
+        base
+    }
+
+    #[test]
+    fn accepts_loopback_named_volume_shape() {
+        let cfg = svc(json!({}));
+        assert!(validate_compose_security(&cfg, Some(".")).is_ok());
+    }
+
+    #[test]
+    fn rejects_privileged() {
+        let cfg = svc(json!({ "privileged": true }));
+        let err = validate_compose_security(&cfg, None).unwrap_err().0;
+        assert!(err.contains("privileged"), "{err}");
+    }
+
+    #[test]
+    fn rejects_cap_add_and_devices() {
+        for (k, v) in [
+            ("cap_add", json!(["SYS_ADMIN"])),
+            ("devices", json!(["/dev/sda"])),
+            ("sysctls", json!({ "net.ipv4.ip_forward": "1" })),
+            ("gpus", json!("all")),
+        ] {
+            let cfg = svc(json!({ k: v }));
+            let err = validate_compose_security(&cfg, None).unwrap_err().0;
+            assert!(err.contains(k), "{err}");
+        }
+    }
+
+    #[test]
+    fn rejects_open_host_ip() {
+        let mut cfg = svc(json!({}));
+        cfg["services"]["web"]["ports"] = json!([{ "target": 80, "published": "8080" }]);
+        let err = validate_compose_security(&cfg, None).unwrap_err().0;
+        assert!(err.contains("回环") || err.contains("host_ip"), "{err}");
+    }
+
+    #[test]
+    fn rejects_host_ip_localhost_like_lc() {
+        // Align with L-C: hostname `localhost` is not an explicit loopback IP.
+        let mut cfg = svc(json!({}));
+        cfg["services"]["web"]["ports"] =
+            json!([{ "target": 80, "published": "8080", "host_ip": "localhost" }]);
+        let err = validate_compose_security(&cfg, None).unwrap_err().0;
+        assert!(err.contains("回环") || err.contains("host_ip"), "{err}");
+    }
+
+    #[test]
+    fn rejects_security_opt_unconfined() {
+        let cfg = svc(json!({ "security_opt": ["seccomp:unconfined"] }));
+        let err = validate_compose_security(&cfg, None).unwrap_err().0;
+        assert!(err.contains("security_opt"), "{err}");
+    }
+
+    #[test]
+    fn run_sec_rejects_custom_seccomp_file_and_dangerous_labels() {
+        for opt in [
+            "seccomp=/etc/seccomp/custom.json",
+            "seccomp:./profiles/loose.json",
+            "label:disable",
+            "label:permissive",
+        ] {
+            let cfg = svc(json!({ "security_opt": [opt] }));
+            let err = validate_compose_security(&cfg, None).unwrap_err().0;
+            assert!(
+                err.contains("security_opt") || err.contains("不安全"),
+                "opt={opt} err={err}"
+            );
+        }
+        // Builtin default profile remains allowed (with other opts still subject to checks).
+        let ok = svc(json!({ "security_opt": ["seccomp=default", "no-new-privileges:true"] }));
+        assert!(validate_compose_security(&ok, None).is_ok());
+    }
+
+    #[test]
+    fn rejects_build_parent_context() {
+        let cfg = svc(json!({ "build": { "context": "../outside" } }));
+        let err = validate_compose_security(&cfg, Some("/proj")).unwrap_err().0;
+        assert!(err.contains("build"), "{err}");
+    }
+
+    #[test]
+    fn accepts_project_rooted_absolute_build_context() {
+        // §4.5: `docker compose config` expands `context: .` to an absolute path.
+        let cfg = svc(json!({ "build": { "context": "/proj/app" } }));
+        assert!(validate_compose_security(&cfg, Some("/proj")).is_ok());
+        assert!(validate_compose_security(&cfg, Some("/proj/")).is_ok());
+        let err = validate_compose_security(&cfg, Some("/other")).unwrap_err().0;
+        assert!(err.contains("build"), "{err}");
+    }
+
+    #[test]
+    fn rejects_remote_url_build_context() {
+        let cfg = svc(json!({ "build": { "context": "https://github.com/evil/repo.git" } }));
+        let err = validate_compose_security(&cfg, Some("/proj")).unwrap_err().0;
+        assert!(err.contains("build") || err.contains("https"), "{err}");
+    }
+
+    #[test]
+    fn rejects_build_privilege_keys() {
+        for (extra, needle) in [
+            (json!({ "privileged": true }), "privileged"),
+            (json!({ "network": "host" }), "network"),
+            (json!({ "entitlements": ["security.insecure"] }), "entitlements"),
+            (json!({ "ssh": ["default"] }), "ssh"),
+        ] {
+            let mut build = json!({ "context": "." });
+            if let Some(obj) = extra.as_object() {
+                for (k, v) in obj {
+                    build[k] = v.clone();
+                }
+            }
+            let cfg = svc(json!({ "build": build }));
+            let err = validate_compose_security(&cfg, Some("/proj")).unwrap_err().0;
+            assert!(err.contains(needle), "needle={needle} err={err}");
+        }
+    }
+
+    #[test]
+    fn rejects_network_mode_host() {
+        let cfg = svc(json!({ "network_mode": "host" }));
+        let err = validate_compose_security(&cfg, None).unwrap_err().0;
+        assert!(err.contains("network_mode"), "{err}");
+    }
+
+    #[test]
+    fn validate_compose_file_text_rejects_privileged_yaml() {
+        let yaml = r#"
+services:
+  web:
+    image: nginx:alpine
+    privileged: true
+    ports:
+      - target: 80
+        published: "8080"
+        host_ip: 127.0.0.1
+"#;
+        let err = validate_compose_file_text(yaml, None).unwrap_err().0;
+        assert!(err.contains("privileged"), "{err}");
+    }
+
+    #[test]
+    fn h08_least_privilege_requires_nnp_and_cap_drop_all() {
+        let bare = svc(json!({}));
+        let err = validate_compose_least_privilege(&bare).unwrap_err().0;
+        assert!(err.contains("no-new-privileges") || err.contains("H08"), "{err}");
+
+        let partial = svc(json!({
+            "security_opt": ["no-new-privileges:true"],
+            "cap_drop": ["NET_ADMIN"]
+        }));
+        let err = validate_compose_least_privilege(&partial).unwrap_err().0;
+        assert!(err.contains("cap_drop"), "{err}");
+
+        let ok = svc(json!({
+            "security_opt": ["no-new-privileges:true"],
+            "cap_drop": ["ALL"]
+        }));
+        assert!(validate_compose_least_privilege(&ok).is_ok());
+        // Default H03 path still accepts services without least-privilege keys.
+        assert!(validate_compose_security(&bare, None).is_ok());
+    }
+}

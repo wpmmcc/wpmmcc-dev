@@ -1,0 +1,23 @@
+# Lab portal: HTTP :80 (host 8080) + optional TLS :443 (host 8443).
+# Cert/key are host-local (not in git); see checklist Q05 #3 trust notes.
+(lab_portal) {
+	encode zstd gzip
+	root * /srv/www/portal
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=31536000, immutable"
+	try_files {path} /index.html
+	file_server
+
+	handle_path /api/* {
+		reverse_proxy cloud-api:8787
+	}
+}
+
+:80 {
+	import lab_portal
+}
+
+:443 {
+	tls /etc/caddy/tls/cert.pem /etc/caddy/tls/key.pem
+	import lab_portal
+}

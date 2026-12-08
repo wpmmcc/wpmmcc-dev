@@ -351,6 +351,8 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             tags_json TEXT NOT NULL DEFAULT '[]',
             license TEXT NOT NULL DEFAULT 'MIT',
             upstream_url TEXT NOT NULL DEFAULT '',
+            author_delist_prior_status TEXT,
+            author_delist_prior_review_status TEXT,
             created_at TEXT NOT NULL,
             UNIQUE (owner_user_id, slug)
         );
@@ -366,6 +368,9 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             UNIQUE (template_id, version)
         );
         CREATE INDEX IF NOT EXISTS idx_template_versions_tpl ON template_versions (template_id, created_at DESC);
+        -- PERF-02: keyset pagination for catalog list
+        CREATE INDEX IF NOT EXISTS idx_templates_list_keyset
+            ON templates (status, visibility, is_official, created_at DESC, id DESC);
 
         CREATE TABLE IF NOT EXISTS template_grants (
             template_id TEXT NOT NULL REFERENCES templates(id),
@@ -431,6 +436,21 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
         );
         CREATE INDEX IF NOT EXISTS idx_grant_webhook_nonces_exp
             ON grant_webhook_nonces (expires_at);
+
+        -- PUB-09-CDN: one-time CDN download nonces bound to acquire; revoke invalidates outstanding.
+        CREATE TABLE IF NOT EXISTS cdn_download_nonces (
+            nonce TEXT PRIMARY KEY,
+            template_id TEXT NOT NULL,
+            version TEXT NOT NULL,
+            user_id TEXT NOT NULL DEFAULT '',
+            expires_at INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            consumed_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_cdn_download_nonces_exp
+            ON cdn_download_nonces (expires_at);
+        CREATE INDEX IF NOT EXISTS idx_cdn_download_nonces_grant
+            ON cdn_download_nonces (template_id, user_id);
 
         CREATE TABLE IF NOT EXISTS auth_exchange_codes (
             code_hash TEXT PRIMARY KEY,
@@ -571,6 +591,14 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
     ensure_sqlite_column(conn, "templates", "tags_json", "TEXT NOT NULL DEFAULT '[]'")?;
     ensure_sqlite_column(conn, "templates", "license", "TEXT NOT NULL DEFAULT 'MIT'")?;
     ensure_sqlite_column(conn, "templates", "upstream_url", "TEXT NOT NULL DEFAULT ''")?;
+    // H05 / PUB-03 §4.3: author delist remembers prior status so relist cannot auto-approve.
+    ensure_sqlite_column(conn, "templates", "author_delist_prior_status", "TEXT")?;
+    ensure_sqlite_column(conn, "templates", "author_delist_prior_review_status", "TEXT")?;
+    // PERF-02: existing DBs may predate the keyset index (CREATE TABLE IF NOT EXISTS skips it).
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_templates_list_keyset
+            ON templates (status, visibility, is_official, created_at DESC, id DESC);",
+    )?;
 
     // Idempotently seed virtual system owner account for platform official templates.
     let now = Utc::now();

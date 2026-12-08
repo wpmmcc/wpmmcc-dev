@@ -206,7 +206,10 @@ def main() -> int:
     core = read("crates/core-bus/src/lib.rs")
     g.check(
         "R11_asset_expected_sha256",
-        "expected_sha256" in core and "文档冲突" in core and "VersionConflict" in core,
+        "expected_sha256" in core
+        and "文档冲突" in core
+        and "VersionConflict" in core
+        and "缺少 expected_sha256" in core,
     )
     if not args.skip_cargo:
         ok, out = run_cargo_tests("r11_asset_upsert_baseline_conflict", "wpmmcc-core-bus")

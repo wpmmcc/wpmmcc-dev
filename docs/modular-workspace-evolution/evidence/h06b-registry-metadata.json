@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "h06b-registry-metadata",
+  "result": "pass",
+  "started_at": "2026-12-08T11:47:13Z",
+  "finished_at": "2026-12-08T11:52:00Z",
+  "limits": [
+    "unit/sync path only; 304 signed timestamp, issued_at/monotonic seq, official vs custom dirs, full fs_atomic swap still open",
+    "B8 plan H06 was digest deny_unpinned; this suite is docs/10 and backlog H06 registry envelope (crosswalk H06b)"
+  ],
+  "counts": {
+    "tests": 1
+  },
+  "notes": [
+    "SignedRegistryEnvelope requires key_id + expires_at covered by Ed25519 canonical bytes",
+    "verify fail-closed on missing key_id, expired envelope, key_id mismatch, bad signature",
+    "bundle sync prepare-all-then-commit; corrupt registry-state.json no longer silent default",
+    "unit: h06b_registry_envelope_requires_key_id_rejects_expired_and_checks_before_write"
+  ],
+  "task_ids": [
+    "H06",
+    "H06b"
+  ]
+}

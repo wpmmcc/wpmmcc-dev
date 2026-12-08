@@ -41,6 +41,66 @@ fn render_daemon_mirrors_inline_json(mirrors: &[&str]) -> String {
     })
 }
 
+/// Shell snippet that MERGES `registry-mirrors` into `/etc/docker/daemon.json`
+/// (backup + preserve sibling keys such as `data-root`). Never `tee`-overwrites daemon.json.
+fn render_daemon_json_merge_shell(mirrors_json: &str, restart_cmd: &str) -> String {
+    // Compact JSON uses double quotes only; safe inside a single-quoted shell fragment.
+    let patch = mirrors_json.replace('\'', r#"'"'"'"#);
+    format!(
+        "sudo mkdir -p /etc/docker; \
+test -f /etc/docker/daemon.json && sudo cp /etc/docker/daemon.json /etc/docker/daemon.json.wpmmcc.bak || true; \
+printf '%s\\n' '{patch}' > /tmp/wpmmcc-daemon-mirrors-patch.json; \
+sudo python3 -c \"import json,pathlib; patch=json.loads(pathlib.Path('/tmp/wpmmcc-daemon-mirrors-patch.json').read_text()); p=pathlib.Path('/etc/docker/daemon.json'); data=json.loads(p.read_text()) if p.is_file() and p.stat().st_size else {{}}; data['registry-mirrors']=patch['registry-mirrors']; p.write_text(json.dumps(data,indent=2)+chr(10)); print('merged registry-mirrors; other keys preserved'); print(json.dumps(data.get('registry-mirrors'),indent=2))\"; \
+{restart_cmd}"
+    )
+}
+
+/// Atomically write `daemon-mirrors.json` when content differs. Surfaces I/O errors (no `let _ =`).
+fn write_daemon_mirrors_file_atomic(path: &Path, mirrors: &[&str]) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(&serde_json::json!({
+        "registry-mirrors": mirrors,
+    }))
+    .map_err(|e| format!("序列化 daemon-mirrors.json 失败: {e}"))?
+        + "\n";
+    if path.is_file()
+        && let Ok(existing) = std::fs::read_to_string(path)
+        && existing == json
+    {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建 {} 失败: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!(
+        "json.tmp-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::write(&tmp, json.as_bytes())
+        .map_err(|e| format!("写入临时文件 {} 失败: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("原子替换 {} 失败: {e}", path.display())
+    })?;
+    Ok(())
+}
+
+/// Distro-package Docker Engine install (no `curl | bash`).
+fn linux_docker_engine_install_commands() -> Vec<String> {
+    vec![
+        "sudo apt-get update".to_string(),
+        "sudo apt-get install -y ca-certificates docker.io docker-compose-v2 || sudo dnf install -y docker docker-compose || sudo yum install -y docker docker-compose".to_string(),
+        "sudo systemctl enable --now docker && sudo usermod -aG docker \"$USER\"".to_string(),
+    ]
+}
+
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
 fn read_mirrors_from_runtimes_dir(runtimes_dir: Option<&Path>) -> Vec<String> {
     if let Some(d) = runtimes_dir
         && let Some(dynamic) = read_daemon_mirrors_file(&d.join("docker").join("daemon-mirrors.json"))
@@ -759,49 +819,56 @@ pub fn assist_docker_engine_with_home(
                 "colima restart # 若已配置 ~/.colima/default/colima.yaml 中的 docker.registry-mirrors".to_string(),
             ],
             "windows" => vec![format!(
-                "wsl -- bash -lc 'sudo mkdir -p /etc/docker && printf \"%s\\n\" {} | sudo tee /etc/docker/daemon.json && sudo service docker restart'",
-                format!("'{inline_json}'")
+                "wsl -- bash -lc {}",
+                shell_single_quote(&render_daemon_json_merge_shell(
+                    &inline_json,
+                    "sudo service docker restart",
+                ))
             )],
-            _ => vec![
-                "sudo mkdir -p /etc/docker && sudo cp <daemon-mirrors.json> /etc/docker/daemon.json && sudo systemctl restart docker".to_string(),
-            ],
+            _ => vec![render_daemon_json_merge_shell(
+                &inline_json,
+                "sudo systemctl restart docker",
+            )],
         };
-        if execute && let Some(ref p) = mirror_path && !p.is_file() {
-            let json = serde_json::to_string_pretty(&serde_json::json!({
-                "registry-mirrors": mirror_refs,
-            }))
-            .unwrap_or_default()
-                + "\n";
-            if let Some(parent) = p.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(p, json);
+        let mut write_err: Option<String> = None;
+        if execute
+            && let Some(ref p) = mirror_path
+            && let Err(e) = write_daemon_mirrors_file_atomic(p, &mirror_refs)
+        {
+            write_err = Some(e);
         }
-        let colima_updated = if execute && os == "macos" {
-            configure_colima_yaml_mirrors_in_home(home_dir, &mirror_refs)
-                .ok()
-                .flatten()
+        let colima_updated = if execute && os == "macos" && write_err.is_none() {
+            match configure_colima_yaml_mirrors_in_home(home_dir, &mirror_refs) {
+                Ok(path) => path,
+                Err(e) => {
+                    write_err = Some(e);
+                    None
+                }
+            }
         } else {
             None
         };
-        let summary = if execute {
+        let ok = write_err.is_none();
+        let summary = if let Some(err) = write_err {
+            format!("配置镜像加速失败: {err}")
+        } else if execute {
             if let Some(colima_path) = colima_updated {
                 format!(
                     "已写入 daemon-mirrors.json 并安全更新 {}（原配置已备份为 colima.yaml.wpmmcc.bak），请执行 `colima restart` 使镜像加速生效。",
                     colima_path.display()
                 )
             } else {
-                "已生成并刷新受管 Docker 国内镜像加速模板 daemon-mirrors.json（若未检测到现有 Colima 配置则保持主机配置只读）。".to_string()
+                "已生成并刷新受管 Docker 国内镜像加速模板 daemon-mirrors.json；Linux/WSL 请按合并脚本只更新 registry-mirrors（保留 data-root 等键）。".to_string()
             }
         } else {
-            "预览模式：将生成 mirrors.json 对应的 Docker daemon 镜像加速配置，并在存在 Colima 配置时备份并写入 docker.registry-mirrors。".to_string()
+            "预览模式：将生成 daemon-mirrors.json，并给出合并写入 /etc/docker/daemon.json（仅 registry-mirrors）或 Colima YAML 的安全指引。".to_string()
         };
         return DockerAssistReport {
             os,
             action: clean_action,
             plan_id: probe.recommended_oss_plan,
             executed: execute,
-            ok: true,
+            ok,
             commands_to_run: cmds,
             external_download_urls: vec![],
             managed_tools_installed: vec![],
@@ -840,20 +907,22 @@ pub fn assist_docker_engine_with_home(
             cmds.push("wsl -d Ubuntu -- sudo apt-get update && sudo apt-get install -y docker.io docker-compose-v2".to_string());
             if use_cn {
                 cmds.push(format!(
-                    "wsl -d Ubuntu -- sudo mkdir -p /etc/docker && printf '%s\\n' '{inline_json}' | sudo tee /etc/docker/daemon.json && sudo service docker restart"
+                    "wsl -d Ubuntu -- bash -lc {}",
+                    shell_single_quote(&render_daemon_json_merge_shell(
+                        &inline_json,
+                        "sudo service docker restart",
+                    ))
                 ));
             }
         }
         _ => {
+            cmds.extend(linux_docker_engine_install_commands());
             if use_cn {
-                cmds.push("curl -fsSL https://get.docker.com | bash -s docker --mirror Aliyun".to_string());
-                cmds.push(format!(
-                    "sudo mkdir -p /etc/docker && printf '%s\\n' '{inline_json}' | sudo tee /etc/docker/daemon.json"
+                cmds.push(render_daemon_json_merge_shell(
+                    &inline_json,
+                    "sudo systemctl restart docker",
                 ));
-            } else {
-                cmds.push("curl -fsSL https://get.docker.com | sh".to_string());
             }
-            cmds.push("sudo systemctl enable --now docker && sudo usermod -aG docker \"$USER\"".to_string());
         }
     }
 
@@ -1912,6 +1981,95 @@ mod tests {
         assert!(!report.daemon_mirrors_configured);
         assert_eq!(report.installed_agents, vec!["codex".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mir_03_04_docker_assist_avoids_curl_bash_and_daemon_tee_overwrite() {
+        let report = assist_docker_engine_with_home(
+            false,
+            "oss_default",
+            "china_mainland",
+            Some(4096),
+            Some(2),
+            &[],
+            None,
+            None,
+        );
+        let joined = report.commands_to_run.join("\n");
+        assert!(
+            !joined.contains("get.docker.com")
+                && !joined.contains("| bash")
+                && !joined.contains("| sh"),
+            "MIR-03: must not recommend curl|bash install: {joined}"
+        );
+        assert!(
+            !joined.contains("tee /etc/docker/daemon.json"),
+            "MIR-03: must not tee-overwrite daemon.json: {joined}"
+        );
+        if report.os != "macos" {
+            assert!(
+                joined.contains("registry-mirrors") || joined.contains("apt-get install"),
+                "expected distro install and/or merge script: {joined}"
+            );
+        }
+
+        let mirrors = assist_docker_engine_with_home(
+            false,
+            "configure_mirrors",
+            "china_mainland",
+            None,
+            None,
+            &[],
+            None,
+            None,
+        );
+        let mjoined = mirrors.commands_to_run.join("\n");
+        assert!(
+            !mjoined.contains("tee /etc/docker/daemon.json"),
+            "MIR-03 configure_mirrors must not tee-overwrite: {mjoined}"
+        );
+        assert!(
+            !mjoined.contains("sudo cp <daemon-mirrors.json> /etc/docker/daemon.json"),
+            "MIR-03 must not wholesale-copy over daemon.json: {mjoined}"
+        );
+    }
+
+    #[test]
+    fn mir_04_daemon_mirrors_atomic_write_updates_when_content_differs_and_surfaces_errors() {
+        let tmp = env::temp_dir().join(format!(
+            "wpmmcc-mir04-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let docker_dir = tmp.join("docker");
+        std::fs::create_dir_all(&docker_dir).unwrap();
+        let path = docker_dir.join("daemon-mirrors.json");
+
+        write_daemon_mirrors_file_atomic(&path, &["https://a.example"]).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert!(first.contains("https://a.example"));
+
+        write_daemon_mirrors_file_atomic(&path, &["https://a.example"]).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+
+        write_daemon_mirrors_file_atomic(&path, &["https://b.example"]).unwrap();
+        let second = std::fs::read_to_string(&path).unwrap();
+        assert!(second.contains("https://b.example"));
+        assert!(!second.contains("https://a.example"));
+
+        // Parent path that cannot be created as a directory → surfaced error (no swallow).
+        #[cfg(unix)]
+        {
+            let blocker = tmp.join("blocker-file");
+            std::fs::write(&blocker, b"x").unwrap();
+            let bad = blocker.join("docker").join("daemon-mirrors.json");
+            let err = write_daemon_mirrors_file_atomic(&bad, &["https://c.example"]).unwrap_err();
+            assert!(err.contains("失败"), "unexpected: {err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

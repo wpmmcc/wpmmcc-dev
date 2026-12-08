@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "t09-collab-human-reverify",
+  "result": "pass",
+  "started_at": "2026-12-08T11:57:00Z",
+  "finished_at": "2026-12-08T11:59:06Z",
+  "limits": [
+    "Owner/unit slice only: no Desktop A07 walkthrough, no dual-Agent live clients",
+    "Stable feedback refs remain (source_card_id, source_step); no new global step UUID field",
+    "Document baseline conflict (expected_sha256) pre-existed; Agent editor bypass still out of band",
+    "R4 author+accepter dual-role / cross-surface reverify still open (D2)"
+  ],
+  "counts": {
+    "tests": 2
+  },
+  "notes": [
+    "cargo test -p wpmmcc-core-bus --lib -- t09_human_only_verify_and_cross_card_step_isolation r06_issue_resolve_clears_linked_checklist_step_ticks",
+    "MCP cannot IssueVerify / BoardChecklistToggle / BoardComplete (AuthHumanApprovalRequired)",
+    "Issue resolve clears only linked (card,step); bumps that card revision; copies baseline to fix_baseline_commit",
+    "Same step number on a second card is not cross-wired; human retains reject/approve",
+    "Reinforcement: BoardChecklistToggle with stale expected_revision \u2192 VersionConflict; fresh post-clear revision reticks"
+  ],
+  "task_ids": [
+    "T09"
+  ]
+}

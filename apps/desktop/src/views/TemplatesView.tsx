@@ -5,6 +5,7 @@ import {
   FolderGit2,
   FolderPlus,
   PackageCheck,
+  Play,
   RefreshCw,
   Sparkles,
 } from "lucide-react";
@@ -58,6 +59,71 @@ export default function TemplatesView({
   const [cloudTpls, setCloudTpls] = useState<CloudTemplateItemDto[]>([]);
   const [cloudApiUrl, setCloudApiUrl] = useState("https://api.wpmmcc.dev");
   const [loadingCloud, setLoadingCloud] = useState(false);
+  const [demoBusyId, setDemoBusyId] = useState<string | null>(null);
+  const [demoNote, setDemoNote] = useState<string | null>(null);
+
+  const isDemoTagged = (tpl: OfficialTemplateSummaryDto) =>
+    Array.isArray(tpl.tags) && tpl.tags.some((tag) => tag.toLowerCase() === "demo");
+
+  const handleRunDemo = async (templateId: string) => {
+    setDemoBusyId(templateId);
+    setDemoNote(t("templatesRunDemoRunning"));
+    try {
+      const res = await dispatch(null, {
+        command: "template_demo_run",
+        params: { template_id: templateId },
+      });
+      if (res.ok && res.data && typeof res.data === "object") {
+        const rec = res.data as {
+          demo_run_id?: string;
+          status?: string;
+          status_detail?: string | null;
+          preview_url?: string | null;
+        };
+        const id = rec.demo_run_id ?? templateId;
+        if (rec.status === "ready" && rec.preview_url) {
+          setDemoNote(
+            t("templatesRunDemoReadyWithPreview", {
+              id,
+              url: rec.preview_url,
+            }),
+          );
+        } else if (rec.status === "ready") {
+          setDemoNote(t("templatesRunDemoReady", { id }));
+        } else if (rec.status === "blocked") {
+          setDemoNote(
+            t("templatesRunDemoBlocked", {
+              id,
+              detail: rec.status_detail ?? "engine unavailable",
+            }),
+          );
+        } else if (rec.status === "failed") {
+          setDemoNote(
+            t("templatesRunDemoEnvFailed", {
+              id,
+              detail: rec.status_detail ?? "unknown",
+            }),
+          );
+        } else {
+          setDemoNote(t("templatesRunDemoReady", { id }));
+        }
+      } else {
+        setDemoNote(
+          t("templatesRunDemoFailed", {
+            message: res.error?.message ?? "unknown",
+          }),
+        );
+      }
+    } catch (err) {
+      setDemoNote(
+        t("templatesRunDemoFailed", {
+          message: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      setDemoBusyId(null);
+    }
+  };
 
   const launchWizard = (prefill: WizardTemplatePrefill) => {
     if (onUseTemplateInWizard) {
@@ -311,49 +377,72 @@ export default function TemplatesView({
                   </div>
                   <p className="line-clamp-2 text-[11px] text-slate-600">{tpl.description}</p>
                 </div>
-                {cloudNewer ? (
-                  <button
-                    type="button"
-                    data-testid={`use-cloud-official-upgrade-${tpl.template_id}`}
-                    onClick={() =>
-                      launchWizard({
-                        mode: "official",
-                        profile: cloudNewer.profile,
-                        primaryCategory: cloudNewer.primary_category ?? cat.primaryId,
-                        category: cloudNewer.category ?? cat.subId,
-                        cloudTemplateId: cloudNewer.id,
-                        cloudApiUrl: cloudApiUrl.trim(),
-                        cloudTemplateItem: cloudNewer,
-                      })
-                    }
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-sky-700 px-3 py-1.5 font-medium text-white hover:bg-sky-800"
-                  >
-                    <Cloud className="h-3.5 w-3.5" />
-                    <span>{t("cloudOfficialUseLatestBtn")} (v{cloudNewer.latest_version})</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    data-testid={`use-template-wizard-${tpl.template_id}`}
-                    onClick={() =>
-                      launchWizard({
-                        mode: "official",
-                        profile: tpl.profile,
-                        primaryCategory: tpl.primary_category ?? cat.primaryId,
-                        category: tpl.category ?? cat.subId,
-                        officialTemplateId: tpl.template_id,
-                      })
-                    }
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
-                  >
-                    <FolderPlus className="h-3.5 w-3.5" />
-                    <span>{t("templatesUseInWizardBtn")}</span>
-                  </button>
-                )}
+                <div className="flex flex-col gap-1.5">
+                  {isDemoTagged(tpl) && (
+                    <button
+                      type="button"
+                      data-testid={`run-demo-${tpl.template_id}`}
+                      disabled={demoBusyId === tpl.template_id}
+                      onClick={() => void handleRunDemo(tpl.template_id)}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 font-medium text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      <span>
+                        {demoBusyId === tpl.template_id
+                          ? t("templatesRunDemoRunning")
+                          : t("templatesRunDemoBtn")}
+                      </span>
+                    </button>
+                  )}
+                  {cloudNewer ? (
+                    <button
+                      type="button"
+                      data-testid={`use-cloud-official-upgrade-${tpl.template_id}`}
+                      onClick={() =>
+                        launchWizard({
+                          mode: "official",
+                          profile: cloudNewer.profile,
+                          primaryCategory: cloudNewer.primary_category ?? cat.primaryId,
+                          category: cloudNewer.category ?? cat.subId,
+                          cloudTemplateId: cloudNewer.id,
+                          cloudApiUrl: cloudApiUrl.trim(),
+                          cloudTemplateItem: cloudNewer,
+                        })
+                      }
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-sky-700 px-3 py-1.5 font-medium text-white hover:bg-sky-800"
+                    >
+                      <Cloud className="h-3.5 w-3.5" />
+                      <span>{t("cloudOfficialUseLatestBtn")} (v{cloudNewer.latest_version})</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid={`use-template-wizard-${tpl.template_id}`}
+                      onClick={() =>
+                        launchWizard({
+                          mode: "official",
+                          profile: tpl.profile,
+                          primaryCategory: tpl.primary_category ?? cat.primaryId,
+                          category: tpl.category ?? cat.subId,
+                          officialTemplateId: tpl.template_id,
+                        })
+                      }
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 font-medium text-white hover:bg-slate-800"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5" />
+                      <span>{t("templatesUseInWizardBtn")}</span>
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}
         </div>
+        {demoNote && (
+          <p className="pt-2 text-[11px] text-slate-600" data-testid="templates-demo-note">
+            {demoNote}
+          </p>
+        )}
 
         {/* Cloud Marketplace Section */}
         <div className="space-y-2 border-t border-slate-200 pt-3">

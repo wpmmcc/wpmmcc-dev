@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "t15-managed-env-cli",
+  "result": "pass",
+  "started_at": "2026-12-08T11:20:00Z",
+  "finished_at": "2026-12-08T11:22:00Z",
+  "limits": [
+    "CLI + protocol enum only (SURFACES_CLI_ONLY); Owner UI review/unbind flow deferred",
+    "Association bind/unbind only; delete_volumes still rejected; no runtime stop policy",
+    "T11 registration association UI still deferred"
+  ],
+  "counts": {
+    "commands_added": 2,
+    "cli_parse_tests": 1,
+    "protocol_descriptor_tests": 1
+  },
+  "notes": [
+    "env.managed.bind / env.managed.unbind L1; wpmmcc-dev env managed-bind|managed-unbind",
+    "MCP tool count unchanged (11/0 L3)"
+  ],
+  "task_ids": [
+    "T15",
+    "T11",
+    "B8"
+  ]
+}

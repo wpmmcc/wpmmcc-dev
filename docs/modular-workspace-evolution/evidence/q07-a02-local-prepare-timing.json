@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R1",
+  "environment_code": "mac-dev-colima",
+  "suite": "a02-local-prepare-timing",
+  "result": "pass",
+  "started_at": "2026-12-08T11:23:40Z",
+  "finished_at": "2026-12-08T11:24:11Z",
+  "limits": [
+    "Measures create_demo_run instantiate wall time only — not full A02 time-to-interactive",
+    "Does not claim 20-run operator matrix or signed release",
+    "docker compose config for WordPress blocked without Keyring WP_DB_PASS (not fabricated)",
+    "official-web-vite-api demo tree has no compose file at prepare stage"
+  ],
+  "versions": {
+    "engine": "colima+docker-29.5.2",
+    "os": "macOS-14.8.9",
+    "arch": "x86_64"
+  },
+  "counts": {
+    "packages_timed": 2,
+    "runs_completed": 2,
+    "failures": 0
+  },
+  "notes": [
+    "official-web-vite-api create_demo_run_ms=305 requires_docker=false",
+    "official-web-wordpress-cms create_demo_run_ms=371 requires_docker=true",
+    "Reverify: cargo test -p wpmmcc-pm-engine q07_local_prepare_timing -- --nocapture"
+  ],
+  "task_ids": [
+    "Q07",
+    "T05",
+    "T06",
+    "A02"
+  ]
+}

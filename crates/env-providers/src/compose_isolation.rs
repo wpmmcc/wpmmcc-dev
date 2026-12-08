@@ -158,6 +158,22 @@ fn validate(config: &Value, root: &Path, project: &str) -> Result<(), EnvError> 
             }
         }
     }
+    // H03: privilege / publish-surface policy (shared with cloud-api via recipe-parser).
+    // H08: optionally enforce no-new-privileges + cap_drop ALL when compose opts in via
+    // top-level `x-wpmmcc.enforce_least_privilege: true` (or `x-wpmmcc-security`).
+    let enforce_least_privilege = config
+        .pointer("/x-wpmmcc/enforce_least_privilege")
+        .or_else(|| config.pointer("/x-wpmmcc-security/enforce_least_privilege"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    wpmmcc_recipe_parser::validate_compose_security_with_options(
+        config,
+        Some(&root.to_string_lossy()),
+        wpmmcc_recipe_parser::ComposeSecurityOptions {
+            enforce_least_privilege,
+        },
+    )
+    .map_err(|e| EnvError::Recipe(e.0))?;
     Ok(())
 }
 

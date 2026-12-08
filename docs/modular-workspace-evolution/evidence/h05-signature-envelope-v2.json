@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "h05-signature-envelope-v2",
+  "result": "pass",
+  "started_at": "2026-12-08T14:23:18Z",
+  "finished_at": "2026-12-08T14:26:08Z",
+  "limits": [
+    "dedicated official signing key and gray rollout still open",
+    "legacy v2 packages accept is_official coverage only (owner_id/visibility not covered until resign as v2.1)"
+  ],
+  "counts": {
+    "tests": 5
+  },
+  "notes": [
+    "acquire/CDN emit wpmmcc-cloud-tpl-v2.1 covering is_official+owner_id+visibility; acquire JSON and CDN headers wire owner_id/visibility claims",
+    "core-bus prefers v2.1 verify, falls back to v2 (is_official only) for already-signed packages, then v1 install-only never official",
+    "flip owner_id/visibility/is_official without resign fails closed on wired acquire/CDN path",
+    "unit: h05_signature_v2_covers_is_official_flip_fail_closed",
+    "unit: h05_signature_v2_1_owner_visibility_flip_fail_closed",
+    "unit: h05_acquire_cdn_signature_v2_1_owner_visibility_flip_fail_closed",
+    "unit: h05_signature_v2_flip_is_official_fail_closed_v1_never_official",
+    "unit: h05_signature_v2_1_owner_visibility_flip_fail_closed_v2_fallback"
+  ],
+  "task_ids": [
+    "H05"
+  ]
+}

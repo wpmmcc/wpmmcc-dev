@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "t15-managed-env-owner-ui",
+  "result": "pass",
+  "started_at": "2026-12-08T14:10:33Z",
+  "finished_at": "2026-12-08T14:11:27Z",
+  "limits": [
+    "Desktop ManagedEnvPanel bind + unbind-with-review via Owner bridge only; no env instance list API; no runtime stop/retain; no volume delete; T14 contrast UI still deferred; MCP stays 11/0"
+  ],
+  "counts": {
+    "tests": 4
+  },
+  "notes": [
+    "env.managed.bind|unbind promoted to SURFACES_UI_CLI",
+    "ConfirmL3Modal review checklist asserts delete_volumes=false",
+    "focused: node --test apps/desktop/tests/managedEnvPanel.test.mjs; cargo test -p wpmmcc-protocol --lib -- t14_t15_cli_only"
+  ],
+  "task_ids": [
+    "T15"
+  ]
+}

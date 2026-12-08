@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R1",
+  "environment_code": "mac-dev-colima",
+  "suite": "a02-demo-app-db",
+  "result": "pass",
+  "started_at": "2026-12-08T11:23:40Z",
+  "finished_at": "2026-12-08T11:24:11Z",
+  "limits": [
+    "Local create_demo_run prepare timing only (not full 20-run operator matrix)",
+    "docker compose config not timed — WP_DB_PASS missing from Keyring (honest skip, not fabricated)",
+    "No time-to-interactive / hot-cache matrix yet",
+    "Does not prove CI Runner or signed release"
+  ],
+  "versions": {
+    "engine": "colima+docker-29.5.2",
+    "os": "macOS-14.8.9",
+    "arch": "x86_64"
+  },
+  "counts": {
+    "runs_planned": 20,
+    "runs_completed": 1,
+    "failures": 0,
+    "create_demo_run_ms": 371
+  },
+  "notes": [
+    "template=official-web-wordpress-cms create_demo_run_ms=371 requires_docker=true",
+    "compose file deploy/docker-compose.yml present; config blocked without WP_DB_PASS",
+    "Do not parallel batch2∥beginner on one Mac (Q06)",
+    "Full A02 TTI matrix still open; see q07-a02-local-prepare-timing.json"
+  ],
+  "task_ids": [
+    "Q07",
+    "T05",
+    "T06"
+  ]
+}

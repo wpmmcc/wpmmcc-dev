@@ -17,7 +17,7 @@ use walkdir::WalkDir;
 use wpmmcc_pm_engine::fs_atomic::TempFileGuard;
 use wpmmcc_pm_engine::{
     atomic_write_json, checkpoint, create_dir_in_sandbox, is_secret_env_filename,
-    is_workspace_excluded, normalize_safe_rel_path, remove_file_in_sandbox,
+    is_workspace_excluded, normalize_workspace_rel_path, remove_file_in_sandbox,
     resolve_sandbox_path_no_symlink,
 };
 use wpmmcc_protocol::{
@@ -263,7 +263,7 @@ pub fn extract_sync_manifest_from_bytes(bundle_bytes: &[u8]) -> Result<SyncManif
         let raw_path = entry
             .path()
             .map_err(|e| P2pError::SyncBundle(format!("读取归档路径失败: {e}")))?;
-        let norm = normalize_safe_rel_path(&raw_path)?;
+        let norm = normalize_workspace_rel_path(&raw_path)?;
         if kind.is_file() && norm == "sync-manifest.json" {
             let buf = read_bounded_json_entry(entry, bounds.max_metadata_json_bytes, &norm)?;
             let manifest: SyncManifest = serde_json::from_slice(&buf)?;
@@ -311,7 +311,7 @@ pub fn extract_sync_manifest_from_path(bundle_path: &Path) -> Result<SyncManifes
         let raw_path = entry
             .path()
             .map_err(|e| P2pError::SyncBundle(format!("读取归档路径失败: {e}")))?;
-        let norm = normalize_safe_rel_path(&raw_path)?;
+        let norm = normalize_workspace_rel_path(&raw_path)?;
         if kind.is_file() && norm == "sync-manifest.json" {
             let buf = read_bounded_json_entry(entry, bounds.max_metadata_json_bytes, &norm)?;
             let manifest: SyncManifest = serde_json::from_slice(&buf)?;
@@ -929,7 +929,7 @@ pub fn pack_sync_bundle_with_options(
     // excluding any resurrected, ignored, untracked, or protected path.
     let start_idx = opts.tombstones.len().saturating_sub(MAX_SYNC_TOMBSTONES);
     for tomb in &opts.tombstones[start_idx..] {
-        let Ok(safe_rel) = normalize_safe_rel_path(Path::new(&tomb.path)) else {
+        let Ok(safe_rel) = normalize_workspace_rel_path(Path::new(&tomb.path)) else {
             continue;
         };
         if summary.manifest.files.contains_key(&safe_rel)
@@ -1093,7 +1093,7 @@ fn allocate_conflict_copy_path(
         } else {
             format!("{base}-{idx}")
         };
-        let safe_cand = normalize_safe_rel_path(Path::new(&candidate))
+        let safe_cand = normalize_workspace_rel_path(Path::new(&candidate))
             .map_err(|e| P2pError::Security(e.to_string()))?;
         let abs = resolve_sandbox_path_no_symlink(canonical_root, &safe_cand)
             .map_err(|e| P2pError::Security(e.to_string()))?;
@@ -1278,7 +1278,7 @@ fn parse_and_validate_bundle_pass1(
             let raw_path = entry
                 .path()
                 .map_err(|e| P2pError::SyncBundle(format!("读取归档路径失败: {e}")))?;
-            let norm = normalize_safe_rel_path(&raw_path)?;
+            let norm = normalize_workspace_rel_path(&raw_path)?;
             if kind.is_dir() {
                 continue;
             }
@@ -1317,7 +1317,7 @@ fn parse_and_validate_bundle_pass1(
                         bounds.max_file_bytes
                     )));
                 }
-                let safe_rel = normalize_safe_rel_path(Path::new(rel))?;
+                let safe_rel = normalize_workspace_rel_path(Path::new(rel))?;
                 if !incoming_rel_paths.insert(safe_rel.clone()) {
                     return Err(P2pError::SyncBundle(format!(
                         "SYNC_BUNDLE_INTEGRITY: 同步包包含重复文件路径 `{safe_rel}`"
@@ -1396,7 +1396,7 @@ fn parse_and_validate_bundle_pass1(
     let mut deleted_candidates = Vec::with_capacity(deleted_raw.len());
     let mut deleted_seen = BTreeSet::new();
     for raw_del in deleted_raw {
-        let safe_rel = normalize_safe_rel_path(Path::new(&raw_del))
+        let safe_rel = normalize_workspace_rel_path(Path::new(&raw_del))
             .map_err(|e| P2pError::Security(e.to_string()))?;
         if incoming_rel_paths.contains(&safe_rel) {
             return Err(P2pError::SyncBundle(format!(
@@ -1410,14 +1410,14 @@ fn parse_and_validate_bundle_pass1(
 
     let mut untracked_from_bundle = Vec::with_capacity(untracked_raw.len());
     for raw_u in untracked_raw {
-        let safe_rel = normalize_safe_rel_path(Path::new(&raw_u))
+        let safe_rel = normalize_workspace_rel_path(Path::new(&raw_u))
             .map_err(|e| P2pError::Security(e.to_string()))?;
         untracked_from_bundle.push(safe_rel);
     }
 
     let mut tombstones = BTreeMap::new();
     for t in tombstones_raw {
-        if let Ok(safe_rel) = normalize_safe_rel_path(Path::new(&t.path)) {
+        if let Ok(safe_rel) = normalize_workspace_rel_path(Path::new(&t.path)) {
             tombstones.insert(
                 safe_rel.clone(),
                 TombstoneEntry {
@@ -1498,7 +1498,7 @@ fn plan_sync_bundle_against_workspace(
 
     // S-05 + N-03 + F-02: Verify omitted baseline files!
     for (rel, expected_entry) in &parsed.manifest.files {
-        let safe_rel = normalize_safe_rel_path(Path::new(rel))
+        let safe_rel = normalize_workspace_rel_path(Path::new(rel))
             .map_err(|e| P2pError::Security(e.to_string()))?;
         if parsed.incoming_rel_paths.contains(&safe_rel) || is_protected_sync_target(&safe_rel) {
             continue;
@@ -2198,11 +2198,11 @@ pub fn apply_sync_bundle_with_options(
                 let raw_path = entry
                     .path()
                     .map_err(|e| P2pError::SyncBundle(format!("读取归档路径失败: {e}")))?;
-                let norm = normalize_safe_rel_path(&raw_path)?;
+                let norm = normalize_workspace_rel_path(&raw_path)?;
                 let Some(rel) = norm.strip_prefix("files/") else {
                     continue;
                 };
-                let safe_rel = normalize_safe_rel_path(Path::new(rel))?;
+                let safe_rel = normalize_workspace_rel_path(Path::new(rel))?;
                 let Some(wp) = plan.write_plans.get(&safe_rel) else {
                     continue;
                 };
@@ -2304,7 +2304,7 @@ fn scan_syncable_workspace(
             continue;
         }
         if entry.file_type().is_file() {
-            let safe_rel = normalize_safe_rel_path(rel)?;
+            let safe_rel = normalize_workspace_rel_path(rel)?;
             let verified = resolve_sandbox_path_no_symlink(&canonical_root, &safe_rel)
                 .map_err(|e| P2pError::Security(e.to_string()))?;
             collected.push((safe_rel, verified));

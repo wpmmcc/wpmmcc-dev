@@ -879,4 +879,103 @@ mod tests {
             None
         );
     }
+
+    /// Dedicated Nightly/Q04 service prefix — never reuse production `dev.wpmmcc.app`.
+    const Q04_TEST_SERVICE_PREFIX: &str = "dev.wpmmcc.app.q04-smoke";
+
+    fn q04_require_real_keyring() -> bool {
+        matches!(
+            std::env::var("WPMMCC_Q04_REQUIRE_KEYRING").ok().as_deref(),
+            Some("1") | Some("true") | Some("TRUE")
+        )
+    }
+
+    /// Q04 · real OS keyring write/read/delete on a dedicated test service name.
+    ///
+    /// - Does **not** touch production `dev.wpmmcc.app.*` user entries.
+    /// - Asserts unavailable/fail-closed paths never create plaintext `secrets-fallback.json`
+    ///   (mock path always; real path also checks the temp fallback file stays absent).
+    /// - Soft-skips when the host keyring is unavailable unless `WPMMCC_Q04_REQUIRE_KEYRING=1`
+    ///   (Nightly should set that on runners with keyring deps).
+    #[test]
+    fn q04_os_keyring_smoke_write_read_delete_no_plaintext_fallback() {
+        let dir = DirGuard::new("q04-os-keyring");
+        let fallback_vault = dir.0.join("secrets-fallback.json");
+        let run_id = Uuid::new_v4().simple().to_string();
+        let value = format!("q04-smoke-{run_id}");
+
+        // Always re-assert mock fail-closed: unavailable backend must not write plaintext fallback.
+        let locked = MockKeyring {
+            unavailable: true,
+            store: Mutex::new(BTreeMap::new()),
+        };
+        let err = keyring_set_with_driver(
+            &locked,
+            Q04_TEST_SERVICE_PREFIX,
+            &fallback_vault,
+            "q04_fixture",
+            "q04",
+            "SMOKE_TOKEN",
+            &value,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, PmError::KeyringUnavailable(msg) if msg.contains("WPMMCC_SECRET_BACKEND=file")),
+            "expected KeyringUnavailable mentioning WPMMCC_SECRET_BACKEND=file, got {err:?}"
+        );
+        assert!(
+            !fallback_vault.exists(),
+            "unavailable keyring must never create plaintext secrets-fallback.json"
+        );
+
+        let backend = SecretBackend::OsKeyring {
+            service_prefix: Q04_TEST_SERVICE_PREFIX.to_string(),
+            fallback_vault: fallback_vault.clone(),
+        };
+        assert_eq!(backend.backend_kind(), "os_keyring");
+
+        // Public account-secret API → service `{prefix}.__cloud_account__`, account `cloud:{key}`.
+        let account_key = format!("q04_smoke_{run_id}");
+        let _ = backend.delete_account_secret(&account_key);
+
+        match backend.set_account_secret(&account_key, &value) {
+            Ok(()) => {}
+            Err(PmError::KeyringUnavailable(_)) if !q04_require_real_keyring() => {
+                eprintln!(
+                    "q04 soft-skip: OS keyring unavailable (set WPMMCC_Q04_REQUIRE_KEYRING=1 to fail)"
+                );
+                return;
+            }
+            Err(err) => panic!("q04 real keyring set failed: {err:?}"),
+        }
+
+        assert!(
+            !fallback_vault.exists(),
+            "successful OS keyring write must not create plaintext secrets-fallback.json"
+        );
+
+        let got = backend
+            .get_account_secret(&account_key)
+            .expect("q04 get after set");
+        assert_eq!(got.as_deref(), Some(value.as_str()));
+
+        backend
+            .delete_account_secret(&account_key)
+            .expect("q04 delete");
+        assert_eq!(
+            backend
+                .get_account_secret(&account_key)
+                .expect("q04 get after delete"),
+            None
+        );
+        assert!(
+            !fallback_vault.exists(),
+            "delete path must not create plaintext secrets-fallback.json"
+        );
+
+        // Idempotent delete on the dedicated test service.
+        backend
+            .delete_account_secret(&account_key)
+            .expect("q04 idempotent delete");
+    }
 }

@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-library",
+  "suite": "q03-local-sshd-hostkey",
+  "result": "pass",
+  "started_at": "2026-12-08T10:20:35Z",
+  "finished_at": "2026-12-08T10:20:35Z",
+  "limits": [
+    "In-process russh server only — not GitHub runner sshd",
+    "Deploy/rollback, bad password, and no-Docker ACL still pending for full Q03",
+    "T11 UI registration/Keyring association and private project mapping still pending"
+  ],
+  "versions": {
+    "harness": "russh-in-process-mock"
+  },
+  "run_link": "scripts/verify-q03-local-sshd.py",
+  "counts": {
+    "library_cases": 2
+  },
+  "notes": [
+    "russh mock: pinned probe OK; unpinned observes FP and auth_attempts=0",
+    "mismatch maps to REMOTE_HOST_KEY_MISMATCH"
+  ],
+  "task_ids": [
+    "Q03",
+    "T11",
+    "TA-04"
+  ]
+}

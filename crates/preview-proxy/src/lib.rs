@@ -449,8 +449,10 @@ fn rewrite_proxy_origin_to_upstream(raw: &str, proxy_port: u16, upstream_base: &
     let candidates = [
         format!("http://127.0.0.1:{proxy_port}"),
         format!("http://localhost:{proxy_port}"),
+        format!("http://[::1]:{proxy_port}"),
         format!("https://127.0.0.1:{proxy_port}"),
         format!("https://localhost:{proxy_port}"),
+        format!("https://[::1]:{proxy_port}"),
     ];
     for prefix in &candidates {
         if lower.starts_with(prefix) {
@@ -465,6 +467,56 @@ fn rewrite_proxy_origin_to_upstream(raw: &str, proxy_port: u16, upstream_base: &
         }
     }
     None
+}
+
+/// RUN-03: only accept Host values that target this preview proxy (DNS-rebinding defense).
+fn is_allowed_preview_host(host_header: &str, proxy_port: u16) -> bool {
+    let h = host_header.trim();
+    let allowed = [
+        format!("127.0.0.1:{proxy_port}"),
+        format!("localhost:{proxy_port}"),
+        format!("[::1]:{proxy_port}"),
+    ];
+    allowed.iter().any(|a| h.eq_ignore_ascii_case(a))
+}
+
+/// RUN-03: WebSocket / browser Origin must also target this preview proxy when present.
+fn is_allowed_preview_origin(origin: &str, proxy_port: u16) -> bool {
+    let o = origin.trim();
+    let allowed = [
+        format!("http://127.0.0.1:{proxy_port}"),
+        format!("http://localhost:{proxy_port}"),
+        format!("http://[::1]:{proxy_port}"),
+        format!("https://127.0.0.1:{proxy_port}"),
+        format!("https://localhost:{proxy_port}"),
+        format!("https://[::1]:{proxy_port}"),
+    ];
+    allowed.iter().any(|a| o.eq_ignore_ascii_case(a))
+}
+
+fn extract_http_header_value<'a>(header_block: &'a str, name: &str) -> Option<&'a str> {
+    for line in header_block.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((n, v)) = line.split_once(':')
+            && n.trim().eq_ignore_ascii_case(name)
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+const MISDIRECTED_REQUEST_RESPONSE: &[u8] =
+    b"HTTP/1.1 421 Misdirected Request\r\nContent-Length: 19\r\nConnection: close\r\n\r\nMisdirected Request";
+
+fn misdirected_request_response() -> Response {
+    Response::builder()
+        .status(StatusCode::MISDIRECTED_REQUEST)
+        .header(axum::http::header::CONNECTION, "close")
+        .body(Body::from("Misdirected Request"))
+        .unwrap_or_else(|_| Response::new(Body::from("Misdirected Request")))
 }
 
 fn rewrite_upstream_location_to_relative(raw: &str, upstream_base: &str) -> String {
@@ -538,7 +590,19 @@ async fn dispatch_incoming_connection(
 
     if let Some(end) = header_end {
         let header_str = String::from_utf8_lossy(&buf[..end]);
+        // RUN-03: reject DNS-rebinding Host before HTTP/WS handling.
+        let host = extract_http_header_value(&header_str, "host").unwrap_or("");
+        if !is_allowed_preview_host(host, proxy_port) {
+            let _ = stream.write_all(MISDIRECTED_REQUEST_RESPONSE).await;
+            return;
+        }
         if is_websocket_upgrade_request(&header_str) {
+            if let Some(origin) = extract_http_header_value(&header_str, "origin")
+                && !is_allowed_preview_origin(origin, proxy_port)
+            {
+                let _ = stream.write_all(MISDIRECTED_REQUEST_RESPONSE).await;
+                return;
+            }
             proxy_websocket_tunnel(stream, &buf[..end], &buf[end..], &upstream_base, proxy_port)
                 .await;
             return;
@@ -653,6 +717,27 @@ async fn ingest_telemetry(
 async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {
     touch_instant(&state.last_activity);
     let (parts, body) = req.into_parts();
+    // RUN-03 defense-in-depth (accept path also checks Host before handing to Axum).
+    if let Some(host) = parts
+        .headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !is_allowed_preview_host(host, state.proxy_port) {
+            return misdirected_request_response();
+        }
+    } else {
+        return misdirected_request_response();
+    }
+    if let Some(origin) = parts
+        .headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        && !is_allowed_preview_origin(origin, state.proxy_port)
+    {
+        return misdirected_request_response();
+    }
+
     let path_query = parts
         .uri
         .path_and_query()
@@ -2742,6 +2827,64 @@ port = 41002
             "expected proxy_upstream_body_error event: {:?}",
             summary.recent_events
         );
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn run03_preview_host_and_origin_allowlist() {
+        assert!(is_allowed_preview_host("127.0.0.1:18123", 18123));
+        assert!(is_allowed_preview_host("localhost:18123", 18123));
+        assert!(is_allowed_preview_host("[::1]:18123", 18123));
+        assert!(!is_allowed_preview_host("evil.example", 18123));
+        assert!(!is_allowed_preview_host("127.0.0.1:9999", 18123));
+        assert!(!is_allowed_preview_host("127.0.0.1.evil.com:18123", 18123));
+
+        assert!(is_allowed_preview_origin("http://127.0.0.1:18123", 18123));
+        assert!(is_allowed_preview_origin("http://localhost:18123", 18123));
+        assert!(!is_allowed_preview_origin("http://localhost:18123/path", 18123));
+        assert!(!is_allowed_preview_origin("http://evil.example", 18123));
+        assert!(!is_allowed_preview_origin("http://127.0.0.1.evil.com:18123", 18123));
+    }
+
+    #[tokio::test]
+    async fn run03_rejects_dns_rebinding_host_with_421() {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let app = Router::new().route(
+                "/",
+                axum::routing::get(|| async { StatusCode::OK }),
+            );
+            let _ = axum::serve(upstream, app).await;
+        });
+
+        let server = PreviewProxyServer::start(format!("http://{upstream_addr}"))
+            .await
+            .unwrap();
+        let proxy_url = server.proxy_url.clone();
+        let proxy_port = reqwest::Url::parse(&proxy_url).unwrap().port().unwrap();
+
+        let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
+            .await
+            .unwrap();
+        let req = "GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n";
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = vec![0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            resp.starts_with("HTTP/1.1 421"),
+            "DNS-rebinding Host must yield 421, got: {resp}"
+        );
+
+        // Happy path: correct Host still works.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ok = client.get(&proxy_url).send().await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
 
         server.shutdown();
     }

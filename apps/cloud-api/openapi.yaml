@@ -841,6 +841,12 @@ paths:
           required: false
           schema:
             type: string
+        - name: primary_category
+          in: query
+          required: false
+          description: Two-tier primary category filter (COMP-05)
+          schema:
+            type: string
         - name: category
           in: query
           required: false
@@ -860,6 +866,21 @@ paths:
         - name: q
           in: query
           required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: PERF-02 keyset page size (default 50, max 100)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque keyset cursor from a prior next_cursor
           schema:
             type: string
       responses:
@@ -907,6 +928,8 @@ paths:
           $ref: "#/components/responses/ErrorQuotaExceeded"
         "409":
           $ref: "#/components/responses/ErrorConflict"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
@@ -999,6 +1022,8 @@ paths:
           $ref: "#/components/responses/ErrorQuotaExceeded"
         "409":
           $ref: "#/components/responses/ErrorConflict"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
@@ -1007,7 +1032,11 @@ paths:
       tags: [Templates]
       summary: Publish a new SemVer version for an existing user-owned template
       operationId: publishTemplateVersion
-      description: The raw or Base64-decoded package limit is 64 MiB. The full JSON request may be at most 90,527,064 bytes.
+      description: |
+        The raw or Base64-decoded package limit is 64 MiB. The full JSON request may be at most 90,527,064 bytes.
+        Pre-body gate runs authenticate → paid membership → publish-upload rate-limit →
+        **template ownership** before buffering the body (PUB-02-OWN). Non-owners receive 401
+        without consuming a declared Content-Length body (Expect: 100-continue).
       security:
         - BearerAuth: []
       parameters:
@@ -1033,6 +1062,17 @@ paths:
           required: false
           schema:
             type: string
+        - name: X-Wpmmcc-Version-Rollout
+          in: header
+          required: false
+          description: |
+            H05 / PUB-07 rollout gate. `full` promotes latest_version for all grantees;
+            `gray` stores the version without promoting. For designated_paid templates,
+            missing/empty defaults to gray (fail-closed — scan-pass does not auto-push).
+            free_public defaults to full when omitted. JSON body field `rollout` is an alternative.
+          schema:
+            type: string
+            enum: [full, gray]
       requestBody:
         required: true
         content:
@@ -1062,6 +1102,8 @@ paths:
           $ref: "#/components/responses/ErrorNotFound"
         "409":
           $ref: "#/components/responses/ErrorConflict"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
@@ -1093,6 +1135,8 @@ paths:
           $ref: "#/components/responses/ErrorQuotaExceeded"
         "404":
           $ref: "#/components/responses/ErrorNotFound"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
@@ -1133,6 +1177,101 @@ paths:
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
+  /v1/templates/{id}/grants/revoke:
+    post:
+      tags: [Templates]
+      summary: Author-revoke a designated template grant (sets revoked_at; subsequent acquire refuses)
+      operationId: revokeTemplateGrant
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokeGrantReq"
+      responses:
+        "200":
+          description: Grant revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeGrantResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/templates/{id}/delist:
+    post:
+      tags: [Templates]
+      summary: Author-delist a template (sets status=suspended; remembers prior status/review for relist)
+      operationId: delistTemplate
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Template delisted (suspended)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DelistTemplateResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/templates/{id}/relist:
+    post:
+      tags: [Templates]
+      summary: Author re-list a delisted template (restores prior status/review; never auto-approves)
+      operationId: relistTemplate
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Template re-listed with restored prior status/review
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RelistTemplateResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorForbidden"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
   /v1/templates/{id}/invite-codes:
     post:
       tags: [Templates]
@@ -1167,6 +1306,8 @@ paths:
           $ref: "#/components/responses/ErrorQuotaExceeded"
         "404":
           $ref: "#/components/responses/ErrorNotFound"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
@@ -1274,11 +1415,25 @@ paths:
           schema:
             type: integer
             format: int64
+          description: Unix expiry (acquire issues ~120s TTL); covered by CDN HMAC
+        - name: uid
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Acquiring user id bound into CDN HMAC (empty for anonymous free_public)
+        - name: n
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Per-acquire nonce bound into CDN HMAC; missing/empty rejected fail-closed
         - name: sig
           in: query
           required: true
           schema:
             type: string
+          description: Base64url(HMAC-SHA256) over "{id}|{version}|{exp}|{uid}|{n}"
       responses:
         "200":
           description: Raw ZSTD `.tplpkg` archive bytes with verification headers
@@ -1290,6 +1445,19 @@ paths:
               schema:
                 type: string
             X-Template-Public-Key:
+              schema:
+                type: string
+            X-Template-Is-Official:
+              schema:
+                type: string
+                enum: ["true", "false"]
+            X-Template-Owner-Id:
+              schema:
+                type: string
+            X-Template-Visibility:
+              schema:
+                type: string
+            X-Template-Version:
               schema:
                 type: string
           content:
@@ -1754,7 +1922,11 @@ paths:
       tags: [Admin]
       summary: Publish a new official template from JSON base64 payload
       operationId: adminPublishOfficialTemplate
-      description: The decoded package limit is 64 MiB. The full JSON request may be at most 90,527,064 bytes.
+      description: |
+        The decoded package limit is 64 MiB. The full JSON request may be at most 90,527,064 bytes.
+        Pre-body gate authenticates admin (session or X-Admin-Secret) and rejects oversized
+        Content-Length before buffering. Community paid-membership / published-template quota
+        is intentionally skipped for official/admin publish (system-owned templates).
       security:
         - AdminSecretAuth: []
         - AdminSecretAuth: []
@@ -1794,7 +1966,11 @@ paths:
       tags: [Admin]
       summary: Publish a new official template from raw ZSTD binary upload
       operationId: adminUploadOfficialTemplate
-      description: The raw compressed package may be at most 64 MiB (67,108,864 bytes).
+      description: |
+        The raw compressed package may be at most 64 MiB (67,108,864 bytes).
+        Pre-body gate authenticates admin and rejects oversized Content-Length before buffering.
+        Community paid-membership / published-template quota is intentionally skipped for
+        official/admin publish (system-owned templates; not charged against the 100-template cap).
       security:
         - AdminSecretAuth: []
         - AdminSecretAuth: []
@@ -1886,7 +2062,10 @@ paths:
       tags: [Admin]
       summary: Publish a new SemVer version for an official template
       operationId: adminPublishOfficialVersion
-      description: The raw or Base64-decoded package limit is 64 MiB. The full JSON request may be at most 90,527,064 bytes.
+      description: |
+        The raw or Base64-decoded package limit is 64 MiB. The full JSON request may be at most 90,527,064 bytes.
+        Pre-body gate authenticates admin and rejects oversized Content-Length before buffering.
+        Community paid-membership / published-template quota is intentionally skipped.
       security:
         - AdminSecretAuth: []
         - AdminSecretAuth: []
@@ -2930,7 +3109,7 @@ components:
 
     SignedRegistryEnvelope:
       type: object
-      required: [version, asset_kind, payload_json, signature_b64]
+      required: [version, asset_kind, payload_json, signature_b64, key_id, expires_at]
       properties:
         version:
           type: string
@@ -2940,6 +3119,12 @@ components:
           type: string
         signature_b64:
           type: string
+        key_id:
+          type: string
+          description: SHA-256 hex of the Track-B Ed25519 public key (H06 registry envelope metadata)
+        expires_at:
+          type: string
+          description: Envelope expiry (`unix:<secs>` or RFC3339); clients fail closed when past
 
     RegistryBundleResp:
       type: object
@@ -3696,6 +3881,7 @@ components:
         - description
         - created_at
         - is_official
+        - primary_category
         - category
         - tags
         - license
@@ -3723,6 +3909,9 @@ components:
           type: string
         is_official:
           type: boolean
+        primary_category:
+          type: string
+          description: Two-tier primary category (COMP-05)
         category:
           type: string
         tags:
@@ -3736,7 +3925,7 @@ components:
 
     TemplatesListResp:
       type: object
-      required: [ok, templates]
+      required: [ok, templates, has_more, limit]
       properties:
         ok:
           type: boolean
@@ -3744,6 +3933,16 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/TemplateCatalogItem"
+        next_cursor:
+          type: string
+          nullable: true
+          description: Opaque keyset cursor for the next page (absent/null when has_more is false)
+        has_more:
+          type: boolean
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
 
     ScanReport:
       type: object
@@ -3809,6 +4008,10 @@ components:
           format: byte
         validation_bundle:
           $ref: "#/components/schemas/TemplateValidationBundle"
+        primary_category:
+          type: string
+          nullable: true
+          description: Two-tier primary category (COMP-05)
         category:
           type: string
           nullable: true
@@ -3848,6 +4051,10 @@ components:
           format: byte
         validation_bundle:
           $ref: "#/components/schemas/TemplateValidationBundle"
+        primary_category:
+          type: string
+          nullable: true
+          description: Two-tier primary category (COMP-05)
         category:
           type: string
           nullable: true
@@ -3870,6 +4077,7 @@ components:
         - template_id
         - is_official
         - visibility
+        - primary_category
         - category
         - tags
         - license
@@ -3888,6 +4096,9 @@ components:
           type: boolean
         visibility:
           type: string
+        primary_category:
+          type: string
+          description: Two-tier primary category (COMP-05)
         category:
           type: string
         tags:
@@ -3926,6 +4137,12 @@ components:
           format: byte
         validation_bundle:
           $ref: "#/components/schemas/TemplateValidationBundle"
+        rollout:
+          type: string
+          enum: [full, gray]
+          description: |
+            PUB-07: promote (`full`) or store-only (`gray`). designated_paid defaults to gray
+            when omitted so scan-pass does not auto-push to all authorized users.
 
     TemplateValidationBundle:
       type: object
@@ -4025,12 +4242,23 @@ components:
           type: boolean
         template_id:
           type: string
+        rollout:
+          type: string
+          enum: [full, gray]
+          description: Effective PUB-07 rollout decision
+        promoted:
+          type: boolean
+          description: Whether templates.latest_version was rewritten to this version
         is_official:
           type: boolean
           nullable: true
         visibility:
           type: string
           nullable: true
+        primary_category:
+          type: string
+          nullable: true
+          description: Two-tier primary category (COMP-05)
         category:
           type: string
           nullable: true
@@ -4079,13 +4307,67 @@ components:
         skipped_unpaid:
           type: integer
 
+    RevokeGrantReq:
+      type: object
+      properties:
+        grantee_user_id:
+          type: string
+          nullable: true
+        email:
+          type: string
+          nullable: true
+      description: Provide grantee_user_id and/or email (at least one required)
+
+    RevokeGrantResp:
+      type: object
+      required: [ok, template_id, grantee_user_id, revoked_at]
+      properties:
+        ok:
+          type: boolean
+        template_id:
+          type: string
+        grantee_user_id:
+          type: string
+        revoked_at:
+          type: string
+
+    DelistTemplateResp:
+      type: object
+      required: [ok, template_id, status]
+      properties:
+        ok:
+          type: boolean
+        template_id:
+          type: string
+        status:
+          type: string
+          enum: [suspended]
+
+    RelistTemplateResp:
+      type: object
+      required: [ok, template_id, status, review_status]
+      properties:
+        ok:
+          type: boolean
+        template_id:
+          type: string
+        status:
+          type: string
+          description: Restored pre-delist status (e.g. active or pending_review); never upgraded past prior review
+        review_status:
+          type: string
+          description: Restored pre-delist review_status (pending_review stays pending_review)
+
     CreateInviteCodeReq:
       type: object
       properties:
         max_uses:
           type: integer
           format: int64
+          minimum: 1
+          maximum: 10000
           default: 10000
+          description: STAB-06 — identical 1..=10000 range on SQLite and PostgreSQL
         code:
           type: string
           nullable: true
@@ -4144,6 +4426,9 @@ components:
         - ok
         - template_id
         - version
+        - is_official
+        - owner_id
+        - visibility
         - package_sha256
         - package_signature_b64
         - registry_public_key_b64
@@ -4156,10 +4441,24 @@ components:
           type: string
         version:
           type: string
+        is_official:
+          type: boolean
+          description: Covered by Ed25519 envelope wpmmcc-cloud-tpl-v2.1
+        owner_id:
+          type: string
+          description: Template owner user id; covered by envelope v2.1
+        visibility:
+          type: string
+          description: Template visibility; covered by envelope v2.1
+        primary_category:
+          type: string
+        category:
+          type: string
         package_sha256:
           type: string
         package_signature_b64:
           type: string
+          description: Ed25519 signature over wpmmcc-cloud-tpl-v2.1 canonical bytes
         registry_public_key_b64:
           type: string
         expires_at:
@@ -4365,6 +4664,7 @@ components:
         - package_sha256
         - description
         - is_official
+        - primary_category
         - category
         - tags
         - created_at
@@ -4399,6 +4699,9 @@ components:
           type: string
         is_official:
           type: boolean
+        primary_category:
+          type: string
+          description: Two-tier primary category (COMP-05)
         category:
           type: string
         tags:

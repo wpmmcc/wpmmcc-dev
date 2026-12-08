@@ -14,7 +14,8 @@ use wpmmcc_protocol::{
 use crate::{
     EMBEDDED_CAPABILITY_CATALOG_JSON, MirrorHealthState, MirrorOutcome, MirrorsManifest,
     RuntimeError, canonical_mirror_health_key, current_unix_secs, is_mirror_tripped,
-    is_safe_mirror_url, is_valid_sha256_hex, load_mirror_health, load_mirrors_manifest,
+    is_loopback_or_https_mirror, is_safe_mirror_url, is_valid_sha256_hex, load_mirror_health,
+    load_mirrors_manifest,
     mirror_health_path_from_override, normalize_mirror_preset, order_candidates_by_health,
     parse_and_validate_capability_catalog, record_mirror_outcome, resolve_catalog_url,
     resolve_effective_region_with_source, select_best_healthy_candidate,
@@ -604,9 +605,7 @@ fn provider_url_for_capability(
 }
 
 fn is_loopback_or_https(url: &str) -> bool {
-    url.starts_with("http://127.0.0.1")
-        || url.starts_with("http://localhost")
-        || is_safe_mirror_url(url)
+    is_loopback_or_https_mirror(url)
 }
 
 async fn fetch_json_timed(

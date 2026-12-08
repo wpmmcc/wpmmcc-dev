@@ -50,6 +50,9 @@ import CommandPalette from "./shell/CommandPalette";
 import HomeView from "./views/HomeView";
 import TemplatesView from "./views/TemplatesView";
 import MachineView, { type MachineSubTab } from "./views/MachineView";
+import ContainersView from "./views/ContainersView";
+import ServersView from "./views/ServersView";
+import AgentsView from "./views/AgentsView";
 import AccountView from "./views/AccountView";
 import SettingsView from "./views/SettingsView";
 import ProjectViews from "./views/ProjectViews";
@@ -391,12 +394,7 @@ export default function App() {
       return;
     }
     if (action === "agents") {
-      if (projectDir.trim()) {
-        setLocation({ kind: "project", view: "issues" });
-      } else {
-        setMachineTab("runtimes");
-        setLocation({ kind: "global", view: "machine" });
-      }
+      setLocation({ kind: "global", view: "agents" });
       return;
     }
     setMachineTab("hardware");
@@ -675,6 +673,8 @@ export default function App() {
         params: {
           project_id: activeProject.project_id,
           trusted: true,
+          // IMP-06-NARROW: human trust confirm also releases quarantined auto-run hooks.
+          release_quarantine: true,
         },
       });
       if (res.ok) {
@@ -923,7 +923,7 @@ export default function App() {
           }
           setLocation({ kind: "global", view: "home" });
         }}
-        onToggleRunningServices={() => setLocation({ kind: "global", view: "machine" })}
+        onToggleRunningServices={() => setLocation({ kind: "global", view: "containers" })}
         onToggleLocale={toggleLocale}
         sidePanel={
           location.kind === "global" ? (
@@ -1177,6 +1177,25 @@ export default function App() {
               />
             )}
 
+            {location.view === "containers" && (
+              <ContainersView
+                runningServices={runningServices}
+                stoppingServices={stoppingAllServices}
+                servicesNotice={servicesNotice}
+                servicesError={servicesError}
+                onStopAllServices={() => void handleStopAllRunningServices()}
+                onSelectProjectDir={(dir) => openProjectDir(dir, "environment")}
+              />
+            )}
+
+            {location.view === "servers" && (
+              <ServersView projectDir={projectDir} refreshToken={refreshToken} />
+            )}
+
+            {location.view === "agents" && (
+              <AgentsView projectDir={projectDir} refreshToken={refreshToken} />
+            )}
+
             {location.view === "account" && (
               <AccountView
                 refreshToken={refreshToken}
@@ -1216,6 +1235,7 @@ export default function App() {
             onProfileChanged={() => void refreshProfileInfo()}
             onNavigateView={(view) => setLocation({ kind: "project", view })}
             onGoMachine={() => setLocation({ kind: "global", view: "machine" })}
+            onGoGlobal={(view) => setLocation({ kind: "global", view })}
             onOpenWizard={() => setWizardOpen(true)}
             onOpenTrustModal={() => setTrustModalOpen(true)}
             onBackToHome={() => setLocation({ kind: "global", view: "home" })}

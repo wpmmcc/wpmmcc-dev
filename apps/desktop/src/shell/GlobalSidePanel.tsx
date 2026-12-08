@@ -23,6 +23,9 @@ const CONTEXT_GUIDE: Record<
 > = {
   templates: { titleKey: "shellCtxTemplatesTitle", bodyKey: "shellCtxTemplatesBody" },
   machine: { titleKey: "shellCtxMachineTitle", bodyKey: "shellCtxMachineBody" },
+  containers: { titleKey: "shellCtxContainersTitle", bodyKey: "shellCtxContainersBody" },
+  servers: { titleKey: "shellCtxServersTitle", bodyKey: "shellCtxServersBody" },
+  agents: { titleKey: "shellCtxAgentsTitle", bodyKey: "shellCtxAgentsBody" },
   account: { titleKey: "shellCtxAccountTitle", bodyKey: "shellCtxAccountBody" },
   settings: { titleKey: "shellCtxSettingsTitle", bodyKey: "shellCtxSettingsBody" },
 };

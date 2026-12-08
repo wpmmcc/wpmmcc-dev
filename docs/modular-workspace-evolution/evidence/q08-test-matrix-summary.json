@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "q08-test-matrix-summary",
+  "result": "pass",
+  "started_at": "2026-12-08T12:39:27Z",
+  "finished_at": "2026-12-08T12:39:27Z",
+  "limits": [
+    "Bounded package subset: cargo test -p wpmmcc-pm-engine --lib only; not full cargo --workspace recount",
+    "index user_version asserts updated for CURRENT_INDEX_SCHEMA_VERSION=6; capture is green 120/120"
+  ],
+  "run_link": "cargo-pm-engine-lib-capture-green",
+  "counts": {
+    "passed": 120,
+    "failed": 0,
+    "ignored": 0,
+    "total": 120
+  },
+  "notes": [
+    "Regenerated docs/panorama/generated/test-matrix-summary.{json,md} from real cargo output"
+  ],
+  "task_ids": [
+    "Q08"
+  ]
+}

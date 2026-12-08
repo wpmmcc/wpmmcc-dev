@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R3",
+  "environment_code": "lab-c",
+  "suite": "t12-lab-direct-ssh-compose",
+  "result": "pass",
+  "started_at": "2026-12-08T11:10:49Z",
+  "finished_at": "2026-12-08T11:11:35Z",
+  "limits": [
+    "remote stack root hardcodes /opt/wpmmcc/stacks (not /tmp); scoped unique slug used",
+    "full A04 still needs T11 UI registration association polish + production signoff gate",
+    "staging lease grant is UI-only; this slice used per-op --ui-ticket approvals",
+    "not production write path; no multi-panel / multi-node",
+    "no production signoff claimed"
+  ],
+  "versions": {
+    "role": "direct-ssh-compose",
+    "deploy": "secret-broker-cli",
+    "auth": "ssh-key"
+  },
+  "run_link": "t12-lab-direct-ssh-compose-checklist.md",
+  "counts": {
+    "deploys": 2,
+    "rollbacks": 1,
+    "services_up": 1,
+    "volume_markers_retained": 1
+  },
+  "notes": [
+    "Q05 pass prerequisite; Host alias key auth + Broker vault privkey (Keychain passwords untouched)",
+    "nginx:1.27-alpine compose on unique project namespace; health 200; two releases then remote.rollback",
+    "named volume marker retained across rollback and compose down without -v",
+    "AdsOS etcd/Patroni left active; scoped teardown only",
+    "harness: scripts/verify-t12-lab-direct-ssh-compose.py"
+  ],
+  "task_ids": [
+    "T12",
+    "Q05",
+    "A04"
+  ],
+  "binary_hashes": {
+    "wpmmcc-dev": "sha256:6fccc72e38bf9ed75b45c25cf19cfe423468f2fda2bf6350a29157ec421476e6",
+    "wpmmcc-desktop": "sha256:8c43da57bc9e94c1466028c1ecac9dfd3cf2a9c5b3764aca9dbdf2abb8ba9538"
+  }
+}

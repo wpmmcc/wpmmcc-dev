@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "h05-author-revoke-delist",
+  "result": "pass",
+  "started_at": "2026-12-08T11:56:00Z",
+  "finished_at": "2026-12-08T11:56:00Z",
+  "limits": [
+    "author re-list / invite-code disable / visibility change not in this slice",
+    "status gate covers delist only; PUB-09 revoke-within-CDN-TTL still open (uid+nonce bind landed separately)",
+    "web-portal author UX for delist/revoke not wired"
+  ],
+  "counts": {
+    "tests": 3
+  },
+  "notes": [
+    "POST /v1/templates/{id}/delist sets status=suspended (existing field; no migration)",
+    "POST /v1/templates/{id}/grants/revoke sets template_grants.revoked_at",
+    "integration: h05_author_delist_and_grant_revoke_fail_closed — list hide + acquire/CDN QUOTA_EXCEEDED",
+    "unit: h05_revoke_grant_req_requires_grantee_token + prefers_user_id"
+  ],
+  "task_ids": [
+    "H05"
+  ]
+}

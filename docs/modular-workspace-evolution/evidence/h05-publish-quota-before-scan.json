@@ -1,0 +1,22 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "h05-publish-quota-before-scan",
+  "result": "pass",
+  "started_at": "2026-12-08T10:51:59Z",
+  "finished_at": "2026-12-08T10:51:59Z",
+  "limits": [
+    "first slice only: community publish quota before scan; SemVer + upload rate-limit stubs landed separately; spawn_blocking/revoke still open"
+  ],
+  "counts": {
+    "tests": 2
+  },
+  "notes": [
+    "h05_unpaid_publish_rejects_before_secret_scan + pipeline stage order unit"
+  ],
+  "task_ids": [
+    "H05"
+  ]
+}

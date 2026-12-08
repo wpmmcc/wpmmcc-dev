@@ -130,7 +130,7 @@ flowchart LR
 | **实现在、测偏浅** | R09 空卷冷装（需部署机演练）；G0 Direct SSH 真机；多数面板 `remote logs`（仅 1Panel/Komodo 实拉） | Runner/本机不具备生产站与真 SSH 面板条件 |
 | **正确不挡** | G5 / R08 / R10 | 单独签核台账，不挡免费桌面 |
 
-**诚实边界：** `verify-release-gates-nonsign.py --skip-cargo` 对部分项主要是契约扫描；CI Fast 另跑对应 cargo 过滤器与 Deep Docker。不得把「契约绿」写成「06 已正式勾销」。R11 的 `expected_sha256` 为可选——省略时仍可能整文覆盖（桌面 Overview 会在同会话二次保存时带上基线 SHA）。
+**诚实边界：** `verify-release-gates-nonsign.py --skip-cargo` 对部分项主要是契约扫描；CI Fast 另跑对应 cargo 过滤器与 Deep Docker。不得把「契约绿」写成「06 已正式勾销」。R11：目标资产**已存在**时 `expected_sha256` **必填**（缺/旧 → `VersionConflict`）；仅新建路径可省略。桌面 Overview 同会话二次保存带基线，冲突时提示合并。
 
 ### 7.2 Mock → 真实 API 可否「换 endpoint 直接用」
 

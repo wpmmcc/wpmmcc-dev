@@ -25,14 +25,33 @@ function renderWithLocale(locale, element) {
   );
 }
 
-test("GLOBAL_VIEWS has 5 items and PROJECT_VIEWS has 8 items in exact canonical order", () => {
+test("GLOBAL_VIEWS has 8 items and PROJECT_VIEWS has 9 items in exact canonical order", () => {
   assert.deepEqual(
     GLOBAL_VIEWS.map((v) => v.id),
-    ["home", "templates", "machine", "account", "settings"]
+    [
+      "home",
+      "templates",
+      "machine",
+      "containers",
+      "servers",
+      "agents",
+      "account",
+      "settings",
+    ]
   );
   assert.deepEqual(
     PROJECT_VIEWS.map((v) => v.id),
-    ["overview", "environment", "board", "preview", "issues", "safety", "collab", "delivery"]
+    [
+      "overview",
+      "environment",
+      "resources",
+      "board",
+      "preview",
+      "issues",
+      "safety",
+      "collab",
+      "delivery",
+    ]
   );
 });
 
@@ -65,7 +84,11 @@ test("buildPaletteItems and filterPaletteItems support project menus and direct 
   });
 
   const projViewItems = items.filter((item) => item.id.startsWith("proj-view:"));
-  assert.equal(projViewItems.length, 8);
+  assert.equal(projViewItems.length, 9);
+  assert.ok(items.some((item) => item.id === "global:containers"));
+  assert.ok(items.some((item) => item.id === "global:servers"));
+  assert.ok(items.some((item) => item.id === "global:agents"));
+  assert.ok(items.some((item) => item.id === "proj-view:resources"));
   assert.ok(items.some((item) => item.id === "project:/p/a"));
 
   const matched = filterPaletteItems(items, "/p/a");
@@ -73,7 +96,7 @@ test("buildPaletteItems and filterPaletteItems support project menus and direct 
   assert.equal(matched[0].id, "project:/p/a");
 });
 
-test("SSR ProjectMenuRail renders all 8 project-nav-* items and active reindex button", () => {
+test("SSR ProjectMenuRail renders all 9 project-nav-* items and active reindex button", () => {
   const proj = {
     project_id: "proj_1",
     slug: "alpha",

@@ -28,8 +28,8 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use wpmmcc_env_providers::{
-    EnvContext, EnvOrchestrator, ServiceSpec, WorkspaceRecipe, is_compose_provider,
-    load_workspace_recipe, redact_secrets,
+    EnvContext, EnvOrchestrator, ServiceSpec, WorkspaceRecipe, effective_service_port,
+    interpolate_service_placeholders, is_compose_provider, load_workspace_recipe, redact_secrets,
 };
 use wpmmcc_p2p_sync::{
     P2pError,
@@ -62,8 +62,23 @@ use wpmmcc_pm_engine::{
         self, clear_workspace_needs_recovery, create_checkpoint, is_workspace_needs_recovery,
     },
     checkpoint_cas,
+    associated_resources::{
+        project_associated_resources, AssociatedResourceKind, AssociatedResourceRow,
+        LoadFault as AssocLoadFault, ProjectAssociatedResourcesInput, ResourcePresence,
+    },
+    env_contrast::{build_env_contrast, EnvContrastRequest, EnvContrastSide},
     index::{EnvironmentInstanceRecord, LocalIndex, RemoteStagingLeaseRecord},
     lock::ProjectWriteLock,
+    managed_env::{
+        bind_managed_environment, unbind_managed_environment, ManagedEnvBindRequest,
+        ManagedEnvUnbindOptions,
+    },
+    demo_run::{
+        create_demo_run, demo_fake_env_enabled_for, env_project_id_for, lease_namespace_for,
+        load_demo_run, loopback_preview_url, promote_demo_run, stop_demo_run,
+        update_demo_run_record, DEMO_STATUS_BLOCKED, DEMO_STATUS_FAILED, DEMO_STATUS_READY,
+        DEMO_STATUS_STARTING, DemoRunCreateResult, DemoRunRecord,
+    },
     official_templates::{instantiate_official_template_with_options, list_official_templates},
     secrets::{SecretBackend, list_secret_keys, resolve_runtime_secrets, set_secret},
     smart_container::{SmartContainerRuleEngine, list_archetype_presets},
@@ -73,6 +88,7 @@ use wpmmcc_pm_engine::{
         preview_template, read_template_lock_summary, upgrade_template_with_options,
         validate_template,
     },
+    atomic_write_bytes_in_sandbox, create_dir_in_sandbox,
     github_scan::{
         detect_workspace_layout, ensure_missing_governance_files, import_public_git_project,
         soft_scan_public_git,
@@ -89,9 +105,13 @@ use wpmmcc_protocol::{
     ErrorCode, EventsPollResponse, ExecutionRecord, IssueRecord, IssueStatus,
     MAX_TPLPKG_ARCHIVE_BYTES, MirrorPresetState, OperationState, P2pEnvCheckReport, P2pInboxItem,
     PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent, PreviewTelemetrySummary,
-    ProjectBriefData, ProjectMode, ProjectProfile, RemotePlanProfileDto, RemoteStagingLeaseDto,
-    ResponseMeta, RunTargetDef,
-    RunningServiceSummary, SpecDocument, TemplateImportReport, TemplateMigrationManifest,
+    ProjectBriefData, ProjectGitIdentityState, ProjectMode, ProjectProfile, RemotePlanProfileDto,
+    RemoteStagingLeaseDto, ResponseMeta, RunTargetDef, RunningServiceSummary,
+    AssociatedResourceKindDto, AssociatedResourcePresence, AssociatedResourceRowDto,
+    AssociatedResourcesReportDto, EnvContrastFieldDiffDto, EnvContrastReportDto,
+    ManagedEnvBindReport, ManagedEnvUnbindReport,
+    SettingsProjectsDirState, SpecDocument, TemplateDemoPromoteReport, TemplateDemoRunReport,
+    TemplateDemoStopReport, TemplateImportReport, TemplateMigrationManifest,
     TemplateTrustResetReport, ValidationBundle, WpmmccProject, normalize_template_category_pair,
 };
 
@@ -128,7 +148,9 @@ enum RunningServiceRuntime {
 pub enum CallerContext {
     /// Local desktop GUI user (authorized for L0-L3).
     HumanUi,
-    /// Local `wpmmcc-dev` CLI caller. L3 allowed only when interactive TTY or valid UI Nonce.
+    /// Local `wpmmcc-dev` CLI caller.
+    /// L3 always requires a one-shot UI ticket (TTY is not a security boundary).
+    /// B3 execution trust is never granted by CLI; only `HumanUi` or `projects trust` (L3) may grant.
     LocalCli {
         interactive_tty: bool,
         ui_nonce: Option<String>,
@@ -401,6 +423,13 @@ impl CommandBus {
                 "内置 sidecar 二进制落位失败（请检查 bin 目录权限与占用后重启）：{err_msg}"
             ));
         }
+        // T02 optional: surface effective HostAdmission budget in doctor/brief hw report.
+        let effective_budget =
+            host_admission::HostAdmission::effective_min_available_memory_mib(&self.profile.data_dir);
+        let soft_floor = host_admission::HostAdmission::soft_floor_mib();
+        report.recommendations.push(format!(
+            "有效宿主启动内存门槛：{effective_budget} MiB（Profile/共享 host-admission；默认软门槛 {soft_floor} MiB）"
+        ));
         if let Ok(mut guard) = self.hw_cache.lock() {
             *guard = Some((Instant::now(), report.clone()));
         }
@@ -793,11 +822,16 @@ impl CommandBus {
                     | CommandRequest::RuntimeInstall { .. }
                     | CommandRequest::TemplateCatalogOfficial
                     | CommandRequest::TemplateInstantiateOfficial { .. }
+                    | CommandRequest::TemplateDemoRun { .. }
+                    | CommandRequest::TemplateDemoStop { .. }
+                    | CommandRequest::TemplateDemoPromote { .. }
                     | CommandRequest::DiagnosticsExport { .. }
                     | CommandRequest::RegistryRefresh { .. }
                     | CommandRequest::RegistrySyncOfficial { .. }
                     | CommandRequest::MirrorPresetGet
                     | CommandRequest::MirrorPresetSet { .. }
+                    | CommandRequest::SettingsProjectsDirGet
+                    | CommandRequest::SettingsProjectsDirSet { .. }
                     | CommandRequest::MirrorRouteStatus { .. }
                     | CommandRequest::MirrorResolve { .. }
                     | CommandRequest::MirrorCompatCheck { .. }
@@ -960,7 +994,12 @@ impl CommandBus {
                             expires_at_ms,
                             status: "pending".to_string(),
                         };
-                        let _ = self.index.insert_pending_l3_request(&pending);
+                        // AGT-01-L3: never swallow queue insert/merge failures with `let _ =`.
+                        let outcome = self
+                            .index
+                            .insert_pending_l3_request(&pending)
+                            .map_err(pm_err_to_cmd_err)?;
+                        let request_id = outcome.request_id().to_string();
                         self.emit("l3.approval_requested", None, &request_id);
                         return Err(CommandError {
                             code: ErrorCode::AuthHumanApprovalRequired,
@@ -1694,7 +1733,7 @@ impl CommandBus {
             }
             CommandRequest::AgentUninstall { agent_id, scope } => {
                 let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-                let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
+                let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
                 let resolved_proj = project_dir.and_then(sandbox::find_project_root);
                 let _ = fs::create_dir_all(self.membership_backups_dir());
                 let _ = fs::create_dir_all(self.membership_plugins_dir());
@@ -1927,60 +1966,49 @@ impl CommandBus {
                 allow_unsigned,
                 wizard_answers,
             } => {
-                if !allow_unsigned {
-                    match preview_template(Path::new(template_path)) {
-                        Ok(prev) => {
-                            if prev.signature_trust_level == "unsigned" && !prev.signature_verified
-                            {
-                                return CommandEnvelope::failure(
-                                    command_id,
-                                    None,
-                                    CommandError {
-                                        code: ErrorCode::InvalidParams,
-                                        message: "模板包为未签名包 (unsigned)，默认禁止导入；如确认来源可信，请显式传入 allow_unsigned=true 或 --allow-unsigned".to_string(),
-                                        hint: "请先执行 template preview 核对文件清单与风险提示，确认可信后添加 --allow-unsigned（或在请求中传入 allow_unsigned: true）再次导入。".to_string(),
-                                        retryable: false,
-                                    },
-                                    meta_elapsed(started),
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            return CommandEnvelope::failure(
-                                command_id,
-                                None,
-                                pm_err_to_cmd_err(e),
-                                meta_elapsed(started),
-                            );
-                        }
-                    }
-                }
+                // IMP-09: single archive read — enforce signature on import instead of
+                // preview-then-import (which opened the .tplpkg twice and raced TOCTOU).
+                // PERF-05: heavy archive IO on blocking pool (same pattern as TemplateValidate).
                 let import_opts = TemplateImportOptions {
                     overwrite: *overwrite,
-                    require_signature: false,
+                    require_signature: !*allow_unsigned,
                     wizard_answers: wizard_answers.clone(),
                     origin_kind: Some("local_tplpkg".to_string()),
                     logical_source: None,
                     ..Default::default()
                 };
-                return match import_template_with_wizard(
-                    Path::new(template_path),
-                    Path::new(dest_dir),
-                    project_name,
-                    &[],
-                    &import_opts,
-                ) {
-                    Ok(rep) => {
+                let tpl_path = PathBuf::from(template_path);
+                let dest = PathBuf::from(dest_dir);
+                let project_name = project_name.clone();
+                let allow_unsigned = *allow_unsigned;
+                let import_result = tokio::task::spawn_blocking(move || {
+                    import_template_with_wizard(
+                        &tpl_path,
+                        &dest,
+                        &project_name,
+                        &[],
+                        &import_opts,
+                    )
+                })
+                .await;
+                return match import_result {
+                    Ok(Ok(rep)) => {
                         let dest = PathBuf::from(&rep.project_dir);
                         let _ = ensure_wpmmcc_dev_gitignore(&dest);
                         self.echo_suppressor.mark_self_write(&dest);
-                        let _ = self.index.reindex_project_from_fs(&dest);
-                        // B3: Third-party .tplpkg imports start untrusted until human runs/trusts them.
-                        let _ = self.index.set_project_origin_and_trust(
-                            &rep.project.project_id,
+                        // IMP-02: write untrusted FIRST (atomic origin+trust); propagate errors.
+                        if let Err(e) = self.index.reindex_project_from_fs_with_origin(
+                            &dest,
                             "template_import",
                             false,
-                        );
+                        ) {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                Some(rep.project.project_id.clone()),
+                                pm_err_to_cmd_err(e),
+                                meta_elapsed(started),
+                            );
+                        }
                         self.emit(
                             "project.imported",
                             Some(&rep.project.project_id),
@@ -1994,10 +2022,43 @@ impl CommandBus {
                             started,
                         )
                     }
-                    Err(e) => CommandEnvelope::failure(
+                    Ok(Err(e)) => {
+                        if !allow_unsigned
+                            && matches!(
+                                &e,
+                                wpmmcc_pm_engine::PmError::SecurityBlocked(msg)
+                                    if msg.contains("缺少有效的 Ed25519 签名")
+                                        || msg.contains("未签名")
+                            )
+                        {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                None,
+                                CommandError {
+                                    code: ErrorCode::InvalidParams,
+                                    message: "模板包为未签名包 (unsigned)，默认禁止导入；如确认来源可信，请显式传入 allow_unsigned=true 或 --allow-unsigned".to_string(),
+                                    hint: "请先执行 template preview 核对文件清单与风险提示，确认可信后添加 --allow-unsigned（或在请求中传入 allow_unsigned: true）再次导入。".to_string(),
+                                    retryable: false,
+                                },
+                                meta_elapsed(started),
+                            );
+                        }
+                        CommandEnvelope::failure(
+                            command_id,
+                            None,
+                            pm_err_to_cmd_err(e),
+                            meta_elapsed(started),
+                        )
+                    }
+                    Err(error) => CommandEnvelope::failure(
                         command_id,
                         None,
-                        pm_err_to_cmd_err(e),
+                        CommandError {
+                            code: ErrorCode::InternalError,
+                            message: format!("模板导入任务异常终止: {error}"),
+                            hint: "请重试；若持续失败，请检查本地磁盘状态。".to_string(),
+                            retryable: true,
+                        },
                         meta_elapsed(started),
                     ),
                 };
@@ -2092,8 +2153,14 @@ impl CommandBus {
             CommandRequest::ProjectSetExecTrusted {
                 project_id,
                 trusted,
+                release_quarantine,
             } => {
-                return match self.handle_project_set_exec_trusted(project_id, *trusted) {
+                return match self.handle_project_set_exec_trusted(
+                    project_id,
+                    *trusted,
+                    project_dir,
+                    *release_quarantine,
+                ) {
                     Ok(proj) => {
                         self.emit(
                             "project.trust.updated",
@@ -2537,7 +2604,7 @@ impl CommandBus {
                 };
             }
             CommandRequest::ContainerCapabilitiesList => {
-                let catalog_override = self.profile.data_dir.join("registry/capability-catalog.json");
+                let catalog_override = self.profile.resolve_registry_asset("capability-catalog.json");
                 return match wpmmcc_runtime_mgr::load_capability_catalog(Some(&catalog_override)) {
                     Ok(cat) => {
                         let report = CapabilityCatalogReport {
@@ -2567,7 +2634,7 @@ impl CommandBus {
                         return CommandEnvelope::failure(command_id, None, e, meta_elapsed(started));
                     }
                 }
-                let reg_dir = self.profile.data_dir.join("registry");
+                let reg_dir = self.profile.effective_registry_dir();
                 let hw_report = self.get_cached_hardware_report();
                 return match SmartContainerRuleEngine::synthesize_with_report(
                     &clean_input,
@@ -2609,13 +2676,22 @@ impl CommandBus {
                 project_name,
                 overwrite,
             } => {
-                return match instantiate_official_template_with_options(
-                    template_id,
-                    Path::new(dest_dir),
-                    project_name,
-                    *overwrite,
-                ) {
-                    Ok(rep) => {
+                // PERF-05: official instantiate is archive-heavy — run on blocking pool.
+                let template_id = template_id.clone();
+                let dest_dir = PathBuf::from(dest_dir);
+                let project_name = project_name.clone();
+                let overwrite = *overwrite;
+                let inst_result = tokio::task::spawn_blocking(move || {
+                    instantiate_official_template_with_options(
+                        &template_id,
+                        &dest_dir,
+                        &project_name,
+                        overwrite,
+                    )
+                })
+                .await;
+                return match inst_result {
+                    Ok(Ok(rep)) => {
                         let dest = PathBuf::from(&rep.project_dir);
                         let _ = ensure_wpmmcc_dev_gitignore(&dest);
                         self.echo_suppressor.mark_self_write(&dest);
@@ -2628,13 +2704,48 @@ impl CommandBus {
                                 );
                             }
                         }
-                        let _ = self.index.reindex_project_from_fs(&dest);
-                        // B3: Built-in official templates are trusted by default.
-                        let _ = self.index.set_project_origin_and_trust(
-                            &rep.project.project_id,
+                        // IMP-03: overwrite instantiate resets trust; fresh official may start trusted.
+                        // IMP-02: write final trust atomically (no trusted-then-clear).
+                        let trust_official = !overwrite;
+                        if let Err(e) = self.index.reindex_project_from_fs_with_origin(
+                            &dest,
                             "official_template",
-                            true,
-                        );
+                            trust_official,
+                        ) {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                Some(rep.project.project_id.clone()),
+                                pm_err_to_cmd_err(e),
+                                meta_elapsed(started),
+                            );
+                        }
+                        if trust_official {
+                            // Bind trust to the actual dest root (IMP-01), even on first insert.
+                            if let Err(e) = self.index.set_project_exec_trusted(
+                                &rep.project.project_id,
+                                true,
+                                Some(&dest),
+                            ) {
+                                return CommandEnvelope::failure(
+                                    command_id,
+                                    Some(rep.project.project_id.clone()),
+                                    pm_err_to_cmd_err(e),
+                                    meta_elapsed(started),
+                                );
+                            }
+                        } else if let Err(e) = self.index.set_project_exec_trusted(
+                            &rep.project.project_id,
+                            false,
+                            None,
+                        ) {
+                            // Overwrite path: force reset even if ON CONFLICT preserved prior trust.
+                            return CommandEnvelope::failure(
+                                command_id,
+                                Some(rep.project.project_id.clone()),
+                                pm_err_to_cmd_err(e),
+                                meta_elapsed(started),
+                            );
+                        }
                         self.emit(
                             "project.imported",
                             Some(&rep.project.project_id),
@@ -2644,6 +2755,169 @@ impl CommandBus {
                             command_id,
                             Some(rep.project.project_id.clone()),
                             &rep,
+                            vec![],
+                            started,
+                        )
+                    }
+                    Ok(Err(e)) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                    Err(error) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InternalError,
+                            message: format!("官方模板实例化任务异常终止: {error}"),
+                            hint: "请重试；若持续失败，请检查本地磁盘状态。".to_string(),
+                            retryable: true,
+                        },
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::TemplateDemoRun { template_id } => {
+                return match create_demo_run(&self.profile.data_dir, template_id) {
+                    Ok(mut created) => {
+                        let _ = ensure_wpmmcc_dev_gitignore(&created.workspace_dir);
+                        self.echo_suppressor.mark_self_write(&created.workspace_dir);
+                        // Intentionally NOT reindexed: demos are not formal projects.
+                        // Live env via EnvOrchestrator + demo-scoped EnvContext (not EnvControl —
+                        // that path would reindex / trust-grant the demo workspace).
+                        self.bring_up_demo_env(&mut created).await;
+                        let report = TemplateDemoRunReport {
+                            demo_run_id: created.record.demo_run_id.clone(),
+                            template_id: created.record.template_id.clone(),
+                            template_version: created.record.template_version.clone(),
+                            demo_root: created.demo_root.to_string_lossy().to_string(),
+                            workspace_dir: created.workspace_dir.to_string_lossy().to_string(),
+                            compose_project_name: created.record.compose_project_name.clone(),
+                            status: created.record.status.clone(),
+                            status_detail: created.record.status_detail.clone(),
+                            interactive_ready_path: created.record.interactive_ready_path.clone(),
+                            requires_docker: created.record.requires_docker,
+                            preview_url: created.record.preview_url.clone(),
+                            import: created.import,
+                        };
+                        let evt = match report.status.as_str() {
+                            "ready" => "template.demo.ready",
+                            "blocked" => "template.demo.blocked",
+                            "failed" => "template.demo.failed",
+                            _ => "template.demo.prepared",
+                        };
+                        self.emit(evt, Some(&report.demo_run_id), &report.demo_root);
+                        ok_json(command_id, Some(report.demo_run_id.clone()), &report, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::TemplateDemoStop {
+                demo_run_id,
+                purge,
+            } => {
+                // Tear down demo-scoped env first (compose/process); never touches formal projects.
+                let _ = self.tear_down_demo_env(demo_run_id).await;
+                return match stop_demo_run(&self.profile.data_dir, demo_run_id, *purge) {
+                    Ok(stopped) => {
+                        let report = TemplateDemoStopReport {
+                            demo_run_id: stopped.demo_run_id.clone(),
+                            stopped: stopped.stopped,
+                            purged: stopped.purged,
+                            demo_root: stopped.demo_root.clone(),
+                            compose_project_name: stopped.compose_project_name.clone(),
+                        };
+                        self.emit(
+                            if report.purged {
+                                "template.demo.purged"
+                            } else {
+                                "template.demo.stopped"
+                            },
+                            Some(&report.demo_run_id),
+                            &report.demo_root,
+                        );
+                        ok_json(command_id, Some(report.demo_run_id.clone()), &report, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::TemplateDemoPromote {
+                demo_run_id,
+                dest_dir,
+                project_name,
+                overwrite,
+            } => {
+                return match promote_demo_run(
+                    &self.profile.data_dir,
+                    demo_run_id,
+                    Path::new(dest_dir),
+                    project_name,
+                    *overwrite,
+                ) {
+                    Ok(promoted) => {
+                        let dest = PathBuf::from(&promoted.import.project_dir);
+                        let _ = ensure_wpmmcc_dev_gitignore(&dest);
+                        self.echo_suppressor.mark_self_write(&dest);
+                        if let Ok(recipe) = load_workspace_recipe(&dest) {
+                            for svc in &recipe.services {
+                                let _ = self.index.allocate_port_with_hint(
+                                    &promoted.import.project.project_id,
+                                    &svc.id,
+                                    svc.port,
+                                );
+                            }
+                        }
+                        // IMP-03: demo promote always resets trust (untrusted until human confirms).
+                        if let Err(e) = self.index.reindex_project_from_fs_with_origin(
+                            &dest,
+                            "official_template",
+                            false,
+                        ) {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                Some(promoted.import.project.project_id.clone()),
+                                pm_err_to_cmd_err(e),
+                                meta_elapsed(started),
+                            );
+                        }
+                        if let Err(e) = self.index.set_project_exec_trusted(
+                            &promoted.import.project.project_id,
+                            false,
+                            None,
+                        ) {
+                            return CommandEnvelope::failure(
+                                command_id,
+                                Some(promoted.import.project.project_id.clone()),
+                                pm_err_to_cmd_err(e),
+                                meta_elapsed(started),
+                            );
+                        }
+                        let report = TemplateDemoPromoteReport {
+                            demo_run_id: promoted.demo_run_id.clone(),
+                            template_id: promoted.template_id.clone(),
+                            note: promoted.note,
+                            import: promoted.import,
+                        };
+                        self.emit(
+                            "project.imported",
+                            Some(&report.import.project.project_id),
+                            &report.import.project_dir,
+                        );
+                        ok_json(
+                            command_id,
+                            Some(report.import.project.project_id.clone()),
+                            &report,
                             vec![],
                             started,
                         )
@@ -2666,7 +2940,9 @@ impl CommandBus {
                 url,
                 public_key_b64,
             } => {
-                let reg_dir = self.profile.data_dir.join("registry");
+                // REG-01: custom refresh writes into an isolated state dir so a high
+                // custom version cannot freeze subsequent official sync anti-rollback.
+                let reg_dir = self.profile.custom_registry_dir();
                 return match wpmmcc_runtime_mgr::signed_registry::fetch_and_apply_signed_registry(
                     &reg_dir,
                     url,
@@ -2715,7 +2991,7 @@ impl CommandBus {
                     }
                 };
                 let pinned_pubkey = resolve_official_track_b_pubkey();
-                let reg_dir = self.profile.registry_dir();
+                let reg_dir = self.profile.official_registry_dir();
                 return match wpmmcc_runtime_mgr::signed_registry::sync_official_registry_bundle(
                     &reg_dir,
                     &validated_base,
@@ -2767,6 +3043,192 @@ impl CommandBus {
                     preset,
                 };
                 return ok_json(command_id, None, &state, vec![], started);
+            }
+            CommandRequest::SettingsProjectsDirGet => {
+                let state = SettingsProjectsDirState {
+                    default_projects_dir: self
+                        .profile
+                        .effective_projects_dir()
+                        .to_string_lossy()
+                        .to_string(),
+                    previous_default_projects_dir: None,
+                    relocates_existing_projects: false,
+                    applies_to: "new_projects_only".to_string(),
+                };
+                return ok_json(command_id, None, &state, vec![], started);
+            }
+            CommandRequest::SettingsProjectsDirSet { dir } => {
+                let (previous, next) = match self.profile.set_default_projects_dir(dir) {
+                    Ok(pair) => pair,
+                    Err(msg) => {
+                        return CommandEnvelope::failure(
+                            command_id,
+                            None,
+                            invalid_params(&msg),
+                            meta_elapsed(started),
+                        );
+                    }
+                };
+                let state = SettingsProjectsDirState {
+                    default_projects_dir: next.to_string_lossy().to_string(),
+                    previous_default_projects_dir: Some(previous.to_string_lossy().to_string()),
+                    relocates_existing_projects: false,
+                    applies_to: "new_projects_only".to_string(),
+                };
+                self.emit("settings.projects_dir.set", None, &state.default_projects_dir);
+                return ok_json(command_id, None, &state, vec![], started);
+            }
+            CommandRequest::EnvContrastBuild {
+                left,
+                right,
+                task_label,
+            } => {
+                let to_side = |s: &wpmmcc_protocol::EnvContrastSideInput| EnvContrastSide {
+                    env_id: s.env_id.clone(),
+                    label: if s.label.trim().is_empty() {
+                        s.env_id.clone()
+                    } else {
+                        s.label.clone()
+                    },
+                    status: s.status.clone(),
+                    preview_url: s.preview_url.clone(),
+                    image_refs: s.image_refs.clone(),
+                    notes_excerpt: s.notes_excerpt.clone(),
+                };
+                return match build_env_contrast(EnvContrastRequest {
+                    left: to_side(left),
+                    right: to_side(right),
+                    task_label: task_label.clone(),
+                }) {
+                    Ok(report) => {
+                        let dto = EnvContrastReportDto {
+                            task_label: report.task_label,
+                            left_env_id: report.left_env_id,
+                            right_env_id: report.right_env_id,
+                            left_status: report.left_status,
+                            right_status: report.right_status,
+                            diffs: report
+                                .diffs
+                                .into_iter()
+                                .map(|d| EnvContrastFieldDiffDto {
+                                    field: d.field,
+                                    left: d.left,
+                                    right: d.right,
+                                })
+                                .collect(),
+                            has_material_diff: report.has_material_diff,
+                        };
+                        ok_json(command_id, None, &dto, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::EnvManagedBind {
+                env_project_id,
+                project_id,
+                worktree_id,
+                canonical_root_path,
+                compose_project_name,
+                lease_namespace,
+            } => {
+                return match bind_managed_environment(
+                    &self.index,
+                    ManagedEnvBindRequest {
+                        env_project_id: env_project_id.clone(),
+                        project_id: project_id.clone(),
+                        worktree_id: worktree_id.clone(),
+                        canonical_root_path: canonical_root_path.clone(),
+                        compose_project_name: compose_project_name.clone(),
+                        lease_namespace: lease_namespace.clone(),
+                        updated_at_ms: Utc::now().timestamp_millis(),
+                    },
+                ) {
+                    Ok(bind) => {
+                        let report = ManagedEnvBindReport {
+                            env_project_id: bind.record.env_project_id.clone(),
+                            project_id: bind.record.project_id.clone(),
+                            worktree_id: bind.record.worktree_id.clone(),
+                            canonical_root_path: bind.record.canonical_root_path.clone(),
+                            compose_project_name: bind.record.compose_project_name.clone(),
+                            lease_namespace: bind.record.lease_namespace.clone(),
+                            updated_at_ms: bind.record.updated_at_ms,
+                            ownership_transferred: bind.ownership_transferred,
+                            volumes_migrated: bind.volumes_migrated,
+                        };
+                        self.emit(
+                            "env.managed.bind",
+                            Some(&report.project_id),
+                            &report.env_project_id,
+                        );
+                        ok_json(
+                            command_id,
+                            Some(report.project_id.clone()),
+                            &report,
+                            vec![],
+                            started,
+                        )
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::EnvManagedUnbind {
+                env_project_id,
+                require_stopped,
+                retain_running,
+                delete_volumes,
+            } => {
+                let runtime_is_running = match self
+                    .probe_managed_env_runtime_running(env_project_id)
+                    .await
+                {
+                    Ok(running) => running,
+                    Err(e) => {
+                        return CommandEnvelope::failure(
+                            command_id,
+                            None,
+                            e,
+                            meta_elapsed(started),
+                        );
+                    }
+                };
+                return match unbind_managed_environment(
+                    &self.index,
+                    env_project_id,
+                    ManagedEnvUnbindOptions {
+                        require_stopped: *require_stopped,
+                        retain_running: *retain_running,
+                        delete_volumes: *delete_volumes,
+                    },
+                    runtime_is_running,
+                ) {
+                    Ok(unbind) => {
+                        let report = ManagedEnvUnbindReport {
+                            env_project_id: unbind.env_project_id.clone(),
+                            removed: unbind.removed,
+                            ownership_transferred: unbind.ownership_transferred,
+                            volumes_deleted: unbind.volumes_deleted,
+                            runtime_retained: unbind.runtime_retained,
+                        };
+                        self.emit("env.managed.unbind", None, &report.env_project_id);
+                        ok_json(command_id, None, &report, vec![], started)
+                    }
+                    Err(e) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        pm_err_to_cmd_err(e),
+                        meta_elapsed(started),
+                    ),
+                };
             }
             CommandRequest::MirrorPresetSet { preset } => {
                 let clean = preset.trim().to_ascii_lowercase();
@@ -3349,6 +3811,26 @@ impl CommandBus {
                     Err(e) => Err(pm_err_to_cmd_err(e)),
                 }
             }
+            CommandRequest::ProjectGitIdentityGet => {
+                match git_identity_get(&project_root) {
+                    Ok(rep) => Ok((serde_json::to_value(rep).unwrap(), vec![])),
+                    Err(e) => Err(pm_err_to_cmd_err(e)),
+                }
+            }
+            CommandRequest::ProjectGitIdentitySet {
+                user_name,
+                user_email,
+            } => match git_identity_set(&project_root, &user_name, &user_email) {
+                Ok(rep) => {
+                    self.emit(
+                        "project.git_identity.set",
+                        Some(&project.project_id),
+                        rep.user_email.as_deref().unwrap_or(""),
+                    );
+                    Ok((serde_json::to_value(rep).unwrap(), vec![]))
+                }
+                Err(e) => Err(pm_err_to_cmd_err(e)),
+            },
             CommandRequest::BriefGet {
                 include_standards,
                 include_open_issues,
@@ -3360,6 +3842,10 @@ impl CommandBus {
                     include_open_issues,
                 )
                 .await
+            }
+            CommandRequest::ProjectResourcesList => {
+                self.handle_project_resources_list(&project_root, &project)
+                    .await
             }
             CommandRequest::SpecGet => self.handle_spec_get(&project_root),
             CommandRequest::SpecPropose {
@@ -3641,7 +4127,7 @@ impl CommandBus {
                 agent_id,
             ),
             CommandRequest::IssueVerify { issue_id, approved } => {
-                self.handle_issue_verify(&project_root, &project, &issue_id, approved)
+                self.handle_issue_verify(&project_root, &project, caller, &issue_id, approved)
             }
             CommandRequest::AssetUpsert {
                 asset_type,
@@ -3665,18 +4151,18 @@ impl CommandBus {
                     .ok()
                     .flatten()
                     .is_some();
-                match self.index.reindex_project_from_fs(&project_root) {
-                    Ok(mut idx) => {
-                        // B3: Opening / indexing an existing external project defaults to untrusted until human confirms.
-                        if !existed_before {
-                            let _ = self.index.set_project_origin_and_trust(
-                                &project.project_id,
-                                "opened_existing",
-                                false,
-                            );
-                            idx.origin = "opened_existing".to_string();
-                            idx.exec_trusted_by_human = false;
-                        }
+                // IMP-02: new external checkouts write untrusted FIRST (no trusted-then-clear).
+                let reindex_result = if existed_before {
+                    self.index.reindex_project_from_fs(&project_root)
+                } else {
+                    self.index.reindex_project_from_fs_with_origin(
+                        &project_root,
+                        "opened_existing",
+                        false,
+                    )
+                };
+                match reindex_result {
+                    Ok(idx) => {
                         self.emit("project.reindexed", Some(&project.project_id), &project.name);
                         Ok((serde_json::to_value(idx).unwrap(), vec![]))
                     }
@@ -3813,6 +4299,8 @@ impl CommandBus {
                     accept_new_managed_paths,
                     wizard_answers,
                     enforce_same_signer: true,
+                    trusted_official_origin: self
+                        .index_origin_is_official_template(&project.project_id),
                     ..Default::default()
                 };
                 self.handle_template_upgrade_inner(
@@ -3821,6 +4309,7 @@ impl CommandBus {
                     &template_path,
                     &upg_opts,
                 )
+                .await
             }
             CommandRequest::TemplateUpgradeWithMigrations {
                 template_path,
@@ -3839,6 +4328,8 @@ impl CommandBus {
                     wizard_answers,
                     enforce_same_signer: true,
                     allow_signer_change,
+                    trusted_official_origin: self
+                        .index_origin_is_official_template(&project.project_id),
                 };
                 self.handle_template_upgrade_inner(
                     &project_root,
@@ -3846,15 +4337,20 @@ impl CommandBus {
                     &template_path,
                     &upg_opts,
                 )
+                .await
             }
             CommandRequest::TemplateAdopt {
                 template_path,
                 accept_conflicts,
                 wizard_answers,
             } => {
+                // IMP-10: Adopt must explicitly enforce same-signer continuity (never rely on Default).
                 let adopt_opts = TemplateUpgradeOptions {
                     accept_conflicts,
                     wizard_answers,
+                    enforce_same_signer: true,
+                    trusted_official_origin: self
+                        .index_origin_is_official_template(&project.project_id),
                     ..Default::default()
                 };
                 self.handle_template_adopt_inner(
@@ -3863,6 +4359,7 @@ impl CommandBus {
                     &template_path,
                     &adopt_opts,
                 )
+                .await
             }
             CommandRequest::ReleasePreflight => {
                 let report = wpmmcc_delivery::run_release_preflight(&project_root);
@@ -4214,31 +4711,39 @@ impl CommandBus {
             | CommandRequest::RuntimeInstall { .. }
             | CommandRequest::TemplateCatalogOfficial
             | CommandRequest::TemplateInstantiateOfficial { .. }
-            | CommandRequest::DiagnosticsExport { .. }
-            | CommandRequest::RegistryRefresh { .. }
-            | CommandRequest::RegistrySyncOfficial { .. }
-            | CommandRequest::MirrorPresetGet
-            | CommandRequest::MirrorPresetSet { .. }
-            | CommandRequest::MirrorRouteStatus { .. }
-            | CommandRequest::MirrorResolve { .. }
-            | CommandRequest::MirrorCompatCheck { .. }
-            | CommandRequest::RemoteTargetList
-            | CommandRequest::RemoteTargetUpsert { .. }
-            | CommandRequest::RemoteTargetRemove { .. }
-            | CommandRequest::HardwareSerialList
-            | CommandRequest::HardwareSerialRead { .. }
-            | CommandRequest::AuditLogList { .. }
-            | CommandRequest::AgentRunList { .. }
-            | CommandRequest::ManageOperation { .. }
-            | CommandRequest::CloudAuthExchangeCode { .. }
-            | CommandRequest::CloudInvitationList
-            | CommandRequest::CloudInvitationRespond { .. }
-            | CommandRequest::CloudSharedProjectInvite { .. }
-            | CommandRequest::ProjectSetExecTrusted { .. }
-            | CommandRequest::RunningServicesList
-            | CommandRequest::RunningServicesStopAll
-            | CommandRequest::AdapterPreview { .. }
-            | CommandRequest::SchemasExport => unreachable!(),
+                    | CommandRequest::TemplateDemoRun { .. }
+                    | CommandRequest::TemplateDemoStop { .. }
+                    | CommandRequest::TemplateDemoPromote { .. }
+                    | CommandRequest::EnvContrastBuild { .. }
+                    | CommandRequest::EnvManagedBind { .. }
+                    | CommandRequest::EnvManagedUnbind { .. }
+                    | CommandRequest::DiagnosticsExport { .. }
+                    | CommandRequest::RegistryRefresh { .. }
+                    | CommandRequest::RegistrySyncOfficial { .. }
+                    | CommandRequest::MirrorPresetGet
+                    | CommandRequest::MirrorPresetSet { .. }
+                    | CommandRequest::SettingsProjectsDirGet
+                    | CommandRequest::SettingsProjectsDirSet { .. }
+                    | CommandRequest::MirrorRouteStatus { .. }
+                    | CommandRequest::MirrorResolve { .. }
+                    | CommandRequest::MirrorCompatCheck { .. }
+                    | CommandRequest::RemoteTargetList
+                    | CommandRequest::RemoteTargetUpsert { .. }
+                    | CommandRequest::RemoteTargetRemove { .. }
+                    | CommandRequest::HardwareSerialList
+                    | CommandRequest::HardwareSerialRead { .. }
+                    | CommandRequest::AuditLogList { .. }
+                    | CommandRequest::AgentRunList { .. }
+                    | CommandRequest::ManageOperation { .. }
+                    | CommandRequest::CloudAuthExchangeCode { .. }
+                    | CommandRequest::CloudInvitationList
+                    | CommandRequest::CloudInvitationRespond { .. }
+                    | CommandRequest::CloudSharedProjectInvite { .. }
+                    | CommandRequest::ProjectSetExecTrusted { .. }
+                    | CommandRequest::RunningServicesList
+                    | CommandRequest::RunningServicesStopAll
+                    | CommandRequest::AdapterPreview { .. }
+                    | CommandRequest::SchemasExport => unreachable!(),
         };
 
         if let Some(ref obs) = agent_obs
@@ -4248,8 +4753,7 @@ impl CommandBus {
             if command_id == "board.upsert"
                 && obs.card_id.is_none()
                 && let Some(new_cid) = data.get("card_id").and_then(|v| v.as_str())
-            {
-                if self
+                && self
                     .index
                     .record_agent_run_activity(
                         &project_id_str,
@@ -4261,9 +4765,8 @@ impl CommandBus {
                         now_ms,
                     )
                     .is_err()
-                {
-                    agent_run_attribution_incomplete = true;
-                }
+            {
+                agent_run_attribution_incomplete = true;
             }
             if obs.completes_run
                 && self
@@ -4374,7 +4877,7 @@ impl CommandBus {
         {
             clean_input.include_compose = Some(true);
         }
-        let reg_dir = self.profile.data_dir.join("registry");
+        let reg_dir = self.profile.effective_registry_dir();
         let hw_report = self.get_cached_hardware_report();
         let plan = match SmartContainerRuleEngine::synthesize_with_report(
             &clean_input,
@@ -4566,13 +5069,17 @@ impl CommandBus {
                     meta_elapsed(started),
                 );
             }
-            if let Some(parent) = target.join(&compose_rel).parent()
-                && let Err(e) = fs::create_dir_all(parent)
+            // IMP-07: refuse symlink parents under deploy/ (and any compose rel) via sandbox create.
+            if let Some(parent_rel) = Path::new(&compose_rel)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|p| !p.is_empty() && p != ".")
+                && let Err(e) = create_dir_in_sandbox(&target, &parent_rel)
             {
                 return CommandEnvelope::failure(
                     command_id,
                     Some(project_id),
-                    internal_err(&format!("创建 Compose 父目录失败: {e}")),
+                    pm_err_to_cmd_err(e),
                     meta_elapsed(started),
                 );
             }
@@ -4594,11 +5101,12 @@ impl CommandBus {
             {
                 continue;
             }
-            if let Err(e) = sandbox::atomic_write_str(&target.join(&rel), &content) {
+            // IMP-07: project-sandbox writes must not follow symlink parents (esp. deploy/).
+            if let Err(e) = atomic_write_bytes_in_sandbox(&target, &rel, content.as_bytes()) {
                 return CommandEnvelope::failure(
                     command_id,
                     Some(project_id),
-                    internal_err(&format!("写入 {rel} 失败: {e}")),
+                    pm_err_to_cmd_err(e),
                     meta_elapsed(started),
                 );
             }
@@ -4620,11 +5128,29 @@ impl CommandBus {
                     .allocate_port_with_hint(&project_id, &svc.id, svc.port);
             }
         }
-        let _ = self.index.reindex_project_from_fs(&target);
-        // B3: Projects created locally via `project.init` / `project.smart_init` are trusted by default.
-        let _ = self
+        // B3: Local project.init / smart_init are trusted; write final trust atomically (IMP-02).
+        if let Err(e) = self
             .index
-            .set_project_origin_and_trust(&project_id, "created", true);
+            .reindex_project_from_fs_with_origin(&target, "created", true)
+        {
+            return CommandEnvelope::failure(
+                command_id,
+                Some(project_id.clone()),
+                pm_err_to_cmd_err(e),
+                meta_elapsed(started),
+            );
+        }
+        if let Err(e) = self
+            .index
+            .set_project_exec_trusted(&project_id, true, Some(&target))
+        {
+            return CommandEnvelope::failure(
+                command_id,
+                Some(project_id.clone()),
+                pm_err_to_cmd_err(e),
+                meta_elapsed(started),
+            );
+        }
         self.emit("project.created", Some(&project_id), target.to_string_lossy());
         let mut payload = serde_json::json!({
             "project": project,
@@ -4715,7 +5241,7 @@ impl CommandBus {
         {
             clean_input.include_compose = Some(true);
         }
-        let reg_dir = self.profile.data_dir.join("registry");
+        let reg_dir = self.profile.effective_registry_dir();
         let hw_report = self.get_cached_hardware_report();
         let plan = SmartContainerRuleEngine::synthesize_with_report(
             &clean_input,
@@ -4751,26 +5277,29 @@ impl CommandBus {
                 .map_err(pm_err_to_cmd_err)?;
         }
 
-        sandbox::atomic_write_str(&ws_dest, &plan.workspace_toml)
-            .map_err(|e| internal_err(&format!("写入 workspace.toml 失败: {e}")))?;
+        atomic_write_bytes_in_sandbox(project_root, "workspace.toml", plan.workspace_toml.as_bytes())
+            .map_err(pm_err_to_cmd_err)?;
 
         if let Some(ref yml) = plan.compose_yml {
-            if let Some(parent) = compose_dest.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| internal_err(&format!("创建 Compose 目录失败: {e}")))?;
+            // IMP-07: create_dir_all follows symlink parents; use sandbox create + write.
+            if let Some(parent_rel) = Path::new(&compose_rel)
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|p| !p.is_empty() && p != ".")
+            {
+                create_dir_in_sandbox(project_root, &parent_rel).map_err(pm_err_to_cmd_err)?;
             }
-            sandbox::atomic_write_str(&compose_dest, yml)
-                .map_err(|e| internal_err(&format!("写入 {compose_rel} 失败: {e}")))?;
+            atomic_write_bytes_in_sandbox(project_root, &compose_rel, yml.as_bytes())
+                .map_err(pm_err_to_cmd_err)?;
         }
 
-        let env_example_path = project_root.join(".env.prod.example");
-        let existing_env = fs::read_to_string(&env_example_path).ok();
+        let existing_env = fs::read_to_string(project_root.join(".env.prod.example")).ok();
         let merged_env = merge_env_example_content(existing_env.as_deref(), &plan.env_prod_example);
-        sandbox::atomic_write_str(&env_example_path, &merged_env)
-            .map_err(|e| internal_err(&format!("更新 .env.prod.example 失败: {e}")))?;
+        atomic_write_bytes_in_sandbox(project_root, ".env.prod.example", merged_env.as_bytes())
+            .map_err(pm_err_to_cmd_err)?;
 
-        sandbox::atomic_write_str(&project_root.join("run.json"), &plan.run_json)
-            .map_err(|e| internal_err(&format!("写入 run.json 失败: {e}")))?;
+        atomic_write_bytes_in_sandbox(project_root, "run.json", plan.run_json.as_bytes())
+            .map_err(pm_err_to_cmd_err)?;
 
         self.echo_suppressor.mark_self_write(project_root);
         if let Ok(recipe) = load_workspace_recipe(project_root) {
@@ -5204,7 +5733,7 @@ impl CommandBus {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let mcp_bin = self.resolve_effective_mcp_bin();
         let extra_args = self.mcp_extra_args();
-        let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
+        let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
         let resolved_proj = project_dir.and_then(sandbox::find_project_root);
         let mut list = wpmmcc_agent_adapters::scan_agents_scoped(
             &home,
@@ -5232,7 +5761,7 @@ impl CommandBus {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let mcp_bin = self.resolve_effective_mcp_bin();
         let extra_args = self.mcp_extra_args();
-        let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
+        let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
         let resolved_proj = project_dir.and_then(sandbox::find_project_root);
         let _ = fs::create_dir_all(self.membership_backups_dir());
         let _ = fs::create_dir_all(self.membership_plugins_dir());
@@ -5460,6 +5989,111 @@ impl CommandBus {
         Ok((serde_json::to_value(brief).unwrap(), vec![]))
     }
 
+    /// T04: compose existing Owner reads into an ID-stable associated-resources projection (CLI-only).
+    async fn handle_project_resources_list(
+        &self,
+        root: &Path,
+        project: &WpmmccProject,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let template_lock = read_template_lock_summary(root);
+        let port_leases = self
+            .index
+            .list_port_leases(&project.project_id)
+            .unwrap_or_default();
+        let running_services: Vec<RunningServiceSummary> =
+            match self.collect_running_services().await {
+                Ok((running, _)) => running.into_iter().map(|s| s.summary).collect(),
+                Err(_) => Vec::new(),
+            };
+
+        let (remote_plan, remote_plan_fault) =
+            match self.handle_remote_plan_get(root, project, None) {
+                Ok((value, _)) => {
+                    match serde_json::from_value::<wpmmcc_protocol::RemotePlanReportDto>(value) {
+                        Ok(plan) => (Some(plan), None),
+                        Err(_) => (None, Some(AssocLoadFault::Unknown)),
+                    }
+                }
+                Err(err) => (None, Some(classify_assoc_load_fault(&err))),
+            };
+
+        let (remote_targets, remote_targets_fault) = match self.handle_remote_target_list() {
+            Ok(value) => {
+                let targets = value
+                    .get("targets")
+                    .cloned()
+                    .and_then(|v| {
+                        serde_json::from_value::<Vec<wpmmcc_protocol::RemoteTargetSummaryDto>>(v)
+                            .ok()
+                    })
+                    .unwrap_or_default();
+                (targets, None)
+            }
+            Err(err) => (Vec::new(), Some(classify_assoc_load_fault(&err))),
+        };
+
+        let has_active_staging_lease = self
+            .index
+            .find_active_remote_staging_lease(
+                &project.project_id,
+                None,
+                Utc::now().timestamp_millis(),
+            )
+            .ok()
+            .flatten()
+            .is_some();
+        let remote_deploy_summary = wpmmcc_remote_deploy::config::build_brief_summary(
+            root,
+            &self.profile.data_dir,
+            has_active_staging_lease,
+        );
+
+        let agents: Vec<AgentAdapterStatus> = self
+            .handle_agent_scan(Some(root))
+            .await
+            .into_iter()
+            .filter(|a| {
+                a.recommended
+                    && a.status != "connected_healthy"
+                    && a.supported_scopes.contains("project")
+            })
+            .collect();
+        let agent_runs = self
+            .index
+            .list_agent_runs(Some(&project.project_id), None, 20)
+            .unwrap_or_default();
+
+        let projection = project_associated_resources(ProjectAssociatedResourcesInput {
+            project_id: &project.project_id,
+            template_lock: template_lock.as_ref(),
+            remote_deploy_summary: remote_deploy_summary.as_ref(),
+            port_leases: &port_leases,
+            running_services: &running_services,
+            remote_plan: remote_plan.as_ref(),
+            remote_targets: &remote_targets,
+            remote_plan_fault,
+            remote_targets_fault,
+            agents: &agents,
+            agent_runs: &agent_runs,
+        })
+        .ok_or_else(|| CommandError {
+            code: ErrorCode::InvalidParams,
+            message: "project.resources.list 需要有效的 project_id".to_string(),
+            hint: "请在包含 wpmmcc.json 的项目目录执行，或传入 --project-dir。".to_string(),
+            retryable: false,
+        })?;
+
+        let report = AssociatedResourcesReportDto {
+            project_id: projection.project_id,
+            rows: projection
+                .rows
+                .into_iter()
+                .map(assoc_row_to_dto)
+                .collect(),
+        };
+        Ok((serde_json::to_value(report).unwrap(), vec![]))
+    }
+
     /// Check whether a non-ticketed CLI request is authorized under an active human-granted staging lease.
     /// Production targets and config-mutating commands always fail closed (`false`).
     pub(crate) fn has_valid_staging_lease_for_cli(
@@ -5573,20 +6207,11 @@ impl CommandBus {
             .transpose()
             .map_err(remote_err_to_cmd_err)?;
 
-        wpmmcc_remote_deploy::broker::store_target_secrets(
-            &self.secrets,
-            &clean_id,
-            ssh_privkey.as_deref(),
-            ssh_passphrase.as_deref(),
-            ssh_password.as_deref(),
-            panel_api_token.as_deref(),
-        )
-        .map_err(remote_err_to_cmd_err)?;
-
         let mut store = wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
             .map_err(remote_err_to_cmd_err)?;
         let existing = store.targets.iter().find(|t| t.target_id == clean_id).cloned();
 
+        // T11: validate host-key pin before any vault write so refused upserts leave no orphan secrets.
         let ssh_cfg = if clean_kind == "ssh" || ssh_username.is_some() {
             let user = ssh_username
                 .as_deref()
@@ -5595,12 +6220,19 @@ impl CommandBus {
                 .map(ToOwned::to_owned)
                 .or_else(|| existing.as_ref().and_then(|e| e.ssh_config.as_ref().map(|s| s.username.clone())))
                 .unwrap_or_else(|| "root".to_string());
-            let clean_fp = host_key_sha256
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .or_else(|| existing.as_ref().and_then(|e| e.ssh_config.as_ref().and_then(|s| s.host_key_sha256.clone())));
+            let stores_creds = [ssh_privkey.as_deref(), ssh_passphrase.as_deref(), ssh_password.as_deref()]
+                .into_iter()
+                .any(|s| s.map(str::trim).is_some_and(|v| !v.is_empty()));
+            let existing_fp = existing
+                .as_ref()
+                .and_then(|e| e.ssh_config.as_ref())
+                .and_then(|s| s.host_key_sha256.as_deref());
+            let clean_fp = wpmmcc_remote_deploy::config::resolve_ssh_host_key_for_registration(
+                host_key_sha256.as_deref(),
+                existing_fp,
+                stores_creds,
+            )
+            .map_err(remote_err_to_cmd_err)?;
             Some(wpmmcc_remote_deploy::config::StoredSshConfig {
                 enabled: true,
                 port: if *port == 0 { 22 } else { *port },
@@ -5636,6 +6268,16 @@ impl CommandBus {
         } else {
             None
         };
+
+        wpmmcc_remote_deploy::broker::store_target_secrets(
+            &self.secrets,
+            &clean_id,
+            ssh_privkey.as_deref(),
+            ssh_passphrase.as_deref(),
+            ssh_password.as_deref(),
+            panel_api_token.as_deref(),
+        )
+        .map_err(remote_err_to_cmd_err)?;
 
         let next = wpmmcc_remote_deploy::config::StoredRemoteTarget {
             target_id: clean_id.clone(),
@@ -6527,6 +7169,303 @@ impl CommandBus {
         }
     }
 
+    /// Build an EnvContext scoped to a demo run (compose/ports isolated from formal projects).
+    /// When `allocate_ports` is false (teardown), only look up existing leases — never grab new ones.
+    fn build_demo_env_context(
+        &self,
+        workspace: &Path,
+        record: &DemoRunRecord,
+        recipe: &WorkspaceRecipe,
+        allocate_ports: bool,
+    ) -> Result<EnvContext, CommandError> {
+        let runtimes_dir = self.profile.effective_runtimes_dir();
+        let mirror_preset = self.profile.effective_mirror_preset();
+        let mirrors_override = self.profile.mirrors_override_path();
+        let cuda_hint = self.hw_cache.lock().ok().and_then(|guard| {
+            guard.as_ref().map(|(_, hw)| {
+                wpmmcc_runtime_mgr::choose_recommended_cuda_tag(None, Some(hw), &hw.os)
+            })
+        });
+        let mut scoped_env = wpmmcc_runtime_mgr::build_scoped_env_with_hardware(
+            &runtimes_dir,
+            &self.profile.bin_dir,
+            &mirror_preset,
+            Some(&mirrors_override),
+            cuda_hint.as_deref(),
+        );
+        let explicit_env_keys = BTreeSet::new();
+        let env_project_id = if record.env_project_id.trim().is_empty() {
+            env_project_id_for(&record.demo_run_id)
+        } else {
+            record.env_project_id.clone()
+        };
+        let lease_ns = lease_namespace_for(&record.demo_run_id);
+        let canon_root = fs::canonicalize(workspace)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| workspace.to_string_lossy().into_owned());
+
+        if allocate_ports && self.storage_init_error.is_none() {
+            self.index
+                .upsert_environment_instance(&EnvironmentInstanceRecord {
+                    env_project_id: env_project_id.clone(),
+                    project_id: format!("demo:{}", record.demo_run_id),
+                    worktree_id: None,
+                    canonical_root_path: canon_root,
+                    compose_project_name: record.compose_project_name.clone(),
+                    lease_namespace: lease_ns.clone(),
+                    updated_at_ms: Utc::now().timestamp_millis(),
+                })
+                .map_err(pm_err_to_cmd_err)?;
+        }
+
+        let mut allocated_ports = BTreeMap::new();
+        for svc in &recipe.services {
+            let port = if allocate_ports {
+                self.index
+                    .allocate_port_with_hint(&lease_ns, &svc.id, svc.port)
+                    .ok()
+            } else {
+                self.index
+                    .find_port_lease(&lease_ns, &svc.id)
+                    .ok()
+                    .flatten()
+            };
+            if let Some(port) = port {
+                allocated_ports.insert(svc.id.clone(), port);
+            }
+        }
+        for (svc_id, port) in &allocated_ports {
+            let env_key = format!(
+                "WPMMCC_PORT_{}",
+                sanitize_port_env_suffix(svc_id)
+            );
+            scoped_env.insert(env_key, port.to_string());
+        }
+        if let Some((_, port)) = allocated_ports.iter().next() {
+            scoped_env.insert("WPMMCC_PORT".to_string(), port.to_string());
+            scoped_env.insert("PORT".to_string(), port.to_string());
+        }
+
+        Ok(EnvContext {
+            project_id: env_project_id,
+            project_root: workspace.to_path_buf(),
+            scoped_env,
+            allocated_ports,
+            explicit_env_keys,
+        })
+    }
+
+    /// After workspace instantiate: prepare/up demo env and set honest status + preview_url.
+    async fn bring_up_demo_env(&self, created: &mut DemoRunCreateResult) {
+        created.record.status = DEMO_STATUS_STARTING.to_string();
+        created.record.status_detail = Some("preparing demo environment".into());
+        let _ = update_demo_run_record(&self.profile.data_dir, &created.record);
+
+        let recipe = match load_workspace_recipe(&created.workspace_dir) {
+            Ok(r) => r,
+            Err(e) => {
+                created.record.status = DEMO_STATUS_FAILED.to_string();
+                created.record.status_detail = Some(format!("读取 workspace.toml 失败: {e}"));
+                let _ = update_demo_run_record(&self.profile.data_dir, &created.record);
+                return;
+            }
+        };
+
+        let mut ctx = match self.build_demo_env_context(
+            &created.workspace_dir,
+            &created.record,
+            &recipe,
+            true,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                created.record.status = DEMO_STATUS_FAILED.to_string();
+                created.record.status_detail = Some(e.message);
+                let _ = update_demo_run_record(&self.profile.data_dir, &created.record);
+                return;
+            }
+        };
+
+        // CI / lightweight path: ports + synthetic loopback URL, no process/compose spawn.
+        if demo_fake_env_enabled_for(&self.profile.data_dir) {
+            let preview = demo_preview_from_recipe(
+                &ctx,
+                &recipe,
+                &created.record.interactive_ready_path,
+            );
+            created.record.status = DEMO_STATUS_READY.to_string();
+            created.record.status_detail = Some(
+                "demo fake-env sentinel/env (synthetic ready; no live spawn)".into(),
+            );
+            created.record.preview_url = preview;
+            let _ = update_demo_run_record(&self.profile.data_dir, &created.record);
+            return;
+        }
+
+        if created.record.requires_docker {
+            let docker_ok = match self.orchestrator.try_resolve("podman-compose") {
+                Ok(prov) => {
+                    let det = prov.detect(&ctx).await;
+                    det.available
+                }
+                Err(_) => false,
+            };
+            if !docker_ok {
+                created.record.status = DEMO_STATUS_BLOCKED.to_string();
+                created.record.status_detail = Some(
+                    "演示需要 Docker Engine，当前不可用（blocked）".into(),
+                );
+                created.record.preview_url = None;
+                let _ = update_demo_run_record(&self.profile.data_dir, &created.record);
+                return;
+            }
+        }
+
+        if let Err(e) = self
+            .orchestrator
+            .prepare_service(&ctx, &recipe, Some("all"))
+            .await
+        {
+            let cmd_err = env_err_to_cmd_err(e);
+            if cmd_err.code == ErrorCode::EnvUnavailable {
+                created.record.status = DEMO_STATUS_BLOCKED.to_string();
+            } else {
+                created.record.status = DEMO_STATUS_FAILED.to_string();
+            }
+            created.record.status_detail = Some(cmd_err.message);
+            created.record.preview_url = None;
+            let _ = update_demo_run_record(&self.profile.data_dir, &created.record);
+            return;
+        }
+
+        let mut required_failures: Vec<(String, CommandError)> = Vec::new();
+        for svc in &recipe.services {
+            let svc_ctx = wpmmcc_env_providers::service_scoped_context(&ctx, svc);
+            let op_res = match self.orchestrator.try_resolve(&svc.provider) {
+                Ok(prov) => prov.up(&svc_ctx, svc).await.map_err(env_err_to_cmd_err),
+                Err(e) => Err(env_err_to_cmd_err(e)),
+            };
+            match op_res {
+                Ok(_) => {}
+                Err(err) if svc.optional => {
+                    // Optional services (e.g. caddy edge) must not fail the demo.
+                    let _ = err;
+                }
+                Err(err) => required_failures.push((svc.id.clone(), err)),
+            }
+        }
+
+        if !required_failures.is_empty() {
+            let blocked = required_failures
+                .iter()
+                .any(|(_, e)| e.code == ErrorCode::EnvUnavailable);
+            created.record.status = if blocked {
+                DEMO_STATUS_BLOCKED.to_string()
+            } else {
+                DEMO_STATUS_FAILED.to_string()
+            };
+            created.record.status_detail = Some(
+                required_failures
+                    .iter()
+                    .map(|(id, e)| format!("{id}: {}", e.message))
+                    .collect::<Vec<_>>()
+                    .join("；"),
+            );
+            created.record.preview_url = None;
+            // Best-effort down of anything that did start.
+            let _ = self.demo_env_down_all(&mut ctx, &recipe).await;
+            let _ = update_demo_run_record(&self.profile.data_dir, &created.record);
+            return;
+        }
+
+        let preview = demo_preview_from_recipe(
+            &ctx,
+            &recipe,
+            &created.record.interactive_ready_path,
+        );
+        created.record.status = DEMO_STATUS_READY.to_string();
+        created.record.status_detail = None;
+        created.record.preview_url = preview;
+        let _ = update_demo_run_record(&self.profile.data_dir, &created.record);
+    }
+
+    async fn demo_env_down_all(
+        &self,
+        ctx: &mut EnvContext,
+        recipe: &WorkspaceRecipe,
+    ) -> Result<(), CommandError> {
+        let mut seen_whole_compose_down: BTreeSet<(String, String)> = BTreeSet::new();
+        for svc in &recipe.services {
+            if is_compose_provider(&svc.provider)
+                && svc
+                    .compose_service
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                let compose_key = (
+                    svc.workdir.trim().to_string(),
+                    svc
+                        .compose_file
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("docker-compose.yml")
+                        .to_string(),
+                );
+                if !seen_whole_compose_down.insert(compose_key) {
+                    continue;
+                }
+            }
+            let svc_ctx = wpmmcc_env_providers::service_scoped_context(ctx, svc);
+            if let Ok(prov) = self.orchestrator.try_resolve(&svc.provider) {
+                let _ = prov.down(&svc_ctx, svc).await;
+            }
+        }
+        let _ = wpmmcc_env_providers::process_mgr::cleanup_orphan_services_for_project(
+            &ctx.project_root,
+        );
+        Ok(())
+    }
+
+    /// Tear down env for a single demo_run_id (compose/process + port leases). Never touches formal projects.
+    async fn tear_down_demo_env(&self, demo_run_id: &str) -> Result<(), CommandError> {
+        let record = match load_demo_run(&self.profile.data_dir, demo_run_id) {
+            Ok(r) => r,
+            Err(_) => return Ok(()),
+        };
+        let workspace = self
+            .profile
+            .data_dir
+            .join("demos")
+            .join(&record.demo_run_id)
+            .join("workspace");
+        if workspace.is_dir() {
+            if let Ok(recipe) = load_workspace_recipe(&workspace) {
+                if let Ok(mut ctx) =
+                    self.build_demo_env_context(&workspace, &record, &recipe, false)
+                {
+                    let _ = self.demo_env_down_all(&mut ctx, &recipe).await;
+                }
+            } else {
+                let _ = wpmmcc_env_providers::process_mgr::cleanup_orphan_services_for_project(
+                    &workspace,
+                );
+            }
+        }
+
+        let lease_ns = lease_namespace_for(&record.demo_run_id);
+        let _ = self.index.release_port_leases(&lease_ns);
+        let env_id = if record.env_project_id.trim().is_empty() {
+            env_project_id_for(&record.demo_run_id)
+        } else {
+            record.env_project_id.clone()
+        };
+        let _ = self.index.remove_environment_instance(&env_id);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handle_env_control_with_cancel(
         &self,
@@ -6620,6 +7559,12 @@ impl CommandBus {
             EnvAction::Status => {}
         }
 
+        // GATE-1CLICK: third-party / community one-click prepare|up stays closed until the
+        // public switch is enabled (official demo whitelist + already-trusted roots still OK).
+        if matches!(action, EnvAction::Prepare | EnvAction::Up) {
+            self.enforce_third_party_one_click_gate(root, project)?;
+        }
+
         // B3: Hybrid untrusted external project execution gate.
         if matches!(action, EnvAction::Prepare | EnvAction::Up | EnvAction::Exec) {
             self.enforce_exec_trust_gate(root, project, caller, matches!(action, EnvAction::Prepare | EnvAction::Up))?;
@@ -6711,6 +7656,9 @@ impl CommandBus {
                         Ok(_) => (OperationState::Succeeded, Some(0)),
                         Err(e) if e.message.contains("取消") || e.message.contains("cancelled") => {
                             (OperationState::Cancelled, None)
+                        }
+                        Err(e) if e.code == ErrorCode::EnvUnavailable => {
+                            (OperationState::Unknown, None)
                         }
                         Err(_) => (OperationState::Failed, None),
                     };
@@ -6960,10 +7908,18 @@ impl CommandBus {
                     }
 
                     if !required_failures.is_empty() {
+                        let exec_state = if required_failures
+                            .iter()
+                            .any(|(_, e)| e.code == ErrorCode::EnvUnavailable)
+                        {
+                            OperationState::Unknown
+                        } else {
+                            OperationState::Failed
+                        };
                         if let Some(ref eid) = exec_id {
                             let _ = self.index.update_execution(
                                 eid,
-                                OperationState::Failed,
+                                exec_state,
                                 None,
                                 None,
                                 None,
@@ -7051,10 +8007,10 @@ impl CommandBus {
                     _ => unreachable!(),
                 };
                 if let Some(ref eid) = exec_id {
-                    let st = if msg.is_ok() {
-                        OperationState::Succeeded
-                    } else {
-                        OperationState::Failed
+                    let st = match &msg {
+                        Ok(_) => OperationState::Succeeded,
+                        Err(e) if e.code == ErrorCode::EnvUnavailable => OperationState::Unknown,
+                        Err(_) => OperationState::Failed,
                     };
                     let _ = self.index.update_execution(
                         eid,
@@ -7339,6 +8295,16 @@ impl CommandBus {
         passed: bool,
         expected_revision: Option<u32>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        // T09: acceptance ticks are human-only (defense in depth beyond MCP surface filter).
+        if matches!(caller, CallerContext::AgentMcp { .. }) {
+            return Err(CommandError {
+                code: ErrorCode::AuthHumanApprovalRequired,
+                message: "验收步骤勾选仅限人类操作，Agent/MCP 不能代签通过".to_string(),
+                hint: "请调用 submit_for_testing 提交白话步骤，由用户在桌面端逐条勾选确认。"
+                    .to_string(),
+                retryable: false,
+            });
+        }
         let clean_id = card_id.trim();
         if clean_id.is_empty() {
             return Err(invalid_params("card_id 不能为空"));
@@ -7393,6 +8359,16 @@ impl CommandBus {
         force: bool,
         expected_revision: Option<u32>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        // T09: board completion / pass is human-only (Agent cannot sign pass).
+        if matches!(caller, CallerContext::AgentMcp { .. }) {
+            return Err(CommandError {
+                code: ErrorCode::AuthHumanApprovalRequired,
+                message: "只有人类验收确认后才能将任务卡片标记为已完成 (done)".to_string(),
+                hint: "请调用 submit_for_testing 提交白话验收步骤清单，将卡片移入待测试列等待人类确认。"
+                    .to_string(),
+                retryable: false,
+            });
+        }
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
         let path = sandbox::safe_join_in_sandbox(root, &format!("board/{card_id}.json"))?;
         let mut card: BoardCard = read_json_optional(&path)
@@ -8039,14 +9015,25 @@ impl CommandBus {
         rec.fix_summary_plain = Some(fix_summary_plain);
         rec.updated_at = now_str.clone();
 
-        // R06: when sending for retest, clear passed ticks on the linked checklist step
-        // so old human checkmarks are not mistaken for "new fix verified".
+        // T09/R06: when sending for retest, clear passed ticks ONLY on the linked
+        // (source_card_id, source_step) so same-numbered steps on other cards stay
+        // intact; bump that card's revision so human revalidation targets the new rev.
         if let (Some(card_id), Some(step)) = (
             rec.source_card_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             rec.source_step,
         ) {
             let card_path = sandbox::safe_join_in_sandbox(root, &format!("board/{card_id}.json"))?;
             if let Some(mut card) = read_json_optional::<BoardCard>(&card_path) {
+                // Capture card baseline onto the issue when missing so retest points at a version.
+                if rec
+                    .fix_baseline_commit
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    rec.fix_baseline_commit = card.baseline_commit.clone();
+                }
                 let mut changed = false;
                 for item in &mut card.checklist {
                     if item.step == step && item.passed {
@@ -8055,7 +9042,8 @@ impl CommandBus {
                     }
                 }
                 if changed {
-                    card.updated_at = now_str;
+                    card.revision = card.revision.saturating_add(1).max(1);
+                    card.updated_at = now_str.clone();
                     sandbox::atomic_write_json(&card_path, &card).map_err(|e| {
                         internal_err(&format!(
                             "复验清勾选：写入看板卡 {card_id} 失败（拒绝静默丢弃）: {e}"
@@ -8099,9 +9087,20 @@ impl CommandBus {
         &self,
         root: &Path,
         project: &WpmmccProject,
+        caller: &CallerContext,
         issue_id: &str,
         approved: bool,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        // T09: issue verify/close is human-only; Agent/MCP cannot sign pass.
+        if matches!(caller, CallerContext::AgentMcp { .. }) {
+            return Err(CommandError {
+                code: ErrorCode::AuthHumanApprovalRequired,
+                message: "Issue 复验/关闭仅限人类确认，Agent/MCP 不能代签通过".to_string(),
+                hint: "请由用户在桌面端对 ready_for_retest 的 Issue 执行复测确认。"
+                    .to_string(),
+                retryable: false,
+            });
+        }
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
         let path = sandbox::safe_join_in_sandbox(root, &format!("issues/{issue_id}.json"))?;
         let mut rec: IssueRecord = read_json_optional(&path)
@@ -8178,14 +9177,23 @@ impl CommandBus {
             _ => format!("# {title}\n\n{content}\n"),
         };
 
-        // R11: optimistic concurrency — refuse silent overwrite of a diverged baseline.
-        if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty())
-            && target.is_file()
-        {
+        // R11: optimistic concurrency — existing files require a baseline; stale → VersionConflict.
+        if target.is_file() {
             let current = fs::read(&target).map_err(|e| {
                 internal_err(&format!("读取资产 {rel} 以校验基线失败: {e}"))
             })?;
             let actual = sha256_hex_bytes(&current);
+            let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(CommandError {
+                    code: ErrorCode::VersionConflict,
+                    message: format!(
+                        "文档冲突：资产 {rel} 已存在（SHA-256={actual}），缺少 expected_sha256 基线，拒绝静默覆盖"
+                    ),
+                    hint: "请先读取磁盘内容，保存时带上当前 content_sha256 作为 expected_sha256；新建文件可省略基线。"
+                        .to_string(),
+                    retryable: false,
+                });
+            };
             if !actual.eq_ignore_ascii_case(expected) {
                 return Err(CommandError {
                     code: ErrorCode::VersionConflict,
@@ -8286,6 +9294,59 @@ impl CommandBus {
             .map(|p| p.project_id)
     }
 
+    /// Refuse third-party/community **one-click** prepare/up while the public switch is off.
+    ///
+    /// Already human-trusted roots (L3 `project.trust.set` / prior HumanUi grant on non-third-party
+    /// origins) are not "one-click" and pass. Official demo template ids in `.template-lock.json`
+    /// also pass via the shared whitelist. Does **not** flip
+    /// `THIRD_PARTY_ONE_CLICK_PUBLIC_ENABLED`.
+    fn enforce_third_party_one_click_gate(
+        &self,
+        root: &Path,
+        project: &WpmmccProject,
+    ) -> Result<(), CommandError> {
+        use wpmmcc_pm_engine::third_party_one_click::{
+            assert_one_click_origin_allowed, assert_one_click_template_allowed,
+            is_third_party_origin,
+        };
+
+        let indexed = match self.index.get_project(&project.project_id) {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(()),
+            Err(e) => return Err(pm_err_to_cmd_err(e)),
+        };
+
+        if self
+            .index
+            .project_exec_trust_matches_root(&project.project_id, root)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+
+        if !is_third_party_origin(&indexed.origin) {
+            return Ok(());
+        }
+
+        // Official demo whitelist still allowed even if origin was recorded as import.
+        if let Some(lock) = read_template_lock_summary(root)
+            && assert_one_click_template_allowed(&lock.template_id).is_ok()
+        {
+            return Ok(());
+        }
+
+        assert_one_click_origin_allowed(&indexed.origin).map_err(|e| {
+            let message = e.to_string();
+            CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message,
+                hint: "第三方/社区模板一键 env prepare/up 已关闭。请人工审阅 compose 后执行 `wpmmcc-dev projects trust --project-id <id>`（L3 票据）授信，或使用官方演示白名单。"
+                    .to_string(),
+                retryable: false,
+            }
+        })
+    }
+
     fn enforce_exec_trust_gate(
         &self,
         root: &Path,
@@ -8298,55 +9359,73 @@ impl CommandBus {
             .get_project(&project.project_id)
             .ok()
             .flatten();
-        match caller {
-            CallerContext::AgentMcp { .. } => {
-                let is_trusted = match indexed {
-                    Some(p) => p.exec_trusted_by_human,
-                    None => {
-                        // First time seeing an unindexed external workspace -> register as untrusted `opened_existing`.
-                        if self.storage_init_error.is_none() {
-                            let _ = self.index.reindex_project_from_fs(root);
-                            let _ = self.index.set_project_origin_and_trust(
-                                &project.project_id,
-                                "opened_existing",
-                                false,
-                            );
-                        }
-                        false
-                    }
-                };
-                if !is_trusted {
-                    return Err(CommandError {
-                        code: ErrorCode::UntrustedProject,
-                        message: format!(
-                            "项目 `{}` ({}) 为外部来源项目，尚未获得人类执行信任，已拦截 Agent 自动执行",
-                            project.name, project.project_id
-                        ),
-                        hint: "外部来源项目尚未经人类确认信任，请先在桌面端运行或确认信任该项目后再允许 Agent 自动执行命令。".to_string(),
-                        retryable: false,
-                    });
-                }
+
+        // H01: only HumanUi (verified ui_secret at Owner) may grant trust on prepare/up.
+        // LocalCli (any TTY) and AgentMcp never grant; they require an already-trusted project.
+        let grant_on_run =
+            human_may_trust_on_run && matches!(caller, CallerContext::HumanUi);
+        let must_be_trusted = !matches!(caller, CallerContext::HumanUi);
+
+        if grant_on_run && self.storage_init_error.is_none() {
+            if indexed.is_none() {
+                self.index
+                    .reindex_project_from_fs(root)
+                    .map_err(pm_err_to_cmd_err)?;
             }
-            CallerContext::HumanUi
-            | CallerContext::LocalCli {
-                interactive_tty: true,
-                ..
-            } => {
-                if human_may_trust_on_run && self.storage_init_error.is_none() {
-                    if indexed.is_none() {
-                        let _ = self.index.reindex_project_from_fs(root);
-                    }
-                    let _ = self
-                        .index
-                        .set_project_exec_trusted(&project.project_id, true);
-                }
-            }
-            CallerContext::LocalCli {
-                interactive_tty: false,
-                ..
-            } => {}
+            // IMP-01: bind the actual current root being trusted (caller-provided).
+            self.index
+                .set_project_exec_trusted(&project.project_id, true, Some(root))
+                .map_err(pm_err_to_cmd_err)?;
+            return Ok(());
         }
-        Ok(())
+
+        if !must_be_trusted {
+            return Ok(());
+        }
+
+        let is_trusted = if indexed.is_some() {
+            // H02: trust is bound to root path; copy/fork at another directory does not inherit.
+            self.index
+                .project_exec_trust_matches_root(&project.project_id, root)
+                .unwrap_or(false)
+        } else {
+            // First time seeing an unindexed external workspace -> register as untrusted.
+            if self.storage_init_error.is_none() {
+                self.index
+                    .reindex_external_project_from_fs(root)
+                    .map_err(pm_err_to_cmd_err)?;
+            }
+            false
+        };
+        if is_trusted {
+            return Ok(());
+        }
+
+        let (message, hint) = match caller {
+            CallerContext::AgentMcp { .. } => (
+                format!(
+                    "项目 `{}` ({}) 为外部来源项目，尚未获得人类执行信任，已拦截 Agent 自动执行",
+                    project.name, project.project_id
+                ),
+                "外部来源项目尚未经人类确认信任，请先在桌面端运行或确认信任该项目后再允许 Agent 自动执行命令。"
+                    .to_string(),
+            ),
+            CallerContext::LocalCli { .. } => (
+                format!(
+                    "项目 `{}` ({}) 尚未获得人类执行信任，已拦截 CLI 执行",
+                    project.name, project.project_id
+                ),
+                "请在桌面端打开并确认信任该项目，或执行 `wpmmcc-dev projects trust --project-id <id>`（需 L3 一次性票据）后再运行 env prepare/up/exec。"
+                    .to_string(),
+            ),
+            CallerContext::HumanUi => unreachable!("HumanUi does not require prior trust"),
+        };
+        Err(CommandError {
+            code: ErrorCode::UntrustedProject,
+            message,
+            hint,
+            retryable: false,
+        })
     }
 
     async fn stop_project_managed_services(
@@ -8536,6 +9615,8 @@ impl CommandBus {
         &self,
         project_id: &str,
         trusted: bool,
+        project_dir: Option<&Path>,
+        release_quarantine: bool,
     ) -> Result<wpmmcc_protocol::IndexedProject, CommandError> {
         let clean_id = project_id.trim();
         if clean_id.is_empty() {
@@ -8551,13 +9632,106 @@ impl CommandBus {
                 hint: "请先打开或初始化该项目后再设置执行信任状态。".to_string(),
                 retryable: false,
             })?;
+        let bind_root = if trusted {
+            // IMP-01: prefer caller-provided project_dir when it is this project_id.
+            let from_caller = project_dir.and_then(|d| {
+                let root = sandbox::find_project_root(d).unwrap_or_else(|| d.to_path_buf());
+                match load_project(&root) {
+                    Ok(p) if p.project_id == existing.project_id => Some(root),
+                    _ => None,
+                }
+            });
+            match from_caller {
+                Some(root) => Some(root),
+                None => {
+                    // Fallback only when indexed root still hosts this project_id on disk.
+                    let indexed = PathBuf::from(&existing.root_path);
+                    match load_project(&indexed) {
+                        Ok(p) if p.project_id == existing.project_id => Some(indexed),
+                        _ => {
+                            return Err(CommandError {
+                                code: ErrorCode::InvalidParams,
+                                message: format!(
+                                    "授予执行信任时无法确定项目 `{clean_id}` 的当前根目录（索引 root_path 可能已被副本 reindex 改写）"
+                                ),
+                                hint: "请在目标项目目录下执行 `wpmmcc-dev projects trust --project-id <id>`，或通过 `--project-dir` 指定实际路径。"
+                                    .to_string(),
+                                retryable: false,
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            None
+        };
         self.index
-            .set_project_exec_trusted(&existing.project_id, trusted)
+            .set_project_exec_trusted(
+                &existing.project_id,
+                trusted,
+                bind_root.as_deref(),
+            )
             .map_err(pm_err_to_cmd_err)?;
+
+        // IMP-06-NARROW: human release of quarantined auto-run hooks only after trust.
+        if release_quarantine {
+            if !trusted {
+                return Err(invalid_params(
+                    "release_quarantine 仅在 trusted=true 时可用（先授信再放行自动运行文件）",
+                ));
+            }
+            let root = bind_root.ok_or_else(|| {
+                invalid_params("放行检疫文件需要可解析的项目根目录（请传 --project-dir）")
+            })?;
+            // Require trust binding to match before restoring hooks into the workspace.
+            if !self
+                .index
+                .project_exec_trust_matches_root(&existing.project_id, &root)
+                .unwrap_or(false)
+            {
+                return Err(CommandError {
+                    code: ErrorCode::UntrustedProject,
+                    message: format!(
+                        "项目 `{}` 尚未绑定到当前根目录的执行信任，拒绝放行检疫文件",
+                        existing.project_id
+                    ),
+                    hint: "请先确认 trust 已绑定本目录，再使用 --release-quarantine。".to_string(),
+                    retryable: false,
+                });
+            }
+            wpmmcc_pm_engine::agent_ide_behavior::release_quarantined_auto_run_files(&root)
+                .map_err(pm_err_to_cmd_err)?;
+            self.echo_suppressor.mark_self_write(&root);
+        }
+
         self.index
             .get_project(&existing.project_id)
             .map_err(pm_err_to_cmd_err)?
             .ok_or_else(|| internal_err("更新项目执行信任状态后未能重新读取项目记录"))
+    }
+
+    /// T15: whether Compose/native services for this managed env id are still observed running.
+    async fn probe_managed_env_runtime_running(
+        &self,
+        env_project_id: &str,
+    ) -> Result<bool, CommandError> {
+        let Some(inst) = self
+            .index
+            .get_environment_instance(env_project_id)
+            .map_err(pm_err_to_cmd_err)?
+        else {
+            return Ok(false);
+        };
+        let (running, _) = self.collect_running_services().await?;
+        let root = PathBuf::from(&inst.canonical_root_path);
+        let canonical_root = fs::canonicalize(&root).unwrap_or(root);
+        Ok(running.iter().any(|svc| match &svc.runtime {
+            RunningServiceRuntime::Compose(ctx, _) => ctx.project_id == inst.env_project_id,
+            RunningServiceRuntime::Native(native_root, _) => {
+                fs::canonicalize(native_root).unwrap_or_else(|_| native_root.clone())
+                    == canonical_root
+            }
+        }))
     }
 
     async fn collect_running_services(
@@ -8775,7 +9949,7 @@ impl CommandBus {
         uninstall: bool,
     ) -> Result<wpmmcc_protocol::AdapterChangePreview, String> {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
+        let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
         let resolved_proj = project_dir.and_then(sandbox::find_project_root);
         let proj_arg = resolved_proj.as_deref().or(project_dir);
         if uninstall {
@@ -9274,7 +10448,7 @@ impl CommandBus {
             &self.profile.bin_dir,
             Some(&mirrors_override),
         );
-        let adapters_override = self.profile.data_dir.join("registry/agent-adapters.json");
+        let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
         let resolved_proj = project_dir.and_then(sandbox::find_project_root);
         let adapters = wpmmcc_agent_adapters::scan_agents_scoped(
             &home,
@@ -9572,6 +10746,10 @@ impl CommandBus {
             #[serde(default)]
             is_official: bool,
             #[serde(default)]
+            owner_id: Option<String>,
+            #[serde(default)]
+            visibility: Option<String>,
+            #[serde(default)]
             primary_category: Option<String>,
             #[serde(default)]
             category: Option<String>,
@@ -9622,15 +10800,42 @@ impl CommandBus {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let hdr_is_official = dl_resp
+            .headers()
+            .get("X-Template-Is-Official")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().eq_ignore_ascii_case("true"));
+        let hdr_owner_id = dl_resp
+            .headers()
+            .get("X-Template-Owner-Id")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let hdr_visibility = dl_resp
+            .headers()
+            .get("X-Template-Visibility")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
-        let pkg_bytes = dl_resp
-            .bytes()
-            .await
-            .map_err(|e| cloud_transport_err("读取云端 .tplpkg 响应体", &e))?;
-        if pkg_bytes.is_empty() {
+        // PERF-04: stream download with MAX_TPLPKG_ARCHIVE_BYTES cap + rolling SHA-256.
+        // Headers are captured above before consuming the body stream.
+        let cache_dir_early = self.profile.data_dir.join("cache").join("cloud-templates");
+        fs::create_dir_all(&cache_dir_early)
+            .map_err(|e| internal_err(&format!("创建云端模板缓存目录失败: {e}")))?;
+        let tmp_pkg_early = cache_dir_early.join(format!(".dl-{}.tmp", Uuid::new_v4().simple()));
+        let stream_guard = TempFileGuard::new(tmp_pkg_early.clone());
+        let (streamed_sha, streamed_len) =
+            stream_tplpkg_download_to_file(dl_resp, &tmp_pkg_early).await?;
+        if streamed_len == 0 {
             return Err(internal_err("下载的云端 .tplpkg 模板包内容为空"));
         }
 
+        let sig_from_acquire = acquired
+            .package_signature_b64
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
         let package_sha256 = acquired
             .package_sha256
             .as_deref()
@@ -9682,11 +10887,37 @@ impl CommandBus {
             .map(ToString::to_string)
             .or(hdr_ver)
             .unwrap_or_default();
+        // Prefer acquire JSON claims when signature came from acquire; else CDN headers.
+        let claimed_is_official = if sig_from_acquire {
+            acquired.is_official
+        } else {
+            hdr_is_official.unwrap_or(false)
+        };
+        let claimed_owner_id = if sig_from_acquire {
+            acquired
+                .owner_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        } else {
+            hdr_owner_id
+        };
+        let claimed_visibility = if sig_from_acquire {
+            acquired
+                .visibility
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        } else {
+            hdr_visibility
+        };
 
         let (trusted_pub, should_pin_tofu) =
             self.resolve_trusted_template_registry_pubkey(&base, &registry_public_key_b64)?;
 
-        let actual_sha256 = sha256_hex_bytes(&pkg_bytes);
+        let actual_sha256 = streamed_sha;
         if !actual_sha256.eq_ignore_ascii_case(&package_sha256) {
             return Err(CommandError {
                 code: ErrorCode::AuthScopeViolation,
@@ -9698,40 +10929,35 @@ impl CommandBus {
             });
         }
 
-        let canonical_sign_msg = format!(
-            "wpmmcc-cloud-tpl-v1\n{clean_tpl_id}\n{version}\n{}",
-            package_sha256.to_ascii_lowercase()
-        );
-        if !wpmmcc_p2p_sync::verify_ed25519(
+        let signed_is_official = verify_cloud_tpl_package_signature(
             &trusted_pub,
-            canonical_sign_msg.as_bytes(),
+            &clean_tpl_id,
+            &version,
+            &package_sha256,
             &package_signature_b64,
-        ) {
-            return Err(CommandError {
-                code: ErrorCode::AuthScopeViolation,
-                message: "云端模板包 Ed25519 签名校验失败，已阻断安装".to_string(),
-                hint: "模板签名与受信任注册表公钥不匹配，请核实仓库公钥与模板完整性。".to_string(),
-                retryable: false,
-            });
-        }
+            claimed_is_official,
+            claimed_owner_id.as_deref(),
+            claimed_visibility.as_deref(),
+        )
+        .map_err(|_| CommandError {
+            code: ErrorCode::AuthScopeViolation,
+            message: "云端模板包 Ed25519 签名校验失败，已阻断安装".to_string(),
+            hint: "模板签名与受信任注册表公钥不匹配，或 is_official/owner_id/visibility 被篡改（H05 信封 v2.1）。"
+                .to_string(),
+            retryable: false,
+        })?;
 
         if should_pin_tofu {
             self.pin_template_registry_pubkey(&base, &trusted_pub)?;
         }
 
-        let cache_dir = self.profile.data_dir.join("cache").join("cloud-templates");
-        fs::create_dir_all(&cache_dir)
-            .map_err(|e| internal_err(&format!("创建云端模板缓存目录失败: {e}")))?;
-        let cached_pkg = cache_dir.join(format!("{actual_sha256}.tplpkg"));
-        let tmp_pkg = cache_dir.join(format!(".dl-{}.tmp", Uuid::new_v4().simple()));
-        let guard = TempFileGuard::new(tmp_pkg.clone());
-        fs::write(&tmp_pkg, &pkg_bytes)
-            .map_err(|e| internal_err(&format!("写入临时模板包失败: {e}")))?;
-        fs::rename(&tmp_pkg, &cached_pkg)
+        let cached_pkg = cache_dir_early.join(format!("{actual_sha256}.tplpkg"));
+        fs::rename(&tmp_pkg_early, &cached_pkg)
             .map_err(|e| internal_err(&format!("提交云端模板缓存文件失败: {e}")))?;
-        drop(guard);
+        drop(stream_guard);
 
-        let is_official_trusted = is_official_cloud_api_base(&base) && acquired.is_official;
+        // Official trust requires both official API base AND is_official covered by the signature.
+        let is_official_trusted = is_official_cloud_api_base(&base) && signed_is_official;
         Ok((
             clean_tpl_id,
             base,
@@ -9787,14 +11013,19 @@ impl CommandBus {
             self.fetch_and_verify_cloud_tplpkg(api_base_url, template_id)
                 .await?;
 
+        // IMP-09: market installs require content signature; package bytes were already
+        // integrity-checked by fetch_and_verify_cloud_tplpkg (registry envelope).
         let imp_opts = TemplateImportOptions {
             overwrite,
-            require_signature: false,
+            require_signature: true,
             wizard_answers: wizard_answers.clone(),
             origin_kind: Some("cloud_market".to_string()),
             logical_source: Some(format!("cloud://{clean_tpl_id}@{version}")),
             primary_category: cloud_primary,
             category: cloud_cat,
+            // Official cloud installs are trusted on index; keep hooks. Community quarantines.
+            quarantine_auto_run_hooks: !is_official_trusted,
+            ..Default::default()
         };
         let rep = import_template_with_wizard(
             &cached_pkg,
@@ -9808,16 +11039,20 @@ impl CommandBus {
         let dest = PathBuf::from(&rep.project_dir);
         let _ = ensure_wpmmcc_dev_gitignore(&dest);
         self.echo_suppressor.mark_self_write(&dest);
-        let _ = self.index.reindex_project_from_fs(&dest);
-        let _ = self.index.set_project_origin_and_trust(
-            &rep.project.project_id,
-            if is_official_trusted {
-                "official_template"
-            } else {
-                "template_import"
-            },
-            is_official_trusted,
-        );
+        // IMP-02: write final origin+trust atomically (untrusted first for non-official).
+        let origin = if is_official_trusted {
+            "official_template"
+        } else {
+            "template_import"
+        };
+        self.index
+            .reindex_project_from_fs_with_origin(&dest, origin, is_official_trusted)
+            .map_err(pm_err_to_cmd_err)?;
+        if is_official_trusted {
+            self.index
+                .set_project_exec_trusted(&rep.project.project_id, true, Some(&dest))
+                .map_err(pm_err_to_cmd_err)?;
+        }
         self.emit(
             "project.imported",
             Some(&rep.project.project_id),
@@ -11139,7 +12374,13 @@ impl CommandBus {
             }
         }
 
-        // B3: Initial P2P apply into an opened/unindexed external project marks it untrusted until human approves.
+        // IMP-02: reindex first (defaults untrusted), then set p2p origin with error propagation.
+        self.record_project_write(
+            project_root,
+            &project.project_id,
+            "p2p.synced",
+            &rep.safety_checkpoint_id,
+        );
         if !had_baseline {
             let existing_origin = self
                 .index
@@ -11149,22 +12390,18 @@ impl CommandBus {
                 .map(|r| r.origin);
             if matches!(
                 existing_origin.as_deref(),
-                None | Some("opened_existing") | Some("p2p_sync")
+                None | Some("created") | Some("opened_existing") | Some("p2p_sync")
             ) {
-                let _ = self.index.set_project_origin_and_trust(
-                    &project.project_id,
-                    "p2p_sync",
-                    false,
-                );
+                self.index
+                    .set_project_origin_and_trust(
+                        &project.project_id,
+                        "p2p_sync",
+                        false,
+                        None,
+                    )
+                    .map_err(pm_err_to_cmd_err)?;
             }
         }
-
-        self.record_project_write(
-            project_root,
-            &project.project_id,
-            "p2p.synced",
-            &rep.safety_checkpoint_id,
-        );
         Ok((serde_json::to_value(rep).unwrap(), warnings))
     }
 
@@ -12034,7 +13271,13 @@ impl CommandBus {
             }
         }
 
-        // B3: Mark initial P2P pulled external/unindexed project untrusted until human approves.
+        // IMP-02: reindex via record_project_write first, then set p2p origin (propagate errors).
+        self.record_project_write(
+            project_root,
+            &project.project_id,
+            "p2p.synced",
+            &apply_report.safety_checkpoint_id,
+        );
         if !had_baseline {
             let existing_origin = self
                 .index
@@ -12044,13 +13287,16 @@ impl CommandBus {
                 .map(|r| r.origin);
             if matches!(
                 existing_origin.as_deref(),
-                None | Some("opened_existing") | Some("p2p_sync")
+                None | Some("created") | Some("opened_existing") | Some("p2p_sync")
             ) {
-                let _ = self.index.set_project_origin_and_trust(
-                    &project.project_id,
-                    "p2p_sync",
-                    false,
-                );
+                self.index
+                    .set_project_origin_and_trust(
+                        &project.project_id,
+                        "p2p_sync",
+                        false,
+                        None,
+                    )
+                    .map_err(pm_err_to_cmd_err)?;
             }
         }
 
@@ -12078,13 +13324,6 @@ impl CommandBus {
             }
         }
 
-        self.record_project_write(
-            project_root,
-            &project.project_id,
-            "p2p.synced",
-            &apply_report.safety_checkpoint_id,
-        );
-
         Ok((
             CloudP2pSyncReport {
                 direction: "pull".to_string(),
@@ -12110,61 +13349,98 @@ impl CommandBus {
         ))
     }
 
-    fn handle_template_upgrade_inner(
+    /// IMP-10: official exemption must come from index provenance, not editable lock `origin_kind`.
+    fn index_origin_is_official_template(&self, project_id: &str) -> bool {
+        self.index
+            .get_project(project_id)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.origin == "official_template")
+    }
+
+    async fn handle_template_upgrade_inner(
         &self,
         project_root: &Path,
         project: &WpmmccProject,
         template_path: &str,
         upg_opts: &TemplateUpgradeOptions,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
-        match ProjectWriteLock::acquire(project_root) {
+        // PERF-05: upgrade archive + checkpoint work on blocking pool.
+        let root = project_root.to_path_buf();
+        let tpl = PathBuf::from(template_path);
+        let opts = upg_opts.clone();
+        let join = tokio::task::spawn_blocking(move || {
+            let _lock = ProjectWriteLock::acquire(&root)?;
+            upgrade_template_with_options(&root, &tpl, &opts)
+        })
+        .await
+        .map_err(|e| CommandError {
+            code: ErrorCode::InternalError,
+            message: format!("模板升级任务异常终止: {e}"),
+            hint: "请重试；若持续失败，请检查本地磁盘状态。".to_string(),
+            retryable: true,
+        })?;
+        match join {
+            Ok(rep) => {
+                self.echo_suppressor.mark_self_write(project_root);
+                self.index
+                    .reindex_project_from_fs(project_root)
+                    .map_err(pm_err_to_cmd_err)?;
+                // IMP-03: upgrade resets trust (external content entered the workspace).
+                self.index
+                    .set_project_exec_trusted(&project.project_id, false, None)
+                    .map_err(pm_err_to_cmd_err)?;
+                self.emit(
+                    "template.upgraded",
+                    Some(&project.project_id),
+                    &rep.to_version,
+                );
+                Ok((serde_json::to_value(rep).unwrap(), vec![]))
+            }
             Err(e) => Err(pm_err_to_cmd_err(e)),
-            Ok(_lock) => match upgrade_template_with_options(
-                project_root,
-                Path::new(template_path),
-                upg_opts,
-            ) {
-                Ok(rep) => {
-                    self.echo_suppressor.mark_self_write(project_root);
-                    let _ = self.index.reindex_project_from_fs(project_root);
-                    self.emit(
-                        "template.upgraded",
-                        Some(&project.project_id),
-                        &rep.to_version,
-                    );
-                    Ok((serde_json::to_value(rep).unwrap(), vec![]))
-                }
-                Err(e) => Err(pm_err_to_cmd_err(e)),
-            },
         }
     }
 
-    fn handle_template_adopt_inner(
+    async fn handle_template_adopt_inner(
         &self,
         project_root: &Path,
         project: &WpmmccProject,
         template_path: &str,
         adopt_opts: &TemplateUpgradeOptions,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
-        match ProjectWriteLock::acquire(project_root) {
+        // PERF-05: adopt archive + checkpoint work on blocking pool.
+        let root = project_root.to_path_buf();
+        let tpl = PathBuf::from(template_path);
+        let opts = adopt_opts.clone();
+        let join = tokio::task::spawn_blocking(move || {
+            let _lock = ProjectWriteLock::acquire(&root)?;
+            adopt_template_with_options(&root, &tpl, &opts)
+        })
+        .await
+        .map_err(|e| CommandError {
+            code: ErrorCode::InternalError,
+            message: format!("模板接管任务异常终止: {e}"),
+            hint: "请重试；若持续失败，请检查本地磁盘状态。".to_string(),
+            retryable: true,
+        })?;
+        match join {
+            Ok(rep) => {
+                self.echo_suppressor.mark_self_write(project_root);
+                self.index
+                    .reindex_project_from_fs(project_root)
+                    .map_err(pm_err_to_cmd_err)?;
+                // IMP-03: adopt resets trust (external content entered the workspace).
+                self.index
+                    .set_project_exec_trusted(&project.project_id, false, None)
+                    .map_err(pm_err_to_cmd_err)?;
+                self.emit(
+                    "template.adopted",
+                    Some(&project.project_id),
+                    &rep.to_version,
+                );
+                Ok((serde_json::to_value(rep).unwrap(), vec![]))
+            }
             Err(e) => Err(pm_err_to_cmd_err(e)),
-            Ok(_lock) => match adopt_template_with_options(
-                project_root,
-                Path::new(template_path),
-                adopt_opts,
-            ) {
-                Ok(rep) => {
-                    self.echo_suppressor.mark_self_write(project_root);
-                    let _ = self.index.reindex_project_from_fs(project_root);
-                    self.emit(
-                        "template.adopted",
-                        Some(&project.project_id),
-                        &rep.to_version,
-                    );
-                    Ok((serde_json::to_value(rep).unwrap(), vec![]))
-                }
-                Err(e) => Err(pm_err_to_cmd_err(e)),
-            },
         }
     }
 
@@ -13023,6 +14299,43 @@ fn sanitize_port_env_suffix(service_id: &str) -> String {
     }
 }
 
+/// Prefer a non-optional service with health_url (web first), else first allocated port.
+fn demo_preview_from_recipe(
+    ctx: &EnvContext,
+    recipe: &WorkspaceRecipe,
+    interactive_ready_path: &str,
+) -> Option<String> {
+    let mut candidates: Vec<&ServiceSpec> = recipe
+        .services
+        .iter()
+        .filter(|s| !s.optional)
+        .collect();
+    if candidates.is_empty() {
+        candidates = recipe.services.iter().collect();
+    }
+    candidates.sort_by_key(|s| {
+        let prefer = if s.id == "web" {
+            0
+        } else if s.health_url.as_deref().map(str::trim).filter(|u| !u.is_empty()).is_some() {
+            1
+        } else {
+            2
+        };
+        (prefer, s.id.as_str())
+    });
+    for svc in candidates {
+        let health = svc
+            .health_url
+            .as_deref()
+            .map(|u| interpolate_service_placeholders(u, ctx, svc));
+        let port = effective_service_port(ctx, svc);
+        if let Some(url) = loopback_preview_url(health.as_deref(), port, interactive_ready_path) {
+            return Some(url);
+        }
+    }
+    None
+}
+
 fn sanitize_compose_token(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut last_dash = false;
@@ -13442,6 +14755,246 @@ fn is_official_cloud_api_base(url: &str) -> bool {
     url.trim()
         .trim_end_matches('/')
         .eq_ignore_ascii_case(OFFICIAL_CLOUD_API_BASE_URL)
+}
+
+/// compat: since 2026-12, remove from post-H05 when v1 envelopes are retired
+fn cloud_tpl_canonical_message_v1(tpl_id: &str, version: &str, package_sha256: &str) -> String {
+    format!(
+        "wpmmcc-cloud-tpl-v1\n{tpl_id}\n{version}\n{}",
+        package_sha256.to_ascii_lowercase()
+    )
+}
+
+/// H05 / PUB-05: envelope v2 includes `is_official` in the signed message.
+fn cloud_tpl_canonical_message_v2(
+    tpl_id: &str,
+    version: &str,
+    package_sha256: &str,
+    is_official: bool,
+) -> String {
+    let official = if is_official { "true" } else { "false" };
+    format!(
+        "wpmmcc-cloud-tpl-v2\n{tpl_id}\n{version}\n{}\n{official}",
+        package_sha256.to_ascii_lowercase()
+    )
+}
+
+/// H05 / PUB-05: envelope v2.1 extends v2 with `owner_id` + `visibility`.
+fn cloud_tpl_canonical_message_v2_1(
+    tpl_id: &str,
+    version: &str,
+    package_sha256: &str,
+    is_official: bool,
+    owner_id: &str,
+    visibility: &str,
+) -> String {
+    let official = if is_official { "true" } else { "false" };
+    format!(
+        "wpmmcc-cloud-tpl-v2.1\n{tpl_id}\n{version}\n{}\n{official}\n{owner_id}\n{visibility}",
+        package_sha256.to_ascii_lowercase()
+    )
+}
+
+/// Verify cloud template package signature.
+/// Returns `Ok(signed_is_official)` when a covered envelope verifies.
+/// Prefer v2.1 when owner/visibility claims are present; fall back to v2
+/// (`is_official` only) for already-signed packages; legacy v1 still installs
+/// but never grants official trust.
+#[allow(clippy::too_many_arguments, clippy::result_unit_err)]
+fn verify_cloud_tpl_package_signature(
+    trusted_pub_b64: &str,
+    tpl_id: &str,
+    version: &str,
+    package_sha256: &str,
+    signature_b64: &str,
+    claimed_is_official: bool,
+    claimed_owner_id: Option<&str>,
+    claimed_visibility: Option<&str>,
+) -> Result<bool, ()> {
+    if let (Some(owner_id), Some(visibility)) = (claimed_owner_id, claimed_visibility) {
+        let v21 = cloud_tpl_canonical_message_v2_1(
+            tpl_id,
+            version,
+            package_sha256,
+            claimed_is_official,
+            owner_id,
+            visibility,
+        );
+        if wpmmcc_p2p_sync::verify_ed25519(trusted_pub_b64, v21.as_bytes(), signature_b64) {
+            return Ok(claimed_is_official);
+        }
+    }
+    // compat: since 2026-12, accept already-signed v2 (is_official only)
+    let v2 = cloud_tpl_canonical_message_v2(
+        tpl_id,
+        version,
+        package_sha256,
+        claimed_is_official,
+    );
+    if wpmmcc_p2p_sync::verify_ed25519(trusted_pub_b64, v2.as_bytes(), signature_b64) {
+        return Ok(claimed_is_official);
+    }
+    // compat: accept unsigned-official v1 envelopes for install only
+    let v1 = cloud_tpl_canonical_message_v1(tpl_id, version, package_sha256);
+    if wpmmcc_p2p_sync::verify_ed25519(trusted_pub_b64, v1.as_bytes(), signature_b64) {
+        return Ok(false);
+    }
+    Err(())
+}
+
+#[cfg(test)]
+mod h05_signature_envelope_v2_tests {
+    use super::{
+        cloud_tpl_canonical_message_v1, cloud_tpl_canonical_message_v2,
+        cloud_tpl_canonical_message_v2_1, verify_cloud_tpl_package_signature,
+    };
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    use wpmmcc_p2p_sync::identity::DeviceIdentity;
+
+    #[test]
+    fn h05_signature_v2_flip_is_official_fail_closed_v1_never_official() {
+        let signer = DeviceIdentity::generate_ephemeral().unwrap();
+        let tpl_id = "tpl_h05_v2";
+        let version = "2.0.0";
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let v2_msg = cloud_tpl_canonical_message_v2(tpl_id, version, sha, true);
+        let sig = signer.sign(v2_msg.as_bytes());
+        let sig_b64 = B64.encode(sig);
+
+        assert_eq!(
+            verify_cloud_tpl_package_signature(
+                &signer.public_key_b64,
+                tpl_id,
+                version,
+                sha,
+                &sig_b64,
+                true,
+                None,
+                None,
+            ),
+            Ok(true)
+        );
+        // Tamper claim without resign → reject (neither v2 nor v1 matches).
+        assert!(
+            verify_cloud_tpl_package_signature(
+                &signer.public_key_b64,
+                tpl_id,
+                version,
+                sha,
+                &sig_b64,
+                false,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        let v1_msg = cloud_tpl_canonical_message_v1(tpl_id, version, sha);
+        let v1_sig = B64.encode(signer.sign(v1_msg.as_bytes()));
+        // Legacy v1 installs but never grants official trust even if claim is true.
+        assert_eq!(
+            verify_cloud_tpl_package_signature(
+                &signer.public_key_b64,
+                tpl_id,
+                version,
+                sha,
+                &v1_sig,
+                true,
+                None,
+                None,
+            ),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn h05_signature_v2_1_owner_visibility_flip_fail_closed_v2_fallback() {
+        let signer = DeviceIdentity::generate_ephemeral().unwrap();
+        let tpl_id = "tpl_h05_v21";
+        let version = "2.1.0";
+        let sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let owner = "user_owner_a";
+        let visibility = "free_public";
+
+        let v21_msg =
+            cloud_tpl_canonical_message_v2_1(tpl_id, version, sha, false, owner, visibility);
+        let sig_b64 = B64.encode(signer.sign(v21_msg.as_bytes()));
+
+        assert_eq!(
+            verify_cloud_tpl_package_signature(
+                &signer.public_key_b64,
+                tpl_id,
+                version,
+                sha,
+                &sig_b64,
+                false,
+                Some(owner),
+                Some(visibility),
+            ),
+            Ok(false)
+        );
+        assert!(
+            verify_cloud_tpl_package_signature(
+                &signer.public_key_b64,
+                tpl_id,
+                version,
+                sha,
+                &sig_b64,
+                false,
+                Some("user_attacker"),
+                Some(visibility),
+            )
+            .is_err(),
+            "flipping owner_id without resign must fail"
+        );
+        assert!(
+            verify_cloud_tpl_package_signature(
+                &signer.public_key_b64,
+                tpl_id,
+                version,
+                sha,
+                &sig_b64,
+                false,
+                Some(owner),
+                Some("designated_paid"),
+            )
+            .is_err(),
+            "flipping visibility without resign must fail"
+        );
+        assert!(
+            verify_cloud_tpl_package_signature(
+                &signer.public_key_b64,
+                tpl_id,
+                version,
+                sha,
+                &sig_b64,
+                true,
+                Some(owner),
+                Some(visibility),
+            )
+            .is_err(),
+            "flipping is_official under v2.1 without resign must fail"
+        );
+
+        // Already-signed v2 packages still verify when claims are present (v2.1 miss → v2 hit).
+        let v2_msg = cloud_tpl_canonical_message_v2(tpl_id, version, sha, true);
+        let v2_sig = B64.encode(signer.sign(v2_msg.as_bytes()));
+        assert_eq!(
+            verify_cloud_tpl_package_signature(
+                &signer.public_key_b64,
+                tpl_id,
+                version,
+                sha,
+                &v2_sig,
+                true,
+                Some(owner),
+                Some(visibility),
+            ),
+            Ok(true),
+            "legacy v2 must still install when owner/visibility claims are present"
+        );
+    }
 }
 
 fn is_loopback_http_api_url(parsed: &reqwest::Url) -> bool {
@@ -14728,6 +16281,11 @@ fn is_mutating_command_id(command_id: &str) -> bool {
             | "template.upgrade_with_migrations"
             | "template.adopt"
             | "template.instantiate.official"
+            | "template.demo.run"
+            | "template.demo.stop"
+            | "template.demo.promote"
+            | "env.managed.bind"
+            | "env.managed.unbind"
             | "hw.storage.migrate"
             | "hw.docker.assist"
             | "container.images.prune"
@@ -15114,6 +16672,80 @@ fn git_remote_get(root: &Path, name: &str) -> Result<serde_json::Value, PmError>
         "url": url,
         "configured": true,
     }))
+}
+
+fn git_config_local_get(root: &Path, key: &str) -> Result<Option<String>, PmError> {
+    let out = std::process::Command::new("git")
+        .args(["-C", &root.display().to_string(), "config", "--local", "--get", key])
+        .output()
+        .map_err(|e| PmError::CommandFailed(format!("git config --local --get {key} 失败: {e}")))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if val.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(val))
+    }
+}
+
+fn git_identity_get(root: &Path) -> Result<ProjectGitIdentityState, PmError> {
+    if !root.join(".git").exists() {
+        return Err(PmError::InvalidParam(
+            "项目目录不是 Git 仓库（缺少 .git）；请先 git init 或 clone".to_string(),
+        ));
+    }
+    Ok(ProjectGitIdentityState {
+        user_name: git_config_local_get(root, "user.name")?,
+        user_email: git_config_local_get(root, "user.email")?,
+        scope: "local".to_string(),
+        remote_push_attempted: false,
+    })
+}
+
+fn git_identity_set(
+    root: &Path,
+    user_name: &str,
+    user_email: &str,
+) -> Result<ProjectGitIdentityState, PmError> {
+    let name = user_name.trim();
+    let email = user_email.trim();
+    if name.is_empty() || email.is_empty() {
+        return Err(PmError::InvalidParam(
+            "user.name 与 user.email 均不能为空".to_string(),
+        ));
+    }
+    if !email.contains('@') || email.len() < 3 {
+        return Err(PmError::InvalidParam(
+            "user.email 格式无效".to_string(),
+        ));
+    }
+    if !root.join(".git").exists() {
+        return Err(PmError::InvalidParam(
+            "项目目录不是 Git 仓库（缺少 .git）；请先 git init 或 clone".to_string(),
+        ));
+    }
+    for (key, value) in [("user.name", name), ("user.email", email)] {
+        let out = std::process::Command::new("git")
+            .args(["-C", &root.display().to_string(), "config", "--local", key, value])
+            .output()
+            .map_err(|e| PmError::CommandFailed(format!("git config --local {key} 失败: {e}")))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(PmError::CommandFailed(format!(
+                "git config --local {key} 失败: {}",
+                stderr.trim()
+            )));
+        }
+    }
+    // A07 guard: never invoke git push / remote write from identity set.
+    Ok(ProjectGitIdentityState {
+        user_name: Some(name.to_string()),
+        user_email: Some(email.to_string()),
+        scope: "local".to_string(),
+        remote_push_attempted: false,
+    })
 }
 
 fn git_remote_set(root: &Path, name: &str, url: &str) -> Result<serde_json::Value, PmError> {
@@ -16239,7 +17871,7 @@ fn env_err_to_cmd_err(err: wpmmcc_env_providers::EnvError) -> CommandError {
         wpmmcc_env_providers::EnvError::Unavailable(_) => CommandError {
             code: ErrorCode::EnvUnavailable,
             message: msg,
-            hint: "目标运行环境或容器引擎当前不可用，请检查安装状态或通过桌面端托管安装后重试。"
+            hint: "目标运行环境或容器引擎当前不可用（状态未知/阻塞），请检查 Docker 引擎后重试；不会把未知当成成功。"
                 .to_string(),
             retryable: true,
         },
@@ -16261,6 +17893,21 @@ fn env_err_to_cmd_err(err: wpmmcc_env_providers::EnvError) -> CommandError {
                 retryable: true,
             }
         }
+        wpmmcc_env_providers::EnvError::Exec(_)
+            if wpmmcc_env_providers::is_engine_unavailable_message(&msg) =>
+        {
+            CommandError {
+                code: ErrorCode::EnvUnavailable,
+                message: if msg.contains("未知") || msg.contains("blocked") {
+                    msg
+                } else {
+                    format!("容器引擎不可用或状态未知（blocked）：{msg}")
+                },
+                hint: "Docker/容器引擎当前不可达，请恢复引擎后重试；状态未知时不会标记为成功。"
+                    .to_string(),
+                retryable: true,
+            }
+        }
         wpmmcc_env_providers::EnvError::Cancelled(msg) => cancelled_cmd_err(&msg),
         wpmmcc_env_providers::EnvError::Exec(_) | wpmmcc_env_providers::EnvError::Io(_) => {
             internal_err(&msg)
@@ -16268,7 +17915,7 @@ fn env_err_to_cmd_err(err: wpmmcc_env_providers::EnvError) -> CommandError {
     }
 }
 
-fn sha256_hex_bytes(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex_bytes(bytes: &[u8]) -> String {
     let digest = ring_digest::digest(&ring_digest::SHA256, bytes);
     digest
         .as_ref()
@@ -16276,6 +17923,60 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
         .join("")
+}
+
+/// PERF-04: stream a CDN/presigned `.tplpkg` response to disk with a hard size cap and rolling hash.
+async fn stream_tplpkg_download_to_file(
+    resp: reqwest::Response,
+    dest: &Path,
+) -> Result<(String, usize), CommandError> {
+    use futures::StreamExt;
+    use std::io::Write;
+
+    if let Some(cl) = resp.content_length()
+        && cl > MAX_TPLPKG_ARCHIVE_BYTES as u64
+    {
+        return Err(invalid_params(&format!(
+            "云端模板包 Content-Length ({cl}) 超过 {MAX_TPLPKG_ARCHIVE_BYTES} 字节上限"
+        )));
+    }
+
+    let mut file = fs::File::create(dest)
+        .map_err(|e| internal_err(&format!("创建云端模板下载临时文件失败: {e}")))?;
+    let mut hasher = ring_digest::Context::new(&ring_digest::SHA256);
+    let mut total = 0usize;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| cloud_transport_err("读取云端 .tplpkg 响应流", &e))?;
+        total = total.saturating_add(chunk.len());
+        if total > MAX_TPLPKG_ARCHIVE_BYTES {
+            return Err(invalid_params(&format!(
+                "云端模板包超过 {MAX_TPLPKG_ARCHIVE_BYTES} 字节下载上限，已中止"
+            )));
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk)
+            .map_err(|e| internal_err(&format!("写入云端模板下载临时文件失败: {e}")))?;
+    }
+    file.sync_all()
+        .map_err(|e| internal_err(&format!("fsync 云端模板下载临时文件失败: {e}")))?;
+    let digest = hasher.finish();
+    let sha = digest
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    Ok((sha, total))
+}
+
+#[cfg(test)]
+mod perf04_stream_tests {
+    use super::*;
+
+    #[test]
+    fn perf04_max_tplpkg_cap_is_64mib() {
+        assert_eq!(MAX_TPLPKG_ARCHIVE_BYTES, 64 * 1024 * 1024);
+    }
 }
 
 fn caller_audit_identity(caller: &CallerContext) -> (&'static str, String) {
@@ -16359,6 +18060,49 @@ fn remote_err_to_cmd_err(err: wpmmcc_remote_deploy::error::RemoteDeployError) ->
             err.protocol_error_code(),
             ErrorCode::VersionConflict | ErrorCode::EnvUnavailable
         ),
+    }
+}
+
+fn classify_assoc_load_fault(err: &CommandError) -> AssocLoadFault {
+    match err.code {
+        ErrorCode::AuthScopeViolation | ErrorCode::AuthHumanApprovalRequired => {
+            AssocLoadFault::Unauthorized
+        }
+        ErrorCode::ProjectNotFound => AssocLoadFault::Missing,
+        _ => {
+            let msg = err.message.to_ascii_lowercase();
+            if msg.contains("permission")
+                || msg.contains("unauthorized")
+                || msg.contains("forbidden")
+                || msg.contains("denied")
+            {
+                AssocLoadFault::Unauthorized
+            } else {
+                AssocLoadFault::Unknown
+            }
+        }
+    }
+}
+
+fn assoc_row_to_dto(row: AssociatedResourceRow) -> AssociatedResourceRowDto {
+    AssociatedResourceRowDto {
+        kind: match row.kind {
+            AssociatedResourceKind::Project => AssociatedResourceKindDto::Project,
+            AssociatedResourceKind::Template => AssociatedResourceKindDto::Template,
+            AssociatedResourceKind::RuntimeService => AssociatedResourceKindDto::RuntimeService,
+            AssociatedResourceKind::PortLease => AssociatedResourceKindDto::PortLease,
+            AssociatedResourceKind::RemoteTarget => AssociatedResourceKindDto::RemoteTarget,
+            AssociatedResourceKind::Agent => AssociatedResourceKindDto::Agent,
+        },
+        id: row.id,
+        presence: match row.presence {
+            ResourcePresence::Present => AssociatedResourcePresence::Present,
+            ResourcePresence::Missing => AssociatedResourcePresence::Missing,
+            ResourcePresence::Unknown => AssociatedResourcePresence::Unknown,
+            ResourcePresence::Unauthorized => AssociatedResourcePresence::Unauthorized,
+        },
+        label: row.label,
+        detail: row.detail,
     }
 }
 
@@ -16649,6 +18393,19 @@ mod tests {
                 project_name: "Demo".into(),
                 overwrite: false,
             },
+            CommandRequest::TemplateDemoRun {
+                template_id: "official-web-vite-api".into(),
+            },
+            CommandRequest::TemplateDemoStop {
+                demo_run_id: "demo_missing".into(),
+                purge: true,
+            },
+            CommandRequest::TemplateDemoPromote {
+                demo_run_id: "demo_missing".into(),
+                dest_dir: home.join("demo-promote-dest").to_string_lossy().to_string(),
+                project_name: "Promoted".into(),
+                overwrite: false,
+            },
             CommandRequest::RegistryRefresh {
                 url: home.join("nonexistent-registry.json").to_string_lossy().to_string(),
                 public_key_b64: "invalid-pubkey".into(),
@@ -16732,6 +18489,7 @@ mod tests {
             CommandRequest::ProjectSetExecTrusted {
                 project_id: "prj_1".into(),
                 trusted: true,
+                release_quarantine: false,
             },
             CommandRequest::RemoteTargetUpsert {
                 target_id: "t-stg".into(),
@@ -16970,6 +18728,28 @@ mod tests {
         let body = fs::read_to_string(proj.join("docs/rules.md")).unwrap();
         assert!(body.contains("beta-rule"));
         assert!(!body.contains("gamma-rule"));
+
+        let missing_baseline = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::AssetUpsert {
+                    asset_type: AssetType::Doc,
+                    id: "rules".into(),
+                    title: "Rules".into(),
+                    content: "delta-rule".into(),
+                    expected_sha256: None,
+                },
+            )
+            .await;
+        assert!(!missing_baseline.ok);
+        assert_eq!(
+            missing_baseline.error.unwrap().code,
+            ErrorCode::VersionConflict
+        );
+        let body_after = fs::read_to_string(proj.join("docs/rules.md")).unwrap();
+        assert!(body_after.contains("beta-rule"));
+        assert!(!body_after.contains("delta-rule"));
 
         let _ = fs::remove_dir_all(home);
         let _ = fs::remove_dir_all(proj);
@@ -18463,6 +20243,305 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn t07_settings_projects_dir_set_does_not_relocate_existing_and_git_identity_skips_push() {
+        let home = temp_dir("t07-settings");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("t07")));
+
+        let old_default = bus.profile.effective_projects_dir();
+        fs::create_dir_all(&old_default).unwrap();
+        let existing = old_default.join("already-there");
+        fs::create_dir_all(&existing).unwrap();
+        let marker = existing.join("KEEP.txt");
+        fs::write(&marker, b"do-not-move").unwrap();
+
+        let new_default = home.join("new-projects-root");
+        let set_dir = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::SettingsProjectsDirSet {
+                    dir: new_default.to_string_lossy().to_string(),
+                },
+            )
+            .await;
+        assert!(set_dir.ok, "{:?}", set_dir.error);
+        let data = set_dir.data.unwrap();
+        assert_eq!(data["relocates_existing_projects"], false);
+        assert_eq!(data["applies_to"], "new_projects_only");
+        assert_eq!(
+            data["previous_default_projects_dir"].as_str().unwrap(),
+            old_default.to_string_lossy()
+        );
+        assert_eq!(
+            data["default_projects_dir"].as_str().unwrap(),
+            new_default.to_string_lossy()
+        );
+        // Existing project tree must stay put — only the default pointer changes.
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "do-not-move");
+        assert!(existing.is_dir());
+        assert!(!new_default.join("already-there").exists());
+
+        let get_dir = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::SettingsProjectsDirGet,
+            )
+            .await;
+        assert!(get_dir.ok);
+        assert_eq!(
+            get_dir.data.unwrap()["default_projects_dir"].as_str().unwrap(),
+            new_default.to_string_lossy()
+        );
+        assert_eq!(
+            bus.profile.to_runtime_info().default_projects_dir,
+            new_default.to_string_lossy()
+        );
+
+        // Project-scoped Git identity: local config only, no remote push.
+        let proj = new_default.join("t07-ident");
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "T07 Ident".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok, "{:?}", init.error);
+        // Ensure .git exists (project init may or may not create it — init git if needed).
+        if !proj.join(".git").exists() {
+            let st = std::process::Command::new("git")
+                .args(["-C", &proj.display().to_string(), "init"])
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        // Plant a fake remote URL; identity set must not push to it.
+        let _ = std::process::Command::new("git")
+            .args([
+                "-C",
+                &proj.display().to_string(),
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/t07/no-push.git",
+            ])
+            .status();
+
+        let set_id = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::ProjectGitIdentitySet {
+                    user_name: "T07 Human".into(),
+                    user_email: "t07@wpmmcc.dev".into(),
+                },
+            )
+            .await;
+        assert!(set_id.ok, "{:?}", set_id.error);
+        let id_data = set_id.data.unwrap();
+        assert_eq!(id_data["scope"], "local");
+        assert_eq!(id_data["remote_push_attempted"], false);
+        assert_eq!(id_data["user_name"], "T07 Human");
+        assert_eq!(id_data["user_email"], "t07@wpmmcc.dev");
+
+        let name_out = std::process::Command::new("git")
+            .args(["-C", &proj.display().to_string(), "config", "--local", "--get", "user.name"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&name_out.stdout).trim(),
+            "T07 Human"
+        );
+        // Global config must not be mutated by identity set.
+        let global_name = std::process::Command::new("git")
+            .args(["config", "--global", "--get", "user.name"])
+            .output()
+            .unwrap();
+        let global_val = String::from_utf8_lossy(&global_name.stdout).trim().to_string();
+        assert_ne!(global_val, "T07 Human");
+
+        let get_id = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::ProjectGitIdentityGet,
+            )
+            .await;
+        assert!(get_id.ok);
+        assert_eq!(get_id.data.unwrap()["remote_push_attempted"], false);
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn t06_demo_run_stop_purge_isolates_from_formal_projects() {
+        let home = temp_dir("t06-demo");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("t06-demo")));
+
+        let formal = home.join("projects").join("keep-formal");
+        fs::create_dir_all(&formal).unwrap();
+        let formal_marker = formal.join("KEEP.txt");
+        fs::write(&formal_marker, b"formal").unwrap();
+
+        let reject = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateDemoRun {
+                    template_id: "official-web-astro-docs".into(),
+                },
+            )
+            .await;
+        assert!(!reject.ok);
+        // Fail-closed: non-demo templates are security-blocked.
+        assert_eq!(
+            reject.error.as_ref().unwrap().code,
+            ErrorCode::GuardrailPathOutOfSandbox
+        );
+
+        // Lightweight CI path: sentinel enables synthetic ready + loopback preview (no spawn).
+        fs::write(
+            bus.profile
+                .data_dir
+                .join(wpmmcc_pm_engine::demo_run::DEMO_FAKE_ENV_SENTINEL),
+            b"1",
+        )
+        .unwrap();
+
+        let run = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateDemoRun {
+                    template_id: "official-web-vite-api".into(),
+                },
+            )
+            .await;
+        assert!(run.ok, "{:?}", run.error);
+        let data = run.data.unwrap();
+        let demo_run_id = data["demo_run_id"].as_str().unwrap().to_string();
+        assert!(demo_run_id.starts_with("demo_"));
+        let demo_root = PathBuf::from(data["demo_root"].as_str().unwrap());
+        assert!(demo_root.starts_with(bus.profile.data_dir.join("demos")));
+        assert!(PathBuf::from(data["workspace_dir"].as_str().unwrap())
+            .join("wpmmcc.json")
+            .is_file());
+        assert_eq!(data["status"].as_str().unwrap(), "ready");
+        let preview = data["preview_url"].as_str().expect("preview_url when ready");
+        assert!(
+            preview.contains("127.0.0.1") || preview.contains("localhost"),
+            "preview must be loopback: {preview}"
+        );
+        let compose = data["compose_project_name"].as_str().unwrap();
+        assert!(
+            compose.starts_with("wpmmcc-demo-"),
+            "compose must be demo-scoped: {compose}"
+        );
+        // Demo must not appear as a formal indexed project.
+        let listed = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::ProjectList)
+            .await;
+        assert!(listed.ok);
+        let projects = listed.data.unwrap()["projects"].as_array().cloned().unwrap_or_default();
+        assert!(
+            projects.iter().all(|p| {
+                p.get("root_path")
+                    .and_then(|v| v.as_str())
+                    .map(|r| !r.contains("demos/"))
+                    .unwrap_or(true)
+            }),
+            "demo workspace must not be indexed as a formal project"
+        );
+
+        let purge = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateDemoStop {
+                    demo_run_id: demo_run_id.clone(),
+                    purge: true,
+                },
+            )
+            .await;
+        assert!(purge.ok, "{:?}", purge.error);
+        assert!(!demo_root.exists());
+        assert_eq!(fs::read_to_string(&formal_marker).unwrap(), "formal");
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn t06_demo_live_or_blocked_without_fake_env() {
+        let home = temp_dir("t06-demo-live");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("t06-live")));
+        // No fake sentinel: attempt real prepare/up; ready OR honest blocked/failed.
+        assert!(
+            !bus.profile
+                .data_dir
+                .join(wpmmcc_pm_engine::demo_run::DEMO_FAKE_ENV_SENTINEL)
+                .exists()
+        );
+
+        let formal = home.join("projects").join("keep-formal-live");
+        fs::create_dir_all(&formal).unwrap();
+        fs::write(formal.join("KEEP.txt"), b"formal").unwrap();
+
+        let run = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateDemoRun {
+                    template_id: "official-web-vite-api".into(),
+                },
+            )
+            .await;
+        assert!(run.ok, "{:?}", run.error);
+        let data = run.data.unwrap();
+        let status = data["status"].as_str().unwrap_or("");
+        assert!(
+            matches!(status, "ready" | "blocked" | "failed"),
+            "live path must report honest status, got {status:?} detail={:?}",
+            data.get("status_detail")
+        );
+        if status == "ready" {
+            assert!(data["preview_url"].as_str().is_some());
+        } else {
+            let detail = data["status_detail"].as_str().unwrap_or("");
+            assert!(
+                !detail.is_empty(),
+                "blocked/failed must carry status_detail"
+            );
+        }
+        let demo_run_id = data["demo_run_id"].as_str().unwrap().to_string();
+        let demo_root = PathBuf::from(data["demo_root"].as_str().unwrap());
+
+        let stop = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateDemoStop {
+                    demo_run_id,
+                    purge: true,
+                },
+            )
+            .await;
+        assert!(stop.ok, "{:?}", stop.error);
+        assert!(!demo_root.exists());
+        assert_eq!(
+            fs::read_to_string(formal.join("KEEP.txt")).unwrap(),
+            "formal"
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
     async fn all_45_official_templates_instantiate_pass_preflight_and_offline_checks() {
         let home = temp_dir("official-45-preflight");
         let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("official-45")));
@@ -19012,6 +21091,401 @@ echo "mock-compose-ok"
     }
 
     #[tokio::test]
+    async fn h01_local_cli_cannot_grant_or_bypass_exec_trust() {
+        let home = temp_dir("h01-cli-trust");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("h01")));
+        let proj = home.join("proj");
+
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "H01 Trust Gate".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok, "{:?}", init.error);
+        let pid = init.project_id.expect("project_id");
+
+        let untrust = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectSetExecTrusted {
+                    project_id: pid.clone(),
+                    trusted: false,
+                    release_quarantine: false,
+                },
+            )
+            .await;
+        assert!(untrust.ok, "{:?}", untrust.error);
+
+        for interactive_tty in [true, false] {
+            let blocked = bus
+                .dispatch(
+                    &CallerContext::LocalCli {
+                        interactive_tty,
+                        ui_nonce: None,
+                    },
+                    Some(&proj),
+                    CommandRequest::EnvControl {
+                        target_service: None,
+                        action: EnvAction::Up,
+                        command: None,
+                    },
+                )
+                .await;
+            assert!(!blocked.ok, "LocalCli tty={interactive_tty} must be blocked");
+            let err = blocked.error.expect("error");
+            assert_eq!(err.code, ErrorCode::UntrustedProject);
+            assert!(
+                err.hint.contains("projects trust --project-id"),
+                "hint must name real CLI: {}",
+                err.hint
+            );
+            assert!(
+                !err.hint.contains("project trust set"),
+                "stale hint must be gone: {}",
+                err.hint
+            );
+            let indexed = bus.index.get_project(&pid).unwrap().unwrap();
+            assert!(
+                !indexed.exec_trusted_by_human,
+                "CLI must not flip trust (tty={interactive_tty})"
+            );
+        }
+
+        // HumanUi prepare/up may grant trust (existing desktop path).
+        let granted = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    target_service: None,
+                    action: EnvAction::Status,
+                    command: None,
+                },
+            )
+            .await;
+        assert!(granted.ok, "status must not require trust: {:?}", granted.error);
+
+        let up = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    target_service: None,
+                    action: EnvAction::Up,
+                    command: None,
+                },
+            )
+            .await;
+        // Script profile may fail later in provider path; trust grant happens before that.
+        let indexed = bus.index.get_project(&pid).unwrap().unwrap();
+        assert!(
+            indexed.exec_trusted_by_human,
+            "HumanUi env up must grant trust; up ok={} err={:?}",
+            up.ok,
+            up.error
+        );
+        assert!(
+            bus.index
+                .project_exec_trust_matches_root(&pid, &proj)
+                .unwrap(),
+            "IMP-01: HumanUi grant must bind caller-provided root"
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn gate_1click_refuses_third_party_origin_prepare_up_until_trusted() {
+        let home = temp_dir("gate-1click-origin");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("g1c")));
+        let proj = home.join("community");
+        fs::create_dir_all(&proj).unwrap();
+        let meta = WpmmccProject {
+            schema_version: "1.0".into(),
+            project_id: "proj_g1c_community".into(),
+            slug: "g1c-community".into(),
+            name: "G1C Community".into(),
+            profile: ProjectProfile::Script,
+            mode: ProjectMode::DevLocal,
+            governance_level: "soft_advisory".into(),
+            created_at: Utc::now().to_rfc3339(),
+            spec_frozen: false,
+            code_baseline: None,
+        };
+        fs::write(
+            proj.join("wpmmcc.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            proj.join("workspace.toml"),
+            r#"schema_version = "1.0"
+profile = "script"
+"#,
+        )
+        .unwrap();
+        bus.index
+            .reindex_project_from_fs_with_origin(&proj, "template_import", false)
+            .unwrap();
+
+        // HumanUi one-click prepare must refuse (not grant trust) while public switch is off.
+        let blocked = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    target_service: None,
+                    action: EnvAction::Prepare,
+                    command: None,
+                },
+            )
+            .await;
+        assert!(!blocked.ok, "third-party one-click prepare must fail");
+        let err = blocked.error.expect("error");
+        assert_eq!(err.code, ErrorCode::AuthScopeViolation);
+        assert!(
+            err.message.contains("一键") || err.message.contains("H01"),
+            "unexpected message: {}",
+            err.message
+        );
+        let indexed = bus.index.get_project("proj_g1c_community").unwrap().unwrap();
+        assert!(
+            !indexed.exec_trusted_by_human,
+            "one-click must not grant trust"
+        );
+
+        // After explicit L3 trust, prepare is no longer "one-click".
+        bus.index
+            .set_project_exec_trusted("proj_g1c_community", true, Some(&proj))
+            .unwrap();
+        let after_trust = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::EnvControl {
+                    target_service: None,
+                    action: EnvAction::Prepare,
+                    command: None,
+                },
+            )
+            .await;
+        assert!(
+            after_trust.ok
+                || after_trust
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.code != ErrorCode::AuthScopeViolation),
+            "trusted third-party must pass one-click gate; got {:?}",
+            after_trust.error
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn agt01_agent_card_write_on_new_clone_does_not_auto_trust() {
+        let home = temp_dir("agt01-clone-write");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("agt01")));
+        let clone = home.join("cloned");
+        fs::create_dir_all(&clone).unwrap();
+        let proj = WpmmccProject {
+            schema_version: "1.0".into(),
+            project_id: "proj_agt01_clone".into(),
+            slug: "agt01-clone".into(),
+            name: "AGT01 Clone".into(),
+            profile: ProjectProfile::Script,
+            mode: ProjectMode::DevLocal,
+            governance_level: "soft_advisory".into(),
+            created_at: Utc::now().to_rfc3339(),
+            spec_frozen: false,
+            code_baseline: None,
+        };
+        fs::write(
+            clone.join("wpmmcc.json"),
+            serde_json::to_string_pretty(&proj).unwrap(),
+        )
+        .unwrap();
+        // Simulate Agent first write path (record_project_write → reindex).
+        bus.record_project_write(&clone, &proj.project_id, "board.updated", "TASK-1");
+        let indexed = bus.index.get_project(&proj.project_id).unwrap().unwrap();
+        assert!(
+            !indexed.exec_trusted_by_human,
+            "AGT-01: Agent write on new clone must not auto-trust"
+        );
+        assert!(
+            !bus.index
+                .project_exec_trust_matches_root(&proj.project_id, &clone)
+                .unwrap()
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn imp01_trust_binds_caller_root_not_stale_db_root_after_copy_reindex() {
+        let home = temp_dir("imp01-rebind");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("imp01")));
+        let a = home.join("orig");
+        let b = home.join("copy");
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: a.to_string_lossy().to_string(),
+                    name: "IMP01 Orig".into(),
+                    profile: ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok, "{:?}", init.error);
+        let pid = init.project_id.expect("pid");
+        // Copy workspace with same project_id and reindex the copy (rewrites DB root_path).
+        fs::create_dir_all(&b).unwrap();
+        for entry in fs::read_dir(&a).unwrap() {
+            let entry = entry.unwrap();
+            let dest = b.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                let _ = fs::create_dir_all(&dest);
+                // Shallow copy is enough: wpmmcc.json must land at copy root.
+                continue;
+            }
+            fs::copy(entry.path(), &dest).unwrap();
+        }
+        // Ensure nested dirs needed for a valid project are present (wpmmcc.json is at root).
+        assert!(b.join("wpmmcc.json").is_file());
+        bus.index.reindex_project_from_fs(&b).unwrap();
+        let after = bus.index.get_project(&pid).unwrap().unwrap();
+        let root_canon = fs::canonicalize(&after.root_path)
+            .unwrap_or_else(|_| PathBuf::from(&after.root_path));
+        assert!(
+            root_canon.ends_with("copy") || after.root_path.contains("copy"),
+            "copy reindex should rewrite root_path; got {}",
+            after.root_path
+        );
+        // Grant trust while cwd is the original — must bind A, not stale DB root B.
+        let trusted = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&a),
+                CommandRequest::ProjectSetExecTrusted {
+                    project_id: pid.clone(),
+                    trusted: true,
+                    release_quarantine: false,
+                },
+            )
+            .await;
+        assert!(trusted.ok, "{:?}", trusted.error);
+        assert!(
+            bus.index
+                .project_exec_trust_matches_root(&pid, &a)
+                .unwrap(),
+            "IMP-01: bind caller-provided A"
+        );
+        assert!(
+            !bus.index
+                .project_exec_trust_matches_root(&pid, &b)
+                .unwrap(),
+            "copy B must not inherit trust bound to A"
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn imp02_project_reindex_new_external_starts_untrusted() {
+        let home = temp_dir("imp02-reindex");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("imp02")));
+        let ext = home.join("external");
+        fs::create_dir_all(&ext).unwrap();
+        let proj = WpmmccProject {
+            schema_version: "1.0".into(),
+            project_id: "proj_imp02_ext".into(),
+            slug: "imp02-ext".into(),
+            name: "IMP02 External".into(),
+            profile: ProjectProfile::Script,
+            mode: ProjectMode::DevLocal,
+            governance_level: "soft_advisory".into(),
+            created_at: Utc::now().to_rfc3339(),
+            spec_frozen: false,
+            code_baseline: None,
+        };
+        fs::write(
+            ext.join("wpmmcc.json"),
+            serde_json::to_string_pretty(&proj).unwrap(),
+        )
+        .unwrap();
+        let reindexed = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&ext),
+                CommandRequest::ProjectReindex,
+            )
+            .await;
+        assert!(reindexed.ok, "{:?}", reindexed.error);
+        let indexed = bus.index.get_project(&proj.project_id).unwrap().unwrap();
+        assert_eq!(indexed.origin, "opened_existing");
+        assert!(
+            !indexed.exec_trusted_by_human,
+            "IMP-02: reindex of new external must write untrusted first"
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn imp03_official_overwrite_and_upgrade_reset_trust() {
+        let home = temp_dir("imp03-reset");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("imp03")));
+        let dest = home.join("official-ws");
+        let tid = "official-script-python-uv".to_string();
+        let first = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateInstantiateOfficial {
+                    template_id: tid.clone(),
+                    dest_dir: dest.to_string_lossy().to_string(),
+                    project_name: "IMP03 Official".into(),
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(first.ok, "{:?}", first.error);
+        let pid = first.project_id.expect("pid");
+        let after_fresh = bus.index.get_project(&pid).unwrap().unwrap();
+        assert!(
+            after_fresh.exec_trusted_by_human,
+            "fresh official instantiate may start trusted"
+        );
+        let overwrite = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateInstantiateOfficial {
+                    template_id: tid,
+                    dest_dir: dest.to_string_lossy().to_string(),
+                    project_name: "IMP03 Official".into(),
+                    overwrite: true,
+                },
+            )
+            .await;
+        assert!(overwrite.ok, "{:?}", overwrite.error);
+        let after_ow = bus.index.get_project(&pid).unwrap().unwrap();
+        assert!(
+            !after_ow.exec_trusted_by_human,
+            "IMP-03: overwrite official instantiate must reset trust"
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
     async fn project_delete_supports_safe_unindex_and_sandboxed_purge() {
         let home = std::env::temp_dir().join(format!(
             "wpmmcc-proj-del-{}",
@@ -19347,6 +21821,79 @@ echo "mock-compose-ok"
         assert!(!res2.ok);
         assert_eq!(res2.error.unwrap().code, ErrorCode::GuardrailPathOutOfSandbox);
         assert!(!outside.join("dangling.md").exists());
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn imp07_smart_configure_refuses_symlink_deploy_parent() {
+        use std::os::unix::fs::symlink;
+
+        let home = temp_dir("imp07-deploy-symlink");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(
+            &home,
+            Some("imp07-deploy-symlink"),
+        ));
+        let proj = home.join("proj");
+        let outside = home.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+
+        assert!(
+            bus.dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "IMP07 Sym".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await
+            .ok,
+            "project.init must succeed"
+        );
+
+        // Plant a symlink at deploy/ pointing outside the project.
+        let _ = fs::remove_dir_all(proj.join("deploy"));
+        let _ = fs::remove_file(proj.join("deploy"));
+        symlink(&outside, proj.join("deploy")).unwrap();
+
+        let res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::TemplateSmartConfigure {
+                    input: ContainerSynthesisInput {
+                        project_name: "IMP07 Sym".into(),
+                        profile: ProjectProfile::Web,
+                        archetype: Some("web.fullstack".into()),
+                        capabilities: vec!["db.postgres".into()],
+                        scan_dir: None,
+                        runtime_preference: None,
+                        include_compose: Some(true),
+                    },
+                    overwrite: true,
+                },
+            )
+            .await;
+        assert!(
+            !res.ok,
+            "smart_configure must fail when deploy/ is a symlink: {:?}",
+            res.data
+        );
+        let err = res.error.unwrap();
+        assert_eq!(
+            err.code,
+            ErrorCode::GuardrailPathOutOfSandbox,
+            "expected sandbox rejection, got {:?}",
+            err
+        );
+        assert!(
+            !outside.join("docker-compose.yml").exists(),
+            "compose must not be written through symlink deploy/"
+        );
 
         let _ = fs::remove_dir_all(home);
     }
@@ -28971,7 +31518,10 @@ compose_service = "db"
                         os: Some("linux".into()),
                         arch: Some("amd64".into()),
                         ssh_username: (kind == "ssh").then(|| "deploy".into()),
-                        host_key_sha256: None,
+                        // T11: credentialed SSH upsert requires a pinned host key.
+                        host_key_sha256: (kind == "ssh").then(|| {
+                            "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()
+                        }),
                         ssh_privkey: None,
                         ssh_passphrase: None,
                         ssh_password: pw,
@@ -29314,6 +31864,14 @@ compose_service = "db"
         let card_before: BoardCard =
             read_json_optional(&proj.join("board/TASK-R06.json")).expect("card before");
         assert!(card_before.checklist.iter().all(|c| c.passed));
+        let rev_before = card_before.revision;
+
+        // Stamp a baseline so resolve can copy it onto the issue for retest targeting.
+        {
+            let mut stamped = card_before.clone();
+            stamped.baseline_commit = Some("abc1234".into());
+            sandbox::atomic_write_json(&proj.join("board/TASK-R06.json"), &stamped).unwrap();
+        }
 
         let created = bus
             .dispatch(
@@ -29363,6 +31921,12 @@ compose_service = "db"
             )
             .await;
         assert!(resolve.ok, "resolve failed: {:?}", resolve.error);
+        let resolved: IssueRecord = serde_json::from_value(resolve.data.unwrap()).unwrap();
+        assert_eq!(
+            resolved.fix_baseline_commit.as_deref(),
+            Some("abc1234"),
+            "resolve must capture card baseline for retest targeting"
+        );
 
         let card_after: BoardCard =
             read_json_optional(&proj.join("board/TASK-R06.json")).expect("card after");
@@ -29375,6 +31939,349 @@ compose_service = "db"
         assert!(
             !step2.passed,
             "R06 must clear the linked checklist step on resolve: {card_after:?}"
+        );
+        assert!(
+            card_after.revision > rev_before,
+            "T09: clearing affected tick must bump card revision for revalidation: before={rev_before} after={}",
+            card_after.revision
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    /// T09: Agent/MCP cannot sign acceptance pass; same step # on two cards does not cross-wire;
+    /// human reverify must target the post-edit card revision id.
+    #[tokio::test]
+    async fn t09_human_only_verify_and_cross_card_step_isolation() {
+        let home = temp_dir("t09-human-only-cross-card");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("t09")));
+        let proj = home.join("proj");
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "T09 Collab".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok, "init failed: {:?}", init.error);
+        let pid = init.project_id.unwrap();
+        let mcp = CallerContext::AgentMcp {
+            session_project_id: Some(pid.clone()),
+            session_id: "sess-t09".to_string(),
+        };
+
+        // Two cards with identical step numbers (stable refs are card_id+step, not step alone).
+        for (card_id, title) in [("TASK-A", "Card A"), ("TASK-B", "Card B")] {
+            let upsert = bus
+                .dispatch(
+                    &mcp,
+                    Some(&proj),
+                    CommandRequest::BoardUpsert {
+                        card_id: Some(card_id.into()),
+                        title: title.into(),
+                        column: BoardColumn::Doing,
+                        note: None,
+                        expected_revision: None,
+                        claimed_by: Some("sess-t09".into()),
+                    },
+                )
+                .await;
+            assert!(upsert.ok, "upsert {card_id} failed: {:?}", upsert.error);
+            let card: BoardCard = serde_json::from_value(upsert.data.unwrap()).unwrap();
+            let submit = bus
+                .dispatch(
+                    &mcp,
+                    Some(&proj),
+                    CommandRequest::TestSubmit {
+                        card_id: card_id.into(),
+                        summary_plain: format!("{title} ready"),
+                        checklist: vec![
+                            ChecklistItem {
+                                step: 1,
+                                action: "Open home".into(),
+                                expected: "Loads".into(),
+                                passed: true, // agent-supplied; server must ignore
+                            },
+                            ChecklistItem {
+                                step: 2,
+                                action: "Click save".into(),
+                                expected: "Persists".into(),
+                                passed: true,
+                            },
+                        ],
+                        expected_revision: Some(card.revision),
+                    },
+                )
+                .await;
+            assert!(submit.ok, "submit {card_id} failed: {:?}", submit.error);
+            let submitted: BoardCard = serde_json::from_value(submit.data.unwrap()).unwrap();
+            assert!(
+                submitted.checklist.iter().all(|c| !c.passed),
+                "agent cannot pre-pass checklist on {card_id}: {submitted:?}"
+            );
+
+            for step in [1_u32, 2] {
+                let toggle = bus
+                    .dispatch(
+                        &CallerContext::HumanUi,
+                        Some(&proj),
+                        CommandRequest::BoardChecklistToggle {
+                            card_id: card_id.into(),
+                            step,
+                            passed: true,
+                            expected_revision: None,
+                        },
+                    )
+                    .await;
+                assert!(
+                    toggle.ok,
+                    "human toggle {card_id}#{step} failed: {:?}",
+                    toggle.error
+                );
+            }
+        }
+
+        // Stamp baselines so resolve can copy them.
+        for (card_id, baseline) in [("TASK-A", "base-a"), ("TASK-B", "base-b")] {
+            let path = proj.join(format!("board/{card_id}.json"));
+            let mut card: BoardCard = read_json_optional(&path).unwrap();
+            card.baseline_commit = Some(baseline.into());
+            sandbox::atomic_write_json(&path, &card).unwrap();
+        }
+
+        let created = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::IssueCreate {
+                    title: "A step2 fails".into(),
+                    description: "Only card A".into(),
+                    target_id: Some("TASK-A".into()),
+                    target_inputs: BTreeMap::new(),
+                    page_url: None,
+                    expected_behavior: Some("Persists".into()),
+                    repro_steps: Some("Click save".into()),
+                    source_card_id: Some("TASK-A".into()),
+                    source_step: Some(2),
+                    fix_baseline_commit: None,
+                },
+            )
+            .await;
+        assert!(created.ok, "issue create failed: {:?}", created.error);
+        let issue: IssueRecord = serde_json::from_value(created.data.unwrap()).unwrap();
+
+        // T09 human-only: MCP must not verify/close, tick, or complete.
+        let mcp_verify = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::IssueVerify {
+                    issue_id: issue.issue_id.clone(),
+                    approved: true,
+                },
+            )
+            .await;
+        assert!(!mcp_verify.ok);
+        assert_eq!(
+            mcp_verify.error.as_ref().unwrap().code,
+            ErrorCode::AuthHumanApprovalRequired
+        );
+
+        let mcp_toggle = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::BoardChecklistToggle {
+                    card_id: "TASK-A".into(),
+                    step: 1,
+                    passed: true,
+                    expected_revision: None,
+                },
+            )
+            .await;
+        assert!(!mcp_toggle.ok);
+        assert_eq!(
+            mcp_toggle.error.as_ref().unwrap().code,
+            ErrorCode::AuthHumanApprovalRequired
+        );
+
+        let mcp_complete = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::BoardComplete {
+                    card_id: "TASK-A".into(),
+                    force: true,
+                    expected_revision: None,
+                },
+            )
+            .await;
+        assert!(!mcp_complete.ok);
+        assert_eq!(
+            mcp_complete.error.as_ref().unwrap().code,
+            ErrorCode::AuthHumanApprovalRequired
+        );
+
+        let claim = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::IssueClaim {
+                    issue_id: issue.issue_id.clone(),
+                    agent_id: None,
+                },
+            )
+            .await;
+        assert!(claim.ok, "claim failed: {:?}", claim.error);
+
+        let card_a_before: BoardCard =
+            read_json_optional(&proj.join("board/TASK-A.json")).unwrap();
+        let card_b_before: BoardCard =
+            read_json_optional(&proj.join("board/TASK-B.json")).unwrap();
+        let rev_a_before = card_a_before.revision;
+        let rev_b_before = card_b_before.revision;
+
+        let resolve = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::IssueResolve {
+                    issue_id: issue.issue_id.clone(),
+                    fix_summary_plain: "Fixed A only".into(),
+                    knowledge_note: None,
+                    agent_id: None,
+                },
+            )
+            .await;
+        assert!(resolve.ok, "resolve failed: {:?}", resolve.error);
+        let resolved: IssueRecord = serde_json::from_value(resolve.data.unwrap()).unwrap();
+        assert_eq!(resolved.fix_baseline_commit.as_deref(), Some("base-a"));
+        assert_eq!(resolved.status, IssueStatus::ReadyForRetest);
+
+        let card_a: BoardCard = read_json_optional(&proj.join("board/TASK-A.json")).unwrap();
+        let card_b: BoardCard = read_json_optional(&proj.join("board/TASK-B.json")).unwrap();
+        assert!(
+            card_a.checklist.iter().find(|c| c.step == 1).unwrap().passed,
+            "TASK-A step1 must stay passed"
+        );
+        assert!(
+            !card_a.checklist.iter().find(|c| c.step == 2).unwrap().passed,
+            "TASK-A step2 must be cleared for revalidation"
+        );
+        assert!(
+            card_a.revision > rev_a_before,
+            "TASK-A revision must bump for revalidation targeting"
+        );
+        assert!(
+            card_b.checklist.iter().all(|c| c.passed),
+            "TASK-B same step numbers must not cross-wire: {card_b:?}"
+        );
+        assert_eq!(
+            card_b.revision, rev_b_before,
+            "TASK-B revision must stay unchanged"
+        );
+
+        // T09: after edit/clear, human reverify must target the new card revision id.
+        let stale_reverify = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardChecklistToggle {
+                    card_id: "TASK-A".into(),
+                    step: 2,
+                    passed: true,
+                    expected_revision: Some(rev_a_before),
+                },
+            )
+            .await;
+        assert!(!stale_reverify.ok, "stale revision must not re-tick");
+        assert_eq!(
+            stale_reverify.error.as_ref().unwrap().code,
+            ErrorCode::VersionConflict
+        );
+
+        let rev_a_after_clear = card_a.revision;
+        let fresh_reverify = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::BoardChecklistToggle {
+                    card_id: "TASK-A".into(),
+                    step: 2,
+                    passed: true,
+                    expected_revision: Some(rev_a_after_clear),
+                },
+            )
+            .await;
+        assert!(
+            fresh_reverify.ok,
+            "reverify with post-edit revision must succeed: {:?}",
+            fresh_reverify.error
+        );
+        let reticked: BoardCard = serde_json::from_value(fresh_reverify.data.unwrap()).unwrap();
+        assert!(
+            reticked.checklist.iter().find(|c| c.step == 2).unwrap().passed,
+            "step2 reticked at revision {rev_a_after_clear}"
+        );
+        assert!(
+            reticked.revision > rev_a_after_clear,
+            "successful reverify advances revision again"
+        );
+
+        // Human retains approval rights: can reject then approve after re-resolve.
+        let reject = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::IssueVerify {
+                    issue_id: issue.issue_id.clone(),
+                    approved: false,
+                },
+            )
+            .await;
+        assert!(reject.ok, "human reject failed: {:?}", reject.error);
+        assert_eq!(
+            serde_json::from_value::<IssueRecord>(reject.data.unwrap())
+                .unwrap()
+                .status,
+            IssueStatus::Reopened
+        );
+
+        let re_resolve = bus
+            .dispatch(
+                &mcp,
+                Some(&proj),
+                CommandRequest::IssueResolve {
+                    issue_id: issue.issue_id.clone(),
+                    fix_summary_plain: "Fixed A properly".into(),
+                    knowledge_note: None,
+                    agent_id: None,
+                },
+            )
+            .await;
+        assert!(re_resolve.ok, "re-resolve failed: {:?}", re_resolve.error);
+
+        let approve = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                CommandRequest::IssueVerify {
+                    issue_id: issue.issue_id.clone(),
+                    approved: true,
+                },
+            )
+            .await;
+        assert!(approve.ok, "human approve failed: {:?}", approve.error);
+        assert_eq!(
+            serde_json::from_value::<IssueRecord>(approve.data.unwrap())
+                .unwrap()
+                .status,
+            IssueStatus::Closed
         );
 
         let _ = fs::remove_dir_all(home);

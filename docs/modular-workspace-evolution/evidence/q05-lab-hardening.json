@@ -1,0 +1,28 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R3",
+  "environment_code": "lab-c",
+  "suite": "q05-lab-hardening",
+  "result": "pass",
+  "started_at": "2026-12-08T11:06:18Z",
+  "finished_at": "2026-12-08T11:06:18Z",
+  "limits": [
+    "sock 666 revoked on lab-c; lab-b already 660; ubuntu in docker on lab-c/lab-b",
+    "SSH key auth on lab-a/b/c; PasswordAuthentication left yes as emergency; Keychain passwords not rotated",
+    "lab-c portal TLS on host port 8443 (self-signed, host cache only); SSH local-forward verified; hub 443 untouched; AdsOS HA left active",
+    "CORS tightened (no *); includes loopback HTTPS portal origin for tunnel/browser lab use",
+    "etcd/Patroni coexistence RISKs recorded; no independent host swap"
+  ],
+  "run_link": "q05-lab-hardening-checklist.md",
+  "notes": [
+    "checklist items 1-6 all at least partial/complete; item 3 TLS+SSH-tunnel verified on lab-c",
+    "portal Caddy maps 8443 to container 443; cert under host cache copied into deploy-lab/tls (gitignored)",
+    "did not rotate Keychain passwords; did not stop adsos4-ov01-etcd/patroni",
+    "plaintext portal/api ports may still listen publicly; hardened paths are HTTPS 8443 and SSH forwards"
+  ],
+  "task_ids": [
+    "Q05",
+    "T12"
+  ]
+}

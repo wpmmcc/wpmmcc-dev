@@ -400,6 +400,9 @@ export default function OverviewTab({
   /** R11: last written content SHA for this editor session; omit on first create. */
   const [assetBaselineSha, setAssetBaselineSha] = useState<string | null>(null);
   const [assetFeedback, setAssetFeedback] = useState<string | null>(null);
+  const [assetFeedbackTone, setAssetFeedbackTone] = useState<"ok" | "err" | "conflict">(
+    "ok"
+  );
   const [savingAsset, setSavingAsset] = useState(false);
 
   const [deltas, setDeltas] = useState<ChangeDeltaDto[]>([]);
@@ -1079,6 +1082,7 @@ export default function OverviewTab({
     if (!targetDir.trim() || !id) return;
     setSavingAsset(true);
     setAssetFeedback(null);
+    setAssetFeedbackTone("ok");
     try {
       const res = await dispatch(targetDir, {
         command: "asset_upsert",
@@ -1102,10 +1106,20 @@ export default function OverviewTab({
             ? data.content_sha256.trim()
             : null;
         setAssetBaselineSha(nextSha);
+        setAssetFeedbackTone("ok");
         setAssetFeedback(t("overviewAssetSaveOk", { path }));
         await handleLoadBrief(targetDir, false);
       } else {
-        setAssetFeedback(t("overviewAssetSaveFail", { message: res.error?.message ?? "" }));
+        const code = res.error?.code;
+        const message = res.error?.message ?? "";
+        if (code === "VERSION_CONFLICT") {
+          // Keep session baseline so the user can re-read/merge without losing the prior SHA hint.
+          setAssetFeedbackTone("conflict");
+          setAssetFeedback(t("overviewAssetVersionConflict", { message }));
+        } else {
+          setAssetFeedbackTone("err");
+          setAssetFeedback(t("overviewAssetSaveFail", { message }));
+        }
       }
     } finally {
       setSavingAsset(false);
@@ -3792,7 +3806,17 @@ export default function OverviewTab({
                 {t("overviewAssetsTitle")}
               </span>
               {assetFeedback && (
-                <span className="font-normal text-emerald-700">{assetFeedback}</span>
+                <span
+                  className={`font-normal ${
+                    assetFeedbackTone === "ok"
+                      ? "text-emerald-700"
+                      : assetFeedbackTone === "conflict"
+                        ? "text-amber-800"
+                        : "text-rose-700"
+                  }`}
+                >
+                  {assetFeedback}
+                </span>
               )}
             </div>
             {(briefData?.project_asset_files?.length ?? 0) === 0 ? (
@@ -3846,6 +3870,15 @@ export default function OverviewTab({
               rows={3}
               className="w-full rounded border border-slate-200 px-2 py-1 text-[11px]"
             />
+            <p
+              data-testid="overview-asset-baseline-hint"
+              className="text-[10px] leading-relaxed text-slate-500"
+            >
+              {t("overviewAssetBaselineHint")}
+              {assetBaselineSha
+                ? ` · baseline ${assetBaselineSha.slice(0, 12)}…`
+                : ""}
+            </p>
             <button
               type="button"
               disabled={savingAsset || !assetId.trim()}

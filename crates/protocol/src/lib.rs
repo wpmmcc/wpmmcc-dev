@@ -1,6 +1,8 @@
 //! Pure data contracts, L0-L3 permission labels, and single-source command descriptors
 //! shared across `core-bus`, `app-cli`, `app-mcp`, and Tauri desktop (`tauri-specta`).
 
+pub mod archive_path;
+
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
@@ -1491,6 +1493,16 @@ pub const VALIDATION_ATTESTATION_ALGORITHM: &str = "wpmmcc-validation-ed25519-v1
 const VALIDATION_ATTESTATION_DOMAIN: &[u8] =
     b"wpmmcc-template-validation-ed25519-v1\npassed=true\n";
 
+/// Known Validation Bundle `schema_version` values (COMP-04: reject unknown).
+pub const VALIDATION_BUNDLE_SCHEMA_VERSIONS: &[&str] = &["1.0"];
+
+/// Return true when `schema_version` is an explicitly supported Validation Bundle revision.
+pub fn is_supported_validation_bundle_schema(schema_version: &str) -> bool {
+    VALIDATION_BUNDLE_SCHEMA_VERSIONS
+        .iter()
+        .any(|known| *known == schema_version.trim())
+}
+
 /// Canonical signed bytes for a successful Validation Bundle. The attestation itself is excluded,
 /// while package identity, host, targets, readiness, dependency images and warnings are signed.
 pub fn validation_attestation_message(
@@ -1498,10 +1510,30 @@ pub fn validation_attestation_message(
 ) -> Result<Vec<u8>, serde_json::Error> {
     let mut unsigned = bundle.clone();
     unsigned.client_attestation = None;
-    let value = canonical_validation_json(serde_json::to_value(unsigned)?);
+    validation_attestation_message_from_value(serde_json::to_value(unsigned)?)
+}
+
+/// COMP-04: build attestation message from the caller's original JSON value tree
+/// (strip `client_attestation`, canonicalize object key order) — prefer this over
+/// typed round-trip when the raw request/header bytes are available.
+pub fn validation_attestation_message_from_value(
+    mut value: serde_json::Value,
+) -> Result<Vec<u8>, serde_json::Error> {
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("client_attestation");
+    }
+    let value = canonical_validation_json(value);
     let mut message = VALIDATION_ATTESTATION_DOMAIN.to_vec();
     serde_json::to_writer(&mut message, &value)?;
     Ok(message)
+}
+
+/// COMP-04: parse original canonical JSON bytes and build the attestation message.
+pub fn validation_attestation_message_from_raw_json(
+    raw_json: &str,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(raw_json)?;
+    validation_attestation_message_from_value(value)
 }
 
 fn canonical_validation_json(value: serde_json::Value) -> serde_json::Value {
@@ -1578,6 +1610,18 @@ pub struct DetectionReport {
     pub errors: Vec<String>,
 }
 
+/// One Agent/IDE behavior file surfaced in template preview (IMP-06-NARROW).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateAgentIdeBehaviorFile {
+    pub path: String,
+    /// `instruction` (warn, stay in place) or `auto_run_hook` (quarantine when untrusted).
+    pub kind: String,
+    /// When true, untrusted import writes the file under `.wpmmcc-dev/quarantine/` instead.
+    pub will_quarantine: bool,
+    /// Full UTF-8 text (or a short binary placeholder) for human review.
+    pub content: String,
+}
+
 /// Dry-run security and contents inspection of a `.tplpkg` archive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplatePreviewReport {
@@ -1597,6 +1641,9 @@ pub struct TemplatePreviewReport {
     pub wizard_fields: Vec<TemplateWizardField>,
     #[serde(default = "default_true_bool")]
     pub recipe_valid: bool,
+    /// IMP-06-NARROW: Agent/IDE behavior files group (instructions + auto-run hooks) with full text.
+    #[serde(default)]
+    pub agent_ide_behavior_files: Vec<TemplateAgentIdeBehaviorFile>,
 }
 
 /// Persistent local command execution audit trail record (`command_audit_logs`).
@@ -2211,6 +2258,151 @@ pub struct OfficialTemplateSummary {
     pub requires_login: bool,
 }
 
+/// T06: isolated official-template demo run under profile `demos/<demo_run_id>/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateDemoRunReport {
+    pub demo_run_id: String,
+    pub template_id: String,
+    pub template_version: String,
+    pub demo_root: String,
+    pub workspace_dir: String,
+    pub compose_project_name: String,
+    /// Honest lifecycle: prepared|starting|ready|blocked|failed|stopped.
+    pub status: String,
+    /// Human-readable detail for blocked/failed (engine missing, probe timeout, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
+    pub interactive_ready_path: String,
+    pub requires_docker: bool,
+    /// Loopback preview URL derived from health_url/port after env up; null when not ready.
+    #[serde(default)]
+    pub preview_url: Option<String>,
+    pub import: TemplateImportReport,
+}
+
+/// T06: stop and/or purge a single demo run (never touches formal projects).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateDemoStopReport {
+    pub demo_run_id: String,
+    pub stopped: bool,
+    pub purged: bool,
+    pub demo_root: String,
+    pub compose_project_name: String,
+}
+
+/// T06: convert demo → formal project via separate re-instantiate (no demo volume migration).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateDemoPromoteReport {
+    pub demo_run_id: String,
+    pub template_id: String,
+    pub note: String,
+    pub import: TemplateImportReport,
+}
+
+/// T14: one sanitized side for `env.contrast.build` (UI+CLI; no vault/keyring).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct EnvContrastSideInput {
+    pub env_id: String,
+    #[serde(default)]
+    pub label: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default)]
+    pub image_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_excerpt: Option<String>,
+}
+
+/// T14: field-level diff row in an env contrast report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct EnvContrastFieldDiffDto {
+    pub field: String,
+    pub left: String,
+    pub right: String,
+}
+
+/// T14: secret-safe side-by-side contrast report (read-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct EnvContrastReportDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_label: Option<String>,
+    pub left_env_id: String,
+    pub right_env_id: String,
+    pub left_status: String,
+    pub right_status: String,
+    pub diffs: Vec<EnvContrastFieldDiffDto>,
+    pub has_material_diff: bool,
+}
+
+/// T15: bind managed environment association only (no ownership/volume transfer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ManagedEnvBindReport {
+    pub env_project_id: String,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
+    pub canonical_root_path: String,
+    pub compose_project_name: String,
+    pub lease_namespace: String,
+    pub updated_at_ms: i64,
+    pub ownership_transferred: bool,
+    pub volumes_migrated: bool,
+}
+
+/// T15: unbind managed environment association only (no volume delete).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ManagedEnvUnbindReport {
+    pub env_project_id: String,
+    pub removed: bool,
+    pub ownership_transferred: bool,
+    pub volumes_deleted: bool,
+    /// True when unbind kept a still-running runtime (`retain_running`).
+    #[serde(default)]
+    pub runtime_retained: bool,
+}
+
+/// T04: presence of one associated-resource row (CLI `project.resources.list`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AssociatedResourcePresence {
+    Present,
+    Missing,
+    Unknown,
+    Unauthorized,
+}
+
+/// T04: kind bucket for associated-resource projection rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AssociatedResourceKindDto {
+    Project,
+    Template,
+    RuntimeService,
+    PortLease,
+    RemoteTarget,
+    Agent,
+}
+
+/// T04: one ID-stable associated-resource row (never invents IDs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct AssociatedResourceRowDto {
+    pub kind: AssociatedResourceKindDto,
+    pub id: String,
+    pub presence: AssociatedResourcePresence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// T04: read-only associated-resources projection for one project (CLI-first).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct AssociatedResourcesReportDto {
+    pub project_id: String,
+    pub rows: Vec<AssociatedResourceRowDto>,
+}
+
 /// Output of exporting a secret-redacted diagnostic `.tar.gz` bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct DiagnosticBundleReport {
@@ -2249,6 +2441,33 @@ pub struct MirrorPresetState {
     pub effective_china_mainland: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_region: Option<String>,
+}
+
+/// Default new-project root directory (`settings.projects_dir.get` / `settings.projects_dir.set`).
+/// Changing this never relocates already-managed projects (A07 / T07).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct SettingsProjectsDirState {
+    pub default_projects_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_default_projects_dir: Option<String>,
+    /// Always `false` for this command — migration of old projects is a separate flow.
+    pub relocates_existing_projects: bool,
+    /// Fixed to `new_projects_only`.
+    pub applies_to: String,
+}
+
+/// Per-project local Git commit identity (`project.git_identity.get` / `project.git_identity.set`).
+/// Set writes only `git config --local`; never pushes remotes (A07 / T07).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ProjectGitIdentityState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_email: Option<String>,
+    /// Fixed to `local` (repository `.git/config` only).
+    pub scope: String,
+    /// Always `false` — identity set must not attempt remote push.
+    pub remote_push_attempted: bool,
 }
 
 /// Health & circuit-breaker telemetry for an individual mirror endpoint (`mirror.route.status`).
@@ -2910,6 +3129,13 @@ pub enum CommandRequest {
         #[serde(default = "default_origin_remote")]
         name: String,
     },
+    /// Read local Git commit identity (`user.name` / `user.email`) for this project (T07).
+    ProjectGitIdentityGet,
+    /// Set local Git commit identity only (`git config --local`; never push) (T07 / A07).
+    ProjectGitIdentitySet {
+        user_name: String,
+        user_email: String,
+    },
     /// List orphan compose-volume tombstones left after delete without --delete-volumes (W5.1).
     ProjectOrphanVolumesList,
     /// Drop a tombstone record after volumes were cleaned (L3; does not run docker volume rm).
@@ -3010,7 +3236,8 @@ pub enum CommandRequest {
         id: String,
         title: String,
         content: String,
-        /// When set, refuse overwrite if on-disk content SHA-256 differs (R11 optimistic concurrency).
+        /// R11: required when the target asset already exists. Missing or stale SHA → `VersionConflict`
+        /// (no silent overwrite). Omit only on first create of a new path.
         #[serde(default)]
         expected_sha256: Option<String>,
     },
@@ -3217,6 +3444,56 @@ pub enum CommandRequest {
         #[serde(default)]
         overwrite: bool,
     },
+    /// T06: create an isolated demo run, prepare/up its workspace env, return loopback preview (L3, UI/CLI only).
+    TemplateDemoRun {
+        template_id: String,
+    },
+    /// T06: env-down then stop/purge a single demo_run_id tree (never formal projects).
+    TemplateDemoStop {
+        demo_run_id: String,
+        #[serde(default)]
+        purge: bool,
+    },
+    /// T06: re-instantiate the demo's template into a formal project directory.
+    TemplateDemoPromote {
+        demo_run_id: String,
+        dest_dir: String,
+        project_name: String,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    /// T14: build a secret-safe env contrast report from caller-supplied sides (L0, UI+CLI).
+    EnvContrastBuild {
+        left: EnvContrastSideInput,
+        right: EnvContrastSideInput,
+        #[serde(default)]
+        task_label: Option<String>,
+    },
+    /// T15: bind/rebind environment↔project association only (L1, UI+CLI; no volume migrate).
+    EnvManagedBind {
+        env_project_id: String,
+        project_id: String,
+        #[serde(default)]
+        worktree_id: Option<String>,
+        canonical_root_path: String,
+        compose_project_name: String,
+        lease_namespace: String,
+    },
+    /// T15: remove environment association only (L1, UI+CLI; delete_volumes rejected).
+    /// When the managed runtime is still running, callers must pass either `require_stopped`
+    /// (refuse until stopped) or `retain_running` (keep containers; association-only).
+    EnvManagedUnbind {
+        env_project_id: String,
+        #[serde(default)]
+        require_stopped: bool,
+        /// Allow association-only unbind while Compose/native services are still running.
+        #[serde(default)]
+        retain_running: bool,
+        #[serde(default)]
+        delete_volumes: bool,
+    },
+    /// T04: list associated containers/servers/agents as an ID-stable read projection (L0, CLI-only).
+    ProjectResourcesList,
     DiagnosticsExport {
         output_path: String,
     },
@@ -3233,6 +3510,12 @@ pub enum CommandRequest {
     MirrorPresetGet,
     MirrorPresetSet {
         preset: String,
+    },
+    /// Read the profile default directory used for *new* projects (T07).
+    SettingsProjectsDirGet,
+    /// Persist a new default projects directory without relocating existing projects (T07 / A07).
+    SettingsProjectsDirSet {
+        dir: String,
     },
     MirrorRouteStatus {
         #[serde(default)]
@@ -3428,6 +3711,10 @@ pub enum CommandRequest {
     ProjectSetExecTrusted {
         project_id: String,
         trusted: bool,
+        /// IMP-06-NARROW: when true (and trusting), restore quarantined auto-run hooks
+        /// from `.wpmmcc-dev/quarantine/` back to their original paths.
+        #[serde(default)]
+        release_quarantine: bool,
     },
     CheckpointRestorePreview {
         checkpoint_id: String,
@@ -3609,6 +3896,7 @@ pub enum CommandSurface {
 }
 
 pub const SURFACES_UI_ONLY: &[CommandSurface] = &[CommandSurface::Ui];
+pub const SURFACES_CLI_ONLY: &[CommandSurface] = &[CommandSurface::Cli];
 pub const SURFACES_UI_CLI: &[CommandSurface] = &[CommandSurface::Ui, CommandSurface::Cli];
 pub const SURFACES_UI_CLI_MCP: &[CommandSurface] =
     &[CommandSurface::Ui, CommandSurface::Cli, CommandSurface::Mcp];
@@ -3685,6 +3973,8 @@ const DESC_AGENT_UNINSTALL: CommandDescriptor = desc("adapter.uninstall", Permis
 const DESC_PROJECT_INIT: CommandDescriptor = desc("project.init", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.project_init.v2", "wpmmcc.res.project.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_PROJECT_GIT_REMOTE_GET: CommandDescriptor = desc("project.git_remote.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_git_remote_get.v2", "wpmmcc.res.git_remote.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_PROJECT_GIT_REMOTE_SET: CommandDescriptor = desc("project.git_remote.set", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.project_git_remote_set.v2", "wpmmcc.res.git_remote.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_PROJECT_GIT_IDENTITY_GET: CommandDescriptor = desc("project.git_identity.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_git_identity_get.v2", "wpmmcc.res.project_git_identity.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_PROJECT_GIT_IDENTITY_SET: CommandDescriptor = desc("project.git_identity.set", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.project_git_identity_set.v2", "wpmmcc.res.project_git_identity.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_PROJECT_ORPHAN_VOLUMES_LIST: CommandDescriptor = desc("project.orphan_volumes.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_orphan_volumes_list.v2", "wpmmcc.res.orphan_volumes.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_PROJECT_ORPHAN_VOLUME_CLEAR: CommandDescriptor = desc("project.orphan_volumes.clear", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.project_orphan_volumes_clear.v2", "wpmmcc.res.orphan_volumes.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 
@@ -3747,11 +4037,20 @@ const DESC_RUNTIME_CATALOG_LIST: CommandDescriptor = desc("runtime.catalog.list"
 const DESC_RUNTIME_INSTALL: CommandDescriptor = desc("runtime.install", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.runtime_install.v2", "wpmmcc.res.runtime_install.v2", IdempotencyMode::NonIdempotent, true, SURFACES_UI_CLI);
 const DESC_TEMPLATE_CATALOG_OFFICIAL: CommandDescriptor = desc("template.catalog.official", PermissionLevel::L0Read, None, "wpmmcc.cmd.template_catalog_official.v2", "wpmmcc.res.official_template_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_TEMPLATE_INSTANTIATE_OFFICIAL: CommandDescriptor = desc("template.instantiate.official", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_instantiate_official.v2", "wpmmcc.res.template_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_DEMO_RUN: CommandDescriptor = desc("template.demo.run", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_demo_run.v2", "wpmmcc.res.template_demo_run.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_DEMO_STOP: CommandDescriptor = desc("template.demo.stop", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_demo_stop.v2", "wpmmcc.res.template_demo_stop.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_DEMO_PROMOTE: CommandDescriptor = desc("template.demo.promote", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_demo_promote.v2", "wpmmcc.res.template_demo_promote.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_ENV_CONTRAST_BUILD: CommandDescriptor = desc("env.contrast.build", PermissionLevel::L0Read, None, "wpmmcc.cmd.env_contrast_build.v2", "wpmmcc.res.env_contrast_report.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_ENV_MANAGED_BIND: CommandDescriptor = desc("env.managed.bind", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.env_managed_bind.v2", "wpmmcc.res.managed_env_bind.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_ENV_MANAGED_UNBIND: CommandDescriptor = desc("env.managed.unbind", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.env_managed_unbind.v2", "wpmmcc.res.managed_env_unbind.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_PROJECT_RESOURCES_LIST: CommandDescriptor = desc("project.resources.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_resources_list.v2", "wpmmcc.res.associated_resources.v2", IdempotencyMode::PureRead, false, SURFACES_CLI_ONLY);
 const DESC_DIAGNOSTICS_EXPORT: CommandDescriptor = desc("diagnostics.export", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.diagnostics_export.v2", "wpmmcc.res.diagnostic_bundle.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_REGISTRY_REFRESH: CommandDescriptor = desc("registry.refresh", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.registry_refresh.v2", "wpmmcc.res.registry_refresh.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_REGISTRY_SYNC_OFFICIAL: CommandDescriptor = desc("registry.sync_official", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.registry_sync_official.v2", "wpmmcc.res.registry_sync_official.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_MIRROR_PRESET_GET: CommandDescriptor = desc("mirror.preset.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.mirror_preset_get.v2", "wpmmcc.res.mirror_preset.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_MIRROR_PRESET_SET: CommandDescriptor = desc("mirror.preset.set", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.mirror_preset_set.v2", "wpmmcc.res.mirror_preset.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_SETTINGS_PROJECTS_DIR_GET: CommandDescriptor = desc("settings.projects_dir.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.settings_projects_dir_get.v2", "wpmmcc.res.settings_projects_dir.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_SETTINGS_PROJECTS_DIR_SET: CommandDescriptor = desc("settings.projects_dir.set", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.settings_projects_dir_set.v2", "wpmmcc.res.settings_projects_dir.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_MIRROR_ROUTE_STATUS: CommandDescriptor = desc("mirror.route.status", PermissionLevel::L0Read, None, "wpmmcc.cmd.mirror_route_status.v2", "wpmmcc.res.mirror_route_status.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_MIRROR_RESOLVE: CommandDescriptor = desc("mirror.resolve", PermissionLevel::L0Read, None, "wpmmcc.cmd.mirror_resolve.v2", "wpmmcc.res.mirror_resolve.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_MIRROR_COMPAT_CHECK: CommandDescriptor = desc("mirror.compat.check", PermissionLevel::L0Read, None, "wpmmcc.cmd.mirror_compat_check.v2", "wpmmcc.res.mirror_compat_check.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
@@ -3820,6 +4119,8 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_PROJECT_INIT,
     DESC_PROJECT_GIT_REMOTE_GET,
     DESC_PROJECT_GIT_REMOTE_SET,
+    DESC_PROJECT_GIT_IDENTITY_GET,
+    DESC_PROJECT_GIT_IDENTITY_SET,
     DESC_PROJECT_ORPHAN_VOLUMES_LIST,
     DESC_PROJECT_ORPHAN_VOLUME_CLEAR,
     DESC_BRIEF_GET,
@@ -3879,11 +4180,20 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_RUNTIME_INSTALL,
     DESC_TEMPLATE_CATALOG_OFFICIAL,
     DESC_TEMPLATE_INSTANTIATE_OFFICIAL,
+    DESC_TEMPLATE_DEMO_RUN,
+    DESC_TEMPLATE_DEMO_STOP,
+    DESC_TEMPLATE_DEMO_PROMOTE,
+    DESC_ENV_CONTRAST_BUILD,
+    DESC_ENV_MANAGED_BIND,
+    DESC_ENV_MANAGED_UNBIND,
+    DESC_PROJECT_RESOURCES_LIST,
     DESC_DIAGNOSTICS_EXPORT,
     DESC_REGISTRY_REFRESH,
     DESC_REGISTRY_SYNC_OFFICIAL,
     DESC_MIRROR_PRESET_GET,
     DESC_MIRROR_PRESET_SET,
+    DESC_SETTINGS_PROJECTS_DIR_GET,
+    DESC_SETTINGS_PROJECTS_DIR_SET,
     DESC_MIRROR_ROUTE_STATUS,
     DESC_MIRROR_RESOLVE,
     DESC_MIRROR_COMPAT_CHECK,
@@ -3954,6 +4264,8 @@ impl CommandRequest {
             Self::ProjectInit { .. } => &DESC_PROJECT_INIT,
             Self::ProjectGitRemoteGet { .. } => &DESC_PROJECT_GIT_REMOTE_GET,
             Self::ProjectGitRemoteSet { .. } => &DESC_PROJECT_GIT_REMOTE_SET,
+            Self::ProjectGitIdentityGet => &DESC_PROJECT_GIT_IDENTITY_GET,
+            Self::ProjectGitIdentitySet { .. } => &DESC_PROJECT_GIT_IDENTITY_SET,
             Self::ProjectOrphanVolumesList => &DESC_PROJECT_ORPHAN_VOLUMES_LIST,
             Self::ProjectOrphanVolumeClear { .. } => &DESC_PROJECT_ORPHAN_VOLUME_CLEAR,
             Self::BriefGet { .. } => &DESC_BRIEF_GET,
@@ -4013,11 +4325,20 @@ impl CommandRequest {
             Self::RuntimeInstall { .. } => &DESC_RUNTIME_INSTALL,
             Self::TemplateCatalogOfficial => &DESC_TEMPLATE_CATALOG_OFFICIAL,
             Self::TemplateInstantiateOfficial { .. } => &DESC_TEMPLATE_INSTANTIATE_OFFICIAL,
+            Self::TemplateDemoRun { .. } => &DESC_TEMPLATE_DEMO_RUN,
+            Self::TemplateDemoStop { .. } => &DESC_TEMPLATE_DEMO_STOP,
+            Self::TemplateDemoPromote { .. } => &DESC_TEMPLATE_DEMO_PROMOTE,
+            Self::EnvContrastBuild { .. } => &DESC_ENV_CONTRAST_BUILD,
+            Self::EnvManagedBind { .. } => &DESC_ENV_MANAGED_BIND,
+            Self::EnvManagedUnbind { .. } => &DESC_ENV_MANAGED_UNBIND,
+            Self::ProjectResourcesList => &DESC_PROJECT_RESOURCES_LIST,
             Self::DiagnosticsExport { .. } => &DESC_DIAGNOSTICS_EXPORT,
             Self::RegistryRefresh { .. } => &DESC_REGISTRY_REFRESH,
             Self::RegistrySyncOfficial { .. } => &DESC_REGISTRY_SYNC_OFFICIAL,
             Self::MirrorPresetGet => &DESC_MIRROR_PRESET_GET,
             Self::MirrorPresetSet { .. } => &DESC_MIRROR_PRESET_SET,
+            Self::SettingsProjectsDirGet => &DESC_SETTINGS_PROJECTS_DIR_GET,
+            Self::SettingsProjectsDirSet { .. } => &DESC_SETTINGS_PROJECTS_DIR_SET,
             Self::MirrorRouteStatus { .. } => &DESC_MIRROR_ROUTE_STATUS,
             Self::MirrorResolve { .. } => &DESC_MIRROR_RESOLVE,
             Self::MirrorCompatCheck { .. } => &DESC_MIRROR_COMPAT_CHECK,
@@ -4097,6 +4418,7 @@ impl CommandRequest {
             | Self::ProjectList
             | Self::ProjectSearch { .. }
             | Self::ProjectGitRemoteGet { .. }
+            | Self::ProjectGitIdentityGet
             | Self::ProjectOrphanVolumesList
             | Self::ChangeDeltaList
             | Self::SecretListKeys { .. }
@@ -4129,6 +4451,9 @@ impl CommandRequest {
             | Self::ContainerImagesList
             | Self::P2pEnvCheck
             | Self::MirrorPresetGet
+            | Self::SettingsProjectsDirGet
+            | Self::EnvContrastBuild { .. }
+            | Self::ProjectResourcesList
             | Self::MirrorRouteStatus { .. }
             | Self::MirrorResolve { .. }
             | Self::MirrorCompatCheck { .. }
@@ -4157,6 +4482,10 @@ impl CommandRequest {
             | Self::BoardReleaseLease { .. }
             | Self::RegistrySyncOfficial { .. }
             | Self::MirrorPresetSet { .. }
+            | Self::SettingsProjectsDirSet { .. }
+            | Self::ProjectGitIdentitySet { .. }
+            | Self::EnvManagedBind { .. }
+            | Self::EnvManagedUnbind { .. }
             | Self::RemotePlanPropose { .. } => PermissionLevel::L1LocalSoftWrite,
             Self::ProjectInit { .. }
             | Self::ProjectSmartInit { .. }
@@ -4206,6 +4535,9 @@ impl CommandRequest {
             | Self::ContainerImagesPrune { .. }
             | Self::RuntimeInstall { .. }
             | Self::TemplateInstantiateOfficial { .. }
+            | Self::TemplateDemoRun { .. }
+            | Self::TemplateDemoStop { .. }
+            | Self::TemplateDemoPromote { .. }
             | Self::RegistryRefresh { .. }
             | Self::BoardSyncExternal { .. }
             | Self::WorktreeCreate { .. }
@@ -4231,6 +4563,21 @@ impl CommandRequest {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn comp04_validation_attestation_prefers_original_json_bytes() {
+        // Original wire JSON with non-BTree key order; typed round-trip must not be required
+        // when verifying against the caller's original canonicalized Value tree.
+        let raw = r#"{"version":"1.0.0","schema_version":"1.0","template_id":"t1","package_sha256":"aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899","level":"instantiate","recipe_valid":true,"parser_contract_version":"1.1","host":{"os":"linux"},"smoke_results":[],"created_at":"2026-01-01T00:00:00Z","client_attestation":"wpmmcc-validation-ed25519-v1;key_id=dead;signature=cafe","warnings":[]}"#;
+        let from_raw = validation_attestation_message_from_raw_json(raw).unwrap();
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let from_value = validation_attestation_message_from_value(value).unwrap();
+        assert_eq!(from_raw, from_value);
+        assert!(!from_raw.windows(b"client_attestation".len()).any(|w| w == b"client_attestation"));
+        assert!(is_supported_validation_bundle_schema("1.0"));
+        assert!(!is_supported_validation_bundle_schema("9.9"));
+        assert!(!is_supported_validation_bundle_schema(""));
+    }
 
     #[test]
     fn all_l3_descriptors_never_expose_mcp_tools() {
@@ -4499,7 +4846,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 128);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 139);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -4562,6 +4909,11 @@ mod tests {
             CommandRequest::ProjectGitRemoteSet {
                 url: "https://github.com/example/repo.git".into(),
                 name: "origin".into(),
+            },
+            CommandRequest::ProjectGitIdentityGet,
+            CommandRequest::ProjectGitIdentitySet {
+                user_name: "Ada".into(),
+                user_email: "ada@example.com".into(),
             },
             CommandRequest::ProjectOrphanVolumesList,
             CommandRequest::ProjectOrphanVolumeClear {
@@ -4748,11 +5100,62 @@ mod tests {
                 project_name: "n".into(),
                 overwrite: false,
             },
+            CommandRequest::TemplateDemoRun {
+                template_id: "official-web-vite-api".into(),
+            },
+            CommandRequest::TemplateDemoStop {
+                demo_run_id: "demo_abc".into(),
+                purge: true,
+            },
+            CommandRequest::TemplateDemoPromote {
+                demo_run_id: "demo_abc".into(),
+                dest_dir: "d".into(),
+                project_name: "n".into(),
+                overwrite: false,
+            },
+            CommandRequest::EnvContrastBuild {
+                left: EnvContrastSideInput {
+                    env_id: "env_a".into(),
+                    label: "A".into(),
+                    status: "ready".into(),
+                    preview_url: None,
+                    image_refs: vec![],
+                    notes_excerpt: None,
+                },
+                right: EnvContrastSideInput {
+                    env_id: "env_b".into(),
+                    label: "B".into(),
+                    status: "blocked".into(),
+                    preview_url: None,
+                    image_refs: vec![],
+                    notes_excerpt: None,
+                },
+                task_label: Some("t14".into()),
+            },
+            CommandRequest::EnvManagedBind {
+                env_project_id: "env_1".into(),
+                project_id: "proj_a".into(),
+                worktree_id: None,
+                canonical_root_path: "/tmp/wpmmcc-fixture/env_1".into(),
+                compose_project_name: "wpmmcc-env-1".into(),
+                lease_namespace: "env_1".into(),
+            },
+            CommandRequest::EnvManagedUnbind {
+                env_project_id: "env_1".into(),
+                require_stopped: false,
+                retain_running: false,
+                delete_volumes: false,
+            },
+            CommandRequest::ProjectResourcesList,
             CommandRequest::DiagnosticsExport { output_path: "o".into() },
             CommandRequest::RegistryRefresh { url: "u".into(), public_key_b64: "k".into() },
             CommandRequest::RegistrySyncOfficial { api_base_url: None, force: false },
             CommandRequest::MirrorPresetGet,
             CommandRequest::MirrorPresetSet { preset: "auto".into() },
+            CommandRequest::SettingsProjectsDirGet,
+            CommandRequest::SettingsProjectsDirSet {
+                dir: "/tmp/wpmmcc-projects".into(),
+            },
             CommandRequest::MirrorRouteStatus { probe: false },
             CommandRequest::MirrorResolve {
                 kind: "runtime".into(),
@@ -4874,6 +5277,7 @@ mod tests {
             CommandRequest::ProjectSetExecTrusted {
                 project_id: "proj_1".into(),
                 trusted: true,
+                release_quarantine: false,
             },
             CommandRequest::CheckpointRestorePreview {
                 checkpoint_id: "cp_1".into(),
@@ -5309,6 +5713,245 @@ mod tests {
         for key in ["wpmmcc.json", "run.json", "board", "issues", "specs"] {
             assert!(map.contains_key(key), "missing schema for {key}");
             assert!(map[key].is_object(), "schema for {key} must be JSON object");
+        }
+    }
+
+    /// T04 stays CLI-only; T14 contrast + T15 bind/unbind are UI+CLI (Owner panels); none on MCP.
+    #[test]
+    fn t14_t15_cli_only_env_contrast_and_managed_env_descriptors() {
+        let desc = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .find(|d| d.command_id == "project.resources.list")
+            .expect("missing descriptor project.resources.list");
+        assert_eq!(desc.supported_surfaces, SURFACES_CLI_ONLY);
+        assert!(desc.mcp_tool_name.is_none());
+        assert!(!desc.supported_surfaces.contains(&CommandSurface::Ui));
+        assert!(!desc.supported_surfaces.contains(&CommandSurface::Mcp));
+        for id in [
+            "env.contrast.build",
+            "env.managed.bind",
+            "env.managed.unbind",
+        ] {
+            let desc = ALL_COMMAND_DESCRIPTORS
+                .iter()
+                .find(|d| d.command_id == id)
+                .unwrap_or_else(|| panic!("missing descriptor {id}"));
+            assert_eq!(desc.supported_surfaces, SURFACES_UI_CLI);
+            assert!(desc.mcp_tool_name.is_none());
+            assert!(desc.supported_surfaces.contains(&CommandSurface::Ui));
+            assert!(desc.supported_surfaces.contains(&CommandSurface::Cli));
+            assert!(!desc.supported_surfaces.contains(&CommandSurface::Mcp));
+        }
+        assert_eq!(
+            CommandRequest::ProjectResourcesList.command_id(),
+            "project.resources.list"
+        );
+        assert_eq!(
+            CommandRequest::ProjectResourcesList.permission_level(),
+            PermissionLevel::L0Read
+        );
+        assert!(!CommandRequest::ProjectResourcesList.is_mcp_exposed());
+        assert_eq!(
+            CommandRequest::EnvContrastBuild {
+                left: EnvContrastSideInput {
+                    env_id: "a".into(),
+                    label: String::new(),
+                    status: "ready".into(),
+                    preview_url: None,
+                    image_refs: vec![],
+                    notes_excerpt: None,
+                },
+                right: EnvContrastSideInput {
+                    env_id: "b".into(),
+                    label: String::new(),
+                    status: "ready".into(),
+                    preview_url: None,
+                    image_refs: vec![],
+                    notes_excerpt: None,
+                },
+                task_label: None,
+            }
+            .permission_level(),
+            PermissionLevel::L0Read
+        );
+        assert_eq!(
+            CommandRequest::EnvManagedBind {
+                env_project_id: "e".into(),
+                project_id: "p".into(),
+                worktree_id: None,
+                canonical_root_path: "/tmp/x".into(),
+                compose_project_name: "c".into(),
+                lease_namespace: "n".into(),
+            }
+            .permission_level(),
+            PermissionLevel::L1LocalSoftWrite
+        );
+        assert_eq!(
+            CommandRequest::EnvManagedUnbind {
+                env_project_id: "e".into(),
+                require_stopped: false,
+                retain_running: false,
+                delete_volumes: false,
+            }
+            .permission_level(),
+            PermissionLevel::L1LocalSoftWrite
+        );
+        assert!(!CommandRequest::EnvManagedUnbind {
+            env_project_id: "e".into(),
+            require_stopped: false,
+            retain_running: true,
+            delete_volumes: false,
+        }
+        .is_mcp_exposed());
+    }
+
+    /// T12/A04: Staging lease grant stays Human UI-only; revoke is UI+CLI; neither on MCP.
+    #[test]
+    fn t12_staging_lease_surfaces_ui_only_grant_no_mcp() {
+        let grant = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .find(|d| d.command_id == "remote.lease.grant")
+            .expect("remote.lease.grant descriptor");
+        assert_eq!(grant.permission, PermissionLevel::L3HumanOnly);
+        assert_eq!(grant.supported_surfaces, SURFACES_UI_ONLY);
+        assert!(grant.mcp_tool_name.is_none());
+        assert!(!grant.supported_surfaces.contains(&CommandSurface::Mcp));
+        assert!(!grant.supported_surfaces.contains(&CommandSurface::Cli));
+
+        let revoke = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .find(|d| d.command_id == "remote.lease.revoke")
+            .expect("remote.lease.revoke descriptor");
+        assert_eq!(revoke.permission, PermissionLevel::L3HumanOnly);
+        assert_eq!(revoke.supported_surfaces, SURFACES_UI_CLI);
+        assert!(revoke.mcp_tool_name.is_none());
+        assert!(!revoke.supported_surfaces.contains(&CommandSurface::Mcp));
+
+        assert_eq!(
+            CommandRequest::RemoteStagingLeaseGrant {
+                profile_name: "staging".into(),
+                ttl_minutes: Some(120),
+            }
+            .command_id(),
+            "remote.lease.grant"
+        );
+        assert!(!CommandRequest::RemoteStagingLeaseGrant {
+            profile_name: "staging".into(),
+            ttl_minutes: Some(120),
+        }
+        .is_mcp_exposed());
+        assert!(!CommandRequest::RemoteStagingLeaseRevoke { lease_id: None }.is_mcp_exposed());
+    }
+
+    /// T08 entry fixtures: `template.demo.*` share UI+CLI surfaces, stable operation ids, and
+    /// ErrorCode wire strings used by desktop bindings / bridge extractors.
+    #[test]
+    fn t08_template_demo_descriptors_and_cli_ui_error_classification_parity() {
+        let demo_descs: Vec<_> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter(|d| d.command_id.starts_with("template.demo."))
+            .collect();
+        assert_eq!(demo_descs.len(), 3);
+
+        let requests = [
+            CommandRequest::TemplateDemoRun {
+                template_id: "official-web-vite-api".into(),
+            },
+            CommandRequest::TemplateDemoStop {
+                demo_run_id: "demo_missing".into(),
+                purge: true,
+            },
+            CommandRequest::TemplateDemoPromote {
+                demo_run_id: "demo_missing".into(),
+                dest_dir: "/tmp/formal".into(),
+                project_name: "Formal".into(),
+                overwrite: false,
+            },
+        ];
+        assert_eq!(requests.len(), demo_descs.len());
+
+        // Desktop bindings.ts ErrorCode union (string forms) for permission / conflict / timeout / not-found.
+        let classification_fixtures = [
+            (
+                ErrorCode::AuthHumanApprovalRequired,
+                "AUTH_HUMAN_APPROVAL_REQUIRED",
+            ),
+            (ErrorCode::VersionConflict, "VERSION_CONFLICT"),
+            (ErrorCode::LeaseConflict, "LEASE_CONFLICT"),
+            (ErrorCode::ResourceBusy, "RESOURCE_BUSY"),
+            (ErrorCode::InternalError, "INTERNAL_ERROR"),
+            (ErrorCode::ProjectNotFound, "PROJECT_NOT_FOUND"),
+        ];
+
+        for req in &requests {
+            let desc = req.descriptor();
+            assert_eq!(desc.permission, PermissionLevel::L3HumanOnly);
+            assert!(desc.mcp_tool_name.is_none());
+            assert_eq!(desc.supported_surfaces, SURFACES_UI_CLI);
+            assert_eq!(desc.idempotency_mode, IdempotencyMode::IdempotentWithKey);
+            assert_eq!(req.command_id(), desc.command_id);
+
+            // Same request semantics: command_id + operation_id survive JSON (CLI --json / UI bridge).
+            let op_id = format!("op_{}", desc.command_id.replace('.', "_"));
+            let op = OperationRecord {
+                operation_id: op_id.clone(),
+                idempotency_key: Some(format!("cli_{}", desc.command_id)),
+                owner_instance_id: "own_t08".into(),
+                caller_kind: "local_cli".into(),
+                caller_id: "cli".into(),
+                command_id: desc.command_id.to_string(),
+                project_id: None,
+                env_project_id: None,
+                resource_scope: "template.demo".into(),
+                state: OperationState::Failed,
+                result_json: None,
+                error: Some(CommandError {
+                    code: ErrorCode::AuthHumanApprovalRequired,
+                    message: "permission prompt".into(),
+                    hint: "use desktop or --ui-ticket".into(),
+                    retryable: false,
+                }),
+                created_at_ms: 1_765_180_800_000,
+                updated_at_ms: 1_765_180_801_000,
+                project_scope: None,
+                request_fingerprint: None,
+            };
+            let op_raw = serde_json::to_string(&op).unwrap();
+            let op_round: OperationRecord = serde_json::from_str(&op_raw).unwrap();
+            assert_eq!(op_round.operation_id, op_id);
+            assert_eq!(op_round.command_id, desc.command_id);
+            assert_eq!(
+                op_round.error.as_ref().unwrap().code,
+                ErrorCode::AuthHumanApprovalRequired
+            );
+            assert_eq!(
+                serde_json::to_value(op_round.error.as_ref().unwrap().code).unwrap(),
+                "AUTH_HUMAN_APPROVAL_REQUIRED"
+            );
+
+            for (code, expected) in classification_fixtures {
+                let env = CommandEnvelope::<serde_json::Value>::failure(
+                    desc.command_id,
+                    Some(op_id.clone()),
+                    CommandError {
+                        code,
+                        message: "t08 fixture".into(),
+                        hint: "parity".into(),
+                        retryable: matches!(
+                            code,
+                            ErrorCode::ResourceBusy
+                                | ErrorCode::VersionConflict
+                                | ErrorCode::LeaseConflict
+                        ),
+                    },
+                    ResponseMeta::default(),
+                );
+                let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&env).unwrap())
+                    .unwrap();
+                assert_eq!(v["command_id"], desc.command_id);
+                assert_eq!(v["error"]["code"], expected);
+                assert_eq!(v["ok"], false);
+            }
         }
     }
 }

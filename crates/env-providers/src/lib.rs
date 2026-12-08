@@ -276,6 +276,19 @@ fn redact_secrets_with_depth(input: &str, depth: usize) -> String {
                 "***REDACTED***",
             ),
             (Regex::new(r"ghp_[A-Za-z0-9]{12,}").unwrap(), "***REDACTED***"),
+            (
+                Regex::new(r"github_pat_[A-Za-z0-9_]{20,}").unwrap(),
+                "***REDACTED***",
+            ),
+            (Regex::new(r"gho_[A-Za-z0-9]{12,}").unwrap(), "***REDACTED***"),
+            (Regex::new(r"ghu_[A-Za-z0-9]{12,}").unwrap(), "***REDACTED***"),
+            (Regex::new(r"ghs_[A-Za-z0-9]{12,}").unwrap(), "***REDACTED***"),
+            (Regex::new(r"glpat-[A-Za-z0-9\-_]{12,}").unwrap(), "***REDACTED***"),
+            (Regex::new(r"npm_[A-Za-z0-9]{20,}").unwrap(), "***REDACTED***"),
+            (
+                Regex::new(r"xox[baprs]-[A-Za-z0-9-]{10,}").unwrap(),
+                "***REDACTED***",
+            ),
             (Regex::new(r"ptr_[A-Za-z0-9_-]{8,}").unwrap(), "***REDACTED***"),
             (Regex::new(r"AKIA[0-9A-Z]{16}").unwrap(), "***REDACTED***"),
             (
@@ -1950,6 +1963,17 @@ fn looks_like_container_unavailable(stderr: &str, stdout: &str) -> bool {
         || combined.contains("podman machine")
         || combined.contains("connection refused")
         || combined.contains("service not found")
+        || combined.contains("docker daemon")
+        || combined.contains("daemon is not running")
+        || combined.contains("engine unavailable")
+        || combined.contains("permission denied while trying to connect")
+        || combined.contains("blocked")
+        || combined.contains("状态未知")
+}
+
+/// Public classifier for Engine/daemon blocked messages (status + error mapping).
+pub fn is_engine_unavailable_message(message: &str) -> bool {
+    looks_like_container_unavailable(message, "")
 }
 
 trait ComposeCmdEnv {
@@ -2355,7 +2379,7 @@ fn resolve_effective_compose_files_with_exclusions(
     compose_path: &Path,
     target_service: Option<&str>,
     exclude_proxy_hosts: &[String],
-) -> (Vec<PathBuf>, Vec<String>) {
+) -> Result<(Vec<PathBuf>, Vec<String>), EnvError> {
     let mut files = vec![compose_path.to_path_buf()];
     let preset = ctx
         .scoped_env
@@ -2373,22 +2397,50 @@ fn resolve_effective_compose_files_with_exclusions(
         || wpmmcc_runtime_mgr::normalize_mirror_preset(preset) == "global"
     {
         let _ = fs::remove_file(&override_file);
-        return (files, Vec::new());
+        return Ok((files, Vec::new()));
     }
 
     let Ok(manifest) = wpmmcc_runtime_mgr::load_mirrors_manifest(mirrors_override_path_from_ctx(ctx)) else {
-        return (files, Vec::new());
+        return Ok((files, Vec::new()));
     };
     let Ok(compose_raw) = fs::read_to_string(compose_path) else {
-        return (files, Vec::new());
+        return Ok((files, Vec::new()));
     };
 
     let health = wpmmcc_runtime_mgr::load_mirror_health(mirror_health_path_from_ctx(ctx));
+    let (digests, digest_policy) = load_trusted_image_digests(&ctx.project_root);
     let mut rewrites: Vec<(String, String)> = Vec::new();
     let mut used_proxies: Vec<String> = Vec::new();
     for (svc, img) in extract_compose_service_images(&compose_raw, target_service) {
+        // T03/H06/MIR-01: pin trusted digest before CN proxy rewrite (digest suffix is preserved).
+        let pinned = match digests.is_empty()
+            && digest_policy == wpmmcc_runtime_mgr::DigestPinPolicy::Soft
+        {
+            true => img.clone(),
+            false => {
+                match wpmmcc_runtime_mgr::apply_trusted_image_digests_with_policy(
+                    std::slice::from_ref(&img),
+                    &digests,
+                    digest_policy,
+                ) {
+                    Ok(v) => v.into_iter().next().unwrap_or(img.clone()),
+                    Err(e) => {
+                        let _ = fs::remove_file(&override_file);
+                        // MIR-01: DenyUnpinned must fail-closed (never fall back to the
+                        // original unpinned compose file for CN acceleration).
+                        if digest_policy == wpmmcc_runtime_mgr::DigestPinPolicy::DenyUnpinned {
+                            return Err(EnvError::Recipe(format!(
+                                "镜像供应链策略 DenyUnpinned 拒绝未钉扎引用，CN 加速覆盖未生成（fail-closed）：{e}"
+                            )));
+                        }
+                        // Soft: skip CN override rather than emit a mismatched pin.
+                        return Ok((files, Vec::new()));
+                    }
+                }
+            }
+        };
         let (alt, proxy_info) = wpmmcc_runtime_mgr::rewrite_container_image_for_region_with_health(
-            &img,
+            &pinned,
             &effective_region,
             &manifest,
             Some(&health),
@@ -2406,13 +2458,13 @@ fn resolve_effective_compose_files_with_exclusions(
 
     if rewrites.is_empty() {
         let _ = fs::remove_file(&override_file);
-        return (files, Vec::new());
+        return Ok((files, Vec::new()));
     }
 
     if let Some(parent) = override_file.parent()
         && fs::create_dir_all(parent).is_err()
     {
-        return (files, Vec::new());
+        return Ok((files, Vec::new()));
     }
 
     let mut yml = String::from(
@@ -2432,15 +2484,114 @@ fn resolve_effective_compose_files_with_exclusions(
     } else {
         files.push(override_file);
     }
-    (files, used_proxies)
+    Ok((files, used_proxies))
 }
 
+/// Observational paths (ps/logs/exec): best-effort compose file set; pin failures fall back
+/// to the base compose path. Prepare/up use [`try_resolve_effective_compose_files`].
 fn resolve_effective_compose_files(
     ctx: &EnvContext,
     compose_path: &Path,
     target_service: Option<&str>,
 ) -> Vec<PathBuf> {
-    resolve_effective_compose_files_with_exclusions(ctx, compose_path, target_service, &[]).0
+    resolve_effective_compose_files_with_exclusions(ctx, compose_path, target_service, &[])
+        .map(|(files, _)| files)
+        .unwrap_or_else(|_| vec![compose_path.to_path_buf()])
+}
+
+fn try_resolve_effective_compose_files(
+    ctx: &EnvContext,
+    compose_path: &Path,
+    target_service: Option<&str>,
+) -> Result<Vec<PathBuf>, EnvError> {
+    Ok(
+        resolve_effective_compose_files_with_exclusions(ctx, compose_path, target_service, &[])?
+            .0,
+    )
+}
+
+/// RUN-02: once `compose config` + security validation produced a model, `up` must start from
+/// that model on stdin — not re-read compose files from disk (TOCTOU).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposeLaunchInput {
+    ValidatedModelStdin,
+    OnDiskComposeFiles,
+}
+
+fn compose_launch_input(up: bool, has_validated_model: bool) -> ComposeLaunchInput {
+    if up && has_validated_model {
+        ComposeLaunchInput::ValidatedModelStdin
+    } else {
+        ComposeLaunchInput::OnDiskComposeFiles
+    }
+}
+
+/// T03 / H06: load trusted image digests (+ optional pin policy) from project-local lock files.
+///
+/// Supported shapes:
+/// - `.wpmmcc-dev/image-digests.json` → `{ "images": { "nginx:1.27-alpine": "sha256:…" }, "policy": "deny_unpinned"? }`
+/// - `deploy/image-digests.lock.json` → `{ "images": [ { "image": "…", "pinned_digest": "sha256:…" } ], "policy": "…" }`
+fn load_trusted_image_digests(
+    project_root: &Path,
+) -> (
+    BTreeMap<String, String>,
+    wpmmcc_runtime_mgr::DigestPinPolicy,
+) {
+    let mut out = BTreeMap::new();
+    let mut policy = wpmmcc_runtime_mgr::DigestPinPolicy::Soft;
+    let candidates = [
+        project_root.join(".wpmmcc-dev/image-digests.json"),
+        project_root.join("deploy/image-digests.lock.json"),
+    ];
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(p) = val.get("policy").and_then(|v| v.as_str()) {
+            policy = wpmmcc_runtime_mgr::DigestPinPolicy::parse_lock_value(Some(p));
+        }
+        if let Some(map) = val.get("images").and_then(|v| v.as_object()) {
+            for (k, v) in map {
+                if let Some(d) = v.as_str() {
+                    out.insert(k.clone(), d.to_string());
+                } else if let Some(d) = v.get("pinned_digest").and_then(|x| x.as_str()) {
+                    let image = v
+                        .get("image")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or(k.as_str());
+                    out.insert(image.to_string(), d.to_string());
+                }
+            }
+        }
+        if let Some(arr) = val.get("images").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(image) = item.get("image").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(digest) = item.get("pinned_digest").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                out.insert(image.to_string(), digest.to_string());
+            }
+        }
+    }
+    (out, policy)
+}
+
+fn pin_declared_compose_images(
+    project_root: &Path,
+    raw_images: &[String],
+) -> Result<Vec<String>, EnvError> {
+    let (digests, policy) = load_trusted_image_digests(project_root);
+    wpmmcc_runtime_mgr::apply_trusted_image_digests_with_policy(raw_images, &digests, policy)
+        .map_err(|e| {
+            EnvError::Recipe(format!(
+                "可信镜像摘要校验失败（T03/H06）：{e}；请核对 `.wpmmcc-dev/image-digests.json` 或 `deploy/image-digests.lock.json`"
+            ))
+        })
 }
 
 fn effective_declared_compose_images(
@@ -2449,6 +2600,11 @@ fn effective_declared_compose_images(
     target_service: Option<&str>,
 ) -> Vec<String> {
     let raw_images = extract_compose_images(compose_raw, target_service);
+    let images = match pin_declared_compose_images(&ctx.project_root, &raw_images) {
+        Ok(v) => v,
+        // Fail closed: do not advertise unpinned/mismatched images as ready to pull.
+        Err(_) => return Vec::new(),
+    };
     let preset = ctx
         .scoped_env
         .get("WPMMCC_MIRROR_PRESET")
@@ -2458,13 +2614,13 @@ fn effective_declared_compose_images(
     if effective_region != "china_mainland"
         || wpmmcc_runtime_mgr::normalize_mirror_preset(preset) == "global"
     {
-        return raw_images;
+        return images;
     }
     let Ok(manifest) = wpmmcc_runtime_mgr::load_mirrors_manifest(mirrors_override_path_from_ctx(ctx)) else {
-        return raw_images;
+        return images;
     };
     let health = wpmmcc_runtime_mgr::load_mirror_health(mirror_health_path_from_ctx(ctx));
-    raw_images
+    images
         .into_iter()
         .map(|img| {
             wpmmcc_runtime_mgr::rewrite_container_image_for_region_with_health(
@@ -2669,6 +2825,9 @@ async fn prepare_compose_service_images(
 
     let target_svc = resolve_compose_target_service_for_lifecycle(ctx, spec, &compose_path, recipe);
     let compose_raw = fs::read_to_string(&compose_path).unwrap_or_default();
+    let raw_images = extract_compose_images(&compose_raw, target_svc.as_deref());
+    // T03: surface digest mismatch as a hard prepare error (not a silent skip).
+    let _pinned = pin_declared_compose_images(&ctx.project_root, &raw_images)?;
     let declared_images =
         effective_declared_compose_images(ctx, &compose_raw, target_svc.as_deref());
     if !declared_images.is_empty() {
@@ -2708,7 +2867,7 @@ async fn prepare_compose_service_images(
             &compose_path,
             target_svc.as_deref(),
             &exclude_proxies,
-        );
+        )?;
         let started = std::time::Instant::now();
         let (status, stdout, stderr) = run_compose_pull_once(
             ctx,
@@ -2859,6 +3018,12 @@ async fn compose_ps(
             String::from_utf8_lossy(&out.stderr)
         );
         let log = compress_build_log(&err_raw, None);
+        if looks_like_container_unavailable(&err_raw, "") {
+            return Err(EnvError::Unavailable(format!(
+                "容器引擎不可用或状态未知（blocked）：{engine_name} compose ps 失败：{}",
+                log.excerpt.trim()
+            )));
+        }
         return Err(EnvError::Exec(format!(
             "{engine_name} compose ps 失败: {}", log.excerpt.trim()
         )));
@@ -3006,11 +3171,22 @@ async fn compose_service_health(
         Ok(Some((_, entries))) => entries,
         Ok(None) => return check_service_health(provider, ctx, spec).await,
         Err(err) => {
+            let detail = match &err {
+                EnvError::Unavailable(msg) | EnvError::RuntimeMissing(msg) => {
+                    if is_engine_unavailable_message(msg) || msg.contains("blocked") || msg.contains("未知")
+                    {
+                        msg.clone()
+                    } else {
+                        format!("容器引擎不可用或状态未知（blocked）：{msg}")
+                    }
+                }
+                other => other.to_string(),
+            };
             return ServiceHealth {
                 service_id: spec.id.clone(),
                 provider: provider.to_string(),
                 healthy: false,
-                detail: err.to_string(),
+                detail,
                 port,
             };
         }
@@ -3178,7 +3354,7 @@ async fn run_compose_subcommand(
     let target_svc = resolve_compose_target_service_for_lifecycle(ctx, spec, &compose_path, None);
     let project_slug = format!("wpmmcc-{}", ctx.project_id);
     let port = effective_service_port(ctx, spec);
-    let compose_files = resolve_effective_compose_files(ctx, &compose_path, target_svc.as_deref());
+    let compose_files = try_resolve_effective_compose_files(ctx, &compose_path, target_svc.as_deref())?;
     let compose_refs: Vec<&Path> = compose_files.iter().map(PathBuf::as_path).collect();
 
     if !up && let Some(ref svc_name) = target_svc {
@@ -3270,20 +3446,22 @@ async fn run_compose_subcommand(
         None
     };
 
-    let mut cmd = if let Some(admission) = &budget {
+    // RUN-02: after validate_compose_security, `up` must feed the already-validated model via
+    // stdin (`-f -`) for both budget and non-budget paths — never re-open on-disk compose files.
+    let launch_input = compose_launch_input(up, model.is_some());
+    let mut cmd = if launch_input == ComposeLaunchInput::ValidatedModelStdin {
         let compose_dir = compose_path.parent().unwrap_or(&workdir);
         let mut cmd = backend.tokio_compose_for_stdin(compose_dir, &project_slug, &workdir);
         apply_compose_env(&mut cmd, ctx, spec, port, &compose_path, None);
-        admission.pin(&mut cmd);
+        if let Some(admission) = &budget {
+            admission.pin(&mut cmd);
+        }
         cmd
     } else {
         compose_command((!up).then_some("__wpmmcc_down__"))
     };
     if up {
-        cmd.args(["up", "-d"]);
-        if budget.is_some() {
-            cmd.arg("--no-build");
-        }
+        cmd.args(["up", "-d", "--no-build"]);
         if let Some(ref svc_name) = target_svc {
             cmd.arg(svc_name);
         }
@@ -3299,9 +3477,14 @@ async fn run_compose_subcommand(
         }
     }
     let timeout_secs = if up { 240 } else { 60 };
-    let out = if let (Some(admission), Some(model)) = (budget, model) {
-        admission.check(&model, &project_slug).await?;
-        admission.launch(cmd, model).await?
+    let out = if let Some(model) = model {
+        debug_assert_eq!(launch_input, ComposeLaunchInput::ValidatedModelStdin);
+        if let Some(admission) = &budget {
+            admission.check(&model, &project_slug).await?;
+            admission.launch(cmd, model).await?
+        } else {
+            compose_residency::launch_validated_model_stdin(cmd, model, timeout_secs).await?
+        }
     } else {
         tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
             .await
@@ -3320,6 +3503,11 @@ async fn run_compose_subcommand(
             if up { "up" } else { "down" },
             log.excerpt.trim()
         ))
+    } else if looks_like_container_unavailable(&combined, "") {
+        Err(EnvError::Unavailable(format!(
+            "容器引擎不可用或状态未知（blocked）：{engine_name} compose 执行失败：{}",
+            log.excerpt.trim()
+        )))
     } else {
         Err(EnvError::Exec(format!(
             "{engine_name} compose 执行失败: {}",
@@ -3612,6 +3800,8 @@ mod tests {
     use axum::{Router, routing::get};
 
     fn temp_dir(label: &str) -> PathBuf {
+        // MIR-05: local harnesses plant unsigned mirrors.json; production refuses them.
+        wpmmcc_runtime_mgr::allow_unsigned_mirrors_override_for_tests();
         let p = std::env::temp_dir().join(format!(
             "wpmmcc-env-{label}-{}",
             uuid::Uuid::new_v4().simple()
@@ -4672,6 +4862,17 @@ echo "compose-ok"
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn t02_engine_unavailable_message_classifier_covers_daemon_blocked_phrases() {
+        assert!(is_engine_unavailable_message(
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"
+        ));
+        assert!(is_engine_unavailable_message(
+            "容器引擎不可用或状态未知（blocked）：compose ps 失败"
+        ));
+        assert!(!is_engine_unavailable_message("image pull rate limited"));
+    }
+
     #[tokio::test]
     async fn podman_compose_up_and_down_return_runtime_missing_when_cli_absent() {
         let dir = temp_dir("compose-missing-cli");
@@ -4822,6 +5023,44 @@ echo "compose-ok"
         assert!(redacted.contains(r#""password":"***REDACTED***""#));
         assert!(redacted.contains(r#""access_token":"***REDACTED***""#));
         assert!(redacted.contains(r#""safe":"ok""#));
+    }
+
+    /// H07 first slice: common SCM / chat / package-registry token shapes.
+    #[test]
+    fn h07_redact_common_scm_and_chat_secret_patterns() {
+        let sample = concat!(
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWX ",
+            "github_pat_11AAAAAAA0123456789_abcdefghijklmnopqrstuv ",
+            "gho_ABCDEFGHIJKLMNOP q ghu_ABCDEFGHIJKLMNOP ghs_ABCDEFGHIJKLMNOP ",
+            "glpat-abcdefghijklmnop_12 ",
+            "npm_abcdefghijklmnopqrstuvwx ",
+            "xoxb-1234567890-abcdefghij ",
+            "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.aaaa.bbbb ",
+            "safe=ok"
+        );
+        let redacted = redact_secrets(sample);
+        for leaked in [
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWX",
+            "github_pat_11AAAAAAA0123456789_abcdefghijklmnopqrstuv",
+            "gho_ABCDEFGHIJKLMNOP",
+            "ghu_ABCDEFGHIJKLMNOP",
+            "ghs_ABCDEFGHIJKLMNOP",
+            "glpat-abcdefghijklmnop_12",
+            "npm_abcdefghijklmnopqrstuvwx",
+            "xoxb-1234567890-abcdefghij",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.aaaa.bbbb",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "secret `{leaked}` leaked in: {redacted}"
+            );
+        }
+        assert!(redacted.contains("***REDACTED***"));
+        assert!(redacted.contains("safe=ok"));
+        // compress_build_log already redacts before excerpting (wired log path).
+        let compressed = compress_build_log(sample, None);
+        assert!(!compressed.excerpt.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWX"));
+        assert!(!compressed.excerpt.contains("xoxb-1234567890-abcdefghij"));
     }
 
     #[test]
@@ -6435,6 +6674,95 @@ exit 0
         let logged = fs::read_to_string(&log_file).unwrap();
         assert!(logged.contains("pull --ignore-buildable"));
         assert!(logged.contains("host.docker.internal"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn run02_compose_up_uses_validated_stdin_not_disk_reread() {
+        // Full `docker compose up` is heavy; this unit locks the TOCTOU contract:
+        // after security validation produced a model, up must use stdin.
+        assert_eq!(
+            compose_launch_input(true, true),
+            ComposeLaunchInput::ValidatedModelStdin
+        );
+        assert_eq!(
+            compose_launch_input(false, true),
+            ComposeLaunchInput::OnDiskComposeFiles
+        );
+        assert_eq!(
+            compose_launch_input(true, false),
+            ComposeLaunchInput::OnDiskComposeFiles
+        );
+    }
+
+    #[test]
+    fn mir01_cn_deny_unpinned_fails_closed_without_falling_back_to_original() {
+        let dir = temp_dir("mir01-deny-unpinned-cn");
+        let compose_path = dir.join("deploy/docker-compose.yml");
+        fs::create_dir_all(compose_path.parent().unwrap()).unwrap();
+        fs::write(
+            &compose_path,
+            "services:\n  app:\n    image: ghcr.io/example/app:1.0\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join(".wpmmcc-dev")).unwrap();
+        fs::write(
+            dir.join(".wpmmcc-dev/image-digests.json"),
+            serde_json::json!({
+                "policy": "deny_unpinned",
+                "images": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let override_manifest = dir.join("hot-mirrors.json");
+        fs::write(
+            &override_manifest,
+            serde_json::json!({
+                "schema_version": "2.0",
+                "layers": {
+                    "binaries": {},
+                    "containers": {
+                        "registries_cn": ["docker.m.daocloud.io"],
+                        "registries_official": ["docker.io"],
+                        "prefix_mirrors_cn": {
+                            "ghcr.io": "ghcr.custom.mirror.example"
+                        }
+                    },
+                    "package_managers": {}
+                },
+                "catalog": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut scoped = BTreeMap::new();
+        scoped.insert("WPMMCC_MIRROR_PRESET".into(), "china_mainland".into());
+        scoped.insert(
+            "WPMMCC_MIRRORS_MANIFEST_PATH".into(),
+            override_manifest.to_string_lossy().into_owned(),
+        );
+        let ctx = EnvContext {
+            project_id: "proj_mir01".into(),
+            project_root: dir.clone(),
+            scoped_env: scoped,
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let err = resolve_effective_compose_files_with_exclusions(&ctx, &compose_path, None, &[])
+            .expect_err("DenyUnpinned must fail-closed in CN rewrite path");
+        assert!(
+            err.to_string().contains("DenyUnpinned") || err.to_string().contains("未钉扎"),
+            "{err}"
+        );
+        let override_file = dir
+            .join(".wpmmcc-dev")
+            .join("runtime")
+            .join("compose.mirrors.override.yml");
+        assert!(!override_file.exists(), "must not emit CN override on deny");
 
         let _ = fs::remove_dir_all(dir);
     }

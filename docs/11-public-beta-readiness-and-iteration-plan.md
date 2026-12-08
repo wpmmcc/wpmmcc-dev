@@ -123,5 +123,5 @@
 
 ## 六、2026-12-05 架构与指标基线演进补充（对应 `ARCH-16` / `ARCH-17`）
 
-* **最新基线口径（已同步前文统计）**：当前官方内置模板为 **45 套**（6 类画像，含 `recipe-parser` 对 `"compose"` / `"podman-compose"` 兼容解析）；`MCP_CONTRACT_VERSION = "2.1"` 严格为 **11 个 L0–L2 工具、0 个 L3 工具**；桌面端 `i18n.tsx` 为 **1697 键**（ZH/EN 1:1 校验，AST 门禁零硬编码中文）；协议总描述符 **128 条**；容器底座已统一收敛为 **标准 Docker Engine + Docker Compose v2** 配合 35 项《能力镜像目录》与智能容器合成引擎（[16](./architecture/16-unified-docker-and-smart-image-rules.md)）。
+* **最新基线口径（已同步前文统计）**：当前官方内置模板为 **45 套**（6 类画像，含 `recipe-parser` 对 `"compose"` / `"podman-compose"` 兼容解析）；`MCP_CONTRACT_VERSION = "2.1"` 严格为 **11 个 L0–L2 工具、0 个 L3 工具**；桌面端 `i18n.tsx` 为 ZH/EN 1:1 校验（AST 门禁零硬编码中文）；协议总描述符 **131 条**（含 T06 `template.demo.*`）；容器底座已统一收敛为 **标准 Docker Engine + Docker Compose v2** 配合 35 项《能力镜像目录》与智能容器合成引擎（[16](./architecture/16-unified-docker-and-smart-image-rules.md)）。
 * **W6–W8 代码实施状态（2026-12-05 合入并通过本地单测与构筑验证）**：依据 [17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)，已完成 W6 启动五绿灯自检 (`hw.setup_check`) 与 C 盘 `<20 GiB` 提示、W7 `MachineView` 4-SubTab 隔离 + `container.images.{list,prune}` 悬空层清理 + `EnvironmentView` 拓扑与智能重装配、W8 协同零明文 `p2p.env_check` + 三分组 Diff + 看板 Agent 指纹复制及 `get_project_brief.docker_readiness`；W9 六平台真机实测与生产云基础设施签核继续归入外部发布门槛（`public_beta_verdict = PENDING_DYNAMIC_AND_PROD_GATES`）。

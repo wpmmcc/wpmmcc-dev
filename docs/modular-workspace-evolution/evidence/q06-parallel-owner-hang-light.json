@@ -1,0 +1,22 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "q06-parallel-owner-hang-light",
+  "result": "pass",
+  "started_at": "2026-12-08T09:03:47Z",
+  "finished_at": "2026-12-08T09:03:47Z",
+  "limits": [
+    "light init+brief+env status only; does not substitute batch2 parallel beginner"
+  ],
+  "counts": {
+    "timed_out": 0
+  },
+  "notes": [
+    "both profiles finished in ~2s; hang still expected under heavier dual-suite load"
+  ],
+  "task_ids": [
+    "Q06"
+  ]
+}

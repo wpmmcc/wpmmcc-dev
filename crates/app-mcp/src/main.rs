@@ -1604,6 +1604,102 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// T10 · wrong-window / cross-project scope: MCP session bound to project A must not
+    /// dispatch against project B's directory (AUTH_SCOPE_VIOLATION). Complements the
+    /// manage_operation operation-id jail above; does not add MCP tools.
+    #[tokio::test]
+    async fn t10_mcp_wrong_window_rejects_cross_project_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-mcp-t10-window-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = root.join("home");
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        fs::create_dir_all(&home).unwrap();
+        let profile = ProfileConfig::resolve_with_home(&home, Some("mcp-t10-window"));
+        let bus = CommandBus::new(profile);
+
+        let mut pids = Vec::new();
+        for (dir, name) in [(&proj_a, "T10WinA"), (&proj_b, "T10WinB")] {
+            let init = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::ProjectInit {
+                        dir: dir.to_string_lossy().to_string(),
+                        name: name.into(),
+                        profile: wpmmcc_protocol::ProjectProfile::Script,
+                        overwrite: false,
+                    },
+                )
+                .await;
+            assert!(init.ok, "init {name} failed: {:?}", init.error);
+            pids.push(init.project_id.expect("project_id"));
+        }
+        let pid_a = &pids[0];
+
+        // Same-window brief via MCP server bound to A succeeds.
+        let srv_a = WpmmccMcpServer::new(bus.clone(), proj_a.clone());
+        assert_eq!(srv_a.session_project_id().as_deref(), Some(pid_a.as_str()));
+        let brief_raw = srv_a
+            .get_project_brief(Parameters(BriefParams {
+                include_standards: false,
+                include_open_issues: false,
+            }))
+            .await;
+        let brief: serde_json::Value = serde_json::from_str(&brief_raw).unwrap();
+        assert_eq!(brief["ok"], true, "same-window brief failed: {brief}");
+        assert_eq!(brief["project_id"], *pid_a);
+
+        // Wrong window: session locked to A, cwd/project_dir is B → AUTH_SCOPE_VIOLATION.
+        let mcp_a = CallerContext::AgentMcp {
+            session_project_id: Some(pid_a.clone()),
+            session_id: "t10-wrong-window".into(),
+        };
+        let cross = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj_b),
+                CommandRequest::BriefGet {
+                    include_standards: false,
+                    include_open_issues: false,
+                },
+            )
+            .await;
+        assert!(!cross.ok, "wrong-window brief must fail: {cross:?}");
+        let err = cross.error.expect("CommandError");
+        assert_eq!(err.code, ErrorCode::AuthScopeViolation);
+        assert!(
+            err.message.contains("跨项目") || err.message.contains("不一致"),
+            "unexpected message: {}",
+            err.message
+        );
+
+        // Board write against B under A's session must also fail closed.
+        let board_cross = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj_b),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-EVIL".into()),
+                    title: "should not land in B".into(),
+                    column: BoardColumn::Todo,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+            )
+            .await;
+        assert!(!board_cross.ok);
+        assert_eq!(
+            board_cross.error.expect("err").code,
+            ErrorCode::AuthScopeViolation
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn wave2_mcp_b3_untrusted_project_blocks_env_control_and_allows_after_trust() {
         let root = std::env::temp_dir().join(format!(
@@ -1639,6 +1735,7 @@ mod tests {
                 CommandRequest::ProjectSetExecTrusted {
                     project_id: pid.clone(),
                     trusted: false,
+                    release_quarantine: false,
                 },
             )
             .await;
@@ -1664,6 +1761,7 @@ mod tests {
                 CommandRequest::ProjectSetExecTrusted {
                     project_id: pid,
                     trusted: true,
+                    release_quarantine: false,
                 },
             )
             .await;

@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "t12-staging-lease-owner-ui",
+  "result": "pass",
+  "started_at": "2026-12-08T14:21:58Z",
+  "finished_at": "2026-12-08T14:22:58Z",
+  "limits": [
+    "Owner UI thin slice only: StagingLeaseBar propose/view/revoke via existing remote.lease.grant|revoke; no new MCP tools; MCP stays 11/0",
+    "Full A04 human e2e (lease grant then ticketless deploy/rollback demo) still open",
+    "Production write path remains closed; lab Broker slice used per-op --ui-ticket not lease",
+    "Dedicated association mapping page / multi-panel / multi-node still deferred"
+  ],
+  "counts": {
+    "desktop_t12_tests": 4,
+    "protocol_t12_tests": 1
+  },
+  "notes": [
+    "remote.lease.grant remains SURFACES_UI_ONLY L3; revoke SURFACES_UI_CLI; neither MCP-exposed",
+    "StagingLeaseBar surfaces production lock, active lease, other-profile lease, and grant affordance",
+    "RemoteDeployPanel ConfirmL3Modal still owns grant/revoke dispatch to Owner bridge",
+    "focused: node --test apps/desktop/tests/t12StagingLeaseUi.test.mjs; cargo test -p wpmmcc-protocol --lib -- t12_staging_lease"
+  ],
+  "task_ids": [
+    "T12",
+    "A04"
+  ]
+}

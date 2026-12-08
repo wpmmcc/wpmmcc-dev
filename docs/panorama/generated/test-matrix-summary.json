@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-12-08T12:39:20Z",
+  "tool": "scripts/generate-test-matrix-summary.py",
+  "task_ids": [
+    "Q08"
+  ],
+  "counts": {
+    "passed": 120,
+    "failed": 0,
+    "ignored": 0,
+    "suites": 1,
+    "total": 120
+  },
+  "sources": [
+    {
+      "name": "wpmmcc-pm-engine-lib.txt",
+      "kind": "txt",
+      "counts": {
+        "passed": 120,
+        "failed": 0,
+        "ignored": 0,
+        "suites": 1,
+        "total": 120
+      }
+    }
+  ],
+  "notes": [
+    "Machine-generated counts; prefer this over hand-copied panorama baselines.",
+    "Absence of this file means docs/panorama/11-test-matrix.md historical numbers apply.",
+    "bounded subset: cargo test -p wpmmcc-pm-engine --lib (post user_version=6 assert fix)"
+  ]
+}

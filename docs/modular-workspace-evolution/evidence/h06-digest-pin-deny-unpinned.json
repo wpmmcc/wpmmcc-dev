@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "h06-digest-pin-deny-unpinned",
+  "result": "pass",
+  "started_at": "2026-12-08T11:01:53Z",
+  "finished_at": "2026-12-08T11:01:53Z",
+  "limits": [
+    "unit policy only; live pull/registry sync and tag-to-digest resolve still open"
+  ],
+  "counts": {
+    "tests": 1
+  },
+  "notes": [
+    "DigestPinPolicy DenyUnpinned on T03 apply path; lock policy deny_unpinned"
+  ],
+  "task_ids": [
+    "H06",
+    "T03"
+  ]
+}

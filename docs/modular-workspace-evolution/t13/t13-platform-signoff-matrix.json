@@ -1,0 +1,80 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "arch_ref": "docs/architecture/20-signed-six-platform-matrix.md",
+  "unsigned_runner_not_signoff": true,
+  "platforms": {
+    "win-x64": {
+      "artifact_kind": "nsis-exe",
+      "cold_install": "deferred",
+      "upgrade": "deferred",
+      "uninstall": "deferred",
+      "evidence_paths": {
+        "cold_install": null,
+        "upgrade": null,
+        "uninstall": null
+      },
+      "notes": "code signing keys not configured; no signed NSIS pack for this candidate"
+    },
+    "win-arm64": {
+      "artifact_kind": "nsis-exe",
+      "cold_install": "deferred",
+      "upgrade": "deferred",
+      "uninstall": "deferred",
+      "evidence_paths": {
+        "cold_install": null,
+        "upgrade": null,
+        "uninstall": null
+      },
+      "notes": "code signing keys not configured; no signed NSIS pack for this candidate"
+    },
+    "darwin-x64": {
+      "artifact_kind": "dmg",
+      "cold_install": "deferred",
+      "upgrade": "deferred",
+      "uninstall": "deferred",
+      "evidence_paths": {
+        "cold_install": null,
+        "upgrade": null,
+        "uninstall": null
+      },
+      "notes": "Apple notarization / keys not configured; no signed DMG for this candidate"
+    },
+    "darwin-arm64": {
+      "artifact_kind": "dmg",
+      "cold_install": "deferred",
+      "upgrade": "deferred",
+      "uninstall": "deferred",
+      "evidence_paths": {
+        "cold_install": null,
+        "upgrade": null,
+        "uninstall": null
+      },
+      "notes": "Apple notarization / keys not configured; no signed DMG for this candidate"
+    },
+    "linux-x64": {
+      "artifact_kind": "deb",
+      "cold_install": "deferred",
+      "upgrade": "deferred",
+      "uninstall": "deferred",
+      "evidence_paths": {
+        "cold_install": null,
+        "upgrade": null,
+        "uninstall": null
+      },
+      "notes": "same-candidate signed .deb not produced"
+    },
+    "linux-arm64": {
+      "artifact_kind": "deb",
+      "cold_install": "deferred",
+      "upgrade": "deferred",
+      "uninstall": "deferred",
+      "evidence_paths": {
+        "cold_install": null,
+        "upgrade": null,
+        "uninstall": null
+      },
+      "notes": "same-candidate signed .deb not produced"
+    }
+  }
+}

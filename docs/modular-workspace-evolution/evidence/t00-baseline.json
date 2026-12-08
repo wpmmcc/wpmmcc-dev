@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "t00-baseline-freeze",
+  "result": "pass",
+  "started_at": "2026-12-08T08:00:00Z",
+  "finished_at": "2026-12-08T08:30:00Z",
+  "versions": {
+    "os": "macOS-14.8.9",
+    "arch": "x86_64",
+    "docker_engine": "29.5.2",
+    "branch": "test/compose-inventory-runner",
+    "secret_backend_fixture": "file",
+    "secret_backend_operator": "os-keyring"
+  },
+  "counts": {
+    "official_templates_batch2_pass": 30,
+    "beginner_e2e_pass": 63,
+    "beginner_e2e_skip": 1
+  },
+  "run_link": "lab-evidence/SUMMARY.md",
+  "limits": [
+    "Freezes historical audit vs current source; does not re-run all suites at freeze time",
+    "Lab R0 smoke is pre-Q05 and must not credit T12",
+    "Demo template package digests pinned at T05, not T00",
+    "Uncommitted work at freeze: pm-engine unsigned→signed downgrade guard; batch2 prefer-release bins"
+  ],
+  "notes": [
+    "Security test Profile: isolated HOME fixtures for automation",
+    "Operator Profile: Keychain-backed lab codes lab-a/lab-b/lab-c",
+    "Two demo template types reserved: lightweight-web; app-plus-db",
+    "Distinguish: historical lab audit (SUMMARY) / latest source (working tree) / current revalidation (per-task manifests)"
+  ],
+  "task_ids": ["T00", "Q01"]
+}

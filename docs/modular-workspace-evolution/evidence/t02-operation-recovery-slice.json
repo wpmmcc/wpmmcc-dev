@@ -1,0 +1,22 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "t02-operation-recovery-slice",
+  "result": "pass",
+  "started_at": "2026-12-08T09:35:41Z",
+  "finished_at": "2026-12-08T09:35:41Z",
+  "limits": [
+    "in-flight join + engine unavailable classifier + doctor budget text; settings UI and capacity retention chain still open"
+  ],
+  "counts": {
+    "tests": 4
+  },
+  "notes": [
+    "duplicate Env Up joins same operation; HostAdmission effective budget"
+  ],
+  "task_ids": [
+    "T02"
+  ]
+}

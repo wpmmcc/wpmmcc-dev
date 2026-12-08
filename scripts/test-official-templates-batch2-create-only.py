@@ -19,12 +19,13 @@ import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-CLI = REPO / "target/debug/wpmmcc-dev"
-DESKTOP = REPO / "target/debug/wpmmcc-desktop"
+# Prefer release bins (debug Owner can hang under long create-only loops on macOS).
+CLI = REPO / "target/release/wpmmcc-dev"
+DESKTOP = REPO / "target/release/wpmmcc-desktop"
 if not CLI.is_file():
-    CLI = REPO / "target/release/wpmmcc-dev"
+    CLI = REPO / "target/debug/wpmmcc-dev"
 if not DESKTOP.is_file():
-    DESKTOP = REPO / "target/release/wpmmcc-desktop"
+    DESKTOP = REPO / "target/debug/wpmmcc-desktop"
 
 PROFILE = "batch2-create-only"
 WORK = Path.home() / "wpmmcc-projects-batch2-create-only"
@@ -141,7 +142,7 @@ class Bridge:
         return str(data["ticket"])
 
 
-def run_cli(bridge: Bridge, args: list[str], *, timeout: int = 180) -> dict:
+def run_cli(bridge: Bridge, args: list[str], *, timeout: int = 120) -> dict:
     env = dict(os.environ)
     env["WPMMCC_SECRET_BACKEND"] = "file"
 

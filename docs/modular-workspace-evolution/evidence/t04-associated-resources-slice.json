@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "t04-associated-resources-slice",
+  "result": "pass",
+  "started_at": "2026-12-08T12:00:00Z",
+  "finished_at": "2026-12-08T12:43:38Z",
+  "limits": [
+    "UI overview panel present (AssociatedResourcesPanel on project overview); dedicated workbench nav and server page lift still deferred",
+    "SURFACES_CLI_ONLY for project.resources.list; MCP remains 11/0",
+    "No additional Owner UI affordance this turn: projector fields already match CLI; thin reinforcement would be redundant"
+  ],
+  "counts": {
+    "desktop_projector_tests": 5,
+    "pm_engine_projector_tests": 3,
+    "cli_parse_tests": 1,
+    "protocol_descriptor_tests": 1
+  },
+  "notes": [
+    "Reverify 2026-12-08: node --test apps/desktop/tests/associatedResources.test.mjs → 5 pass",
+    "AssociatedResourcesPanel on ProjectViews overview + TS projector parity with Rust CLI projector (kinds + presence sentinels)",
+    "CLI: wpmmcc-dev projects resources | associated list → project.resources.list",
+    "Negative path: empty project_id → None/InvalidParams; unauthorized remote → (unauthorized) sentinel",
+    "Missing project dir → ProjectNotFound (existing Owner fail-closed)",
+    "Decision: stop; update 11-active-execution-plan B1b/T04 — UI overview present / dedicated nav deferred"
+  ],
+  "task_ids": [
+    "T04",
+    "B1b"
+  ]
+}

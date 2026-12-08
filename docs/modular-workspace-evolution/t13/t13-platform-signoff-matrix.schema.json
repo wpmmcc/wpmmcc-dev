@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "wpmmcc-t13-platform-signoff-matrix-v1",
+  "title": "T13PlatformSignoffMatrix",
+  "description": "Machine-checkable six-platform cold-install / upgrade / uninstall evidence statuses for T13 / ARCH-20. Status values are honest: deferred | pass | fail. Unsigned verify-6platform-runner is NOT signoff.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "candidate_sha",
+    "arch_ref",
+    "unsigned_runner_not_signoff",
+    "platforms"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "candidate_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "arch_ref": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Path to ARCH-20 (or equivalent) relative to repo root"
+    },
+    "unsigned_runner_not_signoff": {
+      "type": "boolean",
+      "const": true,
+      "description": "Must be true: scripts/verify-6platform-runner.py (no updater signature) must never be treated as T13/ARCH-20 R4"
+    },
+    "platforms": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "win-x64",
+        "win-arm64",
+        "darwin-x64",
+        "darwin-arm64",
+        "linux-x64",
+        "linux-arm64"
+      ],
+      "properties": {
+        "win-x64": { "$ref": "#/$defs/platformRow" },
+        "win-arm64": { "$ref": "#/$defs/platformRow" },
+        "darwin-x64": { "$ref": "#/$defs/platformRow" },
+        "darwin-arm64": { "$ref": "#/$defs/platformRow" },
+        "linux-x64": { "$ref": "#/$defs/platformRow" },
+        "linux-arm64": { "$ref": "#/$defs/platformRow" }
+      }
+    }
+  },
+  "$defs": {
+    "status": {
+      "type": "string",
+      "enum": ["deferred", "pass", "fail"]
+    },
+    "evidencePath": {
+      "type": ["string", "null"],
+      "description": "Repo-relative evidence path when status is pass|fail; null when deferred"
+    },
+    "platformRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "artifact_kind",
+        "cold_install",
+        "upgrade",
+        "uninstall",
+        "evidence_paths"
+      ],
+      "properties": {
+        "artifact_kind": {
+          "type": "string",
+          "enum": ["nsis-exe", "dmg", "deb"]
+        },
+        "cold_install": { "$ref": "#/$defs/status" },
+        "upgrade": { "$ref": "#/$defs/status" },
+        "uninstall": { "$ref": "#/$defs/status" },
+        "evidence_paths": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cold_install", "upgrade", "uninstall"],
+          "properties": {
+            "cold_install": { "$ref": "#/$defs/evidencePath" },
+            "upgrade": { "$ref": "#/$defs/evidencePath" },
+            "uninstall": { "$ref": "#/$defs/evidencePath" }
+          }
+        },
+        "notes": { "type": "string" }
+      }
+    }
+  }
+}

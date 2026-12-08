@@ -16,6 +16,11 @@ pub enum RemoteDeployError {
     KeyringUnavailable(String),
     #[error("远端主机 SSH 指纹不匹配（已阻断防中间人攻击）: {0}")]
     HostKeyMismatch(String),
+    /// Observed host key during KEX but refused authentication because no pin is stored (T11 / TA-04).
+    #[error(
+        "远端主机尚未钉扎 SSH 指纹（已阻断认证；观测到 `{observed_sha256}`，请人工核对后写入目标记录）"
+    )]
+    HostKeyNotPinned { observed_sha256: String },
     #[error("远端认证失败（SSH 密钥或面板凭据被拒绝）: {0}")]
     AuthFailed(String),
     #[error("远端服务器未安装或未启动 Docker 引擎: {0}")]
@@ -59,6 +64,8 @@ impl RemoteDeployError {
             Self::VersionConflict(_) => ErrorCode::VersionConflict,
             Self::KeyringUnavailable(_) => ErrorCode::KeyringUnavailable,
             Self::HostKeyMismatch(_) => ErrorCode::RemoteHostKeyMismatch,
+            // First-trust gate: human must confirm fingerprint before any auth (T11).
+            Self::HostKeyNotPinned { .. } => ErrorCode::ValidationFailed,
             Self::AuthFailed(_) => ErrorCode::RemoteAuthFailed,
             Self::DockerMissing(_) => ErrorCode::RemoteDockerMissing,
             Self::PanelIpWhitelistBlocked(_) => ErrorCode::PanelIpWhitelistBlocked,
@@ -78,6 +85,9 @@ impl RemoteDeployError {
             }
             Self::HostKeyMismatch(_) => {
                 "若服务器重装过系统导致 SSH 公钥变更，请由人类用户在桌面端重新核对 SHA256 指纹后更新目标主机记录。"
+            }
+            Self::HostKeyNotPinned { .. } => {
+                "请由人类用户在桌面端核对观测到的 SHA256 指纹，确认无误后写入目标主机记录，再重新探测或部署。"
             }
             Self::AuthFailed(_) => {
                 "请由人类用户在桌面端检查目标服务器的 SSH 私钥/密码或面板 API Token 是否过期。"

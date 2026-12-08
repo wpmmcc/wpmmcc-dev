@@ -1,0 +1,36 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-library",
+  "suite": "t10-mcp-four-domain",
+  "result": "pass",
+  "started_at": "2026-12-08T10:26:13Z",
+  "finished_at": "2026-12-08T10:26:13Z",
+  "limits": [
+    "Claude Code + Codex real workspace sessions still R0/R4 (not signed in this slice)",
+    "Rule single-source across two live clients + revoke/version UX still pending",
+    "Four-domain associated projections (template/container/server) beyond brief fields still pending",
+    "Windows MCP negative matrix (TA-08) still guidance-only; no tool-count expansion",
+    "Adapter install/uninstall E2E for non-Cursor hosts not re-run here"
+  ],
+  "versions": {
+    "harness": "app-mcp-self-check+unit",
+    "mcp_contract": "2.1"
+  },
+  "run_link": "scripts/verify-t10-mcp-four-domain.py",
+  "counts": {
+    "mcp_tools": 11,
+    "mcp_l3": 0,
+    "unit_filters": 3
+  },
+  "notes": [
+    "stdio MCP self-check 11/0 preserved",
+    "cross-project: operation-id jail + wrong-window BriefGet/BoardUpsert"
+  ],
+  "task_ids": [
+    "T10",
+    "A05",
+    "TA-08"
+  ]
+}

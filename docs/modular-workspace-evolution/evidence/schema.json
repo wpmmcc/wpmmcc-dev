@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "wpmmcc-evidence-manifest-v1",
+  "title": "WpmmccEvidenceManifest",
+  "description": "Q01 unified evidence manifest. No public IPs, credentials, or user home paths.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "candidate_sha",
+    "level",
+    "environment_code",
+    "suite",
+    "result",
+    "started_at",
+    "finished_at",
+    "limits"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "candidate_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Git commit of the candidate under test"
+    },
+    "binary_hashes": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^sha256:[0-9a-f]{64}$"
+      },
+      "description": "Optional map of artifact name -> sha256"
+    },
+    "level": {
+      "type": "string",
+      "enum": ["R0", "R1", "R2", "R3", "R4"],
+      "description": "Where the evidence was produced (09 §3)"
+    },
+    "environment_code": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Host/role code only (e.g. mac-dev-colima, lab-c, gh-ubuntu-22.04). No raw IPs."
+    },
+    "suite": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Test suite or scenario id"
+    },
+    "versions": {
+      "type": "object",
+      "additionalProperties": { "type": "string" },
+      "description": "Engine/client/mock/platform version pins"
+    },
+    "run_link": {
+      "type": ["string", "null"],
+      "description": "CI run URL or local log basename (not absolute user paths)"
+    },
+    "result": {
+      "type": "string",
+      "enum": ["pass", "fail", "skip", "blocked"]
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": { "type": "integer" }
+    },
+    "started_at": { "type": "string", "format": "date-time" },
+    "finished_at": { "type": "string", "format": "date-time" },
+    "limits": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Known limitations; what this evidence does NOT prove"
+    },
+    "notes": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "task_ids": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Related T/Q/H ids from 08-execution-backlog"
+    }
+  }
+}

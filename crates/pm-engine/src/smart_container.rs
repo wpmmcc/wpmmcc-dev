@@ -991,7 +991,13 @@ fn render_synthesized_compose(atoms: &[&CapabilityAtom]) -> String {
 
     for (svc_name, atom) in &service_slugs {
         out.push_str(&format!("  {svc_name}:\n"));
-        out.push_str(&format!("    image: {}\n", atom.image));
+        // T03: when the capability catalog pins a verified digest, emit image@sha256:…
+        let image_ref = atom
+            .verified_digest
+            .as_deref()
+            .and_then(|d| wpmmcc_runtime_mgr::pin_oci_image_digest(&atom.image, d).ok())
+            .unwrap_or_else(|| atom.image.clone());
+        out.push_str(&format!("    image: {image_ref}\n"));
         out.push_str(&format!("    mem_limit: {}m\n", atom.default_resources.mem_limit_mb));
         out.push_str(&format!("    cpus: \"{}\"\n", atom.default_resources.cpus));
 

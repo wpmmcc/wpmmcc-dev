@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R1",
+  "environment_code": "gh-ubuntu-22.04",
+  "suite": "local-mock-e2e",
+  "result": "pass",
+  "started_at": "2026-12-08T00:00:00Z",
+  "finished_at": "2026-12-08T00:00:00Z",
+  "limits": [
+    "sandbox HMAC only; not a payment gateway"
+  ],
+  "versions": {
+    "mock": "in-tree"
+  },
+  "run_link": "ci-fast.yml#local-mock",
+  "task_ids": [
+    "Q01"
+  ]
+}

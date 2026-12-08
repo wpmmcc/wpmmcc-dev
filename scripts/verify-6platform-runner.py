@@ -2,6 +2,11 @@
 """
 True Cross-OS 6-Platform Live Verification Runner for `wpmmcc-dev`.
 
+NOT T13 / ARCH-20 signoff: this runner exercises PLAT-01..07 against locally
+built (typically unsigned) binaries. It does NOT prove same-candidate signed
+cold-install / upgrade / uninstall. See docs/architecture/20-signed-six-platform-matrix.md
+and docs/modular-workspace-evolution/evidence/t13-platform-signoff-*.
+
 100% pure cross-platform Python (ZERO `pty`, ZERO `os.fork`, ZERO POSIX-only
 `select.select` on subprocess pipes). Runs identically on:
   - Windows x64 (`x86_64-pc-windows-msvc`)

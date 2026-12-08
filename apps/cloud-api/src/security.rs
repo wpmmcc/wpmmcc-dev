@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
 use axum::{
     Json,
     extract::{ConnectInfo, Request, State},
@@ -46,6 +48,17 @@ pub fn default_rate_limit_from_env() -> u32 {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(DEFAULT_RATE_LIMIT_PER_MIN)
+}
+
+/// H05 / PUB-02 stub default: per-user publish/upload attempts per minute.
+/// High enough that the 100-template paid-cap regression still fits in one window.
+pub const DEFAULT_PUBLISH_UPLOAD_LIMIT_PER_MIN: u32 = 120;
+
+pub fn default_publish_upload_limit_from_env() -> u32 {
+    std::env::var("WPMMCC_PUBLISH_UPLOAD_LIMIT_PER_MIN")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_PUBLISH_UPLOAD_LIMIT_PER_MIN)
 }
 
 /// Only trust proxy-forwarded client IP headers (`CF-Connecting-IP`, `X-Forwarded-For`,
@@ -150,6 +163,162 @@ impl SlidingWindowRateLimiter {
         dq.push_back(now);
         Ok(())
     }
+}
+
+/// In-memory per-user sliding-window counter for community publish/upload (H05 stub).
+/// Fail-closed with stable `RATE_LIMITED` in pre-body middleware (before body buffer/scan).
+#[derive(Debug)]
+pub struct PublishUploadRateLimiter {
+    inner: SlidingWindowRateLimiter,
+}
+
+impl PublishUploadRateLimiter {
+    pub fn new(limit_per_min: u32) -> Self {
+        Self {
+            inner: SlidingWindowRateLimiter::new(limit_per_min),
+        }
+    }
+
+    pub fn check_user(&self, user_id: &str) -> Result<(), CloudError> {
+        let key = format!("publish_upload:{user_id}");
+        self.inner.check_and_record(&key).map_err(|_retry_after| {
+            CloudError::TooManyRequests("发布/上传过于频繁，请稍后重试".to_string())
+        })
+    }
+}
+
+/// H05 / PUB-04: per-user + per-IP sliding window for invite-code redeem attempts.
+/// Fail-closed with stable `RATE_LIMITED` before DB lookup (anti-bruteforce).
+#[derive(Debug)]
+pub struct InviteRedeemRateLimiter {
+    inner: SlidingWindowRateLimiter,
+}
+
+/// Default redeem attempts per minute (per user and per IP bucket).
+pub const DEFAULT_INVITE_REDEEM_LIMIT_PER_MIN: u32 = 20;
+
+pub fn default_invite_redeem_limit_from_env() -> u32 {
+    std::env::var("WPMMCC_INVITE_REDEEM_LIMIT_PER_MIN")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_INVITE_REDEEM_LIMIT_PER_MIN)
+}
+
+impl InviteRedeemRateLimiter {
+    pub fn new(limit_per_min: u32) -> Self {
+        Self {
+            inner: SlidingWindowRateLimiter::new(limit_per_min),
+        }
+    }
+
+    pub fn check_user_and_ip(&self, user_id: &str, client_ip: &str) -> Result<(), CloudError> {
+        let user_key = format!("invite_redeem:user:{user_id}");
+        self.inner.check_and_record(&user_key).map_err(|_retry_after| {
+            CloudError::TooManyRequests("兑换过于频繁，请稍后重试".to_string())
+        })?;
+        let ip = if client_ip.trim().is_empty() {
+            "direct"
+        } else {
+            client_ip.trim()
+        };
+        let ip_key = format!("invite_redeem:ip:{ip}");
+        self.inner.check_and_record(&ip_key).map_err(|_retry_after| {
+            CloudError::TooManyRequests("兑换过于频繁，请稍后重试".to_string())
+        })
+    }
+}
+
+/// PUB-02: bound CPU-heavy `.tplpkg` scans — global ≈ `available_parallelism/2`, per-user 1.
+#[derive(Debug)]
+pub struct TemplateScanLimiter {
+    global: Arc<Semaphore>,
+    per_user: Mutex<HashMap<String, Arc<Semaphore>>>,
+    pub global_permits: usize,
+}
+
+/// RAII pair of owned permits (per-user + global). Drop releases both.
+pub struct TemplateScanPermits {
+    _user: OwnedSemaphorePermit,
+    _global: OwnedSemaphorePermit,
+}
+
+impl TemplateScanLimiter {
+    pub fn new() -> Self {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        let permits = (cpus / 2).max(1);
+        Self {
+            global: Arc::new(Semaphore::new(permits)),
+            per_user: Mutex::new(HashMap::new()),
+            global_permits: permits,
+        }
+    }
+
+    pub async fn acquire(&self, user_key: &str) -> Result<TemplateScanPermits, CloudError> {
+        let user_sem = {
+            let mut guard = self
+                .per_user
+                .lock()
+                .map_err(|_| CloudError::Internal("template scan limiter lock poisoned".into()))?;
+            // Bound map growth for long-lived processes.
+            if guard.len() > 4096 {
+                guard.retain(|_, sem| sem.available_permits() > 0 || Arc::strong_count(sem) > 1);
+            }
+            guard
+                .entry(user_key.to_string())
+                .or_insert_with(|| Arc::new(Semaphore::new(1)))
+                .clone()
+        };
+        let user = user_sem.acquire_owned().await.map_err(|_| {
+            CloudError::Internal("template scan per-user semaphore closed".into())
+        })?;
+        let global = self.global.clone().acquire_owned().await.map_err(|_| {
+            CloudError::Internal("template scan global semaphore closed".into())
+        })?;
+        Ok(TemplateScanPermits {
+            _user: user,
+            _global: global,
+        })
+    }
+}
+
+impl Default for TemplateScanLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Resolve client IP for redeem rate-limit buckets (same proxy policy as global limiter).
+pub fn client_ip_from_headers(headers: &axum::http::HeaderMap, trust_proxy_headers: bool) -> String {
+    if trust_proxy_headers {
+        if let Some(v) = headers
+            .get("cf-connecting-ip")
+            .and_then(|h| h.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return v.to_string();
+        }
+        if let Some(v) = headers
+            .get("x-forwarded-for")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return v.to_string();
+        }
+        if let Some(v) = headers
+            .get("x-real-ip")
+            .and_then(|h| h.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return v.to_string();
+        }
+    }
+    "direct".to_string()
 }
 
 #[derive(Debug)]
@@ -644,4 +813,75 @@ wpmmcc_cloud_relay_bytes_used_total {}\n",
         [(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
         body,
     ))
+}
+
+#[cfg(test)]
+mod h05_publish_upload_rate_limit_tests {
+    use super::{InviteRedeemRateLimiter, PublishUploadRateLimiter, TemplateScanLimiter};
+    use crate::CloudError;
+
+    #[test]
+    fn h05_publish_upload_rate_limit_fail_closes_per_user() {
+        let lim = PublishUploadRateLimiter::new(2);
+        assert!(lim.check_user("usr_a").is_ok());
+        assert!(lim.check_user("usr_a").is_ok());
+        let err = lim.check_user("usr_a").expect_err("3rd attempt over limit");
+        assert!(
+            matches!(err, CloudError::TooManyRequests(_)),
+            "over-limit must be TooManyRequests → stable RATE_LIMITED: {err}"
+        );
+        // Other users keep their own window (stub is per-user, not global).
+        assert!(lim.check_user("usr_b").is_ok());
+    }
+
+    #[test]
+    fn h05_publish_upload_rate_limit_zero_disables() {
+        let lim = PublishUploadRateLimiter::new(0);
+        for _ in 0..50 {
+            assert!(lim.check_user("usr_burst").is_ok());
+        }
+    }
+
+    #[test]
+    fn pub04_invite_redeem_rate_limit_fail_closes_per_user_and_ip() {
+        let lim = InviteRedeemRateLimiter::new(2);
+        assert!(lim.check_user_and_ip("usr_a", "1.1.1.1").is_ok());
+        assert!(lim.check_user_and_ip("usr_a", "1.1.1.1").is_ok());
+        let err = lim
+            .check_user_and_ip("usr_a", "2.2.2.2")
+            .expect_err("3rd user attempt over limit");
+        assert!(matches!(err, CloudError::TooManyRequests(_)));
+
+        // Fresh user still blocked when IP bucket is already exhausted.
+        let lim_ip = InviteRedeemRateLimiter::new(2);
+        assert!(lim_ip.check_user_and_ip("usr_x", "9.9.9.9").is_ok());
+        assert!(lim_ip.check_user_and_ip("usr_y", "9.9.9.9").is_ok());
+        let ip_err = lim_ip
+            .check_user_and_ip("usr_z", "9.9.9.9")
+            .expect_err("3rd IP attempt over limit");
+        assert!(matches!(ip_err, CloudError::TooManyRequests(_)));
+    }
+
+    #[tokio::test]
+    async fn pub02_template_scan_limiter_per_user_is_one() {
+        let lim = TemplateScanLimiter::new();
+        assert!(lim.global_permits >= 1);
+        let first = lim.acquire("usr_scan").await.expect("first permit");
+        // Second acquire for same user must wait; use try_acquire via timeout.
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            lim.acquire("usr_scan"),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "per-user concurrency must be 1 while first permit held"
+        );
+        drop(first);
+        let second = lim.acquire("usr_scan").await.expect("after drop");
+        // Different user can proceed concurrently (subject to global).
+        let other = lim.acquire("usr_other").await.expect("other user");
+        drop(second);
+        drop(other);
+    }
 }

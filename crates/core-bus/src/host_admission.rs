@@ -154,6 +154,25 @@ impl HostAdmission {
             retryable: true,
         }
     }
+
+    /// Effective start budget: max(profile, shared) `min_available_memory_mib`, else soft floor.
+    pub(crate) fn effective_min_available_memory_mib(data_dir: &Path) -> u64 {
+        let profile = Self::load(data_dir).ok().flatten();
+        let shared = Self::load_shared(data_dir)
+            .ok()
+            .flatten()
+            .map(|(policy, _)| policy);
+        profile
+            .into_iter()
+            .chain(shared)
+            .map(|p| u64::from(p.min_available_memory_mib))
+            .max()
+            .unwrap_or(SOFT_FLOOR_MIB)
+    }
+
+    pub(crate) fn soft_floor_mib() -> u64 {
+        SOFT_FLOOR_MIB
+    }
 }
 
 #[cfg(test)]
@@ -187,5 +206,23 @@ mod tests {
             "HOST_MEMORY_HEADROOM_LOW"
         );
         assert!(HostAdmission::check(None, Some(2048)).unwrap().is_none());
+    }
+
+    #[test]
+    fn effective_budget_uses_max_of_policies_else_soft_floor() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-admission-floor-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        assert_eq!(
+            HostAdmission::effective_min_available_memory_mib(&dir),
+            SOFT_FLOOR_MIB
+        );
+        assert_eq!(HostAdmission::soft_floor_mib(), SOFT_FLOOR_MIB);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

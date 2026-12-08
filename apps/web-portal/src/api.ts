@@ -392,7 +392,12 @@ export interface AcquireTemplateResp {
   ok: boolean;
   template_id: string;
   version: string;
+  is_official?: boolean;
+  owner_id?: string;
+  visibility?: string;
   package_sha256: string;
+  package_signature_b64?: string;
+  registry_public_key_b64?: string;
   expires_at: number;
   download_url: string;
 }

@@ -156,11 +156,18 @@ pub async fn probe_plan(
                 nodes.push(np);
             }
             Err(err) => {
+                // T11: surface observed fingerprint on unpinned first-trust so UI can ask a human.
+                let observed_fp = match &err {
+                    RemoteDeployError::HostKeyNotPinned { observed_sha256 } => {
+                        Some(observed_sha256.clone())
+                    }
+                    _ => None,
+                };
                 nodes.push(RemoteNodeProbeDto {
                     target_id: target.target_id.clone(),
                     host: target.host.clone(),
                     reachable: false,
-                    host_key_sha256: None,
+                    host_key_sha256: observed_fp,
                     host_key_trusted: false,
                     os: target.os.clone(),
                     arch: target.arch.clone(),

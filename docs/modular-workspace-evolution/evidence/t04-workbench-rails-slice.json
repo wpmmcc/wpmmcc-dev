@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "t04-workbench-rails-slice",
+  "result": "pass",
+  "started_at": "2026-12-08T17:55:00Z",
+  "finished_at": "2026-12-08T18:01:28Z",
+  "limits": [
+    "workspace uncommitted; regenerate after commit",
+    "candidate_sha is pre-commit HEAD; parent owns EV-SHA after commit",
+    "MCP remains 11 L0-L2 / 0 L3",
+    "Containers rail reuses running_services_list UI; does not add new Owner commands"
+  ],
+  "counts": {
+    "desktop_t04_tests": 4,
+    "shell_nav_regression": 6,
+    "associated_resources_regression": 5
+  },
+  "notes": [
+    "GlobalViewId adds containers/servers/agents first-class rails wired in App.tsx + AppChrome + palette",
+    "AssociatedResourcesPanel jumps: runtime_service→containers, remote_target→project resources, agent→agents",
+    "assocResWorkbenchNote updated to state independent rails exist",
+    "node --test apps/desktop/tests/t04WorkbenchRails.test.mjs associatedResources.test.mjs shellNavigation.test.mjs"
+  ],
+  "task_ids": [
+    "T04",
+    "B1b"
+  ]
+}

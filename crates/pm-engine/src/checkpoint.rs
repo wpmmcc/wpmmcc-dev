@@ -18,7 +18,7 @@ use crate::fs_atomic::{
 };
 use crate::{
     PmError, atomic_write_json, atomic_write_reader_in_sandbox_with_mode, create_dir_in_sandbox,
-    is_workspace_excluded, normalize_safe_rel_path, remove_file_in_sandbox, validate_safe_id,
+    is_workspace_excluded, normalize_workspace_rel_path, remove_file_in_sandbox, validate_safe_id,
 };
 
 const CHECKPOINTS_REL_DIR: &str = ".wpmmcc-dev/checkpoints";
@@ -78,6 +78,23 @@ pub fn mark_workspace_needs_recovery(
         recorded_at: Utc::now().to_rfc3339(),
     };
     atomic_write_json(&root.join(NEEDS_RECOVERY_REL), &marker)
+}
+
+/// Build `RecoveryRequired` after attempting to persist the needs-recovery marker (STAB-02).
+/// Marker write failures are surfaced in the error instead of being swallowed.
+pub(crate) fn recovery_required_after_marker_write(
+    root: &Path,
+    reason: &str,
+    safety_checkpoint_id: &str,
+) -> PmError {
+    match mark_workspace_needs_recovery(root, reason, Some(safety_checkpoint_id)) {
+        Ok(()) => PmError::RecoveryRequired(format!(
+            "{reason} (safety_checkpoint_id={safety_checkpoint_id})"
+        )),
+        Err(marker_err) => PmError::RecoveryRequired(format!(
+            "{reason} (safety_checkpoint_id={safety_checkpoint_id}; needs_recovery_marker_write_failed={marker_err})"
+        )),
+    }
 }
 
 /// Clear `.wpmmcc-dev/needs-recovery.json` and any stale `restore-in-progress.json` marker (`A7`).
@@ -184,6 +201,26 @@ pub fn create_checkpoint(root: &Path, note: &str) -> Result<VcsCheckpointRecord,
     create_checkpoint_internal(root, note, None)
 }
 
+/// PERF-06: prefer an incremental (delta) checkpoint over `managed_paths`; on failure or empty
+/// coverage fall back to a **full** checkpoint (full remains the safety baseline — never removed).
+pub fn create_upgrade_safety_checkpoint(
+    root: &Path,
+    note: &str,
+    managed_paths: &[String],
+) -> Result<VcsCheckpointRecord, PmError> {
+    if managed_paths.is_empty() {
+        return create_checkpoint(root, note);
+    }
+    match create_delta_checkpoint(root, note, managed_paths, &[]) {
+        Ok(rec) if rec.file_count > 0 => Ok(rec),
+        Ok(_) => {
+            // Incremental produced an empty archive (paths missing on disk) — full is safer.
+            create_checkpoint(root, note)
+        }
+        Err(_err) => create_checkpoint(root, note),
+    }
+}
+
 fn create_checkpoint_internal(
     root: &Path,
     note: &str,
@@ -243,7 +280,7 @@ pub fn create_delta_checkpoint(
 
     let mut files_map: BTreeMap<String, PathBuf> = BTreeMap::new();
     for raw_rel in affected_existing_paths {
-        let Ok(rel_posix) = normalize_safe_rel_path(Path::new(raw_rel)) else {
+        let Ok(rel_posix) = normalize_workspace_rel_path(Path::new(raw_rel)) else {
             continue;
         };
         if is_workspace_excluded(&rel_posix) {
@@ -261,7 +298,7 @@ pub fn create_delta_checkpoint(
 
     let mut delete_set: BTreeSet<String> = BTreeSet::new();
     for raw_rel in paths_to_delete_on_restore {
-        let Ok(rel_posix) = normalize_safe_rel_path(Path::new(raw_rel)) else {
+        let Ok(rel_posix) = normalize_workspace_rel_path(Path::new(raw_rel)) else {
             continue;
         };
         if !is_workspace_excluded(&rel_posix) && !files.iter().any(|(p, _)| p == &rel_posix) {
@@ -536,15 +573,11 @@ fn restore_checkpoint_with_hook(
                     let reason = format!(
                         "恢复快照 {clean_id} 失败且自动回滚失败: orig={orig_err}; rollback={rb_err}"
                     );
-                    let _ = mark_workspace_needs_recovery(
+                    Err(recovery_required_after_marker_write(
                         &canonical_root,
                         &reason,
-                        Some(&safety.checkpoint_id),
-                    );
-                    Err(PmError::RecoveryRequired(format!(
-                        "{reason} (safety_checkpoint_id={})",
-                        safety.checkpoint_id
-                    )))
+                        &safety.checkpoint_id,
+                    ))
                 }
             }
         }
@@ -599,7 +632,7 @@ fn load_checkpoint_meta_and_verify_sha(
 fn normalize_delete_list(raw_list: &[String]) -> Result<Vec<String>, PmError> {
     let mut out = Vec::with_capacity(raw_list.len());
     for raw in raw_list {
-        let norm = normalize_safe_rel_path(Path::new(raw))?;
+        let norm = normalize_workspace_rel_path(Path::new(raw))?;
         if !is_workspace_excluded(&norm) {
             out.push(norm);
         }
@@ -633,7 +666,7 @@ fn validate_tar_zst_pass1(
         let raw_path = entry
             .path()
             .map_err(|e| PmError::ArchiveError(format!("读取成员路径失败: {e}")))?;
-        let rel_posix = normalize_safe_rel_path(&raw_path)?;
+        let rel_posix = normalize_workspace_rel_path(&raw_path)?;
 
         let digest = if !kind.is_dir() && compute_blake3 {
             let mut hasher = blake3::Hasher::new();
@@ -994,7 +1027,7 @@ fn apply_validated_tar_zst_restore(
         let raw_path = entry
             .path()
             .map_err(|e| PmError::ArchiveError(format!("读取成员路径失败: {e}")))?;
-        let rel_posix = normalize_safe_rel_path(&raw_path)?;
+        let rel_posix = normalize_workspace_rel_path(&raw_path)?;
         if is_workspace_excluded(&rel_posix) {
             continue;
         }
@@ -1078,7 +1111,7 @@ pub(crate) fn collect_snapshot_files(
             .path()
             .strip_prefix(canonical_root)
             .map_err(|e| PmError::ArchiveError(e.to_string()))?;
-        let rel_posix = normalize_safe_rel_path(rel)?;
+        let rel_posix = normalize_workspace_rel_path(rel)?;
         if !is_workspace_excluded(&rel_posix) {
             files.push((rel_posix, entry.path().to_path_buf()));
         }
@@ -1172,6 +1205,34 @@ mod tests {
             "original-keep\n"
         );
         assert_eq!(current_workspace_version(root), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stab02_recovery_marker_write_failure_is_surfaced_in_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = DirGuard::new("stab02-marker");
+        let root = &dir.0;
+        fs::create_dir_all(root.join(".wpmmcc-dev")).unwrap();
+        // Make needs-recovery.json unwritable by removing write on the parent dir.
+        let meta_dir = root.join(".wpmmcc-dev");
+        let mut perms = fs::metadata(&meta_dir).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(&meta_dir, perms).unwrap();
+
+        let err = recovery_required_after_marker_write(root, "rollback also failed", "CP-deadbeef");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("needs_recovery_marker_write_failed=")
+                && msg.contains("safety_checkpoint_id=CP-deadbeef")
+                && msg.contains("rollback also failed"),
+            "marker write failure must surface: {msg}"
+        );
+
+        let mut restore = fs::metadata(&meta_dir).unwrap().permissions();
+        restore.set_mode(0o755);
+        let _ = fs::set_permissions(&meta_dir, restore);
     }
 
     #[test]
@@ -1342,5 +1403,37 @@ mod tests {
         );
         let auto_remaining: Vec<_> = remaining.iter().filter(|c| is_auto_checkpoint(c)).collect();
         assert_eq!(auto_remaining.len(), 2);
+    }
+
+    #[test]
+    fn perf06_upgrade_safety_prefers_incremental_falls_back_to_full() {
+        let dir = DirGuard::new("perf06-upgrade-safety");
+        let root = &dir.0;
+        atomic_write_bytes(&root.join("wpmmcc.json"), b"{\"schema_version\":\"1.0\"}\n").unwrap();
+        atomic_write_bytes(&root.join("workspace.toml"), b"[project]\nname=\"t\"\n").unwrap();
+        atomic_write_bytes(&root.join("untouched.bin"), b"KEEP_ME_LARGE").unwrap();
+
+        let incremental = create_upgrade_safety_checkpoint(
+            root,
+            "Auto checkpoint before template upgrade to 2.0.0",
+            &["wpmmcc.json".to_string(), "workspace.toml".to_string()],
+        )
+        .unwrap();
+        assert_eq!(incremental.scope, "delta");
+        assert_eq!(incremental.file_count, 2);
+
+        // Empty managed_paths → full baseline (disagreement: do not remove full as sole path).
+        let full = create_upgrade_safety_checkpoint(root, "full fallback path", &[]).unwrap();
+        assert_eq!(full.scope, "full");
+        assert!(full.file_count >= 3);
+
+        // Missing paths → empty delta coverage → fall back to full.
+        let fallback = create_upgrade_safety_checkpoint(
+            root,
+            "missing managed paths",
+            &["does-not-exist.toml".to_string()],
+        )
+        .unwrap();
+        assert_eq!(fallback.scope, "full");
     }
 }

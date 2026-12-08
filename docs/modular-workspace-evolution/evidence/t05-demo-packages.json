@@ -1,0 +1,22 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "t05-demo-packages",
+  "result": "pass",
+  "started_at": "2026-12-08T09:38:08Z",
+  "finished_at": "2026-12-08T09:38:08Z",
+  "limits": [
+    "catalog+instantiate only; run-demo UI and live interactive timing deferred to T06/Q07"
+  ],
+  "counts": {
+    "packages": 2
+  },
+  "notes": [
+    "official-web-vite-api + official-web-wordpress-cms demo tags"
+  ],
+  "task_ids": [
+    "T05"
+  ]
+}

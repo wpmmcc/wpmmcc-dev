@@ -5,14 +5,11 @@ import {
   CheckCircle2,
   GitBranch,
   KeyRound,
-  Lock,
   Plus,
   RefreshCw,
   Rocket,
   RotateCcw,
   Server,
-  ShieldAlert,
-  ShieldCheck,
   Terminal,
   Trash2,
 } from "lucide-react";
@@ -34,7 +31,20 @@ import {
   type RemoteServiceBindingDto,
   type RemoteTargetSummaryDto,
 } from "../services/bridge";
+import {
+  appendTargetAssociationBinding,
+  collectAssociatedTargetIds,
+  gateSshRegistration,
+  isTargetAssociatedToProject,
+  removeTargetAssociationBindings,
+  sshStoresCredentialMaterial,
+} from "../utils/remoteTargetRegistration";
+import {
+  STAGING_LEASE_DEFAULT_TTL_MINUTES,
+  resolveStagingLeaseUi,
+} from "../utils/stagingLeaseUi";
 import ConfirmL3Modal from "./ConfirmL3Modal";
+import StagingLeaseBar from "./StagingLeaseBar";
 
 interface Props {
   projectDir: string;
@@ -357,11 +367,62 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
     }
   };
 
+  const existingTargetPin =
+    targets.find((tgt) => tgt.target_id === targetForm.target_id.trim())?.ssh?.host_key_sha256 ??
+    null;
+
+  const sshRegGate = gateSshRegistration({
+    connection_kind: targetForm.connection_kind,
+    host_key_sha256: targetForm.host_key_sha256,
+    existing_host_key_sha256: existingTargetPin,
+    ssh_password: targetForm.ssh_password,
+    ssh_privkey: targetForm.ssh_privkey,
+    ssh_passphrase: targetForm.ssh_passphrase,
+  });
+
+  const canSaveTarget =
+    Boolean(targetForm.target_id.trim() && targetForm.host.trim()) && sshRegGate.ok;
+
+  const associatedTargetIds = collectAssociatedTargetIds(planReport, draftProfile.bindings);
+
+  const associateTargetToProject = (targetId: string) => {
+    const tid = targetId.trim();
+    if (!tid || isTargetAssociatedToProject(tid, associatedTargetIds)) return;
+    setDraftProfile((prev) => ({
+      ...prev,
+      bindings: appendTargetAssociationBinding(prev.bindings, tid, {
+        strategy: prev.strategy,
+        domain: prev.domain,
+        tls_mode: prev.tls_mode,
+      }),
+    }));
+    setStatusNote(t("remoteTargetAssociateAddedNote", { id: tid }));
+  };
+
+  const unassociateTargetFromProject = (targetId: string) => {
+    const tid = targetId.trim();
+    if (!tid) return;
+    setDraftProfile((prev) => ({
+      ...prev,
+      bindings: removeTargetAssociationBindings(prev.bindings, tid),
+    }));
+    setStatusNote(t("assocMapUnassociateNote", { id: tid }));
+  };
+
   const openSaveTargetConfirm = () => {
     const cleanId = targetForm.target_id.trim();
     const cleanHost = targetForm.host.trim();
     if (!cleanId || !cleanHost) return;
+    if (!sshRegGate.ok) {
+      setStatusError(
+        sshRegGate.reason === "host_key_invalid"
+          ? t("remoteTargetHostKeyInvalid")
+          : t("remoteTargetHostKeyRequired")
+      );
+      return;
+    }
     const isSsh = targetForm.connection_kind === "ssh";
+    // Secrets stay in the L3 Owner upsert params → OS Keyring; never written into project JSON here.
     setPendingL3({
       kind: "target_upsert",
       title: t("remoteTargetSaveConfirmTitle"),
@@ -379,7 +440,7 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
         os: targetForm.os.trim() || null,
         arch: targetForm.arch.trim() || null,
         ssh_username: isSsh ? targetForm.ssh_username.trim() || "root" : null,
-        host_key_sha256: isSsh && targetForm.host_key_sha256.trim() ? targetForm.host_key_sha256.trim() : null,
+        host_key_sha256: isSsh ? sshRegGate.hostKeySha256 : null,
         ssh_privkey: targetForm.ssh_privkey.trim() || null,
         ssh_passphrase: targetForm.ssh_passphrase.trim() || null,
         ssh_password: targetForm.ssh_password.trim() || null,
@@ -453,7 +514,10 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
       if (current.kind === "lease_grant") {
         const res = await dispatch(projectDir, {
           command: "remote_staging_lease_grant",
-          params: { profile_name: current.profileName, ttl_minutes: 120 },
+          params: {
+            profile_name: current.profileName,
+            ttl_minutes: STAGING_LEASE_DEFAULT_TTL_MINUTES,
+          },
         });
         if (!res.ok) {
           setStatusError(res.error?.message ?? "remote.lease.grant failed");
@@ -517,6 +581,20 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
 
   const activeLease = planReport?.active_staging_lease ?? null;
   const isProdProfile = draftProfile.env_tier === "production";
+  const leaseUi = resolveStagingLeaseUi({
+    envTier: draftProfile.env_tier,
+    selectedProfileName,
+    activeLease: activeLease
+      ? {
+          lease_id: activeLease.lease_id,
+          target_profile: activeLease.target_profile,
+          remaining_secs: activeLease.remaining_secs,
+        }
+      : null,
+  });
+  const canGrantLease =
+    Boolean(selectedProfileName.trim()) &&
+    Boolean(planReport?.profiles.some((p) => p.profile_name === selectedProfileName));
 
   return (
     <section
@@ -662,14 +740,33 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
                     className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
                   />
                 </label>
-                <label className="space-y-1">
-                  <span className="text-[11px] text-slate-600">{t("remoteTargetHostKeyLabel")}</span>
+                <label className="space-y-1 md:col-span-2">
+                  <span className="text-[11px] text-slate-600">
+                    {t("remoteTargetHostKeyLabel")}
+                    {sshStoresCredentialMaterial(targetForm) ? (
+                      <span className="ml-1 text-rose-600">*</span>
+                    ) : null}
+                  </span>
                   <input
                     value={targetForm.host_key_sha256}
                     onChange={(e) => setTargetForm((p) => ({ ...p, host_key_sha256: e.target.value }))}
                     placeholder="SHA256:..."
-                    className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-[11px]"
+                    data-testid="remote-target-host-key"
+                    className={`w-full rounded-lg border px-2.5 py-1.5 font-mono text-[11px] ${
+                      !sshRegGate.ok
+                        ? "border-rose-300 bg-rose-50/40"
+                        : "border-slate-200"
+                    }`}
                   />
+                  {!sshRegGate.ok ? (
+                    <span className="block text-[10px] text-rose-600" data-testid="remote-target-host-key-error">
+                      {sshRegGate.reason === "host_key_invalid"
+                        ? t("remoteTargetHostKeyInvalid")
+                        : t("remoteTargetHostKeyRequired")}
+                    </span>
+                  ) : (
+                    <span className="block text-[10px] text-slate-500">{t("remoteTargetHostKeyHint")}</span>
+                  )}
                 </label>
                 <label className="space-y-1">
                   <span className="text-[11px] text-slate-600">{t("remoteTargetPasswordLabel")}</span>
@@ -677,6 +774,7 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
                     type="password"
                     value={targetForm.ssh_password}
                     onChange={(e) => setTargetForm((p) => ({ ...p, ssh_password: e.target.value }))}
+                    autoComplete="new-password"
                     className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
                   />
                 </label>
@@ -742,11 +840,13 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
               </>
             )}
 
-            <div className="flex items-end justify-end md:col-span-3">
+            <div className="flex flex-col items-end gap-1 md:col-span-3">
+              <p className="w-full text-[10px] text-slate-500">{t("remoteTargetVaultOnlyNote")}</p>
               <button
                 type="button"
-                disabled={!targetForm.target_id.trim() || !targetForm.host.trim()}
+                disabled={!canSaveTarget}
                 onClick={openSaveTargetConfirm}
+                data-testid="remote-target-save"
                 className="rounded-lg bg-indigo-600 px-3.5 py-1.5 font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
               >
                 {t("remoteTargetSaveBtn")}
@@ -760,15 +860,20 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
             {t("remoteTargetsEmpty")}
           </p>
         ) : (
-          <div className="grid gap-2 md:grid-cols-2">
+          <div className="grid gap-2 md:grid-cols-2" data-testid="remote-targets-list">
             {targets.map((tgt) => {
               const hasCred = Boolean(
                 tgt.ssh?.has_privkey || tgt.ssh?.has_password || tgt.panel?.has_api_token
               );
+              const pinned = Boolean(tgt.ssh?.host_key_sha256);
+              const associated = isTargetAssociatedToProject(tgt.target_id, associatedTargetIds);
               return (
                 <div
                   key={tgt.target_id}
                   className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2"
+                  data-testid={`remote-target-card-${tgt.target_id}`}
+                  data-associated={associated ? "yes" : "no"}
+                  data-host-key-pinned={pinned ? "yes" : "no"}
                 >
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -794,6 +899,28 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
                       >
                         {hasCred ? t("remoteVaultReadyBadge") : t("remoteVaultMissingBadge")}
                       </span>
+                      {tgt.connection_kind === "ssh" ? (
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                            pinned
+                              ? "bg-emerald-100 text-emerald-800"
+                              : "bg-amber-100 text-amber-800"
+                          }`}
+                        >
+                          {pinned ? t("remoteHostKeyPinnedBadge") : t("remoteHostKeyMissingBadge")}
+                        </span>
+                      ) : null}
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                          associated
+                            ? "bg-indigo-100 text-indigo-800"
+                            : "bg-slate-100 text-slate-600"
+                        }`}
+                      >
+                        {associated
+                          ? t("remoteTargetAssociatedBadge")
+                          : t("remoteTargetUnassociatedBadge")}
+                      </span>
                     </div>
                     <div className="truncate font-mono text-[11px] text-slate-500">
                       {tgt.host}:{tgt.port}
@@ -801,23 +928,47 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
                       {tgt.ssh?.host_key_sha256 ? ` · ${tgt.ssh.host_key_sha256.slice(0, 18)}...` : ""}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPendingL3({
-                        kind: "target_remove",
-                        title: t("remoteTargetRemoveConfirmTitle"),
-                        description: t("remoteTargetRemoveConfirmDesc"),
-                        targetSummary: `${tgt.target_id} (${tgt.host})`,
-                        danger: true,
-                        targetId: tgt.target_id,
-                      })
-                    }
-                    className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
-                    title={t("remoteTargetRemoveBtn")}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {!associated && projectDir.trim() ? (
+                      <button
+                        type="button"
+                        onClick={() => associateTargetToProject(tgt.target_id)}
+                        data-testid={`remote-target-associate-${tgt.target_id}`}
+                        className="rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-1 text-[10px] font-semibold text-indigo-800 hover:bg-indigo-100"
+                        title={t("remoteTargetAssociateBtn")}
+                      >
+                        {t("remoteTargetAssociateBtn")}
+                      </button>
+                    ) : null}
+                    {associated && projectDir.trim() ? (
+                      <button
+                        type="button"
+                        onClick={() => unassociateTargetFromProject(tgt.target_id)}
+                        data-testid={`remote-target-unassociate-${tgt.target_id}`}
+                        className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[10px] font-semibold text-slate-700 hover:bg-slate-50"
+                        title={t("assocMapUnassociateBtn")}
+                      >
+                        {t("assocMapUnassociateBtn")}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingL3({
+                          kind: "target_remove",
+                          title: t("remoteTargetRemoveConfirmTitle"),
+                          description: t("remoteTargetRemoveConfirmDesc"),
+                          targetSummary: `${tgt.target_id} (${tgt.host})`,
+                          danger: true,
+                          targetId: tgt.target_id,
+                        })
+                      }
+                      className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700"
+                      title={t("remoteTargetRemoveBtn")}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               );
             })}
@@ -1111,64 +1262,32 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
             </button>
           </div>
 
-          {/* Staging Lease & Production Strict Lock Bar */}
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px]">
-            {isProdProfile ? (
-              <>
-                <Lock className="h-3.5 w-3.5 text-rose-600" />
-                <span className="font-medium text-rose-800">
-                  {t("remoteLeaseProductionLockedText")}
-                </span>
-              </>
-            ) : activeLease && activeLease.target_profile === selectedProfileName ? (
-              <>
-                <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-                <span className="font-medium text-emerald-800">
-                  {t("remoteLeaseActiveText", {
-                    profile: activeLease.target_profile,
-                    secs: activeLease.remaining_secs,
-                  })}
-                </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setPendingL3({
-                      kind: "lease_revoke",
-                      title: t("remoteLeaseRevokeConfirmTitle"),
-                      description: t("remoteLeaseRevokeConfirmDesc"),
-                      targetSummary: activeLease.lease_id,
-                      danger: true,
-                      leaseId: activeLease.lease_id,
-                    })
-                  }
-                  className="rounded bg-rose-600 px-2 py-0.5 font-semibold text-white hover:bg-rose-700"
-                >
-                  {t("remoteLeaseRevokeBtn")}
-                </button>
-              </>
-            ) : (
-              <>
-                <ShieldAlert className="h-3.5 w-3.5 text-amber-600" />
-                <span className="text-slate-600">{t("remoteLeaseNoneStagingText")}</span>
-                <button
-                  type="button"
-                  disabled={!planReport?.profiles.some((p) => p.profile_name === selectedProfileName)}
-                  onClick={() =>
-                    setPendingL3({
-                      kind: "lease_grant",
-                      title: t("remoteLeaseGrantConfirmTitle"),
-                      description: t("remoteLeaseGrantConfirmDesc"),
-                      targetSummary: `${selectedProfileName} (staging · 120m)`,
-                      profileName: selectedProfileName,
-                    })
-                  }
-                  className="rounded bg-amber-600 px-2.5 py-1 font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
-                >
-                  {t("remoteLeaseGrantBtn")}
-                </button>
-              </>
-            )}
-          </div>
+          {/* Staging Lease & Production Strict Lock Bar (T12/A04 Owner UI) */}
+          <StagingLeaseBar
+            mode={leaseUi.mode}
+            selectedProfileName={selectedProfileName}
+            lease={leaseUi.lease}
+            canGrant={canGrantLease}
+            onGrant={() =>
+              setPendingL3({
+                kind: "lease_grant",
+                title: t("remoteLeaseGrantConfirmTitle"),
+                description: t("remoteLeaseGrantConfirmDesc"),
+                targetSummary: `${selectedProfileName} (staging · ${STAGING_LEASE_DEFAULT_TTL_MINUTES}m)`,
+                profileName: selectedProfileName,
+              })
+            }
+            onRevoke={() =>
+              setPendingL3({
+                kind: "lease_revoke",
+                title: t("remoteLeaseRevokeConfirmTitle"),
+                description: t("remoteLeaseRevokeConfirmDesc"),
+                targetSummary: leaseUi.lease?.lease_id ?? activeLease?.lease_id ?? "",
+                danger: true,
+                leaseId: leaseUi.lease?.lease_id ?? activeLease?.lease_id ?? null,
+              })
+            }
+          />
         </div>
       </div>
 

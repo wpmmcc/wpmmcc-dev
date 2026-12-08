@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "h05-publish-pre-body-quota",
+  "result": "pass",
+  "started_at": "2026-12-08T12:11:32Z",
+  "finished_at": "2026-12-08T12:11:32Z",
+  "limits": [
+    "known Content-Length + Expect:100-continue pre-body reject; chunked without CL may still stream on wire until close",
+    "defense-in-depth handler quota retained; admin upload paths intentionally ungated by community pre-body middleware"
+  ],
+  "counts": {
+    "tests": 3
+  },
+  "notes": [
+    "middleware check_community_publish_pre_body / check_community_version_pre_body before Bytes/Json buffer",
+    "integration: h05_unpaid_upload_rejects_before_body_consume + h05_unauth_upload_rejects_before_body_consume",
+    "unit: community_publish_documents_auth_quota_before_body_consume"
+  ],
+  "task_ids": [
+    "H05"
+  ]
+}

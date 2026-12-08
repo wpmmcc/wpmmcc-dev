@@ -29,6 +29,9 @@ const SHORT_LABEL: Record<GlobalViewId, MessageKey> = {
   home: "shellActivityShortHome",
   templates: "shellActivityShortTemplates",
   machine: "shellActivityShortMachine",
+  containers: "shellActivityShortContainers",
+  servers: "shellActivityShortServers",
+  agents: "shellActivityShortAgents",
   account: "shellActivityShortAccount",
   settings: "shellActivityShortSettings",
 };

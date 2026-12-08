@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "02da5fae51cf666284c8adef53ca4ae936200a8f",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "t14-env-contrast-owner-ui",
+  "result": "pass",
+  "started_at": "2026-12-08T14:14:56Z",
+  "finished_at": "2026-12-08T14:16:47Z",
+  "limits": [
+    "Desktop EnvContrastPanel read-only contrast via Owner bridge; caller-supplied sides; no dual-run orchestration; no vault/keyring; R4 human observation still open; MCP stays 11/0"
+  ],
+  "counts": {
+    "tests": 4
+  },
+  "notes": [
+    "env.contrast.build promoted to SURFACES_UI_CLI",
+    "EnvironmentView mounts EnvContrastPanel adjacent to ManagedEnvPanel",
+    "focused: node --test apps/desktop/tests/envContrastPanel.test.mjs; cargo test -p wpmmcc-protocol --lib -- t14_t15_cli_only"
+  ],
+  "task_ids": [
+    "T14"
+  ]
+}

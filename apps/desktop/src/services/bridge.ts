@@ -698,7 +698,7 @@ export function extractErrorCode(err: unknown): ErrorCode | string | null {
   }
   const msg = err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
   const match = msg.match(
-    /\b(OWNER_UNAVAILABLE|UNSUPPORTED_PROTOCOL_VERSION|VERSION_CONFLICT|LEASE_CONFLICT|RESOURCE_BUSY|AUTH_HUMAN_APPROVAL_REQUIRED|AUTH_SCOPE_VIOLATION|UNTRUSTED_PROJECT|RECOVERY_REQUIRED|KEYRING_UNAVAILABLE|CORRUPT_TRUST_STORE|VALIDATION_FAILED|REMOTE_HOST_KEY_MISMATCH|REMOTE_AUTH_FAILED|REMOTE_DOCKER_MISSING|PANEL_IP_WHITELIST_BLOCKED|TOPOLOGY_CYCLE_DETECTED)\b/
+    /\b(OWNER_UNAVAILABLE|UNSUPPORTED_PROTOCOL_VERSION|VERSION_CONFLICT|LEASE_CONFLICT|RESOURCE_BUSY|AUTH_HUMAN_APPROVAL_REQUIRED|AUTH_SCOPE_VIOLATION|UNTRUSTED_PROJECT|RECOVERY_REQUIRED|KEYRING_UNAVAILABLE|CORRUPT_TRUST_STORE|VALIDATION_FAILED|REMOTE_HOST_KEY_MISMATCH|REMOTE_AUTH_FAILED|REMOTE_DOCKER_MISSING|PANEL_IP_WHITELIST_BLOCKED|TOPOLOGY_CYCLE_DETECTED|INTERNAL_ERROR|INVALID_PARAMS|GUARDRAIL_PATH_OUT_OF_SANDBOX|GUARDRAIL_READ_ONLY_ASSET|GUARDRAIL_SECRET_DETECTED|PROJECT_NOT_FOUND|ENV_UNAVAILABLE)\b/
   );
   return match ? match[1] : null;
 }
@@ -1018,6 +1018,9 @@ export interface ProjectBriefDto {
   charter_markdown?: string | null;
   github_detection?: GitDetectionDto | null;
   template_lock?: TemplateLockSummary_Serialize | null;
+  /** Redacted remote plan overview from brief.get (ARCH-18; zero credentials). */
+  remote_deploy_summary?: RemoteDeployBriefSummary | null;
+  docker_readiness?: string | null;
   project_asset_files?: string[];
 }
 

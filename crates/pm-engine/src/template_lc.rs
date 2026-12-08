@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -260,13 +260,22 @@ fn smoke_one_compose_service(
             ));
         }
 
-        let mut up = compose_command(&compose_path, &workdir, compose_project, svc);
+        // RUN-02: feed the already-validated model via stdin (`-f -`); do not re-read compose files.
+        let validated_model = serde_json::to_vec(&config).map_err(|_| {
+            "failed to serialize validated Compose model for stdin up (RUN-02)".to_string()
+        })?;
+        let mut up = compose_command_for_stdin(&compose_path, &workdir, compose_project, svc);
         up.args(["up", "-d", "--pull", "missing"]);
         if let Some(target) = target.as_deref() {
             up.arg(target);
         }
         up_attempted = true;
-        let up_output = run_scoped_bounded(up, COMPOSE_UP_TIMEOUT, MAX_ENGINE_OUTPUT_BYTES)?;
+        let up_output = run_scoped_bounded_with_stdin(
+            up,
+            COMPOSE_UP_TIMEOUT,
+            MAX_ENGINE_OUTPUT_BYTES,
+            &validated_model,
+        )?;
         ensure_success("compose up", &up_output)?;
 
         let (readiness, observations) = wait_compose_ready(
@@ -338,20 +347,7 @@ fn resolve_compose_path(root: &Path, workdir: &Path, raw: &str) -> Result<PathBu
     Ok(path)
 }
 
-fn compose_command(
-    compose_path: &Path,
-    workdir: &Path,
-    project: &str,
-    svc: &ServiceSpec,
-) -> Command {
-    let mut command = Command::new("docker");
-    command
-        .arg("compose")
-        .arg("-f")
-        .arg(compose_path)
-        .arg("-p")
-        .arg(project)
-        .current_dir(workdir);
+fn compose_scoped_env(svc: &ServiceSpec) -> BTreeMap<String, String> {
     let mut scoped_env = BTreeMap::from([("WPMMCC_SERVICE_ID".to_string(), svc.id.clone())]);
     if let Some(port) = svc.port {
         let port = port.to_string();
@@ -370,7 +366,45 @@ fn compose_command(
         scoped_env.insert("WPMMCC_PORT".to_string(), port.clone());
         scoped_env.insert(format!("WPMMCC_PORT_{ident}"), port);
     }
-    sanitize_std_child_env(&mut command, &scoped_env);
+    scoped_env
+}
+
+fn compose_command(
+    compose_path: &Path,
+    workdir: &Path,
+    project: &str,
+    svc: &ServiceSpec,
+) -> Command {
+    let mut command = Command::new("docker");
+    command
+        .arg("compose")
+        .arg("-f")
+        .arg(compose_path)
+        .arg("-p")
+        .arg(project)
+        .current_dir(workdir);
+    sanitize_std_child_env(&mut command, &compose_scoped_env(svc));
+    command
+}
+
+/// RUN-02: `compose up` after validation uses `-f -` so the engine never re-opens on-disk compose.
+fn compose_command_for_stdin(
+    compose_path: &Path,
+    workdir: &Path,
+    project: &str,
+    svc: &ServiceSpec,
+) -> Command {
+    let project_dir = compose_path.parent().unwrap_or(workdir);
+    let mut command = Command::new("docker");
+    command
+        .arg("compose")
+        .arg("--project-directory")
+        .arg(project_dir)
+        .args(["-f", "-"])
+        .arg("-p")
+        .arg(project)
+        .current_dir(workdir);
+    sanitize_std_child_env(&mut command, &compose_scoped_env(svc));
     command
 }
 
@@ -795,20 +829,42 @@ fn run_bounded(
 }
 
 fn run_scoped_bounded(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
     output_limit: usize,
 ) -> Result<BoundedOutput, String> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    run_scoped_bounded_with_optional_stdin(command, timeout, output_limit, None)
+}
+
+/// RUN-02: same as [`run_scoped_bounded`] but feeds a validated Compose model on stdin.
+fn run_scoped_bounded_with_stdin(
+    command: Command,
+    timeout: Duration,
+    output_limit: usize,
+    stdin_bytes: &[u8],
+) -> Result<BoundedOutput, String> {
+    run_scoped_bounded_with_optional_stdin(command, timeout, output_limit, Some(stdin_bytes))
+}
+
+fn run_scoped_bounded_with_optional_stdin(
+    mut command: Command,
+    timeout: Duration,
+    output_limit: usize,
+    stdin_bytes: Option<&[u8]>,
+) -> Result<BoundedOutput, String> {
+    if stdin_bytes.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().map_err(|error| {
         format!(
             "failed to spawn {}: {error}",
             command.get_program().to_string_lossy()
         )
     })?;
+    // Start stdout/stderr readers before writing stdin to avoid pipe deadlock.
     let stdout = child
         .stdout
         .take()
@@ -819,6 +875,17 @@ fn run_scoped_bounded(
         .ok_or_else(|| "child stderr pipe missing".to_string())?;
     let stdout_reader = spawn_bounded_reader(stdout, output_limit);
     let stderr_reader = spawn_bounded_reader(stderr, output_limit);
+
+    if let Some(bytes) = stdin_bytes {
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "child stdin pipe missing (RUN-02)".to_string())?;
+        stdin
+            .write_all(bytes)
+            .map_err(|error| format!("failed to write validated Compose model to stdin: {error}"))?;
+        drop(stdin);
+    }
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -922,5 +989,47 @@ mod tests {
         );
         assert!(parse_container_ids(b"--help\n").is_err());
         assert!(parse_container_ids(b"short\n").is_err());
+    }
+
+    #[test]
+    fn run02_lc_compose_up_uses_validated_stdin_not_disk_file() {
+        // Full docker up is heavy; lock the TOCTOU contract: post-validate up uses `-f -`.
+        let compose_path = PathBuf::from("/tmp/wpmmcc-run02-lc/deploy/docker-compose.yml");
+        let workdir = PathBuf::from("/tmp/wpmmcc-run02-lc");
+        let svc = ServiceSpec {
+            id: "web".into(),
+            label: "Web".into(),
+            provider: "compose".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: Some("deploy/docker-compose.yml".into()),
+            compose_service: Some("web".into()),
+            models: vec![],
+            optional: false,
+            port: Some(8080),
+            runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
+        };
+        let cmd = compose_command_for_stdin(&compose_path, &workdir, "proj_run02", &svc);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2).any(|w| w == ["-f", "-"]),
+            "L-C up must use stdin compose file (-f -), got {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == "--project-directory"),
+            "stdin compose requires --project-directory, got {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a.contains("docker-compose.yml")),
+            "must not re-pass on-disk compose path after validate, got {args:?}"
+        );
     }
 }
