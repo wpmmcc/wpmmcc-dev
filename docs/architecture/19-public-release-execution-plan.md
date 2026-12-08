@@ -120,7 +120,7 @@ flowchart LR
 | Runner 无签名打包 | `Release 6-Platform Matrix` `workflow_dispatch`（非 `v*` 签发表） | 六平台产物链路，**不含**公证/签名 |
 
 **本地一次绿：** `verify-release-gates-nonsign.py`（含 cargo）→ `24 passed` / `RELEASE_GATES_NONSIGN_OK`。  
-**Runner：** 六平台无签名矩阵已绿 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47890377186 （`21100e1`，6/6）；CI Fast（缓存+F06）→ https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47973315082 （`a13d5cd`，3/3 绿）。
+**Runner：** 六平台无签名矩阵已绿 → https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47890377186 （`21100e1`，6/6）；CI Fast（operation/R06/broker）→ https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47978020144 （`e2c33ce`，3/3 绿）。
 
 ### 7.1 实现可信度分层（排除 R04 / 真人；2026-12-08 代码审计）
 

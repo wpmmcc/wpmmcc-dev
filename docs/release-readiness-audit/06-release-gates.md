@@ -10,7 +10,7 @@
 | 源码契约套件 | `scripts/verify-release-gates-nonsign.py` 挂 CI Fast；本地 → `21 passed` / `RELEASE_GATES_NONSIGN_OK` |
 | Portal UI 单测 | `apps/web-portal/tests/desktop-download.test.mjs`（R03） |
 | Portal CDP E2E | `run-web-portal-browser-e2e.py` 断言访客下载区 + F06 退出文案 |
-| CI Fast Gates | https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47973315082 （`a13d5cd`，3/3 绿） |
+| CI Fast Gates | https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47978020144 （`e2c33ce`，3/3 绿；含 Broker mock） |
 | 六平台无签名矩阵 | https://github.com/wpmmcc/wpmmcc-dev/actions/runs/47890377186 （`21100e1`，`workflow_dispatch`，非 `v*`，6/6 绿） |
 | 实现可信度 | 见 [ARCH-19 §7.1](../architecture/19-public-release-execution-plan.md#71-实现可信度分层排除-r04--真人2026-12-08-代码审计)：R02/R05/R06/R11 + Broker mock 行为测较强；R07/R09/F01–F04 实现在、测偏浅 |
 | CLI↔MCP 缺口修复 | `wpmmcc-dev operation get\|wait\|cancel`、`agents runs`；DOC-05 口径 128；CI Fast 挂 `run-remote-agent-broker-e2e.py` |
