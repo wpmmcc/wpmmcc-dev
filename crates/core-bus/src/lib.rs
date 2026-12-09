@@ -11625,11 +11625,11 @@ impl CommandBus {
             .join("trusted-template-registries.json")
     }
 
-    fn load_trusted_template_registries(&self) -> Result<BTreeMap<String, String>, CommandError> {
+    fn load_trusted_template_registries(&self) -> Result<BTreeMap<String, Vec<String>>, CommandError> {
         let path = self.trusted_template_registries_path();
         let path_disp = path.display();
         let hint = format!(
-            "请核验或修复 `{path_disp}`（JSON 对象 `{{\"<api_base>\": \"<pubkey_b64>\"}}`），或运行人工确认命令 `wpmmcc-dev template trust-reset` 备份并重置信任缓存，或通过环境变量 WPMMCC_TEMPLATE_REGISTRY_PUBKEY 固定公钥。"
+            "请核验或修复 `{path_disp}`（JSON 对象 `{{\"<api_base>\": \"<pubkey_b64>\" | [\"<pubkey_b64>\", …]}}`），或运行人工确认命令 `wpmmcc-dev template trust-reset` 备份并重置信任缓存，或通过环境变量 WPMMCC_TEMPLATE_REGISTRY_PUBKEY 固定公钥。"
         );
 
         let meta = match fs::symlink_metadata(&path) {
@@ -11678,27 +11678,46 @@ impl CommandBus {
             });
         }
 
-        let pins: BTreeMap<String, String> = serde_json::from_str(&raw).map_err(|e| CommandError {
-            code: ErrorCode::CorruptTrustStore,
-            message: format!(
-                "模板注册表 TOFU 公钥缓存 `{path_disp}` 格式损坏或 JSON 类型无效 ({e})，出于安全已阻断回退到自动信任"
-            ),
-            hint: hint.clone(),
-            retryable: false,
-        })?;
-
-        if pins
-            .iter()
-            .any(|(k, v)| k.trim().is_empty() || v.trim().is_empty())
-        {
-            return Err(CommandError {
+        let raw_map: BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&raw).map_err(|e| CommandError {
                 code: ErrorCode::CorruptTrustStore,
                 message: format!(
-                    "模板注册表 TOFU 公钥缓存 `{path_disp}` 包含空的仓库地址或公钥条目，出于安全已阻断安装"
+                    "模板注册表 TOFU 公钥缓存 `{path_disp}` 格式损坏或 JSON 类型无效 ({e})，出于安全已阻断回退到自动信任"
                 ),
-                hint,
+                hint: hint.clone(),
                 retryable: false,
-            });
+            })?;
+
+        let mut pins = BTreeMap::new();
+        for (k, v) in raw_map {
+            let keys = match v {
+                serde_json::Value::String(s) => vec![s],
+                serde_json::Value::Array(arr) => arr
+                    .into_iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect(),
+                _ => {
+                    return Err(CommandError {
+                        code: ErrorCode::CorruptTrustStore,
+                        message: format!(
+                            "模板注册表 TOFU 公钥缓存 `{path_disp}` 条目 `{k}` 必须是字符串或字符串数组"
+                        ),
+                        hint: hint.clone(),
+                        retryable: false,
+                    });
+                }
+            };
+            if k.trim().is_empty() || keys.iter().any(|s| s.trim().is_empty()) || keys.is_empty() {
+                return Err(CommandError {
+                    code: ErrorCode::CorruptTrustStore,
+                    message: format!(
+                        "模板注册表 TOFU 公钥缓存 `{path_disp}` 包含空的仓库地址或公钥条目，出于安全已阻断安装"
+                    ),
+                    hint,
+                    retryable: false,
+                });
+            }
+            pins.insert(k, keys);
         }
 
         Ok(pins)
@@ -11777,7 +11796,8 @@ impl CommandBus {
                     if pins.is_empty() {
                         let _ = fs::remove_file(&path);
                     } else {
-                        sandbox::atomic_write_json(&path, &pins).map_err(|e| {
+                        let serializable = Self::serialize_trusted_template_pins(&pins);
+                        sandbox::atomic_write_json(&path, &serializable).map_err(|e| {
                             internal_err(&format!("更新模板注册表 TOFU 公钥缓存失败: {e}"))
                         })?;
                     }
@@ -11897,12 +11917,11 @@ impl CommandBus {
         }
 
         // Non-official registries: still validate local pin store fail-closed (M-04) and DISABLE silent TOFU (A8 / K30).
-        // A single host may advertise community *or* official package keys; once the operator has
-        // pinned the registry, accept the explicit official allow-list / community pin env keys too.
+        // Pin values may be a single key or an allow-list (community + official on one host).
         let pins = self.load_trusted_template_registries()?;
         if let Some(existing) = pins.get(norm_base) {
-            if existing == advertised_pubkey_b64 {
-                return Ok((existing.clone(), false));
+            if existing.iter().any(|k| k == advertised_pubkey_b64) {
+                return Ok((advertised_pubkey_b64.to_string(), false));
             }
             if official_allowlist.iter().any(|p| p == advertised_pubkey_b64) {
                 return Ok((advertised_pubkey_b64.to_string(), false));
@@ -11934,6 +11953,22 @@ impl CommandBus {
         })
     }
 
+    fn serialize_trusted_template_pins(
+        pins: &BTreeMap<String, Vec<String>>,
+    ) -> BTreeMap<String, serde_json::Value> {
+        // Persist single-key entries as a bare string for backward-compatible files.
+        pins.iter()
+            .map(|(k, v)| {
+                let val = if v.len() == 1 {
+                    serde_json::Value::String(v[0].clone())
+                } else {
+                    serde_json::Value::Array(v.iter().cloned().map(serde_json::Value::String).collect())
+                };
+                (k.clone(), val)
+            })
+            .collect()
+    }
+
     fn pin_template_registry_pubkey(
         &self,
         api_base: &str,
@@ -11941,11 +11976,13 @@ impl CommandBus {
     ) -> Result<(), CommandError> {
         let path = self.trusted_template_registries_path();
         let mut pins = self.load_trusted_template_registries()?;
-        pins.insert(
-            api_base.trim().trim_end_matches('/').to_string(),
-            pubkey_b64.to_string(),
-        );
-        sandbox::atomic_write_json(&path, &pins)
+        let key = api_base.trim().trim_end_matches('/').to_string();
+        let entry = pins.entry(key).or_default();
+        if !entry.iter().any(|k| k == pubkey_b64) {
+            entry.push(pubkey_b64.to_string());
+        }
+        let serializable = Self::serialize_trusted_template_pins(&pins);
+        sandbox::atomic_write_json(&path, &serializable)
             .map_err(|e| internal_err(&format!("保存模板注册表公钥缓存失败: {e}")))?;
         Ok(())
     }
@@ -30352,8 +30389,8 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
         let pins_after = bus.load_trusted_template_registries().unwrap();
         assert!(!pins_after.contains_key("https://cloud-a.example.com"));
         assert_eq!(
-            pins_after.get("https://cloud-b.example.com").map(String::as_str),
-            Some("pub_b_v1")
+            pins_after.get("https://cloud-b.example.com"),
+            Some(&vec!["pub_b_v1".to_string()])
         );
 
         let _ = fs::remove_dir_all(home);

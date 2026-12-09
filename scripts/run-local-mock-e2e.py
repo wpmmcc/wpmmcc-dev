@@ -255,8 +255,12 @@ class LocalMockHarness:
         for prof in ("mock-free", "mock-paid-collab", "mock-paid-creator"):
             prof_dir = self.home_dir / f".wpmmcc-dev-{prof}"
             prof_dir.mkdir(parents=True, exist_ok=True)
+            # Pin both community + official keys (same host advertises either per package).
+            pin_keys = [community_pub_b64]
+            if official_pub_b64 not in pin_keys:
+                pin_keys.append(official_pub_b64)
             (prof_dir / "trusted-template-registries.json").write_text(
-                json.dumps({self.cloud_url.rstrip("/"): tpl_pub_b64}, indent=2) + "\n",
+                json.dumps({self.cloud_url.rstrip("/"): pin_keys}, indent=2) + "\n",
                 encoding="utf-8",
             )
 
