@@ -529,20 +529,45 @@ class SixPlatformRunner:
         if ui_ticket:
             cmd.extend(["--ui-ticket", ui_ticket])
         cmd.extend(args)
-        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+        # Prefer PIPE capture over TemporaryFile: Windows runners sometimes yield empty
+        # stdout/stderr handles with TemporaryFile inheritance while the CLI still exits.
+        try:
             proc = subprocess.run(
                 cmd,
                 env=clean_env(),
                 stdin=subprocess.DEVNULL,
-                stdout=out_f,
-                stderr=err_f,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 timeout=timeout,
             )
-            out_f.seek(0)
-            err_f.seek(0)
-            stdout_txt = out_f.read().decode("utf-8", errors="replace")
-            stderr_txt = err_f.read().decode("utf-8", errors="replace")
+        except FileNotFoundError as exc:
+            return 127, {"_raw": "", "_spawn_error": str(exc)}, str(exc)
+        stdout_txt = (proc.stdout or b"").decode("utf-8", errors="replace")
+        stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace")
         return proc.returncode, extract_json_envelope(stdout_txt), stderr_txt
+
+    def trust_project_dir(self, project_dir: Path, profile: str | None = None) -> str:
+        """Grant B3 exec trust via L3 `projects trust` so CLI env prepare/up/exec can run."""
+        rc, env, err = self.run_cli(["projects", "reindex"], profile=profile, project_dir=project_dir)
+        assert_true(
+            rc == 0 and env.get("ok") is True and isinstance(env.get("data"), dict),
+            f"projects reindex failed before trust for {project_dir}: rc={rc} env={env} stderr={err!r}",
+        )
+        project_id = env["data"].get("project_id")
+        assert_true(
+            isinstance(project_id, str) and project_id,
+            f"projects reindex missing project_id for {project_dir}: {env}",
+        )
+        rc_t, env_t, err_t = self.run_cli_l3(
+            ["projects", "trust", "--project-id", project_id, "--trusted", "true"],
+            profile=profile,
+            project_dir=project_dir,
+        )
+        assert_true(
+            rc_t == 0 and env_t.get("ok") is True and env_t.get("data", {}).get("exec_trusted_by_human") is True,
+            f"projects trust failed for {project_dir} ({project_id}): rc={rc_t} env={env_t} stderr={err_t!r}",
+        )
+        return project_id
 
     def run_cli_l3(
         self,
@@ -569,8 +594,11 @@ class SixPlatformRunner:
     # ------------------------------------------------------------------
     def test_plat01_l3_ui_bridge_ticket(self) -> Path:
         proj = self.tmp_root / "plat01-secret-app"
-        rc, env, _ = self.run_cli(["init", "--dir", str(proj), "--name", "Plat01 App", "--project-type", "web"])
-        assert_true(rc == 0 and env.get("ok"), f"PLAT-01 init failed: {env}")
+        rc, env, err = self.run_cli(["init", "--dir", str(proj), "--name", "Plat01 App", "--project-type", "web"])
+        assert_true(
+            rc == 0 and env.get("ok"),
+            f"PLAT-01 init failed: rc={rc} env={env} stderr={err!r} cli={self.cli_bin}",
+        )
 
         secret_val = "plat6_super_secret_42"
         rc0, env0, _ = self.run_cli(
@@ -878,8 +906,8 @@ class SixPlatformRunner:
         start_cmd_toml = json.dumps(start_cmd_raw)
 
         def setup_http_project(d: Path, name: str, tag: str) -> None:
-            rc, env, _ = self.run_cli(["init", "--dir", str(d), "--name", name, "--project-type", "web"])
-            assert_true(rc == 0 and env.get("ok"), f"PLAT-05 init {name} failed: {env}")
+            rc, env, err = self.run_cli(["init", "--dir", str(d), "--name", name, "--project-type", "web"])
+            assert_true(rc == 0 and env.get("ok"), f"PLAT-05 init {name} failed: rc={rc} env={env} stderr={err!r}")
             site_dir = d / "site"
             site_dir.mkdir(parents=True, exist_ok=True)
             (site_dir / "index.html").write_text(f"<!doctype html><h1>{tag}</h1>\n", encoding="utf-8")
@@ -901,6 +929,9 @@ class SixPlatformRunner:
         proj_b = self.tmp_root / "plat05-proj-b"
         setup_http_project(proj_a, "Plat05 A", "PLAT05_BODY_A")
         setup_http_project(proj_b, "Plat05 B", "PLAT05_BODY_B")
+        # B3: CLI env up requires prior human exec trust (HumanUi auto-grants; LocalCli does not).
+        self.trust_project_dir(proj_a)
+        self.trust_project_dir(proj_b)
 
         subprocess.run(["git", "init", "-b", "main"], cwd=proj_a, check=True, capture_output=True)
         subprocess.run(["git", "config", "user.email", "plat05@example.com"], cwd=proj_a, check=True, capture_output=True)
@@ -912,6 +943,8 @@ class SixPlatformRunner:
         assert_true(rc_wt == 0 and env_wt.get("ok"), f"PLAT-05 worktree create failed: {env_wt}")
         wt_dir = Path(env_wt["data"]["path"])
         (wt_dir / "site" / "index.html").write_text("<!doctype html><h1>PLAT05_BODY_WORKTREE</h1>\n", encoding="utf-8")
+        # Worktree roots do not inherit exec trust; grant explicitly before env up.
+        self.trust_project_dir(wt_dir)
 
         targets = [
             (proj_a, "PLAT05_BODY_A"),
@@ -921,8 +954,8 @@ class SixPlatformRunner:
         ports: dict[Path, int] = {}
         for d, _ in targets:
             self.active_env_dirs.append((self.profile, d))
-            rc_u, env_u, _ = self.run_cli(["env", "up", "--service", "site"], project_dir=d)
-            assert_true(rc_u == 0 and env_u.get("ok"), f"PLAT-05 env up failed for {d}: {env_u}")
+            rc_u, env_u, err_u = self.run_cli(["env", "up", "--service", "site"], project_dir=d)
+            assert_true(rc_u == 0 and env_u.get("ok"), f"PLAT-05 env up failed for {d}: rc={rc_u} env={env_u} stderr={err_u!r}")
             alloc = env_u["data"].get("allocated_ports", {})
             assert_true("site" in alloc, f"PLAT-05 missing allocated_ports['site'] for {d}: {env_u}")
             ports[d] = int(alloc["site"])

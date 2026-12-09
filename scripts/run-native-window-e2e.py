@@ -145,7 +145,8 @@ def sign_ed25519_registry_envelope(
     version: str,
     asset_kind: str,
     payload_json: str,
-) -> dict[str, str]:
+    sequence: int | None = None,
+) -> dict:
     import hashlib
     import time
 
@@ -170,9 +171,17 @@ def sign_ed25519_registry_envelope(
     if len(der_bytes) < 32:
         raise RuntimeError(f"Unexpected Ed25519 SPKI DER length: {len(der_bytes)}")
     key_id = hashlib.sha256(der_bytes[-32:]).hexdigest()
-    expires_at = f"unix:{int(time.time()) + 30 * 24 * 60 * 60}"
+    now = int(time.time())
+    issued_at = f"unix:{now}"
+    expires_at = f"unix:{now + 30 * 24 * 60 * 60}"
+    seq = int(sequence) if sequence is not None else max(1, now)
+    if seq <= 0:
+        raise ValueError("registry envelope sequence must be > 0")
+    schema_version = 2
+    # REG-02 / CURRENT_ENVELOPE_SCHEMA_VERSION=2 canonical (issued_at + sequence bound).
     canonical = (
-        f"wpmmcc-registry-v1\n{version}\n{asset_kind}\n{key_id}\n{expires_at}\n{payload_json}"
+        f"wpmmcc-registry-v2\n{schema_version}\n{version}\n{asset_kind}\n{key_id}\n"
+        f"{expires_at}\n{issued_at}\n{seq}\n{payload_json}"
     ).encode("utf-8")
     msg_file = tmp_dir / "registry-sign-msg.bin"
     sig_file = tmp_dir / "registry-sign-sig.bin"
@@ -203,6 +212,9 @@ def sign_ed25519_registry_envelope(
         "signature_b64": base64.b64encode(sig_bytes).decode("ascii"),
         "key_id": key_id,
         "expires_at": expires_at,
+        "issued_at": issued_at,
+        "sequence": seq,
+        "schema_version": schema_version,
     }
 
 

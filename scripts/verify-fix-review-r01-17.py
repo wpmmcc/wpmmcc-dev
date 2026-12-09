@@ -905,7 +905,11 @@ class ReviewHarness:
                 },
                 separators=(",", ":"),
             )
-            return EXT.sign_ed25519_registry_envelope(priv_pem, self.tmp_root, f"2026.11.{ver}", "mirrors.json", payload)
+            # Distinct REG-02 sequences so v2 refresh is not anti-rollback rejected.
+            seq = 1001 if ver == "0.9.10" else 1002
+            return EXT.sign_ed25519_registry_envelope(
+                priv_pem, self.tmp_root, f"2026.11.{ver}", "mirrors.json", payload, sequence=seq
+            )
 
         dl_state["manifests"]["v1"] = make_mirrors_env("0.9.10", sha_v1, f"{rt_base}/dl/uv-0.9.10.tar.gz")
         dl_state["manifests"]["v2"] = make_mirrors_env("0.9.11", sha_v2, f"{rt_base}/dl/uv-0.9.11.tar.gz")
