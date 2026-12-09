@@ -4344,8 +4344,25 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     report.preview_proxy_url = proxyUrl;
 
-    const proxyResp = await fetch(`${proxyUrl}/`);
-    const proxyHtml = await proxyResp.text();
+    // WebKit on macOS CI sometimes raises TypeError: Load failed on the first
+    // loopback fetch against a freshly bound PreviewProxyServer — retry briefly.
+    let proxyResp = null;
+    let proxyHtml = "";
+    let lastProxyFetchErr = null;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        proxyResp = await fetch(`${proxyUrl}/`);
+        proxyHtml = await proxyResp.text();
+        lastProxyFetchErr = null;
+        break;
+      } catch (fetchErr) {
+        lastProxyFetchErr = fetchErr;
+        await sleep(250);
+      }
+    }
+    if (!proxyResp) {
+      throw lastProxyFetchErr || new Error("Preview proxy fetch failed");
+    }
     const proxyProbeInjected =
       proxyResp.ok &&
       proxyHtml.includes("__wpmmccProbe") &&
