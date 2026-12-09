@@ -515,8 +515,14 @@ class Drill:
                         self.ok(base, f"/v1/templates/{template_id}/grants/csv", token=publisher,
                                 json_body={"csv_text": f"email\n{READER_EMAIL}\n"})
                     else:
-                        reply = self.ok(base, f"/v1/templates/{template_id}/versions", token=publisher,
-                                        raw_body=payload, headers=headers)
+                        # PUB-07: designated_paid defaults to gray; restore drill needs full promote.
+                        reply = self.ok(
+                            base,
+                            f"/v1/templates/{template_id}/versions",
+                            token=publisher,
+                            raw_body=payload,
+                            headers={**headers, "X-Wpmmcc-Version-Rollout": "full"},
+                        )
                         require(reply.get("latest_version") == ver, "Version publish did not update the catalog")
                 # No Cloud writers during capture. Save archive bytes from S3, not the packer.
                 checkpoints[ver] = self.backup(cid, port, endpoint, template_id, ver, originals)
