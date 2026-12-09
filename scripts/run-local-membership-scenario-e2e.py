@@ -319,7 +319,13 @@ def main() -> int:
         print(f"[OK] isolated SQLite cloud-api healthy at {api}")
         st, tpk = http_json(f"{api}/v1/meta/template-public-key")
         assert st == 200 and tpk.get("public_key_b64"), "fixture registry key unavailable"
-        registry_pubkey = str(tpk["public_key_b64"])
+        # Admin uploads advertise official_public_key_b64; pin both keys on this host.
+        tpl_pub = str(tpk["public_key_b64"])
+        official_pub = str(tpk.get("official_public_key_b64") or tpl_pub)
+        community_pub = str(tpk.get("community_public_key_b64") or tpl_pub)
+        registry_pubkey: list[str] = [community_pub]
+        if official_pub not in registry_pubkey:
+            registry_pubkey.append(official_pub)
         bridge.start()
         print(f"[OK] ui-bridge {bridge.base_url} profile={profile}")
 

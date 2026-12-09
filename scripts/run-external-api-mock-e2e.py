@@ -2744,16 +2744,23 @@ class ExternalMockE2EHarness:
         )
         self.pass_check("ISS-01: Forged static `--ui-nonce ext-mock-e2e-approved` rejected with AUTH_HUMAN_APPROVAL_REQUIRED")
 
-        # A8/K30: Explicitly pin non-official local cloud-api Ed25519 template registry pubkey (silent TOFU disabled)
+        # A8/K30: Explicitly pin non-official local cloud-api Ed25519 template registry pubkey (silent TOFU disabled).
+        # Admin uploads advertise official_public_key_b64; pin both keys on the same host.
         st_tpk, tpk_resp = http_json(f"{self.cloud_url}/v1/meta/template-public-key")
         self.assert_true(
             st_tpk == 200 and bool(tpk_resp.get("public_key_b64")),
             f"GET /v1/meta/template-public-key failed: {st_tpk} {tpk_resp}",
         )
+        tpl_pub_b64 = str(tpk_resp["public_key_b64"])
+        official_pub_b64 = str(tpk_resp.get("official_public_key_b64") or tpl_pub_b64)
+        community_pub_b64 = str(tpk_resp.get("community_public_key_b64") or tpl_pub_b64)
+        pin_keys = [community_pub_b64]
+        if official_pub_b64 not in pin_keys:
+            pin_keys.append(official_pub_b64)
         prof_dir = self.home_dir / f".wpmmcc-dev-{self.profile_name}"
         prof_dir.mkdir(parents=True, exist_ok=True)
         (prof_dir / "trusted-template-registries.json").write_text(
-            json.dumps({self.cloud_url.rstrip("/"): tpk_resp["public_key_b64"]}, indent=2) + "\n",
+            json.dumps({self.cloud_url.rstrip("/"): pin_keys}, indent=2) + "\n",
             encoding="utf-8",
         )
 

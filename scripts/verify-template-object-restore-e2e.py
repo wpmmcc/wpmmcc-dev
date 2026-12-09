@@ -404,10 +404,16 @@ class Drill:
                 ["cloud", "login", "--api-url", base, "--email", READER_EMAIL, "--token", token], profile,
             )
             require(rc == 0 and login.get("ok") is True, "Restored reader could not sign into the CLI fixture")
-            key = self.ok(base, "/v1/meta/template-public-key", method="GET")["public_key_b64"]
+            tpk = self.ok(base, "/v1/meta/template-public-key", method="GET")
+            tpl_pub = str(tpk["public_key_b64"])
+            official_pub = str(tpk.get("official_public_key_b64") or tpl_pub)
+            community_pub = str(tpk.get("community_public_key_b64") or tpl_pub)
+            pin_keys = [community_pub]
+            if official_pub not in pin_keys:
+                pin_keys.append(official_pub)
             profile_dir = client.home_dir / f".wpmmcc-dev-{profile}"
             (profile_dir / "trusted-template-registries.json").write_text(
-                json.dumps({base: key}) + "\n", encoding="utf-8",
+                json.dumps({base: pin_keys}) + "\n", encoding="utf-8",
             )
 
             def install(label: str) -> tuple[int, dict, Path]:

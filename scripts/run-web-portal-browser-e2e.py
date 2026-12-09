@@ -1065,10 +1065,19 @@ class PortalBrowserE2E:
 
         # The harness owns this loopback Cloud and its fresh data dir. Pin its
         # fixture key only in the disposable installer, never in a user profile.
+        # Official packages advertise official_public_key_b64; pin both keys.
         status, metadata = http_json(f"{self.cloud_url}/v1/meta/template-public-key")
         assert status == 200 and metadata["ok"] and metadata["algorithm"] == "ed25519"
-        fixture_key = metadata["public_key_b64"]
-        assert len(base64.b64decode(fixture_key, validate=True)) == 32 and fixture_key == advertised_key
+        community_key = str(metadata.get("community_public_key_b64") or metadata["public_key_b64"])
+        official_key = str(metadata.get("official_public_key_b64") or metadata["public_key_b64"])
+        assert len(base64.b64decode(community_key, validate=True)) == 32
+        assert len(base64.b64decode(official_key, validate=True)) == 32
+        assert advertised_key in (community_key, official_key), (
+            f"acquire registry_public_key_b64 not in meta keys: {advertised_key!r}"
+        )
+        pin_keys = [community_key]
+        if official_key not in pin_keys:
+            pin_keys.append(official_key)
 
         for mode in ("unpinned", "pinned"):
             home = self.tmp_root / f"installer-{mode}-home"
@@ -1080,7 +1089,7 @@ class PortalBrowserE2E:
             if mode == "pinned":
                 fd = os.open(pin_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as out:
-                    json.dump({self.cloud_url: fixture_key}, out)
+                    json.dump({self.cloud_url: pin_keys}, out)
             bridge = harness["DesktopUiBridge"](desktop, home, profile)
             owner = subprocess.Popen([str(cli), "--profile", profile, "__owner"],
                                      env=harness["clean_env"](home), stdout=subprocess.DEVNULL)

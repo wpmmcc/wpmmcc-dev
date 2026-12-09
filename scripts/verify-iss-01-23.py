@@ -2236,6 +2236,24 @@ def main() -> int:
             str(wt_dir): "HELLO_FROM_WORKTREE_21",
         }
         for d in iss21_dirs:
+            # B3/H02: trust is bound to one root per project_id. Main + worktree share the
+            # same project_id, so re-bind trust to *this* root immediately before env up.
+            rc_rx, env_rx, _ = run_cli(["projects", "reindex"], home_dir, "iss21-prof", project_dir=d)
+            assert_true(
+                rc_rx == 0 and env_rx.get("ok") and isinstance(env_rx.get("data"), dict),
+                f"ISS-21 projects reindex failed for {d}: {env_rx}",
+            )
+            pid = env_rx["data"].get("project_id")
+            assert_true(isinstance(pid, str) and pid, f"ISS-21 reindex missing project_id for {d}: {env_rx}")
+            rc_tr, env_tr, _ = ui_pool.run_cli_l3_approved(
+                ["projects", "trust", "--project-id", pid, "--trusted", "true"],
+                "iss21-prof",
+                project_dir=d,
+            )
+            assert_true(
+                rc_tr == 0 and env_tr.get("ok") is True and env_tr.get("data", {}).get("exec_trusted_by_human") is True,
+                f"ISS-21 projects trust failed for {d} ({pid}): {env_tr}",
+            )
             rc_u, env_u, _ = run_cli(["env", "up", "--service", "docs"], home_dir, "iss21-prof", project_dir=d)
             assert_true(rc_u == 0 and env_u.get("ok"), f"ISS-21 env up failed for {d}: {env_u}")
             alloc = env_u["data"].get("allocated_ports", {})
