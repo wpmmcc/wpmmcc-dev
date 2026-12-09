@@ -1022,6 +1022,21 @@ export interface ProjectBriefDto {
   remote_deploy_summary?: RemoteDeployBriefSummary | null;
   docker_readiness?: string | null;
   project_asset_files?: string[];
+  /** Recommended project-scope agents (S4-2); never auto-installed. */
+  recommended_agents?: AgentAdapterDto[];
+  /** Recent agent runs for this project (W4.3 read-only ledger). */
+  agent_runs?: AgentRunRecord_Serialize[];
+  /** T10: optional associated-resources narrow projection from brief.get. */
+  associated_resources?: {
+    project_id: string;
+    rows: {
+      kind: string;
+      id: string;
+      presence: string;
+      label?: string | null;
+      detail?: string | null;
+    }[];
+  } | null;
 }
 
 export interface CloudTemplateItemDto {

@@ -317,7 +317,9 @@ function ResourceRow({
           variant="ghost"
           className="ml-auto"
           data-testid={`assoc-jump-${row.kind}`}
-          onClick={() => onJump(row.jump)}
+          onClick={() => {
+            if (shouldShowJump(row.jump)) onJump(row.jump);
+          }}
         >
           <span>{t(jumpLabelKey(row.jump))}</span>
           <ArrowRight className="h-3 w-3" />

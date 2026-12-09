@@ -120,12 +120,12 @@ export function appendTargetAssociationBinding<
   T extends {
     service_id: string;
     target_id: string;
-    runtime_mode: string;
-    panel_driver: null;
+    runtime_mode: string | null;
+    panel_driver: string | null;
     domain: string | null;
     public_route: string | null;
-    tls_mode: string;
-    expose_policy: string;
+    tls_mode: string | null;
+    expose_policy: string | null;
     depends_on: string[];
     cross_node_env_map: Record<string, string>;
   },
@@ -155,13 +155,13 @@ export function appendTargetAssociationBinding<
     service_id: nextIdx === 0 ? "web" : `svc-${nextIdx + 1}`,
     target_id: tid,
     runtime_mode,
-    panel_driver: null,
+    panel_driver: null as string | null,
     domain: opts.domain ?? null,
     public_route: "/",
     tls_mode: opts.tls_mode ?? "off",
     expose_policy: nextIdx === 0 ? "public_tls" : "private_mesh_only",
-    depends_on: [],
-    cross_node_env_map: {},
+    depends_on: [] as string[],
+    cross_node_env_map: {} as Record<string, string>,
   } as T;
   return [...bindings, next];
 }
