@@ -171,6 +171,7 @@ fn validate(config: &Value, root: &Path, project: &str) -> Result<(), EnvError> 
         Some(&root.to_string_lossy()),
         wpmmcc_recipe_parser::ComposeSecurityOptions {
             enforce_least_privilege,
+            compose_file_dir: None,
         },
     )
     .map_err(|e| EnvError::Recipe(e.0))?;

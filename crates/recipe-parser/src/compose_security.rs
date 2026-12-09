@@ -20,9 +20,12 @@ use crate::RecipeError;
 
 /// Options for Compose security validation beyond the H03 deny-list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ComposeSecurityOptions {
+pub struct ComposeSecurityOptions<'a> {
     /// When true, require `no-new-privileges:true` and `cap_drop` containing `ALL`.
     pub enforce_least_privilege: bool,
+    /// Directory containing the Compose file. Relative bind sources (including `..`)
+    /// resolve here, matching Docker Compose. Required to allow in-project `../…` binds.
+    pub compose_file_dir: Option<&'a str>,
 }
 
 /// Keys that always fail closed unless a future human-approved exception exists.
@@ -70,6 +73,17 @@ pub fn validate_compose_file_text(
     text: &str,
     project_root_hint: Option<&str>,
 ) -> Result<(), RecipeError> {
+    validate_compose_file_text_in_dir(text, project_root_hint, None)
+}
+
+/// Like [`validate_compose_file_text`], but relative bind sources (incl. `..`) are
+/// resolved against `compose_file_dir` (Docker Compose semantics: relative to the
+/// Compose file's parent directory) and must stay inside `project_root_hint`.
+pub fn validate_compose_file_text_in_dir(
+    text: &str,
+    project_root_hint: Option<&str>,
+    compose_file_dir: Option<&str>,
+) -> Result<(), RecipeError> {
     let config = parse_compose_config_text(text)?;
     if !config
         .get("services")
@@ -78,7 +92,14 @@ pub fn validate_compose_file_text(
     {
         return Ok(());
     }
-    validate_compose_security(&config, project_root_hint)
+    validate_compose_security_with_options(
+        &config,
+        project_root_hint,
+        ComposeSecurityOptions {
+            enforce_least_privilege: false,
+            compose_file_dir,
+        },
+    )
 }
 
 /// Validate privilege and publish-surface rules on a rendered Compose config object.
@@ -102,7 +123,7 @@ pub fn validate_compose_security(
 pub fn validate_compose_security_with_options(
     config: &Value,
     project_root_hint: Option<&str>,
-    opts: ComposeSecurityOptions,
+    opts: ComposeSecurityOptions<'_>,
 ) -> Result<(), RecipeError> {
     let services = config
         .get("services")
@@ -153,10 +174,22 @@ pub fn validate_compose_security_with_options(
             )));
         }
         if let Some(volumes) = service.get("volumes") {
-            reject_dangerous_volume_binds(svc_name, "volumes", volumes, project_root_hint)?;
+            reject_dangerous_volume_binds(
+                svc_name,
+                "volumes",
+                volumes,
+                project_root_hint,
+                opts.compose_file_dir,
+            )?;
         }
         if let Some(mounts) = service.get("mounts") {
-            reject_dangerous_volume_binds(svc_name, "mounts", mounts, project_root_hint)?;
+            reject_dangerous_volume_binds(
+                svc_name,
+                "mounts",
+                mounts,
+                project_root_hint,
+                opts.compose_file_dir,
+            )?;
         }
         if let Some(ports) = service.get("ports") {
             reject_non_loopback_ports(svc_name, ports)?;
@@ -192,6 +225,7 @@ fn reject_dangerous_volume_binds(
     field: &str,
     volumes: &Value,
     project_root_hint: Option<&str>,
+    compose_file_dir: Option<&str>,
 ) -> Result<(), RecipeError> {
     let Some(arr) = volumes.as_array() else {
         return Err(RecipeError::new(format!(
@@ -201,7 +235,7 @@ fn reject_dangerous_volume_binds(
     for mount in arr {
         if let Some(s) = mount.as_str() {
             if let Some(source) = short_volume_bind_source(s) {
-                reject_bind_source(svc_name, field, &source, project_root_hint)?;
+                reject_bind_source(svc_name, field, &source, project_root_hint, compose_file_dir)?;
             }
             continue;
         }
@@ -225,7 +259,7 @@ fn reject_dangerous_volume_binds(
                 "Compose 安全检查拒绝：服务 `{svc_name}` 的 `{field}` bind 缺少 `source`"
             )));
         }
-        reject_bind_source(svc_name, field, source, project_root_hint)?;
+        reject_bind_source(svc_name, field, source, project_root_hint, compose_file_dir)?;
     }
     Ok(())
 }
@@ -235,6 +269,7 @@ fn reject_bind_source(
     field: &str,
     source: &str,
     project_root_hint: Option<&str>,
+    compose_file_dir: Option<&str>,
 ) -> Result<(), RecipeError> {
     let t = source.trim();
     if t.is_empty() {
@@ -248,9 +283,25 @@ fn reject_bind_source(
         )));
     }
     if t.split(['/', '\\']).any(|seg| seg == "..") {
-        return Err(RecipeError::new(format!(
-            "Compose 安全检查拒绝：服务 `{svc_name}` 的 `{field}` bind 含 `..` 路径分量：`{t}`"
-        )));
+        // Docker resolves relative binds against the Compose file directory. Allow `..`
+        // only when both compose_file_dir + project_root_hint are known and the
+        // lexically normalized path stays inside the project root.
+        let Some(root) = project_root_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(RecipeError::new(format!(
+                "Compose 安全检查拒绝：服务 `{svc_name}` 的 `{field}` bind 含 `..` 路径分量：`{t}`"
+            )));
+        };
+        let Some(compose_dir) = compose_file_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(RecipeError::new(format!(
+                "Compose 安全检查拒绝：服务 `{svc_name}` 的 `{field}` bind 含 `..` 路径分量：`{t}`"
+            )));
+        };
+        if relative_bind_escapes_project(compose_dir, t, root) {
+            return Err(RecipeError::new(format!(
+                "Compose 安全检查拒绝：服务 `{svc_name}` 的 `{field}` bind 经 Compose 目录解析后越出项目：`{t}`"
+            )));
+        }
+        return Ok(());
     }
     // Publish scan has no project root: absolute host binds are host escapes.
     // Prepare-time passes a root hint so in-project absolute expands from `compose config` stay OK.
@@ -267,6 +318,57 @@ fn reject_bind_source(
         }
     }
     Ok(())
+}
+
+/// Lexically resolve `rel` against `compose_dir` and return true when the result escapes `project_root`.
+fn relative_bind_escapes_project(compose_dir: &str, rel: &str, project_root: &str) -> bool {
+    let mut stack: Vec<String> = normalize_path_segments(compose_dir);
+    for seg in rel.replace('\\', "/").split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.is_empty() {
+                return true;
+            }
+            stack.pop();
+            continue;
+        }
+        stack.push(seg.to_string());
+    }
+    let resolved = stack.join("/");
+    let root_segs = normalize_path_segments(project_root);
+    if root_segs.is_empty() {
+        // Project root `.` / empty: any non-escaping relative resolve is in-project.
+        return false;
+    }
+    if resolved.is_empty() {
+        return false;
+    }
+    let root_n = root_segs.join("/");
+    resolved != root_n && !resolved.starts_with(&(root_n.clone() + "/"))
+}
+
+fn normalize_path_segments(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for seg in raw.replace('\\', "/").split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if out.is_empty() {
+                // Keep leading `..` so escape detection above can fire when used as compose_dir.
+                out.push("..".to_string());
+            } else if out.last().map(String::as_str) == Some("..") {
+                out.push("..".to_string());
+            } else {
+                out.pop();
+            }
+            continue;
+        }
+        out.push(seg.to_string());
+    }
+    out
 }
 
 fn bind_source_is_docker_socket(source: &str) -> bool {
@@ -345,6 +447,7 @@ pub fn validate_compose_least_privilege(config: &Value) -> Result<(), RecipeErro
         None,
         ComposeSecurityOptions {
             enforce_least_privilege: true,
+            compose_file_dir: None,
         },
     )
 }
@@ -877,6 +980,43 @@ mod tests {
         }));
         let err = validate_compose_security(&cfg, None).unwrap_err().0;
         assert!(err.contains("..") || err.contains("volumes"), "{err}");
+    }
+
+    #[test]
+    fn accepts_in_project_parent_bind_with_compose_dir() {
+        // Official WordPress: deploy/docker-compose.yml binds ../wp-content/...
+        let yaml = r#"
+services:
+  wordpress:
+    image: docker.io/library/wordpress:php8.3-apache
+    volumes:
+      - ../wp-content/themes/wpmmcc-starter:/var/www/html/wp-content/themes/wpmmcc-starter
+"#;
+        assert!(
+            validate_compose_file_text_in_dir(yaml, Some("scaffold"), Some("scaffold/deploy")).is_ok()
+        );
+        let err = validate_compose_file_text_in_dir(
+            yaml,
+            Some("scaffold"),
+            Some("scaffold/deploy"),
+        );
+        assert!(err.is_ok(), "{err:?}");
+
+        let escape = r#"
+services:
+  wordpress:
+    image: docker.io/library/wordpress:php8.3-apache
+    volumes:
+      - ../../etc/passwd:/evil
+"#;
+        let err = validate_compose_file_text_in_dir(
+            escape,
+            Some("scaffold"),
+            Some("scaffold/deploy"),
+        )
+        .unwrap_err()
+        .0;
+        assert!(err.contains("越出") || err.contains(".."), "{err}");
     }
 
     #[test]

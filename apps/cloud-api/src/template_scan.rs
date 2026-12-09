@@ -655,9 +655,49 @@ fn scan_compose_security(text: &str, location: &str) -> Result<(), CloudError> {
     if !text.contains("services:") && !text.contains("\"services\"") {
         return Ok(());
     }
-    wpmmcc_recipe_parser::validate_compose_file_text(text, None).map_err(|e| {
+    let (project_root, compose_dir) = compose_archive_roots(location);
+    wpmmcc_recipe_parser::validate_compose_file_text_in_dir(
+        text,
+        project_root.as_deref(),
+        compose_dir.as_deref(),
+    )
+    .map_err(|e| {
         CloudError::BadRequest(format!("模板 Compose 安全扫描拦截 ({location}): {}", e.0))
     })
+}
+
+/// Derive project root + Compose file directory from an archive entry path.
+/// Example: `scaffold/deploy/docker-compose.yml` → (`scaffold`, `scaffold/deploy`).
+fn compose_archive_roots(location: &str) -> (Option<String>, Option<String>) {
+    let norm = location.replace('\\', "/");
+    let path = std::path::Path::new(&norm);
+    let compose_dir = path.parent().map(|p| {
+        let s = p.to_string_lossy();
+        if s.is_empty() {
+            ".".to_string()
+        } else {
+            s.into_owned()
+        }
+    });
+    let project_root = compose_dir.as_ref().map(|dir| {
+        let p = std::path::Path::new(dir);
+        if p.file_name().and_then(|s| s.to_str()) == Some("deploy") {
+            match p.parent() {
+                Some(parent) => {
+                    let s = parent.to_string_lossy();
+                    if s.is_empty() {
+                        ".".to_string()
+                    } else {
+                        s.into_owned()
+                    }
+                }
+                None => ".".to_string(),
+            }
+        } else {
+            ".".to_string()
+        }
+    });
+    (project_root, compose_dir)
 }
 
 fn collect_floating_image_refs(text: &str, location: &str, out: &mut Vec<String>) {

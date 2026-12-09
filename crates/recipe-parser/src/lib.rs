@@ -7,8 +7,9 @@
 mod compose_security;
 
 pub use compose_security::{
-    parse_compose_config_text, validate_compose_file_text, validate_compose_least_privilege,
-    validate_compose_security, validate_compose_security_with_options, ComposeSecurityOptions,
+    parse_compose_config_text, validate_compose_file_text, validate_compose_file_text_in_dir,
+    validate_compose_least_privilege, validate_compose_security,
+    validate_compose_security_with_options, ComposeSecurityOptions,
 };
 
 use std::collections::BTreeMap;
