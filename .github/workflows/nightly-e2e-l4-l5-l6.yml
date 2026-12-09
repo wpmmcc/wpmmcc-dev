@@ -18,6 +18,9 @@ jobs:
           - windows-latest
           - windows-11-arm
     runs-on: ${{ matrix.os }}
+    # Bound hung PLAT/L5 steps (e.g. blocking UI-bridge banner reads) so a single
+    # matrix cell cannot burn the default 6h Actions job budget.
+    timeout-minutes: 180
     env:
       PYTHONUTF8: "1"
     steps:

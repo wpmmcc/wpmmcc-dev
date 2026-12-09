@@ -237,6 +237,33 @@ def stop_proc(proc: subprocess.Popen[bytes] | None) -> None:
             proc.wait(timeout=3)
 
 
+def read_line_with_timeout(stream: Any, timeout: float, label: str) -> str:
+    """Read one line from a subprocess pipe without hanging Windows/macOS CI forever."""
+    q: queue.Queue[str | None] = queue.Queue()
+
+    def _reader() -> None:
+        try:
+            raw = stream.readline()
+            if not raw:
+                q.put(None)
+                return
+            if isinstance(raw, bytes):
+                q.put(raw.decode("utf-8", errors="replace"))
+            else:
+                q.put(str(raw))
+        except Exception:
+            q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    try:
+        line = q.get(timeout=timeout)
+    except queue.Empty as exc:
+        raise TimeoutError(f"{label} timed out after {timeout:.0f}s waiting for first stdout line") from exc
+    if line is None:
+        return ""
+    return line.strip()
+
+
 def extract_json_envelope(raw: str) -> dict[str, Any]:
     for line in reversed(raw.splitlines()):
         s = line.strip()
@@ -415,9 +442,40 @@ class DesktopUiBridgeHandle:
             stderr=subprocess.PIPE,
         )
         assert self.proc.stdout is not None and self.proc.stderr is not None
-        first_line = self.proc.stdout.readline().decode("utf-8", errors="replace").strip()
+        try:
+            first_line = read_line_with_timeout(
+                self.proc.stdout,
+                timeout=45.0,
+                label=f"wpmmcc-desktop --ui-bridge ({self.profile})",
+            )
+        except TimeoutError:
+            err = ""
+            try:
+                if self.proc.stderr is not None:
+                    # Best-effort drain; process may still be wedged on GUI init.
+                    err_q: queue.Queue[str] = queue.Queue()
+
+                    def _drain_err() -> None:
+                        try:
+                            err_q.put(self.proc.stderr.read().decode("utf-8", errors="replace"))
+                        except Exception:
+                            err_q.put("")
+
+                    threading.Thread(target=_drain_err, daemon=True).start()
+                    try:
+                        err = err_q.get(timeout=2.0)
+                    except queue.Empty:
+                        err = ""
+            finally:
+                stop_proc(self.proc)
+                self.proc = None
+            raise RuntimeError(
+                f"wpmmcc-desktop --ui-bridge timed out ({self.profile}); stderr={err[:2000]!r}"
+            ) from None
         if not first_line:
             err = self.proc.stderr.read().decode("utf-8", errors="replace")
+            stop_proc(self.proc)
+            self.proc = None
             raise RuntimeError(f"wpmmcc-desktop --ui-bridge failed ({self.profile}): {err}")
         info = json.loads(first_line)
         assert_true(info.get("ok") is True and bool(info.get("listen_addr")), f"Invalid UI bridge banner: {info}")
