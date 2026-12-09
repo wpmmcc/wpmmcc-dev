@@ -3268,8 +3268,14 @@ class ExternalMockE2EHarness:
             },
             separators=(",", ":"),
         )
+        # Distinct REG-02 sequences so the later multi-layer refresh is not anti-rollback rejected.
         valid_env = sign_ed25519_registry_envelope(
-            priv_pem, self.tmp_root, "2026.11.29", "mirrors.json", mirrors_payload
+            priv_pem,
+            self.tmp_root,
+            "2026.11.29",
+            "mirrors.json",
+            mirrors_payload,
+            sequence=1_700_000_001,
         )
         tampered_env = dict(valid_env)
         tampered_env["payload_json"] = valid_env["payload_json"].replace("0.9.9", "9.9.9")
@@ -3440,7 +3446,12 @@ class ExternalMockE2EHarness:
             separators=(",", ":"),
         )
         multi_env = sign_ed25519_registry_envelope(
-            priv_pem, self.tmp_root, "2026.12.06", "mirrors.json", multi_mirrors_payload
+            priv_pem,
+            self.tmp_root,
+            "2026.12.06",
+            "mirrors.json",
+            multi_mirrors_payload,
+            sequence=1_700_000_002,
         )
         with self.mock_state.lock:
             self.mock_state.registry_valid_envelope = multi_env
