@@ -1313,12 +1313,9 @@ pub fn load_verified_mirrors_override(override_path: &Path) -> Result<String, Ru
 }
 
 fn resolve_registry_verify_pubkey(registry_dir: Option<&Path>) -> Result<String, RuntimeError> {
-    if let Ok(v) = std::env::var("WPMMCC_OFFICIAL_REGISTRY_PUBKEY_B64") {
-        let t = v.trim().to_string();
-        if !t.is_empty() {
-            return Ok(t);
-        }
-    }
+    // Prefer the per-namespace pin written at apply time (`registry/custom/` vs
+    // `registry/official/`). Env `WPMMCC_OFFICIAL_REGISTRY_PUBKEY_B64` must not
+    // override a custom refresh key or MIR-05 re-verify falls back to embedded.
     if let Some(dir) = registry_dir {
         let path = dir.join(REGISTRY_VERIFY_PUBKEY_FILENAME);
         if path.is_file() {
@@ -1331,8 +1328,14 @@ fn resolve_registry_verify_pubkey(registry_dir: Option<&Path>) -> Result<String,
             }
         }
     }
+    if let Ok(v) = std::env::var("WPMMCC_OFFICIAL_REGISTRY_PUBKEY_B64") {
+        let t = v.trim().to_string();
+        if !t.is_empty() {
+            return Ok(t);
+        }
+    }
     Err(RuntimeError::Manifest(
-        "无法验签 mirrors.json 覆盖：缺少 WPMMCC_OFFICIAL_REGISTRY_PUBKEY_B64 或 registry-verify-pubkey.b64"
+        "无法验签 mirrors.json 覆盖：缺少 registry-verify-pubkey.b64 或 WPMMCC_OFFICIAL_REGISTRY_PUBKEY_B64"
             .to_string(),
     ))
 }
@@ -2424,6 +2427,60 @@ mod tests {
             "got {bare_err}"
         );
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reg_01_custom_mirrors_reverify_uses_colocated_pubkey_file() {
+        let rng = SystemRandom::new();
+        let custom_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let other_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let other_pub = {
+            let kp = Ed25519KeyPair::from_pkcs8(other_pkcs8.as_ref()).unwrap();
+            B64.encode(kp.public_key().as_ref())
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-reg01-colocated-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let custom = custom_registry_dir(&dir);
+        fs::create_dir_all(&custom).unwrap();
+
+        let payload = serde_json::json!({
+            "schema_version": "2.0",
+            "layers": {
+                "binaries": {
+                    "caddy": {
+                        "official": "http://127.0.0.1:9/official/caddy",
+                        "cn_mirror": "http://127.0.0.1:9/cn/caddy"
+                    }
+                },
+                "package_managers": {}
+            },
+            "catalog": []
+        })
+        .to_string();
+        let (env, pub_b64) = sign_registry_envelope(
+            custom_pkcs8.as_ref(),
+            "2026.12.09",
+            "mirrors.json",
+            &payload,
+        )
+        .unwrap();
+        apply_custom_signed_registry_envelope(&custom, &env, &pub_b64).unwrap();
+
+        let mirrors_path = custom.join("mirrors.json");
+        let verified = load_verified_mirrors_override(&mirrors_path).unwrap();
+        assert!(verified.contains("127.0.0.1:9/official/caddy"));
+
+        // Wrong colocated pin must fail closed (file is authoritative for the namespace).
+        fs::write(custom.join(REGISTRY_VERIFY_PUBKEY_FILENAME), format!("{other_pub}\n")).unwrap();
+        let err = load_verified_mirrors_override(&mirrors_path).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("key_id") || msg.contains("钉扎公钥") || msg.contains("Ed25519"),
+            "got {msg}"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
