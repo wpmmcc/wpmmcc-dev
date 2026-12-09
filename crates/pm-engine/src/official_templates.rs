@@ -267,7 +267,7 @@ optional = true
       WORDPRESS_DB_USER: ${WORDPRESS_DB_USER:-wp_app}
       WORDPRESS_DB_PASSWORD: ${WP_DB_PASS:?configure WP_DB_PASS in OS Keyring}
     ports:
-      - "${WPMMCC_PORT_CMS:-${APP_PORT:-18340}}:80"
+      - "127.0.0.1:${WPMMCC_PORT_CMS:-${APP_PORT:-18340}}:80"
     volumes:
       - wp_content:/var/www/html/wp-content
       - ../wp-content/themes/wpmmcc-starter:/var/www/html/wp-content/themes/wpmmcc-starter
@@ -1078,7 +1078,7 @@ optional = true
       DB_PASSWORD: ${PG_PASS:?configure PG_PASS in OS Keyring}
       PUBLIC_URL: ${PUBLIC_URL:-https://cms.example.com}
     ports:
-      - "${WPMMCC_PORT_CMS:-${APP_PORT:-18345}}:8055"
+      - "127.0.0.1:${WPMMCC_PORT_CMS:-${APP_PORT:-18345}}:8055"
     volumes:
       - directus_uploads:/directus/uploads
       - ../extensions:/directus/extensions
@@ -1549,7 +1549,7 @@ if __name__ == "__main__":
     image: docker.io/library/redis:7-alpine
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_CACHE_QUEUE:-${APP_PORT:-18380}}:6379"
+      - "127.0.0.1:${WPMMCC_PORT_CACHE_QUEUE:-${APP_PORT:-18380}}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -1661,7 +1661,7 @@ if __name__ == "__main__":
     image: docker.io/qdrant/qdrant:v1.12.1
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_VECTOR_DB:-${APP_PORT:-18382}}:6333"
+      - "127.0.0.1:${WPMMCC_PORT_VECTOR_DB:-${APP_PORT:-18382}}:6333"
 "#,
             ),
         ],
@@ -1888,7 +1888,7 @@ if __name__ == "__main__":
       POSTGRES_USER: ${POSTGRES_USER:-app_user}
       POSTGRES_PASSWORD: ${PG_PASS:?configure PG_PASS in OS Keyring}
     ports:
-      - "${WPMMCC_PORT_DB:-${APP_PORT:-18332}}:5432"
+      - "127.0.0.1:${WPMMCC_PORT_DB:-${APP_PORT:-18332}}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-app_user} -d ${POSTGRES_DB:-app_main}"]
       interval: 5s
@@ -2041,7 +2041,7 @@ if __name__ == "__main__":
       POSTGRES_USER: ${POSTGRES_USER:-store_app}
       POSTGRES_PASSWORD: ${PG_PASS:?configure PG_PASS in OS Keyring}
     ports:
-      - "${WPMMCC_PORT_DB:-${APP_PORT:-18367}}:5432"
+      - "127.0.0.1:${WPMMCC_PORT_DB:-${APP_PORT:-18367}}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-store_app} -d ${POSTGRES_DB:-commerce_cms}"]
       interval: 5s
@@ -2271,7 +2271,7 @@ print(json.dumps({
       POSTGRES_USER: ${POSTGRES_USER:-app_user}
       POSTGRES_PASSWORD: ${PG_PASS:?configure PG_PASS in OS Keyring}
     ports:
-      - "${WPMMCC_PORT_APP_DB:-${APP_PORT:-18372}}:5432"
+      - "127.0.0.1:${WPMMCC_PORT_APP_DB:-${APP_PORT:-18372}}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-app_user} -d ${POSTGRES_DB:-tauri_local}"]
       interval: 5s
@@ -2455,7 +2455,7 @@ if __name__ == "__main__":
     image: docker.io/library/eclipse-mosquitto:2
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_MQTT_BROKER:-${APP_PORT:-18385}}:1883"
+      - "127.0.0.1:${WPMMCC_PORT_MQTT_BROKER:-${APP_PORT:-18385}}:1883"
     volumes:
       - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
     healthcheck:
