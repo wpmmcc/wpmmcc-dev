@@ -3031,7 +3031,7 @@ mod tests {
                 .output()
                 .ok()?;
             let s = String::from_utf8_lossy(&out.stdout);
-            let kb: u64 = s.trim().split_whitespace().next()?.parse().ok()?;
+            let kb: u64 = s.split_whitespace().next()?.parse().ok()?;
             Some(kb.saturating_mul(1024))
         }
 
