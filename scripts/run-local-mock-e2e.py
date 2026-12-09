@@ -1166,14 +1166,15 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
             "Content-Type": "application/octet-stream",
             "X-Template-Version": "1.1.0",
             "X-Template-Changelog": "Scaffold v1.1.0",
+            # PUB-07: designated_paid defaults to gray; living-upgrade scenario needs full promote.
+            "X-Wpmmcc-Version-Rollout": "full",
         },
     )
-    # Creator version upload may land as gray rollout (`promoted=false`) while still
-    # recording `version=1.1.0`; `latest_version` stays on the prior stable until promote.
     h.assert_true(
         st == 200
         and v11_resp.get("ok") is True
-        and v11_resp.get("version") == "1.1.0",
+        and v11_resp.get("version") == "1.1.0"
+        and v11_resp.get("latest_version") == "1.1.0",
         f"creator v1.1.0 publish failed: {st} {v11_resp}",
     )
 
