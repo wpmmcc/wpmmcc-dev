@@ -21669,6 +21669,8 @@ if [ "$1" = "compose" ] && [ "$2" = "version" ]; then
   echo "Docker Compose version v5.8.1"
   exit 0
 fi
+# RUN-02 feeds validated models via `-f -`; drain stdin so parent write_all cannot Broken-pipe.
+cat >/dev/null || true
 slug=""
 prev=""
 is_cfg=0
