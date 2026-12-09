@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -109,8 +110,10 @@ def probe_http_url(label: str, url: str, timeout_s: float = 4.0) -> dict[str, An
     started = time.monotonic()
     req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "wpmmcc-registry-sync/1.0"})
     is_v2 = url.rstrip("/").endswith("/v2") or "/v2/" in url
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
+        # Windows ARM runners occasionally raise ssl.SSLError (malloc failure) while
+        # constructing the HTTPS context inside build_opener — keep that inside try.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(req, timeout=timeout_s) as resp:
             status = int(resp.status)
             ok = 200 <= status < 400 or (is_v2 and status == 401)
@@ -323,7 +326,9 @@ def probe_all_mirrors(mirrors: dict[str, Any]) -> list[dict[str, Any]]:
             res["optional_vpc_only"] = True
         return res
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+    # Cap concurrency on Windows ARM where parallel SSL context creation can OOM.
+    workers = 4 if os.name == "nt" else 16
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         return list(pool.map(_run_one, targets))
 
 
