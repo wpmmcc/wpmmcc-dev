@@ -1168,7 +1168,14 @@ def run_all_scenarios(h: LocalMockHarness) -> None:
             "X-Template-Changelog": "Scaffold v1.1.0",
         },
     )
-    h.assert_true(st == 200 and v11_resp.get("latest_version") == "1.1.0", f"creator v1.1.0 publish failed: {st} {v11_resp}")
+    # Creator version upload may land as gray rollout (`promoted=false`) while still
+    # recording `version=1.1.0`; `latest_version` stays on the prior stable until promote.
+    h.assert_true(
+        st == 200
+        and v11_resp.get("ok") is True
+        and v11_resp.get("version") == "1.1.0",
+        f"creator v1.1.0 publish failed: {st} {v11_resp}",
+    )
 
     # Collaborator acquires v1.1.0 and runs living upgrade via CLI
     st, acq11 = http_json(f"{h.cloud_url}/v1/templates/{paid2_id}/acquire", method="POST", token=collab_tok)
