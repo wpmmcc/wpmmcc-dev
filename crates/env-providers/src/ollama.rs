@@ -177,7 +177,8 @@ impl EnvironmentProvider for OllamaProvider {
                 .await?;
         }
         let mut response = None;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        // Cold `ollama serve` / mock interpreters on macOS Intel runners can exceed 10s.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while tokio::time::Instant::now() < deadline {
             if managed_listener(&ctx.project_root, &spec.id, port)
                 && let Ok(resp) = client
@@ -439,7 +440,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(body).encode())
     def log_message(self, format, *args):
         pass
-host, port = os.environ["OLLAMA_HOST"].split(":")
+host, _, port = os.environ["OLLAMA_HOST"].rpartition(":")
 LocalHttpServer((host, int(port)), Handler).serve_forever()
 "#,
         )
@@ -542,7 +543,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(body).encode())
     def log_message(self, format, *args):
         pass
-host, port = os.environ["OLLAMA_HOST"].split(":")
+host, _, port = os.environ["OLLAMA_HOST"].rpartition(":")
 HTTPServer((host, int(port)), Handler).serve_forever()
 "#,
         )
@@ -568,7 +569,7 @@ HTTPServer((host, int(port)), Handler).serve_forever()
         let provider = OllamaProvider::default();
         up_with_fresh_port_on_collision(&provider, &spec, &mut ctx)
             .await
-            .unwrap();
+            .expect("china_mainland ollama mock should become ready");
         provider.down(&ctx, &spec).await.unwrap();
 
         let pulled = fs::read_to_string(
